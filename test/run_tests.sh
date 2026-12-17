@@ -131,7 +131,8 @@ for src in "$HERE"/examples/*.ml; do
     echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
   fi
   (cd "$WORK/$n.rundir" && timeout 10 "$WORK/$n" a b > "$WORK/$n.out" 2> "$WORK/$n.err"); code=$?
-  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$code" = "$ref_code" ]; then
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$code" = "$ref_code" ] \
+     && diff -r -q "$WORK/$n.refdir" "$WORK/$n.rundir" > /dev/null; then
     echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, matches stock)"; pass=$((pass+1))
   else
     echo "FAIL $n (exit ref=$ref_code got=$code)"; diff "$WORK/$n.ref" "$WORK/$n.out" | sed 's/^/  /'

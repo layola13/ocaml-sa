@@ -136,6 +136,7 @@ ok   example_hello (98 bytes, matches stock)
 ok   example_labels (168 bytes, matches stock)
 ok   example_lazy_streams (157 bytes, matches stock)
 ok   example_maps_sets (181 bytes, matches stock)
+ok   example_pipeline_cli (69 bytes, matches stock)
 ok   example_records (197 bytes, matches stock)
 ok   example_refs_and_loops (128 bytes, matches stock)
 ok   example_strings (230 bytes, matches stock)
@@ -156,6 +157,6 @@ ok   sweep: 884/884 lines match stock 4.14.1 (882 cases); coverage 882/891 enume
   uncovered: Stdlib.input_value -- Marshal is its own section, as output_value
   uncovered: Sys.Immediate64.Make.repr -- a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles
 ok   io: 107 passed; 1 known-fail; 0 failed
-ok   fn-size: 61117 functions in 128 files, largest ocaml_fn_fun_1774 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
+ok   fn-size: 61924 functions in 129 files, largest ocaml_fn_fun_1774 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
 
-150 passed; 0 failed
+151 passed; 0 failed

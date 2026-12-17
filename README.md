@@ -32,10 +32,14 @@ List 是 stdlib/ 下未改一字的官方 4.14.1 源码，由 ocaml-sa 自己编
       hello, x86-64!
     greeted 3 names, 13 characters in all
 
-生成的 SA 在输出文件旁边：上面这条命令的中间产物是 /tmp/hello.sa
-（可读的 SA 文本）和 /tmp/hello.s（后端出的 x86-64 ASM）。hello.sa 有
-五万多行，因为运行时和它用到的 vendored 标准库单元都编在同一个文件里，
-现在还没有做死代码消除；这不影响正确性，但别拿行数当代码质量读。
+每个示例对应的 SA 一条命令就生成，不用在仓库里存一份会过期的：
+编译的中间产物就在输出文件旁边，上面那条命令给出 /tmp/hello.sa
+（可读的 SA 文本）和 /tmp/hello.s（后端出的 x86-64 ASM），其余示例
+和 --project 也一样，输出叫什么，.sa 就叫什么加 .sa。现在还没有
+死代码消除，所以 .sa 很大：hello 的约五万行，因为运行时和它用到的
+vendored 标准库单元都编在同一个文件里。想读示例自己的部分，
+在文件里搜函数名或者 ocaml_init；行数别当代码质量读，死代码消除
+以后单独做。
 这个示例进了 test/run_tests.sh 门禁，每轮都和原版对拍，防止以后烂掉。
 其余示例也一样，见下一节。
 
@@ -67,6 +71,7 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | text_buffer.ml | Buffer 拼乘法表，倍增扩容 | `./compile.sh examples/text_buffer.ml -o /tmp/buffer` |
 | file_io.ml | 真 channel 写读、seek、二进制、Digest，自己清理 | `./compile.sh examples/file_io.ml -o /tmp/file_io` |
 | sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
+| pipeline_cli.ml | 一行管道读文件挑行写回，AI 最常写的形状 | `./compile.sh examples/pipeline_cli.ml -o /tmp/pipe` |
 | project/ | 三个单元加 .mli，ocamldep 定序 | `./compile.sh --project examples/project -o /tmp/project` |
 
 Printf 和 Format 正在做，就是下一节；落地之后这里会补上它们的
