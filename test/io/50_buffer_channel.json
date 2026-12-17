@@ -1,0 +1,24 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "repeat": [
+          "0123456789abcdef",
+          10000
+        ]
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "repeat": [
+          "0123456789abcdef",
+          10000
+        ]
+      }
+    }
+  ]
+}

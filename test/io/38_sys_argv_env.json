@@ -1,0 +1,44 @@
+{
+  "variants": [
+    {
+      "name": "none",
+      "env": {
+        "OCAML_SA_A": "value",
+        "OCAML_SA_EMPTY": "",
+        "OCAML_SA_EQUALS": "a=b=c",
+        "OCAML_SA_NL": "line1\nline2",
+        "OCAML_SA_UNICODE": "中文值",
+        "OCAML_SA_SPACES": "  padded  "
+      }
+    },
+    {
+      "name": "args",
+      "env": {
+        "OCAML_SA_A": "value",
+        "OCAML_SA_EMPTY": "",
+        "OCAML_SA_EQUALS": "a=b=c",
+        "OCAML_SA_NL": "line1\nline2",
+        "OCAML_SA_UNICODE": "中文值",
+        "OCAML_SA_SPACES": "  padded  "
+      },
+      "argv": [
+        "hello",
+        "",
+        "two words",
+        "--flag=1",
+        "-",
+        "中文参数",
+        "tab\there",
+        "'quotes'",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "last"
+      ]
+    },
+    {
+      "name": "no-env",
+      "argv": [
+        "only"
+      ]
+    }
+  ]
+}

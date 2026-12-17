@@ -1,1 +1,1 @@
-let () = print_int (Sys.command "true")
+let () = Sys.set_signal Sys.sigint Sys.Signal_ignore

@@ -1,0 +1,57 @@
+{
+  "variants": [
+    {
+      "name": "cat-pipe",
+      "argv": [
+        "cat"
+      ],
+      "stdin": {
+        "mode": "pipe",
+        "text": "hello child\nsecond line\n"
+      }
+    },
+    {
+      "name": "cat-file",
+      "argv": [
+        "cat"
+      ],
+      "stdin": {
+        "mode": "file",
+        "text": "hello child\nsecond line\n"
+      }
+    },
+    {
+      "name": "steal-pipe",
+      "argv": [
+        "steal"
+      ],
+      "stdin": {
+        "mode": "pipe",
+        "text": "hello child\nsecond line\n"
+      }
+    },
+    {
+      "name": "steal-file",
+      "argv": [
+        "steal"
+      ],
+      "stdin": {
+        "mode": "file",
+        "text": "hello child\nsecond line\n"
+      }
+    },
+    {
+      "name": "big-file",
+      "argv": [
+        "big"
+      ],
+      "stdin": {
+        "mode": "file",
+        "repeat": [
+          "0123456789abcdef",
+          10000
+        ]
+      }
+    }
+  ]
+}

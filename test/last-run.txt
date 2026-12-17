@@ -79,7 +79,7 @@ ok   78_fn_size (18 bytes, exit 0)
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:10: ocaml-sa: unsupported: Stdlib.Arg.parse (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n12_global_in_func refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml", line 2, characters 11-35: Error: Modules do not match: sig val y : int end is not included in        sig val x : int end 
 ok   n13_hash_collision refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n13_hash_collision.ml", line 5, characters 34-43: Error: Variant tags `Ntntoxtb and `Yakksjos have the same hash value.        Change one of them. 
-ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:39: ocaml-sa: unsupported: Stdlib.Digest.file (not vendored and no row in the primitive table; later standard-library sections bring it in) 
+ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:10: ocaml-sa: unsupported: Stdlib.output_value (Marshal is its own section; the channel under it is real) 
 ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:25: ocaml-sa: unsupported: Stdlib.Marshal.to_string (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n17_float_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n17_float_of_string.ml:1:22: ocaml-sa: unsupported: Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser) 
 ok   n18_int64_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n18_int64_of_string.ml:1:41: ocaml-sa: unsupported: Stdlib.Int64.of_string (the standard library comes after basic syntax; sized-int primitives in this slice are arithmetic, shifts, conversions and compare) 
@@ -93,7 +93,7 @@ ok   n24_sys refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n24_sys.m
 ok   n25_missing_label refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n25_missing_label.ml", line 2, characters 19-30: Warning 5 [ignored-partial-application]: this function application is partial, maybe some arguments are missing. 
 ok   n26_lazy refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n26_lazy.ml", line 3, characters 8-27: Error: Unbound value Lazy.from_exception 
 ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:10: ocaml-sa: unsupported: Stdlib.Printf.printf (not vendored and no row in the primitive table; later standard-library sections bring it in) 
-ok   n5_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_map.ml:1:20: ocaml-sa: unsupported: Stdlib.Sys.command (not vendored and no row in the primitive table; later standard-library sections bring it in) 
+ok   n5_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_map.ml:1:10: ocaml-sa: unsupported: Stdlib.Sys.set_signal (the backend has no signal handler exit yet; the gap is with bear, and the constants themselves work) 
 ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
 ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
 ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:24: ocaml-sa: unsupported: Stdlib.Printexc.to_string (not vendored and no row in the primitive table; later standard-library sections bring it in) 
@@ -125,8 +125,19 @@ ok   project_labels (34 bytes, exit 0)
 ok   project_lazy (67 bytes, exit 0)
 ok   project_variants (36 bytes, exit 0)
 ok   cycle refused by ocamldep
+ok   examples/hello (98 bytes, matches stock)
 ok   snapshot (.sa byte-identical)
-ok   sweep: 691/691 cases match stock 4.14.1; coverage 691/694 enumerated .mli values; uncovered: Digest.channel, Digest.file, Digest.input
-ok   fn-size: 28652 functions in 107 files, largest ocaml_fn_fun_1517 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
+ok   sweep: 884/884 lines match stock 4.14.1 (882 cases); coverage 882/891 enumerated .mli values
+  uncovered: Sys.backend_type -- deliberate difference: Other "ocaml-sa" against the reference's Bytecode
+  uncovered: Sys.signal -- handlers refuse by name; the backend has no sigaction exit yet, and the constants are covered
+  uncovered: Sys.set_signal -- handlers refuse by name, as Sys.signal
+  uncovered: Sys.catch_break -- handlers refuse by name, as Sys.signal
+  uncovered: Stdlib.read_float_opt -- correctly rounded decimal parsing is still owed, as read_float
+  uncovered: Stdlib.read_float -- correctly rounded decimal parsing is still owed
+  uncovered: Stdlib.output_value -- Marshal is its own section; the channel under it is real and covered
+  uncovered: Stdlib.input_value -- Marshal is its own section, as output_value
+  uncovered: Sys.Immediate64.Make.repr -- a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles
+ok   io: 107 passed; 1 known-fail; 0 failed
+ok   fn-size: 47386 functions in 109 files, largest ocaml_fn_fun_1774 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
 
-130 passed; 0 failed
+132 passed; 0 failed

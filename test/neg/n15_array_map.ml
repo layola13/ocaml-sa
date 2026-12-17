@@ -1,1 +1,1 @@
-let () = print_endline (Digest.to_hex (Digest.file "x"))
+let () = output_value stdout [1;2;3]

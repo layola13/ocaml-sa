@@ -859,3 +859,69 @@ Map/Set 真程序、Hashtbl 词频和倒排索引加 2228 绑定的 resize、Ran
 下一节建议 IO/Sys：新后端已经在手，sa_fd_read/write/close、errno 和
 CPU 时间都在 b9823e2 里，重定向 stdin 读起来像 EOF 这个已知偏差能一并
 修掉，Digest 的文件三件也顺手补齐。Printf 在它之后。
+
+## 第十八小节：标准库阶段四，IO 和 Sys（完成），加 hello 示例
+
+channel 是真的了。核心决定是把有 OCaml 语义的那层写成 ocaml-sa 自己
+编译的第一个运行时单元（源码嵌在 bin/main.ml 里），SA 侧只留一小把裸
+fd 和系统原语桥，下层映射 bear 的 sa_fd_read/write/close、
+sa_std_fs_open_options 和 sa_last_errno。开工前两份探针先行：一份摸原版
+4.14.1 的怪癖，一份摸 sa_std 出口的坑（sa_fs_file_read 扔字节数、
+exec_capture 大输出死锁、spawn 的 argv 暂存区约 7.9KB 不查界，证据在
+komodo-evidence 的 io-sys 和 io-sys-stock 两个目录）。
+
+语义上对齐的面包括：65536 全缓冲（stderr 也不无缓冲）、output_char
+恰好满不冲而 putblock 填满立刻冲、input 只给缓冲里的东西（要 65535 会
+得到 65535、1、65535、1）、管道 pos 从 -1 起算、seek -1 假成功、
+append 的 pos_out=0、close 两次静默、关后零长度操作可用、/dev/full
+的 flush 保留数据、未捕获异常时未关文件和 stdout 都在、at_exit 用原版
+自己的闭包链形状（handler 抛错第二趟继续、晚注册的 handler 这趟不跑）。
+重定向 stdin 读起来像 EOF 的已知偏差修掉了，语料真喂管道和重定向文件。
+
+Sys 做了大半：argv、executable_name（/proc/self/exe）、getenv、
+getcwd/chdir、文件存在性、目录、删除、重命名、mkdir/rmdir、readdir、
+CPU 时间、command、exit 和全部常量。4.14.1 的 Sys 没有 setenv，所以没
+发明这个接口。错误走真 Sys_error，errno 从 sa_last_errno 取，文案按
+glibc C locale 拼，带路径和光 strerror 两种形状、NUL 路径合成 ENOENT
+都按探针。Sys.command 走 spawn 加 wait_raw，信号杀死回 255，它不 flush
+任何东西，子进程输出真的排在父进程缓冲前面；长命令超过 7000 字节响亮
+拒绝，因为后端暂存区不查界，20000 字节会让父进程段错误，这条发了 bear。
+signal 的 handler 没有后端出口，Sys.signal/set_signal/catch_break 响亮
+拒绝，28 个信号常量逐个真比。Unix 库不在本节。
+
+Digest.channel/file/input 补齐了，负长度读到 EOF、短读保留已消费状态。
+filename.ml、in_channel.ml、out_channel.ml 未改一字 vendored；Filename
+的临时文件名需要一处 Printf.sprintf，所以前端只拦截字面量格式的窄子集
+（%s %c %B 和整数家，未知规格响亮拒绝），完整 Printf 仍是下一节。
+
+验收新增 test/run_io.py：52 个程序展开 108 例，每例在两个独立临时目录
+分别跑原版和我们的二进制，比 stdout、stderr、退出码和整棵目录树产物，
+stdin 有管道、重定向、空、关 fd 四种喂法。结果 107 passed、1 known-fail、
+0 failed；唯一 known-fail 是刻意的，runtime_parameters 的 l=0 是原版
+native 的值，harness 裁判 ocamlc 字节码说 1048576，我们是 native 二进制
+就保留 native 值。harness 第一轮抓到 8 个真 bug，最严重的是写已关闭
+channel 会死循环、越界写甚至 segfault，全部修掉并摘了标记。sweep 扩到
+Sys、Filename、In_channel、Out_channel 和 Stdlib 的 IO 节：884/884 行和
+原版一致（882 例），覆盖 882/891，未覆盖 9 个逐个写了理由（backend_type
+刻意偏差、信号 handler 三件、Marshal 两件、read_float 两件、Immediate64）。
+
+examples/hello.ml 进了仓库和门禁：List.iter、List.fold_left 和
+String.length 都在，一条命令编出来跑，输出和原版逐字节一致，README
+写清了命令、输出和 .sa 的位置。
+
+读数：132 passed、0 failed，原有 130 项没退，新增的是 hello 和 IO
+harness 两项门禁。fn-size 测了 47386 个函数、109 个文件，最大 1704 行，
+上限 2000。快照因运行时故意变化重新生成。全量输出在 test/last-run.txt。
+
+后端状态：bear 的 fn-size 校准和 arena 耗尽诊断已合入 bear-ocaml-asm
+4f3e917（中继 60301，511 passed），但我还没复测——VM 替换先把 OCaml
+工具链弄没了，重装回来之后，那批新拉取的后端代码又被执行风险检查拦下，
+要用户明确放行才能构建运行。本节全程仍用 47b6f6a，复测三项（超 2000
+警告、超 5000 报错、Array.make 50000000 0 耗尽诊断）等放行。给 bear 的
+新缺口：spawn 的 argv 暂存区查界扩容、build-asm 随程序规模递归会爆
+8MB 栈（5.2MB 的 .sa 就 Stack overflow，sweep 现在给 64MB）、chdir 和
+exists 写 errno、跟随链接的 stat、信号处理整体。
+
+下一节按用户确认的顺序是 Printf，然后 GC。Printf 要做真格式化：
+CamlinternalFormat 那套、%f 的精确浮点、%a/%t、格式串当值传递，窄字面量
+通道到时候退役。

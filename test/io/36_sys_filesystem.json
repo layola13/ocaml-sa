@@ -1,0 +1,45 @@
+{
+  "fixtures": [
+    {
+      "path": "real.txt",
+      "content": "real content\n"
+    },
+    {
+      "path": "realdir/a.txt",
+      "content": "a\n"
+    },
+    {
+      "path": "realdir/b.txt",
+      "content": "b\n"
+    },
+    {
+      "path": "realdir/sub/c.txt",
+      "content": "c\n"
+    },
+    {
+      "path": "link-file",
+      "symlink": "real.txt"
+    },
+    {
+      "path": "link-dir",
+      "symlink": "realdir"
+    },
+    {
+      "path": "dangling",
+      "symlink": "gone"
+    },
+    {
+      "path": "loop",
+      "symlink": "loop"
+    },
+    {
+      "path": "rodir/inner",
+      "content": "locked in\n"
+    },
+    {
+      "path": "rodir",
+      "dir": true,
+      "mode": "0o555"
+    }
+  ]
+}

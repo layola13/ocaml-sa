@@ -1,0 +1,9 @@
+{
+  "stdin": {
+    "mode": "file",
+    "repeat": [
+      "0123456789abcdef",
+      10000
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+{
+  "known_fail": "deliberate: l=0 is what a native stock binary (ocamlopt) reports; the harness referee is ocamlc bytecode, which says l=1048576. We are a native binary, so we keep the native value"
+}

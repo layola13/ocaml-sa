@@ -1,0 +1,26 @@
+{
+  "variants": [
+    {
+      "name": "default",
+      "ignore": [
+        "leftover-*.tmp"
+      ]
+    },
+    {
+      "name": "tmpdir",
+      "ignore": [
+        "leftover-*.tmp"
+      ],
+      "env": {
+        "TMPDIR": "envtmp"
+      },
+      "fixtures": [
+        {
+          "path": "envtmp",
+          "dir": true,
+          "mode": "0o755"
+        }
+      ]
+    }
+  ]
+}

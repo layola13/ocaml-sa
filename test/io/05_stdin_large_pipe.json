@@ -1,0 +1,9 @@
+{
+  "stdin": {
+    "mode": "pipe",
+    "repeat": [
+      "0123456789abcdef",
+      10000
+    ]
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "variants": [
+    {
+      "name": "sys_error",
+      "argv": [
+        "sys_error"
+      ]
+    },
+    {
+      "name": "sys_error_nul",
+      "argv": [
+        "sys_error_nul"
+      ]
+    },
+    {
+      "name": "eof",
+      "argv": [
+        "eof"
+      ]
+    },
+    {
+      "name": "blocked",
+      "argv": [
+        "blocked"
+      ]
+    },
+    {
+      "name": "invalid",
+      "argv": [
+        "invalid"
+      ]
+    },
+    {
+      "name": "not_found",
+      "argv": [
+        "not_found"
+      ]
+    },
+    {
+      "name": "failure_nul",
+      "argv": [
+        "failure_nul"
+      ]
+    },
+    {
+      "name": "failure_quotes",
+      "argv": [
+        "failure_quotes"
+      ]
+    },
+    {
+      "name": "failure_control",
+      "argv": [
+        "failure_control"
+      ]
+    }
+  ]
+}

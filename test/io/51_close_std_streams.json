@@ -1,0 +1,59 @@
+{
+  "variants": [
+    {
+      "name": "stdout-clean",
+      "argv": [
+        "stdout-clean"
+      ],
+      "timeout": 3,
+      "stdin": {
+        "mode": "pipe",
+        "text": "a line\nanother\n"
+      }
+    },
+    {
+      "name": "stdout-print",
+      "argv": [
+        "stdout-print"
+      ],
+      "timeout": 3,
+      "stdin": {
+        "mode": "pipe",
+        "text": "a line\nanother\n"
+      }
+    },
+    {
+      "name": "stderr",
+      "argv": [
+        "stderr"
+      ],
+      "timeout": 3,
+      "stdin": {
+        "mode": "pipe",
+        "text": "a line\nanother\n"
+      }
+    },
+    {
+      "name": "stdin",
+      "argv": [
+        "stdin"
+      ],
+      "timeout": 3,
+      "stdin": {
+        "mode": "pipe",
+        "text": "a line\nanother\n"
+      }
+    },
+    {
+      "name": "stdout-recycled",
+      "argv": [
+        "stdout-recycled"
+      ],
+      "timeout": 3,
+      "stdin": {
+        "mode": "pipe",
+        "text": "a line\nanother\n"
+      }
+    }
+  ]
+}

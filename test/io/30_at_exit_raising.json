@@ -1,0 +1,28 @@
+{
+  "variants": [
+    {
+      "name": "exit-uncaught",
+      "argv": [
+        "exit-uncaught"
+      ]
+    },
+    {
+      "name": "end-uncaught",
+      "argv": [
+        "end-uncaught"
+      ]
+    },
+    {
+      "name": "exit-caught",
+      "argv": [
+        "exit-caught"
+      ]
+    },
+    {
+      "name": "do-at-exit-caught",
+      "argv": [
+        "do-at-exit-caught"
+      ]
+    }
+  ]
+}

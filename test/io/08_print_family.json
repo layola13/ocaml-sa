@@ -1,0 +1,12 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdout": "pipe"
+    },
+    {
+      "name": "file",
+      "stdout": "file"
+    }
+  ]
+}

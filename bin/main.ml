@@ -227,7 +227,15 @@ let vendored_modules =
     (* Hashtbl's one external is caml_hash, and the runtime now has
        it exact, so the official bucket array gives stock iteration
        order for free. Sys.getenv and Obj.size are table rows. *)
-    ("Hashtbl", [ "Array"; "Seq"; "String"; "Random" ]) ]
+    ("Hashtbl", [ "Array"; "Seq"; "String"; "Random" ]);
+    (* In_channel and Out_channel are thin official wrappers over
+       the channel primitives, so they vendor cleanly once channels
+       are real. Filename needs caml_sys_open and caml_sys_close,
+       which are primitive rows over the runtime unit, and one
+       Printf.sprintf for temp names, which the literal-format path
+       covers until the Printf section does formats properly. *)
+    ("In_channel", [ "Bytes" ]); ("Out_channel", []);
+    ("Filename", [ "String"; "Buffer"; "List"; "Random" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -743,6 +751,19 @@ let load_locn f env loc = function
           end;
           v)
         start idx
+
+(* The IO and Sys runtime is an OCaml unit the compiler builds
+   first, from source embedded below, so its values are ordinary
+   slots and its closures go through the ordinary apply. *)
+let runtime_unit_name = "Ocaml_sa_runtime"
+
+let runtime_value f loc name =
+  match
+    Option.bind (List.assoc_opt runtime_unit_name !unit_modules)
+      (fun t -> List.assoc_opt name t.mr_values)
+  with
+  | Some l -> load_locn f [] loc l
+  | None -> failwith ("runtime unit has no value " ^ name)
 
 let unit_pat pat =
   match pat.pat_desc with
@@ -1691,9 +1712,18 @@ let stdlib_arity fn =
                 |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
                 |"mod_float"|"ldexp"
                 |"&&"|"||"|"^"|":="|"@")), _ -> Some 2
-        | Some ("input" | "output"), _ -> Some 4
-        | Some "output_string", _ -> Some 2
+        | Some ("input" | "output" | "really_input" | "unsafe_really_input"
+                | "output_substring"), _ -> Some 4
+        | Some ("open_in_gen" | "open_out_gen"), _ -> Some 3
+        | Some ("output_string" | "output_bytes" | "output_char"
+                | "output_byte" | "output_binary_int" | "output_value"
+                | "seek_in" | "seek_out" | "set_binary_mode_in"
+                | "set_binary_mode_out" | "really_input_string"), _ -> Some 2
         | Some "flush", _ -> Some 1
+        | None, Some ("Sys", ("rename" | "mkdir" | "signal" | "set_signal")) ->
+            Some 2
+        | None, Some ("LargeFile", ("seek_in" | "seek_out")) -> Some 2
+        | None, Some ("Digest", "channel") -> Some 2
         | Some _, _ -> Some 1
         (* Bytes.create takes one argument and Array.create two;
            keying arity by name alone sent Bytes.create into the
@@ -1983,9 +2013,8 @@ and gen_here f (env : env) e : string =
                     | "max_float" -> max_float
                     | "min_float" -> min_float
                     | _ -> epsilon_float))
-          | Some "stdin" -> imm_reg f 1L
-          | Some "stdout" -> imm_reg f 2L
-          | Some "stderr" -> imm_reg f 3L
+          | Some ("stdin" | "stdout" | "stderr" as c) ->
+              runtime_value f loc c
           | Some _ -> stdlib_closure f e
           | None -> (
               match stdlib_module path with
@@ -2008,6 +2037,46 @@ and gen_here f (env : env) e : string =
               | Some ("Sys", "max_string_length") ->
                   imm_reg f 144115188075855863L
               | Some ("Sys", "big_endian") -> imm_reg f 0L
+              | Some ("Sys", "argv") -> runtime_value f loc "sys_argv"
+              | Some ("Sys", "executable_name") ->
+                  runtime_value f loc "sys_executable_name"
+              | Some ("Sys", "interactive") ->
+                  runtime_value f loc "sys_interactive"
+              | Some ("Sys", "os_type") -> gen_string_literal f "Unix"
+              | Some ("Sys", "unix") -> imm_reg f 1L
+              | Some ("Sys", ("win32" | "cygwin" | "development_version")) ->
+                  imm_reg f 0L
+              | Some ("Sys", "max_floatarray_length") ->
+                  imm_reg f 18014398509481983L
+              | Some ("Sys", "ocaml_version") ->
+                  gen_string_literal f "4.14.1"
+              | Some ("Sys", "ocaml_release") ->
+                  alloc_block f 0
+                    [ imm_reg f 4L; imm_reg f 14L; imm_reg f 1L; imm_reg f 0L ]
+              | Some ("Sys",
+                      ("sigabrt"|"sigalrm"|"sigfpe"|"sighup"|"sigill"|"sigint"
+                       |"sigkill"|"sigpipe"|"sigquit"|"sigsegv"|"sigterm"
+                       |"sigusr1"|"sigusr2"|"sigchld"|"sigcont"|"sigstop"
+                       |"sigtstp"|"sigttin"|"sigttou"|"sigvtalrm"|"sigprof"
+                       |"sigbus"|"sigpoll"|"sigsys"|"sigtrap"|"sigurg"
+                       |"sigxcpu"|"sigxfsz" as sg)) ->
+                  (* The abstract negative numbers sys.ml declares,
+                     in order. Handlers refuse by name below, but the
+                     constants themselves are stock's. *)
+                  let names =
+                    [ "sigabrt"; "sigalrm"; "sigfpe"; "sighup"; "sigill";
+                      "sigint"; "sigkill"; "sigpipe"; "sigquit"; "sigsegv";
+                      "sigterm"; "sigusr1"; "sigusr2"; "sigchld"; "sigcont";
+                      "sigstop"; "sigtstp"; "sigttin"; "sigttou"; "sigvtalrm";
+                      "sigprof"; "sigbus"; "sigpoll"; "sigsys"; "sigtrap";
+                      "sigurg"; "sigxcpu"; "sigxfsz" ]
+                  in
+                  let rec idx i = function
+                    | x :: _ when x = sg -> i
+                    | _ :: r -> idx (i + 1) r
+                    | [] -> 0
+                  in
+                  imm_reg f (Int64.of_int (-(idx 1 names)))
               | Some ("Nativeint", "size") -> imm_reg f 64L
               | Some ("Int32", "size") -> imm_reg f 32L
               | Some ("Int64", "size") -> imm_reg f 64L
@@ -2711,6 +2780,9 @@ and gen_apply f env loc fn args =
   | None ->
       let args = List.map Option.get args in
       (match fn.exp_desc with
+       | Texp_ident (path, _, _)
+         when stdlib_module path = Some ("Printf", "sprintf") ->
+           gen_sprintf f env loc args
        | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
            match stdlib_name path, stdlib_module path with
            | Some s, _ -> gen_stdlib f env loc s args
@@ -3104,7 +3176,69 @@ and external_prims : (string * prim_entry) list =
          | [ a; o; n; v ] ->
              let _ = call f "ocaml_array_fill" [ a; untag f o; untag f n; v ] in
              unit_reg f
-         | _ -> assert false)) ]
+         | _ -> assert false));
+    (* The raw fd layer under the OCaml IO runtime, plus the two
+       externals the vendored Filename and Out_channel declare.
+       Ints cross untagged; pairs come back as real OCaml blocks. *)
+    ("ocaml_sa_raw_read", ary 4 (fun f -> function
+         | [ fd; buf; ofs; n ] ->
+             tag_int f (call f "ocaml_raw_read"
+                          [ untag f fd; buf; untag f ofs; untag f n ])
+         | _ -> assert false));
+    ("ocaml_sa_raw_write", ary 4 (fun f -> function
+         | [ fd; buf; ofs; n ] ->
+             tag_int f (call f "ocaml_raw_write"
+                          [ untag f fd; buf; untag f ofs; untag f n ])
+         | _ -> assert false));
+    ("ocaml_sa_raw_close", one (fun f _ _ fd ->
+         tag_int f (call f "ocaml_raw_close" [ untag f fd ])));
+    ("ocaml_sa_raw_open", ary 4 (fun f -> function
+         | [ p; fl; perm; custom ] ->
+             call f "ocaml_raw_open"
+               [ p; untag f fl; untag f perm; untag f custom ]
+         | _ -> assert false));
+    ("ocaml_sa_raw_seek", ary 3 (fun f -> function
+         | [ fd; w; off ] ->
+             call f "ocaml_raw_seek" [ untag f fd; untag f w; untag f off ]
+         | _ -> assert false));
+    ("ocaml_sa_raw_unlink", one (fun f _ _ p ->
+         tag_int f (call f "ocaml_raw_unlink" [ p ])));
+    ("ocaml_sa_raw_rmdir", one (fun f _ _ p ->
+         tag_int f (call f "ocaml_raw_rmdir" [ p ])));
+    ("ocaml_sa_raw_mkdir", two (fun f _ _ p perm ->
+         tag_int f (call f "ocaml_raw_mkdir" [ p; untag f perm ])));
+    ("ocaml_sa_raw_rename", two (fun f _ _ a b ->
+         tag_int f (call f "ocaml_raw_rename" [ a; b ])));
+    ("ocaml_sa_raw_chdir", one (fun f _ _ p ->
+         tag_int f (call f "ocaml_raw_chdir" [ p ])));
+    ("ocaml_sa_raw_exists", one (fun f _ _ p ->
+         tag_int f (call f "ocaml_raw_exists" [ p ])));
+    ("ocaml_sa_raw_readdir", one (fun f _ _ p ->
+         call f "ocaml_raw_readdir" [ p ]));
+    ("ocaml_sa_raw_command", one (fun f _ _ c ->
+         tag_int f (call f "ocaml_raw_command" [ c ])));
+    ("ocaml_sa_raw_argv", one (fun f _ _ _ -> call f "ocaml_raw_argv" []));
+    ("ocaml_sa_raw_getcwd", one (fun f _ _ _ -> call f "ocaml_raw_getcwd" []));
+    ("ocaml_sa_raw_exe", one (fun f _ _ _ -> call f "ocaml_raw_exe" []));
+    ("ocaml_sa_raw_exit", one (fun f _ _ c ->
+         emit f "call @sys_exit(%s)" (untag f c);
+         unit_reg f));
+    ("ocaml_sa_raw_md5", ary 3 (fun f -> function
+         | [ b; ofs; n ] ->
+             call f "ocaml_md5_string" [ b; untag f ofs; untag f n ]
+         | _ -> assert false));
+    ("caml_sys_open", { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "open_desc") rs) });
+    ("caml_sys_close", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "close_desc") rs) });
+    ("caml_ml_set_buffered", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "set_buffered") rs) });
+    ("caml_ml_is_buffered", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "is_buffered") rs) }) ]
 
 and module_prims : ((string * string) * prim_entry) list =
   (* Fun is not vendored: its official source registers a Printexc
@@ -3292,14 +3426,20 @@ and module_prims : ((string * string) * prim_entry) list =
          | _ -> assert false) });
     (("Digest", "output"),
      { prim_arity = 2;
-       prim_gen = (fun f _ _ rs ->
-         match rs with
-         | [ h; d ] ->
-             let n = fresh f in
-             emit f "%s = call @ocaml_str_len(%s)" n d;
-             emit f "call @ocaml_chan_output(%s, %s, 0, %s)" (untag f h) d n;
-             unit_reg f
-         | _ -> assert false) });
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "output_string") rs) });
+    (("Digest", "channel"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "digest_channel") rs) });
+    (("Digest", "file"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "digest_file") rs) });
+    (("Digest", "input"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "digest_input") rs) });
     (("Fun", "const"),
      { prim_arity = 2;
        prim_gen = (fun _ _ _ rs ->
@@ -3320,6 +3460,101 @@ and module_prims : ((string * string) * prim_entry) list =
              emit f "%s = xor %s, 2" r r0;
              r
          | _ -> assert false) }) ]
+
+(* Printf.sprintf for literal formats, enough for the vendored
+   Filename's temp names and ordinary %s/%d/%x work. This is not
+   the Printf section: formats are read here in the frontend, only
+   the conversions below exist, and anything else refuses by name
+   rather than printing something plausible. The format string
+   rides in the Format constructor the type checker built, beside
+   the typed format tree. *)
+and gen_sprintf f env loc args =
+  let fmt, args =
+    match args with
+    | { exp_desc = Texp_construct (_, _, [ _; s ]); _ } :: rest -> (
+        match s.exp_desc with
+        | Texp_constant (Const_string (fmt, _, _)) -> (fmt, rest)
+        | _ -> unsupported loc "Printf.sprintf with a non-literal format")
+    | _ -> unsupported loc "Printf.sprintf with a non-literal format"
+  in
+  let regs = gen_right_to_left gen f env args in
+  let remaining = ref regs in
+  let next () =
+    match !remaining with
+    | r :: rest -> remaining := rest; r
+    | [] -> unsupported loc "Printf.sprintf format %S with too few arguments" fmt
+  in
+  let cat a b =
+    let r = fresh f in
+    emit f "%s = call @ocaml_str_cat(%s, %s)" r a b;
+    r
+  in
+  let n = String.length fmt in
+  let rec go i acc lit =
+    let flush acc lit =
+      if lit = "" then acc else cat acc (gen_string_literal f lit)
+    in
+    if i >= n then flush acc lit
+    else if fmt.[i] <> '%' then go (i + 1) acc (lit ^ String.make 1 fmt.[i])
+    else if i + 1 < n && fmt.[i + 1] = '%' then go (i + 2) acc (lit ^ "%")
+    else begin
+      (* One conversion: flags, width, precision, then the letter.
+         Integer shapes go to caml_format_int whole, because it
+         already knows width, precision and bases exactly. *)
+      let j = ref (i + 1) in
+      while !j < n && String.contains "-+ 0#" fmt.[!j] do incr j done;
+      while !j < n && fmt.[!j] >= '0' && fmt.[!j] <= '9' do incr j done;
+      if !j < n && fmt.[!j] = '.' then begin
+        incr j;
+        while !j < n && fmt.[!j] >= '0' && fmt.[!j] <= '9' do incr j done
+      end;
+      if !j >= n then unsupported loc "Printf.sprintf format %S ends mid-conversion" fmt;
+      let spec = String.sub fmt i (!j - i + 1) in
+      let acc = flush acc lit in
+      let piece =
+        match fmt.[!j] with
+        | 's' when spec = "%s" -> next ()
+        | 'c' when spec = "%c" ->
+            let r = fresh f in
+            emit f "%s = call @ocaml_bytes_alloc(1)" r;
+            let c = untag f (next ()) in
+            emit f "store %s+0, %s as u8" r c;
+            r
+        | 'B' when spec = "%B" ->
+            let x = next () in
+            let r = fresh f in
+            let lt = fresh_label f "FMTB" in
+            let le = fresh_label f "FMTB2" in
+            let lj = fresh_label f "FMTBJ" in
+            emit f "br %s -> %s, %s" (untag f x) lt le;
+            label f lt;
+            emit f "%s = add %s, 0" r (gen_string_literal f "true");
+            emit f "jmp %s" lj;
+            label f le;
+            emit f "%s = add %s, 0" r (gen_string_literal f "false");
+            label f lj;
+            r
+        | 'd' | 'i' | 'x' | 'X' | 'o' | 'u' ->
+            let spec =
+              if fmt.[!j] = 'i' then String.sub spec 0 (String.length spec - 1) ^ "d"
+              else spec
+            in
+            let r = fresh f in
+            emit f "%s = call @ocaml_format_int(%s, %s)" r
+              (gen_string_literal f spec) (untag f (next ()));
+            r
+        | c ->
+            unsupported loc
+              "Printf.sprintf conversion %%%c in %S (the Printf section                does formats properly; literal %%s, %%c, %%B and the                integer family work now)"
+              c fmt
+      in
+      go (!j + 1) (cat acc piece) ""
+    end
+  in
+  let r = go 0 (gen_string_literal f "") "" in
+  if !remaining <> [] then
+    unsupported loc "Printf.sprintf format %S with too many arguments" fmt;
+  r
 
 and gen_stdlib f env loc name args =
   (* Two operands, right one first, as 4.14.1 does it. *)
@@ -3642,43 +3877,41 @@ and gen_stdlib f env loc name args =
           let n = tag_int f (trunc63 f n) in
           emit f "store %s+0, %s as i64" p n;
           unit_reg f)
-  | ("input" | "output") -> (
-      match args with
-      | [ ic; buf; ofs; n ] ->
-          let rs = gen_right_to_left gen f env [ ic; buf; ofs; n ] in
-          (match rs with
-           | [ h; b; o; len ] ->
-               let o = untag f o and len = untag f len in
-               let total = fresh f in
-               emit f "%s = call @ocaml_str_len(%s)" total b;
-               let bad = fresh f in
-               emit f "%s = call @ocaml_check_range(%s, %s, %s)" bad total o len;
-               raise_if f (test_eq f bad 1L) (fun () -> raise_invalid f name);
-               if name = "input" then begin
-                 let r = fresh f in
-                 emit f "%s = call @ocaml_chan_input(%s, %s, %s, %s)" r
-                   (untag f h) b o len;
-                 tag_int f r
-               end else begin
-                 emit f "call @ocaml_chan_output(%s, %s, %s, %s)"
-                   (untag f h) b o len;
-                 unit_reg f
-               end
-           | _ -> assert false)
-      | _ -> unsupported loc "%s with %d arguments" name (List.length args))
-  | "output_string" -> (
-      match args with
-      | [ oc; str ] ->
-          let rs = gen_right_to_left gen f env [ oc; str ] in
-          (match rs with
-           | [ h; b ] ->
-               let n = fresh f in
-               emit f "%s = call @ocaml_str_len(%s)" n b;
-               emit f "call @ocaml_chan_output(%s, %s, 0, %s)" (untag f h) b n;
-               unit_reg f
-           | _ -> assert false)
-      | _ -> unsupported loc "output_string")
-  | "flush" -> one (fun a -> let _ = gen f env a in unit_reg f)
+  (* Channels, standard streams, exit and the string parsers all
+     live in the OCaml runtime unit; the names line up on purpose,
+     so this stays a table rather than a second implementation.
+     Arguments evaluate right to left, as everywhere. *)
+  | ("input" | "output" | "really_input" | "unsafe_really_input"
+     | "output_substring" | "output_string" | "output_bytes"
+     | "output_char" | "output_byte" | "output_binary_int"
+     | "input_char" | "input_byte" | "input_line" | "input_binary_int"
+     | "really_input_string" | "open_in" | "open_in_bin" | "open_in_gen"
+     | "open_out" | "open_out_bin" | "open_out_gen" | "close_in"
+     | "close_out" | "close_in_noerr" | "close_out_noerr" | "flush"
+     | "flush_all" | "seek_in" | "seek_out" | "pos_in" | "pos_out"
+     | "in_channel_length" | "out_channel_length" | "set_binary_mode_in"
+     | "set_binary_mode_out" | "print_char" | "print_string"
+     | "print_bytes" | "print_int" | "print_float" | "print_endline"
+     | "print_newline" | "prerr_char" | "prerr_string" | "prerr_bytes"
+     | "prerr_int" | "prerr_float" | "prerr_endline" | "prerr_newline"
+     | "read_line" | "read_int" | "read_int_opt" | "int_of_string"
+     | "int_of_string_opt" | "bool_of_string" | "bool_of_string_opt"
+     | "exit" | "at_exit" | "do_at_exit") ->
+      let runtime_name =
+        match name with
+        | "set_binary_mode_in" | "set_binary_mode_out" -> "set_binary_mode"
+        | n -> n
+      in
+      apply_regs f (runtime_value f loc runtime_name)
+        (gen_right_to_left gen f env args)
+  | ("input_value" | "output_value") ->
+      unsupported loc
+        "Stdlib.%s (Marshal is its own section; the channel under it is real)"
+        name
+  | ("read_float" | "read_float_opt") ->
+      unsupported loc
+        "Stdlib.%s (correctly rounded decimal parsing is still owed)"
+        name
   | "string_of_bool" ->
       one (fun a ->
           let x = untag f (gen f env a) in
@@ -3695,35 +3928,11 @@ and gen_stdlib f env loc name args =
           emit f "jmp %s" lj;
           label f lj;
           r)
-  | "print_int" ->
-      one (fun a ->
-          let x = untag f (gen f env a) in
-          emit f "call @ocaml_print_i64(%s)" x;
-          unit_reg f)
   | "string_of_int" ->
       one (fun a ->
           let r = fresh f in
           emit f "%s = call @ocaml_i64_to_string(%s)" r (untag f (gen f env a));
           r)
-  | "print_char" ->
-      one (fun a ->
-          let x = untag f (gen f env a) in
-          emit f "call @ocaml_print_char(%s)" x;
-          unit_reg f)
-  | "print_string" | "print_endline" ->
-      one (fun a ->
-          let x = gen f env a in
-          emit f "call @ocaml_print_str(%s)" x;
-          if name = "print_endline" then begin
-            let c = add_const "\n" in
-            emit f "call @sa_print_bytes(&%s, 1)" c
-          end;
-          unit_reg f)
-  | "print_newline" ->
-      one (fun _ ->
-          let c = add_const "\n" in
-          emit f "call @sa_print_bytes(&%s, 1)" c;
-          unit_reg f)
   | "^" ->
       let _, x, y = two () in
       let r = fresh f in
@@ -3800,13 +4009,6 @@ and gen_stdlib f env loc name args =
           emit f "%s = call @ocaml_string_of_float_bits(%s)" r
             (unbox_float f (gen f env a));
           r)
-  | "print_float" ->
-      one (fun a ->
-          let r = fresh f in
-          emit f "%s = call @ocaml_string_of_float_bits(%s)" r
-            (unbox_float f (gen f env a));
-          emit f "call @ocaml_print_str(%s)" r;
-          unit_reg f)
   | "classify_float" ->
       one (fun a ->
           let r = fresh f in
@@ -4162,6 +4364,49 @@ and gen_stdlib_module f env loc m name args =
            check_exn f;
            r
        | _ -> assert false)
+  (* Sys over the runtime unit, LargeFile as the int64 spelling of
+     the same channel positions. Signal handlers refuse by name:
+     the backend has no sigaction exit at all, which went to bear,
+     and a silent stub would be worse than the refusal. *)
+  | ("Sys", ("file_exists" | "is_directory" | "remove" | "rename"
+             | "mkdir" | "rmdir" | "chdir" | "getcwd" | "readdir"
+             | "command" | "enable_runtime_warnings"
+             | "runtime_warnings_enabled")) ->
+      apply_regs f (runtime_value f loc ("sys_" ^ name)) (regs ())
+  | ("Sys", "time") ->
+      arity 1;
+      let _ = regs () in
+      let ns = call "sa_time_cpu_ns" [] in
+      let x = fresh f in
+      emit f "%s = sitofp %s" x ns;
+      let r = fresh f in
+      emit f "%s = fdiv %s, %s" r x (float_bits_reg f 1e9);
+      box_float f r
+  | ("Sys", "runtime_variant") ->
+      arity 1; let _ = regs () in gen_string_literal f ""
+  | ("Sys", "runtime_parameters") ->
+      arity 1; let _ = regs () in
+      gen_string_literal f
+        "a=2,b=0,H=0,i=15,l=0,o=120,O=500,p=0,s=262144,t=0,v=0,w=1,W=0"
+  | ("Sys", "opaque_identity") ->
+      arity 1; (match regs () with [ x ] -> x | _ -> assert false)
+  | ("Sys", ("signal" | "set_signal" | "catch_break")) ->
+      unsupported loc
+        "Stdlib.Sys.%s (the backend has no signal handler exit yet; \
+         the gap is with bear, and the constants themselves work)"
+        name
+  | ("LargeFile", ("seek_in" | "seek_out")) ->
+      arity 2;
+      (match regs () with
+       | [ c; p ] ->
+           apply_regs f (runtime_value f loc name)
+             [ c; tag_int f (trunc63 f (unbox_sized f p)) ]
+       | _ -> assert false)
+  | ("LargeFile", ("pos_in" | "pos_out" | "in_channel_length"
+                   | "out_channel_length")) ->
+      arity 1;
+      box_sized f 64
+        (untag f (apply_regs f (runtime_value f loc name) (regs ())))
   | _ ->
       unsupported loc
         "Stdlib.%s.%s (not vendored and no row in the primitive table; \
@@ -5014,6 +5259,29 @@ let runtime = {|
 @extern sa_md5(&data: ptr, len: u64, &out: ptr) -> i64
 @extern sa_crypto_random_bytes(&buf: ptr, len: u64) -> i64
 @extern sa_time_unix_ns() -> i64
+@extern sa_time_cpu_ns() -> i64
+@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
+@extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
+@extern sa_fd_close(fd: i32) -> i64
+@extern sa_last_errno() -> i64
+@extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u32, create_mode: u32, custom_flags: u32, &out_handle: ptr) -> i64
+@extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, &out_pos: ptr) -> i64
+@extern sa_std_fs_exists(&path: ptr, path_len: u64) -> i64
+@extern sa_std_fs_remove(&path: ptr, path_len: u64) -> i64
+@extern sa_std_fs_read_dir_entries(&path: ptr, path_len: u64, max_entries: u64, &out_handle: ptr) -> i64
+@extern sa_fs_dir_entries_len(entries: u64) -> i64
+@extern sa_fs_dir_entries_entry(entries: u64, index: u64, &out_name_ptr: ptr, &out_name_len: ptr, &out_kind: ptr) -> i64
+@extern sa_fs_rename(&from_path: ptr, from_len: u64, &to_path: ptr, to_len: u64) -> i64
+@extern sa_fs_create_dir_mode(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_remove_dir(&path: ptr, path_len: u64) -> i64
+@extern sa_env_current_dir() -> i64
+@extern sa_env_current_exe() -> i64
+@extern sa_env_set_current_dir(&path: ptr, plen: u64) -> i64
+@extern sa_std_process_spawn(&argv: ptr, argv_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_process_wait_raw(handle: u64, &out_raw: ptr) -> i64
+@extern sys_argc() -> i64
+@extern sys_argv(i: i64) -> i64
+@extern sys_exit(code: i32) -> void
 @extern sa_std_process_id() -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
@@ -5044,39 +5312,9 @@ let runtime = {|
 @const OCAML_QUOTE = utf8:"\""
 @const OCAML_UNDER = utf8:"_"
 @const OCAML_NL = utf8:"\n"
-
-@ocaml_print_char(c: i64) -> void:
-L_ENTRY:
-    buf = stack_alloc 8
-    store buf+0, c as u8
-    call @sa_print_bytes(&buf, 1)
-    !buf
-    return
-
-@ocaml_print_i64(n: i64) -> void:
-L_ENTRY:
-    neg = slt n, 0
-    br neg -> L_NEG, L_POS
-L_NEG:
-    call @sa_print_bytes(&OCAML_MINUS, 1)
-    m = sub 0, n
-    call @ocaml_print_i64(m)
-    return
-L_POS:
-    big = sge n, 10
-    br big -> L_REC, L_DIG
-L_REC:
-    q = sdiv n, 10
-    call @ocaml_print_i64(q)
-    jmp L_DIG
-L_DIG:
-    r = srem n, 10
-    c = add r, 48
-    buf = stack_alloc 8
-    store buf+0, c as u8
-    call @sa_print_bytes(&buf, 1)
-    !buf
-    return
+@const OCAML_SH = utf8:"sh"
+@const OCAML_SH_C = utf8:"-c"
+@const OCAML_SH_DASH = utf8:"--"
 
 // The one allocation entry for every OCaml heap block. arena_alloc
 // transfers ownership to the arena at birth, which is exactly the
@@ -5361,40 +5599,336 @@ L_B:
 L_E:
     return r
 
-// Channels, minimal shape until the IO section: a channel word is
-// the sa_io handle (1 stdin, 2 stdout, 3 stderr). Writing maps onto
-// sa_io_write_all and is real. Reading maps onto sa_io_read, which a
-// probe showed uses recv and answers an error for pipes and files,
-// so input from a redirected stdin reads as end of file here; bear's
-// sa_fd_read (b9823e2, new backend) is the fix, and the IO section
-// cuts over to it when the backend switches.
-@ocaml_chan_input(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
+// Channels and Sys, the raw layer. Every OCaml decision -- the
+// 65536-byte buffer, flush timing, End_of_file, Sys_error text --
+// lives in the OCaml runtime unit the compiler builds first; what
+// sits here is only what has to touch sa_std's shapes: descriptor
+// strings, out slots, argv pairs, directory records. The exits
+// were probed before they were trusted (komodo-evidence/io-sys-
+// 2026-12-17), and the traps matter: sa_fs_file_read throws its
+// byte count away, so channels read through sa_fd_read; the fs
+// family eats bare fds as happily as handles, so a channel stores
+// one bare fd; compressed status codes lose the errno, so every
+// wrapper here reads sa_last_errno the moment a call fails and
+// hands the real number up.
+@ocaml_raw_tag(n: i64) -> i64:
 L_ENTRY:
-    d = add buf, ofs
-    out = stack_alloc 8
-    store out+0, 0 as i64
-    st = call @sa_io_read(h, &d, n, &out)
-    bad = ne st, 0
-    br bad -> L_ZERO, L_OK
-L_ZERO:
-    !out
-    return 0
-L_OK:
-    r = load out+0 as i64
-    !out
+    a = mul n, 2
+    r = add a, 1
     return r
 
-@ocaml_chan_output(h: i64, buf: i64, ofs: i64, n: i64) -> void:
+@ocaml_raw_pair(a: i64, b: i64) -> i64:
+L_ENTRY:
+    p = call @ocaml_alloc(2, 0)
+    store p+0, a as i64
+    t = call @ocaml_raw_tag(b)
+    store p+8, t as i64
+    return p
+
+@ocaml_raw_read(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     d = add buf, ofs
-    st = call @sa_io_write_all(h, &d, n)
-    return
+    r = call @sa_fd_read(fd, &d, n)
+    bad = slt r, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    r2 = sub 0, e
+    return r2
+L_OK:
+    return r
 
-@ocaml_print_str(s: i64) -> void:
+@ocaml_raw_write(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
-    n = call @ocaml_str_len(s)
-    call @sa_print_bytes(&s, n)
-    return
+    d = add buf, ofs
+    r = call @sa_fd_write(fd, &d, n)
+    bad = slt r, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    r2 = sub 0, e
+    return r2
+L_OK:
+    return r
+
+@ocaml_raw_close(fd: i64) -> i64:
+L_ENTRY:
+    r = call @sa_fd_close(fd)
+    bad = slt r, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    r2 = sub 0, e
+    return r2
+L_OK:
+    return 0
+
+// The one open worth using. sa_fs_file_open folds handle and error
+// into one word and cannot spell excl or cloexec; open_options
+// takes real mode bits and Linux custom flags, answers a status,
+// and leaves the raw errno behind.
+@ocaml_raw_open(path: i64, flags: i64, perm: i64, custom: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_std_fs_open_options(&path, n, flags, perm, custom, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    t = call @ocaml_raw_tag(-1)
+    p = call @ocaml_raw_pair(t, e)
+    !out
+    return p
+L_OK:
+    h = load out+0 as i64
+    fd = sub h, 1000000
+    t = call @ocaml_raw_tag(fd)
+    p = call @ocaml_raw_pair(t, 0)
+    !out
+    return p
+
+// A failed seek answers position -1 with the errno, because stock
+// compares the answer against the target and seeking to -1 fakes
+// success that way. The OCaml side keeps the same comparison.
+@ocaml_raw_seek(fd: i64, whence: i64, off: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_std_fs_file_seek(fd, whence, off, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    t = call @ocaml_raw_tag(-1)
+    p = call @ocaml_raw_pair(t, e)
+    !out
+    return p
+L_OK:
+    pos = load out+0 as i64
+    t = call @ocaml_raw_tag(pos)
+    p = call @ocaml_raw_pair(t, 0)
+    !out
+    return p
+
+@ocaml_raw_unlink(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_std_fs_remove(&path, n)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_raw_rmdir(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_remove_dir(&path, n)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_raw_mkdir(path: i64, perm: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_create_dir_mode(&path, n, perm)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_raw_rename(src: i64, dst: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(src)
+    m = call @ocaml_str_len(dst)
+    st = call @sa_fs_rename(&src, n, &dst, m)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_raw_chdir(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_env_set_current_dir(&path, n)
+    return st
+
+@ocaml_raw_exists(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_std_fs_exists(&path, n)
+    return st
+
+// A sa_std string descriptor -- length at +0, bytes at +16 --
+// copied into a real tag-252 block. Null becomes the empty string,
+// which the OCaml side reads as failure where empty is impossible.
+@ocaml_raw_desc(d: i64) -> i64:
+L_ENTRY:
+    missing = eq d, 0
+    br missing -> L_NO, L_OK
+L_NO:
+    s = call @ocaml_bytes_alloc(0)
+    return s
+L_OK:
+    len = load d+0 as i64
+    s2 = call @ocaml_bytes_alloc(len)
+    src = add d, 16
+    call @ocaml_copy_bytes(s2, 0, src, 0, len)
+    return s2
+
+@ocaml_raw_getcwd() -> i64:
+L_ENTRY:
+    d = call @sa_env_current_dir()
+    s = call @ocaml_raw_desc(d)
+    return s
+
+@ocaml_raw_exe() -> i64:
+L_ENTRY:
+    d = call @sa_env_current_exe()
+    s = call @ocaml_raw_desc(d)
+    return s
+
+@ocaml_raw_cstr(p: i64) -> i64:
+L_ENTRY:
+    n = 0
+L_C:
+    q = add p, n
+    b = load q+0 as u8
+    more = ne b, 0
+    br more -> L_B, L_E
+L_B:
+    n = add n, 1
+    jmp L_C
+L_E:
+    s = call @ocaml_bytes_alloc(n)
+    call @ocaml_copy_bytes(s, 0, p, 0, n)
+    return s
+
+// sys_argc and sys_argv are the bare startup arguments. The JSON
+// family swallows empty arguments whole, probed, so Sys.argv is
+// built here one C string at a time.
+@ocaml_raw_argv() -> i64:
+L_ENTRY:
+    n = call @sys_argc()
+    neg = slt n, 0
+    br neg -> L_ZERO, L_OK
+L_ZERO:
+    n = 0
+L_OK:
+    a = call @ocaml_alloc(n, 0)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    p = call @sys_argv(i)
+    s = call @ocaml_raw_cstr(p)
+    off = mul i, 8
+    q = add a, off
+    store q+0, s as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return a
+
+// getdents64 underneath, dot and dotdot already skipped, order the
+// directory's own. max is a hard cap that truncates silently, so
+// it gets a number no real directory reaches. Names carry no NUL,
+// which is why every one is copied by length.
+@ocaml_raw_readdir(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_std_fs_read_dir_entries(&path, n, 1000000, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    a0 = call @ocaml_alloc(0, 0)
+    p0 = call @ocaml_raw_pair(a0, e)
+    !out
+    return p0
+L_OK:
+    h = load out+0 as i64
+    count = call @sa_fs_dir_entries_len(h)
+    a = call @ocaml_alloc(count, 0)
+    slot = stack_alloc 24
+    i = 0
+L_C:
+    more = slt i, count
+    br more -> L_B, L_E
+L_B:
+    p1 = add slot, 0
+    p2 = add slot, 8
+    p3 = add slot, 16
+    st2 = call @sa_fs_dir_entries_entry(h, i, &p1, &p2, &p3)
+    name = load slot+0 as i64
+    len = load slot+8 as i64
+    s = call @ocaml_bytes_alloc(len)
+    call @ocaml_copy_bytes(s, 0, name, 0, len)
+    off = mul i, 8
+    q = add a, off
+    store q+0, s as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    p = call @ocaml_raw_pair(a, 0)
+    !slot
+    !out
+    return p
+
+// Sys.command through spawn plus wait_raw, the only process route
+// that does not deadlock: run and exec_capture pipe the child and
+// then wait without draining, probed with 200000 bytes. The argv
+// vector is (ptr, len) pairs; stdio is inherited whole. wait_raw
+// matters because the decoded code cannot tell exit 143 from death
+// by TERM, and stock answers 255 for every signal.
+@ocaml_raw_command(cmd: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(cmd)
+    av = stack_alloc 64
+    store av+0, &OCAML_SH as i64
+    store av+8, 2 as i64
+    store av+16, &OCAML_SH_C as i64
+    store av+24, 2 as i64
+    store av+32, &OCAML_SH_DASH as i64
+    store av+40, 2 as i64
+    store av+48, cmd as i64
+    store av+56, n as i64
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    st = call @sa_std_process_spawn(&av, 4, &out)
+    bad = ne st, 0
+    br bad -> L_FAIL, L_OK
+L_FAIL:
+    !out
+    !av
+    return 32512
+L_OK:
+    h = load out+0 as i64
+    slot = add out, 8
+    st2 = call @sa_std_process_wait_raw(h, &slot)
+    raw = load out+8 as i32
+    !out
+    !av
+    return raw
+
 
 // Lexicographic over unsigned bytes, then length, which is what
 // caml_compare does for tag 252. A string is never compared field by
@@ -7036,8 +7570,7 @@ L_DIGITS:
     zero_val = eq mag, 0
     br zero_val -> L_ZCHK, L_DLOOP
 L_ZCHK:
-    t = eq prec, 0
-    br t -> L_ASSEMBLE, L_DLOOP
+    jmp L_DLOOP
 L_DLOOP:
     di = sub di, 1
     q = udiv mag, base
@@ -7082,8 +7615,9 @@ L_SL4:
     sign_len = 1
 L_PFXLEN:
     pfx_len = 0
-    t = and fhash, signed
-    br t -> L_BODYLEN, L_PFX2
+    br zero_val -> L_BODYLEN, L_PFX1
+L_PFX1:
+    br fhash -> L_PFX2, L_BODYLEN
 L_PFX2:
     t = eq base, 16
     br t -> L_PFX3, L_PFX4
@@ -7772,9 +8306,25 @@ L_DONE:
 // expands it. Script mode prints a different shape; a compiled
 // program should match a compiled program, so the stderr corpus
 // takes ocamlc as its referee.
+// Stock prints the fatal error through C strings, so a NUL in the
+// message truncates it there even though the exception value itself
+// kept the whole string.
 @ocaml_eprint_str(s: i64) -> void:
 L_ENTRY:
-    n = call @ocaml_str_len(s)
+    total = call @ocaml_str_len(s)
+    n = 0
+L_C:
+    more = slt n, total
+    br more -> L_CHK, L_E
+L_CHK:
+    p = add s, n
+    b = load p+0 as u8
+    nz = ne b, 0
+    br nz -> L_B, L_E
+L_B:
+    n = add n, 1
+    jmp L_C
+L_E:
     st = call @sa_io_write_all(3, &s, n)
     return
 
@@ -8527,8 +9077,27 @@ let compile ~source_name units =
       done;
       unit_modules := (unit_name, !m) :: !unit_modules)
     units;
+  (* Normal exit runs the at_exit chain, which ends in flush_all,
+     so unclosed files and buffered stdout land. An uncaught
+     exception runs it too, before the diagnostic, probed: the
+     Fatal error line comes straight after the flushed stderr, and
+     handlers that had not run when one of them raised still run on
+     this second pass. The cleanup swallows its own exceptions so
+     the original one is the one reported. *)
+  let _ =
+    apply_regs f (runtime_value f Location.none "do_at_exit") [ unit_reg f ]
+  in
   emit f "return 0";
   label f "L_UNCAUGHT";
+  let saved_exn = fresh f in
+  emit f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
+  emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
+  f.handler <- None;
+  let _ =
+    apply_regs f (runtime_value f Location.none "uncaught_cleanup")
+      [ unit_reg f ]
+  in
+  emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
   emit f "call @ocaml_uncaught(%s)" bounce;
   emit f "return 2";
   let bodies = Buffer.create 4096 in
@@ -8689,14 +9258,778 @@ let capitalize base =
    path, because code generation needs the Typedtree, which a .cmi
    does not carry. Writing our own .cmi writer would be a second
    implementation of a format we gain nothing by owning yet. *)
-let typecheck ~includes ~unit input =
+let io_runtime_source = {runtime|(* The IO and Sys runtime, written in OCaml and compiled by ocaml-sa
+   itself as the first unit of every program. The layer below is a
+   handful of raw fd primitives mapped onto sa_std (sa_fd_read and
+   friends, probed before use); everything with OCaml semantics in
+   it -- the 65536-byte channel buffer, flush timing, End_of_file,
+   Sys_error messages, at_exit -- lives here, where it can be read
+   and checked against stock 4.14.1 probes instead of hiding in SA.
+
+   The unit may only use core Stdlib and its own externals. Pulling
+   in String or List would vendor half the library into every
+   program that prints a line, so loops are written out. *)
+
+external bytes_create : int -> bytes = "caml_create_bytes"
+external bytes_length : bytes -> int = "%bytes_length"
+external bytes_unsafe_get : bytes -> int -> char = "%bytes_unsafe_get"
+external bytes_unsafe_set : bytes -> int -> char -> unit = "%bytes_unsafe_set"
+external bytes_blit : bytes -> int -> bytes -> int -> int -> unit = "caml_blit_bytes"
+external string_blit : string -> int -> bytes -> int -> int -> unit = "caml_blit_string"
+external bytes_to_string : bytes -> string = "%bytes_to_string"
+external bytes_of_string : string -> bytes = "%bytes_of_string"
+external string_length : string -> int = "%string_length"
+external string_unsafe_get : string -> int -> char = "%string_unsafe_get"
+
+external chr : int -> char = "%identity"
+external code : char -> int = "%identity"
+
+external raw_read : int -> bytes -> int -> int -> int = "ocaml_sa_raw_read"
+external raw_write : int -> bytes -> int -> int -> int = "ocaml_sa_raw_write"
+external raw_close : int -> int = "ocaml_sa_raw_close"
+external raw_open : string -> int -> int -> int -> int * int = "ocaml_sa_raw_open"
+external raw_seek : int -> int -> int -> int * int = "ocaml_sa_raw_seek"
+external raw_unlink : string -> int = "ocaml_sa_raw_unlink"
+external raw_rmdir : string -> int = "ocaml_sa_raw_rmdir"
+external raw_mkdir : string -> int -> int = "ocaml_sa_raw_mkdir"
+external raw_rename : string -> string -> int = "ocaml_sa_raw_rename"
+external raw_chdir : string -> int = "ocaml_sa_raw_chdir"
+external raw_exists : string -> int = "ocaml_sa_raw_exists"
+external raw_readdir : string -> string array * int = "ocaml_sa_raw_readdir"
+external raw_command : string -> int = "ocaml_sa_raw_command"
+external raw_argv : unit -> string array = "ocaml_sa_raw_argv"
+external raw_getcwd : unit -> string = "ocaml_sa_raw_getcwd"
+external raw_exe : unit -> string = "ocaml_sa_raw_exe"
+external raw_exit : int -> 'a = "ocaml_sa_raw_exit"
+external raw_md5 : bytes -> int -> int -> string = "ocaml_sa_raw_md5"
+
+(* glibc strerror in the C locale, which is what stock prints
+   because the OCaml runtime never calls setlocale. Only the errnos
+   the Sys and channel surface can produce are spelled out; the rest
+   keep glibc's own unknown shape. *)
+let strerror = function
+  | 1 -> "Operation not permitted"
+  | 2 -> "No such file or directory"
+  | 3 -> "No such process"
+  | 4 -> "Interrupted system call"
+  | 5 -> "Input/output error"
+  | 6 -> "No such device or address"
+  | 7 -> "Argument list too long"
+  | 8 -> "Exec format error"
+  | 9 -> "Bad file descriptor"
+  | 11 -> "Resource temporarily unavailable"
+  | 12 -> "Cannot allocate memory"
+  | 13 -> "Permission denied"
+  | 14 -> "Bad address"
+  | 16 -> "Device or resource busy"
+  | 17 -> "File exists"
+  | 18 -> "Invalid cross-device link"
+  | 19 -> "No such device"
+  | 20 -> "Not a directory"
+  | 21 -> "Is a directory"
+  | 22 -> "Invalid argument"
+  | 23 -> "Too many open files in system"
+  | 24 -> "Too many open files"
+  | 26 -> "Text file busy"
+  | 27 -> "File too large"
+  | 28 -> "No space left on device"
+  | 29 -> "Illegal seek"
+  | 30 -> "Read-only file system"
+  | 31 -> "Too many links"
+  | 32 -> "Broken pipe"
+  | 36 -> "File name too long"
+  | 39 -> "Directory not empty"
+  | 40 -> "Too many levels of symbolic links"
+  | 122 -> "Disk quota exceeded"
+  | n -> "Unknown error " ^ string_of_int n
+
+let sys_error errno = raise (Sys_error (strerror errno))
+let sys_error_path path errno =
+  raise (Sys_error (path ^ ": " ^ strerror errno))
+
+let has_nul s =
+  let n = string_length s in
+  let rec go i = i < n && (string_unsafe_get s i = '\000' || go (i + 1)) in
+  go 0
+
+(* Stock rejects a path containing NUL before the syscall and
+   synthesizes ENOENT, but the message carries the whole string,
+   probed: open_in "ab\000cd" says "ab\000cd: No such file or
+   directory" even when ab exists. sa_std would silently truncate
+   at the NUL, so the check has to live here. A path at or past
+   PATH_MAX is ENAMETOOLONG for the same reason: the backend's own
+   path buffer is 4095 bytes and its refusal writes no errno. *)
+let check_path path =
+  if has_nul path then sys_error_path path 2;
+  if string_length path >= 4096 then sys_error_path path 36
+
+(* ---------- channels ----------
+
+   One record serves both directions, as in stock's struct channel.
+   The buffer is always 65536 bytes, stdout and stderr included:
+   stock buffers everything fully, tty or not, and the interactive
+   feel comes only from print_endline flushing. [base] is the file
+   position of buf.(0), taken from lseek CUR at open time, which
+   fails on a pipe and leaves -1 there -- so pos_out on a pipe
+   counts from -1, exactly as probed. Input keeps [curr] and [max]
+   for the live window; output uses [curr] as the fill level. *)
+
+type chan = {
+  mutable fd : int;
+  buf : bytes;
+  mutable base : int;
+  mutable curr : int;
+  mutable max : int;
+  mutable buffered : bool;
+}
+
+let buffer_size = 65536
+let out_channels : chan list ref = ref []
+
+let make_chan fd =
+  let pos, _ = raw_seek fd 1 0 in
+  { fd; buf = bytes_create buffer_size; base = pos; curr = 0; max = 0;
+    buffered = true }
+
+let stdin = make_chan 0
+let stdout = make_chan 1
+let stderr = make_chan 2
+let () = out_channels := [ stderr; stdout ]
+
+(* A single read or write, retrying EINTR and turning EAGAIN into
+   Sys_blocked_io, which is what stock does for a nonblocking fd
+   with nothing ready. Other errnos come back negative so the
+   caller decides the message shape. *)
+let rec read_once fd buf ofs n =
+  let r = raw_read fd buf ofs n in
+  if r = -4 then read_once fd buf ofs n
+  else if r = -11 then raise Sys_blocked_io
+  else r
+
+let rec write_once fd buf ofs n =
+  let r = raw_write fd buf ofs n in
+  if r = -4 then write_once fd buf ofs n
+  else if r = -11 then raise Sys_blocked_io
+  else r
+
+(* Flush keeps whatever the kernel refused. On /dev/full the data
+   stays in the buffer, pos_out does not move, and flushing again
+   raises again; a partial write shifts the remainder to the front
+   before the error goes up. *)
+let flush oc =
+  if oc.fd < 0 || oc.curr = 0 then ()
+  else begin
+    let rec go k =
+      if k >= oc.curr then k
+      else begin
+        let r = write_once oc.fd oc.buf k (oc.curr - k) in
+        if r < 0 then begin
+          if k > 0 then begin
+            bytes_blit oc.buf k oc.buf 0 (oc.curr - k);
+            oc.base <- oc.base + k;
+            oc.curr <- oc.curr - k
+          end;
+          sys_error (-r)
+        end else go (k + r)
+      end
+    in
+    let _ = go 0 in
+    oc.base <- oc.base + oc.curr;
+    oc.curr <- 0
+  end
+
+let write_all oc buf ofs n =
+  let rec go k =
+    if k < n then begin
+      let r = write_once oc.fd buf (ofs + k) (n - k) in
+      if r < 0 then sys_error (-r) else go (k + r)
+    end
+  in
+  go 0
+
+(* putblock, in stock's shape: copy through the buffer in pieces and
+   flush the moment a piece fills it, so writing exactly 65536
+   bytes lands all of them on disk while 65535 lands none. A large
+   string never bypasses the buffer. Unbuffered channels write
+   straight through instead. *)
+let putblock oc buf ofs n =
+  if n = 0 then ()
+  else if oc.fd < 0 then sys_error 9
+  else if not oc.buffered then begin
+    write_all oc buf ofs n;
+    oc.base <- oc.base + n
+  end else begin
+    let rec go k =
+      if k < n then begin
+        let room = buffer_size - oc.curr in
+        let m = if room < n - k then room else n - k in
+        bytes_blit buf (ofs + k) oc.buf oc.curr m;
+        oc.curr <- oc.curr + m;
+        if oc.curr >= buffer_size then flush oc;
+        go (k + m)
+      end
+    in
+    go 0
+  end
+
+(* output_char differs from putblock at the boundary, probed: a
+   buffer that is exactly full stays put, and the next character is
+   what pushes the 65536 out. *)
+let output_char oc c =
+  if oc.fd < 0 then sys_error 9
+  else if not oc.buffered then begin
+    let b = bytes_create 1 in
+    bytes_unsafe_set b 0 c;
+    write_all oc b 0 1;
+    oc.base <- oc.base + 1
+  end else begin
+    if oc.curr >= buffer_size then flush oc;
+    bytes_unsafe_set oc.buf oc.curr c;
+    oc.curr <- oc.curr + 1
+  end
+
+let output_byte oc n = output_char oc (chr (n land 255))
+
+let output_string oc s =
+  putblock oc (bytes_of_string s) 0 (string_length s)
+
+let output_bytes oc s = putblock oc s 0 (bytes_length s)
+
+let output oc s ofs len =
+  if ofs < 0 || len < 0 || ofs > bytes_length s - len
+  then invalid_arg "output"
+  else putblock oc s ofs len
+
+let output_substring oc s ofs len =
+  if ofs < 0 || len < 0 || ofs > string_length s - len
+  then invalid_arg "output_substring"
+  else putblock oc (bytes_of_string s) ofs len
+
+(* Four bytes big-endian, modulo 2^32, one output_char at a time:
+   stock does not flush first when fewer than four bytes remain, so
+   with three bytes of room the fourth byte is what pushes the whole
+   65536 out. *)
+let output_binary_int oc n =
+  output_char oc (chr ((n lsr 24) land 255));
+  output_char oc (chr ((n lsr 16) land 255));
+  output_char oc (chr ((n lsr 8) land 255));
+  output_char oc (chr (n land 255))
+
+(* Refill once, never more. input gives back only what the buffer
+   holds -- one byte if that is all there is -- and an empty buffer
+   reads the kernel exactly once, which is why asking a big file
+   for 65535 at a time answers 65535, 1, 65535, 1. *)
+let refill ic =
+  ic.base <- ic.base + ic.curr;
+  ic.curr <- 0;
+  ic.max <- 0;
+  let r = read_once ic.fd ic.buf 0 buffer_size in
+  if r < 0 then sys_error (-r);
+  ic.max <- r;
+  r
+
+let input ic buf ofs len =
+  if ofs < 0 || len < 0 || ofs > bytes_length buf - len
+  then invalid_arg "input"
+  else if len = 0 then 0
+  else begin
+    if ic.curr >= ic.max then ignore (refill ic);
+    let avail = ic.max - ic.curr in
+    let n = if avail < len then avail else len in
+    bytes_blit ic.buf ic.curr buf ofs n;
+    ic.curr <- ic.curr + n;
+    n
+  end
+
+let input_char ic =
+  if ic.curr >= ic.max then
+    if refill ic = 0 then raise End_of_file;
+  let c = bytes_unsafe_get ic.buf ic.curr in
+  ic.curr <- ic.curr + 1;
+  c
+
+let input_byte ic = code (input_char ic)
+
+let rec unsafe_really_input ic s ofs len =
+  if len > 0 then begin
+    let r = input ic s ofs len in
+    if r = 0 then raise End_of_file
+    else unsafe_really_input ic s (ofs + r) (len - r)
+  end
+
+let really_input ic s ofs len =
+  if ofs < 0 || len < 0 || ofs > bytes_length s - len
+  then invalid_arg "really_input"
+  else unsafe_really_input ic s ofs len
+
+let really_input_string ic len =
+  let s = bytes_create len in
+  really_input ic s 0 len;
+  bytes_to_string s
+
+(* Only \n ends a line and \r stays where it was, probed. A last
+   line without a newline comes back normally; End_of_file is for
+   end of input at the very start of a line. The scan works a
+   buffer at a time so a long line does not cost a call per byte. *)
+let input_line ic =
+  let rec scan chunks total =
+    if ic.curr >= ic.max then begin
+      if refill ic = 0 then
+        match chunks with
+        | [] -> raise End_of_file
+        | _ -> (chunks, total)
+      else scan chunks total
+    end else begin
+      let rec find i =
+        if i >= ic.max then -1
+        else if bytes_unsafe_get ic.buf i = '\n' then i
+        else find (i + 1)
+      in
+      match find ic.curr with
+      | -1 ->
+          let n = ic.max - ic.curr in
+          let b = bytes_create n in
+          bytes_blit ic.buf ic.curr b 0 n;
+          ic.curr <- ic.max;
+          scan (b :: chunks) (total + n)
+      | i ->
+          let n = i - ic.curr in
+          let b = bytes_create n in
+          bytes_blit ic.buf ic.curr b 0 n;
+          ic.curr <- i + 1;
+          (b :: chunks, total + n)
+    end
+  in
+  let chunks, total = scan [] 0 in
+  let res = bytes_create total in
+  let rec build pos = function
+    | [] -> ()
+    | b :: rest ->
+        let n = bytes_length b in
+        bytes_blit b 0 res (pos - n) n;
+        build (pos - n) rest
+  in
+  build total chunks;
+  bytes_to_string res
+
+let input_binary_int ic =
+  let a = input_byte ic in
+  let b = input_byte ic in
+  let c = input_byte ic in
+  let d = input_byte ic in
+  let v = (a lsl 24) lor (b lsl 16) lor (c lsl 8) lor d in
+  if v >= 2147483648 then v - 4294967296 else v
+
+(* ---------- positions ---------- *)
+
+let pos_in ic = ic.base + ic.curr
+let pos_out oc = oc.base + oc.curr
+
+(* Stock checks lseek's answer against the target, and a failed
+   lseek answers -1, so seeking to -1 fakes success on files and
+   pipes alike. We keep the same comparison and inherit the quirk
+   rather than fixing it into a difference. A successful lseek that
+   lands elsewhere (/dev/null answers 0) has no errno of its own;
+   stock throws whatever errno was lying around, we say ESPIPE,
+   which is what a fresh stock process says too. *)
+let seek_fd fd target =
+  let pos, errno = raw_seek fd 0 target in
+  if pos <> target then sys_error (if errno = 0 then 29 else errno)
+
+let seek_in ic target =
+  if target >= ic.base && target <= ic.base + ic.max then
+    ic.curr <- target - ic.base
+  else begin
+    seek_fd ic.fd target;
+    ic.base <- target;
+    ic.curr <- 0;
+    ic.max <- 0
+  end
+
+let seek_out oc target =
+  if oc.fd < 0 then sys_error 9;
+  flush oc;
+  seek_fd oc.fd target;
+  oc.base <- target;
+  oc.curr <- 0
+
+(* Length is lseek END and back, not fstat, and it does not flush:
+   ten buffered bytes still answer 0. The restore goes to where the
+   fd really is -- base+max for input, base for output -- and a
+   restore that does not land there raises, as stock does. *)
+let channel_length c restore =
+  let pos, errno = raw_seek c.fd 2 0 in
+  if errno <> 0 then sys_error errno;
+  seek_fd c.fd restore;
+  pos
+
+let in_channel_length ic = channel_length ic (ic.base + ic.max)
+let out_channel_length oc = channel_length oc oc.base
+
+(* ---------- open and close ---------- *)
+
+(* open_flag immediates in declaration order: rdonly wronly append
+   creat trunc excl binary text nonblock. sa_std's own flag bits are
+   1 read, 2 write, 4 create, 8 truncate, 16 append, and its access
+   mode falls out of them the way stock's does, because Open_rdonly
+   is O_RDONLY, which is zero: [Open_rdonly; Open_wronly] is plain
+   wronly and [] is rdonly. Excl and nonblock ride in custom_flags
+   as real Linux bits, and O_CLOEXEC is always there. *)
+let open_desc path flags perm =
+  check_path path;
+  let rec go sa custom = function
+    | [] -> (sa, custom)
+    | 1 :: r -> go (sa lor 2) custom r
+    | 2 :: r -> go (sa lor 16) custom r
+    | 3 :: r -> go (sa lor 4) custom r
+    | 4 :: r -> go (sa lor 8) custom r
+    | 5 :: r -> go sa (custom lor 128) r
+    | 8 :: r -> go sa (custom lor 2048) r
+    | _ :: r -> go sa custom r
+  in
+  let sa, custom = go 0 524288 flags in
+  let fd, errno = raw_open path sa perm custom in
+  if errno <> 0 then sys_error_path path errno;
+  fd
+
+let close_desc fd =
+  let r = raw_close fd in
+  if r < 0 then sys_error (-r)
+
+let open_in_gen flags perm name = make_chan (open_desc name flags perm)
+let open_in name = open_in_gen [ 0; 7 ] 0 name
+let open_in_bin name = open_in_gen [ 0; 6 ] 0 name
+
+let open_out_gen flags perm name =
+  let oc = make_chan (open_desc name flags perm) in
+  out_channels := oc :: !out_channels;
+  oc
+
+let open_out name = open_out_gen [ 1; 3; 4; 7 ] 0o666 name
+let open_out_bin name = open_out_gen [ 1; 3; 4; 6 ] 0o666 name
+
+(* Closing twice is silent, and so is flushing a closed channel.
+   Everything else on a closed channel meets fd -1 in the syscall
+   and comes back Sys_error "Bad file descriptor", zero-length
+   operations excepted because they never reach the fd. The
+   positions after close are stock's garbage values, kept: pos_out
+   answers offset+65536 and pos_in the end of the buffered window.
+   A close_out whose flush fails has not closed anything. *)
+let close_in ic =
+  if ic.fd >= 0 then begin
+    let fd = ic.fd in
+    ic.fd <- -1;
+    ic.curr <- ic.max;
+    let r = raw_close fd in
+    if r < 0 then sys_error (-r)
+  end
+
+let close_out oc =
+  if oc.fd >= 0 then begin
+    flush oc;
+    let fd = oc.fd in
+    oc.fd <- -1;
+    oc.curr <- buffer_size;
+    let r = raw_close fd in
+    if r < 0 then sys_error (-r)
+  end
+
+let close_in_noerr ic = try close_in ic with _ -> ()
+
+let close_out_noerr oc =
+  (try flush oc with _ -> ());
+  (try
+     if oc.fd >= 0 then begin
+       let fd = oc.fd in
+       oc.fd <- -1;
+       oc.curr <- buffer_size;
+       ignore (raw_close fd)
+     end
+   with _ -> ())
+
+let set_binary_mode _c _b = ()
+
+let set_buffered oc b =
+  if not b then flush oc;
+  oc.buffered <- b
+
+let is_buffered oc = oc.buffered
+
+(* Creation order, stdout and stderr first. Each channel's
+   Sys_error is swallowed so /dev/full cannot keep the others from
+   flushing, but Sys_blocked_io goes through, probed. *)
+let flush_all () =
+  let rec rev acc = function [] -> acc | x :: r -> rev (x :: acc) r in
+  let rec go = function
+    | [] -> ()
+    | oc :: rest ->
+        (try flush oc with Sys_error _ -> ());
+        go rest
+  in
+  go (rev [] !out_channels)
+
+(* ---------- standard streams, at_exit, exit ---------- *)
+
+let print_char c = output_char stdout c
+let print_string s = output_string stdout s
+let print_bytes s = output_bytes stdout s
+let print_int i = output_string stdout (string_of_int i)
+let print_float f = output_string stdout (string_of_float f)
+let print_endline s = output_string stdout s; output_char stdout '\n'; flush stdout
+let print_newline () = output_char stdout '\n'; flush stdout
+let prerr_char c = output_char stderr c
+let prerr_string s = output_string stderr s
+let prerr_bytes s = output_bytes stderr s
+let prerr_int i = output_string stderr (string_of_int i)
+let prerr_float f = output_string stderr (string_of_float f)
+let prerr_endline s = output_string stderr s; output_char stderr '\n'; flush stderr
+let prerr_newline () = output_char stderr '\n'; flush stderr
+
+let read_line () = flush stdout; input_line stdin
+
+(* caml_int_of_string, in the shape the stock runtime accepts:
+   an optional sign, 0x/0o/0b or decimal, underscores between
+   digits, and nothing else -- " 42 " fails, it does not trim.
+   Overflow is Failure too, with the 63-bit range. *)
+let int_of_string s =
+  let fail () = raise (Failure "int_of_string") in
+  let n = string_length s in
+  if n = 0 then fail ();
+  let sign, i0 =
+    match string_unsafe_get s 0 with
+    | '-' -> (-1, 1)
+    | '+' -> (1, 1)
+    | _ -> (1, 0)
+  in
+  let base, unsigned, i0 =
+    if i0 + 1 < n && string_unsafe_get s i0 = '0' then
+      match string_unsafe_get s (i0 + 1) with
+      | 'x' | 'X' -> (16, true, i0 + 2)
+      | 'o' | 'O' -> (8, true, i0 + 2)
+      | 'b' | 'B' -> (2, true, i0 + 2)
+      | 'u' | 'U' -> (10, true, i0 + 2)
+      | _ -> (10, false, i0)
+    else (10, false, i0)
+  in
+  let digit c =
+    match c with
+    | '0' .. '9' -> code c - code '0'
+    | 'a' .. 'z' -> code c - code 'a' + 10
+    | 'A' .. 'Z' -> code c - code 'A' + 10
+    | _ -> -1
+  in
+  (* The magnitude accumulates in Int64 because the unsigned forms
+     reach 2^63-1 and then wrap into the negative half, probed:
+     0x7fffffffffffffff is -1 while 0x8000000000000000 fails, and
+     plain decimal stops at the signed range instead. *)
+  let limit =
+    if unsigned then 9223372036854775807L
+    else if sign < 0 then 4611686018427387904L
+    else 4611686018427387903L
+  in
+  let rec go i acc seen =
+    if i >= n then (if seen then acc else fail ())
+    else begin
+      let c = string_unsafe_get s i in
+      if c = '_' then
+        if seen then go (i + 1) acc seen else fail ()
+      else begin
+        let d = digit c in
+        if d < 0 || d >= base then fail ();
+        let d = Int64.of_int d in
+        if acc > Int64.div (Int64.sub limit d) (Int64.of_int base) then fail ();
+        go (i + 1) (Int64.add (Int64.mul acc (Int64.of_int base)) d) true
+      end
+    end
+  in
+  let acc = go i0 0L false in
+  let acc = if sign < 0 then Int64.neg acc else acc in
+  (* Truncate to 63 bits the way tagging does. *)
+  Int64.to_int (Int64.shift_right (Int64.shift_left acc 1) 1)
+
+let int_of_string_opt s =
+  try Some (int_of_string s) with Failure _ -> None
+
+let read_int () = int_of_string (read_line ())
+let read_int_opt () = int_of_string_opt (read_line ())
+
+let bool_of_string = function
+  | "true" -> true
+  | "false" -> false
+  | _ -> invalid_arg "bool_of_string"
+
+let bool_of_string_opt = function
+  | "true" -> Some true
+  | "false" -> Some false
+  | _ -> None
+
+(* Stock's own shape: the exit function is a closure chain, each
+   handler runs once, and a pass runs the chain it captured at the
+   start -- a handler registered during the pass waits for the next
+   one, which at natural exit means it never runs. A handler that
+   raises stops this pass; the uncaught path runs do_at_exit again
+   and the handlers that had not run yet still do, because their
+   once-flags were never cleared. flush_all is the chain's base. *)
+let exit_function = ref flush_all
+let at_exit f =
+  let yet_to_run = ref true in
+  let old_exit = !exit_function in
+  exit_function :=
+    (fun () ->
+       if !yet_to_run then begin yet_to_run := false; f () end;
+       old_exit ())
+let do_at_exit () = !exit_function ()
+let exit code =
+  do_at_exit ();
+  raw_exit code
+
+let uncaught_cleanup () = try do_at_exit () with _ -> ()
+
+(* ---------- Digest over channels ---------- *)
+
+(* Any negative length reads to end of input, probed with -2 and
+   -100 as well as -1. A short channel raises End_of_file with the
+   bytes already consumed, because the reading goes through input
+   exactly as stock's does. sa_std's MD5 is one-shot, so the data
+   is gathered whole; the buffer state left behind is stock's. *)
+let digest_channel ic len =
+  if len = 0 then raw_md5 (bytes_create 0) 0 0
+  else if len > 0 then begin
+    let b = bytes_create len in
+    unsafe_really_input ic b 0 len;
+    raw_md5 b 0 len
+  end else begin
+    let buf = ref (bytes_create buffer_size) in
+    let used = ref 0 in
+    let rec go () =
+      if !used = bytes_length !buf then begin
+        let bigger = bytes_create (2 * bytes_length !buf) in
+        bytes_blit !buf 0 bigger 0 !used;
+        buf := bigger
+      end;
+      let r = input ic !buf !used (bytes_length !buf - !used) in
+      if r > 0 then begin used := !used + r; go () end
+    in
+    go ();
+    raw_md5 !buf 0 !used
+  end
+
+let digest_file name =
+  let ic = open_in_bin name in
+  match digest_channel ic (-1) with
+  | d -> close_in ic; d
+  | exception e -> close_in ic; raise e
+
+let digest_input ic = really_input_string ic 16
+
+(* ---------- Sys ---------- *)
+
+let sys_argv = raw_argv ()
+let sys_executable_name = raw_exe ()
+let sys_interactive = ref false
+let runtime_warnings = ref false
+
+let sys_file_exists path =
+  if has_nul path || string_length path >= 4096 then false
+  else raw_exists path = 0
+
+(* sa_std's metadata is lstat, so is_directory takes the two-step
+   route the probe verified: O_PATH first, whose errno is the one
+   stock raises, then O_PATH|O_DIRECTORY to decide. O_PATH needs no
+   permissions, so 000 files and directories judge correctly. *)
+let sys_is_directory path =
+  check_path path;
+  let fd, errno = raw_open path 0 0 2097152 in
+  if errno <> 0 then sys_error_path path errno;
+  ignore (raw_close fd);
+  let fd, errno = raw_open path 0 0 (2097152 lor 65536) in
+  if errno = 0 then begin ignore (raw_close fd); true end
+  else if errno = 20 then false
+  else sys_error_path path errno
+
+let sys_remove path =
+  check_path path;
+  let e = raw_unlink path in
+  if e <> 0 then sys_error_path path e
+
+(* rename's message carries neither path, except the NUL check,
+   which names the offending one, source first. *)
+let sys_rename src dst =
+  check_path src;
+  check_path dst;
+  let e = raw_rename src dst in
+  if e <> 0 then sys_error e
+
+let sys_mkdir path perm =
+  check_path path;
+  let e = raw_mkdir path perm in
+  if e <> 0 then sys_error_path path e
+
+let sys_rmdir path =
+  check_path path;
+  let e = raw_rmdir path in
+  if e <> 0 then sys_error_path path e
+
+(* sa_env_set_current_dir writes no errno, and its status cannot
+   tell ENOTDIR from EACCES. The O_PATH|O_DIRECTORY probe first
+   gives the real errno; chdir itself then only fails in ways the
+   probe already covered. *)
+let sys_chdir path =
+  check_path path;
+  let fd, errno = raw_open path 0 0 (2097152 lor 65536) in
+  if errno <> 0 then sys_error_path path errno;
+  ignore (raw_close fd);
+  let st = raw_chdir path in
+  if st <> 0 then sys_error_path path 13
+
+let sys_getcwd () =
+  let s = raw_getcwd () in
+  if s = "" then sys_error 2 else s
+
+let sys_readdir path =
+  check_path path;
+  let a, errno = raw_readdir path in
+  if errno <> 0 then sys_error_path path errno;
+  a
+
+(* glibc system() in outcome: /bin/sh -c, stdio inherited, nothing
+   flushed first -- buffered stdout really does land after the
+   child's output. A shell killed by a signal answers 255 whatever
+   the signal was. The backend's spawn staging area is about 7.9KB
+   and unchecked, where a 9000-byte command silently answers 127
+   and 20000 bytes segfault the parent, so long commands refuse
+   loudly here until bear bounds it. *)
+let sys_command cmd =
+  if has_nul cmd then sys_error_path cmd 22;
+  if string_length cmd > 7000 then
+    raise
+      (Sys_error
+         "Sys.command: command longer than the backend spawn staging \
+          area (about 7.9KB, unchecked in ocaml-sci; refusing rather \
+          than answering 127 or crashing)");
+  let raw = raw_command cmd in
+  if raw land 127 = 0 then (raw lsr 8) land 255 else 255
+
+let sys_enable_runtime_warnings b = runtime_warnings := b
+let sys_runtime_warnings_enabled () = !runtime_warnings
+|runtime}
+
+let typecheck ?source ~includes ~unit input =
   Env.reset_cache ();
   Load_path.init (includes @ [ Config.standard_library ]);
-  let ic = open_in_bin input in
-  let lexbuf = Lexing.from_channel ic in
+  let lexbuf =
+    match source with
+    | Some text -> Lexing.from_string text
+    | None ->
+        let ic = open_in_bin input in
+        let b = Lexing.from_channel ic in
+        (* Parse below drains it; the channel closes with the
+           process either way, and keeping this shape lets one
+           code path serve files and the embedded runtime. *)
+        ignore ic; b
+  in
   Location.init lexbuf input;
   let ast = Parse.implementation lexbuf in
-  close_in ic;
   let env =
     Typemod.initial_env ~loc:Location.none ~safe_string:true
       ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
@@ -8891,11 +10224,16 @@ let () =
        when vendored units are in play the user units type-check
        again after them, in the order stock linking would use. The
        first pass exists only to scan for references. *)
-    let units =
-      match stdlib_units with
-      | [] -> units
-      | _ -> stdlib_units @ typecheck_units ()
+    (* The IO and Sys runtime goes first, always: print_string is
+       buffered channel output now, so even a program that only
+       prints needs its channels. User units type-check again after
+       it and the vendored units, for the stamp reason above. *)
+    let runtime_unit =
+      (runtime_unit_name,
+       typecheck ~source:io_runtime_source ~includes:[]
+         ~unit:runtime_unit_name "ocaml_sa_runtime.ml")
     in
+    let units = runtime_unit :: stdlib_units @ typecheck_units () in
     let sa =
       compile
         ~source_name:(String.concat " " (List.map Filename.basename inputs))

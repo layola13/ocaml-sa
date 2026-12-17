@@ -1,0 +1,18 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "utf8": "科莫多在写编译器\n第二行，有标点。\nemoji 之后还有字\ncafé — naïve\n最后一行没有换行"
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "file": "inputs/utf8.txt"
+      }
+    }
+  ]
+}

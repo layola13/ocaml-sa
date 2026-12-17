@@ -1,0 +1,5 @@
+{
+  "env": {
+    "OCAML_SA_TEST": "from-the-harness"
+  }
+}

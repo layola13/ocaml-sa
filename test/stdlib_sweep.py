@@ -12,6 +12,7 @@ hide an unexercised corner of a module we claim to support.
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 
@@ -19,7 +20,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "sweep")
 MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
            "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
-           "Hashtbl", "Random", "Digest"]
+           "Hashtbl", "Random", "Digest", "Sys", "Filename",
+           "In_channel", "Out_channel"]
 # Surfaces the top-level scan cannot see because they live inside a
 # signature in the .mli: Map and Set keep everything in module type
 # S, Hashtbl's two functors return S and SeededS beside its
@@ -705,11 +707,9 @@ CASES = {
     "Random.State.bits32": "let s = Random.State.make [|1234567|] in sjoin Int32.to_string (sdraws 5 (fun () -> Random.State.bits32 s))",
     "Random.State.bits64": "let s = Random.State.make [|1234567|] in sjoin Int64.to_string (sdraws 5 (fun () -> Random.State.bits64 s))",
     "Random.State.nativebits": "let s = Random.State.make [|1234567|] in sjoin Nativeint.to_string (sdraws 5 (fun () -> Random.State.nativebits s))",
-    # Digest's string face. channel, file and input need real file
-    # IO and stay out of CASES on purpose: the enumeration still
-    # counts them, the report names them uncovered, and the exit
-    # code judges only the lines that ran, so honest coverage does
-    # not turn the gate red before the IO section lands.
+    # Digest's string face. channel, file and input live with the
+    # rest of the file work further down, where the sandbox helpers
+    # they need are introduced.
     "Digest.compare": "sl [Digest.compare (Digest.string \"a\") (Digest.string \"b\"); Digest.compare (Digest.string \"b\") (Digest.string \"a\"); Digest.compare (Digest.string \"a\") (Digest.string \"a\"); Digest.compare (Digest.from_hex \"00000000000000000000000000000000\") (Digest.from_hex \"ff000000000000000000000000000000\"); Digest.compare (Digest.from_hex \"01000000000000000000000000000000\") (Digest.from_hex \"00000000000000000000000000000000\"); Digest.compare (Digest.from_hex \"00000000000000000000000000000001\") (Digest.from_hex \"00000000000000000000000000000000\")]",
     "Digest.equal": "sb (Digest.equal (Digest.string \"abc\") (Digest.string \"abc\")) ^ \"/\" ^ sb (Digest.equal (Digest.string \"abc\") (Digest.string \"abd\")) ^ \"/\" ^ sb (Digest.equal (Digest.string \"\") (Digest.from_hex \"d41d8cd98f00b204e9800998ecf8427e\"))",
     # Lengths sit on MD5's padding boundaries (55/56, 63/64/65,
@@ -1004,6 +1004,1255 @@ CASES.update({
       ("10-100-max", Hashtbl.seeded_hash_param 10 100 max_int (1, "a", 3.5))]""",
 })
 
+# Files, channels and the operating system: Digest's file trio,
+# Sys, Filename, In_channel, Out_channel, and Stdlib's own
+# input/output section (see surface() for where that list comes
+# from). Both runs get the same working directory (main() pins it
+# to the sweep work dir), the same arguments after argv.(0), the
+# same environment additions, the same stdin script and the same
+# umask, and they run one after the other in that one directory.
+# Every case that touches the filesystem therefore starts with
+# sreset (), which chdirs back to where the program started and
+# rebuilds a clean "sandbox" directory from scratch. That one
+# habit is what makes the cases re-entrant: a case builds every
+# file it reads, overwriting whatever the previous run -- ours or
+# stock's -- left behind, and nothing depends on leftovers or on
+# which side ran first. Relative paths also keep Sys_error
+# messages stable, because the path in the message is the path the
+# case wrote, not an absolute one that happens to match today.
+#
+# What gets compared verbatim and what only gets its shape checked
+# follows one rule: a value is shape-checked only where the two
+# processes cannot honestly hold the same value, and the case says
+# why at the point of use. The reference is `ocaml sweep.ml`, a
+# bytecode script, so argv.(0) names the script on one side and
+# the binary on the other and executable_name names the
+# interpreter on one side; everything after argv.(0) is real
+# input the harness chose, so that part compares exactly. Time
+# and temporary names are genuinely different every run. Values
+# the .mli itself calls unspecified -- pos_out on an append
+# channel, positions of closed channels, negative seeks -- stay
+# out entirely rather than pinning down one runtime's garbage.
+# Sys.backend_type is the one deliberate semantic difference and
+# it does not get a case at all: see UNCOVERED below.
+CASES.update({
+    # Digest over real files. channel's length argument gets its
+    # whole contract: zero hashes nothing and consumes nothing, a
+    # positive length consumes exactly that much and leaves the
+    # rest readable, any negative length runs to end of input (not
+    # just -1, which is all the .mli promises), and a short
+    # channel raises End_of_file having consumed what there was.
+    # The content crosses MD5 padding boundaries and, at 70000
+    # bytes, the channel's own 65536-byte buffer too, with NULs
+    # throughout so a read that stops at a NUL cannot pass.
+    "Digest.channel": r"""sreset ();
+      swrite "sandbox/d" "0123456789";
+      let ic = open_in_bin "sandbox/d" in
+      let zero = Digest.to_hex (Digest.channel ic 0) in
+      let p0 = pos_in ic in
+      let four = Digest.to_hex (Digest.channel ic 4) in
+      let p4 = pos_in ic in
+      let rest = Digest.to_hex (Digest.channel ic (-2)) in
+      let at_eof = Digest.to_hex (Digest.channel ic (-1)) in
+      close_in ic;
+      let ic = open_in_bin "sandbox/d" in
+      let short = scaught (fun () -> Digest.to_hex (Digest.channel ic 20)) in
+      let p_short = pos_in ic in
+      close_in ic;
+      let big = String.init 70000 (fun i -> Char.chr (i mod 256)) in
+      swrite "sandbox/big" big;
+      let ic = open_in_bin "sandbox/big" in
+      let big_hex = Digest.to_hex (Digest.channel ic (-1)) in
+      close_in ic;
+      zero ^ "/" ^ si p0 ^ "/" ^ four ^ "/" ^ si p4 ^ "/" ^ rest ^ "/"
+      ^ at_eof ^ "|" ^ short ^ "/" ^ si p_short ^ "|" ^ big_hex
+      ^ "/" ^ sb (big_hex = Digest.to_hex (Digest.string big))""",
+    "Digest.file": r"""sreset ();
+      swrite "sandbox/empty" "";
+      swrite "sandbox/text" "The quick brown fox\n";
+      swrite "sandbox/bin" "a\000b\255\000c";
+      let big = String.init 70000 (fun i -> Char.chr ((i * 7) mod 256)) in
+      swrite "sandbox/big" big;
+      Digest.to_hex (Digest.file "sandbox/empty") ^ "/"
+      ^ Digest.to_hex (Digest.file "sandbox/text") ^ "/"
+      ^ Digest.to_hex (Digest.file "sandbox/bin") ^ "/"
+      ^ Digest.to_hex (Digest.file "sandbox/big") ^ "|"
+      ^ scaught (fun () -> Digest.to_hex (Digest.file "sandbox/missing"))""",
+    # input reads back what output wrote -- sixteen raw bytes,
+    # no more -- so the bytes after the digest are still there to
+    # read, and a file with fewer than sixteen bytes is End_of_file
+    # rather than a padded digest.
+    "Digest.input": r"""sreset ();
+      let oc = open_out_bin "sandbox/d" in
+      Digest.output oc (Digest.string "abc");
+      Digest.output oc (Digest.string "");
+      output_string oc "tail";
+      close_out oc;
+      let ic = open_in_bin "sandbox/d" in
+      let a = Digest.to_hex (Digest.input ic) in
+      let p = pos_in ic in
+      let b = Digest.to_hex (Digest.input ic) in
+      let tail = really_input_string ic 4 in
+      close_in ic;
+      swrite "sandbox/short" "fifteen bytes!!";
+      let ic = open_in_bin "sandbox/short" in
+      let short = scaught (fun () -> Digest.to_hex (Digest.input ic)) in
+      close_in ic;
+      a ^ "/" ^ si p ^ "/" ^ b ^ "/" ^ tail ^ "|" ^ short""",
+
+    # Sys. The harness passes both processes the same arguments
+    # after argv.(0) -- a flag-like one, one with a space and an
+    # empty one -- so the tail compares exactly while argv.(0)
+    # itself, the script path for stock and the binary for us,
+    # only has to be non-empty and name a file that exists.
+    "Sys.argv": r"""si (Array.length Sys.argv) ^ "/"
+      ^ sb (Sys.argv.(0) <> "") ^ "/" ^ sb (Sys.file_exists Sys.argv.(0))
+      ^ "/" ^ sstrs (List.tl (Array.to_list Sys.argv))""",
+    # /usr/bin/ocaml on one side, the sweep binary on the other:
+    # all that must hold on both is that it is a path to a real
+    # file.
+    "Sys.executable_name": r"""sb (Sys.executable_name <> "") ^ "/"
+      ^ sb (String.contains Sys.executable_name '/') ^ "/"
+      ^ sb (Sys.file_exists Sys.executable_name)""",
+    "Sys.file_exists": r"""sreset ();
+      swrite "sandbox/f" "x"; Sys.mkdir "sandbox/d" 0o755;
+      sstrs (List.map (fun p -> sb (Sys.file_exists p))
+               ["sandbox/f"; "sandbox/d"; "sandbox/missing"; "";
+                "sandbox/f/sub"; "."; "sandbox/f/"])""",
+    "Sys.is_directory": r"""sreset ();
+      swrite "sandbox/f" "x"; Sys.mkdir "sandbox/d" 0o755;
+      sb (Sys.is_directory "sandbox/d") ^ "/"
+      ^ sb (Sys.is_directory "sandbox/f") ^ "/"
+      ^ sb (Sys.is_directory ".") ^ "|"
+      ^ scaught (fun () -> sb (Sys.is_directory "sandbox/missing"))""",
+    "Sys.remove": r"""sreset ();
+      swrite "sandbox/f" "x"; Sys.mkdir "sandbox/d" 0o755;
+      Sys.remove "sandbox/f";
+      sb (Sys.file_exists "sandbox/f") ^ "|"
+      ^ scaught (fun () -> Sys.remove "sandbox/f"; "gone") ^ "|"
+      ^ scaught (fun () -> Sys.remove "sandbox/d"; "removed-dir") ^ "/"
+      ^ sb (Sys.file_exists "sandbox/d")""",
+    # rename replaces an existing destination and moves between
+    # directories; its error message carries neither path, which
+    # the missing-source sample pins down.
+    "Sys.rename": r"""sreset ();
+      swrite "sandbox/a" "aaa"; swrite "sandbox/b" "bbb";
+      Sys.mkdir "sandbox/d" 0o755;
+      Sys.rename "sandbox/a" "sandbox/b";
+      let replaced = sread "sandbox/b" in
+      let a_gone = Sys.file_exists "sandbox/a" in
+      Sys.rename "sandbox/b" "sandbox/d/moved";
+      Sys.mkdir "sandbox/e" 0o755; swrite "sandbox/e/inner" "i";
+      Sys.rename "sandbox/e" "sandbox/e2";
+      replaced ^ "/" ^ sb a_gone ^ "/" ^ sread "sandbox/d/moved" ^ "/"
+      ^ sread "sandbox/e2/inner" ^ "|"
+      ^ scaught (fun () -> Sys.rename "sandbox/missing" "sandbox/x"; "ok") ^ "|"
+      ^ scaught (fun () -> Sys.rename "sandbox/d/moved" "sandbox/no/x"; "ok")""",
+    # The harness sets OCAML_SA_SWEEP and an empty-valued sibling,
+    # and scrubs the absent one, because empty and absent are the
+    # pair getenv implementations get wrong.
+    "Sys.getenv": r"""Sys.getenv "OCAML_SA_SWEEP" ^ "/["
+      ^ Sys.getenv "OCAML_SA_SWEEP_EMPTY" ^ "]|"
+      ^ scaught (fun () -> Sys.getenv "OCAML_SA_SWEEP_ABSENT") ^ "|"
+      ^ scaught (fun () -> Sys.getenv "")""",
+    "Sys.getenv_opt": r"""soptstr (Sys.getenv_opt "OCAML_SA_SWEEP") ^ "/"
+      ^ soptstr (Sys.getenv_opt "OCAML_SA_SWEEP_EMPTY") ^ "/"
+      ^ soptstr (Sys.getenv_opt "OCAML_SA_SWEEP_ABSENT")""",
+    # Exit codes compare for real; anything the child prints goes
+    # to a file or /dev/null, never into the one-line-per-case
+    # stdout. The redirected samples also prove the child inherits
+    # this process's directory and environment, and a shell killed
+    # by a signal answers 255, not 128+n.
+    "Sys.command": r"""sreset ();
+      let codes = List.map Sys.command
+        ["true"; "false"; "exit 3"; "exit 255"; "";
+         "no-such-command-xyz 2>/dev/null"; "kill -9 $$";
+         "kill -TERM $$"] in
+      let c1 = Sys.command "printf %s child-output > sandbox/out.txt" in
+      let c2 = Sys.command "printf %s \"$OCAML_SA_SWEEP\" > sandbox/env.txt" in
+      let c3 = Sys.command "printf %s to-stderr 2> sandbox/err.txt >&2; exit 7" in
+      sl codes ^ "/" ^ si c1 ^ ":" ^ sread "sandbox/out.txt" ^ "/"
+      ^ si c2 ^ ":" ^ sread "sandbox/env.txt" ^ "/"
+      ^ si c3 ^ ":" ^ sread "sandbox/err.txt" """,
+    # CPU seconds: non-negative, nowhere near a day, and a busy
+    # loop never moves it backwards. The values themselves are
+    # the one thing about Sys no two runs share.
+    "Sys.time": r"""let t1 = Sys.time () in
+      let r = ref 0 in
+      for i = 1 to 2000000 do r := !r + i mod 7 done;
+      let t2 = Sys.time () in
+      sb (t1 >= 0.) ^ "/" ^ sb (t2 >= t1) ^ "/" ^ sb (t2 < 86400.)
+      ^ "/" ^ sb (!r > 0)""",
+    # chdir moves relative paths with it and the case puts the
+    # directory back before it returns, though sreset would catch
+    # it anyway. getcwd after the move is the one absolute path
+    # both sides really do share, so it compares in full.
+    "Sys.chdir": r"""sreset ();
+      Sys.mkdir "sandbox/sub" 0o755; swrite "sandbox/f" "x";
+      let missing = scaught (fun () -> Sys.chdir "sandbox/missing"; "ok") in
+      let afile = scaught (fun () -> Sys.chdir "sandbox/f"; "ok") in
+      Sys.chdir "sandbox/sub";
+      let here = Sys.getcwd () in
+      swrite "made-here" "deep";
+      let parent = Sys.file_exists "../f" in
+      Sys.chdir sroot;
+      here ^ "/" ^ sread "sandbox/sub/made-here" ^ "/" ^ sb parent
+      ^ "|" ^ missing ^ "|" ^ afile""",
+    "Sys.mkdir": r"""sreset ();
+      Sys.mkdir "sandbox/d" 0o755;
+      Sys.mkdir "sandbox/tight" 0o711;
+      Sys.mkdir "sandbox/d/inner" 0o755;
+      sb (Sys.is_directory "sandbox/d/inner") ^ "/"
+      ^ sperm "sandbox/d" ^ "/" ^ sperm "sandbox/tight" ^ "|"
+      ^ scaught (fun () -> Sys.mkdir "sandbox/d" 0o755; "ok") ^ "|"
+      ^ scaught (fun () -> Sys.mkdir "sandbox/no/inner" 0o755; "ok")""",
+    "Sys.rmdir": r"""sreset ();
+      Sys.mkdir "sandbox/d" 0o755; Sys.mkdir "sandbox/full" 0o755;
+      swrite "sandbox/full/f" "x"; swrite "sandbox/f" "x";
+      Sys.rmdir "sandbox/d";
+      sb (Sys.file_exists "sandbox/d") ^ "|"
+      ^ scaught (fun () -> Sys.rmdir "sandbox/full"; "ok") ^ "|"
+      ^ scaught (fun () -> Sys.rmdir "sandbox/missing"; "ok") ^ "|"
+      ^ scaught (fun () -> Sys.rmdir "sandbox/f"; "ok")""",
+    # main() pins both runs to the sweep work directory, so this
+    # is a real comparison, not a shape check.
+    "Sys.getcwd": r"""sreset (); Sys.getcwd () ^ "/" ^ sb (Sys.getcwd () = sroot)""",
+    # Directory order is the filesystem's business and the sandbox
+    # gets rebuilt between runs, so the names sort before they
+    # print; what the case proves is the set, dotfiles included
+    # and . and .. excluded.
+    "Sys.readdir": r"""sreset ();
+      Sys.mkdir "sandbox/empty" 0o755;
+      List.iter (fun n -> swrite ("sandbox/" ^ n) "x")
+        ["b.txt"; "a"; ".hidden"; "with space"; "z"];
+      Sys.mkdir "sandbox/subdir" 0o755;
+      sstrs (List.sort compare (Array.to_list (Sys.readdir "sandbox")))
+      ^ "/" ^ si (Array.length (Sys.readdir "sandbox/empty")) ^ "|"
+      ^ scaught (fun () -> si (Array.length (Sys.readdir "sandbox/missing"))) ^ "|"
+      ^ scaught (fun () -> si (Array.length (Sys.readdir "sandbox/a")))""",
+    # False in a script and false in a binary, and the ref really
+    # is writable -- the case restores it before returning.
+    "Sys.interactive": r"""let before = !Sys.interactive in
+      Sys.interactive := true;
+      let during = !Sys.interactive in
+      Sys.interactive := before;
+      sb before ^ "/" ^ sb during ^ "/" ^ sb !Sys.interactive""",
+    "Sys.os_type": r"""Sys.os_type""",
+    "Sys.unix": r"""sb Sys.unix""",
+    "Sys.win32": r"""sb Sys.win32""",
+    "Sys.cygwin": r"""sb Sys.cygwin""",
+    "Sys.word_size": r"""si Sys.word_size""",
+    "Sys.int_size": r"""si Sys.int_size ^ "/" ^ sb (Sys.int_size = Sys.word_size - 1)""",
+    "Sys.big_endian": r"""sb Sys.big_endian""",
+    "Sys.max_string_length": r"""si Sys.max_string_length""",
+    "Sys.max_array_length": r"""si Sys.max_array_length""",
+    "Sys.max_floatarray_length": r"""si Sys.max_floatarray_length""",
+    "Sys.runtime_variant": r""" "[" ^ Sys.runtime_variant () ^ "]" """,
+    # Every field compares verbatim except l, the stack limit,
+    # which is where the reference itself gives the game away:
+    # bytecode `ocaml` reports l=1048576 and a stock native binary
+    # reports l=0, and ours matches the native one (checked with
+    # ocamlopt when this case was written). Masking that one value
+    # while still requiring it to be a non-negative number keeps
+    # the case honest about the twelve fields that must agree.
+    "Sys.runtime_parameters": r"""String.concat ","
+        (List.map
+           (fun f ->
+             match String.split_on_char '=' f with
+             | ["l"; v] -> "l=" ^ (if int_of_string v >= 0 then "<n>" else "<neg>")
+             | _ -> f)
+           (String.split_on_char ',' (Sys.runtime_parameters ())))""",
+    "Sys.ocaml_version": r"""Sys.ocaml_version""",
+    "Sys.development_version": r"""sb Sys.development_version""",
+    "Sys.ocaml_release": r"""let r = Sys.ocaml_release in
+      si r.Sys.major ^ "." ^ si r.Sys.minor ^ "." ^ si r.Sys.patchlevel
+      ^ "/" ^ (match r.Sys.extra with
+               | None -> "None"
+               | Some (Sys.Plus, s) -> "+" ^ s
+               | Some (Sys.Tilde, s) -> "~" ^ s)""",
+    # Both warning cases restore the default before returning, so
+    # neither depends on the order the .mli declares them in.
+    "Sys.enable_runtime_warnings": r"""let a = Sys.runtime_warnings_enabled () in
+      Sys.enable_runtime_warnings true;
+      let b = Sys.runtime_warnings_enabled () in
+      Sys.enable_runtime_warnings false;
+      sb a ^ "/" ^ sb b ^ "/" ^ sb (Sys.runtime_warnings_enabled ())""",
+    "Sys.runtime_warnings_enabled": r"""Sys.enable_runtime_warnings false;
+      let a = Sys.runtime_warnings_enabled () in
+      Sys.enable_runtime_warnings true;
+      let b = Sys.runtime_warnings_enabled () in
+      Sys.enable_runtime_warnings false;
+      sb a ^ "/" ^ sb b""",
+    "Sys.opaque_identity": r"""let s = "op" ^ "aque" in
+      let r = ref 7 in
+      si (Sys.opaque_identity 42) ^ "/" ^ Sys.opaque_identity s ^ "/"
+      ^ sb (Sys.opaque_identity s == s) ^ "/"
+      ^ sb (Sys.opaque_identity r == r) ^ "/"
+      ^ sb (Sys.opaque_identity (fun x -> x + 1) 41 = 42)""",
+
+    # Filename, vendored from the official source. The pure path
+    # functions get the inputs path code gets wrong -- trailing
+    # slashes, the root, dotfiles, empty extensions, doubled
+    # separators -- rather than one well-behaved sample each.
+    "Filename.current_dir_name": r"""Filename.current_dir_name""",
+    "Filename.parent_dir_name": r"""Filename.parent_dir_name""",
+    "Filename.dir_sep": r"""Filename.dir_sep""",
+    "Filename.concat": r"""sstrs (List.map (fun (a, b) -> Filename.concat a b)
+        [("a", "b"); ("a/", "b"); ("", "b"); ("a", "/b"); ("/", "b");
+         (".", "b"); ("a//", "b"); ("a", ""); ("a/b", "c/d")])""",
+    "Filename.is_relative": r"""sstrs (List.map (fun s -> sb (Filename.is_relative s))
+        ["a/b"; "/a"; ""; "./a"; "../a"; "/"; "a"])""",
+    "Filename.is_implicit": r"""sstrs (List.map (fun s -> sb (Filename.is_implicit s))
+        ["a/b"; "/a"; "./a"; "../a"; "."; ".."; ""; ".hidden"; "a"])""",
+    "Filename.check_suffix": r"""sstrs (List.map (fun (a, b) -> sb (Filename.check_suffix a b))
+        [("x.ml", ".ml"); ("x.ml", "ml"); ("x.ml", ""); ("x", ".ml");
+         (".ml", ".ml"); ("x.ML", ".ml"); ("", ""); ("x.ml", "x.ml")])""",
+    "Filename.chop_suffix": r"""Filename.chop_suffix "dir/x.ml" ".ml" ^ "/["
+      ^ Filename.chop_suffix "x.ml" "x.ml" ^ "]/"
+      ^ Filename.chop_suffix "x" "" ^ "|"
+      ^ scaught (fun () -> Filename.chop_suffix "x.ml" ".mli")""",
+    "Filename.chop_suffix_opt": r"""sstrs (List.map
+        (fun (suff, s) -> soptstr (Filename.chop_suffix_opt ~suffix:suff s))
+        [(".ml", "x.ml"); (".mli", "x.ml"); ("", "x"); ("x", "x")])""",
+    "Filename.extension": r"""sstrs (List.map (fun s -> "[" ^ Filename.extension s ^ "]")
+        ["a.tar.gz"; "a."; ".hidden"; ".hidden.ml"; "a"; "dir.x/file";
+         "dir/file.ml"; "..ml"; "."; ".."; "a..b"; ""])""",
+    "Filename.remove_extension": r"""sstrs (List.map Filename.remove_extension
+        ["a.tar.gz"; "a."; ".hidden"; "a"; "dir.x/file"; "dir/f.ml"; "..ml"])""",
+    "Filename.chop_extension": r"""Filename.chop_extension "dir/f.tar.gz" ^ "|"
+      ^ scaught (fun () -> Filename.chop_extension "noext") ^ "|"
+      ^ scaught (fun () -> Filename.chop_extension ".hidden")""",
+    "Filename.basename": r"""sstrs (List.map (fun s -> "[" ^ Filename.basename s ^ "]")
+        ["/a/b/c"; "/a/b/"; "/"; "a"; "a/"; "."; ".."; "a//b"; "//";
+         "/a"; "a/b.c"])""",
+    "Filename.dirname": r"""sstrs (List.map (fun s -> "[" ^ Filename.dirname s ^ "]")
+        ["/a/b/c"; "/a/b/"; "/"; "a"; "a/"; "."; ".."; "a//b"; "//";
+         "/a"; "a/b"])""",
+    "Filename.null": r"""let ic = open_in_bin Filename.null in
+      let r = scaught (fun () -> si (input_byte ic)) in
+      close_in ic;
+      let oc = open_out_bin Filename.null in
+      output_string oc "discarded"; close_out oc;
+      Filename.null ^ "/" ^ r""",
+    # Temporary names carry real randomness, so only the contract
+    # prints: the directory asked for, the prefix and suffix kept
+    # with something between them, an empty file that exists with
+    # 0600 permissions, and a second call that does not reuse the
+    # first name. The default directory is the harness's TMPDIR,
+    # so the default-directory sample is contained too, and every
+    # file a case creates here it also removes.
+    "Filename.temp_file": r"""sreset ();
+      let p = Filename.temp_file ~temp_dir:"sandbox" "pre-" ".tmp" in
+      let q = Filename.temp_file ~temp_dir:"sandbox" "pre-" ".tmp" in
+      let shape x =
+        Filename.dirname x ^ ":"
+        ^ sb (String.starts_with ~prefix:"pre-"
+                (Filename.basename x))
+        ^ sb (Filename.check_suffix x ".tmp")
+        ^ sb (String.length (Filename.basename x)
+              > String.length "pre-.tmp")
+      in
+      let d = Filename.temp_file "sweep-" ".tmp" in
+      let r = shape p ^ "/" ^ sb (Sys.file_exists p) ^ "/["
+              ^ sread p ^ "]/" ^ sperm p ^ "/" ^ sb (p <> q) ^ "/"
+              ^ sb (Filename.dirname d = Filename.get_temp_dir_name ())
+              ^ "/" ^ sperm d in
+      Sys.remove p; Sys.remove q; Sys.remove d; r""",
+    "Filename.open_temp_file": r"""sreset ();
+      let p, oc = Filename.open_temp_file ~temp_dir:"sandbox" "op-" ".dat" in
+      output_string oc "written"; close_out oc;
+      let p2, oc2 = Filename.open_temp_file ~mode:[Open_binary]
+                      ~perms:0o640 ~temp_dir:"sandbox" "op-" "" in
+      output_string oc2 "a\000b"; close_out oc2;
+      let r = Filename.dirname p ^ ":" ^ sb (Filename.check_suffix p ".dat")
+              ^ "/" ^ sread p ^ "/" ^ sperm p ^ "/" ^ sesc (sread p2)
+              ^ "/" ^ sperm p2 ^ "|"
+              ^ (try
+                   let x, c =
+                     Filename.open_temp_file ~temp_dir:"sandbox/no" "x" "" in
+                   close_out_noerr c; x
+                 with Sys_error e ->
+                   (* The random name it tried is in the message, so
+                      only the error itself can print. *)
+                   let i = String.rindex e ':' in
+                   "Sys_error<temp-path>"
+                   ^ String.sub e i (String.length e - i)) in
+      Sys.remove p; Sys.remove p2; r""",
+    "Filename.get_temp_dir_name": r"""Filename.get_temp_dir_name () ^ "/"
+      ^ sb (Filename.get_temp_dir_name () = Sys.getenv "TMPDIR")""",
+    "Filename.set_temp_dir_name": r"""sreset ();
+      let old = Filename.get_temp_dir_name () in
+      let mine = sroot ^ "/sandbox" in
+      Filename.set_temp_dir_name mine;
+      let during = Filename.get_temp_dir_name () in
+      let p = Filename.temp_file "set-" ".tmp" in
+      let landed = Filename.dirname p in
+      Sys.remove p;
+      Filename.set_temp_dir_name old;
+      sb (during = mine) ^ "/" ^ sb (landed = mine) ^ "/"
+      ^ sb (Filename.get_temp_dir_name () = old)""",
+    # Deprecated, and a snapshot from startup rather than a view of
+    # set_temp_dir_name -- both sides started under the harness's
+    # TMPDIR, so the value itself compares.
+    "Filename.temp_dir_name": r"""Filename.temp_dir_name ^ "/"
+      ^ sb (Filename.temp_dir_name = Sys.getenv "TMPDIR")""",
+    "Filename.quote": r"""sstrs (List.map Filename.quote
+        [""; "abc"; "a b"; "a'b"; "a\"b"; "$HOME"; "a;b"; "a\\b";
+         "'"; "a'b'c"; "-n"; "~user"])""",
+    "Filename.quote_command": r"""sstrs
+        [Filename.quote_command "echo" [];
+         Filename.quote_command "echo" ["a b"; "c"];
+         Filename.quote_command "cat" ~stdin:"in.txt" [];
+         Filename.quote_command "echo" ~stdout:"out.txt" ["x"];
+         Filename.quote_command "echo" ~stderr:"err.txt" ["x"];
+         Filename.quote_command "echo" ~stdout:"both.txt"
+           ~stderr:"both.txt" ["x"];
+         Filename.quote_command "echo" ~stdout:"o" ~stderr:"e" ["x"];
+         Filename.quote_command "my cmd" ["a'b"]]""",
+
+    # In_channel, also vendored, so most of these prove the
+    # official wrappers sit correctly on our channels: options at
+    # end of input instead of exceptions, int64 positions, and
+    # with_open closing the channel even when the body raises.
+    "In_channel.stdin": r"""sb (In_channel.stdin == stdin)""",
+    "In_channel.open_bin": r"""sreset ();
+      swrite "sandbox/f" "a\r\nb\000c";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let s = In_channel.input_all ic in
+      In_channel.close ic;
+      sesc s ^ "|"
+      ^ scaught (fun () -> ignore (In_channel.open_bin "sandbox/missing"); "ok")""",
+    "In_channel.open_text": r"""sreset ();
+      swrite "sandbox/f" "a\r\nb\n";
+      let ic = In_channel.open_text "sandbox/f" in
+      let a = In_channel.input_line ic in
+      let b = In_channel.input_line ic in
+      In_channel.close ic;
+      sesc (Option.get a) ^ "/" ^ soptstr b""",
+    "In_channel.open_gen": r"""sreset ();
+      swrite "sandbox/f" "data";
+      let ic = In_channel.open_gen [Open_rdonly; Open_binary] 0 "sandbox/f" in
+      let s = In_channel.input_all ic in
+      In_channel.close ic;
+      let ic = In_channel.open_gen [Open_creat; Open_rdonly] 0o640 "sandbox/new" in
+      let n = In_channel.length ic in
+      In_channel.close ic;
+      s ^ "/" ^ Int64.to_string n ^ "/" ^ sb (Sys.file_exists "sandbox/new")
+      ^ "/" ^ sperm "sandbox/new" """,
+    "In_channel.with_open_bin": r"""sreset ();
+      swrite "sandbox/f" "hello";
+      let s = In_channel.with_open_bin "sandbox/f" In_channel.input_all in
+      let saved = ref stdin in
+      let r = scaught (fun () ->
+                In_channel.with_open_bin "sandbox/f"
+                  (fun ic -> saved := ic; failwith "body")) in
+      s ^ "|" ^ r ^ "|"
+      ^ scaught (fun () -> ignore (input_char !saved); "still-open")""",
+    "In_channel.with_open_text": r"""sreset ();
+      swrite "sandbox/f" "one\ntwo\n";
+      In_channel.with_open_text "sandbox/f" (fun ic ->
+        let a = In_channel.input_line ic in
+        let b = In_channel.input_line ic in
+        soptstr a ^ "/" ^ soptstr b)""",
+    "In_channel.with_open_gen": r"""sreset ();
+      swrite "sandbox/f" "xyz";
+      In_channel.with_open_gen [Open_rdonly; Open_binary] 0 "sandbox/f"
+        (fun ic -> Int64.to_string (In_channel.length ic) ^ ":"
+                   ^ In_channel.input_all ic)""",
+    "In_channel.seek": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = In_channel.open_bin "sandbox/f" in
+      In_channel.seek ic 4L;
+      let a = In_channel.really_input_string ic 3 in
+      In_channel.seek ic 0L;
+      let b = In_channel.input_char ic in
+      In_channel.seek ic 100L;
+      let p = In_channel.pos ic in
+      let e = In_channel.input_char ic in
+      In_channel.close ic;
+      soptstr a ^ "/" ^ (match b with Some c -> String.make 1 c | None -> "None")
+      ^ "/" ^ Int64.to_string p ^ "/"
+      ^ (match e with Some _ -> "Some" | None -> "None")""",
+    "In_channel.pos": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let p0 = In_channel.pos ic in
+      ignore (In_channel.input_line ic);
+      let p1 = In_channel.pos ic in
+      In_channel.seek ic 3L;
+      ignore (In_channel.input_char ic);
+      let p2 = In_channel.pos ic in
+      In_channel.close ic;
+      sjoin Int64.to_string [p0; p1; p2]""",
+    "In_channel.length": r"""sreset ();
+      swrite "sandbox/f" "0123456789"; swrite "sandbox/e" "";
+      let ic = In_channel.open_bin "sandbox/f" in
+      ignore (In_channel.input_char ic);
+      let n = In_channel.length ic in
+      In_channel.close ic;
+      let ic = In_channel.open_bin "sandbox/e" in
+      let m = In_channel.length ic in
+      In_channel.close ic;
+      Int64.to_string n ^ "/" ^ Int64.to_string m""",
+    "In_channel.close": r"""sreset ();
+      swrite "sandbox/f" "x";
+      let ic = In_channel.open_bin "sandbox/f" in
+      In_channel.close ic;
+      In_channel.close ic;
+      "double-ok|"
+      ^ scaught (fun () -> ignore (input_char ic); "read-closed") ^ "|"
+      ^ scaught (fun () -> Int64.to_string (In_channel.length ic))""",
+    "In_channel.close_noerr": r"""sreset ();
+      swrite "sandbox/f" "x";
+      let ic = In_channel.open_bin "sandbox/f" in
+      In_channel.close_noerr ic;
+      In_channel.close_noerr ic;
+      "ok" """,
+    "In_channel.input_char": r"""sreset ();
+      swrite "sandbox/f" "a\000";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let show = function Some c -> si (Char.code c) | None -> "None" in
+      let a = show (In_channel.input_char ic) in
+      let b = show (In_channel.input_char ic) in
+      let c = show (In_channel.input_char ic) in
+      In_channel.close ic; a ^ "/" ^ b ^ "/" ^ c""",
+    "In_channel.input_byte": r"""sreset ();
+      swrite "sandbox/f" "\255\000\127";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let a = In_channel.input_byte ic in
+      let b = In_channel.input_byte ic in
+      let c = In_channel.input_byte ic in
+      let d = In_channel.input_byte ic in
+      In_channel.close ic;
+      sjoin so [a; b; c; d]""",
+    "In_channel.input_line": r"""sreset ();
+      swrite "sandbox/f" "one\n\nlast-no-newline";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let a = In_channel.input_line ic in
+      let b = In_channel.input_line ic in
+      let c = In_channel.input_line ic in
+      let d = In_channel.input_line ic in
+      In_channel.close ic;
+      sjoin soptstr [a; b; c; d]""",
+    "In_channel.input": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let buf = Bytes.of_string "......" in
+      let n = In_channel.input ic buf 1 4 in
+      let m = In_channel.input ic buf 0 6 in
+      let e = In_channel.input ic buf 0 6 in
+      In_channel.close ic;
+      si n ^ "/" ^ si m ^ "/" ^ si e ^ "/" ^ Bytes.to_string buf""",
+    "In_channel.really_input": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let buf = Bytes.of_string "...................." in
+      let a = In_channel.really_input ic buf 2 4 in
+      let b = In_channel.really_input ic buf 0 20 in
+      In_channel.close ic;
+      sb (a = Some ()) ^ "/" ^ sb (b = None) ^ "/" ^ Bytes.to_string buf""",
+    "In_channel.really_input_string": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = In_channel.open_bin "sandbox/f" in
+      let a = In_channel.really_input_string ic 4 in
+      let b = In_channel.really_input_string ic 0 in
+      let c = In_channel.really_input_string ic 20 in
+      In_channel.close ic;
+      soptstr a ^ "/" ^ soptstr b ^ "/" ^ soptstr c""",
+    # 70000 bytes again, because input_all's growth path only runs
+    # when the first buffer was not the whole story, and a digest
+    # keeps the printed line short while still checking every byte.
+    "In_channel.input_all": r"""sreset ();
+      swrite "sandbox/e" "";
+      let big = String.init 70000 (fun i -> Char.chr ((i * 13) mod 256)) in
+      swrite "sandbox/big" big;
+      let ic = In_channel.open_bin "sandbox/e" in
+      let e = In_channel.input_all ic in
+      In_channel.close ic;
+      let ic = In_channel.open_bin "sandbox/big" in
+      ignore (In_channel.really_input_string ic 100);
+      let s = In_channel.input_all ic in
+      let again = In_channel.input_all ic in
+      In_channel.close ic;
+      "[" ^ e ^ "]/" ^ si (String.length s) ^ ":"
+      ^ Digest.to_hex (Digest.string s) ^ "/[" ^ again ^ "]" """,
+    # Unix makes no distinction, so what this can prove is that
+    # the call is accepted mid-stream and changes nothing.
+    "In_channel.set_binary_mode": r"""sreset ();
+      swrite "sandbox/f" "a\r\nb";
+      let ic = In_channel.open_text "sandbox/f" in
+      In_channel.set_binary_mode ic true;
+      let s = In_channel.input_all ic in
+      In_channel.set_binary_mode ic false;
+      In_channel.close ic; sesc s""",
+
+    # Out_channel, vendored the same way. Buffering gets observed
+    # through a second channel on the same file rather than taken
+    # on faith: buffered bytes are not there yet, flushed and
+    # unbuffered ones are.
+    "Out_channel.stdout": r"""output_string Out_channel.stdout "[oc-stdout]";
+      sb (Out_channel.stdout == stdout)""",
+    "Out_channel.stderr": r"""output_string Out_channel.stderr "";
+      sb (Out_channel.stderr == stderr)""",
+    "Out_channel.open_bin": r"""sreset ();
+      swrite "sandbox/f" "old longer content";
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "new\000";
+      Out_channel.close oc;
+      sesc (sread "sandbox/f") ^ "|"
+      ^ scaught (fun () -> ignore (Out_channel.open_bin "sandbox/no/f"); "ok")""",
+    "Out_channel.open_text": r"""sreset ();
+      let oc = Out_channel.open_text "sandbox/f" in
+      Out_channel.output_string oc "a\r\nb\n";
+      Out_channel.close oc;
+      sesc (sread "sandbox/f") ^ "/" ^ sperm "sandbox/f" """,
+    "Out_channel.open_gen": r"""sreset ();
+      swrite "sandbox/f" "start-";
+      let oc = Out_channel.open_gen [Open_append; Open_binary] 0o644 "sandbox/f" in
+      Out_channel.output_string oc "appended";
+      Out_channel.close oc;
+      let oc = Out_channel.open_gen [Open_creat; Open_excl; Open_wronly] 0o600 "sandbox/new" in
+      Out_channel.output_string oc "x";
+      Out_channel.close oc;
+      sread "sandbox/f" ^ "/" ^ sperm "sandbox/new" ^ "|"
+      ^ scaught (fun () ->
+          ignore (Out_channel.open_gen [Open_creat; Open_excl; Open_wronly]
+                    0o600 "sandbox/new"); "ok")""",
+    "Out_channel.with_open_bin": r"""sreset ();
+      let n = Out_channel.with_open_bin "sandbox/f" (fun oc ->
+                Out_channel.output_string oc "body"; 42) in
+      let saved = ref stdout in
+      let r = scaught (fun () ->
+                Out_channel.with_open_bin "sandbox/g"
+                  (fun oc -> saved := oc;
+                             Out_channel.output_string oc "partial";
+                             failwith "body")) in
+      si n ^ "/" ^ sread "sandbox/f" ^ "|" ^ r ^ "/" ^ sread "sandbox/g"
+      ^ "|" ^ scaught (fun () -> output_string !saved "x"; "still-open")""",
+    "Out_channel.with_open_text": r"""sreset ();
+      Out_channel.with_open_text "sandbox/f"
+        (fun oc -> Out_channel.output_string oc "text\n");
+      sesc (sread "sandbox/f")""",
+    "Out_channel.with_open_gen": r"""sreset ();
+      swrite "sandbox/f" "a-";
+      Out_channel.with_open_gen [Open_append; Open_binary] 0o644 "sandbox/f"
+        (fun oc -> Out_channel.output_string oc "b");
+      sread "sandbox/f" """,
+    # A seek past the end and a write there leaves a hole of NULs,
+    # and seeking back overwrites in place without truncating.
+    "Out_channel.seek": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "0123456789";
+      Out_channel.seek oc 3L;
+      Out_channel.output_string oc "XYZ";
+      Out_channel.seek oc 14L;
+      Out_channel.output_char oc '!';
+      Out_channel.close oc;
+      sesc (sread "sandbox/f")""",
+    "Out_channel.pos": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      let p0 = Out_channel.pos oc in
+      Out_channel.output_string oc "hello";
+      let p1 = Out_channel.pos oc in
+      Out_channel.flush oc;
+      let p2 = Out_channel.pos oc in
+      Out_channel.seek oc 2L;
+      let p3 = Out_channel.pos oc in
+      Out_channel.close oc;
+      sjoin Int64.to_string [p0; p1; p2; p3]""",
+    # length reports the file, not the buffer, so unflushed bytes
+    # do not count until they land.
+    "Out_channel.length": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "hello";
+      let a = Out_channel.length oc in
+      Out_channel.flush oc;
+      let b = Out_channel.length oc in
+      Out_channel.seek oc 0L;
+      let c = Out_channel.length oc in
+      Out_channel.close oc;
+      sjoin Int64.to_string [a; b; c]""",
+    "Out_channel.close": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "x";
+      Out_channel.close oc;
+      Out_channel.close oc;
+      Out_channel.flush oc;
+      sread "sandbox/f" ^ "|"
+      ^ scaught (fun () -> Out_channel.output_string oc "y"; "wrote-closed")
+      ^ "|" ^ scaught (fun () ->
+                let c = open_out_bin "/dev/full" in
+                output_string c "x"; Out_channel.close c; "full-ok")""",
+    "Out_channel.close_noerr": r"""sreset ();
+      let oc = open_out_bin "/dev/full" in
+      output_string oc "x";
+      Out_channel.close_noerr oc;
+      Out_channel.close_noerr oc;
+      "ok" """,
+    "Out_channel.flush": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "hi";
+      let before = sread "sandbox/f" in
+      Out_channel.flush oc;
+      let after = sread "sandbox/f" in
+      Out_channel.close oc;
+      "[" ^ before ^ "]/" ^ after ^ "|"
+      ^ scaught (fun () ->
+          let c = open_out_bin "/dev/full" in
+          output_string c "x";
+          let r = scaught (fun () -> Out_channel.flush c; "ok") in
+          close_out_noerr c; r)""",
+    # flush_all reaches every open channel and swallows the
+    # /dev/full error instead of letting it stop the others.
+    "Out_channel.flush_all": r"""sreset ();
+      let a = Out_channel.open_bin "sandbox/a" in
+      let b = Out_channel.open_bin "sandbox/b" in
+      let full = open_out_bin "/dev/full" in
+      Out_channel.output_string a "aaa";
+      Out_channel.output_string b "bbb";
+      output_string full "x";
+      Out_channel.flush_all ();
+      let r = sread "sandbox/a" ^ "/" ^ sread "sandbox/b" in
+      close_out_noerr full; Out_channel.close a; Out_channel.close b; r""",
+    "Out_channel.output_char": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      List.iter (Out_channel.output_char oc) ['a'; '\000'; '\255'; '\n'];
+      Out_channel.close oc; sesc (sread "sandbox/f")""",
+    "Out_channel.output_byte": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      List.iter (Out_channel.output_byte oc) [0; 65; 255; 300; -1];
+      Out_channel.close oc; sesc (sread "sandbox/f")""",
+    "Out_channel.output_string": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "";
+      Out_channel.output_string oc (String.make 70000 's');
+      Out_channel.output_string oc "end";
+      Out_channel.close oc;
+      let s = sread "sandbox/f" in
+      si (String.length s) ^ ":" ^ Digest.to_hex (Digest.string s)""",
+    "Out_channel.output_bytes": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_bytes oc (Bytes.of_string "by\000tes");
+      Out_channel.close oc; sesc (sread "sandbox/f")""",
+    "Out_channel.output": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output oc (Bytes.of_string "0123456789") 2 4;
+      Out_channel.output oc (Bytes.of_string "abc") 3 0;
+      let bad = scaught (fun () ->
+                  Out_channel.output oc (Bytes.of_string "abc") 2 5; "ok") in
+      Out_channel.close oc;
+      sread "sandbox/f" ^ "|" ^ bad""",
+    "Out_channel.output_substring": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_substring oc "0123456789" 7 3;
+      let bad = scaught (fun () ->
+                  Out_channel.output_substring oc "abc" (-1) 1; "ok") in
+      Out_channel.close oc;
+      sread "sandbox/f" ^ "|" ^ bad""",
+    "Out_channel.set_binary_mode": r"""sreset ();
+      let oc = Out_channel.open_text "sandbox/f" in
+      Out_channel.set_binary_mode oc true;
+      Out_channel.output_string oc "a\r\nb";
+      Out_channel.set_binary_mode oc false;
+      Out_channel.close oc; sesc (sread "sandbox/f")""",
+    # Turning buffering off flushes what was pending, and writes
+    # after that are visible through another channel at once.
+    "Out_channel.set_buffered": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      Out_channel.output_string oc "pending";
+      Out_channel.set_buffered oc false;
+      let flushed = sread "sandbox/f" in
+      Out_channel.output_string oc "+direct";
+      let direct = sread "sandbox/f" in
+      Out_channel.set_buffered oc true;
+      Out_channel.output_string oc "+hidden";
+      let hidden = sread "sandbox/f" in
+      Out_channel.close oc;
+      flushed ^ "/" ^ direct ^ "/" ^ hidden ^ "/" ^ sread "sandbox/f" """,
+    "Out_channel.is_buffered": r"""sreset ();
+      let oc = Out_channel.open_bin "sandbox/f" in
+      let a = Out_channel.is_buffered oc in
+      Out_channel.set_buffered oc false;
+      let b = Out_channel.is_buffered oc in
+      Out_channel.set_buffered oc true;
+      let c = Out_channel.is_buffered oc in
+      Out_channel.close oc;
+      sb a ^ "/" ^ sb b ^ "/" ^ sb c ^ "/"
+      ^ sb (Out_channel.is_buffered stdout) ^ "/"
+      ^ sb (Out_channel.is_buffered stderr)""",
+
+    # Stdlib's own input/output section, enumerated from
+    # stdlib.mli between its {1 Input/output} and {1 References}
+    # headings, LargeFile included. These are the channels
+    # themselves rather than wrappers, so the cases go after the
+    # buffer: positions that account for buffered bytes, short
+    # reads that keep what they got, error text, and the standard
+    # streams as the pipes the harness really gave us.
+    #
+    # stdin is a pipe carrying the harness's script, and the
+    # read_* cases below consume it in .mli order -- read_line,
+    # then read_int_opt twice, then read_int three times, the last
+    # at end of input. Nothing before them may read stdin, which
+    # is why this case only asks a pipe for its length and takes
+    # the Illegal seek both sides owe it.
+    "Stdlib.stdin": r"""sb (stdin == In_channel.stdin) ^ "|"
+      ^ scaught (fun () -> si (in_channel_length stdin))""",
+    "Stdlib.stdout": r"""output_string stdout "[stdout]";
+      sb (stdout == Out_channel.stdout) ^ "|"
+      ^ scaught (fun () -> si (out_channel_length stdout))""",
+    "Stdlib.stderr": r"""sb (stderr == Out_channel.stderr) ^ "/"
+      ^ sb (stderr != stdout)""",
+    # The print family writes to the real stdout, in the middle of
+    # the case's own line, and returns a marker after it. The two
+    # newline cases are the exception the format has to absorb:
+    # each one really does end a line early, so the sweep prints
+    # two more lines than it has cases, and main() reports lines
+    # and cases as the different numbers they are.
+    "Stdlib.print_char": r"""print_char 'P'; print_char 'c'; ":done" """,
+    "Stdlib.print_string": r"""print_string "printed "; print_string ""; ":done" """,
+    "Stdlib.print_bytes": r"""print_bytes (Bytes.of_string "bytes-out"); ":done" """,
+    "Stdlib.print_int": r"""print_int 42; print_char '/'; print_int (-7);
+      print_char '/'; print_int max_int; print_char '/';
+      print_int min_int; ":done" """,
+    "Stdlib.print_float": r"""print_float 1.5; print_char '/'; print_float (-0.25);
+      print_char '/'; print_float 1e20; print_char '/';
+      print_float infinity; ":done" """,
+    "Stdlib.print_endline": r"""print_endline "endline-text"; "after-endline" """,
+    "Stdlib.print_newline": r"""print_string "before"; print_newline ();
+      "after-newline" """,
+    # The prerr family can only prove here that it accepts its
+    # argument and returns, because the sweep compares stdout and
+    # stock's stderr carries its script warnings besides. The IO
+    # harness is where stderr gets compared byte for byte; these
+    # cases keep the enumeration honest about the names existing
+    # and not crashing, and no more than that.
+    "Stdlib.prerr_char": r"""prerr_char 'e'; "unit" """,
+    "Stdlib.prerr_string": r"""prerr_string "sweep-stderr "; "unit" """,
+    "Stdlib.prerr_bytes": r"""prerr_bytes (Bytes.of_string "bytes "); "unit" """,
+    "Stdlib.prerr_int": r"""prerr_int (-42); "unit" """,
+    "Stdlib.prerr_float": r"""prerr_float 2.5; "unit" """,
+    "Stdlib.prerr_endline": r"""prerr_endline "sweep-stderr-endline"; "unit" """,
+    "Stdlib.prerr_newline": r"""prerr_newline (); "unit" """,
+    # The stdin script, in the order main() writes it:
+    # "hello stdin", "not-an-int", "0x2a", "-17", "12x", and then
+    # end of input. Each reader takes the lines the comments here
+    # promise it, so changing one case means changing the script.
+    "Stdlib.read_line": r"""let s = read_line () in
+      "[" ^ s ^ "]/" ^ si (String.length s)""",
+    "Stdlib.read_int_opt": r"""let a = read_int_opt () in
+      let b = read_int_opt () in
+      so a ^ "/" ^ so b""",
+    "Stdlib.read_int": r"""let a = read_int () in
+      let b = scaught (fun () -> si (read_int ())) in
+      let c = scaught (fun () -> si (read_int ())) in
+      si a ^ "|" ^ b ^ "|" ^ c""",
+    "Stdlib.open_out": r"""sreset ();
+      swrite "sandbox/f" "old longer";
+      let oc = open_out "sandbox/f" in
+      output_string oc "a\r\nb";
+      close_out oc;
+      sesc (sread "sandbox/f") ^ "/" ^ sperm "sandbox/f" ^ "|"
+      ^ scaught (fun () -> ignore (open_out "sandbox"); "ok")""",
+    "Stdlib.open_out_bin": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "x";
+      close_out oc;
+      sperm "sandbox/f" ^ "|"
+      ^ scaught (fun () -> ignore (open_out_bin "sandbox/no/f"); "ok")""",
+    # The flags that change what a program can observe without
+    # the Unix module: append against truncate, excl refusing an
+    # existing file, creat with permissions (read back through
+    # stat, under the harness's fixed umask), and wronly without
+    # creat refusing a missing one.
+    "Stdlib.open_out_gen": r"""sreset ();
+      let oc = open_out_gen [Open_wronly; Open_creat; Open_trunc; Open_binary]
+                 0o640 "sandbox/f" in
+      output_string oc "first";
+      close_out oc;
+      let perms = sperm "sandbox/f" in
+      let oc = open_out_gen [Open_append; Open_binary] 0o644 "sandbox/f" in
+      output_string oc "-appended";
+      close_out oc;
+      let oc = open_out_gen [Open_wronly; Open_binary] 0o644 "sandbox/f" in
+      output_string oc "XX";
+      close_out oc;
+      perms ^ "/" ^ sread "sandbox/f" ^ "|"
+      ^ scaught (fun () ->
+          ignore (open_out_gen [Open_wronly] 0o644 "sandbox/missing"); "ok")
+      ^ "|"
+      ^ scaught (fun () ->
+          ignore (open_out_gen [Open_wronly; Open_creat; Open_excl]
+                    0o644 "sandbox/f"); "ok")""",
+    "Stdlib.flush": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "buffered";
+      let before = sread "sandbox/f" in
+      flush oc;
+      flush oc;
+      let after = sread "sandbox/f" in
+      close_out oc;
+      flush oc;
+      "[" ^ before ^ "]/" ^ after""",
+    "Stdlib.flush_all": r"""sreset ();
+      let a = open_out_bin "sandbox/a" in
+      let full = open_out_bin "/dev/full" in
+      output_string a "landed";
+      output_string full "x";
+      flush_all ();
+      let r = sread "sandbox/a" in
+      close_out_noerr full; close_out a; r""",
+    "Stdlib.output_char": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      for i = 0 to 255 do output_char oc (Char.chr i) done;
+      close_out oc;
+      let s = sread "sandbox/f" in
+      si (String.length s) ^ ":" ^ Digest.to_hex (Digest.string s)""",
+    "Stdlib.output_string": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc (String.make 65535 'a');
+      output_string oc (String.make 65537 'b');
+      close_out oc;
+      let s = sread "sandbox/f" in
+      si (String.length s) ^ ":" ^ Digest.to_hex (Digest.string s)""",
+    "Stdlib.output_bytes": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_bytes oc (Bytes.init 1000 (fun i -> Char.chr (i mod 256)));
+      close_out oc;
+      Digest.to_hex (Digest.file "sandbox/f")""",
+    "Stdlib.output": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      let b = Bytes.of_string "0123456789" in
+      output oc b 0 10;
+      output oc b 10 0;
+      let e1 = scaught (fun () -> output oc b (-1) 1; "ok") in
+      let e2 = scaught (fun () -> output oc b 0 11; "ok") in
+      let e3 = scaught (fun () -> output oc b 5 (-1); "ok") in
+      close_out oc;
+      sread "sandbox/f" ^ "|" ^ e1 ^ "," ^ e2 ^ "," ^ e3""",
+    "Stdlib.output_substring": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_substring oc "0123456789" 3 4;
+      let e = scaught (fun () -> output_substring oc "abc" 2 2; "ok") in
+      close_out oc;
+      sread "sandbox/f" ^ "|" ^ e""",
+    "Stdlib.output_byte": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      List.iter (output_byte oc) [65; 256; -256; 511; -1];
+      close_out oc; sesc (sread "sandbox/f")""",
+    # Four big-endian bytes, truncated to 32 bits, read back raw
+    # so the byte order itself is what prints.
+    "Stdlib.output_binary_int": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      List.iter (output_binary_int oc)
+        [0x01020304; -1; 0; (1 lsl 32) + 5; -0x80000000];
+      close_out oc; sesc (sread "sandbox/f")""",
+    "Stdlib.seek_out": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "0123456789";
+      seek_out oc 0;
+      output_string oc "AB";
+      seek_out oc 20;
+      output_char oc 'z';
+      close_out oc;
+      sesc (sread "sandbox/f")""",
+    "Stdlib.pos_out": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc (String.make 70000 'x');
+      let a = pos_out oc in
+      output_string oc "y";
+      let b = pos_out oc in
+      seek_out oc 10;
+      let c = pos_out oc in
+      close_out oc;
+      sl [a; b; c]""",
+    "Stdlib.out_channel_length": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let oc = open_out_gen [Open_wronly; Open_binary] 0o644 "sandbox/f" in
+      let a = out_channel_length oc in
+      output_string oc "xy";
+      let b = out_channel_length oc in
+      flush oc;
+      let c = out_channel_length oc in
+      close_out oc;
+      sl [a; b; c]""",
+    "Stdlib.close_out": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "flushed-by-close";
+      close_out oc;
+      close_out oc;
+      sread "sandbox/f" ^ "|"
+      ^ scaught (fun () -> output_char oc 'x'; "ok") ^ "|"
+      ^ scaught (fun () ->
+          let c = open_out_bin "/dev/full" in
+          output_string c "x"; close_out c; "ok")""",
+    "Stdlib.close_out_noerr": r"""let oc = open_out_bin "/dev/full" in
+      output_string oc "x";
+      close_out_noerr oc;
+      close_out_noerr oc;
+      "ok" """,
+    "Stdlib.set_binary_mode_out": r"""sreset ();
+      let oc = open_out "sandbox/f" in
+      set_binary_mode_out oc true;
+      output_string oc "a\r\nb";
+      set_binary_mode_out oc false;
+      close_out oc; sesc (sread "sandbox/f")""",
+    "Stdlib.open_in": r"""sreset ();
+      swrite "sandbox/f" "a\r\nb\n";
+      let ic = open_in "sandbox/f" in
+      let a = input_line ic in
+      close_in ic;
+      si (String.length a) ^ "|"
+      ^ scaught (fun () -> ignore (open_in "sandbox/missing"); "ok")""",
+    # A directory opens and then refuses the read, which is the
+    # shape of error a program that trusts open_in gets.
+    "Stdlib.open_in_bin": r"""sreset ();
+      swrite "sandbox/f" "x"; Sys.mkdir "sandbox/d" 0o755;
+      let ic = open_in_bin "sandbox/d" in
+      let r = scaught (fun () -> si (input_byte ic)) in
+      close_in_noerr ic;
+      r ^ "|"
+      ^ scaught (fun () -> ignore (open_in_bin "sandbox/missing"); "ok")""",
+    "Stdlib.open_in_gen": r"""sreset ();
+      swrite "sandbox/f" "data";
+      let ic = open_in_gen [Open_rdonly; Open_binary] 0 "sandbox/f" in
+      let s = really_input_string ic 4 in
+      close_in ic;
+      let ic = open_in_gen [Open_creat; Open_rdonly] 0o600 "sandbox/new" in
+      let n = in_channel_length ic in
+      close_in ic;
+      s ^ "/" ^ si n ^ "/" ^ sperm "sandbox/new" ^ "|"
+      ^ scaught (fun () ->
+          ignore (open_in_gen [Open_rdonly] 0 "sandbox/missing"); "ok")""",
+    "Stdlib.input_char": r"""sreset ();
+      swrite "sandbox/f" "ab";
+      let ic = open_in_bin "sandbox/f" in
+      let a = input_char ic in
+      let b = input_char ic in
+      let e = scaught (fun () -> String.make 1 (input_char ic)) in
+      let e2 = scaught (fun () -> String.make 1 (input_char ic)) in
+      close_in ic;
+      String.make 1 a ^ String.make 1 b ^ "|" ^ e ^ "," ^ e2""",
+    # CRLF keeps its carriage return on Unix, an empty line is a
+    # line, a final line without a newline still returns, and only
+    # the read after that is End_of_file. A line longer than the
+    # channel buffer comes through the slow path whole.
+    "Stdlib.input_line": r"""sreset ();
+      swrite "sandbox/f" ("a\r\nb\n\n" ^ String.make 70000 'L' ^ "\nlast");
+      let ic = open_in_bin "sandbox/f" in
+      let a = input_line ic in
+      let b = input_line ic in
+      let c = input_line ic in
+      let big = input_line ic in
+      let last = input_line ic in
+      let e = scaught (fun () -> input_line ic) in
+      close_in ic;
+      sesc a ^ "/" ^ b ^ "/[" ^ c ^ "]/" ^ si (String.length big) ^ ":"
+      ^ Digest.to_hex (Digest.string big) ^ "/" ^ last ^ "|" ^ e""",
+    "Stdlib.input": r"""sreset ();
+      swrite "sandbox/f" (String.make 70000 'i');
+      let ic = open_in_bin "sandbox/f" in
+      let buf = Bytes.create 70000 in
+      let rec drain n =
+        let r = input ic buf n (70000 - n) in
+        if r = 0 then n else drain (n + r)
+      in
+      let total = drain 0 in
+      let eof = input ic buf 0 10 in
+      let zero = input ic buf 0 0 in
+      let e1 = scaught (fun () -> si (input ic buf (-1) 1)) in
+      let e2 = scaught (fun () -> si (input ic buf 0 70001)) in
+      close_in ic;
+      si total ^ "/" ^ si eof ^ "/" ^ si zero ^ ":"
+      ^ Digest.to_hex (Digest.bytes buf) ^ "|" ^ e1 ^ "," ^ e2""",
+    # A short really_input raises End_of_file with the bytes it
+    # did get already in the buffer and the position at the end,
+    # which is observable and worth pinning.
+    "Stdlib.really_input": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      let buf = Bytes.of_string "...................." in
+      really_input ic buf 2 4;
+      let mid = Bytes.to_string buf in
+      let e = scaught (fun () -> really_input ic buf 0 20; "ok") in
+      let p = pos_in ic in
+      close_in ic;
+      mid ^ "|" ^ e ^ "/" ^ Bytes.to_string buf ^ "/" ^ si p""",
+    "Stdlib.really_input_string": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      let a = really_input_string ic 4 in
+      let z = really_input_string ic 0 in
+      let e = scaught (fun () -> really_input_string ic 20) in
+      let p = pos_in ic in
+      close_in ic;
+      a ^ "/[" ^ z ^ "]|" ^ e ^ "/" ^ si p ^ "|"
+      ^ scaught (fun () ->
+          let c = open_in_bin "sandbox/f" in
+          let r = scaught (fun () -> really_input_string c (-1)) in
+          close_in c; r)""",
+    "Stdlib.input_byte": r"""sreset ();
+      swrite "sandbox/f" "\000\127\128\255";
+      let ic = open_in_bin "sandbox/f" in
+      let a = input_byte ic in
+      let b = input_byte ic in
+      let c = input_byte ic in
+      let d = input_byte ic in
+      let e = scaught (fun () -> si (input_byte ic)) in
+      close_in ic;
+      sl [a; b; c; d] ^ "|" ^ e""",
+    # Sign-extended from 32 bits, and a partial int at the end is
+    # End_of_file rather than a short value.
+    "Stdlib.input_binary_int": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      List.iter (output_binary_int oc) [0x01020304; -1; -0x80000000; 0];
+      output_string oc "ab";
+      close_out oc;
+      let ic = open_in_bin "sandbox/f" in
+      let a = input_binary_int ic in
+      let b = input_binary_int ic in
+      let c = input_binary_int ic in
+      let d = input_binary_int ic in
+      let e = scaught (fun () -> si (input_binary_int ic)) in
+      close_in ic;
+      sl [a; b; c; d] ^ "|" ^ e""",
+    "Stdlib.seek_in": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      ignore (really_input_string ic 10);
+      seek_in ic 5;
+      let a = really_input_string ic 2 in
+      seek_in ic 100;
+      let p = pos_in ic in
+      let e = scaught (fun () -> si (input_byte ic)) in
+      seek_in ic 0;
+      let b = input_char ic in
+      close_in ic;
+      a ^ "/" ^ si p ^ "|" ^ e ^ "/" ^ String.make 1 b""",
+    # pos_in accounts for bytes sitting in the buffer, so reading
+    # one byte from a big file moves it by one, not by a bufferful.
+    "Stdlib.pos_in": r"""sreset ();
+      swrite "sandbox/f" (String.make 70000 'p');
+      let ic = open_in_bin "sandbox/f" in
+      let p0 = pos_in ic in
+      ignore (input_char ic);
+      let p1 = pos_in ic in
+      ignore (really_input_string ic 69999);
+      let p2 = pos_in ic in
+      seek_in ic 65536;
+      let p3 = pos_in ic in
+      close_in ic;
+      sl [p0; p1; p2; p3]""",
+    "Stdlib.in_channel_length": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      ignore (input_char ic);
+      let a = in_channel_length ic in
+      let p = pos_in ic in
+      close_in ic;
+      si a ^ "/" ^ si p ^ "|"
+      ^ scaught (fun () -> si (in_channel_length ic))""",
+    "Stdlib.close_in": r"""sreset ();
+      swrite "sandbox/f" "x";
+      let ic = open_in_bin "sandbox/f" in
+      close_in ic;
+      close_in ic;
+      "double-ok|" ^ scaught (fun () -> si (input_byte ic))""",
+    "Stdlib.close_in_noerr": r"""sreset ();
+      swrite "sandbox/f" "x";
+      let ic = open_in_bin "sandbox/f" in
+      close_in_noerr ic;
+      close_in_noerr ic;
+      "ok" """,
+    "Stdlib.set_binary_mode_in": r"""sreset ();
+      swrite "sandbox/f" "a\r\nb";
+      let ic = open_in "sandbox/f" in
+      set_binary_mode_in ic true;
+      let s = really_input_string ic 4 in
+      set_binary_mode_in ic false;
+      close_in ic; sesc s""",
+    # LargeFile is the int64 spelling of the same positions, so
+    # the cases check the two spellings agree on one channel
+    # rather than repeating the file work.
+    "Stdlib.LargeFile.seek_out": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "0123456789";
+      LargeFile.seek_out oc 4L;
+      output_string oc "XX";
+      LargeFile.seek_out oc 12L;
+      output_char oc '!';
+      close_out oc; sesc (sread "sandbox/f")""",
+    "Stdlib.LargeFile.pos_out": r"""sreset ();
+      let oc = open_out_bin "sandbox/f" in
+      output_string oc "hello";
+      let a = LargeFile.pos_out oc in
+      let b = pos_out oc in
+      close_out oc;
+      Int64.to_string a ^ "/" ^ si b""",
+    "Stdlib.LargeFile.out_channel_length": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let oc = open_out_gen [Open_wronly; Open_binary] 0o644 "sandbox/f" in
+      let a = LargeFile.out_channel_length oc in
+      close_out oc; Int64.to_string a""",
+    "Stdlib.LargeFile.seek_in": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      LargeFile.seek_in ic 7L;
+      let a = really_input_string ic 3 in
+      LargeFile.seek_in ic 0L;
+      let b = input_char ic in
+      close_in ic;
+      a ^ "/" ^ String.make 1 b""",
+    "Stdlib.LargeFile.pos_in": r"""sreset ();
+      swrite "sandbox/f" "0123456789";
+      let ic = open_in_bin "sandbox/f" in
+      ignore (really_input_string ic 3);
+      let a = LargeFile.pos_in ic in
+      let b = pos_in ic in
+      close_in ic;
+      Int64.to_string a ^ "/" ^ si b""",
+    "Stdlib.LargeFile.in_channel_length": r"""sreset ();
+      swrite "sandbox/f" (String.make 70000 'x');
+      let ic = open_in_bin "sandbox/f" in
+      let a = LargeFile.in_channel_length ic in
+      close_in ic; Int64.to_string a""",
+})
+
+# The signal constants are abstract negative numbers in sys.ml and
+# a program can print them, so each one gets its own line even
+# though handlers refuse by name. One generator, because twenty-
+# eight hand-written copies of the same case would only invite a
+# typo the enumeration would then report as a gap.
+for _sig in ["sigabrt", "sigalrm", "sigfpe", "sighup", "sigill",
+             "sigint", "sigkill", "sigpipe", "sigquit", "sigsegv",
+             "sigterm", "sigusr1", "sigusr2", "sigchld", "sigcont",
+             "sigstop", "sigtstp", "sigttin", "sigttou", "sigvtalrm",
+             "sigprof", "sigbus", "sigpoll", "sigsys", "sigtrap",
+             "sigurg", "sigxcpu", "sigxfsz"]:
+    CASES[f"Sys.{_sig}"] = f"si Sys.{_sig}"
+
+# Why each uncovered name has no case. The enumeration still counts
+# them, the report prints them with these reasons, and the exit
+# code judges only the lines that ran, so honest coverage does not
+# turn the gate red. A name that goes missing without an entry
+# here prints as having no recorded reason, which is the prompt to
+# either write its case or say why there isn't one.
+UNCOVERED = {
+    "Sys.signal": "handlers refuse by name; the backend has no sigaction exit yet, and the constants are covered",
+    "Sys.set_signal": "handlers refuse by name, as Sys.signal",
+    "Sys.catch_break": "handlers refuse by name, as Sys.signal",
+    # Not a gap but a deliberate difference: we report
+    # Other \"ocaml-sa\", the script reference reports Bytecode and
+    # a stock native binary reports Native. A case could only
+    # pass by pretending one of those away, so the name stays
+    # uncovered and the deviation stays visible in the reading.
+    "Sys.backend_type": "deliberate difference: Other \"ocaml-sa\" against the reference's Bytecode",
+    "Sys.Immediate64.Make.repr": "a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles",
+    "Stdlib.output_value": "Marshal is its own section; the channel under it is real and covered",
+    "Stdlib.input_value": "Marshal is its own section, as output_value",
+    "Stdlib.read_float": "correctly rounded decimal parsing is still owed",
+    "Stdlib.read_float_opt": "correctly rounded decimal parsing is still owed, as read_float",
+}
+
 HEADER = """
 let si = string_of_int
 let sb b = if b then "true" else "false"
@@ -1144,6 +2393,44 @@ let sweep_ht_float () =
           "" (List.of_seq (Hashtbl.to_seq h))
   ^ "}" ^ si (Hashtbl.find h nan) ^ "/" ^ si (Hashtbl.find h 0.)
   ^ sl (Hashtbl.find_all h (-0.)) ^ si (Hashtbl.length h)
+(* File fixtures. The harness runs stock and us one after the other
+   in the same working directory, so sreset is what keeps the cases
+   honest: back to the starting directory, sandbox removed whole
+   and rebuilt empty, every file a case reads built by that case.
+   scaught prints exception text in full, Sys_error paths included,
+   because the paths are relative and the text is part of the
+   contract. sperm goes through stat because the Unix module is not
+   in this program and permissions would otherwise be a promise
+   nobody checked; the paths it sees are the simple ones the cases
+   made. *)
+let sroot = Sys.getcwd ()
+let scaught f =
+  try f () with
+  | Sys_error s -> "Sys_error:" ^ s
+  | End_of_file -> "End_of_file"
+  | Invalid_argument s -> "Invalid:" ^ s
+  | Failure s -> "Failure:" ^ s
+  | Not_found -> "Not_found"
+let rec sclean p =
+  if Sys.file_exists p then
+    if Sys.is_directory p then begin
+      Array.iter (fun n -> sclean (p ^ "/" ^ n)) (Sys.readdir p);
+      Sys.rmdir p
+    end else Sys.remove p
+let sreset () =
+  Sys.chdir sroot; sclean "sandbox"; Sys.mkdir "sandbox" 0o755
+let swrite p s =
+  let oc = open_out_bin p in output_string oc s; close_out oc
+let sread p =
+  let ic = open_in_bin p in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic; s
+let sesc s = hexb (Bytes.of_string s)
+let sstrs l = "[" ^ List.fold_left (fun a x -> a ^ x ^ ";") "" l ^ "]"
+let soptstr = function Some s -> "Some [" ^ s ^ "]" | None -> "None"
+let sperm p =
+  ignore (Sys.command ("stat -c %a " ^ p ^ " > sandbox/.perm 2>/dev/null"));
+  String.trim (sread "sandbox/.perm")
 let run name f =
   print_string name; print_char '=';
   (try print_string (f ())
@@ -1188,6 +2475,38 @@ def surface():
         for m in re.finditer(r"^\s*(?:val|external)\s+([a-z][a-zA-Z0-9_']*)",
                              sig.group(1), re.M):
             names.append(f"{prefix}.{m.group(1)}")
+    # Stdlib's top-level channels live inside stdlib.mli, which is
+    # far too big to enumerate whole, so this cuts out its
+    # {1 Input/output} section by heading and scans that. The
+    # section runs to {1 References}, and LargeFile sits inside it
+    # as an indented sig, so its six values are cut out first and
+    # kept under their own prefix while the top-level scan, which
+    # only matches at the start of a line, cannot double-count
+    # them. exit and at_exit are the {1 Program termination}
+    # section, not this one, and unsafe_really_input is marked
+    # system use only; neither belongs to an IO enumeration, and
+    # the termination behaviour has its own harness.
+    text = open(os.path.join(stdlib, "stdlib.mli")).read()
+    io = re.search(r"\{1 Input/output\}(.*?)\{1 References\}",
+                   text, flags=re.S)
+    if io is None:
+        raise SystemExit("sweep: no Input/output section in stdlib.mli")
+    io = re.sub(r"\(\*.*?\*\)", "", io.group(1), flags=re.S)
+    for m in re.finditer(r"^(?:val|external)\s+([a-z][a-zA-Z0-9_']*)",
+                         io, re.M):
+        names.append(f"Stdlib.{m.group(1)}")
+    large = re.search(r"module LargeFile\s*:\s*sig\b(.*?)\bend\b",
+                      io, flags=re.S)
+    if large is None:
+        raise SystemExit("sweep: no LargeFile signature in stdlib.mli")
+    for m in re.finditer(r"^\s*(?:val|external)\s+([a-z][a-zA-Z0-9_']*)",
+                         large.group(1), re.M):
+        names.append(f"Stdlib.LargeFile.{m.group(1)}")
+    # The one name no scan above can see: Sys.Immediate64 nests a
+    # functor whose result sig holds repr, and SIGNATURES' cut
+    # stops at the first end, which belongs to Non_immediate. It
+    # goes in by hand so the denominator does not quietly lose it.
+    names.append("Sys.Immediate64.Make.repr")
     return names
 
 
@@ -1228,9 +2547,49 @@ def main():
     # hashtbl reads the same variables stock does, so both runs get
     # them scrubbed.
     env = {k: v for k, v in os.environ.items()
-           if k not in ("OCAMLRUNPARAM", "CAMLRUNPARAM")}
-    ref = subprocess.run(["ocaml", src], capture_output=True, text=True,
-                         env=env)
+           if k not in ("OCAMLRUNPARAM", "CAMLRUNPARAM",
+                        "OCAML_SA_SWEEP_ABSENT")}
+    # What the file and system cases get from their surroundings,
+    # identical on both sides. The working directory is the work
+    # dir itself, so the cases' sandbox lands there whatever
+    # directory the sweep was invoked from and Sys.getcwd has a
+    # real value to agree on; the cases rebuild that sandbox per
+    # case, which is what makes running second in it safe. TMPDIR
+    # contains the default-directory temporary files, the two
+    # OCAML_SA_SWEEP variables give getenv a value and an empty
+    # value to tell apart from the scrubbed absent one, and the
+    # umask is fixed here, once, so permissions read back through
+    # stat do not depend on the caller's shell. The arguments go
+    # after argv.(0) on both sides -- a script path for stock, the
+    # binary for us -- and include a space and an empty string,
+    # the two arguments quoting bugs eat. stdin is a five-line
+    # script the read_* cases consume in .mli order, ending at
+    # end of input on purpose; nothing else may read it.
+    tmp = os.path.join(WORK, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    env.update({"TMPDIR": tmp,
+                "OCAML_SA_SWEEP": "sweep-value-42",
+                "OCAML_SA_SWEEP_EMPTY": ""})
+    os.umask(0o022)
+    args = ["sweep-arg", "second arg", "--flag=1", ""]
+    stdin = "hello stdin\nnot-an-int\n0x2a\n-17\n12x\n"
+    ref = subprocess.run(["ocaml", src] + args, capture_output=True,
+                         text=True, env=env, cwd=WORK, input=stdin,
+                         timeout=60)
+    # The backend recurses with the size of the whole program and
+    # crossed the default 8MB stack somewhere between 750 and 800
+    # cases (a 5.2MB .sa, "Fatal error: exception Stack overflow"
+    # from build-asm within a second, while our frontend compiles
+    # the same program fine and 16MB is enough for the backend).
+    # That is a backend bug for bear, not something the sweep
+    # should hide by shrinking, so the build gets a bigger stack
+    # and the reading stays about the library.
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    want = 64 * 1024 * 1024
+    if hard != resource.RLIM_INFINITY:
+        want = min(want, hard)
+    if soft < want:
+        resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
     build = subprocess.run(
         [os.path.join(HERE, "compile.sh"), src, "-o", os.path.join(WORK, "sweep")],
         capture_output=True, text=True)
@@ -1238,20 +2597,49 @@ def main():
         print("sweep build failed:")
         print(build.stdout[-2000:], build.stderr[-2000:])
         return 1
-    got = subprocess.run([os.path.join(WORK, "sweep")],
-                         capture_output=True, text=True, timeout=30,
-                         env=env)
+    # A hang is a result too, and the lines printed before it say
+    # exactly which case stopped -- run flushes per case -- so a
+    # timeout keeps the partial output instead of raising through
+    # the reading.
+    try:
+        got = subprocess.run([os.path.join(WORK, "sweep")] + args,
+                             capture_output=True, text=True, timeout=60,
+                             env=env, cwd=WORK, input=stdin)
+        got_stdout, got_stderr, got_rc = got.stdout, got.stderr, got.returncode
+    except subprocess.TimeoutExpired as e:
+        got_stdout = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        got_stderr = (e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+        got_rc = "timeout"
+        lines = got_stdout.splitlines()
+        print(f"  ours timed out after {len(lines)} lines; last line: "
+              f"{lines[-1]!r}" if lines else "  ours timed out silently")
     ref_lines = ref.stdout.splitlines()
-    got_lines = got.stdout.splitlines()
+    got_lines = got_stdout.splitlines()
     passed = sum(1 for a, b in zip(ref_lines, got_lines) if a == b)
     total = max(len(ref_lines), len(got_lines))
     for a, b in zip(ref_lines, got_lines):
         if a != b:
             print(f"  mismatch: stock {a!r} ours {b!r}")
-    print(f"sweep: {passed}/{total} cases match stock 4.14.1; "
-          f"coverage {len(covered)}/{len(names)} enumerated .mli values"
-          + (f"; uncovered: {', '.join(missing)}" if missing else ""))
-    return 0 if passed == total and ref.returncode == 0 else 1
+    # Lines and cases are different numbers now that print_endline
+    # and print_newline really end a line each, so the reading
+    # gives both rather than calling lines cases. Uncovered names
+    # print with the reason recorded in UNCOVERED; one without an
+    # entry there is a case somebody still owes.
+    if ref.returncode != 0:
+        print(f"  stock exited {ref.returncode}: {ref.stderr[-500:]!r}")
+    if got_rc != 0:
+        print(f"  ours exited {got_rc}: {got_stderr[-500:]!r}")
+    print(f"sweep: {passed}/{total} lines match stock 4.14.1 "
+          f"({len(covered)} cases); "
+          f"coverage {len(covered)}/{len(names)} enumerated .mli values")
+    for name in missing:
+        print(f"  uncovered: {name} -- "
+              f"{UNCOVERED.get(name, 'no recorded reason')}")
+    stale = [n for n in UNCOVERED if n not in missing]
+    if stale:
+        print(f"  UNCOVERED is stale about: {', '.join(stale)}")
+    return 0 if (passed == total and ref.returncode == 0
+                 and got_rc == 0) else 1
 
 
 if __name__ == "__main__":

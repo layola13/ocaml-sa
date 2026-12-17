@@ -54,3 +54,11 @@ vendored, because its MD5 core maps onto sa_std's `sa_md5` and only
 the hex face is ours. `Digest.channel`, `Digest.file` and
 `Digest.input` wait for the IO section, and the sweep lists them as
 uncovered rather than pretending.
+
+Section 18 added `filename.ml`, `in_channel.ml` and `out_channel.ml`.
+The channel wrappers ride on the real channel runtime, which is an
+OCaml unit the compiler builds first over raw fd primitives mapped
+onto sa_std; Filename needs only `caml_sys_open`/`caml_sys_close`
+rows in the primitive table and one literal `Printf.sprintf` for
+temporary names, which the frontend's narrow literal-format path
+covers until the Printf section does formats properly.

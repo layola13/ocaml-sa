@@ -1,0 +1,30 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "text": ""
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "text": ""
+      }
+    },
+    {
+      "name": "null",
+      "stdin": {
+        "mode": "null"
+      }
+    },
+    {
+      "name": "closed",
+      "stdin": {
+        "mode": "closed"
+      }
+    }
+  ]
+}

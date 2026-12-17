@@ -1,0 +1,28 @@
+{
+  "variants": [
+    {
+      "name": "exit-in-handler",
+      "argv": [
+        "exit-in-handler"
+      ]
+    },
+    {
+      "name": "exit-in-handler-end",
+      "argv": [
+        "exit-in-handler-end"
+      ]
+    },
+    {
+      "name": "raise-during-uncaught",
+      "argv": [
+        "raise-during-uncaught"
+      ]
+    },
+    {
+      "name": "command-in-handler",
+      "argv": [
+        "command-in-handler"
+      ]
+    }
+  ]
+}

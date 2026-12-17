@@ -1,0 +1,16 @@
+{
+  "variants": [
+    {
+      "name": "end",
+      "argv": [
+        "end"
+      ]
+    },
+    {
+      "name": "explicit",
+      "argv": [
+        "explicit"
+      ]
+    }
+  ]
+}

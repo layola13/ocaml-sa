@@ -1,0 +1,18 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "text": "abcdef\n"
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "text": "abcdef\n"
+      }
+    }
+  ]
+}

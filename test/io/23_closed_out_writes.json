@@ -1,0 +1,67 @@
+{
+  "variants": [
+    {
+      "name": "char",
+      "argv": [
+        "char"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "string",
+      "argv": [
+        "string"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "bytes",
+      "argv": [
+        "bytes"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "byte",
+      "argv": [
+        "byte"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "binary_int",
+      "argv": [
+        "binary_int"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "char-then-string",
+      "argv": [
+        "char-then-string"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "unbuffered",
+      "argv": [
+        "unbuffered"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "seek-1",
+      "argv": [
+        "seek-1"
+      ],
+      "timeout": 3
+    },
+    {
+      "name": "recycled",
+      "argv": [
+        "recycled"
+      ],
+      "timeout": 3
+    }
+  ]
+}

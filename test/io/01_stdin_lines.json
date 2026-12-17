@@ -1,0 +1,18 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "text": "first\r\nsecond\n\n\r\nthird\u0000withÿbytes\nlast-no-newline"
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "text": "first\r\nsecond\n\n\r\nthird\u0000withÿbytes\nlast-no-newline"
+      }
+    }
+  ]
+}

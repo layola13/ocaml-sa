@@ -29,11 +29,11 @@ done
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
   [n3_stdlib_string]="Stdlib.Printf.printf (not vendored"
-  [n5_map]="Stdlib.Sys.command (not vendored"
+  [n5_map]="Stdlib.Sys.set_signal (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
-  [n15_array_map]="Stdlib.Digest.file (not vendored"
+  [n15_array_map]="Stdlib.output_value (Marshal is its own section"
   [n16_array_unsafe]="Stdlib.Marshal.to_string (not vendored"
   [n11_unsafe]="Stdlib.Arg.parse (not vendored"
   [n12_global_in_func]="is required but not provided"
@@ -116,6 +116,18 @@ else
   echo "FAIL cycle (wrong diagnostic)"; sed 's/^/  /' "$WORK/cycle.log"; fail=$((fail+1)); failed="$failed cycle"
 fi
 
+# The README example, compiled and compared against stock like
+# everything else, so the first program a reader tries cannot rot
+# while the corpus stays green.
+ocaml "$HERE/examples/hello.ml" > "$WORK/hello.ref" 2>"$WORK/hello.ref.err"; ref_code=$?
+if "$HERE/compile.sh" "$HERE/examples/hello.ml" -o "$WORK/hello" > "$WORK/hello.build.log" 2>&1 \
+   && timeout 10 "$WORK/hello" > "$WORK/hello.out" 2>"$WORK/hello.err" \
+   && cmp -s "$WORK/hello.ref" "$WORK/hello.out"; then
+  echo "ok   examples/hello ($(wc -c < "$WORK/hello.out") bytes, matches stock)"; pass=$((pass+1))
+else
+  echo "FAIL examples/hello"; sed 's/^/  /' "$WORK/hello.build.log"; diff "$WORK/hello.ref" "$WORK/hello.out" 2>/dev/null | sed 's/^/  /'
+  fail=$((fail+1)); failed="$failed hello"
+fi
 # .sa snapshot diff, borrowed from the sa_plugin_sla equivalence gate.
 # The differential corpus catches behaviour; this catches emission
 # drift during a refactor that behaviour alone would let through.
@@ -141,6 +153,15 @@ if python3 "$HERE/test/stdlib_sweep.py" > "$WORK/sweep.log" 2>&1; then
 else
   echo "FAIL sweep"; sed 's/^/  /' "$WORK/sweep.log"
   fail=$((fail+1)); failed="$failed sweep"
+fi
+# IO and Sys differential harness: each case runs stock and ours in
+# fresh directories and compares stdout, stderr, exit code and the
+# whole resulting tree, with stdin fed by pipe and by redirection.
+if python3 "$HERE/test/run_io.py" > "$WORK/io.log" 2>&1; then
+  echo "ok   io: $(tail -n 1 "$WORK/io.log")"; pass=$((pass+1))
+else
+  echo "FAIL io"; sed 's/^/  /' "$WORK/io.log"
+  fail=$((fail+1)); failed="$failed io"
 fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend

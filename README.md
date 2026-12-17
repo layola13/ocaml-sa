@@ -12,7 +12,31 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
 
-后端默认找 ../ocaml-sci-bear 的 main.exe，可用 OCAML_SCI 环境变量指别处。
+后端默认找 ../ocaml-sci-47b 的 main.exe（bear-ocaml-asm 47b6f6a），
+可用 OCAML_SCI 环境变量指别处。需要 OCaml 4.14.1、dune，以及 as 和 ld。
+
+## Hello, world
+
+examples/hello.ml 不只是一行 print_endline：它用了 List.iter、
+List.fold_left 和 String.length，所以跑通就说明标准库那条链是真的——
+List 是 stdlib/ 下未改一字的官方 4.14.1 源码，由 ocaml-sa 自己编译。
+
+    ./compile.sh examples/hello.ml -o /tmp/hello && /tmp/hello
+
+输出（2026-12-17 亲自编出来跑的，和原版 ocaml 4.14.1 逐字节一致，
+退出码 0）：
+
+    Hello, world!
+      hello, OCaml!
+      hello, SA!
+      hello, x86-64!
+    greeted 3 names, 13 characters in all
+
+生成的 SA 在输出文件旁边：上面这条命令的中间产物是 /tmp/hello.sa
+（可读的 SA 文本）和 /tmp/hello.s（后端出的 x86-64 ASM）。hello.sa 有
+五万多行，因为运行时和它用到的 vendored 标准库单元都编在同一个文件里，
+现在还没有做死代码消除；这不影响正确性，但别拿行数当代码质量读。
+这个示例进了 test/run_tests.sh 门禁，每轮都和原版对拍，防止以后烂掉。
 
 ## 现在支持什么
 
