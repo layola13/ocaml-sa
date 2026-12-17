@@ -36,6 +36,7 @@ type ty =
   | TChar
   | TOpaque
   | TString
+  | TBytes
   | TFloat
   | TArrow
   | THeap of string
@@ -48,6 +49,7 @@ let ty_name = function
   | TChar -> "char"
   | TOpaque -> "a type variable"
   | TString -> "string"
+  | TBytes -> "bytes"
   | TFloat -> "float"
   | TArrow -> "a function"
   | THeap s | TOther s -> s
@@ -69,8 +71,7 @@ let classify env t =
       else if Path.same p Predef.path_option then THeap "option"
       else if Path.same p Predef.path_array then
         TOther "array (arrays come with the mutable-state section)"
-      else if Path.same p Predef.path_bytes then
-        TOther "bytes (dynamic strings come in the next section)"
+      else if Path.same p Predef.path_bytes then TBytes
       else if Path.same p Predef.path_int32 || Path.same p Predef.path_int64
               || Path.same p Predef.path_nativeint then
         TOther "sized int (floats and sized ints are not in this slice)"
@@ -92,15 +93,12 @@ let is_word = function
 (* Refuse a type outside the supported value set, with a diagnostic
    that names the actual reason. [what] says where the value sits.
    Heap values pass now; strings, floats, functions and arrays still
-   wait for their sections, and a string hidden inside a list is
-   caught where it is built, not here. *)
+   wait for their sections. Strings and bytes are heap blocks
+   with tag 252 since the dynamic-string section. *)
 let require_value loc what env t =
   let c = classify env t in
   match c with
-  | TInt | TBool | TUnit | TChar | TOpaque | THeap _ -> c
-  | TString ->
-      unsupported loc
-        "string value in %s (dynamic strings come in the next section)" what
+  | TInt | TBool | TUnit | TChar | TOpaque | THeap _ | TString | TBytes -> c
   | TArrow ->
       unsupported loc
         "higher-order functions need closures: %s has a function type" what
@@ -189,19 +187,20 @@ let stdlib_name = function
   | Path.Pdot (Path.Pident id, s) when Ident.name id = "Stdlib" -> Some s
   | _ -> None
 
-(* ---------- constant strings ---------- *)
+(* Stdlib.String.length and friends. Only the runtime primitives the
+   language itself needs live here; systematic String/Bytes module
+   coverage belongs to the standard-library stage. *)
+let rec qualified = function
+  | Path.Pident id -> Some [ Ident.name id ]
+  | Path.Pdot (p, s) -> Option.map (fun l -> l @ [ s ]) (qualified p)
+  | Path.Papply _ -> None
 
-let rec const_string e =
-  match e.exp_desc with
-  | Texp_constant (Const_string (s, _, _)) -> Some s
-  | Texp_apply
-      ( { exp_desc = Texp_ident (p, _, _); _ },
-        [ (Nolabel, Some a); (Nolabel, Some b) ] )
-    when stdlib_name p = Some "^" -> (
-      match (const_string a, const_string b) with
-      | Some x, Some y -> Some (x ^ y)
-      | _ -> None)
+let stdlib_module p =
+  match qualified p with
+  | Some [ "Stdlib"; m; s ] -> Some (m, s)
   | _ -> None
+
+(* ---------- constant strings ---------- *)
 
 let trunc63 f r =
   let a = fresh f in
@@ -258,6 +257,17 @@ let alloc_block f tag fields =
 let gen_right_to_left gen f env exprs =
   List.rev (List.map (gen f env) (List.rev exprs))
 
+(* A string literal allocates a fresh tag-252 block at every
+   evaluation and copies its bytes out of a @const. Fresh each time
+   is the 4.14.1 bytecode behaviour I probed: two spellings of the
+   same literal are not physically equal, while a variable is equal
+   to itself. *)
+let gen_string_literal f str =
+  let c = add_const str in
+  let r = fresh f in
+  emit f "%s = call @ocaml_str_of_const(&%s, %d)" r c (String.length str);
+  r
+
 let unit_pat pat =
   match pat.pat_desc with
   | Tpat_construct (_, cstr, [], _) -> cstr.Types.cstr_name = "()"
@@ -302,9 +312,12 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
   | Tpat_constant (Const_char c) ->
       jump_if_false (test_eq f scrut (val_long (Int64.of_int (Char.code c))));
       []
-  | Tpat_constant (Const_string _) ->
-      unsupported loc
-        "string value in a pattern (dynamic strings come in the next section)"
+  | Tpat_constant (Const_string (str, _, _)) ->
+      let lit = gen_string_literal f str in
+      let k = fresh f in
+      emit f "%s = call @ocaml_compare(%s, %s)" k scrut lit;
+      jump_if_false (test_eq f k 0L);
+      []
   | Tpat_constant _ ->
       unsupported loc "this literal pattern (floats and sized ints are not in this slice)"
   | Tpat_construct (_, cstr, args, _) -> (
@@ -404,10 +417,7 @@ let rec gen f (env : env) e : string =
   match e.exp_desc with
   | Texp_constant (Const_int n) -> imm_reg f (Int64.of_int n)
   | Texp_constant (Const_char c) -> imm_reg f (Int64.of_int (Char.code c))
-  | Texp_constant (Const_string _) ->
-      unsupported loc
-        "string value (only literal arguments to print_string/print_endline \
-         are in this slice; dynamic strings come in the next section)"
+  | Texp_constant (Const_string (str, _, _)) -> gen_string_literal f str
   | Texp_constant _ ->
       unsupported loc "this literal (floats and sized ints are not in this slice)"
   | Texp_construct (_, cstr, args) -> (
@@ -456,9 +466,15 @@ let rec gen f (env : env) e : string =
           | Some s ->
               unsupported loc
                 "Stdlib.%s used as a value (closures are not in this slice)" s
-          | None ->
-              unsupported loc "qualified name %s (modules are not in this slice)"
-                (Path.name path)))
+          | None -> (
+              match stdlib_module path with
+              | Some (m, s) ->
+                  unsupported loc
+                    "Stdlib.%s.%s used as a value (closures are not in this slice)"
+                    m s
+              | None ->
+                  unsupported loc "qualified name %s (modules are not in this slice)"
+                    (Path.name path))))
   | Texp_let (Nonrecursive, bindings, body) ->
       let env = List.fold_left (gen_binding f) env bindings in
       gen f env body
@@ -728,9 +744,10 @@ and gen_apply f env loc fn args =
                 "calling variable %s (higher-order functions need closures)"
                 (Ident.name id))
       | _ -> (
-          match stdlib_name path with
-          | Some s -> gen_stdlib f env loc s args
-          | None ->
+          match stdlib_name path, stdlib_module path with
+          | Some s, _ -> gen_stdlib f env loc s args
+          | None, Some (m, s) -> gen_stdlib_module f env loc m s args
+          | None, None ->
               unsupported loc "qualified name %s (modules are not in this slice)"
                 (Path.name path)))
   | _ ->
@@ -769,7 +786,6 @@ and gen_stdlib f env loc name args =
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
-     | TString -> unsupported loc "comparison on string (dynamic strings come in the next section)"
      | TFloat -> unsupported loc "comparison on float"
      | TArrow -> unsupported loc "comparison on a function"
      | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
@@ -831,7 +847,7 @@ and gen_stdlib f env loc name args =
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
-     | TString | TFloat | TArrow | TOther _ ->
+     | TFloat | TArrow | TOther _ ->
          unsupported loc "%s on %s" name (ty_name c)
      | _ -> ());
     let k = fresh f in
@@ -891,8 +907,7 @@ and gen_stdlib f env loc name args =
       let a, x, y = two () in
       let c = classify a.exp_env a.exp_type in
       (match c with
-       | TString -> unsupported loc "comparison on string (dynamic strings come in the next section)"
-       | TFloat | TArrow | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
+         | TFloat | TArrow | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
        | _ -> ());
       if is_word c then begin
         let lt_ = fresh f in
@@ -1031,27 +1046,110 @@ and gen_stdlib f env loc name args =
           unit_reg f)
   | "print_string" | "print_endline" ->
       one (fun a ->
-          match const_string a with
-          | Some str ->
-              let str = if name = "print_endline" then str ^ "\n" else str in
-              if String.length str > 0 then begin
-                let c = add_const str in
-                emit f "call @sa_print_bytes(&%s, %d)" c (String.length str)
-              end;
-              unit_reg f
-          | None ->
-              unsupported a.exp_loc
-                "%s of a non-literal string (dynamic strings come in the next section)"
-                name)
+          let x = gen f env a in
+          emit f "call @ocaml_print_str(%s)" x;
+          if name = "print_endline" then begin
+            let c = add_const "\n" in
+            emit f "call @sa_print_bytes(&%s, 1)" c
+          end;
+          unit_reg f)
   | "print_newline" ->
       one (fun _ ->
           let c = add_const "\n" in
           emit f "call @sa_print_bytes(&%s, 1)" c;
           unit_reg f)
   | "^" ->
-      unsupported loc
-        "string value from ^ (dynamic strings come in the next section)"
+      let _, x, y = two () in
+      let r = fresh f in
+      emit f "%s = call @ocaml_str_cat(%s, %s)" r x y;
+      r
+  | "char_of_int" ->
+      one (fun a ->
+          let x = untag f (gen f env a) in
+          let r = fresh f in
+          emit f "%s = call @ocaml_char_of_int(%s)" r x;
+          tag_int f r)
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
+
+
+and gen_stdlib_module f env loc m name args =
+  (* Language-level string/bytes primitives only. Systematic String,
+     Bytes and Char coverage is standard-library work and refuses
+     here by name, so nobody mistakes this for the finished module.
+     Arguments evaluate right to left, as everywhere else. *)
+  let regs () = gen_right_to_left gen f env args in
+  let call fn rs =
+    let r = fresh f in
+    emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
+    r
+  in
+  let arity n =
+    if List.length args <> n then
+      unsupported loc "%s.%s applied to %d arguments (partial application needs closures)"
+        m name (List.length args)
+  in
+  match (m, name) with
+  | ("String", "length") | ("Bytes", "length") ->
+      arity 1; tag_int f (call "ocaml_str_len" (regs ()))
+  | ("String", "get") | ("Bytes", "get") ->
+      arity 2;
+      (match regs () with
+       | [ s; i ] -> tag_int f (call "ocaml_str_get" [ s; untag f i ])
+       | _ -> assert false)
+  | ("String", "sub") | ("Bytes", "sub") ->
+      arity 3;
+      (match regs () with
+       | [ s; o; n ] -> call "ocaml_str_sub" [ s; untag f o; untag f n ]
+       | _ -> assert false)
+  | ("String", "make") | ("Bytes", "make") ->
+      arity 2;
+      (match regs () with
+       | [ n; c ] -> call "ocaml_bytes_make" [ untag f n; untag f c ]
+       | _ -> assert false)
+  | ("Bytes", "create") ->
+      arity 1;
+      (match regs () with [ n ] -> call "ocaml_bytes_alloc" [ untag f n ] | _ -> assert false)
+  | ("Bytes", "set") ->
+      arity 3;
+      (match regs () with
+       | [ s; i; c ] ->
+           emit f "call @ocaml_bytes_set(%s, %s, %s)" s (untag f i) (untag f c);
+           unit_reg f
+       | _ -> assert false)
+  | ("Bytes", ("of_string" | "to_string" | "copy")) | ("String", "copy") ->
+      arity 1; call "ocaml_str_copy" (regs ())
+  | ("Bytes", ("blit" | "blit_string")) ->
+      arity 5;
+      (match regs () with
+       | [ src; so; dst; do_; n ] ->
+           emit f "call @ocaml_blit(%s, %s, %s, %s, %s)" src (untag f so) dst
+             (untag f do_) (untag f n);
+           unit_reg f
+       | _ -> assert false)
+  | ("Bytes", "fill") ->
+      arity 4;
+      (match regs () with
+       | [ s; o; n; c ] ->
+           emit f "call @ocaml_bytes_fill(%s, %s, %s, %s)" s (untag f o)
+             (untag f n) (untag f c);
+           unit_reg f
+       | _ -> assert false)
+  | ("Char", "code") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
+  | ("Char", "chr") ->
+      arity 1;
+      (match regs () with
+       | [ n ] -> tag_int f (call "ocaml_char_of_int" [ untag f n ])
+       | _ -> assert false)
+  | _ when m <> "String" && m <> "Bytes" && m <> "Char" ->
+      unsupported loc
+        "Stdlib.%s.%s (modules and the standard library come after basic syntax)"
+        m name
+  | _ ->
+      unsupported loc
+        "Stdlib.%s.%s (the standard library comes after basic syntax; \
+         string and bytes primitives in this slice are length, get, set, \
+         create, make, sub, copy, blit, fill and the of/to conversions)"
+        m name
 
 (* Tail position. Self tail calls still become parameter reassignment
    plus a jump, now including tail calls under match, which is how
@@ -1290,6 +1388,266 @@ L_ENTRY:
     !p
     return v
 
+// Strings and bytes, the real 4.14.1 block: String_tag 252 from
+// caml/mlvalues.h, the bytes themselves from offset 0, zero padding,
+// and the very last byte holding the padding count, so the length is
+// wosize*8 - last_byte - 1. Bytes are the same block, mutable.
+// Bounds failures panic(5) for now. Stock OCaml raises
+// Invalid_argument and an uncaught one exits 2; the exception
+// section replaces every panic here, and a deviation test locks the
+// current behaviour so it cannot pass for agreement.
+@ocaml_str_len(s: i64) -> i64:
+L_ENTRY:
+    hdr = load s-8 as i64
+    w = lshr hdr, 10
+    nb = mul w, 8
+    last = sub nb, 1
+    p = add s, last
+    pad = load p+0 as u8
+    t = sub nb, pad
+    r = sub t, 1
+    return r
+
+@ocaml_bytes_alloc(n: i64) -> i64:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_BAD, L_OK
+L_BAD:
+    panic(5)
+L_OK:
+    t = add n, 8
+    w = sdiv t, 8
+    s = call @ocaml_alloc(w, 252)
+    i = 0
+L_ZERO:
+    more = slt i, w
+    br more -> L_ZB, L_PAD
+L_ZB:
+    off = mul i, 8
+    p = add s, off
+    store p+0, 0 as i64
+    i = add i, 1
+    jmp L_ZERO
+L_PAD:
+    nb = mul w, 8
+    last = sub nb, 1
+    p2 = add s, last
+    a = sub nb, n
+    pad = sub a, 1
+    store p2+0, pad as u8
+    return s
+
+@ocaml_copy_bytes(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> void:
+L_ENTRY:
+    d = add dst, doff
+    s = add src, soff
+    gt = sgt d, s
+    br gt -> L_BACK, L_FWD0
+L_FWD0:
+    i = 0
+L_FWD:
+    more = slt i, n
+    br more -> L_FB, L_DONE
+L_FB:
+    sp = add s, i
+    v = load sp+0 as u8
+    dp = add d, i
+    store dp+0, v as u8
+    i = add i, 1
+    jmp L_FWD
+L_BACK:
+    i = add n, 0
+L_BCOND:
+    more = sgt i, 0
+    br more -> L_BB, L_DONE
+L_BB:
+    i = sub i, 1
+    sp = add s, i
+    v = load sp+0 as u8
+    dp = add d, i
+    store dp+0, v as u8
+    jmp L_BCOND
+L_DONE:
+    return
+
+@ocaml_str_of_const(src: ptr, n: i64) -> i64:
+L_ENTRY:
+    s = call @ocaml_bytes_alloc(n)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    sp = add src, i
+    v = load sp+0 as u8
+    dp = add s, i
+    store dp+0, v as u8
+    i = add i, 1
+    jmp L_C
+L_E:
+    return s
+
+@ocaml_str_cat(a: i64, b: i64) -> i64:
+L_ENTRY:
+    la = call @ocaml_str_len(a)
+    lb = call @ocaml_str_len(b)
+    n = add la, lb
+    s = call @ocaml_bytes_alloc(n)
+    call @ocaml_copy_bytes(s, 0, a, 0, la)
+    call @ocaml_copy_bytes(s, la, b, 0, lb)
+    return s
+
+@ocaml_str_copy(a: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(a)
+    s = call @ocaml_bytes_alloc(n)
+    call @ocaml_copy_bytes(s, 0, a, 0, n)
+    return s
+
+@ocaml_check_range(total: i64, off: i64, n: i64) -> void:
+L_ENTRY:
+    a = slt off, 0
+    br a -> L_BAD, L_1
+L_1:
+    b = slt n, 0
+    br b -> L_BAD, L_2
+L_2:
+    e = add off, n
+    c = sgt e, total
+    br c -> L_BAD, L_OK
+L_BAD:
+    panic(5)
+L_OK:
+    return
+
+@ocaml_str_sub(a: i64, off: i64, n: i64) -> i64:
+L_ENTRY:
+    total = call @ocaml_str_len(a)
+    call @ocaml_check_range(total, off, n)
+    s = call @ocaml_bytes_alloc(n)
+    call @ocaml_copy_bytes(s, 0, a, off, n)
+    return s
+
+@ocaml_str_get(a: i64, i: i64) -> i64:
+L_ENTRY:
+    total = call @ocaml_str_len(a)
+    call @ocaml_check_range(total, i, 1)
+    p = add a, i
+    v = load p+0 as u8
+    return v
+
+@ocaml_bytes_set(a: i64, i: i64, c: i64) -> void:
+L_ENTRY:
+    total = call @ocaml_str_len(a)
+    call @ocaml_check_range(total, i, 1)
+    p = add a, i
+    store p+0, c as u8
+    return
+
+@ocaml_bytes_make(n: i64, c: i64) -> i64:
+L_ENTRY:
+    s = call @ocaml_bytes_alloc(n)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    p = add s, i
+    store p+0, c as u8
+    i = add i, 1
+    jmp L_C
+L_E:
+    return s
+
+@ocaml_bytes_fill(a: i64, off: i64, n: i64, c: i64) -> void:
+L_ENTRY:
+    total = call @ocaml_str_len(a)
+    call @ocaml_check_range(total, off, n)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    t = add off, i
+    p = add a, t
+    store p+0, c as u8
+    i = add i, 1
+    jmp L_C
+L_E:
+    return
+
+@ocaml_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> void:
+L_ENTRY:
+    ts = call @ocaml_str_len(src)
+    call @ocaml_check_range(ts, soff, n)
+    td = call @ocaml_str_len(dst)
+    call @ocaml_check_range(td, doff, n)
+    call @ocaml_copy_bytes(dst, doff, src, soff, n)
+    return
+
+@ocaml_char_of_int(n: i64) -> i64:
+L_ENTRY:
+    a = slt n, 0
+    br a -> L_BAD, L_1
+L_1:
+    b = sgt n, 255
+    br b -> L_BAD, L_OK
+L_BAD:
+    panic(5)
+L_OK:
+    return n
+
+@ocaml_print_str(s: i64) -> void:
+L_ENTRY:
+    n = call @ocaml_str_len(s)
+    call @sa_print_bytes(&s, n)
+    return
+
+// Lexicographic over unsigned bytes, then length, which is what
+// caml_compare does for tag 252. A string is never compared field by
+// field, because its words are bytes and padding, not values.
+@ocaml_str_compare(a: i64, b: i64) -> i64:
+L_ENTRY:
+    la = call @ocaml_str_len(a)
+    lb = call @ocaml_str_len(b)
+    smaller = slt la, lb
+    br smaller -> L_NA, L_NB
+L_NA:
+    n = add la, 0
+    jmp L_0
+L_NB:
+    n = add lb, 0
+L_0:
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_TAIL
+L_B:
+    pa = add a, i
+    va = load pa+0 as u8
+    pb = add b, i
+    vb = load pb+0 as u8
+    eqb = eq va, vb
+    br eqb -> L_NEXT, L_DIFF
+L_DIFF:
+    lt = slt va, vb
+    br lt -> L_LT, L_GT
+L_NEXT:
+    i = add i, 1
+    jmp L_C
+L_TAIL:
+    lt2 = slt la, lb
+    br lt2 -> L_LT, L_GE
+L_GE:
+    gt = sgt la, lb
+    br gt -> L_GT, L_EQ
+L_LT:
+    return -1
+L_GT:
+    return 1
+L_EQ:
+    return 0
+
 // Structural compare as 4.14.1 defines it: identical words are equal,
 // an immediate sorts before any block, blocks order by tag, then by
 // fields left to right, then by size. Returns a raw -1/0/1.
@@ -1320,7 +1678,13 @@ L_BLKS:
     ta = and ha, 255
     tb = and hb, 255
     teq = eq ta, tb
-    br teq -> L_SIZE, L_TAG
+    br teq -> L_SAMETAG, L_TAG
+L_SAMETAG:
+    isstr = eq ta, 252
+    br isstr -> L_STRCMP, L_SIZE
+L_STRCMP:
+    r = call @ocaml_str_compare(a, b)
+    return r
 L_TAG:
     lt = slt ta, tb
     br lt -> L_LT, L_GT

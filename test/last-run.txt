@@ -19,18 +19,24 @@ ok   18_refs_alias (14 bytes, exit 0)
 ok   19_order (24 bytes, exit 0)
 ok   20_trees (12 bytes, exit 0)
 ok   21_heap_edges (18 bytes, exit 0)
+ok   22_string_basic (171 bytes, exit 0)
+ok   23_string_long (46 bytes, exit 0)
+ok   24_bytes (119 bytes, exit 0)
+ok   25_string_func (85 bytes, exit 0)
 ok   n10_float refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n10_float.ml:1:7: ocaml-sa: unsupported: float in parameter x of f (floats are not in this slice) 
-ok   n11_string_in_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_string_in_list.ml:1:11: ocaml-sa: unsupported: string value in a constructor field (dynamic strings come in the next section) 
+ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:21: ocaml-sa: unsupported: Stdlib.Bytes.unsafe_get (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
 ok   n12_global_in_func refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml:2:18: ocaml-sa: unsupported: value xs from an outer scope (globals and closures are not in this slice) 
 ok   n13_polyvariant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n13_polyvariant.ml:1:9: ocaml-sa: unsupported: polymorphic variant in parameter arg of f 
 ok   n1_cyclic refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_cyclic.ml:1:1: ocaml-sa: unsupported: recursive value xs (cyclic values need backpatching; recursive functions work) 
 ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:11: ocaml-sa: unsupported: higher-order functions need closures: parameter f of apply has a function type 
-ok   n3_dynamic_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_dynamic_string.ml:1:1: ocaml-sa: unsupported: string value in the result of f (dynamic strings come in the next section) 
+ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:24: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
 ok   n4_partial refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n4_partial.ml:5:20: ocaml-sa: unsupported: add applied to 1 arguments but defined with 2 (partial application needs closures) 
-ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.ml:1:20: ocaml-sa: unsupported: qualified name Stdlib.List.length (modules are not in this slice) 
+ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.ml:1:20: ocaml-sa: unsupported: Stdlib.List.length (modules and the standard library come after basic syntax) 
 ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
 ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
-ok   n8_string_compare refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_compare.ml:1:19: ocaml-sa: unsupported: string value (only literal arguments to print_string/print_endline are in this slice; dynamic strings come in the next section) 
+ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:9: ocaml-sa: unsupported: Stdlib.String.length used as a value (closures are not in this slice) 
 ok   n9_array refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n9_array.ml:1:27: ocaml-sa: unsupported: array (arrays come with the mutable-state section) in a match scrutinee 
+ok   dev_neg_create deviation locked (stock Invalid_argument exit 2, ours panic exit 133, same stdout)
+ok   dev_oob deviation locked (stock Invalid_argument exit 2, ours panic exit 133, same stdout)
 
-34 passed; 0 failed
+40 passed; 0 failed

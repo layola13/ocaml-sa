@@ -29,14 +29,14 @@ done
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
   [n2_closure]="unsupported: higher-order functions need closures"
-  [n3_dynamic_string]="unsupported: string value"
+  [n3_stdlib_string]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
   [n4_partial]="partial application needs closures"
-  [n5_list]="modules are not in this slice"
+  [n5_list]="Stdlib.List.length (modules and the standard library come after basic syntax)"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
-  [n8_string_compare]="string value"
+  [n8_string_closure]="Stdlib.String.length used as a value (closures are not in this slice)"
   [n9_array]="array (arrays come with the mutable-state section)"
-  [n11_string_in_list]="string value in a constructor field"
+  [n11_unsafe]="Stdlib.Bytes.unsafe_get"
   [n12_global_in_func]="value xs from an outer scope"
   [n13_polyvariant]="polymorphic variant"
   [n10_float]="float in parameter x of f"
@@ -49,6 +49,22 @@ for src in "$HERE"/test/neg/*.ml; do
     echo "ok   $n refused: $(head -n 3 "$WORK/$n.diag" | tr '\n' ' ')"; pass=$((pass+1))
   else
     echo "FAIL $n (wrong diagnostic)"; sed 's/^/  /' "$WORK/$n.diag"; fail=$((fail+1)); failed="$failed $n"
+  fi
+done
+# Known deviations, locked rather than hidden. Bounds failures panic
+# (exit 133) until the exception section; stock raises
+# Invalid_argument and exits 2 uncaught. This check passes only while
+# the deviation is exactly that shape, so real exceptions will make
+# it fail loudly and force the update.
+for src in "$HERE"/test/deviation/*.ml; do
+  n="dev_$(basename "$src" .ml)"
+  ocaml "$src" > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"; ref_code=$?
+  "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1
+  timeout 10 "$WORK/$n" > "$WORK/$n.out" 2> "$WORK/$n.err"; code=$?
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$ref_code" = 2 ] && [ "$code" = 133 ] && grep -q Invalid_argument "$WORK/$n.ref.err"; then
+    echo "ok   $n deviation locked (stock Invalid_argument exit 2, ours panic exit 133, same stdout)"; pass=$((pass+1))
+  else
+    echo "FAIL $n (deviation changed: ref=$ref_code got=$code)"; fail=$((fail+1)); failed="$failed $n"
   fi
 done
 echo
