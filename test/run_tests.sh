@@ -46,7 +46,7 @@ declare -A WANT=(
   [n19_recmodule]="recursive module (needs backpatched module blocks"
   [n20_first_class]="first-class module"
   [n21_let_module]="let module (a local module re-evaluated per call"
-  [n26_lazy]="lazy"
+  [n26_lazy]="Unbound value Lazy.from_exception"
   [n22_external_lib]="Unix.getpid (its module is not part of this compilation"
 )
 for src in "$HERE"/test/neg/*.ml; do

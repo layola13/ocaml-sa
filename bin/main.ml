@@ -74,7 +74,7 @@ let rec classify env t =
       else if Path.same p Predef.path_int32 then THeap "int32"
       else if Path.same p Predef.path_int64 then THeap "int64"
       else if Path.same p Predef.path_nativeint then THeap "nativeint"
-      else if Path.same p Predef.path_lazy_t then TOther "lazy"
+      else if Path.same p Predef.path_lazy_t then THeap "lazy"
       else if Path.same p Predef.path_exn then THeap "exn"
       else THeap (Path.name p)
   | Types.Tobject _ -> TOther "object"
@@ -218,7 +218,7 @@ type module_runtime = {
 
 let empty_module = { mr_values = []; mr_exns = []; mr_modules = [] }
 
-let globals_base_off = 8 * 2070
+let globals_base_off = 8 * 2071
 let global_slots = ref 0
 
 let alloc_slot () =
@@ -320,7 +320,7 @@ let gen_string_literal f str =
 
 let empty_array_reg f =
   let r = fresh f in
-  emit f "%s = load %s+168 as i64" r f.bounce;
+  emit f "%s = load %s+176 as i64" r f.bounce;
   r
 
 (* Floats and sized ints, in the real 4.14.1 shapes probed with Obj.
@@ -382,7 +382,7 @@ let trunc32 f r =
 
    Buffer layout in words: 0 bounce flag, 1 closure, 2 count,
    3 exception pending, 4 exception value, 5 the identifier counter,
-   6..20 builtin exception identifiers, 21 the shared empty array
+   6..21 builtin exception identifiers, 22 the shared empty array
    (stock 4.14.1 returns one physical [||] from every empty-making
    path, probed, so we keep exactly one here), then the trampoline
    headroom and argument words. *)
@@ -409,7 +409,11 @@ let builtins =
     ("Undefined_recursive_module", "Undefined_recursive_module", -12);
     ("Exit", "Stdlib.Exit", 0);
     ("Sys.Break", "Stdlib.Sys.Break", 1);
-    ("Fun.Finally_raised", "Stdlib.Fun.Finally_raised", 5) ]
+    ("Fun.Finally_raised", "Stdlib.Fun.Finally_raised", 5);
+    (* The stored name is CamlinternalLazy.Undefined, probed with
+       Obj, and that is also what stock prints when nobody catches
+       it, even though source code spells it Lazy.Undefined. *)
+    ("Lazy.Undefined", "CamlinternalLazy.Undefined", 3) ]
 
 let builtin_slot name =
   let rec go i = function
@@ -552,6 +556,9 @@ let exn_id_of_path f env loc path =
         | Some [ "Stdlib"; n ] -> Some n
         | Some [ "Stdlib"; "Sys"; "Break" ] -> Some "Sys.Break"
         | Some [ "Stdlib"; "Fun"; "Finally_raised" ] -> Some "Fun.Finally_raised"
+        | Some [ "Stdlib"; "Lazy"; "Undefined" ] -> Some "Lazy.Undefined"
+        | Some [ "Stdlib"; "CamlinternalLazy"; "Undefined" ] -> Some "Lazy.Undefined"
+        | Some [ "CamlinternalLazy"; "Undefined" ] -> Some "Lazy.Undefined"
         | _ -> None
       in
       match name with
@@ -776,7 +783,18 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           let v = fresh f in
           emit f "%s = load %s+8 as i64" v scrut;
           gen_pat f env v p ~lfail)
-  | Tpat_lazy _ -> unsupported loc "lazy pattern"
+  | Tpat_lazy p ->
+      (* Forcing happens exactly where the pattern is tested, which
+         the probes showed is observable: cases run left to right,
+         a case that fails on an earlier test never forces a later
+         lazy, and a wildcard case in front leaves the suspension
+         alone. An exception from the computation goes to the outer
+         handler, not to this match's exception cases, and check_exn
+         with the handler already restored gives that for free. *)
+      let v = fresh f in
+      emit f "%s = call @ocaml_lazy_force(%s, %s, 1)" v scrut f.bounce;
+      check_exn f;
+      gen_pat f env v p ~lfail
 
 
 (* The record pattern under an exception constructor, with its
@@ -1221,6 +1239,66 @@ let make_closure f env ~self ~display e =
   let cd = prepare_function ~self ~display e in
   emit_closure f cd (List.map (capture_reg e.exp_loc env) cd.cd_captures)
 
+(* ---------- lazy: the three probed shapes ---------- *)
+
+(* A lazy value is one of three things, exactly as the installed
+   lazy.ml says and Obj probes confirmed shape by shape. A suspension
+   is a tag-246 block of one word holding a unit closure. A forward
+   is a tag-250 block of one word holding the computed value. And
+   anything else except a float is the value itself, already forced,
+   which is why Lazy.from_val [1] is physically the list. Forcing
+   lives in the runtime (ocaml_lazy_force), because patterns,
+   Lazy.force and Lazy.map all need the same blackholing dance.
+
+   The keyword does not always build a suspension, and the cases
+   where it does not are observable through is_val and physical
+   equality, so I probed them rather than guessing. An identifier, a
+   constant, a function and a constant constructor are already
+   values: lazy x, lazy 3, lazy (fun y -> y) and lazy None all come
+   out forced. Everything else suspends, a constructor with an
+   argument and a polymorphic variant tag included, even when it
+   looks just as constant. An already-computed value still needs a
+   forward wrapper when its type does not rule out a float or a lazy
+   at runtime, because a bare tag-253 block in a polymorphic array
+   would be read as a float array element and a bare suspension
+   would be forced by mistake. A type variable and an abstract type
+   therefore wrap; a known list, record, variant or function type
+   does not. *)
+let lazy_already_value e =
+  match e.exp_desc with
+  | Texp_ident _ | Texp_constant _ | Texp_function _ -> true
+  | Texp_construct (_, cstr, _) -> (
+      match cstr.Types.cstr_tag with
+      | Types.Cstr_constant _ | Types.Cstr_extension (_, true) -> true
+      | _ -> false)
+  | _ -> false
+
+let rec lazy_needs_forward env t =
+  let t = Ctype.expand_head env t in
+  match Types.get_desc t with
+  | Types.Tvar _ | Types.Tunivar _ -> true
+  | Types.Tpoly (t, _) -> lazy_needs_forward env t
+  | Types.Tconstr (p, _, _) ->
+      if Path.same p Predef.path_float || Path.same p Predef.path_lazy_t then true
+      else (
+        match Env.find_type p env with
+        | decl ->
+            decl.Types.type_kind = Types.Type_abstract
+            && decl.Types.type_manifest = None
+        | exception Not_found -> true)
+  | Types.Tobject _ | Types.Tpackage _ -> true
+  | _ -> false
+
+(* The thunk of a suspension is an ordinary code definition with one
+   unit parameter, so captures, tail calls through the bounce buffer
+   and the exception channel all come for free. *)
+let prepare_lazy_thunk e =
+  let params =
+    [ { p_id = None; p_name = "unit"; p_loc = e.exp_loc; p_pat = None;
+        p_default = None } ]
+  in
+  register_code ~self:None ~display:"lazy" params (Expr e) (free_vars e)
+
 let rec all_arrows env t =
   match Types.get_desc (Ctype.expand_head env t) with
   | Types.Tarrow (Nolabel, a, b, _) ->
@@ -1255,6 +1333,7 @@ let stdlib_arity fn =
            wrapper path and the compiler looped building wrappers. *)
         | None, Some ("Bytes", "create") -> Some 1
         | None, Some ("Fun", "protect") -> Some 2
+        | None, Some ("Lazy", ("map"|"map_val")) -> Some 2
         | None, Some ("Fun", ("const"|"flip"|"negate"|"id")) -> Some 1
         | None, Some (("Float"|"Int32"|"Int64"|"Nativeint"),
                       ("add"|"sub"|"mul"|"div"|"rem"|"logand"|"logor"|"logxor"
@@ -1688,7 +1767,23 @@ let rec gen f (env : env) e : string =
            let r = fresh f in
            emit f "%s = call @ocaml_array_maybe_float(%s)" r a;
            r)
-  | Texp_lazy _ -> unsupported loc "lazy"
+  | Texp_lazy inner ->
+      let _ =
+        require_value inner.exp_loc "a lazy computation" inner.exp_env
+          inner.exp_type
+      in
+      if lazy_already_value inner then begin
+        let v = gen f env inner in
+        if lazy_needs_forward inner.exp_env inner.exp_type then
+          alloc_block f 250 [ v ]
+        else v
+      end else begin
+        let cd = prepare_lazy_thunk inner in
+        let clos =
+          emit_closure f cd (List.map (capture_reg loc env) cd.cd_captures)
+        in
+        alloc_block f 246 [ clos ]
+      end
   | Texp_object _ -> unsupported loc "object"
   | Texp_new _ -> unsupported loc "new"
   | Texp_send _ -> unsupported loc "method call"
@@ -1821,11 +1916,24 @@ and gen_bindings f env rec_flag bindings =
         | Tpat_var _, Texp_function _ -> true
         | _ -> false
       in
-      let functions, others = List.partition is_function bindings in
+      let is_lazy vb =
+        match (vb.vb_pat.pat_desc, vb.vb_expr.exp_desc) with
+        | Tpat_var _, Texp_lazy _ -> true
+        | _ -> false
+      in
+      let functions = List.filter is_function bindings in
+      let lazies = List.filter is_lazy bindings in
+      let others =
+        List.filter (fun vb -> not (is_function vb || is_lazy vb)) bindings
+      in
       (* A recursive group may carry plain values the functions
-         capture, like let rec f n = n + x and x = 42. Values that
-         mention the group are cyclic and need general backpatching
-         of data, which is its own debt and refuses here. *)
+         capture, like let rec f n = n + x and x = 42. Plain values
+         that mention the group are cyclic data and need general
+         backpatching of blocks, which is its own debt and refuses
+         here, a tuple holding a lazy that mentions the tuple
+         included. A lazy binding itself is different: its block can
+         exist before its computation can possibly run, so streams
+         and mutual function/lazy groups work below. *)
       let env =
         List.fold_left
           (fun acc vb ->
@@ -1836,67 +1944,117 @@ and gen_bindings f env rec_flag bindings =
             then
               unsupported vb.vb_loc
                 "recursive value %s (cyclic values need backpatching; \
-                 recursive functions work)"
+                 recursive functions and lazy bindings work)"
                 (match pat_ids vb.vb_pat with
                  | id :: _ -> Ident.name id
                  | [] -> "pattern");
             gen_binding f env acc vb)
           env others
       in
-      let prepared =
+      let id_of vb =
+        match vb.vb_pat.pat_desc with
+        | Tpat_var (id, _) -> id
+        | _ -> assert false
+      in
+      let group_ids = List.map id_of (functions @ lazies) in
+      (* Every closure in the group, function, lazy thunk and the
+         function inside a lazy (fun ...) alike, is built with
+         placeholders where it captures the group and backpatched
+         once every group value has a register. Suspension blocks
+         come first, because a stream's tail has to be able to name
+         the stream itself. Stock rejects let rec x = lazy y, probed,
+         so an already-computed lazy here is only ever a constant, a
+         constant constructor or a function. *)
+      let pending_closures = ref [] in
+      let build_closure loc cd =
+        let regs =
+          List.map
+            (fun cap ->
+              if List.exists (Ident.same cap) group_ids then imm_reg f 0L
+              else capture_reg loc env cap)
+            cd.cd_captures
+        in
+        let clos = emit_closure f cd regs in
+        pending_closures := (cd, clos) :: !pending_closures;
+        clos
+      in
+      let lazy_values =
         List.map
           (fun vb ->
-            let id =
-              match vb.vb_pat.pat_desc with
-              | Tpat_var (id, _) -> id
-              | _ -> assert false
-            in
+            let id = id_of vb in
             let _ =
               require_value vb.vb_pat.pat_loc "a let rec binding"
                 vb.vb_pat.pat_env vb.vb_pat.pat_type
             in
-            ( id, vb.vb_loc,
+            let inner =
+              match vb.vb_expr.exp_desc with
+              | Texp_lazy e -> e
+              | _ -> assert false
+            in
+            if lazy_already_value inner then
+              match inner.exp_desc with
+              | Texp_function _ ->
+                  let cd =
+                    prepare_function ~self:None ~display:(Ident.name id) inner
+                  in
+                  (id, build_closure vb.vb_loc cd, None)
+              | _ ->
+                  let v = gen f env inner in
+                  let v =
+                    if lazy_needs_forward inner.exp_env inner.exp_type then
+                      alloc_block f 250 [ v ]
+                    else v
+                  in
+                  (id, v, None)
+            else (id, alloc_block f 246 [ imm_reg f 0L ], Some (vb, inner)))
+          lazies
+      in
+      let function_values =
+        List.map
+          (fun vb ->
+            let id = id_of vb in
+            let _ =
+              require_value vb.vb_pat.pat_loc "a let rec binding"
+                vb.vb_pat.pat_env vb.vb_pat.pat_type
+            in
+            let cd =
               prepare_function ~self:(Some id) ~display:(Ident.name id)
-                vb.vb_expr ))
+                vb.vb_expr
+            in
+            (id, build_closure vb.vb_loc cd))
           functions
       in
-      let function_ids = List.map (fun (id, _, _) -> id) prepared in
-      let closures =
-        List.map
-          (fun (id, loc, cd) ->
-            let regs =
-              List.map
-                (fun cap ->
-                  if List.exists (Ident.same cap) function_ids then
-                    imm_reg f 0L
-                  else capture_reg loc env cap)
-                cd.cd_captures
-            in
-            (id, cd, emit_closure f cd regs))
-          prepared
-      in
-      (* Backpatch the group's own closures into each environment.
-         This one store is what makes mutual recursion, local or
-         top-level, see itself without any mutable global. *)
       List.iter
-        (fun (_, cd, clos) ->
+        (fun (_, blk, thunk) ->
+          Option.iter
+            (fun (vb, inner) ->
+              let clos = build_closure vb.vb_loc (prepare_lazy_thunk inner) in
+              emit f "store %s+0, %s as i64" blk clos)
+            thunk)
+        lazy_values;
+      let group =
+        function_values @ List.map (fun (id, v, _) -> (id, v)) lazy_values
+      in
+      (* Backpatch the group's own values into each environment.
+         These stores are what make mutual recursion, streams and a
+         lazy that calls its sibling function see themselves without
+         any mutable global. *)
+      List.iter
+        (fun (cd, clos) ->
           List.iteri
             (fun i cap ->
-              match
-                List.find_opt (fun (id, _, _) -> Ident.same id cap) closures
-              with
-              | Some (_, _, target) ->
+              match List.find_opt (fun (id, _) -> Ident.same id cap) group with
+              | Some (_, target) ->
                   emit f "store %s+%d, %s as i64" clos (8 * (3 + i)) target
               | None -> ())
             cd.cd_captures)
-        closures;
+        !pending_closures;
       List.fold_left
-        (fun acc (id, _, clos) ->
-          let v = rename (Ident.name id) in
-          emit f "%s = add %s, 0" v clos;
-          (id, Reg v) :: acc)
-        env closures
-
+        (fun acc (id, v) ->
+          let name = rename (Ident.name id) in
+          emit f "%s = add %s, 0" name v;
+          (id, Reg name) :: acc)
+        env group
 (* An application's arguments arrive in the function's own
    parameter order, whatever order the caller wrote the labels in,
    because the official type checker did that work. A supplied
@@ -2671,7 +2829,7 @@ and gen_stdlib_module f env loc m name args =
            let ljoin = fresh_label f "INITJOIN" in
            emit f "br %s -> %s, %s" (test_eq f n 0L) lempty lsome;
            label f lempty;
-           emit f "%s = load %s+168 as i64" r f.bounce;
+           emit f "%s = load %s+176 as i64" r f.bounce;
            emit f "jmp %s" ljoin;
            label f lsome;
            let neg = fresh f in
@@ -2961,6 +3119,38 @@ and gen_stdlib_module f env loc m name args =
                 sized-int primitives in this slice are arithmetic, shifts, \
                 conversions and compare)"
                m name)
+  (* The whole Lazy module of 4.14.1, because it is small and the
+     keyword is unusable without it. Lazy.from_exception is not in
+     4.14.1 at all; the official type checker calls it unbound, and a
+     negative case locks that rather than inventing a newer API. *)
+  | ("Lazy", ("force" | "force_val")) ->
+      arity 1;
+      (match regs () with
+       | [ v ] ->
+           let r =
+             call "ocaml_lazy_force"
+               [ v; f.bounce; if name = "force" then "1" else "0" ]
+           in
+           check_exn f;
+           r
+       | _ -> assert false)
+  | ("Lazy", ("from_fun" | "lazy_from_fun")) ->
+      arity 1;
+      (match regs () with [ fn ] -> alloc_block f 246 [ fn ] | _ -> assert false)
+  | ("Lazy", ("from_val" | "lazy_from_val")) ->
+      arity 1; call "ocaml_lazy_from_val" (regs ())
+  | ("Lazy", ("is_val" | "lazy_is_val")) ->
+      arity 1; bool_reg f (call "ocaml_lazy_is_val" (regs ()))
+  | ("Lazy", "map") ->
+      arity 2; call "ocaml_lazy_map" (regs ())
+  | ("Lazy", "map_val") ->
+      arity 2;
+      (match regs () with
+       | [ fn; src ] ->
+           let r = call "ocaml_lazy_map_val" [ fn; src; f.bounce ] in
+           check_exn f;
+           r
+       | _ -> assert false)
   | ("Array", _) ->
       unsupported loc
         "Stdlib.Array.%s (the standard library comes after basic syntax; \
@@ -2998,7 +3188,7 @@ and gen_stdlib_module f env loc m name args =
    because the arguments left over have to survive the call that
    consumes the first part, bounces and all. *)
 
-let bounce_args_offset = 8 * 1046
+let bounce_args_offset = 8 * 1047
 
 let emit_bounce f clos regs =
   List.iteri
@@ -3669,7 +3859,7 @@ L_EQ:
 // here, because the frontend refuses a known float array by name
 // and no float can be built to smuggle one in through a polymorphic
 // function. Every path that makes an empty array returns the one
-// shared [||] in the buffer at +168, because stock says all of
+// shared [||] in the buffer at +176, because stock says all of
 // those results are physically equal. Bounds failures return a
 // sentinel and the call site raises, as with strings.
 @ocaml_array_len(a: i64) -> i64:
@@ -3696,7 +3886,7 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     return e
 L_OK:
     tag = 0
@@ -3769,7 +3959,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
@@ -3843,7 +4033,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
@@ -3883,7 +4073,7 @@ L_MADE:
     zero = eq total, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     return e
 L_OK:
     r = call @ocaml_alloc(total, tag)
@@ -3908,7 +4098,7 @@ L_DONE:
 // run fails as Array.make.
 @ocaml_array_matrix(sx: i64, sy: i64, v: i64, bounce: i64) -> i64:
 L_ENTRY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     res = call @ocaml_array_make(sx, e, bounce)
     bad = eq res, 0
     br bad -> L_BAD, L_ROWS
@@ -3949,12 +4139,12 @@ L_ENTRY:
 // state so prepending can never overwrite a pending exception.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2070, 0)
+    p = call @ocaml_alloc(2071, 0)
     store p+0, 0 as i64
     store p+24, 0 as i64
     store p+40, 2 as i64
     e = call @ocaml_alloc(0, 0)
-    store p+168, e as i64
+    store p+176, e as i64
     return p
 
 @ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
@@ -4065,11 +4255,200 @@ L_BOUNCE:
     store bounce+0, 0 as i64
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
-    args = add bounce, 8368
+    args = add bounce, 8376
     head = 1024
     jmp L_LOOP
 L_RET:
     return res
+
+
+// Lazy values, in the shape of the installed lazy.ml and
+// camlinternalLazy.ml, with every transition probed through Obj
+// first. A suspension is tag 246 holding a unit closure, a forward
+// is tag 250 holding the value, and anything else already is the
+// value. Forcing a suspension swaps the closure for one that raises
+// Lazy.Undefined before it runs anything, which is the whole of
+// blackholing: a computation that forces itself meets that closure,
+// and one that catches its own Undefined can still produce a value.
+// Success stores the result in the same block and rewrites only the
+// tag bits of the header, so the block keeps its identity and every
+// alias sees the value; the closure reference is simply dropped,
+// which costs nothing in an arena and is exactly what a later GC
+// wants to find. An exception is remembered by storing a closure
+// that re-raises that same exception value, physically the same
+// block, so the computation runs once and is_val stays false.
+// force_val passes remember=0 and leaves the blackhole in place,
+// which is why stock answers Undefined on the second call.
+@ocaml_lazy_undefined_fn(clos: i64, args: i64, bounce: i64) -> i64:
+L_ENTRY:
+    id = load bounce+168 as i64
+    store bounce+32, id as i64
+    store bounce+24, 1 as i64
+    return 1
+
+@ocaml_lazy_reraise_fn(clos: i64, args: i64, bounce: i64) -> i64:
+L_ENTRY:
+    e = load clos+24 as i64
+    store bounce+32, e as i64
+    store bounce+24, 1 as i64
+    return 1
+
+// Lazy.map's thunk: captures are the function and the source, in
+// that order. A pending exception from the source stays pending, so
+// the outer suspension remembers the source's exception itself.
+@ocaml_lazy_map_fn(clos: i64, args: i64, bounce: i64) -> i64:
+L_ENTRY:
+    fn = load clos+24 as i64
+    src = load clos+32 as i64
+    v = call @ocaml_lazy_force(src, bounce, 1)
+    pend = load bounce+24 as i64
+    br pend -> L_PEND, L_OK
+L_PEND:
+    return 1
+L_OK:
+    buf = stack_alloc 8
+    store buf+0, v as i64
+    r = call @ocaml_apply(fn, buf, 1, bounce)
+    !buf
+    return r
+
+@const VT_OCAML_LAZY_UNDEFINED = vtable { call = @ocaml_lazy_undefined_fn }
+@const VT_OCAML_LAZY_RERAISE = vtable { call = @ocaml_lazy_reraise_fn }
+@const VT_OCAML_LAZY_MAP = vtable { call = @ocaml_lazy_map_fn }
+
+// A runtime closure of arity one: code, closinfo(1, 3), nothing
+// supplied, then two capture words whether both are used or not.
+@ocaml_lazy_closure(vt: ptr, a: i64, b: i64) -> i64:
+L_ENTRY:
+    code = load vt+0 as i64
+    supplied = call @ocaml_alloc(0, 0)
+    c = call @ocaml_alloc(5, 247)
+    store c+0, code as i64
+    store c+8, 72057594037927943 as i64
+    store c+16, supplied as i64
+    store c+24, a as i64
+    store c+32, b as i64
+    return c
+
+@ocaml_lazy_force(v: i64, bounce: i64, remember: i64) -> i64:
+L_ENTRY:
+    imm = and v, 1
+    br imm -> L_SELF, L_BLK
+L_SELF:
+    return v
+L_BLK:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    isf = eq tag, 250
+    br isf -> L_FWD, L_CHK
+L_FWD:
+    r = load v+0 as i64
+    return r
+L_CHK:
+    isl = eq tag, 246
+    br isl -> L_RUN, L_SELF2
+L_SELF2:
+    return v
+L_RUN:
+    clos = load v+0 as i64
+    hole = call @ocaml_lazy_closure(&VT_OCAML_LAZY_UNDEFINED, 1, 1)
+    store v+0, hole as i64
+    buf = stack_alloc 8
+    store buf+0, 1 as i64
+    res = call @ocaml_apply(clos, buf, 1, bounce)
+    !buf
+    pend = load bounce+24 as i64
+    br pend -> L_EXN, L_OK
+L_EXN:
+    br remember -> L_KEEP, L_PEND
+L_KEEP:
+    e = load bounce+32 as i64
+    again = call @ocaml_lazy_closure(&VT_OCAML_LAZY_RERAISE, e, 1)
+    store v+0, again as i64
+L_PEND:
+    return 1
+L_OK:
+    store v+0, res as i64
+    old = load v-8 as i64
+    cleared = and old, -256
+    fwd = or cleared, 250
+    store v-8, fwd as i64
+    return res
+
+// Lazy.from_val decides at runtime, as lazy.ml does: a float, a
+// suspension and a forward all need the wrapper, and everything
+// else is the value itself. is_val is the same tag test read the
+// other way, so an exception-remembering suspension answers false.
+@ocaml_lazy_from_val(v: i64) -> i64:
+L_ENTRY:
+    imm = and v, 1
+    br imm -> L_SELF, L_BLK
+L_SELF:
+    return v
+L_BLK:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    a = eq tag, 246
+    br a -> L_WRAP, L_2
+L_2:
+    b = eq tag, 250
+    br b -> L_WRAP, L_3
+L_3:
+    c = eq tag, 253
+    br c -> L_WRAP, L_SELF2
+L_SELF2:
+    return v
+L_WRAP:
+    f = call @ocaml_alloc(1, 250)
+    store f+0, v as i64
+    return f
+
+@ocaml_lazy_is_val(v: i64) -> i64:
+L_ENTRY:
+    imm = and v, 1
+    br imm -> L_YES, L_BLK
+L_YES:
+    return 1
+L_BLK:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    isl = eq tag, 246
+    br isl -> L_NO, L_YES2
+L_NO:
+    return 0
+L_YES2:
+    return 1
+
+@ocaml_lazy_map(fn: i64, src: i64) -> i64:
+L_ENTRY:
+    clos = call @ocaml_lazy_closure(&VT_OCAML_LAZY_MAP, fn, src)
+    s = call @ocaml_alloc(1, 246)
+    store s+0, clos as i64
+    return s
+
+// map_val applies the function now when the source is already a
+// value, exception included, and suspends otherwise. The call site
+// checks the exception channel, as everywhere else.
+@ocaml_lazy_map_val(fn: i64, src: i64, bounce: i64) -> i64:
+L_ENTRY:
+    isv = call @ocaml_lazy_is_val(src)
+    br isv -> L_NOW, L_LATER
+L_LATER:
+    s = call @ocaml_lazy_map(fn, src)
+    return s
+L_NOW:
+    v = call @ocaml_lazy_force(src, bounce, 1)
+    buf = stack_alloc 8
+    store buf+0, v as i64
+    r = call @ocaml_apply(fn, buf, 1, bounce)
+    !buf
+    pend = load bounce+24 as i64
+    br pend -> L_PEND, L_OK
+L_PEND:
+    return 1
+L_OK:
+    w = call @ocaml_lazy_from_val(r)
+    return w
 
 
 // Structural compare as 4.14.1 defines it. Two blocks where either
@@ -4082,6 +4461,28 @@ L_RET:
 // fields left to right, then by size. Returns a raw -1/0/1.
 @ocaml_compare(a: i64, b: i64, total: i64) -> i64:
 L_ENTRY:
+    ai9 = and a, 1
+    br ai9 -> L_BFWD, L_AFWD
+L_AFWD:
+    ha9 = load a-8 as i64
+    ta9 = and ha9, 255
+    fa9 = eq ta9, 250
+    br fa9 -> L_ASTEP, L_BFWD
+L_ASTEP:
+    a = load a+0 as i64
+    jmp L_ENTRY
+L_BFWD:
+    bi9 = and b, 1
+    br bi9 -> L_GO, L_BCHK9
+L_BCHK9:
+    hb9 = load b-8 as i64
+    tb9 = and hb9, 255
+    fb9 = eq tb9, 250
+    br fb9 -> L_BSTEP, L_GO
+L_BSTEP:
+    b = load b+0 as i64
+    jmp L_BFWD
+L_GO:
     aimm = and a, 1
     br aimm -> L_SAMECHK, L_ACHK
 L_ACHK:
@@ -4965,7 +5366,7 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+168 as i64
+    e = load bounce+176 as i64
     return e
 L_OK:
     a = call @ocaml_alloc(n, 254)
@@ -5623,7 +6024,7 @@ let compile ~source_name units =
      // 4.14.1 uniform representation: immediates 2n+1, blocks aligned with header at -8\n"
     source_name;
   Buffer.add_string out
-    (let needle = "call @ocaml_alloc(2070, 0)" in
+    (let needle = "call @ocaml_alloc(2071, 0)" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -5631,7 +6032,7 @@ let compile ~source_name units =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2070 + !global_slots);
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2071 + !global_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end
