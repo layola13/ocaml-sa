@@ -185,6 +185,9 @@ let rec qualified = function
 let stdlib_module p =
   match qualified p with
   | Some [ "Stdlib"; m; s ] -> Some (m, s)
+  (* open StdLabels makes String mean StringLabels, and the path
+     keeps both names. *)
+  | Some [ "Stdlib"; "StdLabels"; m; s ] -> Some (m ^ "Labels", s)
   | _ -> None
 
 (* ---------- modules and the global slot table ---------- *)
@@ -211,7 +214,7 @@ type module_runtime = {
 
 let empty_module = { mr_values = []; mr_exns = []; mr_modules = [] }
 
-let globals_base_off = 8 * 2069
+let globals_base_off = 8 * 2070
 let global_slots = ref 0
 
 let alloc_slot () =
@@ -313,7 +316,7 @@ let gen_string_literal f str =
 
 let empty_array_reg f =
   let r = fresh f in
-  emit f "%s = load %s+160 as i64" r f.bounce;
+  emit f "%s = load %s+168 as i64" r f.bounce;
   r
 
 (* Floats and sized ints, in the real 4.14.1 shapes probed with Obj.
@@ -375,7 +378,7 @@ let trunc32 f r =
 
    Buffer layout in words: 0 bounce flag, 1 closure, 2 count,
    3 exception pending, 4 exception value, 5 the identifier counter,
-   6..19 builtin exception identifiers, 20 the shared empty array
+   6..20 builtin exception identifiers, 21 the shared empty array
    (stock 4.14.1 returns one physical [||] from every empty-making
    path, probed, so we keep exactly one here), then the trampoline
    headroom and argument words. *)
@@ -401,7 +404,8 @@ let builtins =
     ("Sys_blocked_io", "Sys_blocked_io", -10);
     ("Undefined_recursive_module", "Undefined_recursive_module", -12);
     ("Exit", "Stdlib.Exit", 0);
-    ("Sys.Break", "Stdlib.Sys.Break", 1) ]
+    ("Sys.Break", "Stdlib.Sys.Break", 1);
+    ("Fun.Finally_raised", "Stdlib.Fun.Finally_raised", 5) ]
 
 let builtin_slot name =
   let rec go i = function
@@ -543,6 +547,7 @@ let exn_id_of_path f env loc path =
         match qualified path with
         | Some [ "Stdlib"; n ] -> Some n
         | Some [ "Stdlib"; "Sys"; "Break" ] -> Some "Sys.Break"
+        | Some [ "Stdlib"; "Fun"; "Finally_raised" ] -> Some "Fun.Finally_raised"
         | _ -> None
       in
       match name with
@@ -765,49 +770,102 @@ let bind_pat f env bs =
 (* ---------- functions and closures ---------- *)
 
 type param = { p_id : Ident.t option; p_name : string; p_loc : Location.t;
-               p_pat : pattern option }
+               p_pat : pattern option; p_default : value_binding option }
 
 (* The body of a top-level function is either a plain expression or a
    match on the last parameter, which is what [function] with several
-   cases means after type checking. *)
-type body = Expr of expression | Match_param of Ident.t * Location.t * computation case list
+   cases means after type checking. The third shape is the wrapper a
+   labelled application with holes needs: it applies a captured
+   closure to a fixed row of captured and freshly supplied words,
+   and it does so through the bounce buffer, so a wrapper sitting in
+   a million-iteration tail loop cannot grow the stack one
+   ocaml_apply frame per turn. *)
+type body =
+  | Expr of expression
+  | Match_param of Ident.t * Location.t * computation case list
+  | Apply_row of Ident.t * Ident.t list
+
+(* Labelled and optional parameters need no label machinery at
+   runtime, and probed Typedtree is why. The official type checker
+   has already put every application's arguments in the function's
+   own parameter order, wrapped a supplied optional in Some, and
+   inserted a ghost None exactly where an optional argument erases
+   (when a following positional argument arrives). What it leaves
+   behind is holes: an argument the caller did not give yet is None
+   in the list, and gen_apply handles those. A parameter here is
+   therefore just a position. An optional position receives the
+   option itself, which is the real 4.14.1 representation, and no
+   unboxing trick is worth diverging from it: ?x forwarding passes
+   that same option word straight through, so it cannot recompute
+   or rewrap anything.
+
+   Two timings the Typedtree does not show directly, both probed
+   against stock. A default arrives as a #default let between the
+   optional parameter and the rest of the function, but stock runs
+   it only once the whole parameter group has been supplied, in
+   parameter order among the pattern parameters: f () on
+   ?(x=effect) () y does not run the effect until y arrives, and a
+   reused partial application runs it again per call. We peel the
+   #default let into the parameter and run it at group entry, which
+   reproduces both. The second timing is where a group ends. A
+   non-simple pattern ends it, so f 2 on (0|1) y raises Match_failure
+   immediately rather than waiting for y; simple means a variable,
+   a wildcard, unit, or a tuple of simple patterns, which I probed
+   shape by shape (an alias of a variable is not simple, a nested
+   tuple is). Our earlier code collected every parameter into one
+   arity, which deferred that Match_failure, and the corpus now
+   locks the stock timing. *)
+let rec simple_pat pat =
+  match pat.pat_desc with
+  | Tpat_var _ | Tpat_any -> true
+  | Tpat_tuple ps -> List.for_all simple_pat ps
+  | _ -> unit_pat pat
+
+let is_default_let e =
+  List.exists
+    (fun (a : Parsetree.attribute) -> a.attr_name.txt = "#default")
+    e.exp_attributes
 
 let rec collect_params acc e =
   match e.exp_desc with
-  | Texp_function { arg_label = Nolabel; param; cases; _ } -> (
+  | Texp_function { param; cases; _ } -> (
       match cases with
-      | [ { c_lhs; c_guard = None; c_rhs } ] -> (
-          match c_lhs.pat_desc with
-          | Tpat_var (id, _) ->
-              collect_params
-                (acc @ [ { p_id = Some id; p_name = Ident.name id; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | Tpat_any ->
-              collect_params
-                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | _ when unit_pat c_lhs ->
-              collect_params
-                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | _ ->
-              (* A pattern parameter anywhere in the list, like
-                 [let f (a, b) c = ...]. The pattern compiles at
-                 function entry, so self tail calls re-run it. *)
-              collect_params
-                (acc @ [ { p_id = Some param; p_name = "arg";
-                           p_loc = c_lhs.pat_loc; p_pat = Some c_lhs } ])
-                c_rhs)
+      | [ { c_lhs; c_guard = None; c_rhs } ] ->
+          let default, rest =
+            match c_rhs.exp_desc with
+            | Texp_let (Nonrecursive, [ vb ], rest) when is_default_let c_rhs ->
+                (Some vb, rest)
+            | _ -> (None, c_rhs)
+          in
+          let p =
+            match c_lhs.pat_desc with
+            | Tpat_var (id, _) ->
+                { p_id = Some id; p_name = Ident.name id; p_loc = c_lhs.pat_loc;
+                  p_pat = None; p_default = default }
+            | Tpat_any ->
+                { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc;
+                  p_pat = None; p_default = default }
+            | _ when unit_pat c_lhs ->
+                { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc;
+                  p_pat = None; p_default = default }
+            | _ ->
+                (* A pattern parameter, labelled or not. The pattern
+                   compiles at group entry, so self tail calls re-run
+                   it, and a non-simple one ends the group. *)
+                { p_id = Some param; p_name = "arg"; p_loc = c_lhs.pat_loc;
+                  p_pat = Some c_lhs; p_default = default }
+          in
+          if simple_pat c_lhs then collect_params (acc @ [ p ]) rest
+          else (acc @ [ p ], Expr rest)
       | _ ->
-          let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc; p_pat = None } in
+          let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc;
+                    p_pat = None; p_default = None } in
           ( acc @ [ p ],
             Match_param
               ( param, e.exp_loc,
                 List.map
                   (fun c -> { c with c_lhs = as_computation_pattern c.c_lhs })
                   cases ) ))
-  | Texp_function _ ->
-      unsupported e.exp_loc "labelled or optional parameter (not in this slice)"
   | _ -> (acc, Expr e)
 
 let rec arrows env n t =
@@ -1013,11 +1071,25 @@ let free_of_function params body =
     List.concat_map
       (fun p ->
         (match p.p_id with Some id -> [ id ] | None -> [])
-        @ (match p.p_pat with Some pat -> pat_ids pat | None -> []))
+        @ (match p.p_pat with Some pat -> pat_ids pat | None -> [])
+        @ (match p.p_default with Some vb -> pat_ids vb.vb_pat | None -> []))
+      params
+  in
+  (* A default can mention earlier parameters, an earlier default
+     included, and anything it mentions beyond them is a capture
+     like any other. Exception identifiers a parameter pattern
+     mentions are captures too. *)
+  let param_free =
+    List.concat_map
+      (fun p ->
+        (match p.p_pat with Some pat -> pat_exn_ids pat | None -> [])
+        @ (match p.p_default with Some vb -> free_vars vb.vb_expr | None -> []))
       params
   in
   let all =
-    match body with
+    param_free
+    @ match body with
+    | Apply_row (fn, args) -> fn :: args
     | Expr e -> free_vars e
     | Match_param (_, _, cases) ->
         List.concat_map
@@ -1146,6 +1218,8 @@ let stdlib_arity fn =
            keying arity by name alone sent Bytes.create into the
            wrapper path and the compiler looped building wrappers. *)
         | None, Some ("Bytes", "create") -> Some 1
+        | None, Some ("Fun", "protect") -> Some 2
+        | None, Some ("Fun", ("const"|"flip"|"negate"|"id")) -> Some 1
         | None, Some (("Float"|"Int32"|"Int64"|"Nativeint"),
                       ("add"|"sub"|"mul"|"div"|"rem"|"logand"|"logor"|"logxor"
                        |"shift_left"|"shift_right"|"shift_right_logical"
@@ -1154,7 +1228,7 @@ let stdlib_arity fn =
                        |"unsigned_div"|"unsigned_rem"|"unsigned_compare")) ->
             Some 2
         | None, Some (_, ("get"|"make"|"create"|"init"|"append")) -> Some 2
-        | None, Some (_, ("sub"|"set"|"make_matrix"|"create_matrix")) -> Some 3
+        | None, Some (_, ("sub"|"sub_string"|"set"|"make_matrix"|"create_matrix")) -> Some 3
         | None, Some (_, "fill") -> Some 4
         | None, Some (_, ("blit"|"blit_string")) -> Some 5
         | None, Some _ -> Some 1
@@ -1222,7 +1296,8 @@ let stdlib_closure f fn =
   let params =
     List.map
       (fun id ->
-        { p_id = Some id; p_name = "x"; p_loc = fn.exp_loc; p_pat = None })
+        { p_id = Some id; p_name = "x"; p_loc = fn.exp_loc; p_pat = None;
+          p_default = None })
       ids
   in
   let cd =
@@ -1771,13 +1846,13 @@ and gen_bindings f env rec_flag bindings =
           (id, Reg v) :: acc)
         env closures
 
-and plain_args loc args =
-  List.map
-    (fun (lab, a) ->
-      match (lab, a) with
-      | Nolabel, Some e -> e
-      | _ -> unsupported loc "labelled or optional argument (not in this slice)")
-    args
+(* An application's arguments arrive in the function's own
+   parameter order, whatever order the caller wrote the labels in,
+   because the official type checker did that work. A supplied
+   optional is already wrapped in Some and an erased one is already
+   a ghost None, so the only thing left to decide here is holes. *)
+and supplied_args args =
+  List.map (fun (_, a) -> a) args
 
 (* Arguments travel in a stack slot, not a heap block. An exact call
    with nothing supplied earlier therefore allocates nothing at all,
@@ -1808,19 +1883,77 @@ and is_exact_stdlib fn nargs =
   | _ -> false
 
 and gen_apply f env loc fn args =
-  let args = plain_args loc args in
-  match fn.exp_desc with
-  | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
-      match stdlib_name path, stdlib_module path with
-      | Some s, _ -> gen_stdlib f env loc s args
-      | None, Some (m, s) -> gen_stdlib_module f env loc m s args
-      | None, None -> assert false)
-  | _ ->
-      (* Stock 4.14.1 evaluates arguments right to left and the
-         function itself last; probed, and the corpus locks it. *)
-      let regs = gen_right_to_left gen f env args in
+  let args = supplied_args args in
+  match List.find_opt (fun a -> a = None) args with
+  | None ->
+      let args = List.map Option.get args in
+      (match fn.exp_desc with
+       | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
+           match stdlib_name path, stdlib_module path with
+           | Some s, _ -> gen_stdlib f env loc s args
+           | None, Some (m, s) -> gen_stdlib_module f env loc m s args
+           | None, None -> assert false)
+       | _ ->
+           (* Stock 4.14.1 evaluates arguments right to left in
+              parameter order, not written order, and the function
+              itself last; probed with labels written backwards,
+              and the corpus locks it. A partial or labelled Stdlib
+              use lands here too, because gen on the name builds its
+              wrapper closure and the positions already line up. *)
+           let regs = gen_right_to_left gen f env args in
+           let clos = gen f env fn in
+           apply_regs f clos regs)
+  | Some _ ->
+      (* Holes, which is what f ~c:3 leaves when a and b come first.
+         Stock does not eta-expand the whole application, and the
+         difference is observable, so we probed it shape by shape.
+         The supplied prefix before the first hole evaluates right
+         to left, the function evaluates next, and that prefix is
+         really applied there and then: a failing pattern parameter
+         or a body effect in the prefix fires before any later
+         argument runs. The supplied arguments after the first hole
+         then evaluate left to right. What remains is one wrapper
+         closure whose parameters are exactly the holes, in order,
+         capturing the partly applied closure and the later words.
+         The runtime needs nothing new for this. A later call that
+         also supplies arguments past the holes is ordinary
+         over-application, an optional hole is just a position the
+         type checker will fill with Some or a ghost None, and a
+         reused wrapper reapplies the original closure per call, so
+         a default runs per call exactly as stock runs it. *)
+      let rec split acc = function
+        | Some e :: rest -> split (acc @ [ e ]) rest
+        | rest -> (acc, rest)
+      in
+      let prefix, rest = split [] args in
+      let regs = gen_right_to_left gen f env prefix in
       let clos = gen f env fn in
-      apply_regs f clos regs
+      let clos = if prefix = [] then clos else apply_regs f clos regs in
+      let fn_id = Ident.create_local "fn" in
+      let captures = ref [ (fn_id, clos) ] in
+      let params = ref [] in
+      let row =
+        List.map
+          (function
+            | Some e ->
+                let r = gen f env e in
+                let id = Ident.create_local "given" in
+                captures := !captures @ [ (id, r) ];
+                id
+            | None ->
+                let id = Ident.create_local "hole" in
+                params :=
+                  !params
+                  @ [ { p_id = Some id; p_name = "hole"; p_loc = loc;
+                        p_pat = None; p_default = None } ];
+                id)
+          rest
+      in
+      let cd =
+        register_code ~self:None ~display:"labels" !params
+          (Apply_row (fn_id, row)) (List.map fst !captures)
+      in
+      emit_closure f cd (List.map snd !captures)
 
 
 and gen_stdlib f env loc name args =
@@ -2280,6 +2413,20 @@ and gen_stdlib_module f env loc m name args =
      here by name, so nobody mistakes this for the finished module.
      Arguments evaluate right to left, as everywhere else. *)
   let regs () = gen_right_to_left gen f env args in
+  (* The Labels modules declare the same primitives in the same
+     parameter order with labels attached, which I checked in the
+     installed .mli files, so they share the plain implementation
+     and the caller's labels have already become positions. Only
+     the primitives below exist either way; StringLabels.map
+     refuses just as String.map does, under the plain name. *)
+  let m =
+    match m with
+    | "StringLabels" -> "String"
+    | "BytesLabels" -> "Bytes"
+    | "ArrayLabels" -> "Array"
+    | "ListLabels" -> "List"
+    | _ -> m
+  in
   let call fn rs =
     let r = fresh f in
     emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
@@ -2311,7 +2458,7 @@ and gen_stdlib_module f env loc m name args =
            tag_int f (checked "index out of bounds" (-1L)
                         (call "ocaml_str_get" [ s; untag f i ]))
        | _ -> assert false)
-  | ("String", "sub") | ("Bytes", "sub") ->
+  | ("String", "sub") | ("Bytes", ("sub" | "sub_string")) ->
       arity 3;
       (match regs () with
        | [ s; o; n ] ->
@@ -2355,6 +2502,59 @@ and gen_stdlib_module f env loc m name args =
            checked_status "String.fill / Bytes.fill"
              (call "ocaml_bytes_fill" [ s; untag f o; untag f n; untag f c ])
        | _ -> assert false)
+  | ("Fun", "id") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
+  | ("Fun", "protect") ->
+      (* finally:(unit -> unit) -> (unit -> 'a) -> 'a, in the shape
+         of the installed fun.ml and probed on every path: finally
+         runs on normal return and on exception, the work's
+         exception is re-raised untouched, and an exception from
+         finally itself replaces everything with Fun.Finally_raised
+         carrying it. The exception channel makes this three small
+         handlers rather than a runtime primitive. Arguments still
+         evaluate right to left, so the work closure evaluates
+         before the finally closure however the label was written. *)
+      arity 2;
+      (match regs () with
+       | [ finally_; work ] ->
+           let r = fresh f in
+           let saved = f.handler in
+           let lh_work = fresh_label f "PROTECTWORK" in
+           let lh_fin = fresh_label f "PROTECTFIN" in
+           let l_normal = fresh_label f "PROTECTOK" in
+           let l_exn = fresh_label f "PROTECTEXN" in
+           let l_join = fresh_label f "PROTECTJOIN" in
+           let pending = fresh f in
+           f.handler <- Some lh_work;
+           let v = apply_regs f work [ unit_reg f ] in
+           f.handler <- saved;
+           emit f "%s = add %s, 0" r v;
+           emit f "jmp %s" l_normal;
+           label f lh_work;
+           emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
+           emit f "%s = load %s+%d as i64" pending f.bounce exn_val_off;
+           emit f "jmp %s" l_exn;
+           label f l_normal;
+           f.handler <- Some lh_fin;
+           let _ = apply_regs f finally_ [ unit_reg f ] in
+           f.handler <- saved;
+           emit f "jmp %s" l_join;
+           label f l_exn;
+           f.handler <- Some lh_fin;
+           let _ = apply_regs f finally_ [ unit_reg f ] in
+           f.handler <- saved;
+           raise_value f pending;
+           label f lh_fin;
+           emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
+           let e = fresh f in
+           emit f "%s = load %s+%d as i64" e f.bounce exn_val_off;
+           raise_builtin f "Fun.Finally_raised" [ e ];
+           label f l_join;
+           r
+       | _ -> assert false)
+  | ("Fun", _) ->
+      unsupported loc
+        "Stdlib.Fun.%s (the standard library comes after basic syntax;          id and protect are in because labels were what blocked them)"
+        name
   | ("Char", "code") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
   | ("Char", "chr") ->
       arity 1;
@@ -2420,7 +2620,7 @@ and gen_stdlib_module f env loc m name args =
            let ljoin = fresh_label f "INITJOIN" in
            emit f "br %s -> %s, %s" (test_eq f n 0L) lempty lsome;
            label f lempty;
-           emit f "%s = load %s+160 as i64" r f.bounce;
+           emit f "%s = load %s+168 as i64" r f.bounce;
            emit f "jmp %s" ljoin;
            label f lsome;
            let neg = fresh f in
@@ -2747,7 +2947,18 @@ and gen_stdlib_module f env loc m name args =
    because the arguments left over have to survive the call that
    consumes the first part, bounces and all. *)
 
-let bounce_args_offset = 8 * 1045
+let bounce_args_offset = 8 * 1046
+
+let emit_bounce f clos regs =
+  List.iteri
+    (fun i r ->
+      emit f "store %s+%d, %s as i64" f.bounce
+        (bounce_args_offset + (8 * i)) r)
+    regs;
+  emit f "store %s+8, %s as i64" f.bounce clos;
+  emit f "store %s+16, %d as i64" f.bounce (List.length regs);
+  emit f "store %s+0, 1 as i64" f.bounce;
+  emit f "return 1"
 
 let rec gen_tail f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
@@ -2804,7 +3015,16 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       gen_tail f (gen_bindings f env rec_flag bindings) self body
   | Texp_open (_, e) -> gen_tail f env self e
   | Texp_apply (fn, args) ->
-      let args = plain_args e.exp_loc args in
+      let args = supplied_args args in
+      if List.exists (fun a -> a = None) args then begin
+        (* An application with holes builds a wrapper closure, so it
+           is a value and not a tail call, however deep in tail
+           position it sits. The wrapper's own body bounces. *)
+        let r = gen f env e in
+        emit f "return %s" r
+      end
+      else
+      let args = List.map Option.get args in
       let qualified_unknown =
         match fn.exp_desc with
         | Texp_ident (path, _, _) ->
@@ -2833,16 +3053,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
             List.iter2 (fun p t -> emit f "%s = add %s, 0" p t) params temps;
             emit f "jmp L_RECUR"
         | _ ->
-            let clos = gen f env fn in
-            List.iteri
-              (fun i r ->
-                emit f "store %s+%d, %s as i64" f.bounce
-                  (bounce_args_offset + (8 * i)) r)
-              regs;
-            emit f "store %s+8, %s as i64" f.bounce clos;
-            emit f "store %s+16, %d as i64" f.bounce (List.length regs);
-            emit f "store %s+0, 1 as i64" f.bounce;
-            emit f "return 1"
+            emit_bounce f (gen f env fn) regs
       end
   | _ ->
       let r = gen f env e in
@@ -3058,6 +3269,7 @@ let runtime = {|
 @extern sa_math_hypot(x: f64, y: f64) -> f64
 @const OCAML_MINUS = utf8:"-"
 @const OCAML_FATAL = utf8:"Fatal error: exception "
+@const OCAML_FINALLY = utf8:"Fun.Finally_raised: "
 @const OCAML_LPAREN = utf8:"("
 @const OCAML_RPAREN = utf8:")"
 @const OCAML_COMMA = utf8:", "
@@ -3406,7 +3618,7 @@ L_EQ:
 // here, because the frontend refuses a known float array by name
 // and no float can be built to smuggle one in through a polymorphic
 // function. Every path that makes an empty array returns the one
-// shared [||] in the buffer at +160, because stock says all of
+// shared [||] in the buffer at +168, because stock says all of
 // those results are physically equal. Bounds failures return a
 // sentinel and the call site raises, as with strings.
 @ocaml_array_len(a: i64) -> i64:
@@ -3433,7 +3645,7 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     return e
 L_OK:
     tag = 0
@@ -3506,7 +3718,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
@@ -3580,7 +3792,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
@@ -3620,7 +3832,7 @@ L_MADE:
     zero = eq total, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     return e
 L_OK:
     r = call @ocaml_alloc(total, tag)
@@ -3645,7 +3857,7 @@ L_DONE:
 // run fails as Array.make.
 @ocaml_array_matrix(sx: i64, sy: i64, v: i64, bounce: i64) -> i64:
 L_ENTRY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     res = call @ocaml_array_make(sx, e, bounce)
     bad = eq res, 0
     br bad -> L_BAD, L_ROWS
@@ -3686,12 +3898,12 @@ L_ENTRY:
 // state so prepending can never overwrite a pending exception.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2069, 0)
+    p = call @ocaml_alloc(2070, 0)
     store p+0, 0 as i64
     store p+24, 0 as i64
     store p+40, 2 as i64
     e = call @ocaml_alloc(0, 0)
-    store p+160, e as i64
+    store p+168, e as i64
     return p
 
 @ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
@@ -3802,7 +4014,7 @@ L_BOUNCE:
     store bounce+0, 0 as i64
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
-    args = add bounce, 8360
+    args = add bounce, 8368
     head = 1024
     jmp L_LOOP
 L_RET:
@@ -4702,7 +4914,7 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+160 as i64
+    e = load bounce+168 as i64
     return e
 L_OK:
     a = call @ocaml_alloc(n, 254)
@@ -5151,9 +5363,13 @@ L_UNDER:
     c = call @sa_io_write_all(3, &OCAML_UNDER, 1)
     return
 
-@ocaml_uncaught(bounce: i64) -> void:
+// One exception value, recursively, because Fun.Finally_raised
+// registers a custom printer in stock 4.14.1: it prints as
+// Fun.Finally_raised: Failure("fin") rather than under its stored
+// Stdlib name with an underscore argument. Its identifier is the
+// fifteenth builtin, at bounce+160.
+@ocaml_print_exn(exn: i64, bounce: i64) -> void:
 L_ENTRY:
-    exn = load bounce+32 as i64
     hdr = load exn-8 as i64
     tag = and hdr, 255
     isid = eq tag, 248
@@ -5167,7 +5383,15 @@ L_ARGS0:
     size = lshr hdr, 10
     nargs = sub size, 1
 L_HEAD:
-    a = call @sa_io_write_all(3, &OCAML_FATAL, 23)
+    fid = load bounce+160 as i64
+    isf = eq id, fid
+    br isf -> L_FIN, L_NAME
+L_FIN:
+    a0 = call @sa_io_write_all(3, &OCAML_FINALLY, 20)
+    inner = load exn+8 as i64
+    call @ocaml_print_exn(inner, bounce)
+    return
+L_NAME:
     name = load id+0 as i64
     call @ocaml_eprint_str(name)
     has = sgt nargs, 0
@@ -5215,6 +5439,13 @@ L_ARG:
 L_END:
     e2 = call @sa_io_write_all(3, &OCAML_RPAREN, 1)
 L_DONE:
+    return
+
+@ocaml_uncaught(bounce: i64) -> void:
+L_ENTRY:
+    a = call @sa_io_write_all(3, &OCAML_FATAL, 23)
+    exn = load bounce+32 as i64
+    call @ocaml_print_exn(exn, bounce)
     z = call @sa_io_write_all(3, &OCAML_NL, 1)
     return
 
@@ -5280,26 +5511,42 @@ let compile ~source_name units =
       @ env
     in
     label g "L_RECUR";
+    (* Patterns and defaults run in parameter order, which is
+       observable when both can fail: stock runs a default written
+       before a failing pattern first, and the pattern first when
+       the pattern comes first. Probed both ways. *)
     let env =
       List.fold_left2
         (fun env p r ->
-          match p.p_pat with
+          let env =
+            match p.p_pat with
+            | None -> env
+            | Some pat ->
+                let lp = fresh_label g "PARAMFAIL" in
+                let lo = fresh_label g "PARAMOK" in
+                let bs = gen_pat g env r pat ~lfail:lp in
+                let env = bind_pat g env bs in
+                emit g "jmp %s" lo;
+                label g lp;
+                raise_loc_exn g "Match_failure" pat.pat_loc;
+                label g lo;
+                env
+          in
+          match p.p_default with
           | None -> env
-          | Some pat ->
-              let lp = fresh_label g "PARAMFAIL" in
-              let lo = fresh_label g "PARAMOK" in
-              let bs = gen_pat g env r pat ~lfail:lp in
-              let env = bind_pat g env bs in
-              emit g "jmp %s" lo;
-              label g lp;
-              raise_loc_exn g "Match_failure" pat.pat_loc;
-              label g lo;
-              env)
+          | Some vb -> gen_binding g env env vb)
         env cd.cd_params regs
     in
     let self = Option.map (fun id -> (id, regs)) cd.cd_self in
     (match cd.cd_body with
      | Expr e -> gen_tail g env self e
+     | Apply_row (fn_id, row) ->
+         let reg_of id =
+           match lookup env id with
+           | Some (Reg r) -> r
+           | None -> failwith "label wrapper word not bound"
+         in
+         emit_bounce g (reg_of fn_id) (List.map reg_of row)
      | Match_param (pid, mloc, cases) ->
          let s =
            match lookup env pid with
@@ -5325,7 +5572,7 @@ let compile ~source_name units =
      // 4.14.1 uniform representation: immediates 2n+1, blocks aligned with header at -8\n"
     source_name;
   Buffer.add_string out
-    (let needle = "call @ocaml_alloc(2069, 0)" in
+    (let needle = "call @ocaml_alloc(2070, 0)" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -5333,7 +5580,7 @@ let compile ~source_name units =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2069 + !global_slots);
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2070 + !global_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end

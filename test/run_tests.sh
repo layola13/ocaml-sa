@@ -28,9 +28,7 @@ done
 # OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
-  [n2_closure]="labelled or optional parameter (not in this slice)"
   [n3_stdlib_string]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
-  [n4_partial]="labelled or optional parameter (not in this slice)"
   [n5_list]="Stdlib.List.length (modules and the standard library come after basic syntax)"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
@@ -42,7 +40,9 @@ declare -A WANT=(
   [n13_polyvariant]="polymorphic variant"
   [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
-  [n14_fun_protect]="labelled or optional argument (not in this slice)"
+  [n23_sig_label_order]="is not compatible with the type"
+  [n24_fun_flip]="Stdlib.Fun.flip (the standard library comes after basic syntax"
+  [n25_missing_label]="has type b:int -> int"
   [n19_recmodule]="recursive module (needs backpatched module blocks"
   [n20_first_class]="first-class module"
   [n21_let_module]="let module (a local module re-evaluated per call"
