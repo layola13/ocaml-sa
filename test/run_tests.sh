@@ -29,7 +29,7 @@ done
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
   [n3_stdlib_string]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
-  [n5_list]="Stdlib.List.length (modules and the standard library come after basic syntax)"
+  [n5_map]="module alias to Stdlib.Map.Make (its module is not part of this compilation)"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
@@ -41,9 +41,9 @@ declare -A WANT=(
   [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n23_sig_label_order]="is not compatible with the type"
-  [n24_fun_flip]="Stdlib.Fun.flip (the standard library comes after basic syntax"
+  [n24_sys]="Stdlib.Sys.getenv (modules and the standard library come after basic syntax)"
   [n25_missing_label]="has type b:int -> int"
-  [n19_recmodule]="external primitive"
+  [n19_recmodule]="external primitive caml_f (no row in the primitive table"
   [n20_first_class]="module alias to Unix (its module is not part of this compilation)"
   [n21_let_module]="classes"
   [n26_lazy]="Unbound value Lazy.from_exception"
@@ -131,6 +131,16 @@ else
   echo "FAIL snapshot (.sa drift; rerun with UPDATE_SNAPSHOTS=1 if deliberate)"
   diff "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa" | head -n 40 | sed 's/^/  /'
   fail=$((fail+1)); failed="$failed snapshot"
+fi
+# Standard library sweep: every value the stock .mli files declare
+# for the vendored modules, one sample expression each, stock 4.14.1
+# against ours line by line. Coverage and pass rate print as
+# readings, not just a green tick.
+if python3 "$HERE/test/stdlib_sweep.py" > "$WORK/sweep.log" 2>&1; then
+  echo "ok   $(cat "$WORK/sweep.log")"; pass=$((pass+1))
+else
+  echo "FAIL sweep"; sed 's/^/  /' "$WORK/sweep.log"
+  fail=$((fail+1)); failed="$failed sweep"
 fi
 echo
 echo "$pass passed; $fail failed${failed:+; failed:$failed}"

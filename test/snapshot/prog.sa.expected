@@ -1795,6 +1795,429 @@ L_E:
     !buf
     return s
 
+// caml_format_int, which Int.to_string rides on. The format is one
+// integer conversion: flags, width, precision, then d i u x X o,
+// probed against stock including the unsigned mask (values are
+// 63-bit, so %u and %x of -1 print 2^63-1 in decimal and hex).
+// Literal text around the conversion is copied; stock mangles a
+// suffix by inserting an l, which is a bug in its %ld rewriting
+// that we do not reproduce.
+@ocaml_format_int(fmt: i64, n: i64) -> i64:
+L_ENTRY:
+    flen = call @ocaml_str_len(fmt)
+    i = 0
+    out = stack_alloc 160
+    oi = 0
+L_PREFIX:
+    more = slt i, flen
+    br more -> L_PCHK, L_NOCONV
+L_PCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    pct = eq c, 37
+    br pct -> L_SPEC, L_PCOPY
+L_PCOPY:
+    dp = add out, oi
+    store dp+0, c as u8
+    oi = add oi, 1
+    i = add i, 1
+    jmp L_PREFIX
+L_NOCONV:
+    jmp L_FINISH
+L_SPEC:
+    i = add i, 1
+    fminus = 0
+    fplus = 0
+    fspace = 0
+    fhash = 0
+    fzero = 0
+L_FLAGS:
+    more = slt i, flen
+    br more -> L_FCHK, L_NOCONV
+L_FCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    t = eq c, 45
+    br t -> L_FMINUS, L_F2
+L_FMINUS:
+    fminus = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F2:
+    t = eq c, 43
+    br t -> L_FPLUS, L_F3
+L_FPLUS:
+    fplus = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F3:
+    t = eq c, 32
+    br t -> L_FSPACE, L_F4
+L_FSPACE:
+    fspace = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F4:
+    t = eq c, 35
+    br t -> L_FHASH, L_F5
+L_FHASH:
+    fhash = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F5:
+    t = eq c, 48
+    br t -> L_FZERO, L_WIDTH0
+L_FZERO:
+    fzero = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_WIDTH0:
+    width = 0
+L_WIDTH:
+    more = slt i, flen
+    br more -> L_WCHK, L_NOCONV
+L_WCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    lo = sge c, 48
+    hi = sle c, 57
+    both = and lo, hi
+    br both -> L_WDIG, L_PREC0
+L_WDIG:
+    d = sub c, 48
+    width = mul width, 10
+    width = add width, d
+    i = add i, 1
+    jmp L_WIDTH
+L_PREC0:
+    prec = -1
+    t = eq c, 46
+    br t -> L_PREC1, L_CONV
+L_PREC1:
+    prec = 0
+    i = add i, 1
+L_PREC:
+    more = slt i, flen
+    br more -> L_PRCHK, L_NOCONV
+L_PRCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    lo = sge c, 48
+    hi = sle c, 57
+    both = and lo, hi
+    br both -> L_PRDIG, L_CONV
+L_PRDIG:
+    d = sub c, 48
+    prec = mul prec, 10
+    prec = add prec, d
+    i = add i, 1
+    jmp L_PREC
+L_CONV:
+    p = add fmt, i
+    conv = load p+0 as u8
+    i = add i, 1
+    base = 10
+    upper = 0
+    signed = 1
+    t = eq conv, 120
+    br t -> L_HEX, L_C2
+L_HEX:
+    base = 16
+    signed = 0
+    jmp L_VALUE
+L_C2:
+    t = eq conv, 88
+    br t -> L_HEXU, L_C3
+L_HEXU:
+    base = 16
+    upper = 1
+    signed = 0
+    jmp L_VALUE
+L_C3:
+    t = eq conv, 111
+    br t -> L_OCT, L_C4
+L_OCT:
+    base = 8
+    signed = 0
+    jmp L_VALUE
+L_C4:
+    t = eq conv, 117
+    br t -> L_UNS, L_VALUE
+L_UNS:
+    signed = 0
+L_VALUE:
+    neg = 0
+    mag = add n, 0
+    br signed -> L_SIGNED, L_UNSIGNED
+L_SIGNED:
+    t = slt n, 0
+    br t -> L_NEG, L_DIGITS
+L_NEG:
+    neg = 1
+    mag = sub 0, n
+    jmp L_DIGITS
+L_UNSIGNED:
+    mag = and n, 9223372036854775807
+L_DIGITS:
+    dbuf = stack_alloc 64
+    di = 64
+    zero_val = eq mag, 0
+    br zero_val -> L_ZCHK, L_DLOOP
+L_ZCHK:
+    t = eq prec, 0
+    br t -> L_ASSEMBLE, L_DLOOP
+L_DLOOP:
+    di = sub di, 1
+    q = udiv mag, base
+    r = urem mag, base
+    small = slt r, 10
+    br small -> L_DNUM, L_DLET
+L_DNUM:
+    ch = add r, 48
+    jmp L_DSTORE
+L_DLET:
+    br upper -> L_DUP, L_DLO
+L_DUP:
+    ch = add r, 55
+    jmp L_DSTORE
+L_DLO:
+    ch = add r, 87
+L_DSTORE:
+    dp = add dbuf, di
+    store dp+0, ch as u8
+    mag = add q, 0
+    more = ne mag, 0
+    br more -> L_DLOOP, L_ASSEMBLE
+L_ASSEMBLE:
+    ndig = sub 64, di
+    pad_prec = 0
+    t = sgt prec, ndig
+    br t -> L_PP, L_SIGNLEN
+L_PP:
+    pad_prec = sub prec, ndig
+L_SIGNLEN:
+    sign_len = 0
+    br neg -> L_SL1, L_SL2
+L_SL1:
+    sign_len = 1
+    jmp L_PFXLEN
+L_SL2:
+    t = or fplus, fspace
+    br t -> L_SL3, L_PFXLEN
+L_SL3:
+    br signed -> L_SL4, L_PFXLEN
+L_SL4:
+    sign_len = 1
+L_PFXLEN:
+    pfx_len = 0
+    t = and fhash, signed
+    br t -> L_BODYLEN, L_PFX2
+L_PFX2:
+    t = eq base, 16
+    br t -> L_PFX3, L_PFX4
+L_PFX3:
+    pfx_len = 2
+    jmp L_BODYLEN
+L_PFX4:
+    t = eq base, 8
+    br t -> L_PFX5, L_BODYLEN
+L_PFX5:
+    pfx_len = 1
+L_BODYLEN:
+    body_len = add sign_len, pfx_len
+    body_len = add body_len, pad_prec
+    body_len = add body_len, ndig
+    pad_width = 0
+    t = sgt width, body_len
+    br t -> L_PW, L_LEAD
+L_PW:
+    pad_width = sub width, body_len
+L_LEAD:
+    zero_pad = 0
+    t = and fzero, fminus
+    br t -> L_LEAD2, L_ZP2
+L_ZP2:
+    t = sge prec, 0
+    br t -> L_LEAD2, L_ZP3
+L_ZP3:
+    zero_pad = fzero
+L_LEAD2:
+    br fminus -> L_SIGN, L_LEAD3
+L_LEAD3:
+    br zero_pad -> L_SIGN, L_LEADSP
+L_LEADSP:
+    k = 0
+L_LEADLOOP:
+    more = slt k, pad_width
+    br more -> L_LEADB, L_SIGN
+L_LEADB:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_LEADLOOP
+L_SIGN:
+    br neg -> L_SIGNNEG, L_SIGN2
+L_SIGNNEG:
+    dp = add out, oi
+    store dp+0, 45 as u8
+    oi = add oi, 1
+    jmp L_PFX
+L_SIGN2:
+    br signed -> L_SIGN3, L_PFX
+L_SIGN3:
+    br fplus -> L_SIGNPLUS, L_SIGN4
+L_SIGNPLUS:
+    dp = add out, oi
+    store dp+0, 43 as u8
+    oi = add oi, 1
+    jmp L_PFX
+L_SIGN4:
+    br fspace -> L_SIGNSP, L_PFX
+L_SIGNSP:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+L_PFX:
+    t = eq pfx_len, 2
+    br t -> L_PFXHEX, L_PFXOCT
+L_PFXHEX:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+    dp = add out, oi
+    br upper -> L_PFXU, L_PFXL
+L_PFXU:
+    store dp+0, 88 as u8
+    jmp L_PFXDONE
+L_PFXL:
+    store dp+0, 120 as u8
+L_PFXDONE:
+    oi = add oi, 1
+    jmp L_ZEROS
+L_PFXOCT:
+    t = eq pfx_len, 1
+    br t -> L_PFXO, L_ZEROS
+L_PFXO:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+L_ZEROS:
+    zeros = add pad_prec, 0
+    br zero_pad -> L_ZADD, L_ZLOOP0
+L_ZADD:
+    br fminus -> L_ZLOOP0, L_ZADD2
+L_ZADD2:
+    zeros = add zeros, pad_width
+L_ZLOOP0:
+    k = 0
+L_ZLOOP:
+    more = slt k, zeros
+    br more -> L_ZB, L_DIGOUT0
+L_ZB:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_ZLOOP
+L_DIGOUT0:
+    k = 0
+L_DIGOUT:
+    more = slt k, ndig
+    br more -> L_DIGB, L_TRAIL
+L_DIGB:
+    t = add di, k
+    sp = add dbuf, t
+    v = load sp+0 as u8
+    dp = add out, oi
+    store dp+0, v as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_DIGOUT
+L_TRAIL:
+    br fminus -> L_TRAILSP, L_SUFFIX
+L_TRAILSP:
+    k = 0
+L_TRAILLOOP:
+    more = slt k, pad_width
+    br more -> L_TRAILB, L_SUFFIX
+L_TRAILB:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_TRAILLOOP
+L_SUFFIX:
+    more = slt i, flen
+    br more -> L_SUFCHK, L_FINISH
+L_SUFCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    dp = add out, oi
+    store dp+0, c as u8
+    oi = add oi, 1
+    i = add i, 1
+    jmp L_SUFFIX
+L_FINISH:
+    s = call @ocaml_bytes_alloc(oi)
+    j = 0
+L_COPY:
+    more = slt j, oi
+    br more -> L_COPYB, L_DONE
+L_COPYB:
+    sp = add out, j
+    v = load sp+0 as u8
+    dp = add s, j
+    store dp+0, v as u8
+    j = add j, 1
+    jmp L_COPY
+L_DONE:
+    !out
+    return s
+
+// List append, iterative with a tail pointer so a long left list
+// does not eat stack; the right list is shared, as stock shares it.
+@ocaml_list_append(a: i64, b: i64) -> i64:
+L_ENTRY:
+    odd = and a, 1
+    br odd -> L_EMPTY, L_GO
+L_EMPTY:
+    return b
+L_GO:
+    head = 0
+    tail = 0
+    cur = add a, 0
+L_LOOP:
+    cell = call @ocaml_alloc(2, 0)
+    v = load cur+0 as i64
+    store cell+0, v as i64
+    store cell+8, b as i64
+    first = eq head, 0
+    br first -> L_FIRST, L_LINK
+L_FIRST:
+    head = add cell, 0
+    jmp L_NEXT
+L_LINK:
+    store tail+8, cell as i64
+L_NEXT:
+    tail = add cell, 0
+    cur = load cur+8 as i64
+    odd = and cur, 1
+    br odd -> L_DONE, L_LOOP
+L_DONE:
+    return head
+
+@ocaml_obj_tag(x: i64) -> i64:
+L_ENTRY:
+    odd = and x, 1
+    br odd -> L_IMM, L_BLK
+L_IMM:
+    return 1000
+L_BLK:
+    h = load x-8 as i64
+    t = and h, 255
+    return t
+
 // Float arrays. The tag decision lives here and not in the type,
 // because stock makes [|x|] a float array when a type variable turns
 // out to hold a float, and a polymorphic get has to box a tag-254

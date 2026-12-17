@@ -1,0 +1,58 @@
+let pi n = print_int n; print_newline ()
+
+let () =
+  pi (Int.add 2 3);
+  pi (Int.sub 2 3);
+  pi (Int.mul 6 7);
+  pi (Int.div 7 2);
+  pi (Int.rem 7 2);
+  pi (Int.neg 5);
+  pi (Int.succ 5);
+  pi (Int.pred 5);
+  pi (Int.abs (-5));
+  pi (Int.logand 12 10);
+  pi (Int.logor 12 10);
+  pi (Int.logxor 12 10);
+  pi (Int.lognot 0);
+  pi (Int.shift_left 1 10);
+  pi (Int.shift_right (-16) 2);
+  pi (Int.shift_right_logical (-1) 60);
+  pi (Int.compare 1 2);
+  pi (if Int.equal 3 3 then 1 else 0);
+  pi (Int.min 3 4);
+  pi (Int.max 3 4);
+  pi (42 : Int.t);
+  print_string (Int.to_string min_int); print_newline ();
+  print_string (Int.to_string 0); print_newline ();
+  print_float (Int.to_float 3); print_newline ();
+  pi (Int.of_float 3.9);
+  pi Int.zero; pi Int.one; pi Int.minus_one;
+  pi (if Int.max_int = max_int then 1 else 0);
+  pi (if Int.min_int = min_int then 1 else 0);
+  (try ignore (Int.div 1 0) with Division_by_zero -> print_endline "dbz");
+  pi (Char.code 'a');
+  print_char (Char.chr 98); print_newline ();
+  print_endline (Char.escaped '\n');
+  print_endline (Char.escaped '\'');
+  print_endline (Char.escaped 'x');
+  print_endline (Char.escaped '\001');
+  print_char (Char.lowercase_ascii 'A'); print_newline ();
+  print_char (Char.uppercase_ascii 'a'); print_newline ();
+  print_char (Char.lowercase 'A'); print_newline ();
+  print_char (Char.uppercase 'a'); print_newline ();
+  pi (Char.compare 'a' 'b');
+  pi (if Char.equal 'a' 'a' then 1 else 0);
+  (try ignore (Char.chr 256) with Invalid_argument s -> print_endline s);
+  print_endline (Bool.to_string true);
+  print_endline (Bool.to_string false);
+  pi (Bool.to_int true);
+  pi (if Bool.not false then 1 else 0);
+  pi (if Bool.(true && false) then 1 else 0);
+  pi (if Bool.(true || false) then 1 else 0);
+  pi (Bool.compare false true);
+  pi (if Bool.equal true true then 1 else 0);
+  pi (Fun.id 41);
+  pi (Fun.const 7 "ignored");
+  pi (Fun.flip (fun a b -> a - b) 1 2);
+  pi (if Fun.negate (fun x -> x > 0) (-1) then 1 else 0);
+  pi (Fun.protect ~finally:(fun () -> print_endline "fin") (fun () -> 3))

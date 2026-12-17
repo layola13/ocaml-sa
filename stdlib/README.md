@@ -1,0 +1,37 @@
+# Vendored OCaml standard library units
+
+These `.ml` files are unmodified copies of the OCaml 4.14.1 standard
+library sources from the installed toolchain (`/usr/lib/ocaml/*.ml`,
+`ocamlc -version` = 4.14.1), taken on 2026-12-17. Each file keeps its
+own copyright header: GNU Lesser General Public License version 2.1
+with the special exception on linking described in OCaml's LICENSE
+file.
+
+They are here because the standard-library plan is mapping, not
+reimplementation: a pure-value module whose official source only
+needs primitives we already have is compiled by ocaml-sa itself, as
+an ordinary unit, when a program references it. The compiler finds
+this directory relative to its own executable (or through
+`OCAML_SA_STDLIB`) and pulls in only the units a program mentions,
+plus their dependencies:
+
+- `camlinternalAtomic.ml` (Seq's suspension memoization rides on it)
+- `seq.ml` (needs the Lazy primitives and CamlinternalAtomic)
+- `list.ml` (needs Seq and `Sys.backend_type`)
+- `option.ml`, `result.ml` (need Seq)
+- `queue.ml` (needs Seq), `stack.ml` (needs List and Seq)
+- `bool.ml`, `int.ml`, `char.ml` (need the `external` primitive
+  table: `%identity`, `%addint`, `caml_format_int`, and friends)
+
+No `.mli` files are vendored. User code type-checks against the
+stock 4.14.1 `.cmi` files, so the official signatures, abstract
+types and diagnostics are the stock ones; the vendored unit is
+type-checked on its own and its values are resolved by name at the
+use site. A user unit with the same name (their own `list.ml` in a
+project) shadows the vendored one, exactly as it shadows the stock
+module for their own references.
+
+Modules whose official source leans on the runtime or the system
+(`String`, `Array`, `Hashtbl`, `Printf`, `Sys`, `Unix`, ...) are not
+vendored; they map onto sa_std and the primitive table instead, in
+later sections.

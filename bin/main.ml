@@ -194,6 +194,39 @@ let stdlib_module p =
   | Some [ "Stdlib"; "StdLabels"; m; s ] -> Some (m ^ "Labels", s)
   | _ -> None
 
+(* The standard library is mapped, not reimplemented, and the first
+   mapping is the official source itself. A pure-value module whose
+   4.14.1 .ml only needs primitives we already have is vendored
+   unmodified under stdlib/ (provenance in stdlib/README.md) and
+   compiled by this compiler as an ordinary unit, but only when a
+   program actually references it: the driver scans the Typedtrees
+   for Stdlib.<Module> paths, closes over the dependencies below,
+   and prepends those units in dependency order. User code still
+   type-checks against the stock .cmi files, so signatures and
+   diagnostics are the official ones; the vendored unit is
+   type-checked on its own and its values resolve by name at the
+   use site. A user unit with the same name shadows the vendored
+   one and the scan then leaves it out. *)
+let vendored_modules =
+  [ ("CamlinternalAtomic", []); ("Seq", [ "CamlinternalAtomic" ]);
+    ("List", [ "Seq" ]); ("Option", [ "Seq" ]);
+    ("Result", [ "Seq" ]); ("Queue", [ "Seq" ]);
+    ("Stack", [ "List"; "Seq" ]); ("Bool", []); ("Int", []);
+    ("Char", []) ]
+
+(* Which vendored units this compilation actually included. A
+   Stdlib.List path resolves into the vendored unit only when the
+   unit is in this set, so a user's own List unit is never mistaken
+   for the standard library one. *)
+let vendored_included : string list ref = ref []
+
+let vendored_unit_name m =
+  (* ListLabels is include List with labels in stock; the labels
+     have already become positions by the time we see the path, so
+     the same closures serve both names. *)
+  let m = if m = "ListLabels" then "List" else m in
+  if List.mem m !vendored_included then Some m else None
+
 (* ---------- modules: flattened tables and runtime blocks ---------- *)
 
 (* Ordinary modules keep the link model the module section built,
@@ -301,8 +334,19 @@ let rec resolve_module = function
         List.find_map
           (fun (i, m) -> if Ident.same i id then Some m else None)
           !module_idents
-  | Path.Pdot (p, s) ->
-      Option.bind (resolve_module p) (fun m -> List.assoc_opt s m.mr_modules)
+  | Path.Pdot (p, s) -> (
+      (* Stdlib.List is the vendored List unit when this compilation
+         included it; that one case is what lets module aliases,
+         include and first-class modules over standard library
+         modules work through the ordinary table machinery. *)
+      match qualified (Path.Pdot (p, s)) with
+      | Some [ "Stdlib"; m ] -> (
+          match vendored_unit_name m with
+          | Some unit -> List.assoc_opt unit !unit_modules
+          | None -> None)
+      | _ ->
+          Option.bind (resolve_module p) (fun m ->
+              List.assoc_opt s m.mr_modules))
   | Path.Papply _ -> None
 
 let locn_of get = function
@@ -1624,7 +1668,7 @@ let stdlib_arity fn =
                 |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
                 |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
                 |"mod_float"|"ldexp"
-                |"&&"|"||"|"^"|":=")), _ -> Some 2
+                |"&&"|"||"|"^"|":="|"@")), _ -> Some 2
         | Some _, _ -> Some 1
         (* Bytes.create takes one argument and Array.create two;
            keying arity by name alone sent Bytes.create into the
@@ -1632,7 +1676,9 @@ let stdlib_arity fn =
         | None, Some ("Bytes", "create") -> Some 1
         | None, Some ("Fun", "protect") -> Some 2
         | None, Some ("Lazy", ("map"|"map_val")) -> Some 2
-        | None, Some ("Fun", ("const"|"flip"|"negate"|"id")) -> Some 1
+        | None, Some ("Fun", "id") -> Some 1
+        | None, Some ("Fun", ("const"|"negate")) -> Some 2
+        | None, Some ("Fun", "flip") -> Some 3
         | None, Some (("Float"|"Int32"|"Int64"|"Nativeint"),
                       ("add"|"sub"|"mul"|"div"|"rem"|"logand"|"logor"|"logxor"
                        |"shift_left"|"shift_right"|"shift_right_logical"
@@ -1734,6 +1780,14 @@ let split_cases cases =
     cases;
   (!values, !exns)
 
+(* One row of the primitive table, defined with the table itself
+   further down: arity, and how the primitive lowers from evaluated
+   argument registers to a result register. *)
+type prim_entry = {
+  prim_arity : int;
+  prim_gen : func -> env -> Location.t -> string list -> string;
+}
+
 let rec gen f (env : env) e : string =
   let loc = e.exp_loc in
   match e.exp_desc with
@@ -1833,6 +1887,29 @@ let rec gen f (env : env) e : string =
                    | Some (`Float x) -> box_float f (float_bits_reg f x)
                    | Some (`Sized (k, n)) -> box_sized f k (const_reg f n)
                    | None -> assert false)
+              | Some ("Sys", "backend_type") ->
+                  (* Other "ocaml-sa", honestly: the vendored List
+                     reads this to pick its init threshold, and the
+                     small-stack branch is the true one for us. A
+                     program that prints it sees the difference from
+                     stock Native, which RESULT records. *)
+                  alloc_block f 0 [ gen_string_literal f "ocaml-sa" ]
+              | Some ("Sys", "word_size") -> imm_reg f 64L
+              | Some ("Sys", "int_size") -> imm_reg f 63L
+              | Some ("Sys", "max_array_length") ->
+                  imm_reg f 18014398509481983L
+              | Some ("Sys", "max_string_length") ->
+                  imm_reg f 144115188075855863L
+              | Some ("Sys", "big_endian") -> imm_reg f 0L
+              | Some (m, c) when vendored_unit_name m <> None -> (
+                  match locn_of (fun t -> t.mr_values) path with
+                  | Some l -> load_locn f env loc l
+                  | None ->
+                      unsupported loc
+                        "Stdlib.%s.%s (the vendored %s unit has no such \
+                         value; the stock signature promises it, so this \
+                         is our gap, not yours)"
+                        m c m)
               | Some _ -> stdlib_closure f e
               | None -> (
                   match locn_of (fun m -> m.mr_values) path with
@@ -2421,7 +2498,16 @@ and apply_regs f clos regs =
 and is_exact_stdlib fn nargs =
   match fn.exp_desc with
   | Texp_ident (path, _, _) ->
-      (stdlib_name path <> None || stdlib_module path <> None)
+      (* A vendored module's values are ordinary closures in slots,
+         so they go through the ordinary apply path, partial and
+         over-application included. *)
+      let vendored =
+        match stdlib_module path with
+        | Some (m, _) -> vendored_unit_name m <> None
+        | None -> false
+      in
+      (not vendored)
+      && (stdlib_name path <> None || stdlib_module path <> None)
       && nargs = stdlib_arity fn
   | _ -> false
 
@@ -2498,6 +2584,165 @@ and gen_apply f env loc fn args =
       in
       emit_closure f cd (List.map snd !captures)
 
+
+(* The primitive table. One row per primitive: the name it answers
+   to, its arity, and how it lowers from already-evaluated argument
+   registers (right to left, as everywhere) to a result register,
+   raising through the ordinary exception channel where stock does.
+   Two families share the shape: external primitives, which the
+   vendored official sources declare with [external ... = "%addint"]
+   and friends, and module primitives reached as Stdlib.<Module>.<name>
+   that are not part of a vendored unit. The older String/Bytes/Array
+   surface still lives in the match below; it migrates into this
+   table in the section that systematizes those modules, and until
+   then the table is consulted first so new rows never grow the
+   match. This is the sa_plugin_sla lesson applied: the surface is
+   data, the compiler does not branch on module names. *)
+and external_prims : (string * prim_entry) list =
+  let one k = { prim_arity = 1; prim_gen = (fun f env loc rs ->
+    match rs with [ x ] -> k f env loc x | _ -> assert false) } in
+  let two k = { prim_arity = 2; prim_gen = (fun f env loc rs ->
+    match rs with [ x; y ] -> k f env loc x y | _ -> assert false) } in
+  let int_binop op trunc =
+    two (fun f _ _ x y ->
+        let r = fresh f in
+        emit f "%s = %s %s, %s" r op (untag f x) (untag f y);
+        tag_int f (if trunc then trunc63 f r else r))
+  in
+  let int_divmod op =
+    two (fun f _ _ x y ->
+        let x = untag f x and y = untag f y in
+        let lp = fresh_label f "PRIMDIVZERO" in
+        let lo = fresh_label f "PRIMDIVOK" in
+        emit f "br %s -> %s, %s" (test_eq f y 0L) lp lo;
+        label f lp;
+        raise_builtin f "Division_by_zero" [];
+        label f lo;
+        let r = fresh f in
+        emit f "%s = %s %s, %s" r op x y;
+        tag_int f (trunc63 f r))
+  in
+  [ ("%identity", one (fun _ _ _ x -> x));
+    ("%ignore", one (fun f _ _ _ -> unit_reg f));
+    ("%eq", two (fun f _ _ x y ->
+         let r = fresh f in emit f "%s = eq %s, %s" r x y; bool_reg f r));
+    ("%bytes_to_string", one (fun _ _ _ x -> x));
+    ("%boolnot", one (fun f _ _ x ->
+         let r = fresh f in emit f "%s = xor %s, 2" r x; r));
+    ("%sequand", two (fun f _ _ x y ->
+         let r = fresh f in emit f "%s = and %s, %s" r x y; r));
+    ("%sequor", two (fun f _ _ x y ->
+         let r = fresh f in emit f "%s = or %s, %s" r x y; r));
+    ("%negint", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = sub 0, %s" r (untag f x);
+         tag_int f (trunc63 f r)));
+    ("%succint", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = add %s, 1" r (untag f x);
+         tag_int f (trunc63 f r)));
+    ("%predint", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = sub %s, 1" r (untag f x);
+         tag_int f (trunc63 f r)));
+    ("%addint", int_binop "add" true);
+    ("%subint", int_binop "sub" true);
+    ("%mulint", int_binop "mul" true);
+    ("%divint", int_divmod "sdiv");
+    ("%modint", int_divmod "srem");
+    ("%andint", int_binop "and" false);
+    ("%orint", int_binop "or" false);
+    ("%xorint", int_binop "xor" false);
+    ("%lslint", int_binop "shl" true);
+    ("%asrint", int_binop "ashr" false);
+    ("%lsrint",
+     two (fun f _ _ x y ->
+         let sh = fresh f in
+         emit f "%s = shl %s, 1" sh (untag f x);
+         let n = fresh f in
+         emit f "%s = add %s, 1" n (untag f y);
+         let r = fresh f in
+         emit f "%s = lshr %s, %s" r sh n;
+         tag_int f r));
+    ("%floatofint", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = sitofp %s" r (untag f x);
+         box_float f r));
+    ("%intoffloat", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = fptosi %s" r (unbox_float f x);
+         tag_int f (trunc63 f r)));
+    ("caml_create_bytes", one (fun f _ _ n ->
+         let r = fresh f in
+         emit f "%s = call @ocaml_bytes_alloc(%s)" r (untag f n);
+         raise_if f (test_eq f r 0L)
+           (fun () -> raise_invalid f "Bytes.create");
+         r));
+    ("%bytes_unsafe_set",
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s; i; c ] ->
+             let p = fresh f in
+             emit f "%s = add %s, %s" p s (untag f i);
+             emit f "store %s+0, %s as u8" p (untag f c);
+             unit_reg f
+         | _ -> assert false) });
+    ("%bytes_unsafe_get", two (fun f _ _ s i ->
+         let p = fresh f in
+         emit f "%s = add %s, %s" p s (untag f i);
+         let v = fresh f in
+         emit f "%s = load %s+0 as u8" v p;
+         tag_int f v));
+    ("caml_format_int", two (fun f _ _ fmt n ->
+         let r = fresh f in
+         emit f "%s = call @ocaml_format_int(%s, %s)" r fmt (untag f n);
+         r));
+    ("caml_obj_truncate", two (fun f _ _ a n ->
+         (* Shrink a block in place: keep the tag, replace wosize.
+            Stock's List sort used this in a commented-out fast path;
+            the row exists because the shape is one store and other
+            official sources may reach for it. *)
+         let hdr = fresh f in
+         emit f "%s = load %s-8 as i64" hdr a;
+         let tag = fresh f in
+         emit f "%s = and %s, 255" tag hdr;
+         let sz = fresh f in
+         emit f "%s = shl %s, 10" sz (untag f n);
+         let h = fresh f in
+         emit f "%s = or %s, %s" h sz tag;
+         emit f "store %s-8, %s as i64" a h;
+         unit_reg f));
+    ("caml_obj_tag", one (fun f _ _ x ->
+         let r = fresh f in
+         emit f "%s = call @ocaml_obj_tag(%s)" r x;
+         tag_int f r)) ]
+
+and module_prims : ((string * string) * prim_entry) list =
+  (* Fun is not vendored: its official source registers a Printexc
+     printer and raises with backtraces, and Printexc is a later
+     section. id and protect already live below; const, flip and
+     negate join them here as table rows. *)
+  [ (("Fun", "const"),
+     { prim_arity = 2;
+       prim_gen = (fun _ _ _ rs ->
+         match rs with [ c; _ ] -> c | _ -> assert false) });
+    (("Fun", "flip"),
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ fn; x; y ] -> apply_regs f fn [ y; x ]
+         | _ -> assert false) });
+    (("Fun", "negate"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ p; v ] ->
+             let r0 = apply_regs f p [ v ] in
+             let r = fresh f in
+             emit f "%s = xor %s, 2" r r0;
+             r
+         | _ -> assert false) }) ]
 
 and gen_stdlib f env loc name args =
   (* Two operands, right one first, as 4.14.1 does it. *)
@@ -2825,6 +3070,11 @@ and gen_stdlib f env loc name args =
           let x = untag f (gen f env a) in
           emit f "call @ocaml_print_i64(%s)" x;
           unit_reg f)
+  | "string_of_int" ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = call @ocaml_i64_to_string(%s)" r (untag f (gen f env a));
+          r)
   | "print_char" ->
       one (fun a ->
           let x = untag f (gen f env a) in
@@ -2848,6 +3098,11 @@ and gen_stdlib f env loc name args =
       let _, x, y = two () in
       let r = fresh f in
       emit f "%s = call @ocaml_str_cat(%s, %s)" r x y;
+      r
+  | "@" ->
+      let _, x, y = two () in
+      let r = fresh f in
+      emit f "%s = call @ocaml_list_append(%s, %s)" r x y;
       r
   | "char_of_int" ->
       one (fun a ->
@@ -2991,6 +3246,11 @@ and gen_stdlib_module f env loc m name args =
       unsupported loc "%s.%s applied to %d arguments (partial application needs closures)"
         m name (List.length args)
   in
+  match List.assoc_opt (m, name) module_prims with
+  | Some entry ->
+      arity entry.prim_arity;
+      entry.prim_gen f env loc (regs ())
+  | None -> (
   match (m, name) with
   | ("String", "length") | ("Bytes", "length") ->
       arity 1; tag_int f (call "ocaml_str_len" (regs ()))
@@ -3096,7 +3356,7 @@ and gen_stdlib_module f env loc m name args =
        | _ -> assert false)
   | ("Fun", _) ->
       unsupported loc
-        "Stdlib.Fun.%s (the standard library comes after basic syntax;          id and protect are in because labels were what blocked them)"
+        "Stdlib.Fun.%s (not in the primitive table; Fun is not vendored          because its source needs Printexc)"
         name
   | ("Char", "code") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
   | ("Char", "chr") ->
@@ -3500,7 +3760,7 @@ and gen_stdlib_module f env loc m name args =
         "Stdlib.%s.%s (the standard library comes after basic syntax; \
          string and bytes primitives in this slice are length, get, set, \
          create, make, sub, copy, blit, fill and the of/to conversions)"
-        m name
+        m name)
 
 
 (* ---------- structures, modules, functors ---------- *)
@@ -3839,7 +4099,52 @@ and gen_structure f env ~prefix ~mode structure =
               mr_exns = included.mr_exns @ m.mr_exns;
               mr_modules = included.mr_modules @ m.mr_modules } )
       | Tstr_recmodule mbs -> gen_recmodules f env m ~prefix ~mode mbs
-      | Tstr_primitive _ -> unsupported item.str_loc "external primitive"
+      | Tstr_primitive vd ->
+          (* An external declaration is a value like any other: a
+             closure whose body is the primitive table row it names.
+             That is what lets the vendored official sources run
+             unmodified, %addint and caml_format_int included. A
+             primitive with no row refuses by name, here at the
+             declaration, rather than at some later use site. *)
+          let prim_name =
+            match vd.val_prim with n :: _ -> n | [] -> ""
+          in
+          (match List.assoc_opt prim_name external_prims with
+           | None ->
+               unsupported item.str_loc
+                 "external primitive %s (no row in the primitive table; \
+                  backend or sa_std gaps go to bear, not into a silent stub)"
+                 prim_name
+           | Some entry ->
+               let params =
+                 List.init entry.prim_arity (fun i ->
+                     { p_id = None;
+                       p_name = Printf.sprintf "a%d" i;
+                       p_loc = item.str_loc; p_pat = None;
+                       p_default = None })
+               in
+               let gen_body g genv regs =
+                 let r = entry.prim_gen g genv item.str_loc regs in
+                 emit g "return %s" r
+               in
+               let cd =
+                 register_code ~self:None
+                   ~display:(Ident.name vd.val_id) params
+                   (Custom gen_body) []
+               in
+               let clos = emit_closure f cd [] in
+               let env = (vd.val_id, Reg clos) :: env in
+               let l =
+                 match mode with
+                 | Flatten ->
+                     let off = alloc_slot () in
+                     emit f "store %s+%d, %s as i64" f.bounce off clos;
+                     LField (BSlot off, [], false)
+                 | Runtime -> LReg clos
+               in
+               ( env,
+                 { m with
+                   mr_values = (Ident.name vd.val_id, l) :: m.mr_values } ))
       | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
       | Tstr_attribute _ -> (env, m))
     (env, empty_module) structure.str_items
@@ -6061,6 +6366,429 @@ L_E:
     !buf
     return s
 
+// caml_format_int, which Int.to_string rides on. The format is one
+// integer conversion: flags, width, precision, then d i u x X o,
+// probed against stock including the unsigned mask (values are
+// 63-bit, so %u and %x of -1 print 2^63-1 in decimal and hex).
+// Literal text around the conversion is copied; stock mangles a
+// suffix by inserting an l, which is a bug in its %ld rewriting
+// that we do not reproduce.
+@ocaml_format_int(fmt: i64, n: i64) -> i64:
+L_ENTRY:
+    flen = call @ocaml_str_len(fmt)
+    i = 0
+    out = stack_alloc 160
+    oi = 0
+L_PREFIX:
+    more = slt i, flen
+    br more -> L_PCHK, L_NOCONV
+L_PCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    pct = eq c, 37
+    br pct -> L_SPEC, L_PCOPY
+L_PCOPY:
+    dp = add out, oi
+    store dp+0, c as u8
+    oi = add oi, 1
+    i = add i, 1
+    jmp L_PREFIX
+L_NOCONV:
+    jmp L_FINISH
+L_SPEC:
+    i = add i, 1
+    fminus = 0
+    fplus = 0
+    fspace = 0
+    fhash = 0
+    fzero = 0
+L_FLAGS:
+    more = slt i, flen
+    br more -> L_FCHK, L_NOCONV
+L_FCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    t = eq c, 45
+    br t -> L_FMINUS, L_F2
+L_FMINUS:
+    fminus = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F2:
+    t = eq c, 43
+    br t -> L_FPLUS, L_F3
+L_FPLUS:
+    fplus = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F3:
+    t = eq c, 32
+    br t -> L_FSPACE, L_F4
+L_FSPACE:
+    fspace = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F4:
+    t = eq c, 35
+    br t -> L_FHASH, L_F5
+L_FHASH:
+    fhash = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_F5:
+    t = eq c, 48
+    br t -> L_FZERO, L_WIDTH0
+L_FZERO:
+    fzero = 1
+    i = add i, 1
+    jmp L_FLAGS
+L_WIDTH0:
+    width = 0
+L_WIDTH:
+    more = slt i, flen
+    br more -> L_WCHK, L_NOCONV
+L_WCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    lo = sge c, 48
+    hi = sle c, 57
+    both = and lo, hi
+    br both -> L_WDIG, L_PREC0
+L_WDIG:
+    d = sub c, 48
+    width = mul width, 10
+    width = add width, d
+    i = add i, 1
+    jmp L_WIDTH
+L_PREC0:
+    prec = -1
+    t = eq c, 46
+    br t -> L_PREC1, L_CONV
+L_PREC1:
+    prec = 0
+    i = add i, 1
+L_PREC:
+    more = slt i, flen
+    br more -> L_PRCHK, L_NOCONV
+L_PRCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    lo = sge c, 48
+    hi = sle c, 57
+    both = and lo, hi
+    br both -> L_PRDIG, L_CONV
+L_PRDIG:
+    d = sub c, 48
+    prec = mul prec, 10
+    prec = add prec, d
+    i = add i, 1
+    jmp L_PREC
+L_CONV:
+    p = add fmt, i
+    conv = load p+0 as u8
+    i = add i, 1
+    base = 10
+    upper = 0
+    signed = 1
+    t = eq conv, 120
+    br t -> L_HEX, L_C2
+L_HEX:
+    base = 16
+    signed = 0
+    jmp L_VALUE
+L_C2:
+    t = eq conv, 88
+    br t -> L_HEXU, L_C3
+L_HEXU:
+    base = 16
+    upper = 1
+    signed = 0
+    jmp L_VALUE
+L_C3:
+    t = eq conv, 111
+    br t -> L_OCT, L_C4
+L_OCT:
+    base = 8
+    signed = 0
+    jmp L_VALUE
+L_C4:
+    t = eq conv, 117
+    br t -> L_UNS, L_VALUE
+L_UNS:
+    signed = 0
+L_VALUE:
+    neg = 0
+    mag = add n, 0
+    br signed -> L_SIGNED, L_UNSIGNED
+L_SIGNED:
+    t = slt n, 0
+    br t -> L_NEG, L_DIGITS
+L_NEG:
+    neg = 1
+    mag = sub 0, n
+    jmp L_DIGITS
+L_UNSIGNED:
+    mag = and n, 9223372036854775807
+L_DIGITS:
+    dbuf = stack_alloc 64
+    di = 64
+    zero_val = eq mag, 0
+    br zero_val -> L_ZCHK, L_DLOOP
+L_ZCHK:
+    t = eq prec, 0
+    br t -> L_ASSEMBLE, L_DLOOP
+L_DLOOP:
+    di = sub di, 1
+    q = udiv mag, base
+    r = urem mag, base
+    small = slt r, 10
+    br small -> L_DNUM, L_DLET
+L_DNUM:
+    ch = add r, 48
+    jmp L_DSTORE
+L_DLET:
+    br upper -> L_DUP, L_DLO
+L_DUP:
+    ch = add r, 55
+    jmp L_DSTORE
+L_DLO:
+    ch = add r, 87
+L_DSTORE:
+    dp = add dbuf, di
+    store dp+0, ch as u8
+    mag = add q, 0
+    more = ne mag, 0
+    br more -> L_DLOOP, L_ASSEMBLE
+L_ASSEMBLE:
+    ndig = sub 64, di
+    pad_prec = 0
+    t = sgt prec, ndig
+    br t -> L_PP, L_SIGNLEN
+L_PP:
+    pad_prec = sub prec, ndig
+L_SIGNLEN:
+    sign_len = 0
+    br neg -> L_SL1, L_SL2
+L_SL1:
+    sign_len = 1
+    jmp L_PFXLEN
+L_SL2:
+    t = or fplus, fspace
+    br t -> L_SL3, L_PFXLEN
+L_SL3:
+    br signed -> L_SL4, L_PFXLEN
+L_SL4:
+    sign_len = 1
+L_PFXLEN:
+    pfx_len = 0
+    t = and fhash, signed
+    br t -> L_BODYLEN, L_PFX2
+L_PFX2:
+    t = eq base, 16
+    br t -> L_PFX3, L_PFX4
+L_PFX3:
+    pfx_len = 2
+    jmp L_BODYLEN
+L_PFX4:
+    t = eq base, 8
+    br t -> L_PFX5, L_BODYLEN
+L_PFX5:
+    pfx_len = 1
+L_BODYLEN:
+    body_len = add sign_len, pfx_len
+    body_len = add body_len, pad_prec
+    body_len = add body_len, ndig
+    pad_width = 0
+    t = sgt width, body_len
+    br t -> L_PW, L_LEAD
+L_PW:
+    pad_width = sub width, body_len
+L_LEAD:
+    zero_pad = 0
+    t = and fzero, fminus
+    br t -> L_LEAD2, L_ZP2
+L_ZP2:
+    t = sge prec, 0
+    br t -> L_LEAD2, L_ZP3
+L_ZP3:
+    zero_pad = fzero
+L_LEAD2:
+    br fminus -> L_SIGN, L_LEAD3
+L_LEAD3:
+    br zero_pad -> L_SIGN, L_LEADSP
+L_LEADSP:
+    k = 0
+L_LEADLOOP:
+    more = slt k, pad_width
+    br more -> L_LEADB, L_SIGN
+L_LEADB:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_LEADLOOP
+L_SIGN:
+    br neg -> L_SIGNNEG, L_SIGN2
+L_SIGNNEG:
+    dp = add out, oi
+    store dp+0, 45 as u8
+    oi = add oi, 1
+    jmp L_PFX
+L_SIGN2:
+    br signed -> L_SIGN3, L_PFX
+L_SIGN3:
+    br fplus -> L_SIGNPLUS, L_SIGN4
+L_SIGNPLUS:
+    dp = add out, oi
+    store dp+0, 43 as u8
+    oi = add oi, 1
+    jmp L_PFX
+L_SIGN4:
+    br fspace -> L_SIGNSP, L_PFX
+L_SIGNSP:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+L_PFX:
+    t = eq pfx_len, 2
+    br t -> L_PFXHEX, L_PFXOCT
+L_PFXHEX:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+    dp = add out, oi
+    br upper -> L_PFXU, L_PFXL
+L_PFXU:
+    store dp+0, 88 as u8
+    jmp L_PFXDONE
+L_PFXL:
+    store dp+0, 120 as u8
+L_PFXDONE:
+    oi = add oi, 1
+    jmp L_ZEROS
+L_PFXOCT:
+    t = eq pfx_len, 1
+    br t -> L_PFXO, L_ZEROS
+L_PFXO:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+L_ZEROS:
+    zeros = add pad_prec, 0
+    br zero_pad -> L_ZADD, L_ZLOOP0
+L_ZADD:
+    br fminus -> L_ZLOOP0, L_ZADD2
+L_ZADD2:
+    zeros = add zeros, pad_width
+L_ZLOOP0:
+    k = 0
+L_ZLOOP:
+    more = slt k, zeros
+    br more -> L_ZB, L_DIGOUT0
+L_ZB:
+    dp = add out, oi
+    store dp+0, 48 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_ZLOOP
+L_DIGOUT0:
+    k = 0
+L_DIGOUT:
+    more = slt k, ndig
+    br more -> L_DIGB, L_TRAIL
+L_DIGB:
+    t = add di, k
+    sp = add dbuf, t
+    v = load sp+0 as u8
+    dp = add out, oi
+    store dp+0, v as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_DIGOUT
+L_TRAIL:
+    br fminus -> L_TRAILSP, L_SUFFIX
+L_TRAILSP:
+    k = 0
+L_TRAILLOOP:
+    more = slt k, pad_width
+    br more -> L_TRAILB, L_SUFFIX
+L_TRAILB:
+    dp = add out, oi
+    store dp+0, 32 as u8
+    oi = add oi, 1
+    k = add k, 1
+    jmp L_TRAILLOOP
+L_SUFFIX:
+    more = slt i, flen
+    br more -> L_SUFCHK, L_FINISH
+L_SUFCHK:
+    p = add fmt, i
+    c = load p+0 as u8
+    dp = add out, oi
+    store dp+0, c as u8
+    oi = add oi, 1
+    i = add i, 1
+    jmp L_SUFFIX
+L_FINISH:
+    s = call @ocaml_bytes_alloc(oi)
+    j = 0
+L_COPY:
+    more = slt j, oi
+    br more -> L_COPYB, L_DONE
+L_COPYB:
+    sp = add out, j
+    v = load sp+0 as u8
+    dp = add s, j
+    store dp+0, v as u8
+    j = add j, 1
+    jmp L_COPY
+L_DONE:
+    !out
+    return s
+
+// List append, iterative with a tail pointer so a long left list
+// does not eat stack; the right list is shared, as stock shares it.
+@ocaml_list_append(a: i64, b: i64) -> i64:
+L_ENTRY:
+    odd = and a, 1
+    br odd -> L_EMPTY, L_GO
+L_EMPTY:
+    return b
+L_GO:
+    head = 0
+    tail = 0
+    cur = add a, 0
+L_LOOP:
+    cell = call @ocaml_alloc(2, 0)
+    v = load cur+0 as i64
+    store cell+0, v as i64
+    store cell+8, b as i64
+    first = eq head, 0
+    br first -> L_FIRST, L_LINK
+L_FIRST:
+    head = add cell, 0
+    jmp L_NEXT
+L_LINK:
+    store tail+8, cell as i64
+L_NEXT:
+    tail = add cell, 0
+    cur = load cur+8 as i64
+    odd = and cur, 1
+    br odd -> L_DONE, L_LOOP
+L_DONE:
+    return head
+
+@ocaml_obj_tag(x: i64) -> i64:
+L_ENTRY:
+    odd = and x, 1
+    br odd -> L_IMM, L_BLK
+L_IMM:
+    return 1000
+L_BLK:
+    h = load x-8 as i64
+    t = and h, 255
+    return t
+
 // Float arrays. The tag decision lives here and not in the type,
 // because stock makes [|x|] a float array when a type variable turns
 // out to hold a float, and a polymorphic get has to box a tag-254
@@ -6879,6 +7607,90 @@ let typecheck ~includes ~unit input =
   let impl = Typemod.type_implementation input prefix unit env ast in
   impl.structure
 
+(* Which vendored standard library units a program mentions. The
+   scan is over paths in the Typedtrees, because that is where the
+   type checker already decided what every name means: List.map,
+   open List, module L = List, Queue.Empty in a pattern and a
+   first-class (module List) all arrive as Stdlib.<Module> paths.
+   Types alone do not pull a unit in; only value, constructor and
+   module references do. *)
+let referenced_vendored structures =
+  let found = ref [] in
+  let note path =
+    let m =
+      match qualified path with
+      | Some ("Stdlib" :: m :: _) ->
+          Some (if m = "ListLabels" then "List" else m)
+      | Some ("CamlinternalAtomic" :: _) -> Some "CamlinternalAtomic"
+      | _ -> None
+    in
+    match m with
+    | Some m
+      when List.mem_assoc m vendored_modules && not (List.mem m !found) ->
+        found := m :: !found
+    | _ -> ()
+  in
+  let it =
+    { Tast_iterator.default_iterator with
+      Tast_iterator.expr =
+        (fun it e ->
+          (match e.exp_desc with
+           | Texp_ident (path, _, _) -> note path
+           | Texp_construct (_, cstr, _) -> (
+               match cstr.Types.cstr_tag with
+               | Types.Cstr_extension (path, _) -> note path
+               | _ -> ())
+           | _ -> ());
+          Tast_iterator.default_iterator.Tast_iterator.expr it e);
+      pat =
+        (fun (type k) it (p : k general_pattern) ->
+          (match p.pat_desc with
+           | Tpat_construct (_, cstr, _, _) -> (
+               match cstr.Types.cstr_tag with
+               | Types.Cstr_extension (path, _) -> note path
+               | _ -> ())
+           | _ -> ());
+          Tast_iterator.default_iterator.Tast_iterator.pat it p);
+      module_expr =
+        (fun it me ->
+          (match me.mod_desc with
+           | Tmod_ident (path, _) -> note path
+           | _ -> ());
+          Tast_iterator.default_iterator.Tast_iterator.module_expr it me) }
+  in
+  List.iter (it.Tast_iterator.structure it) structures;
+  !found
+
+(* Dependency order for the vendored units a program needs, with
+   user-shadowed names left out entirely. *)
+let vendored_closure ~shadowed referenced =
+  let rec visit acc m =
+    if List.mem m acc || List.mem m shadowed then acc
+    else
+      let deps =
+        match List.assoc_opt m vendored_modules with
+        | Some deps -> deps
+        | None -> []
+      in
+      List.fold_left visit acc deps @ [ m ]
+  in
+  List.fold_left visit [] referenced
+
+let vendored_dir () =
+  let candidates =
+    (match Sys.getenv_opt "OCAML_SA_STDLIB" with
+     | Some d -> [ d ]
+     | None -> [])
+    @ [ Filename.concat
+          (Filename.dirname Sys.executable_name)
+          "../../../stdlib";
+        "stdlib";
+        Filename.concat (Filename.dirname Sys.executable_name) "stdlib" ]
+  in
+  List.find_opt
+    (fun d -> Sys.file_exists (Filename.concat d "list.ml"))
+    candidates
+
 let () =
   let inputs = ref [] and output = ref None and includes = ref [] in
   let args = Array.to_list Sys.argv |> List.tl in
@@ -6908,7 +7720,7 @@ let () =
   in
   try
     let project = List.length inputs > 1 || !includes <> [] in
-    let units =
+    let typecheck_units () =
       List.map
         (fun input ->
           let base = Filename.remove_extension (Filename.basename input) in
@@ -6919,6 +7731,49 @@ let () =
           let display = if project then unit else capitalize base in
           (display, typecheck ~includes:!includes ~unit input))
         inputs
+    in
+    let units = typecheck_units () in
+    (* Vendored standard library units the program mentions,
+       initialized before every user unit, in dependency order. A
+       user unit with the same name shadows the vendored one. *)
+    let shadowed = List.map fst units in
+    let needed =
+      vendored_closure ~shadowed
+        (referenced_vendored (List.map snd units))
+    in
+    vendored_included := needed;
+    let stdlib_units =
+      match needed with
+      | [] -> []
+      | _ -> (
+          match vendored_dir () with
+          | None ->
+              Printf.eprintf
+                "ocaml-sa: program uses vendored standard library units \
+                 (%s) but the stdlib directory was not found; set \
+                 OCAML_SA_STDLIB\n"
+                (String.concat ", " needed);
+              exit 1
+          | Some dir ->
+              List.map
+                (fun m ->
+                  let file =
+                    Filename.concat dir
+                      (String.uncapitalize_ascii m ^ ".ml")
+                  in
+                  (m, typecheck ~includes:[] ~unit:m file))
+                needed)
+    in
+    (* Type-checking a vendored unit after the user units disturbs
+       identifier stamps the user Typedtrees already hold (a functor
+       parameter stopped resolving when Char joined a project), so
+       when vendored units are in play the user units type-check
+       again after them, in the order stock linking would use. The
+       first pass exists only to scan for references. *)
+    let units =
+      match stdlib_units with
+      | [] -> units
+      | _ -> stdlib_units @ typecheck_units ()
     in
     let sa =
       compile

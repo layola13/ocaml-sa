@@ -697,3 +697,64 @@ bear 的 256MiB 扩容已落地（59949），复测线在独立目录跑，本�
 external 的），因为 Map/Set 挡着的函子现在通了；对象命中率低，
 排在标准库后面。切换 256MiB 后端的建议等复测线读数，标准库
 语料上规模之前最好切完。
+
+## 第十五小节：标准库阶段一，试编官方源码加纯值面（完成）
+
+核心问题先答：能。List.ml 这类官方 4.14.1 源码我们直接编得动，
+而且这成了标准库阶段的主映射方式。官方源码就在本机工具链里
+（/usr/lib/ocaml/*.ml），seq、list、option、result、queue、stack、
+bool、int、char 加 camlinternalAtomic 十个文件未改一字 vendored
+进 stdlib/，出处和许可证写在 stdlib/README.md。程序提到哪个
+模块，驱动就扫 Typedtree 里的 Stdlib.<Module> 路径、闭包依赖、
+把那几个单元排在用户单元前面初始化；没提到的不进程序，快照
+因此只涨了运行时那部分。用户代码照旧对原版 .cmi 类型检查，
+签名和诊断都是官方的；vendored 单元单独类型检查，值在使用点
+按名字解析。用户自己有同名单元就遮蔽 vendored 的，和遮蔽原版
+模块一个道理。别名、open、include、ListLabels、一等模块打包
+List 都走普通模块表，语料 72 锁着。
+
+试编撞到的缺口分类如下，没有大缺口。原语缺口三个：@ 运算符
+原来根本没有（List.append 就是它），补了迭代版运行时 append，
+右表共享；Sys.backend_type 这个值没有，补成 Other "ocaml-sa"，
+诚实形状，vendored List 拿它选 init 阈值，小栈分支对我们是
+真的，程序打印它会和原版 Native 不同，这是记录在案的偏差；
+string_of_int 没有，补上。语言面缺口一个：external 声明原来
+响亮拒绝，现在 external 是普通值，闭包体是原语表里它点名的
+那一行。原语表从这节起数据化，一行一条（名字、arity、降级），
+external 原语和模块原语共用形状，Fun.const/flip/negate 是表里
+的模块行；旧的 String/Bytes/Array 面还在 match 里，系统化那节
+迁进表，不让两套长期并存。表里现在有 %identity、%eq、整数
+算术全家、%bytes_unsafe_set、caml_create_bytes、caml_format_int、
+caml_obj_truncate。caml_format_int 是新写的运行时，格式探过：
+宽度、精度、进制、# 前缀、无符号按 63 位掩码；原版给字面量
+后缀插 l 的 bug 不复刻。Fun 没 vendored，它的源码要 Printexc
+注册打印机和带回溯重抛，那是后面的节；id/protect/const/flip/
+negate 在原语表里齐了。Seq 依赖 CamlinternalAtomic，vendored
+了，它的 %eq/%ignore 进了表。Map/Set 还没做，负例锁着拒绝，
+它们等自己的节（官方源码加函子，形状已经通了）。
+
+施工里挖出一个真 bug：vendored 单元在用户单元之后类型检查会
+搅乱用户 Typedtree 已经拿着的 ident stamp，函子工程里 Char
+一进来 Key.compare 就解析不到。现在有 vendored 单元时用户单元
+在它们之后重新类型检查一遍，顺序和原版链接一致；第一遍只为
+扫引用。
+
+验收升级了。test/stdlib_sweep.py 从原版 .mli 枚举这九个模块
+声明的全部 231 个值，每个给一个样本表达式，生成一个程序，
+原版和我们逐行比：231/231 全对，覆盖 231/231。sweep 进了
+run_tests 门禁，读数每次都打。语料新增五个（68 List、69
+Seq/Option/Result、70 Queue/Stack、71 Int/Char/Bool/Fun、
+72 别名面），负例 n5 换成 Map、n24 换成 Sys.getenv。读数：
+123 passed、0 failed，原有 117 项没退；快照因运行时故意变大
+重新生成，diff 只有新运行时函数。证据在 test/last-run.txt。
+
+后端状态：bear 的 fd/time/errno/sai 签名表已落 b9823e2（60022），
+arena_alloc 还在做（60035），提交号没到，本节全程旧后端
+16MiB，语料规模压住了。提交号一到就按 59998 切 ocaml_alloc
+一处、新后端重跑全量加 40 万 cons。标准库其余单子（signal
+后置）按 bear 排队走。
+
+下一节建议 String/Bytes/Array 系统化加 Buffer：官方 string.ml
+和 bytes.ml 碰 external 的密度高，适合原语表加 sa_std 字节
+原语（memcpy/memcmp、搜索）映射，顺带把旧 match 迁进表；
+Printf、Hashtbl、IO/Sys 在它后面，IO 那节接 bear 的 fd 出口。
