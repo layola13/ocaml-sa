@@ -210,9 +210,11 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
    和读到浮点数组。比较带 total 标志分 NaN 的两种语义，
    string_of_float 走精确大整数展开，13091 个位型对拍零不一致。
    定宽整数是 tag 255。后端 fcmp 和 pow 的坑记在 SA-NOTES。
-7. 模块和工程级编译：多文件、.cmi、模块别名和 include，先不做
-   函子，把 dune 工程整体吃进来。前置是前面几节的单文件语义立住，
-   这是"OCaml 工程编译成 SA 工程"那半句话的落点。
+7. 模块和工程级编译（完成，先不做函子）：整程序展平，模块值住共享
+   缓冲槽位，ocamldep 定序加 ocamlc 写 .cmi，我们自己走
+   compiler-libs 拿 Typedtree。别名、include、open、子模块、签名
+   约束和抽象类型都进了，一条命令编多文件目录。函子、递归模块、
+   first-class 和 let module 要运行时模块块，响亮拒绝留后面的节。
 8. 剩下的语言面：标签和可选参数、多态变体、lazy、对象和类、
    函子、GADT 的可编译部分。按日常代码命中率排，对象大概率最后。
 

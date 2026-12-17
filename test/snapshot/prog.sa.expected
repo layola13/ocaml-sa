@@ -653,7 +653,7 @@ L_ENTRY:
 // state so prepending can never overwrite a pending exception.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2069, 0)
+    p = call @ocaml_alloc(2070, 0)
     store p+0, 0 as i64
     store p+24, 0 as i64
     store p+40, 2 as i64
@@ -2381,6 +2381,7 @@ L_ENTRY:
     store t47+24, t43 as i64
     store t47+24, t47 as i64
     v_sum_2 = add t47, 0
+    store v_bounce_1+16552, v_sum_2 as i64
     t48 = call @ocaml_code_of(&VT_ocaml_fn_fun_2)
     t49 = call @ocaml_alloc(0, 0)
     t50 = 72057594037927943

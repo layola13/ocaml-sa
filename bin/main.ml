@@ -187,6 +187,62 @@ let stdlib_module p =
   | Some [ "Stdlib"; m; s ] -> Some (m, s)
   | _ -> None
 
+(* ---------- modules and the global slot table ---------- *)
+
+(* The link model is whole-program flattening. Every module-level
+   value and exception identifier gets one word in the shared buffer,
+   past the trampoline's argument area, and initialization code for
+   every unit and submodule runs in main in dependency order. SA has
+   no mutable globals, but every function already receives the buffer
+   pointer, so a cross-module reference is one load at the use site
+   and needs no capture plumbing at all. A module at compile time is
+   just three name tables: values, exceptions, submodules. Aliases
+   share the same tables, include copies entries into the including
+   module, and a signature constraint filters them, which is exactly
+   what those constructs mean at runtime once types have done their
+   work. Functors would need this table to become a runtime block
+   passed as an argument, which is why they are a later section and
+   refuse loudly here. *)
+type module_runtime = {
+  mr_values : (string * int) list;
+  mr_exns : (string * int) list;
+  mr_modules : (string * module_runtime) list;
+}
+
+let empty_module = { mr_values = []; mr_exns = []; mr_modules = [] }
+
+let globals_base_off = 8 * 2069
+let global_slots = ref 0
+
+let alloc_slot () =
+  let off = globals_base_off + (8 * !global_slots) in
+  incr global_slots;
+  off
+
+let module_idents : (Ident.t * module_runtime) list ref = ref []
+let unit_modules : (string * module_runtime) list ref = ref []
+
+let rec resolve_module = function
+  | Path.Pident id ->
+      if Ident.persistent id then List.assoc_opt (Ident.name id) !unit_modules
+      else
+        List.find_map
+          (fun (i, m) -> if Ident.same i id then Some m else None)
+          !module_idents
+  | Path.Pdot (p, s) ->
+      Option.bind (resolve_module p) (fun m -> List.assoc_opt s m.mr_modules)
+  | Path.Papply _ -> None
+
+let global_slot_of get = function
+  | Path.Pdot (p, s) ->
+      Option.bind (resolve_module p) (fun m -> List.assoc_opt s (get m))
+  | _ -> None
+
+let load_slot f off =
+  let r = fresh f in
+  emit f "%s = load %s+%d as i64" r f.bounce off;
+  r
+
 (* ---------- constant strings ---------- *)
 
 let trunc63 f r =
@@ -491,9 +547,13 @@ let exn_id_of_path f env loc path =
       in
       match name with
       | Some n when builtin_slot n <> None -> builtin_id f n
-      | _ ->
-          unsupported loc "exception %s (modules are not in this slice)"
-            (Path.name path))
+      | _ -> (
+          match global_slot_of (fun m -> m.mr_exns) path with
+          | Some off -> load_slot f off
+          | None ->
+              unsupported loc
+                "exception %s (its module is not part of this compilation)"
+                (Path.name path)))
 
 let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
   let loc = pat.pat_loc in
@@ -1286,9 +1346,14 @@ let rec gen f (env : env) e : string =
                    | Some (`Sized (k, n)) -> box_sized f k (const_reg f n)
                    | None -> assert false)
               | Some _ -> stdlib_closure f e
-              | None ->
-                  unsupported loc "qualified name %s (modules are not in this slice)"
-                    (Path.name path))))
+              | None -> (
+                  match global_slot_of (fun m -> m.mr_values) path with
+                  | Some off -> load_slot f off
+                  | None ->
+                      unsupported loc
+                        "qualified name %s (its module is not part of this \
+                         compilation; external libraries are not linked yet)"
+                        (Path.name path)))))
   | Texp_let (rec_flag, bindings, body) ->
       gen f (gen_bindings f env rec_flag bindings) body
   | Texp_ifthenelse (cond, then_e, else_e) ->
@@ -1517,7 +1582,7 @@ let rec gen f (env : env) e : string =
   | Texp_new _ -> unsupported loc "new"
   | Texp_send _ -> unsupported loc "method call"
   | Texp_override _ -> unsupported loc "object override"
-  | Texp_letmodule _ -> unsupported loc "let module (modules are not in this slice)"
+  | Texp_letmodule _ -> unsupported loc "let module (a local module re-evaluated per call needs runtime module blocks; a later section)"
   | Texp_letexception (ec, body) ->
       gen f (gen_exception_decl f env ec) body
   | Texp_pack _ -> unsupported loc "first-class module"
@@ -1745,11 +1810,6 @@ and is_exact_stdlib fn nargs =
 and gen_apply f env loc fn args =
   let args = plain_args loc args in
   match fn.exp_desc with
-  | Texp_ident (path, _, _)
-    when stdlib_name path = None && stdlib_module path = None
-         && (match path with Path.Pident _ -> false | _ -> true) ->
-      unsupported loc "qualified name %s (modules are not in this slice)"
-        (Path.name path)
   | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
       match stdlib_name path, stdlib_module path with
       | Some s, _ -> gen_stdlib f env loc s args
@@ -2789,43 +2849,189 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       emit f "return %s" r
 
 
-type top =
-  | Group of rec_flag * value_binding list
-  | Init of expression
-  | Exception_decl of extension_constructor
+(* ---------- structures, modules, whole-program linking ---------- *)
 
-let classify structure =
-  List.concat_map
-    (fun item ->
+(* Filter a module table through a signature. This is all a signature
+   constraint does at runtime: hidden values keep their slots (the
+   module's own closures may still capture them) but stop being
+   reachable by name, and an abstract type needs no runtime act at
+   all because values of it are ordinary words. Submodule signatures
+   filter recursively. *)
+let rec filter_module loc m = function
+  | Types.Mty_signature sg ->
+      List.fold_left
+        (fun acc item ->
+          match item with
+          | Types.Sig_value (id, _, _) -> (
+              match List.assoc_opt (Ident.name id) m.mr_values with
+              | Some off ->
+                  { acc with mr_values = (Ident.name id, off) :: acc.mr_values }
+              | None -> acc)
+          | Types.Sig_typext (id, _, _, _) -> (
+              match List.assoc_opt (Ident.name id) m.mr_exns with
+              | Some off ->
+                  { acc with mr_exns = (Ident.name id, off) :: acc.mr_exns }
+              | None -> acc)
+          | Types.Sig_module (id, _, md, _, _) -> (
+              match List.assoc_opt (Ident.name id) m.mr_modules with
+              | Some sub ->
+                  { acc with
+                    mr_modules =
+                      (Ident.name id, filter_module loc sub md.Types.md_type)
+                      :: acc.mr_modules }
+              | None -> acc)
+          | _ -> acc)
+        empty_module (List.rev sg)
+  | Types.Mty_alias path -> (
+      match resolve_module path with Some a -> a | None -> m)
+  | Types.Mty_ident _ -> m
+  | Types.Mty_functor _ ->
+      unsupported loc "functor type (functors need runtime module blocks; a later section)"
+
+let rec gen_structure f env ~prefix structure =
+  List.fold_left
+    (fun (env, m) item ->
       match item.str_desc with
-      | Tstr_value (rec_flag, bindings) -> [ Group (rec_flag, bindings) ]
-      | Tstr_eval (e, _) -> [ Init e ]
+      | Tstr_eval (e, _) ->
+          let _ = gen f env e in
+          (env, m)
+      | Tstr_value (rec_flag, bindings) ->
+          let env = gen_bindings f env rec_flag bindings in
+          let ids =
+            List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings
+            |> List.fold_left
+                 (fun a id -> if List.exists (Ident.same id) a then a else a @ [id])
+                 []
+          in
+          let m =
+            List.fold_left
+              (fun m id ->
+                match lookup env id with
+                | Some (Reg r) ->
+                    let off = alloc_slot () in
+                    emit f "store %s+%d, %s as i64" f.bounce off r;
+                    { m with mr_values = (Ident.name id, off) :: m.mr_values }
+                | None -> m)
+              m ids
+          in
+          (env, m)
+      | Tstr_exception te ->
+          let env, m = gen_exn_item f env m ~prefix te.tyexn_constructor in
+          (env, m)
+      | Tstr_typext te ->
+          if Path.same te.tyext_path Predef.path_exn then
+            List.fold_left
+              (fun (env, m) ec -> gen_exn_item f env m ~prefix ec)
+              (env, m) te.tyext_constructors
+          else unsupported item.str_loc "open type extension other than exn"
       | Tstr_type (_, decls) ->
-          (* Constructors and labels arrive fully resolved in the
-             Typedtree with their 4.14.1 tags and positions, so a
-             definition itself emits nothing. Open types are the
-             exception mechanism, which has its own section. *)
           List.iter
             (fun d ->
               match d.typ_kind with
-              | Ttype_open ->
-                  unsupported d.typ_loc "open type other than exn"
+              | Ttype_open -> unsupported d.typ_loc "open type other than exn"
               | _ -> ())
             decls;
-          []
-      | Tstr_open _ -> []
-      | Tstr_module _ | Tstr_recmodule _ | Tstr_modtype _ | Tstr_include _ ->
-          unsupported item.str_loc "modules (not in this slice)"
-      | Tstr_exception te -> [ Exception_decl te.tyexn_constructor ]
-      | Tstr_typext te ->
-          if Path.same te.tyext_path Predef.path_exn then
-            List.map (fun ec -> Exception_decl ec) te.tyext_constructors
-          else
-            unsupported item.str_loc "open type extension other than exn"
+          (env, m)
+      | Tstr_open _ ->
+          (* Open keeps qualified paths in the Typedtree (probed), so
+             slot resolution already covers it, shadowing included:
+             the type checker decided which path each name means. *)
+          (env, m)
+      | Tstr_modtype _ -> (env, m)
+      | Tstr_module mb ->
+          let name = mb.mb_name.txt in
+          let sub_prefix =
+            match name with
+            | Some n -> if prefix = "" then n else prefix ^ "." ^ n
+            | None -> prefix
+          in
+          let sub = gen_module_expr f env ~prefix:sub_prefix mb.mb_expr in
+          (match mb.mb_id with
+           | Some id -> module_idents := (id, sub) :: !module_idents
+           | None -> ());
+          let m =
+            match name with
+            | Some n -> { m with mr_modules = (n, sub) :: m.mr_modules }
+            | None -> m
+          in
+          (env, m)
+      | Tstr_include incl ->
+          let src = gen_module_expr f env ~prefix incl.incl_mod in
+          (* Include mints fresh idents for the included names
+             (probed), so the included signature is the map: each
+             entry loads the source slot once, here in main where
+             initialization order guarantees it is already filled,
+             and the same slot joins this module's table. Aliasing
+             is therefore physical, not a copy. *)
+          List.fold_left
+            (fun (env, m) item ->
+              match item with
+              | Types.Sig_value (id, _, _) -> (
+                  match List.assoc_opt (Ident.name id) src.mr_values with
+                  | Some off ->
+                      let r = load_slot f off in
+                      let v = rename (Ident.name id) in
+                      emit f "%s = add %s, 0" v r;
+                      ( (id, Reg v) :: env,
+                        { m with mr_values = (Ident.name id, off) :: m.mr_values } )
+                  | None -> (env, m))
+              | Types.Sig_typext (id, _, _, _) -> (
+                  match List.assoc_opt (Ident.name id) src.mr_exns with
+                  | Some off ->
+                      let r = load_slot f off in
+                      let v = rename (Ident.name id) in
+                      emit f "%s = add %s, 0" v r;
+                      ( (id, Reg v) :: env,
+                        { m with mr_exns = (Ident.name id, off) :: m.mr_exns } )
+                  | None -> (env, m))
+              | Types.Sig_module (id, _, _, _, _) -> (
+                  match List.assoc_opt (Ident.name id) src.mr_modules with
+                  | Some sub ->
+                      module_idents := (id, sub) :: !module_idents;
+                      ( env,
+                        { m with mr_modules = (Ident.name id, sub) :: m.mr_modules } )
+                  | None -> (env, m))
+              | _ -> (env, m))
+            (env, m) incl.incl_type
+      | Tstr_recmodule _ ->
+          unsupported item.str_loc
+            "recursive module (needs backpatched module blocks; a later section)"
       | Tstr_primitive _ -> unsupported item.str_loc "external primitive"
       | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
-      | Tstr_attribute _ -> [])
-    structure.str_items
+      | Tstr_attribute _ -> (env, m))
+    (env, empty_module) structure.str_items
+
+and gen_exn_item f env m ~prefix ec =
+  let display =
+    if prefix = "" then ec.ext_name.txt else prefix ^ "." ^ ec.ext_name.txt
+  in
+  let env = gen_exception_decl ~display f env ec in
+  match lookup env ec.ext_id with
+  | Some (Reg r) ->
+      let off = alloc_slot () in
+      emit f "store %s+%d, %s as i64" f.bounce off r;
+      (env, { m with mr_exns = (ec.ext_name.txt, off) :: m.mr_exns })
+  | None -> (env, m)
+
+and gen_module_expr f env ~prefix me =
+  match me.mod_desc with
+  | Tmod_structure s -> snd (gen_structure f env ~prefix s)
+  | Tmod_ident (path, _) -> (
+      match resolve_module path with
+      | Some m -> m
+      | None ->
+          unsupported me.mod_loc
+            "module alias to %s (its module is not part of this compilation)"
+            (Path.name path))
+  | Tmod_constraint (inner, mty, _, _) ->
+      filter_module me.mod_loc (gen_module_expr f env ~prefix inner) mty
+  | Tmod_functor _ ->
+      unsupported me.mod_loc
+        "functor (modules here are flattened at compile time; functors          need runtime module blocks and come in a later section)"
+  | Tmod_apply _ ->
+      unsupported me.mod_loc
+        "functor application (functors need runtime module blocks; a later section)"
+  | Tmod_unpack _ -> unsupported me.mod_loc "first-class module unpack"
 
 let runtime = {|
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
@@ -5014,8 +5220,7 @@ L_DONE:
 
 |}
 
-let compile ~source_name structure =
-  let tops = classify structure in
+let compile ~source_name units =
   (* Main runs first in the compiler, even though it prints last.
      Top-level groups run in source order there, function closures
      are built at their definition point and capture the earlier
@@ -5033,24 +5238,17 @@ let compile ~source_name structure =
       emit f "store %s+%d, %s as i64" bounce (builtin_base_off + (8 * i)) id)
     builtins;
   f.handler <- Some "L_UNCAUGHT";
-  let module_name =
-    let base = Filename.remove_extension source_name in
-    if base = "" then base
-    else
-      String.make 1 (Char.uppercase_ascii base.[0])
-      ^ String.sub base 1 (String.length base - 1)
-  in
-  let _ =
-    List.fold_left
-      (fun env top ->
-        match top with
-        | Init e -> let _ = gen f env e in env
-        | Exception_decl ec ->
-            gen_exception_decl
-              ~display:(module_name ^ "." ^ ec.ext_name.txt) f env ec
-        | Group (rec_flag, bindings) -> gen_bindings f env rec_flag bindings)
-      [] tops
-  in
+  (* Units initialize in the order the driver hands them over, which
+     for a project is ocamldep's dependency order: a unit's effects
+     run before anything that mentions it, exactly as stock linking
+     runs them. Each unit registers its table only once it is done,
+     because a unit cannot mention itself by name anyway (probed:
+     stock says Unbound module). *)
+  List.iter
+    (fun (unit_name, structure) ->
+      let _, m = gen_structure f [] ~prefix:unit_name structure in
+      unit_modules := (unit_name, m) :: !unit_modules)
+    units;
   emit f "return 0";
   label f "L_UNCAUGHT";
   emit f "call @ocaml_uncaught(%s)" bounce;
@@ -5126,7 +5324,24 @@ let compile ~source_name structure =
     "// generated by ocaml-sa from %s (Typedtree frontend)\n\
      // 4.14.1 uniform representation: immediates 2n+1, blocks aligned with header at -8\n"
     source_name;
-  Buffer.add_string out runtime;
+  Buffer.add_string out
+    (let needle = "call @ocaml_alloc(2069, 0)" in
+     match String.index_opt runtime 'c' with
+     | _ ->
+         let b = Buffer.create (String.length runtime) in
+         let rec go i =
+           if i + String.length needle <= String.length runtime
+              && String.sub runtime i (String.length needle) = needle
+           then begin
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2069 + !global_slots);
+             Buffer.add_substring b runtime (i + String.length needle)
+               (String.length runtime - i - String.length needle)
+           end
+           else if i < String.length runtime then begin
+             Buffer.add_char b runtime.[i]; go (i + 1)
+           end
+         in
+         go 0; Buffer.contents b);
   List.iter
     (fun cd ->
       Printf.bprintf out "@const VT_%s = vtable { call = @%s }\n" cd.cd_name
@@ -5143,8 +5358,21 @@ let compile ~source_name structure =
   Buffer.contents out
 
 
-let typecheck input =
-  Load_path.init [ Config.standard_library ];
+let capitalize base =
+  if base = "" then base
+  else String.make 1 (Char.uppercase_ascii base.[0]) ^ String.sub base 1 (String.length base - 1)
+
+(* Interfaces come from ocamlc, on purpose. The project driver runs
+   the stock compiler over the .mli and .ml files first, in
+   ocamldep order, so .cmi files, interface-mismatch diagnostics
+   and dependency cycles are all the official ones and cannot drift
+   from 4.14.1. Our compiler then type-checks each implementation
+   itself through compiler-libs with those .cmi files on the load
+   path, because code generation needs the Typedtree, which a .cmi
+   does not carry. Writing our own .cmi writer would be a second
+   implementation of a format we gain nothing by owning yet. *)
+let typecheck ~includes ~unit input =
+  Load_path.init (includes @ [ Config.standard_library ]);
   let ic = open_in_bin input in
   let lexbuf = Lexing.from_channel ic in
   Location.init lexbuf input;
@@ -5154,44 +5382,60 @@ let typecheck input =
     Typemod.initial_env ~loc:Location.none ~safe_string:true
       ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
   in
-  (* A fixed unit name: input files are often called 01_arith.ml,
-     which is not a legal module name, and nothing here writes .cmi. *)
-  let impl =
-    Typemod.type_implementation input "/tmp/ocaml_sa_unit" "Ocaml_sa_input" env ast
+  let prefix =
+    match includes with
+    | d :: _ -> Filename.concat d (String.uncapitalize_ascii unit)
+    | [] -> "/tmp/ocaml_sa_unit"
   in
+  let impl = Typemod.type_implementation input prefix unit env ast in
   impl.structure
 
 let () =
-  let input = ref None and output = ref None in
+  let inputs = ref [] and output = ref None and includes = ref [] in
   let args = Array.to_list Sys.argv |> List.tl in
   let rec parse = function
     | [] -> ()
     | "-o" :: o :: rest -> output := Some o; parse rest
+    | "-I" :: d :: rest -> includes := !includes @ [ d ]; parse rest
     | ("-h" | "--help") :: _ ->
-        print_endline "usage: ocaml-sa <file.ml> [-o out.sa]";
+        print_endline "usage: ocaml-sa [-I dir] <file.ml>... [-o out.sa]";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
-        input := Some a; parse rest
+        inputs := !inputs @ [ a ]; parse rest
     | a :: _ ->
         Printf.eprintf "ocaml-sa: unknown option %s\n" a;
         exit 2
   in
   parse args;
-  let input =
-    match !input with
-    | Some i -> i
-    | None ->
-        prerr_endline "usage: ocaml-sa <file.ml> [-o out.sa]";
-        exit 2
+  let inputs =
+    match !inputs with
+    | [] -> prerr_endline "usage: ocaml-sa [-I dir] <file.ml>... [-o out.sa]"; exit 2
+    | l -> l
   in
   let output =
     match !output with
     | Some o -> o
-    | None -> Filename.remove_extension input ^ ".sa"
+    | None -> Filename.remove_extension (List.hd (List.rev inputs)) ^ ".sa"
   in
   try
-    let structure = typecheck input in
-    let sa = compile ~source_name:(Filename.basename input) structure in
+    let project = List.length inputs > 1 || !includes <> [] in
+    let units =
+      List.map
+        (fun input ->
+          let base = Filename.remove_extension (Filename.basename input) in
+          (* A lone file keeps a fixed unit name, because corpus
+             files are called things like 01_arith.ml, which is not
+             a legal module name. Project files are real modules. *)
+          let unit = if project then capitalize base else "Ocaml_sa_input" in
+          let display = if project then unit else capitalize base in
+          (display, typecheck ~includes:!includes ~unit input))
+        inputs
+    in
+    let sa =
+      compile
+        ~source_name:(String.concat " " (List.map Filename.basename inputs))
+        units
+    in
     let oc = open_out_bin output in
     output_string oc sa;
     close_out oc
@@ -5199,12 +5443,11 @@ let () =
   | Unsupported (loc, msg) ->
       let pos = loc.Location.loc_start in
       Printf.eprintf "%s:%d:%d: ocaml-sa: unsupported: %s\n"
-        (if pos.Lexing.pos_fname = "" then input else pos.Lexing.pos_fname)
+        (if pos.Lexing.pos_fname = "" then List.hd inputs else pos.Lexing.pos_fname)
         pos.Lexing.pos_lnum
         (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
         msg;
       exit 1
   | exn ->
-      (* Syntax and type errors keep the official OCaml diagnostic. *)
       Location.report_exception Format.err_formatter exn;
       exit 1

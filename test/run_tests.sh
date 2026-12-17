@@ -38,11 +38,15 @@ declare -A WANT=(
   [n15_array_map]="Stdlib.Array.map (the standard library comes after basic syntax"
   [n16_array_unsafe]="Stdlib.Array.unsafe_get (the standard library comes after basic syntax"
   [n11_unsafe]="Stdlib.Bytes.unsafe_get"
-  [n12_global_in_func]="modules (not in this slice)"
+  [n12_global_in_func]="functor (modules here are flattened"
   [n13_polyvariant]="polymorphic variant"
   [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n14_fun_protect]="labelled or optional argument (not in this slice)"
+  [n19_recmodule]="recursive module (needs backpatched module blocks"
+  [n20_first_class]="first-class module"
+  [n21_let_module]="let module (a local module re-evaluated per call"
+  [n22_external_lib]="Unix.getpid (its module is not part of this compilation"
 )
 for src in "$HERE"/test/neg/*.ml; do
   n="$(basename "$src" .ml)"
@@ -79,6 +83,38 @@ for src in "$HERE"/test/uncaught/*.ml; do
     fail=$((fail+1)); failed="$failed $n"
   fi
 done
+
+# Real multi-file projects. The referee is stock ocamlc compiling the
+# same directory in the same ocamldep order our driver uses, so
+# initialization effects, shared state and cross-module exceptions
+# all compare byte for byte. A dependency cycle must fail with
+# ocamldep's own diagnostic.
+for proj in "$HERE"/test/projects/*/; do
+  n="project_$(basename "$proj")"
+  rm -rf "$WORK/$n" "$WORK/$n.refdir"
+  cp -r "$proj" "$WORK/$n"; cp -r "$proj" "$WORK/$n.refdir"
+  (cd "$WORK/$n.refdir" && shopt -s nullglob && files=(./*.ml ./*.mli) && ocamlc -o refbin $(ocamldep -sort "${files[@]}")) > "$WORK/$n.refbuild.log" 2>&1
+  timeout 10 "$WORK/$n.refdir/refbin" > "$WORK/$n.ref" 2>"$WORK/$n.ref.err"; ref_code=$?
+  if ! "$HERE/compile.sh" --project "$WORK/$n" -o "$WORK/$n.bin" > "$WORK/$n.build.log" 2>&1; then
+    echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
+  fi
+  timeout 10 "$WORK/$n.bin" > "$WORK/$n.out" 2>"$WORK/$n.err"; code=$?
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && cmp -s "$WORK/$n.ref.err" "$WORK/$n.err" && [ "$code" = "$ref_code" ]; then
+    echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, exit $code)"; pass=$((pass+1))
+  else
+    echo "FAIL $n (exit ref=$ref_code got=$code)"; diff "$WORK/$n.ref" "$WORK/$n.out" | sed 's/^/  /'
+    fail=$((fail+1)); failed="$failed $n"
+  fi
+done
+mkdir -p "$WORK/cycle"; printf 'let x=B.y\n' > "$WORK/cycle/a.ml"; printf 'let y=A.x\n' > "$WORK/cycle/b.ml"
+if "$HERE/compile.sh" --project "$WORK/cycle" -o "$WORK/cycle.bin" > "$WORK/cycle.log" 2>&1; then
+  echo "FAIL cycle (accepted)"; fail=$((fail+1)); failed="$failed cycle"
+elif grep -q "cycle in dependencies" "$WORK/cycle.log"; then
+  echo "ok   cycle refused by ocamldep"; pass=$((pass+1))
+else
+  echo "FAIL cycle (wrong diagnostic)"; sed 's/^/  /' "$WORK/cycle.log"; fail=$((fail+1)); failed="$failed cycle"
+fi
+
 # .sa snapshot diff, borrowed from the sa_plugin_sla equivalence gate.
 # The differential corpus catches behaviour; this catches emission
 # drift during a refactor that behaviour alone would let through.

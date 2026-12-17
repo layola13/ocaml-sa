@@ -1,14 +1,43 @@
 #!/usr/bin/env bash
 # OCaml -> SA -> ASM -> executable, one command.
 # usage: ./compile.sh prog.ml [-o prog]
+#        ./compile.sh --project DIR [-o prog]
+#
+# A project is the .ml and .mli files at the top of DIR. ocamldep
+# decides the order and reports dependency cycles with the official
+# diagnostic, then stock ocamlc writes the .cmi files, so interface
+# mismatches are the official ones too. Our compiler type-checks each
+# implementation itself through compiler-libs, because code
+# generation needs the Typedtree, and links every unit into one .sa
+# in that same dependency order.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SA="${OCAML_SCI:-$HERE/../ocaml-sci-bear/_build/default/bin/main.exe}"
-IN="$1"; shift || true
-OUT="${IN%.ml}"
-if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
-"$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
+if [ "${1:-}" = "--project" ]; then
+  DIR="$(cd "$2" && pwd)"; shift 2
+  OUT="$DIR/main"
+  if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
+  BUILD="$DIR/_ocaml_sa_build"; mkdir -p "$BUILD"
+  cd "$DIR"
+  shopt -s nullglob
+  FILES=(./*.ml ./*.mli)
+  SORTED=$(ocamldep -sort "${FILES[@]}")
+  MLS=()
+  for f in $SORTED; do
+    base="$(basename "${f%.*}")"
+    case "$f" in
+      *.mli) ocamlc -c -I "$BUILD" -o "$BUILD/$base.cmi" "$f" ;;
+      *.ml) ocamlc -c -I "$BUILD" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
+    esac
+  done
+  "$HERE/_build/default/bin/main.exe" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
+else
+  IN="$1"; shift || true
+  OUT="${IN%.ml}"
+  if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
+  "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
+fi
 "$SA" build-asm "$OUT.sa" -o "$OUT.s"
 as -o "$OUT.o" "$OUT.s"
 ld -o "$OUT" "$OUT.o"

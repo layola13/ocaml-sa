@@ -45,15 +45,21 @@ ok   44_float_format (911 bytes, exit 0)
 ok   45_float_arrays (225 bytes, exit 0)
 ok   46_sized_ints (474 bytes, exit 0)
 ok   47_float_math (427 bytes, exit 0)
+ok   48_modules (129 bytes, exit 0)
+ok   49_module_edges (11 bytes, exit 0)
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:22: ocaml-sa: unsupported: Stdlib.Bytes.unsafe_get (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
-ok   n12_global_in_func refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml:1:1: ocaml-sa: unsupported: modules (not in this slice) 
+ok   n12_global_in_func refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml:1:10: ocaml-sa: unsupported: functor (modules here are flattened at compile time; functors          need runtime module blocks and come in a later section) 
 ok   n13_polyvariant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n13_polyvariant.ml:1:9: ocaml-sa: unsupported: polymorphic variant in parameter arg of f 
 ok   n14_fun_protect refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n14_fun_protect.ml:1:17: ocaml-sa: unsupported: labelled or optional argument (not in this slice) 
 ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:35: ocaml-sa: unsupported: Stdlib.Array.map (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
 ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:21: ocaml-sa: unsupported: Stdlib.Array.unsafe_get (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
 ok   n17_float_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n17_float_of_string.ml:1:22: ocaml-sa: unsupported: Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser) 
 ok   n18_int64_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n18_int64_of_string.ml:1:41: ocaml-sa: unsupported: Stdlib.Int64.of_string (the standard library comes after basic syntax; sized-int primitives in this slice are arithmetic, shifts, conversions and compare) 
+ok   n19_recmodule refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n19_recmodule.ml:1:1: ocaml-sa: unsupported: recursive module (needs backpatched module blocks; a later section) 
 ok   n1_cyclic refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_cyclic.ml:1:1: ocaml-sa: unsupported: recursive value xs (cyclic values need backpatching; recursive functions work) 
+ok   n20_first_class refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n20_first_class.ml:3:9: ocaml-sa: unsupported: first-class module 
+ok   n21_let_module refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n21_let_module.ml:1:12: ocaml-sa: unsupported: let module (a local module re-evaluated per call needs runtime module blocks; a later section) 
+ok   n22_external_lib refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n22_external_lib.ml:1:21: ocaml-sa: unsupported: qualified name Unix.getpid (its module is not part of this compilation; external libraries are not linked yet) 
 ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:7: ocaml-sa: unsupported: labelled or optional parameter (not in this slice) 
 ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:24: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
 ok   n4_partial refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n4_partial.ml:1:7: ocaml-sa: unsupported: labelled or optional parameter (not in this slice) 
@@ -75,6 +81,9 @@ ok   u6_shapes uncaught (exit 2, stderr: Fatal error: exception U6_shapes.E(_, 1
 ok   u7_invalid uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("index out of bounds"))
 ok   u8_failure uncaught (exit 2, stderr: Fatal error: exception Failure("boom"))
 ok   u9_local uncaught (exit 2, stderr: Fatal error: exception L(7))
+ok   project_diamond (50 bytes, exit 0)
+ok   project_interfaces (37 bytes, exit 0)
+ok   cycle refused by ocamldep
 ok   snapshot (.sa byte-identical)
 
-78 passed; 0 failed
+87 passed; 0 failed
