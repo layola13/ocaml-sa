@@ -98,18 +98,17 @@ let is_word = function
 let require_value loc what env t =
   let c = classify env t in
   match c with
-  | TInt | TBool | TUnit | TChar | TOpaque | THeap _ | TString | TBytes -> c
-  | TArrow ->
-      unsupported loc
-        "higher-order functions need closures: %s has a function type" what
+  | TInt | TBool | TUnit | TChar | TOpaque | THeap _ | TString | TBytes
+  | TArrow -> c
   | TFloat -> unsupported loc "float in %s (floats are not in this slice)" what
   | TOther _ -> unsupported loc "%s in %s" (ty_name c) what
 
 (* ---------- emitter state ---------- *)
 
-type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int }
+type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
+              bounce : string; mutable max_args : int }
 
-let new_func () = { buf = Buffer.create 1024; tmp = 0; lab = 0 }
+let new_func bounce = { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0 }
 
 let fresh f =
   f.tmp <- f.tmp + 1;
@@ -170,18 +169,6 @@ type env = (Ident.t * binding) list
 
 let lookup env id =
   List.find_map (fun (i, b) -> if Ident.same i id then Some b else None) env
-
-(* Top-level functions keyed by Ident, never by name. Two functions can
-   share a spelling after shadowing, and Stdlib values have different
-   Paths altogether, so this table cannot confuse them. *)
-type func_sig = { sa_name : string; arity : int; display : string }
-
-let functions : (Ident.t * func_sig) list ref = ref []
-
-let find_func id =
-  List.find_map
-    (fun (i, s) -> if Ident.same i id then Some s else None)
-    !functions
 
 let stdlib_name = function
   | Path.Pdot (Path.Pident id, s) when Ident.name id = "Stdlib" -> Some s
@@ -410,6 +397,366 @@ let bind_pat f env bs =
       (id, Reg v) :: env)
     env bs
 
+(* ---------- functions and closures ---------- *)
+
+type param = { p_id : Ident.t option; p_name : string; p_loc : Location.t;
+               p_pat : pattern option }
+
+(* The body of a top-level function is either a plain expression or a
+   match on the last parameter, which is what [function] with several
+   cases means after type checking. *)
+type body = Expr of expression | Match_param of Ident.t * computation case list
+
+let rec collect_params acc e =
+  match e.exp_desc with
+  | Texp_function { arg_label = Nolabel; param; cases; _ } -> (
+      match cases with
+      | [ { c_lhs; c_guard = None; c_rhs } ] -> (
+          match c_lhs.pat_desc with
+          | Tpat_var (id, _) ->
+              collect_params
+                (acc @ [ { p_id = Some id; p_name = Ident.name id; p_loc = c_lhs.pat_loc; p_pat = None } ])
+                c_rhs
+          | Tpat_any ->
+              collect_params
+                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
+                c_rhs
+          | _ when unit_pat c_lhs ->
+              collect_params
+                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
+                c_rhs
+          | _ ->
+              (* A pattern parameter anywhere in the list, like
+                 [let f (a, b) c = ...]. The pattern compiles at
+                 function entry, so self tail calls re-run it. *)
+              collect_params
+                (acc @ [ { p_id = Some param; p_name = "arg";
+                           p_loc = c_lhs.pat_loc; p_pat = Some c_lhs } ])
+                c_rhs)
+      | _ ->
+          let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc; p_pat = None } in
+          ( acc @ [ p ],
+            Match_param
+              ( param,
+                List.map
+                  (fun c -> { c with c_lhs = as_computation_pattern c.c_lhs })
+                  cases ) ))
+  | Texp_function _ ->
+      unsupported e.exp_loc "labelled or optional parameter (not in this slice)"
+  | _ -> (acc, Expr e)
+
+let rec arrows env n t =
+  if n = 0 then ([], t)
+  else
+    match Types.get_desc (Ctype.expand_head env t) with
+    | Types.Tarrow (_, a, b, _) ->
+        let rest, r = arrows env (n - 1) b in
+        (a :: rest, r)
+    | _ -> ([], t)
+
+
+(* ---------- closure conversion ---------- *)
+
+(* A closure is the real 4.14.1 shape as far as SA can express it,
+   from caml/mlvalues.h of the installed toolchain: tag 247
+   (Closure_tag), field 0 the code pointer (Code_val), field 1 the
+   closure info (Closinfo_val: arity in the top 8 bits, the
+   environment's starting field below it, low bit set so it scans as
+   an integer). SA has no way to name a function as a value except a
+   @const vtable, so each code definition gets a one-slot vtable and
+   the runtime loads the code pointer out of it; that path was hand
+   tested before this section, call_indirect and all.
+
+   One deliberate difference: field 2 holds a block of arguments
+   supplied so far, and the closinfo delta is 3 to account for it.
+   Native OCaml instead points partial applications at shared apply
+   stubs. Ours keeps one code entry per source function and lets the
+   runtime ocaml_apply read arity and supplied count, which is what
+   makes under-, exact and over-application one small loop rather
+   than a family of generated stubs. Captures follow from field 3,
+   by value: bindings are immutable, so a captured ref or record is
+   the same heap pointer and aliasing is exact, while a captured
+   scalar cannot change behind the closure's back. That is also why
+   top-level values needed no mutable globals after all. A top-level
+   function closure is built at its definition point in main and
+   captures the earlier top-level values it mentions. *)
+
+let rec value_pat (p : computation general_pattern) : pattern =
+  match p.pat_desc with
+  | Tpat_value v -> (v :> pattern)
+  | Tpat_or (a, b, row) ->
+      { p with pat_desc = Tpat_or (value_pat a, value_pat b, row) }
+  | _ ->
+      unsupported p.pat_loc "exception pattern (exceptions are not in this slice)"
+
+let rec pat_ids pat =
+  match pat.pat_desc with
+  | Tpat_var (id, _) -> [ id ]
+  | Tpat_alias (p, id, _) -> id :: pat_ids p
+  | Tpat_tuple ps -> List.concat_map pat_ids ps
+  | Tpat_construct (_, _, ps, _) -> List.concat_map pat_ids ps
+  | Tpat_record (fields, _) -> List.concat_map (fun (_, _, p) -> pat_ids p) fields
+  | Tpat_array ps -> List.concat_map pat_ids ps
+  | Tpat_or (a, b, _) -> pat_ids a @ pat_ids b
+  | Tpat_variant (_, Some p, _) -> pat_ids p
+  | Tpat_lazy p -> pat_ids p
+  | _ -> []
+
+(* Free variables of an expression, in first-mention order. Only
+   Pident paths can be captures; Stdlib paths are qualified and the
+   code generator handles them by name. Unsupported constructs are
+   walked where that is easy and ignored where it is not, because
+   generation refuses them with a proper diagnostic either way. *)
+let free_vars e =
+  let acc = ref [] in
+  let add id =
+    if not (List.exists (Ident.same id) !acc) then acc := !acc @ [ id ]
+  in
+  let bound_in bound id = List.exists (Ident.same id) bound in
+  let rec go bound e =
+    match e.exp_desc with
+    | Texp_ident (Path.Pident id, _, _) ->
+        if not (bound_in bound id) then add id
+    | Texp_ident _ | Texp_constant _ | Texp_unreachable -> ()
+    | Texp_let (Nonrecursive, bindings, body) ->
+        List.iter (fun vb -> go bound vb.vb_expr) bindings;
+        let bound =
+          List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
+        in
+        go bound body
+    | Texp_let (Recursive, bindings, body) ->
+        let bound =
+          List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
+        in
+        List.iter (fun vb -> go bound vb.vb_expr) bindings;
+        go bound body
+    | Texp_function { param; cases; _ } ->
+        List.iter
+          (fun c ->
+            let bound = param :: (pat_ids c.c_lhs @ bound) in
+            Option.iter (go bound) c.c_guard;
+            go bound c.c_rhs)
+          cases
+    | Texp_apply (fn, args) ->
+        go bound fn;
+        List.iter (fun (_, a) -> Option.iter (go bound) a) args
+    | Texp_match (scrut, cases, _) ->
+        go bound scrut;
+        List.iter
+          (fun c ->
+            let bound = pat_ids (value_pat c.c_lhs) @ bound in
+            Option.iter (go bound) c.c_guard;
+            go bound c.c_rhs)
+          cases
+    | Texp_try (e, cases) ->
+        go bound e;
+        List.iter (fun c -> go bound c.c_rhs) cases
+    | Texp_tuple es | Texp_array es -> List.iter (go bound) es
+    | Texp_construct (_, _, es) -> List.iter (go bound) es
+    | Texp_variant (_, e) -> Option.iter (go bound) e
+    | Texp_record { fields; extended_expression; _ } ->
+        Array.iter
+          (fun (_, def) ->
+            match def with Overridden (_, e) -> go bound e | Kept _ -> ())
+          fields;
+        Option.iter (go bound) extended_expression
+    | Texp_field (e, _, _) -> go bound e
+    | Texp_setfield (a, _, _, b) -> go bound a; go bound b
+    | Texp_ifthenelse (a, b, c) ->
+        go bound a; go bound b; Option.iter (go bound) c
+    | Texp_sequence (a, b) -> go bound a; go bound b
+    | Texp_while (a, b) -> go bound a; go bound b
+    | Texp_for (id, _, lo, hi, _, body) ->
+        go bound lo; go bound hi; go (id :: bound) body
+    | Texp_assert e | Texp_lazy e | Texp_open (_, e) -> go bound e
+    | Texp_letmodule (_, _, _, _, e) -> go bound e
+    | Texp_letexception (_, e) -> go bound e
+    | _ -> ()
+  in
+  go [] e;
+  !acc
+
+let free_of_function params body =
+  let bound =
+    List.concat_map
+      (fun p ->
+        (match p.p_id with Some id -> [ id ] | None -> [])
+        @ (match p.p_pat with Some pat -> pat_ids pat | None -> []))
+      params
+  in
+  let all =
+    match body with
+    | Expr e -> free_vars e
+    | Match_param (_, cases) ->
+        List.concat_map
+          (fun c ->
+            let ids = pat_ids (value_pat c.c_lhs) in
+            let es =
+              (match c.c_guard with Some g -> [ g ] | None -> []) @ [ c.c_rhs ]
+            in
+            List.concat_map free_vars es
+            |> List.filter (fun id -> not (List.exists (Ident.same id) ids)))
+          cases
+  in
+  List.fold_left
+    (fun acc id ->
+      if List.exists (Ident.same id) bound
+         || List.exists (Ident.same id) acc
+      then acc else acc @ [ id ])
+    [] all
+
+type code_def = {
+  cd_name : string;
+  cd_self : Ident.t option;
+  cd_params : param list;
+  cd_body : body;
+  cd_captures : Ident.t list;
+}
+
+(* Code definitions accumulate while main and other functions are
+   generated, then drain as a queue, because a function body can
+   contain further functions of its own. *)
+let code_defs : code_def list ref = ref []
+let code_counter = ref 0
+
+let register_code ~self ~display params body captures =
+  incr code_counter;
+  let cd =
+    { cd_name =
+        Printf.sprintf "ocaml_fn_%s_%d" (sanitize display) !code_counter;
+      cd_self = self; cd_params = params; cd_body = body;
+      cd_captures = captures }
+  in
+  code_defs := !code_defs @ [ cd ];
+  cd
+
+(* Make_closinfo(arity, 3) for ARCH_SIXTYFOUR. *)
+let closinfo arity =
+  Int64.add (Int64.shift_left (Int64.of_int arity) 56) 7L
+
+let emit_closure f cd capture_regs =
+  let code = fresh f in
+  emit f "%s = call @ocaml_code_of(&VT_%s)" code cd.cd_name;
+  let supplied = alloc_block f 0 [] in
+  alloc_block f 247
+    (code :: const_reg f (closinfo (List.length cd.cd_params))
+     :: supplied :: capture_regs)
+
+let validate_function_types ~display e params =
+  let pts, rt = arrows e.exp_env (List.length params) e.exp_type in
+  if List.length pts = List.length params then
+    List.iter2
+      (fun p t ->
+        let _ =
+          require_value p.p_loc
+            (Printf.sprintf "parameter %s of %s" p.p_name display)
+            e.exp_env t
+        in
+        ())
+      params pts;
+  let _ =
+    require_value e.exp_loc (Printf.sprintf "the result of %s" display)
+      e.exp_env rt
+  in
+  ()
+
+(* Prepare a code definition from a syntactic function. Captures stay
+   as idents here; the caller decides what register each one gets,
+   which is what lets a recursive group backpatch its own closures. *)
+let prepare_function ~self ~display e =
+  let params, body = collect_params [] e in
+  if params = [] then invalid_arg "prepare_function: not a function";
+  validate_function_types ~display e params;
+  register_code ~self ~display params body (free_of_function params body)
+
+let capture_reg loc env id =
+  match lookup env id with
+  | Some (Reg r) -> r
+  | None ->
+      unsupported loc
+        "value %s from an outer scope that is not in scope here"
+        (Ident.name id)
+
+let make_closure f env ~self ~display e =
+  let cd = prepare_function ~self ~display e in
+  emit_closure f cd (List.map (capture_reg e.exp_loc env) cd.cd_captures)
+
+let rec all_arrows env t =
+  match Types.get_desc (Ctype.expand_head env t) with
+  | Types.Tarrow (Nolabel, a, b, _) ->
+      let rest, r = all_arrows env b in
+      (a :: rest, r)
+  | _ -> ([], t)
+
+(* A Stdlib primitive used as a value gets a real wrapper closure, so
+   map String.length and fold (+) work like any other higher-order
+   code. The wrapper body is a synthetic exact application, which
+   means the one implementation of each primitive stays in gen_stdlib
+   and an unsupported primitive still refuses by name. Each use
+   builds a fresh closure, so String.length == String.length is
+   false here where stock says true; RESULT records that. *)
+(* Arity comes from the primitive, never from counting arrows in its
+   instantiated type: !cell x y types ! as a three-arrow function
+   when the cell holds a two-argument closure, and the extra
+   arguments belong to the closure, not to !. *)
+let stdlib_arity fn =
+  let by_name =
+    match fn.exp_desc with
+    | Texp_ident (path, _, _) -> (
+        match stdlib_name path, stdlib_module path with
+        | Some (("+"|"-"|"*"|"/"|"mod"|"land"|"lor"|"lxor"|"lsl"|"asr"|"lsr"
+                |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
+                |"&&"|"||"|"^"|":=")), _ -> Some 2
+        | Some _, _ -> Some 1
+        | None, Some (_, ("get"|"make")) -> Some 2
+        | None, Some (_, ("sub"|"set")) -> Some 3
+        | None, Some (_, "fill") -> Some 4
+        | None, Some (_, ("blit"|"blit_string")) -> Some 5
+        | None, Some _ -> Some 1
+        | None, None -> None)
+    | _ -> None
+  in
+  match by_name with
+  | Some n -> n
+  | None -> List.length (fst (all_arrows fn.exp_env fn.exp_type))
+
+let stdlib_closure f fn =
+  let pts, _rt = arrows fn.exp_env (stdlib_arity fn) fn.exp_type in
+  if pts = [] then
+    unsupported fn.exp_loc "this Stdlib value (not a function in this slice)";
+  let ids = List.map (fun _ -> Ident.create_local "x") pts in
+  let vd =
+    match fn.exp_desc with
+    | Texp_ident (_, _, vd) -> vd
+    | _ -> invalid_arg "stdlib_closure: not an ident"
+  in
+  let arg_exprs =
+    List.map2
+      (fun id t ->
+        { fn with
+          exp_desc =
+            Texp_ident
+              (Path.Pident id, Location.mknoloc (Longident.Lident "x"), vd);
+          exp_type = t })
+      ids pts
+  in
+  let body_expr =
+    { fn with
+      exp_desc =
+        Texp_apply (fn, List.map (fun e -> (Nolabel, Some e)) arg_exprs) }
+  in
+  let params =
+    List.map
+      (fun id ->
+        { p_id = Some id; p_name = "x"; p_loc = fn.exp_loc; p_pat = None })
+      ids
+  in
+  let cd =
+    register_code ~self:None ~display:"stdlib" params (Expr body_expr) []
+  in
+  emit_closure f cd []
+
+
 (* ---------- code generation ---------- *)
 
 let rec gen f (env : env) e : string =
@@ -451,35 +798,22 @@ let rec gen f (env : env) e : string =
           match lookup env id with
           | Some (Reg r) -> r
           | None ->
-              if find_func id <> None then
-                unsupported loc
-                  "function %s used as a value (closures are not in this slice)"
-                  (Ident.name id)
-              else
-                unsupported loc
-                  "value %s from an outer scope (globals and closures are not in this slice)"
-                  (Ident.name id))
+              unsupported loc
+                "value %s from an outer scope that is not in scope here"
+                (Ident.name id))
       | _ -> (
           match stdlib_name path with
           | Some "max_int" -> imm_reg f 4611686018427387903L
           | Some "min_int" -> imm_reg f (-4611686018427387904L)
-          | Some s ->
-              unsupported loc
-                "Stdlib.%s used as a value (closures are not in this slice)" s
+          | Some _ -> stdlib_closure f e
           | None -> (
               match stdlib_module path with
-              | Some (m, s) ->
-                  unsupported loc
-                    "Stdlib.%s.%s used as a value (closures are not in this slice)"
-                    m s
+              | Some _ -> stdlib_closure f e
               | None ->
                   unsupported loc "qualified name %s (modules are not in this slice)"
                     (Path.name path))))
-  | Texp_let (Nonrecursive, bindings, body) ->
-      let env = List.fold_left (gen_binding f) env bindings in
-      gen f env body
-  | Texp_let (Recursive, _, _) ->
-      unsupported loc "local let rec (needs closure conversion; top-level let rec works)"
+  | Texp_let (rec_flag, bindings, body) ->
+      gen f (gen_bindings f env rec_flag bindings) body
   | Texp_ifthenelse (cond, then_e, else_e) ->
       let c = untag f (gen f env cond) in
       let r = fresh f in
@@ -569,8 +903,7 @@ let rec gen f (env : env) e : string =
       unit_reg f
   | Texp_open (_, e) -> gen f env e
   | Texp_apply (fn, args) -> gen_apply f env loc fn args
-  | Texp_function _ ->
-      unsupported loc "anonymous function (closures are not in this slice)"
+  | Texp_function _ -> make_closure f env ~self:None ~display:"fun" e
   | Texp_tuple exprs ->
       List.iter
         (fun a ->
@@ -658,15 +991,6 @@ and gen_cases f env scrut cases ~branch =
          with panic, and RESULT records the difference. *)
       emit f "panic(4)"
   | case :: rest ->
-      let rec value_pat (p : computation general_pattern) : pattern =
-        match p.pat_desc with
-        | Tpat_value v -> (v :> pattern)
-        | Tpat_or (a, b, row) ->
-            { p with pat_desc = Tpat_or (value_pat a, value_pat b, row) }
-        | _ ->
-            unsupported p.pat_loc
-              "exception pattern (exceptions are not in this slice)"
-      in
       let pat = value_pat case.c_lhs in
       let lnext = fresh_label f "NEXT" in
       let bs = gen_pat f scrut pat ~lfail:lnext in
@@ -682,36 +1006,133 @@ and gen_cases f env scrut cases ~branch =
       label f lnext;
       gen_cases f env scrut rest ~branch
 
-and gen_binding f env vb =
+and gen_binding f rhs_env acc vb =
   let pat = vb.vb_pat in
   match pat.pat_desc with
   | Tpat_var (id, _) ->
-      let r = gen f env vb.vb_expr in
+      (* A named syntactic function keeps its name and identity, so
+         the code generator can still recognise a self tail call. *)
+      let r =
+        match vb.vb_expr.exp_desc with
+        | Texp_function _ ->
+            make_closure f rhs_env ~self:(Some id)
+              ~display:(Ident.name id) vb.vb_expr
+        | _ -> gen f rhs_env vb.vb_expr
+      in
       let _ =
         require_value pat.pat_loc "a let binding" pat.pat_env pat.pat_type
       in
       let v = rename (Ident.name id) in
       emit f "%s = add %s, 0" v r;
-      (id, Reg v) :: env
+      (id, Reg v) :: acc
   | Tpat_any ->
-      let _ = gen f env vb.vb_expr in
-      env
+      let _ = gen f rhs_env vb.vb_expr in
+      acc
   | _ when unit_pat pat ->
-      let _ = gen f env vb.vb_expr in
-      env
+      let _ = gen f rhs_env vb.vb_expr in
+      acc
   | _ ->
-      (* Tuple, record and refutable patterns all compile through
-         the same pattern code as match; failure stops loudly. *)
-      let s = gen f env vb.vb_expr in
+      let s = gen f rhs_env vb.vb_expr in
       let lp = fresh_label f "LETFAIL" in
       let lo = fresh_label f "LETOK" in
       let bs = gen_pat f s pat ~lfail:lp in
-      let env = bind_pat f env bs in
+      let acc = bind_pat f acc bs in
       emit f "jmp %s" lo;
       label f lp;
       emit f "panic(4)";
       label f lo;
-      env
+      acc
+
+and gen_bindings f env rec_flag bindings =
+  match rec_flag with
+  | Nonrecursive ->
+      (* Every right-hand side sees the original environment, in
+         source order. The old sequential fold let a later binding
+         in a let/and group shadow names for its siblings, which
+         stock OCaml does not do. *)
+      List.fold_left (fun acc vb -> gen_binding f env acc vb) env bindings
+  | Recursive ->
+      let rec_ids = List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings in
+      let is_function vb =
+        match (vb.vb_pat.pat_desc, vb.vb_expr.exp_desc) with
+        | Tpat_var _, Texp_function _ -> true
+        | _ -> false
+      in
+      let functions, others = List.partition is_function bindings in
+      (* A recursive group may carry plain values the functions
+         capture, like let rec f n = n + x and x = 42. Values that
+         mention the group are cyclic and need general backpatching
+         of data, which is its own debt and refuses here. *)
+      let env =
+        List.fold_left
+          (fun acc vb ->
+            if
+              List.exists
+                (fun id -> List.exists (Ident.same id) rec_ids)
+                (free_vars vb.vb_expr)
+            then
+              unsupported vb.vb_loc
+                "recursive value %s (cyclic values need backpatching; \
+                 recursive functions work)"
+                (match pat_ids vb.vb_pat with
+                 | id :: _ -> Ident.name id
+                 | [] -> "pattern");
+            gen_binding f env acc vb)
+          env others
+      in
+      let prepared =
+        List.map
+          (fun vb ->
+            let id =
+              match vb.vb_pat.pat_desc with
+              | Tpat_var (id, _) -> id
+              | _ -> assert false
+            in
+            let _ =
+              require_value vb.vb_pat.pat_loc "a let rec binding"
+                vb.vb_pat.pat_env vb.vb_pat.pat_type
+            in
+            ( id, vb.vb_loc,
+              prepare_function ~self:(Some id) ~display:(Ident.name id)
+                vb.vb_expr ))
+          functions
+      in
+      let function_ids = List.map (fun (id, _, _) -> id) prepared in
+      let closures =
+        List.map
+          (fun (id, loc, cd) ->
+            let regs =
+              List.map
+                (fun cap ->
+                  if List.exists (Ident.same cap) function_ids then
+                    imm_reg f 0L
+                  else capture_reg loc env cap)
+                cd.cd_captures
+            in
+            (id, cd, emit_closure f cd regs))
+          prepared
+      in
+      (* Backpatch the group's own closures into each environment.
+         This one store is what makes mutual recursion, local or
+         top-level, see itself without any mutable global. *)
+      List.iter
+        (fun (_, cd, clos) ->
+          List.iteri
+            (fun i cap ->
+              match
+                List.find_opt (fun (id, _, _) -> Ident.same id cap) closures
+              with
+              | Some (_, _, target) ->
+                  emit f "store %s+%d, %s as i64" clos (8 * (3 + i)) target
+              | None -> ())
+            cd.cd_captures)
+        closures;
+      List.fold_left
+        (fun acc (id, _, clos) ->
+          let v = rename (Ident.name id) in
+          emit f "%s = add %s, 0" v clos;
+          (id, Reg v) :: acc)
+        env closures
 
 and plain_args loc args =
   List.map
@@ -721,38 +1142,53 @@ and plain_args loc args =
       | _ -> unsupported loc "labelled or optional argument (not in this slice)")
     args
 
+(* Arguments travel in a stack slot, not a heap block. An exact call
+   with nothing supplied earlier therefore allocates nothing at all,
+   which is what keeps deep recursion out of the 16MB arena. *)
+and apply_regs f clos regs =
+  (* One argument scratch area per frame, allocated at entry and
+     sized to the widest call in the function. This cannot be a
+     stack_alloc per call: the backend subtracts from rsp and never
+     returns the space until the epilogue, so a call inside a
+     million-iteration tail loop segfaulted on exactly that. Reuse
+     is safe because arguments are evaluated into registers first
+     and stored only immediately before the call. *)
+  f.max_args <- max f.max_args (List.length regs);
+  List.iteri
+    (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
+    regs;
+  let r = fresh f in
+  emit f "%s = call @ocaml_apply(%s, v_argbuf, %d, %s)" r clos
+    (List.length regs) f.bounce;
+  r
+
+and is_exact_stdlib fn nargs =
+  match fn.exp_desc with
+  | Texp_ident (path, _, _) ->
+      (stdlib_name path <> None || stdlib_module path <> None)
+      && nargs = stdlib_arity fn
+  | _ -> false
+
 and gen_apply f env loc fn args =
   let args = plain_args loc args in
   match fn.exp_desc with
-  | Texp_ident (path, _, _) -> (
-      match path with
-      | Path.Pident id -> (
-          match find_func id with
-          | Some sig_ ->
-              if List.length args <> sig_.arity then
-                unsupported loc
-                  "%s applied to %d arguments but defined with %d (partial \
-                   application needs closures)"
-                  sig_.display (List.length args) sig_.arity;
-              let regs = gen_right_to_left gen f env args in
-              let r = fresh f in
-              emit f "%s = call @%s(%s)" r sig_.sa_name
-                (String.concat ", " regs);
-              r
-          | None ->
-              unsupported loc
-                "calling variable %s (higher-order functions need closures)"
-                (Ident.name id))
-      | _ -> (
-          match stdlib_name path, stdlib_module path with
-          | Some s, _ -> gen_stdlib f env loc s args
-          | None, Some (m, s) -> gen_stdlib_module f env loc m s args
-          | None, None ->
-              unsupported loc "qualified name %s (modules are not in this slice)"
-                (Path.name path)))
+  | Texp_ident (path, _, _)
+    when stdlib_name path = None && stdlib_module path = None
+         && (match path with Path.Pident _ -> false | _ -> true) ->
+      unsupported loc "qualified name %s (modules are not in this slice)"
+        (Path.name path)
+  | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
+      match stdlib_name path, stdlib_module path with
+      | Some s, _ -> gen_stdlib f env loc s args
+      | None, Some (m, s) -> gen_stdlib_module f env loc m s args
+      | None, None -> assert false)
   | _ ->
-      unsupported loc
-        "calling an expression that is not a name (closures are not in this slice)"
+      (* Stock 4.14.1 evaluates arguments right to left and the
+         function itself last; probed, and the corpus locks it. *)
+      let regs = gen_right_to_left gen f env args in
+      let clos = gen f env fn in
+      apply_regs f clos regs
+
 
 and gen_stdlib f env loc name args =
   (* Two operands, right one first, as 4.14.1 does it. *)
@@ -787,7 +1223,6 @@ and gen_stdlib f env loc name args =
     let c = classify a.exp_env a.exp_type in
     (match c with
      | TFloat -> unsupported loc "comparison on float"
-     | TArrow -> unsupported loc "comparison on a function"
      | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
      | _ -> ());
     if is_word c then begin
@@ -847,7 +1282,7 @@ and gen_stdlib f env loc name args =
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
-     | TFloat | TArrow | TOther _ ->
+     | TFloat | TOther _ ->
          unsupported loc "%s on %s" name (ty_name c)
      | _ -> ());
     let k = fresh f in
@@ -907,7 +1342,7 @@ and gen_stdlib f env loc name args =
       let a, x, y = two () in
       let c = classify a.exp_env a.exp_type in
       (match c with
-         | TFloat | TArrow | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
+         | TFloat | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
        | _ -> ());
       if is_word c then begin
         let lt_ = fresh f in
@@ -1151,9 +1586,28 @@ and gen_stdlib_module f env loc m name args =
          create, make, sub, copy, blit, fill and the of/to conversions)"
         m name
 
-(* Tail position. Self tail calls still become parameter reassignment
-   plus a jump, now including tail calls under match, which is how
-   people actually write loops. *)
+(* Tail position, and the constant-stack story in one place.
+
+   A self tail call still becomes parameter reassignment plus a jump
+   to L_RECUR, which re-runs pattern parameters. Every other user
+   call in tail position, mutual recursion and unknown closures
+   included, writes its closure and arguments into a bounce buffer
+   that main allocated once and returns a dummy; the ocaml_apply
+   loop that entered this function picks the bounce up and goes
+   around again. One buffer is enough because execution is
+   sequential: an inner call consumes and clears the flag before it
+   returns to its caller. The buffer matters as much as the loop.
+   Allocating an argument block per bounce would keep the stack flat
+   and eat the 16MB arena instead, at roughly 40 bytes per iteration
+   of a million-iteration loop. Arguments sit 1024 words into the
+   buffer so the trampoline can prepend arguments supplied earlier
+   in place, which keeps even a partially applied tail loop free of
+   allocation. Over-application is the one case that allocates,
+   because the arguments left over have to survive the call that
+   consumes the first part, bounces and all. *)
+
+let bounce_args_offset = 8 * 1027
+
 let rec gen_tail f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
   | Texp_ifthenelse (cond, then_e, else_e) ->
@@ -1176,136 +1630,64 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
   | Texp_sequence (a, b) ->
       let _ = gen f env a in
       gen_tail f env self b
-  | Texp_let (Nonrecursive, bindings, body) ->
-      let env = List.fold_left (gen_binding f) env bindings in
-      gen_tail f env self body
+  | Texp_let (rec_flag, bindings, body) ->
+      gen_tail f (gen_bindings f env rec_flag bindings) self body
   | Texp_open (_, e) -> gen_tail f env self e
-  | Texp_apply ({ exp_desc = Texp_ident (Path.Pident id, _, _); _ }, args)
-    when (match self with
-          | Some (n, ps) -> Ident.same n id && List.length ps = List.length args
-          | None -> false) ->
-      let _, params = Option.get self in
+  | Texp_apply (fn, args) ->
       let args = plain_args e.exp_loc args in
-      let regs = gen_right_to_left gen f env args in
-      let temps =
-        List.map (fun r -> let t = fresh f in emit f "%s = add %s, 0" t r; t) regs
+      let qualified_unknown =
+        match fn.exp_desc with
+        | Texp_ident (path, _, _) ->
+            stdlib_name path = None && stdlib_module path = None
+            && (match path with Path.Pident _ -> false | _ -> true)
+        | _ -> false
       in
-      List.iter2 (fun p t -> emit f "%s = add %s, 0" p t) params temps;
-      emit f "jmp L_ENTRY"
+      if is_exact_stdlib fn (List.length args) || qualified_unknown then begin
+        let r = gen f env e in
+        emit f "return %s" r
+      end
+      else if List.length args > 1024 then
+        unsupported e.exp_loc
+          "tail call with %d arguments (the bounce buffer holds 1024)"
+          (List.length args)
+      else begin
+        let regs = gen_right_to_left gen f env args in
+        match (self, fn.exp_desc) with
+        | Some (n, params), Texp_ident (Path.Pident id, _, _)
+          when Ident.same n id && List.length params = List.length regs ->
+            let temps =
+              List.map
+                (fun r -> let t = fresh f in emit f "%s = add %s, 0" t r; t)
+                regs
+            in
+            List.iter2 (fun p t -> emit f "%s = add %s, 0" p t) params temps;
+            emit f "jmp L_RECUR"
+        | _ ->
+            let clos = gen f env fn in
+            List.iteri
+              (fun i r ->
+                emit f "store %s+%d, %s as i64" f.bounce
+                  (bounce_args_offset + (8 * i)) r)
+              regs;
+            emit f "store %s+8, %s as i64" f.bounce clos;
+            emit f "store %s+16, %d as i64" f.bounce (List.length regs);
+            emit f "store %s+0, 1 as i64" f.bounce;
+            emit f "return 1"
+      end
   | _ ->
       let r = gen f env e in
       emit f "return %s" r
 
-(* ---------- top level ---------- *)
-
-type param = { p_id : Ident.t option; p_name : string; p_loc : Location.t;
-               p_pat : pattern option }
-
-(* The body of a top-level function is either a plain expression or a
-   match on the last parameter, which is what [function] with several
-   cases means after type checking. *)
-type body = Expr of expression | Match_param of Ident.t * computation case list
-
-let rec collect_params acc e =
-  match e.exp_desc with
-  | Texp_function { arg_label = Nolabel; param; cases; _ } -> (
-      match cases with
-      | [ { c_lhs; c_guard = None; c_rhs } ] -> (
-          match c_lhs.pat_desc with
-          | Tpat_var (id, _) ->
-              collect_params
-                (acc @ [ { p_id = Some id; p_name = Ident.name id; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | Tpat_any ->
-              collect_params
-                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | _ when unit_pat c_lhs ->
-              collect_params
-                (acc @ [ { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc; p_pat = None } ])
-                c_rhs
-          | _ ->
-              (* A pattern parameter anywhere in the list, like
-                 [let f (a, b) c = ...]. The pattern compiles at
-                 function entry, so self tail calls re-run it. *)
-              collect_params
-                (acc @ [ { p_id = Some param; p_name = "arg";
-                           p_loc = c_lhs.pat_loc; p_pat = Some c_lhs } ])
-                c_rhs)
-      | _ ->
-          let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc; p_pat = None } in
-          ( acc @ [ p ],
-            Match_param
-              ( param,
-                List.map
-                  (fun c -> { c with c_lhs = as_computation_pattern c.c_lhs })
-                  cases ) ))
-  | Texp_function _ ->
-      unsupported e.exp_loc "labelled or optional parameter (not in this slice)"
-  | _ -> (acc, Expr e)
-
-let rec arrows env n t =
-  if n = 0 then ([], t)
-  else
-    match Types.get_desc (Ctype.expand_head env t) with
-    | Types.Tarrow (_, a, b, _) ->
-        let rest, r = arrows env (n - 1) b in
-        (a :: rest, r)
-    | _ -> ([], t)
 
 type top =
-  | Func of Ident.t * param list * body
+  | Group of rec_flag * value_binding list
   | Init of expression
-  | Init_binding of value_binding
 
 let classify structure =
   List.concat_map
     (fun item ->
       match item.str_desc with
-      | Tstr_value (rec_flag, bindings) ->
-          List.map
-            (fun vb ->
-              match vb.vb_pat.pat_desc with
-              | Tpat_var (id, _) -> (
-                  let params, body = collect_params [] vb.vb_expr in
-                  match params with
-                  | [] ->
-                      if rec_flag = Recursive then
-                        unsupported vb.vb_loc
-                          "recursive value %s (cyclic values need backpatching; \
-                           recursive functions work)"
-                          (Ident.name id)
-                      else Init_binding vb
-                  | _ ->
-                      (* The signature comes from the Typedtree, not
-                         from syntax. *)
-                      let pts, rt =
-                        arrows vb.vb_expr.exp_env (List.length params)
-                          vb.vb_expr.exp_type
-                      in
-                      List.iter2
-                        (fun p t ->
-                          let _ =
-                            require_value p.p_loc
-                              (Printf.sprintf "parameter %s of %s" p.p_name
-                                 (Ident.name id))
-                              vb.vb_expr.exp_env t
-                          in
-                          ())
-                        params pts;
-                      let _ =
-                        require_value vb.vb_loc
-                          (Printf.sprintf "the result of %s" (Ident.name id))
-                          vb.vb_expr.exp_env rt
-                      in
-                      Func (id, params, body))
-              | Tpat_any -> Init vb.vb_expr
-              | _ when unit_pat vb.vb_pat -> Init vb.vb_expr
-              | _ ->
-                  if rec_flag = Recursive then
-                    unsupported vb.vb_pat.pat_loc "recursive value pattern"
-                  else Init_binding vb)
-            bindings
+      | Tstr_value (rec_flag, bindings) -> [ Group (rec_flag, bindings) ]
       | Tstr_eval (e, _) -> [ Init e ]
       | Tstr_type (_, decls) ->
           (* Constructors and labels arrive fully resolved in the
@@ -1648,11 +2030,161 @@ L_GT:
 L_EQ:
     return 0
 
-// Structural compare as 4.14.1 defines it: identical words are equal,
+
+// Closures are tag-247 blocks: code, closinfo, a block of arguments
+// supplied so far, then captures. SA names a function as a value
+// only through a @const vtable, so this loads the code pointer out.
+@ocaml_code_of(vt: ptr) -> i64:
+L_ENTRY:
+    fn = load vt+0 as i64
+    return fn
+
+// The bounce buffer main allocates once: flag, closure, count, 1024
+// words of headroom, then 1024 argument words. The headroom lets the
+// trampoline prepend earlier arguments in place.
+@ocaml_make_bounce() -> i64:
+L_ENTRY:
+    p = call @ocaml_alloc(2051, 0)
+    store p+0, 0 as i64
+    return p
+
+@ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    sp = add src, off
+    v = load sp+0 as i64
+    dp = add dst, off
+    store dp+0, v as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return
+
+// One loop for under-, exact and over-application, and the
+// trampoline for tail calls. A code entry that bounces has written
+// its next closure and arguments into the buffer and set the flag;
+// this loop picks them up instead of growing the stack. Exact calls
+// with nothing supplied earlier allocate nothing, and a bounce
+// allocates nothing either, so deep tail loops stay flat in both
+// stack and arena. Over-application copies the leftover arguments
+// to the heap first, because they have to survive the call that
+// consumes the first part, bounces included.
+@ocaml_apply(clos0: i64, args0: i64, n0: i64, bounce: i64) -> i64:
+L_ENTRY:
+    clos = add clos0, 0
+    args = add args0, 0
+    n = add n0, 0
+    head = 0
+L_LOOP:
+    supplied = load clos+16 as i64
+    shdr = load supplied-8 as i64
+    s = lshr shdr, 10
+    info = load clos+8 as i64
+    arity = ashr info, 56
+    want = sub arity, s
+    lt = slt n, want
+    br lt -> L_PARTIAL, L_NOTPART
+L_NOTPART:
+    gt = sgt n, want
+    br gt -> L_OVER, L_EXACT
+L_PARTIAL:
+    total = add s, n
+    newsup = call @ocaml_alloc(total, 0)
+    call @ocaml_copy_words(newsup, supplied, s)
+    off = mul s, 8
+    dst = add newsup, off
+    call @ocaml_copy_words(dst, args, n)
+    hdr = load clos-8 as i64
+    size = lshr hdr, 10
+    newclos = call @ocaml_alloc(size, 247)
+    call @ocaml_copy_words(newclos, clos, size)
+    store newclos+16, newsup as i64
+    return newclos
+L_OVER:
+    remn = sub n, want
+    rem = call @ocaml_alloc(remn, 0)
+    off = mul want, 8
+    src = add args, off
+    call @ocaml_copy_words(rem, src, remn)
+    res = call @ocaml_apply(clos, args, want, bounce)
+    clos = add res, 0
+    args = add rem, 0
+    n = add remn, 0
+    head = 0
+    jmp L_LOOP
+L_EXACT:
+    eqs = eq s, 0
+    br eqs -> L_CALL0, L_PREP
+L_CALL0:
+    complete = add args, 0
+    jmp L_CALL
+L_PREP:
+    fits = sle s, head
+    br fits -> L_INPLACE, L_ALLOCC
+L_INPLACE:
+    off = mul s, 8
+    complete = sub args, off
+    call @ocaml_copy_words(complete, supplied, s)
+    jmp L_CALL
+L_ALLOCC:
+    complete = call @ocaml_alloc(arity, 0)
+    call @ocaml_copy_words(complete, supplied, s)
+    off = mul s, 8
+    dst = add complete, off
+    call @ocaml_copy_words(dst, args, n)
+    jmp L_CALL
+L_CALL:
+    store bounce+0, 0 as i64
+    code = load clos+0 as i64
+    raw = call_indirect code(clos, complete, bounce)
+    res = add raw, 0
+    !raw
+    flag = load bounce+0 as i64
+    br flag -> L_BOUNCE, L_RET
+L_BOUNCE:
+    store bounce+0, 0 as i64
+    clos = load bounce+8 as i64
+    n = load bounce+16 as i64
+    args = add bounce, 8216
+    head = 1024
+    jmp L_LOOP
+L_RET:
+    return res
+
+
+// Structural compare as 4.14.1 defines it. Two blocks where either
+// is a closure stop here first, even the same closure: stock raises
+// Invalid_argument "compare: functional value", we panic(5) until
+// exceptions land, and a deviation test locks the shape. A closure
+// against an immediate still orders normally, as stock does.
+// Otherwise identical words are equal,
 // an immediate sorts before any block, blocks order by tag, then by
 // fields left to right, then by size. Returns a raw -1/0/1.
 @ocaml_compare(a: i64, b: i64) -> i64:
 L_ENTRY:
+    aimm = and a, 1
+    br aimm -> L_SAMECHK, L_ACHK
+L_ACHK:
+    bimm = and b, 1
+    br bimm -> L_SAMECHK, L_TAGS
+L_TAGS:
+    ha0 = load a-8 as i64
+    ta0 = and ha0, 255
+    isc = eq ta0, 247
+    br isc -> L_FUNC, L_BCHK
+L_BCHK:
+    hb0 = load b-8 as i64
+    tb0 = and hb0, 255
+    isc2 = eq tb0, 247
+    br isc2 -> L_FUNC, L_SAMECHK
+L_FUNC:
+    panic(5)
+L_SAMECHK:
     same = eq a, b
     br same -> L_EQ, L_NE
 L_EQ:
@@ -1727,77 +2259,84 @@ L_GE:
 
 let compile ~source_name structure =
   let tops = classify structure in
-  List.iter
-    (function
-      | Func (id, params, _) ->
-          functions :=
-            ( id,
-              { sa_name =
-                  "ocaml_" ^ sanitize (Ident.unique_name id);
-                arity = List.length params;
-                display = Ident.name id } )
-            :: !functions
-      | Init _ | Init_binding _ -> ())
-    tops;
-  let bodies = Buffer.create 4096 in
-  List.iter
-    (function
-      | Func (id, params, body) ->
-          let sig_ = Option.get (find_func id) in
-          let f = new_func () in
-          let regs = List.map (fun p -> rename p.p_name) params in
-          let env =
-            List.filter_map
-              (fun (p, r) -> Option.map (fun i -> (i, Reg r)) p.p_id)
-              (List.combine params regs)
-          in
-          Printf.bprintf bodies "\n@%s(%s) -> i64:\nL_ENTRY:\n" sig_.sa_name
-            (String.concat ", " (List.map (fun r -> r ^ ": i64") regs));
-          let env =
-            List.fold_left2
-              (fun env p r ->
-                match p.p_pat with
-                | None -> env
-                | Some pat ->
-                    let lp = fresh_label f "PARAMFAIL" in
-                    let lo = fresh_label f "PARAMOK" in
-                    let bs = gen_pat f r pat ~lfail:lp in
-                    let env = bind_pat f env bs in
-                    emit f "jmp %s" lo;
-                    label f lp;
-                    emit f "panic(4)";
-                    label f lo;
-                    env)
-              env params regs
-          in
-          (match body with
-           | Expr e -> gen_tail f env (Some (id, regs)) e
-           | Match_param (pid, cases) ->
-               let s =
-                 match lookup env pid with
-                 | Some (Reg r) -> r
-                 | _ -> failwith "match parameter not bound"
-               in
-               gen_cases f env s cases
-                 ~branch:(fun env e -> gen_tail f env (Some (id, regs)) e));
-          Buffer.add_buffer bodies f.buf
-      | Init _ | Init_binding _ -> ())
-    tops;
-  let f = new_func () in
-  (* Top-level values run in main in source order and later
-     initialization sees them. SA has no mutable globals, so a
-     function cannot close over a top-level value yet; that refuses
-     loudly at the use, and the question is with muse. *)
+  (* Main runs first in the compiler, even though it prints last.
+     Top-level groups run in source order there, function closures
+     are built at their definition point and capture the earlier
+     values they mention, and local functions discovered along the
+     way join the same code queue. *)
+  let bounce = rename "bounce" in
+  let f = new_func bounce in
+  emit f "%s = call @ocaml_make_bounce()" bounce;
   let _ =
     List.fold_left
       (fun env top ->
         match top with
         | Init e -> let _ = gen f env e in env
-        | Init_binding vb -> gen_binding f env vb
-        | Func _ -> env)
+        | Group (rec_flag, bindings) -> gen_bindings f env rec_flag bindings)
       [] tops
   in
   emit f "return 0";
+  let bodies = Buffer.create 4096 in
+  let index = ref 0 in
+  while !index < List.length !code_defs do
+    let cd = List.nth !code_defs !index in
+    incr index;
+    let clos = rename "clos" and argp = rename "args" in
+    let bounce = rename "bounce" in
+    let g = new_func bounce in
+    let env =
+      List.mapi
+        (fun i id ->
+          let v = rename (Ident.name id) in
+          emit g "%s = load %s+%d as i64" v clos (8 * (3 + i));
+          (id, Reg v))
+        cd.cd_captures
+    in
+    let regs = List.map (fun p -> rename p.p_name) cd.cd_params in
+    List.iteri
+      (fun i r -> emit g "%s = load %s+%d as i64" r argp (8 * i))
+      regs;
+    let env =
+      List.filter_map
+        (fun (p, r) -> Option.map (fun i -> (i, Reg r)) p.p_id)
+        (List.combine cd.cd_params regs)
+      @ env
+    in
+    label g "L_RECUR";
+    let env =
+      List.fold_left2
+        (fun env p r ->
+          match p.p_pat with
+          | None -> env
+          | Some pat ->
+              let lp = fresh_label g "PARAMFAIL" in
+              let lo = fresh_label g "PARAMOK" in
+              let bs = gen_pat g r pat ~lfail:lp in
+              let env = bind_pat g env bs in
+              emit g "jmp %s" lo;
+              label g lp;
+              emit g "panic(4)";
+              label g lo;
+              env)
+        env cd.cd_params regs
+    in
+    let self = Option.map (fun id -> (id, regs)) cd.cd_self in
+    (match cd.cd_body with
+     | Expr e -> gen_tail g env self e
+     | Match_param (pid, cases) ->
+         let s =
+           match lookup env pid with
+           | Some (Reg r) -> r
+           | _ -> failwith "match parameter not bound"
+         in
+         gen_cases g env s cases
+           ~branch:(fun env e -> gen_tail g env self e));
+    Printf.bprintf bodies "\n@%s(%s: i64, %s: i64, %s: i64) -> i64:\nL_ENTRY:\n"
+      cd.cd_name clos argp bounce;
+    if g.max_args > 0 then
+      Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+    Buffer.add_buffer bodies g.buf
+  done;
   let out = Buffer.create 8192 in
   Printf.bprintf out
     "// generated by ocaml-sa from %s (Typedtree frontend)\n\
@@ -1805,12 +2344,20 @@ let compile ~source_name structure =
     source_name;
   Buffer.add_string out runtime;
   List.iter
+    (fun cd ->
+      Printf.bprintf out "@const VT_%s = vtable { call = @%s }\n" cd.cd_name
+        cd.cd_name)
+    !code_defs;
+  List.iter
     (fun (n, s) -> Printf.bprintf out "@const %s = utf8:\"%s\"\n" n (escape_sa s))
     !consts;
   Buffer.add_buffer out bodies;
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
+  if f.max_args > 0 then
+    Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
   Buffer.add_buffer out f.buf;
   Buffer.contents out
+
 
 let typecheck input =
   Load_path.init [ Config.standard_library ];

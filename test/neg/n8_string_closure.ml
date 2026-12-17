@@ -1,2 +1,2 @@
-let f = String.length
-let () = print_int (f "abc")
+let f = String.uppercase_ascii
+let () = print_endline (f "abc")

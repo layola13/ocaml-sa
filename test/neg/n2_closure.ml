@@ -1,2 +1,2 @@
-let apply f x = f x
-let () = print_int 1
+let f ~x = x + 1
+let () = print_int (f ~x:1)

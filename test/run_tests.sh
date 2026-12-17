@@ -28,16 +28,16 @@ done
 # OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
-  [n2_closure]="unsupported: higher-order functions need closures"
+  [n2_closure]="labelled or optional parameter (not in this slice)"
   [n3_stdlib_string]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
-  [n4_partial]="partial application needs closures"
+  [n4_partial]="labelled or optional parameter (not in this slice)"
   [n5_list]="Stdlib.List.length (modules and the standard library come after basic syntax)"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
-  [n8_string_closure]="Stdlib.String.length used as a value (closures are not in this slice)"
+  [n8_string_closure]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
   [n9_array]="array (arrays come with the mutable-state section)"
   [n11_unsafe]="Stdlib.Bytes.unsafe_get"
-  [n12_global_in_func]="value xs from an outer scope"
+  [n12_global_in_func]="modules (not in this slice)"
   [n13_polyvariant]="polymorphic variant"
   [n10_float]="float in parameter x of f"
 )
@@ -51,7 +51,8 @@ for src in "$HERE"/test/neg/*.ml; do
     echo "FAIL $n (wrong diagnostic)"; sed 's/^/  /' "$WORK/$n.diag"; fail=$((fail+1)); failed="$failed $n"
   fi
 done
-# Known deviations, locked rather than hidden. Bounds failures panic
+# Known deviations, locked rather than hidden. Bounds failures and
+# functional-value comparison panic
 # (exit 133) until the exception section; stock raises
 # Invalid_argument and exits 2 uncaught. This check passes only while
 # the deviation is exactly that shape, so real exceptions will make
