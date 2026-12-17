@@ -215,8 +215,10 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
    compiler-libs 拿 Typedtree。别名、include、open、子模块、签名
    约束和抽象类型都进了，一条命令编多文件目录。函子、递归模块、
    first-class 和 let module 要运行时模块块，响亮拒绝留后面的节。
-8. 剩下的语言面：标签和可选参数、多态变体、lazy、对象和类、
-   函子、GADT 的可编译部分。按日常代码命中率排，对象大概率最后。
+8. 剩下的语言面：标签和可选参数（完成）、多态变体（完成，官方
+   hash、行多态交给 Typedtree、强制转换是恒等）、lazy（下一节，
+   blackholing 和异常记忆）、对象和类、函子、GADT 的可编译部分。
+   按日常代码命中率排，对象大概率最后。
 
 标准库，基础语法立住之后系统做，顺序按依赖：
 

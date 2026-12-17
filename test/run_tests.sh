@@ -37,7 +37,7 @@ declare -A WANT=(
   [n16_array_unsafe]="Stdlib.Array.unsafe_get (the standard library comes after basic syntax"
   [n11_unsafe]="Stdlib.Bytes.unsafe_get"
   [n12_global_in_func]="functor (modules here are flattened"
-  [n13_polyvariant]="polymorphic variant"
+  [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n23_sig_label_order]="is not compatible with the type"
@@ -46,6 +46,7 @@ declare -A WANT=(
   [n19_recmodule]="recursive module (needs backpatched module blocks"
   [n20_first_class]="first-class module"
   [n21_let_module]="let module (a local module re-evaluated per call"
+  [n26_lazy]="lazy"
   [n22_external_lib]="Unix.getpid (its module is not part of this compilation"
 )
 for src in "$HERE"/test/neg/*.ml; do

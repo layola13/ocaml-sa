@@ -54,7 +54,7 @@ let ty_name = function
   | TArrow -> "a function"
   | THeap s | TOther s -> s
 
-let classify env t =
+let rec classify env t =
   let t = Ctype.expand_head env t in
   match Types.get_desc t with
   | Types.Tvar _ -> TOpaque
@@ -78,8 +78,12 @@ let classify env t =
       else if Path.same p Predef.path_exn then THeap "exn"
       else THeap (Path.name p)
   | Types.Tobject _ -> TOther "object"
-  | Types.Tvariant _ -> TOther "polymorphic variant"
+  | Types.Tvariant _ -> THeap "polymorphic variant"
   | Types.Tpackage _ -> TOther "first-class module"
+  | Types.Tpoly (t, _) -> classify env t
+      (* An explicitly annotated variant binding arrives wrapped
+         in Tpoly, probed; the wrapper says nothing about the word. *)
+  | Types.Tunivar _ -> TOpaque
   | _ -> TOther (Format.asprintf "%a" Printtyp.type_expr t)
 
 (* An immediate whose OCaml ordering is its tagged word ordering.
@@ -739,7 +743,39 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
              emit f "%s = call @ocaml_array_get_word(%s, %d)" v scrut i;
              gen_pat f env v p ~lfail)
            pats)
-  | Tpat_variant _ -> unsupported loc "polymorphic variant pattern"
+  | Tpat_variant (label, arg, _) -> (
+      (* The probed 4.14.1 shape: a constant tag is the immediate
+         hash itself, and a tag with an argument is a tag-0 block of
+         two words, the same hash first and the argument second.
+         The hash comes from Btype.hash_variant in compiler-libs,
+         so it is the official polynomial by construction rather
+         than a copy that could drift; Obj probes agreed with it on
+         every name tried, negative hashes included. Cases stay
+         sequential here, which keeps source order and guards
+         exact; stock builds a switch, and that is a speed debt,
+         not a semantic one. A #type pattern needs nothing extra,
+         because the type checker already expanded it into an
+         or-pattern of tags. *)
+      let h = val_long (Int64.of_int (Btype.hash_variant label)) in
+      match arg with
+      | None ->
+          jump_if_false (test_eq f scrut h);
+          []
+      | Some p ->
+          let imm = fresh f in
+          emit f "%s = and %s, 1" imm scrut;
+          jump_if_false (test_eq f imm 0L);
+          let hdr = fresh f in
+          emit f "%s = load %s-8 as i64" hdr scrut;
+          let t = fresh f in
+          emit f "%s = and %s, 255" t hdr;
+          jump_if_false (test_eq f t 0L);
+          let got = fresh f in
+          emit f "%s = load %s+0 as i64" got scrut;
+          jump_if_false (test_eq f got h);
+          let v = fresh f in
+          emit f "%s = load %s+8 as i64" v scrut;
+          gen_pat f env v p ~lfail)
   | Tpat_lazy _ -> unsupported loc "lazy pattern"
 
 
@@ -1663,7 +1699,22 @@ let rec gen f (env : env) e : string =
   | Texp_pack _ -> unsupported loc "first-class module"
   | Texp_letop _ -> unsupported loc "let operator"
   | Texp_unreachable -> unsupported loc "unreachable"
-  | Texp_variant _ -> unsupported loc "polymorphic variant"
+  | Texp_variant (label, arg) -> (
+      (* See the pattern side for the shape and the hash source. A
+         coercion needs no code at all: the type checker leaves it
+         in exp_extra, this walk ignores extras, and the probe said
+         stock coercion is physical identity, so ignoring it is
+         the semantics rather than a shortcut. The argument
+         evaluates before the block exists, and every evaluation
+         allocates fresh, as stock physical equality demands. *)
+      let h = Int64.of_int (Btype.hash_variant label) in
+      match arg with
+      | None -> imm_reg f h
+      | Some a ->
+          let _ = require_value a.exp_loc "a polymorphic variant argument"
+                    a.exp_env a.exp_type in
+          let v = gen f env a in
+          alloc_block f 0 [ imm_reg f h; v ])
   | Texp_instvar _ | Texp_setinstvar _ -> unsupported loc "instance variable"
   | Texp_extension_constructor _ -> unsupported loc "extension constructor"
 
