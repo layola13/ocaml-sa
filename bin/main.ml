@@ -212,7 +212,11 @@ let vendored_modules =
     ("List", [ "Seq" ]); ("Option", [ "Seq" ]);
     ("Result", [ "Seq" ]); ("Queue", [ "Seq" ]);
     ("Stack", [ "List"; "Seq" ]); ("Bool", []); ("Int", []);
-    ("Char", []) ]
+    ("Char", []); ("Uchar", []);
+    ("Bytes", [ "Seq"; "Int"; "Char"; "Uchar" ]);
+    ("String", [ "Bytes"; "Seq"; "Char"; "Uchar" ]);
+    ("Array", [ "Seq" ]);
+    ("Buffer", [ "Bytes"; "String"; "Seq"; "Uchar" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -224,7 +228,14 @@ let vendored_unit_name m =
   (* ListLabels is include List with labels in stock; the labels
      have already become positions by the time we see the path, so
      the same closures serve both names. *)
-  let m = if m = "ListLabels" then "List" else m in
+  let m =
+    match m with
+    | "ListLabels" -> "List"
+    | "StringLabels" -> "String"
+    | "BytesLabels" -> "Bytes"
+    | "ArrayLabels" -> "Array"
+    | _ -> m
+  in
   if List.mem m !vendored_included then Some m else None
 
 (* ---------- modules: flattened tables and runtime blocks ---------- *)
@@ -1669,6 +1680,9 @@ let stdlib_arity fn =
                 |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
                 |"mod_float"|"ldexp"
                 |"&&"|"||"|"^"|":="|"@")), _ -> Some 2
+        | Some ("input" | "output"), _ -> Some 4
+        | Some "output_string", _ -> Some 2
+        | Some "flush", _ -> Some 1
         | Some _, _ -> Some 1
         (* Bytes.create takes one argument and Array.create two;
            keying arity by name alone sent Bytes.create into the
@@ -1879,6 +1893,9 @@ let rec gen f (env : env) e : string =
                     | "max_float" -> max_float
                     | "min_float" -> min_float
                     | _ -> epsilon_float))
+          | Some "stdin" -> imm_reg f 1L
+          | Some "stdout" -> imm_reg f 2L
+          | Some "stderr" -> imm_reg f 3L
           | Some _ -> stdlib_closure f e
           | None -> (
               match stdlib_module path with
@@ -1902,7 +1919,13 @@ let rec gen f (env : env) e : string =
                   imm_reg f 144115188075855863L
               | Some ("Sys", "big_endian") -> imm_reg f 0L
               | Some (m, c) when vendored_unit_name m <> None -> (
-                  match locn_of (fun t -> t.mr_values) path with
+                  match
+                    (match vendored_unit_name m with
+                     | Some unit ->
+                         Option.bind (List.assoc_opt unit !unit_modules)
+                           (fun t -> List.assoc_opt c t.mr_values)
+                     | None -> None)
+                  with
                   | Some l -> load_locn f env loc l
                   | None ->
                       unsupported loc
@@ -2593,11 +2616,10 @@ and gen_apply f env loc fn args =
    vendored official sources declare with [external ... = "%addint"]
    and friends, and module primitives reached as Stdlib.<Module>.<name>
    that are not part of a vendored unit. The older String/Bytes/Array
-   surface still lives in the match below; it migrates into this
-   table in the section that systematizes those modules, and until
-   then the table is consulted first so new rows never grow the
-   match. This is the sa_plugin_sla lesson applied: the surface is
-   data, the compiler does not branch on module names. *)
+   match migrated here when those modules were vendored, so one
+   mechanism serves every external. This is the sa_plugin_sla lesson
+   applied: the surface is data, the compiler does not branch on
+   module names. *)
 and external_prims : (string * prim_entry) list =
   let one k = { prim_arity = 1; prim_gen = (fun f env loc rs ->
     match rs with [ x ] -> k f env loc x | _ -> assert false) } in
@@ -2621,6 +2643,66 @@ and external_prims : (string * prim_entry) list =
         let r = fresh f in
         emit f "%s = %s %s, %s" r op x y;
         tag_int f (trunc63 f r))
+  in
+
+  let call f fn rs =
+    let r = fresh f in
+    emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
+    r
+  in
+  let checked f msg sentinel r =
+    raise_if f (test_eq f r sentinel) (fun () -> raise_invalid f msg);
+    r
+  in
+  let ary n k = { prim_arity = n; prim_gen = (fun f _ _ rs -> k f rs) } in
+  (* Bounds for the safe accessors. The runtime sentinel shape does
+     not work for a 64-bit load, where every word is a real answer,
+     so the range test happens here, before the access. *)
+  let range f total off n =
+    let bad = call f "ocaml_check_range" [ total; off; string_of_int n ] in
+    raise_if f (test_eq f bad 1L)
+      (fun () -> raise_invalid f "index out of bounds")
+  in
+  let str_len f x = call f "ocaml_str_len" [ x ] in
+  let arr_len f x = call f "ocaml_array_len" [ x ] in
+  let get_byte f safe x i =
+    let i = untag f i in
+    if safe then range f (str_len f x) i 1;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp x i;
+    let v = fresh f in
+    emit f "%s = load %s+0 as u8" v pp;
+    tag_int f v
+  in
+  let set_byte f safe x i c =
+    let i = untag f i in
+    if safe then range f (str_len f x) i 1;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp x i;
+    emit f "store %s+0, %s as u8" pp (untag f c);
+    unit_reg f
+  in
+  let get_ne f safe n x i =
+    let i = untag f i in
+    if safe then range f (str_len f x) i n;
+    call f "ocaml_bytes_get_ne" [ x; i; string_of_int n ]
+  in
+  let set_ne f safe n x i v =
+    let i = untag f i in
+    if safe then range f (str_len f x) i n;
+    emit f "call @ocaml_bytes_set_ne(%s, %s, %s, %d)" x i v n;
+    unit_reg f
+  in
+  let arr_get f safe a i =
+    let i = untag f i in
+    if safe then range f (arr_len f a) i 1;
+    call f "ocaml_array_get_word" [ a; i ]
+  in
+  let arr_set f safe a i v =
+    let i = untag f i in
+    if safe then range f (arr_len f a) i 1;
+    emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
+    unit_reg f
   in
   [ ("%identity", one (fun _ _ _ x -> x));
     ("%ignore", one (fun f _ _ _ -> unit_reg f));
@@ -2716,7 +2798,130 @@ and external_prims : (string * prim_entry) list =
     ("caml_obj_tag", one (fun f _ _ x ->
          let r = fresh f in
          emit f "%s = call @ocaml_obj_tag(%s)" r x;
-         tag_int f r)) ]
+         tag_int f r));
+    (* String, Bytes and Array externals, for the vendored official
+       sources. This table is now the only mechanism for those
+       modules: the older hand-written match in gen_stdlib_module
+       went away in the same section, because the vendored .ml
+       files carry the module semantics (sort shapes, split, trim,
+       Buffer growth) and only the true primitives belong here.
+       Byte copying and comparison underneath map onto sa_std's
+       memmove and memcmp, probed first for overlap in both
+       directions and for the sign of a difference. *)
+    ("%string_length", one (fun f _ _ x -> tag_int f (str_len f x)));
+    ("%bytes_length", one (fun f _ _ x -> tag_int f (str_len f x)));
+    ("%string_safe_get", two (fun f _ _ x i -> get_byte f true x i));
+    ("%bytes_safe_get", two (fun f _ _ x i -> get_byte f true x i));
+    ("%string_unsafe_get", two (fun f _ _ x i -> get_byte f false x i));
+    ("%string_safe_set", ary 3 (fun f -> function
+         | [ x; i; c ] -> set_byte f true x i c | _ -> assert false));
+    ("%bytes_safe_set", ary 3 (fun f -> function
+         | [ x; i; c ] -> set_byte f true x i c | _ -> assert false));
+    ("%string_unsafe_set", ary 3 (fun f -> function
+         | [ x; i; c ] -> set_byte f false x i c | _ -> assert false));
+    ("%bytes_of_string", one (fun _ _ _ x -> x));
+    ("caml_create_string", one (fun f _ _ n ->
+         checked f "Bytes.create" 0L
+           (call f "ocaml_bytes_alloc" [ untag f n ])));
+    ("caml_blit_bytes", ary 5 (fun f -> function
+         | [ src; so; dst; do_; n ] ->
+             emit f "call @ocaml_copy_bytes(%s, %s, %s, %s, %s)" dst
+               (untag f do_) src (untag f so) (untag f n);
+             unit_reg f
+         | _ -> assert false));
+    ("caml_blit_string", ary 5 (fun f -> function
+         | [ src; so; dst; do_; n ] ->
+             emit f "call @ocaml_copy_bytes(%s, %s, %s, %s, %s)" dst
+               (untag f do_) src (untag f so) (untag f n);
+             unit_reg f
+         | _ -> assert false));
+    ("caml_fill_bytes", ary 4 (fun f -> function
+         | [ x; o; n; c ] ->
+             let _ = call f "ocaml_bytes_fill"
+                 [ x; untag f o; untag f n; untag f c ] in
+             unit_reg f
+         | _ -> assert false));
+    ("caml_fill_string", ary 4 (fun f -> function
+         | [ x; o; n; c ] ->
+             let _ = call f "ocaml_bytes_fill"
+                 [ x; untag f o; untag f n; untag f c ] in
+             unit_reg f
+         | _ -> assert false));
+    ("caml_string_equal", two (fun f _ _ x y ->
+         bool_reg f (test_eq f (call f "ocaml_str_compare" [ x; y ]) 0L)));
+    ("caml_bytes_equal", two (fun f _ _ x y ->
+         bool_reg f (test_eq f (call f "ocaml_str_compare" [ x; y ]) 0L)));
+    ("%caml_string_get16", two (fun f _ _ x i -> tag_int f (get_ne f true 2 x i)));
+    ("%caml_bytes_get16", two (fun f _ _ x i -> tag_int f (get_ne f true 2 x i)));
+    ("%caml_bytes_get16u", two (fun f _ _ x i -> tag_int f (get_ne f false 2 x i)));
+    ("%caml_string_get32", two (fun f _ _ x i ->
+         box_sized f 32 (trunc32 f (get_ne f true 4 x i))));
+    ("%caml_bytes_get32", two (fun f _ _ x i ->
+         box_sized f 32 (trunc32 f (get_ne f true 4 x i))));
+    ("%caml_string_get64", two (fun f _ _ x i ->
+         box_sized f 64 (get_ne f true 8 x i)));
+    ("%caml_bytes_get64", two (fun f _ _ x i ->
+         box_sized f 64 (get_ne f true 8 x i)));
+    ("%caml_bytes_set16", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f true 2 x i (untag f v) | _ -> assert false));
+    ("%caml_bytes_set16u", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f false 2 x i (untag f v) | _ -> assert false));
+    ("%caml_bytes_set32", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f true 4 x i (unbox_sized f v) | _ -> assert false));
+    ("%caml_bytes_set32u", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f false 4 x i (unbox_sized f v) | _ -> assert false));
+    ("%caml_bytes_set64", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f true 8 x i (unbox_sized f v) | _ -> assert false));
+    ("%caml_bytes_set64u", ary 3 (fun f -> function
+         | [ x; i; v ] -> set_ne f false 8 x i (unbox_sized f v) | _ -> assert false));
+    ("%bswap16", one (fun f _ _ x ->
+         tag_int f (call f "ocaml_bswap" [ untag f x; "2" ])));
+    ("%bswap_int32", one (fun f _ _ x ->
+         box_sized f 32 (trunc32 f (call f "ocaml_bswap" [ unbox_sized f x; "4" ]))));
+    ("%bswap_int64", one (fun f _ _ x ->
+         box_sized f 64 (call f "ocaml_bswap" [ unbox_sized f x; "8" ])));
+    ("%array_length", one (fun f _ _ x -> tag_int f (arr_len f x)));
+    ("%floatarray_length", one (fun f _ _ x -> tag_int f (arr_len f x)));
+    ("%array_safe_get", two (fun f _ _ a i -> arr_get f true a i));
+    ("%array_unsafe_get", two (fun f _ _ a i -> arr_get f false a i));
+    ("%floatarray_safe_get", two (fun f _ _ a i -> arr_get f true a i));
+    ("%floatarray_unsafe_get", two (fun f _ _ a i -> arr_get f false a i));
+    ("%array_safe_set", ary 3 (fun f -> function
+         | [ a; i; v ] -> arr_set f true a i v | _ -> assert false));
+    ("%array_unsafe_set", ary 3 (fun f -> function
+         | [ a; i; v ] -> arr_set f false a i v | _ -> assert false));
+    ("%floatarray_safe_set", ary 3 (fun f -> function
+         | [ a; i; v ] -> arr_set f true a i v | _ -> assert false));
+    ("%floatarray_unsafe_set", ary 3 (fun f -> function
+         | [ a; i; v ] -> arr_set f false a i v | _ -> assert false));
+    ("caml_make_vect", two (fun f _ _ n v ->
+         checked f "Array.make" 0L
+           (call f "ocaml_array_make" [ untag f n; v; f.bounce ])));
+    ("caml_make_float_vect", one (fun f _ _ n ->
+         checked f "Float.Array.create" 0L
+           (call f "ocaml_array_create_float" [ untag f n; f.bounce ])));
+    ("caml_floatarray_create", one (fun f _ _ n ->
+         checked f "Float.Array.create" 0L
+           (call f "ocaml_array_create_float" [ untag f n; f.bounce ])));
+    ("caml_array_sub", ary 3 (fun f -> function
+         | [ a; o; n ] ->
+             call f "ocaml_array_sub" [ a; untag f o; untag f n; f.bounce ]
+         | _ -> assert false));
+    ("caml_array_append", two (fun f _ _ a b ->
+         call f "ocaml_array_append" [ a; b; f.bounce ]));
+    ("caml_array_concat", one (fun f _ _ l ->
+         call f "ocaml_array_concat" [ l; f.bounce ]));
+    ("caml_array_blit", ary 5 (fun f -> function
+         | [ src; so; dst; do_; n ] ->
+             let _ = call f "ocaml_array_blit"
+                 [ src; untag f so; dst; untag f do_; untag f n ] in
+             unit_reg f
+         | _ -> assert false));
+    ("caml_array_fill", ary 4 (fun f -> function
+         | [ a; o; n; v ] ->
+             let _ = call f "ocaml_array_fill" [ a; untag f o; untag f n; v ] in
+             unit_reg f
+         | _ -> assert false)) ]
 
 and module_prims : ((string * string) * prim_entry) list =
   (* Fun is not vendored: its official source registers a Printexc
@@ -3065,6 +3270,59 @@ and gen_stdlib f env loc name args =
           let n = tag_int f (trunc63 f n) in
           emit f "store %s+0, %s as i64" p n;
           unit_reg f)
+  | ("input" | "output") -> (
+      match args with
+      | [ ic; buf; ofs; n ] ->
+          let rs = gen_right_to_left gen f env [ ic; buf; ofs; n ] in
+          (match rs with
+           | [ h; b; o; len ] ->
+               let o = untag f o and len = untag f len in
+               let total = fresh f in
+               emit f "%s = call @ocaml_str_len(%s)" total b;
+               let bad = fresh f in
+               emit f "%s = call @ocaml_check_range(%s, %s, %s)" bad total o len;
+               raise_if f (test_eq f bad 1L) (fun () -> raise_invalid f name);
+               if name = "input" then begin
+                 let r = fresh f in
+                 emit f "%s = call @ocaml_chan_input(%s, %s, %s, %s)" r
+                   (untag f h) b o len;
+                 tag_int f r
+               end else begin
+                 emit f "call @ocaml_chan_output(%s, %s, %s, %s)"
+                   (untag f h) b o len;
+                 unit_reg f
+               end
+           | _ -> assert false)
+      | _ -> unsupported loc "%s with %d arguments" name (List.length args))
+  | "output_string" -> (
+      match args with
+      | [ oc; str ] ->
+          let rs = gen_right_to_left gen f env [ oc; str ] in
+          (match rs with
+           | [ h; b ] ->
+               let n = fresh f in
+               emit f "%s = call @ocaml_str_len(%s)" n b;
+               emit f "call @ocaml_chan_output(%s, %s, 0, %s)" (untag f h) b n;
+               unit_reg f
+           | _ -> assert false)
+      | _ -> unsupported loc "output_string")
+  | "flush" -> one (fun a -> let _ = gen f env a in unit_reg f)
+  | "string_of_bool" ->
+      one (fun a ->
+          let x = untag f (gen f env a) in
+          let r = fresh f in
+          let lt = fresh_label f "BTRUE" in
+          let le = fresh_label f "BFALSE" in
+          let lj = fresh_label f "JOIN" in
+          emit f "br %s -> %s, %s" x lt le;
+          label f lt;
+          emit f "%s = add %s, 0" r (gen_string_literal f "true");
+          emit f "jmp %s" lj;
+          label f le;
+          emit f "%s = add %s, 0" r (gen_string_literal f "false");
+          emit f "jmp %s" lj;
+          label f lj;
+          r)
   | "print_int" ->
       one (fun a ->
           let x = untag f (gen f env a) in
@@ -3206,10 +3464,11 @@ and gen_stdlib f env loc name args =
 
 
 and gen_stdlib_module f env loc m name args =
-  (* Language-level string/bytes primitives only. Systematic String,
-     Bytes and Char coverage is standard-library work and refuses
-     here by name, so nobody mistakes this for the finished module.
-     Arguments evaluate right to left, as everywhere else. *)
+  (* Module primitives that are neither vendored nor table rows yet:
+     Fun, Float, the sized ints and Lazy. String, Bytes, Array,
+     Buffer and Char left this match entirely; their vendored
+     official sources carry the semantics and the primitive table
+     carries the externals. Arguments evaluate right to left. *)
   let regs () = gen_right_to_left gen f env args in
   (* The Labels modules declare the same primitives in the same
      parameter order with labels attached, which I checked in the
@@ -3230,17 +3489,6 @@ and gen_stdlib_module f env loc m name args =
     emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
     r
   in
-  (* The runtime returns a sentinel on a bounds failure and the
-     call site raises, because only the call site knows which
-     stock 4.14.1 message belongs to this primitive. *)
-  let checked msg sentinel r =
-    raise_if f (test_eq f r sentinel) (fun () -> raise_invalid f msg);
-    r
-  in
-  let checked_status msg r =
-    let _ = checked msg 1L r in
-    unit_reg f
-  in
   let arity n =
     if List.length args <> n then
       unsupported loc "%s.%s applied to %d arguments (partial application needs closures)"
@@ -3252,59 +3500,6 @@ and gen_stdlib_module f env loc m name args =
       entry.prim_gen f env loc (regs ())
   | None -> (
   match (m, name) with
-  | ("String", "length") | ("Bytes", "length") ->
-      arity 1; tag_int f (call "ocaml_str_len" (regs ()))
-  | ("String", "get") | ("Bytes", "get") ->
-      arity 2;
-      (match regs () with
-       | [ s; i ] ->
-           tag_int f (checked "index out of bounds" (-1L)
-                        (call "ocaml_str_get" [ s; untag f i ]))
-       | _ -> assert false)
-  | ("String", "sub") | ("Bytes", ("sub" | "sub_string")) ->
-      arity 3;
-      (match regs () with
-       | [ s; o; n ] ->
-           checked "String.sub / Bytes.sub" 0L
-             (call "ocaml_str_sub" [ s; untag f o; untag f n ])
-       | _ -> assert false)
-  | ("String", "make") | ("Bytes", "make") ->
-      arity 2;
-      (match regs () with
-       | [ n; c ] ->
-           checked "Bytes.create" 0L (call "ocaml_bytes_make" [ untag f n; untag f c ])
-       | _ -> assert false)
-  | ("Bytes", "create") ->
-      arity 1;
-      (match regs () with
-       | [ n ] -> checked "Bytes.create" 0L (call "ocaml_bytes_alloc" [ untag f n ])
-       | _ -> assert false)
-  | ("Bytes", "set") ->
-      arity 3;
-      (match regs () with
-       | [ s; i; c ] ->
-           checked_status "index out of bounds"
-             (call "ocaml_bytes_set" [ s; untag f i; untag f c ])
-       | _ -> assert false)
-  | ("Bytes", ("of_string" | "to_string" | "copy")) | ("String", "copy") ->
-      arity 1; call "ocaml_str_copy" (regs ())
-  | ("Bytes", ("blit" | "blit_string")) ->
-      arity 5;
-      (match regs () with
-       | [ src; so; dst; do_; n ] ->
-           checked_status
-             (if name = "blit" then "Bytes.blit"
-              else "String.blit / Bytes.blit_string")
-             (call "ocaml_blit"
-                [ src; untag f so; dst; untag f do_; untag f n ])
-       | _ -> assert false)
-  | ("Bytes", "fill") ->
-      arity 4;
-      (match regs () with
-       | [ s; o; n; c ] ->
-           checked_status "String.fill / Bytes.fill"
-             (call "ocaml_bytes_fill" [ s; untag f o; untag f n; untag f c ])
-       | _ -> assert false)
   | ("Fun", "id") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
   | ("Fun", "protect") ->
       (* finally:(unit -> unit) -> (unit -> 'a) -> 'a, in the shape
@@ -3358,156 +3553,6 @@ and gen_stdlib_module f env loc m name args =
       unsupported loc
         "Stdlib.Fun.%s (not in the primitive table; Fun is not vendored          because its source needs Printexc)"
         name
-  | ("Char", "code") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
-  | ("Char", "chr") ->
-      arity 1;
-      (match regs () with
-       | [ n ] ->
-           tag_int f (checked "Char.chr" (-1L) (call "ocaml_char_of_int" [ untag f n ]))
-       | _ -> assert false)
-
-  (* Ordinary arrays: tag 0, length in the header wosize, elements
-     from offset 0, all probed with Obj on stock 4.14.1 (a float
-     array is tag 254 and refuses at the type boundary instead).
-     This is the primitive surface the language needs, in the shape
-     of the installed array.ml; systematic Array module coverage
-     (map, iter, sort and friends) is standard-library work. Every
-     Invalid_argument message below was probed per primitive, and
-     arguments evaluate right to left through regs, which the probe
-     confirmed for get, set, make, sub, fill, blit and append. *)
-  | ("Array", "length") ->
-      arity 1; tag_int f (call "ocaml_array_len" (regs ()))
-  | ("Array", "get") ->
-      arity 2;
-      (match regs () with
-       | [ a; i ] ->
-           let i = untag f i in
-           let n = call "ocaml_array_len" [ a ] in
-           let bad = call "ocaml_check_range" [ n; i; "1" ] in
-           raise_if f (test_eq f bad 1L)
-             (fun () -> raise_invalid f "index out of bounds");
-           call "ocaml_array_get_word" [ a; i ]
-       | _ -> assert false)
-  | ("Array", "set") ->
-      arity 3;
-      (match regs () with
-       | [ a; i; v ] ->
-           let i = untag f i in
-           let n = call "ocaml_array_len" [ a ] in
-           let bad = call "ocaml_check_range" [ n; i; "1" ] in
-           raise_if f (test_eq f bad 1L)
-             (fun () -> raise_invalid f "index out of bounds");
-           emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
-           unit_reg f
-       | _ -> assert false)
-  | ("Array", ("make" | "create")) ->
-      arity 2;
-      (match regs () with
-       | [ n; v ] ->
-           checked "Array.make" 0L
-             (call "ocaml_array_make" [ untag f n; v; f.bounce ])
-       | _ -> assert false)
-  | ("Array", "init") ->
-      arity 2;
-      (match regs () with
-       | [ n; fn ] ->
-           (* The installed array.ml shape, because its corners are
-              observable: zero never calls the function and returns
-              the shared empty array, a negative length raises
-              Array.init before any call, and a huge length calls
-              f 0 first and only then fails in Array.make. *)
-           let n = untag f n in
-           let r = fresh f in
-           let lempty = fresh_label f "INITEMPTY" in
-           let lsome = fresh_label f "INITSOME" in
-           let ljoin = fresh_label f "INITJOIN" in
-           emit f "br %s -> %s, %s" (test_eq f n 0L) lempty lsome;
-           label f lempty;
-           emit f "%s = load %s+176 as i64" r f.bounce;
-           emit f "jmp %s" ljoin;
-           label f lsome;
-           let neg = fresh f in
-           emit f "%s = slt %s, 0" neg n;
-           raise_if f neg (fun () -> raise_invalid f "Array.init");
-           let first = apply_regs f fn [ imm_reg f 0L ] in
-           let a =
-             checked "Array.make" 0L
-               (call "ocaml_array_make" [ n; first; f.bounce ])
-           in
-           let i = fresh f in
-           emit f "%s = 1" i;
-           let lcond = fresh_label f "INITCOND" in
-           let lbody = fresh_label f "INITBODY" in
-           let lend = fresh_label f "INITEND" in
-           emit f "jmp %s" lcond;
-           label f lcond;
-           let more = fresh f in
-           emit f "%s = slt %s, %s" more i n;
-           emit f "br %s -> %s, %s" more lbody lend;
-           label f lbody;
-           let v = apply_regs f fn [ tag_int f i ] in
-           emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
-           let next = fresh f in
-           emit f "%s = add %s, 1" next i;
-           emit f "%s = add %s, 0" i next;
-           emit f "jmp %s" lcond;
-           label f lend;
-           emit f "%s = add %s, 0" r a;
-           label f ljoin;
-           r
-       | _ -> assert false)
-  | ("Array", "copy") ->
-      arity 1;
-      (match regs () with
-       | [ a ] -> call "ocaml_array_sub" [ a; "0"; call "ocaml_array_len" [ a ]; f.bounce ]
-       | _ -> assert false)
-  | ("Array", "sub") ->
-      arity 3;
-      (match regs () with
-       | [ a; o; n ] ->
-           checked "Array.sub" 0L
-             (call "ocaml_array_sub_checked" [ a; untag f o; untag f n; f.bounce ])
-       | _ -> assert false)
-  | ("Array", "fill") ->
-      arity 4;
-      (match regs () with
-       | [ a; o; n; v ] ->
-           checked_status "Array.fill"
-             (call "ocaml_array_fill" [ a; untag f o; untag f n; v ])
-       | _ -> assert false)
-  | ("Array", "blit") ->
-      arity 5;
-      (match regs () with
-       | [ src; so; dst; do_; n ] ->
-           checked_status "Array.blit"
-             (call "ocaml_array_blit"
-                [ src; untag f so; dst; untag f do_; untag f n ])
-       | _ -> assert false)
-  | ("Array", "append") ->
-      arity 2;
-      (match regs () with
-       | [ a; b ] -> call "ocaml_array_append" [ a; b; f.bounce ]
-       | _ -> assert false)
-  | ("Array", "concat") ->
-      arity 1;
-      (match regs () with
-       | [ l ] -> call "ocaml_array_concat" [ l; f.bounce ]
-       | _ -> assert false)
-  | ("Array", ("make_matrix" | "create_matrix")) ->
-      arity 3;
-      (match regs () with
-       | [ sx; sy; v ] ->
-           checked "Array.make" 0L
-             (call "ocaml_array_matrix" [ untag f sx; untag f sy; v; f.bounce ])
-       | _ -> assert false)
-  | ("Array", ("create_float" | "make_float")) ->
-      arity 1;
-      (match regs () with
-       | [ n ] ->
-           checked "Float.Array.create" 0L
-             (call "ocaml_array_create_float" [ untag f n; f.bounce ])
-       | _ -> assert false)
-
   (* Float and the sized ints. One shared lowering per family, keyed
      by module, because Int32 differs from Int64 only in the 32-bit
      truncation after each operation and Nativeint is the whole word
@@ -3745,21 +3790,10 @@ and gen_stdlib_module f env loc m name args =
            check_exn f;
            r
        | _ -> assert false)
-  | ("Array", _) ->
-      unsupported loc
-        "Stdlib.Array.%s (the standard library comes after basic syntax; \
-         array primitives in this slice are length, get, set, make, \
-         create, init, copy, sub, fill, blit, append, concat and make_matrix)"
-        name
-  | _ when m <> "String" && m <> "Bytes" && m <> "Char" ->
-      unsupported loc
-        "Stdlib.%s.%s (modules and the standard library come after basic syntax)"
-        m name
   | _ ->
       unsupported loc
-        "Stdlib.%s.%s (the standard library comes after basic syntax; \
-         string and bytes primitives in this slice are length, get, set, \
-         create, make, sub, copy, blit, fill and the of/to conversions)"
+        "Stdlib.%s.%s (not vendored and no row in the primitive table; \
+         later standard-library sections bring it in)"
         m name)
 
 
@@ -4574,6 +4608,10 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
 let runtime = {|
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
 @extern sa_io_write_all(handle: u64, &msg: ptr, len: u64) -> i32
+@extern sa_io_read(handle: u64, &buf: ptr, len: u64, &out: ptr) -> i32
+@extern memmove(&d: ptr, &s: ptr, n: u64) -> i64
+@extern memset(&d: ptr, c: i64, n: u64) -> i64
+@extern memcmp(&a: ptr, &b: ptr, n: u64) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
 @extern sa_math_log(x: f64) -> f64
@@ -4679,7 +4717,10 @@ L_ENTRY:
 @ocaml_bytes_alloc(n: i64) -> i64:
 L_ENTRY:
     neg = slt n, 0
-    br neg -> L_BAD, L_OK
+    br neg -> L_BAD, L_1
+L_1:
+    big = sgt n, 144115188075855863
+    br big -> L_BAD, L_OK
 L_BAD:
     return 0
 L_OK:
@@ -4709,33 +4750,7 @@ L_PAD:
 L_ENTRY:
     d = add dst, doff
     s = add src, soff
-    gt = sgt d, s
-    br gt -> L_BACK, L_FWD0
-L_FWD0:
-    i = 0
-L_FWD:
-    more = slt i, n
-    br more -> L_FB, L_DONE
-L_FB:
-    sp = add s, i
-    v = load sp+0 as u8
-    dp = add d, i
-    store dp+0, v as u8
-    i = add i, 1
-    jmp L_FWD
-L_BACK:
-    i = add n, 0
-L_BCOND:
-    more = sgt i, 0
-    br more -> L_BB, L_DONE
-L_BB:
-    i = sub i, 1
-    sp = add s, i
-    v = load sp+0 as u8
-    dp = add d, i
-    store dp+0, v as u8
-    jmp L_BCOND
-L_DONE:
+    r = call @memmove(&d, &s, n)
     return
 
 @ocaml_str_of_const(src: ptr, n: i64) -> i64:
@@ -4847,17 +4862,8 @@ L_ENTRY:
 L_BAD:
     return 1
 L_OK:
-    i = 0
-L_C:
-    more = slt i, n
-    br more -> L_B, L_E
-L_B:
-    t = add off, i
-    p = add a, t
-    store p+0, c as u8
-    i = add i, 1
-    jmp L_C
-L_E:
+    d = add a, off
+    r = call @memset(&d, c, n)
     return 0
 
 @ocaml_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> i64:
@@ -4887,6 +4893,98 @@ L_BAD:
 L_OK:
     return n
 
+
+// Multi-byte little-endian access for the Bytes/String int16/32/64
+// family (this target is little-endian, so _ne is the plain load and
+// the vendored source byte-swaps for _be itself), plus the swap.
+// Bounds live at the call site, because every word is a real answer
+// here and no sentinel exists.
+@ocaml_bytes_get_ne(s: i64, i: i64, n: i64) -> i64:
+L_ENTRY:
+    v = 0
+    k = add n, 0
+L_C:
+    more = sgt k, 0
+    br more -> L_B, L_E
+L_B:
+    k = sub k, 1
+    sh = mul k, 8
+    t = add i, k
+    p = add s, t
+    b = load p+0 as u8
+    w = shl b, sh
+    v = or v, w
+    jmp L_C
+L_E:
+    return v
+
+@ocaml_bytes_set_ne(s: i64, i: i64, v: i64, n: i64) -> void:
+L_ENTRY:
+    k = 0
+L_C:
+    more = slt k, n
+    br more -> L_B, L_E
+L_B:
+    sh = mul k, 8
+    w = lshr v, sh
+    t = add i, k
+    p = add s, t
+    store p+0, w as u8
+    k = add k, 1
+    jmp L_C
+L_E:
+    return
+
+@ocaml_bswap(v: i64, n: i64) -> i64:
+L_ENTRY:
+    r = 0
+    k = 0
+L_C:
+    more = slt k, n
+    br more -> L_B, L_E
+L_B:
+    sh = mul k, 8
+    w = lshr v, sh
+    b = and w, 255
+    m = sub n, 1
+    m2 = sub m, k
+    sh2 = mul m2, 8
+    w2 = shl b, sh2
+    r = or r, w2
+    k = add k, 1
+    jmp L_C
+L_E:
+    return r
+
+// Channels, minimal shape until the IO section: a channel word is
+// the sa_io handle (1 stdin, 2 stdout, 3 stderr). Writing maps onto
+// sa_io_write_all and is real. Reading maps onto sa_io_read, which a
+// probe showed uses recv and answers an error for pipes and files,
+// so input from a redirected stdin reads as end of file here; bear's
+// sa_fd_read (b9823e2, new backend) is the fix, and the IO section
+// cuts over to it when the backend switches.
+@ocaml_chan_input(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
+L_ENTRY:
+    d = add buf, ofs
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_io_read(h, &d, n, &out)
+    bad = ne st, 0
+    br bad -> L_ZERO, L_OK
+L_ZERO:
+    !out
+    return 0
+L_OK:
+    r = load out+0 as i64
+    !out
+    return r
+
+@ocaml_chan_output(h: i64, buf: i64, ofs: i64, n: i64) -> void:
+L_ENTRY:
+    d = add buf, ofs
+    st = call @sa_io_write_all(h, &d, n)
+    return
+
 @ocaml_print_str(s: i64) -> void:
 L_ENTRY:
     n = call @ocaml_str_len(s)
@@ -4908,23 +5006,12 @@ L_NA:
 L_NB:
     n = add lb, 0
 L_0:
-    i = 0
+    c = call @memcmp(&a, &b, n)
+    nz = ne c, 0
+    br nz -> L_C, L_TAIL
 L_C:
-    more = slt i, n
-    br more -> L_B, L_TAIL
-L_B:
-    pa = add a, i
-    va = load pa+0 as u8
-    pb = add b, i
-    vb = load pb+0 as u8
-    eqb = eq va, vb
-    br eqb -> L_NEXT, L_DIFF
-L_DIFF:
-    lt = slt va, vb
+    lt = slt c, 0
     br lt -> L_LT, L_GT
-L_NEXT:
-    i = add i, 1
-    jmp L_C
 L_TAIL:
     lt2 = slt la, lb
     br lt2 -> L_LT, L_GE
@@ -7619,8 +7706,20 @@ let referenced_vendored structures =
   let note path =
     let m =
       match qualified path with
+      | Some ("Stdlib" :: "StdLabels" :: m :: _) ->
+          Some (m ^ "Labels" |> fun x ->
+            match x with
+            | "ListLabels" -> "List" | "StringLabels" -> "String"
+            | "BytesLabels" -> "Bytes" | "ArrayLabels" -> "Array"
+            | _ -> m)
       | Some ("Stdlib" :: m :: _) ->
-          Some (if m = "ListLabels" then "List" else m)
+          Some
+            (match m with
+             | "ListLabels" -> "List"
+             | "StringLabels" -> "String"
+             | "BytesLabels" -> "Bytes"
+             | "ArrayLabels" -> "Array"
+             | _ -> m)
       | Some ("CamlinternalAtomic" :: _) -> Some "CamlinternalAtomic"
       | _ -> None
     in

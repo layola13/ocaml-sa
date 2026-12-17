@@ -1,1 +1,1 @@
-let () = print_endline (String.uppercase_ascii "abc")
+let () = Printf.printf "%d" 1

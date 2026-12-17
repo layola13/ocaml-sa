@@ -70,11 +70,13 @@ ok   69_seq_option_result (81 bytes, exit 0)
 ok   70_queue_stack (79 bytes, exit 0)
 ok   71_int_char_bool_fun (175 bytes, exit 0)
 ok   72_stdlib_alias (16 bytes, exit 0)
-ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:22: ocaml-sa: unsupported: Stdlib.Bytes.unsafe_get (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
+ok   73_string_bytes (421 bytes, exit 0)
+ok   74_array_buffer (393 bytes, exit 0)
+ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:20: ocaml-sa: unsupported: Stdlib.Random.int (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n12_global_in_func refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml", line 2, characters 11-35: Error: Modules do not match: sig val y : int end is not included in        sig val x : int end 
 ok   n13_hash_collision refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n13_hash_collision.ml", line 5, characters 34-43: Error: Variant tags `Ntntoxtb and `Yakksjos have the same hash value.        Change one of them. 
-ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:35: ocaml-sa: unsupported: Stdlib.Array.map (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
-ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:21: ocaml-sa: unsupported: Stdlib.Array.unsafe_get (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
+ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:24: ocaml-sa: unsupported: Stdlib.Digest.string (not vendored and no row in the primitive table; later standard-library sections bring it in) 
+ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:25: ocaml-sa: unsupported: Stdlib.Marshal.to_string (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n17_float_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n17_float_of_string.ml:1:22: ocaml-sa: unsupported: Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser) 
 ok   n18_int64_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n18_int64_of_string.ml:1:41: ocaml-sa: unsupported: Stdlib.Int64.of_string (the standard library comes after basic syntax; sized-int primitives in this slice are arithmetic, shifts, conversions and compare) 
 ok   n19_recmodule refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n19_recmodule.ml:1:33: ocaml-sa: unsupported: external primitive caml_f (no row in the primitive table; backend or sa_std gaps go to bear, not into a silent stub) 
@@ -83,14 +85,14 @@ ok   n20_first_class refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n
 ok   n21_let_module refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n21_let_module.ml:1:1: ocaml-sa: unsupported: classes 
 ok   n22_external_lib refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n22_external_lib.ml:1:21: ocaml-sa: unsupported: qualified name Unix.getpid (its module is not part of this compilation; external libraries are not linked yet) 
 ok   n23_sig_label_order refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n23_sig_label_order.ml", line 1, characters 51-81: Error: Signature mismatch:        Modules do not match: 
-ok   n24_sys refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n24_sys.ml:1:24: ocaml-sa: unsupported: Stdlib.Sys.getenv (modules and the standard library come after basic syntax) 
+ok   n24_sys refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n24_sys.ml:1:24: ocaml-sa: unsupported: Stdlib.Sys.getenv (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n25_missing_label refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n25_missing_label.ml", line 2, characters 19-30: Warning 5 [ignored-partial-application]: this function application is partial, maybe some arguments are missing. 
 ok   n26_lazy refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n26_lazy.ml", line 3, characters 8-27: Error: Unbound value Lazy.from_exception 
-ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:24: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
+ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:10: ocaml-sa: unsupported: Stdlib.Printf.printf (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n5_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_map.ml:1:12: ocaml-sa: unsupported: module alias to Stdlib.Map.Make (its module is not part of this compilation) 
 ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
 ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
-ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:9: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
+ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:35: ocaml-sa: unsupported: Stdlib.Hashtbl.create (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   u10_deep uncaught (exit 2, stderr: Fatal error: exception Not_found)
 ok   u11_oob uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("index out of bounds"))
 ok   u12_neg_create uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("Bytes.create"))
@@ -120,6 +122,6 @@ ok   project_lazy (67 bytes, exit 0)
 ok   project_variants (36 bytes, exit 0)
 ok   cycle refused by ocamldep
 ok   snapshot (.sa byte-identical)
-ok   sweep: 231/231 cases match stock 4.14.1; coverage 231/231 enumerated .mli values
+ok   sweep: 497/497 cases match stock 4.14.1; coverage 497/497 enumerated .mli values
 
-123 passed; 0 failed
+125 passed; 0 failed

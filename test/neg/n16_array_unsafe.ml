@@ -1,1 +1,1 @@
-let () = print_int (Array.unsafe_get [|1|] 0)
+let () = print_endline (Marshal.to_string 1 [])

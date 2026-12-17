@@ -35,3 +35,12 @@ Modules whose official source leans on the runtime or the system
 (`String`, `Array`, `Hashtbl`, `Printf`, `Sys`, `Unix`, ...) are not
 vendored; they map onto sa_std and the primitive table instead, in
 later sections.
+
+Section 16 added `uchar.ml`, `bytes.ml`, `string.ml`, `array.ml` and
+`buffer.ml` the same way. Their externals live in the compiler's
+primitive table (safe and unsafe byte and array access, the
+int16/32/64 family, `caml_make_vect` and friends, Floatarray), and
+byte copying, filling and comparison underneath map onto sa_std's
+`memmove`, `memset` and `memcmp`, probed for overlap and sign first.
+Buffer keeps the official self-doubling bytes rather than sa_std's
+growvec, which is a fixed reservation that panics past its limit.

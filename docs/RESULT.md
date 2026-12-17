@@ -758,3 +758,58 @@ arena_alloc 还在做（60035），提交号没到，本节全程旧后端
 和 bytes.ml 碰 external 的密度高，适合原语表加 sa_std 字节
 原语（memcpy/memcmp、搜索）映射，顺带把旧 match 迁进表；
 Printf、Hashtbl、IO/Sys 在它后面，IO 那节接 bear 的 fd 出口。
+
+## 第十六小节：标准库阶段二，String/Bytes/Array 系统化加 Buffer（完成）
+
+四个模块全是 vendored 官方 4.14.1 源码，string.ml、bytes.ml、
+array.ml、buffer.ml 连同它们依赖的 uchar.ml 未改一字进了 stdlib/。
+所以 Array.sort 是官方堆排、stable_sort 是官方归并、Buffer 是官方
+自倍增、split_on_char、trim、add_substitute 和 UTF-8/16 编解码全都
+不是我写的形状，是原版自己的。旧的手写 String/Bytes/Array/Char
+match 分支整段删掉了，external 全进原语表，一行一条，现在只有一套
+机制：安全和不安全的字节与数组访问、int16/32/64 的多字节访问加
+字节交换、caml_make_vect、caml_array_sub/append/concat/blit/fill、
+Floatarray 全家、caml_blit/fill/equal。边界检查放在调用点而不是
+运行时哨兵，因为 64 位加载的每个字都是真答案，没有哨兵可用。
+
+sa_std 映射前先探了针，读数记在这里。memmove 重叠两方向都对
+（abcdef 前移得 cdefef、后移得 ababcd），memcmp 符号对但回的是
+字节差而不是 ±1，第一次接进来就把 compare 的 1 变成了 158，旧语料
+当场抓住，现在归一符号。sa_string_index_of 边界也探了（空针回
+from、越界和负 from 回 -1、针长于干草回 -1），但官方 String.index
+是找字符不是找子串，vendored 源码根本用不上它，我没为映射而映射。
+growvec 是固定预留加超限 panic，data_ptr 稳定、len 和 capacity 都对，
+但 Buffer 的大小事先不知道，官方自倍增才是对的后备。字节拷贝、
+填充和比较底下现在走 memmove、memset、memcmp。顺手修了一个旧洞：
+Bytes.create max_int 以前会撞 arena，现在按 Sys.max_string_length
+抛真 Invalid_argument。
+
+Buffer 逼出了 channel 的最小形状，因为 buffer.ml 里有 add_channel
+和 output_buffer。stdin/stdout/stderr 是 sa_io 句柄字，output 走
+sa_io_write_all 是真的，input 走 sa_io_read，而探针证明它用 recv，
+对管道和重定向文件回错误，所以重定向的 stdin 现在读起来像 EOF。
+bear 的 sa_fd_read 已在新后端 b9823e2，IO 那节切后端时接它；这一节
+不假装输入已经通了。另一个后端缺口是单函数 10000 指令上限
+（FnSizeLimitExceeded）：sweep 的 main 一度有 14926 条指令被拒，
+sweep 分块绕开了，但真程序的大 main 会撞同一面墙，单子发了 bear。
+
+验收：sweep 扩到这四个模块加 Array.Floatarray 子模块的全部 .mli
+值，497/497 覆盖、497/497 和原版逐行一致（原来是 231）。create_float
+在原版回未初始化内存、我们回 0.，语料先写后读，这是原版未指定
+行为上的记录偏差。新增语料两个：73 锁异常消息、Labels 和别名面、
+重叠 blit、unsafe 转换的物理共享；74 用 5000 元素验堆排和归并的
+序与稳定性、浮点排序、Buffer 万次增长和 substitute。五个旧拒绝
+负例现在合法，换成 Printf、Hashtbl、Random、Digest、Marshal。
+读数：125 passed、0 failed，原有 123 项没退。快照故意重新生成，
+因为快照程序用 Array，现在会把 vendored Array 和 Seq 一起拉进来，
+3264 行涨到一万五千多行，这正是 vendoring 的真实代价，我没把快照
+程序改小来藏它。代价也体现在门禁时间上，全量约 52 秒。
+
+后端状态没变：bear 的 arena_alloc 提交号开工时还没到（中继最新到
+60085，60035 说在 arena-wt 进行中），本节全程旧后端 16MiB。提交号
+一到就切 ocaml_alloc 一处、新后端重跑全量加 40 万 cons。
+
+下一节建议 Map/Set 加 Hashtbl，或者先 IO/Sys。Map/Set 是官方源码加
+函子，形状已经通了；Hashtbl 要自己实现 caml_hash，因为哈希值可观察；
+IO/Sys 等 arena_alloc 切新后端后接 fd 出口最顺。Printf 仍是最贵的一块，
+我排在这两节之后。

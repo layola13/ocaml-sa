@@ -1,2 +1,2 @@
-let f = String.uppercase_ascii
-let () = print_endline (f "abc")
+let t : (string, int) Hashtbl.t = Hashtbl.create 4
+let () = print_int (Hashtbl.length t)

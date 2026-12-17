@@ -1,1 +1,1 @@
-let () = print_char (Bytes.unsafe_get (Bytes.of_string "a") 0)
+let () = print_int (Random.int 10)
