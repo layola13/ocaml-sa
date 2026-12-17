@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Differential tests: reference is the stock OCaml 4.14.1, never our own
+# Differential tests: reference is the stock OCaml 4.14.1 (the locked
+# blueprint version), never our own
 # compiler's output. Stdout compared byte for byte, exit codes too.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,19 +24,26 @@ done
 # Negative cases: must be refused with a specific diagnostic. The legal
 # controls are the corpus above (fib compiles, literals print, full
 # application works), so a compiler that refuses everything still fails.
+# Two families: our own unsupported diagnostics, and the official
+# OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
-  [n1_variant]="type definition"
-  [n2_closure]="higher-order functions need closures"
-  [n3_dynamic_string]="string value"
-  [n4_partial]="partial"
+  [n1_variant]="unsupported: type definition"
+  [n2_closure]="unsupported: higher-order functions need closures"
+  [n3_dynamic_string]="unsupported: string value"
+  [n4_partial]="partial application needs closures"
   [n5_list]="modules are not in this slice"
+  [n6_type_error]="has type bool but an expression was expected of type"
+  [n7_unbound]="Unbound value nosuch_name"
+  [n8_string_compare]="comparison on string"
+  [n9_tuple]="tuple in the result of pair"
+  [n10_float]="float in parameter x of f"
 )
 for src in "$HERE"/test/neg/*.ml; do
   n="$(basename "$src" .ml)"
   if "$HERE/_build/default/bin/main.exe" "$src" -o "$WORK/$n.sa" 2> "$WORK/$n.diag"; then
     echo "FAIL $n (accepted, should refuse)"; fail=$((fail+1)); failed="$failed $n"
-  elif grep -q "unsupported: .*${WANT[$n]}" "$WORK/$n.diag" && grep -qE "$n\.ml:[0-9]+:[0-9]+:" "$WORK/$n.diag"; then
-    echo "ok   $n refused: $(cat "$WORK/$n.diag")"; pass=$((pass+1))
+  elif grep -qF "${WANT[$n]}" "$WORK/$n.diag" && grep -qE "($n\.ml:[0-9]+:[0-9]+:|File \".*$n\.ml\", line [0-9]+)" "$WORK/$n.diag"; then
+    echo "ok   $n refused: $(head -n 3 "$WORK/$n.diag" | tr '\n' ' ')"; pass=$((pass+1))
   else
     echo "FAIL $n (wrong diagnostic)"; sed 's/^/  /' "$WORK/$n.diag"; fail=$((fail+1)); failed="$failed $n"
   fi

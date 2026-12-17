@@ -16,7 +16,11 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 
 ## 现在支持什么
 
-整数算术和位运算（含 63 位溢出语义）、比较、真短路的 && 和 ||、let 和
-遮蔽、顶层函数、递归与互递归、自尾调用常数栈、if 表达式、顺序执行、
-print_int、字面量的 print_string/print_endline、print_newline。
+蓝图锁定 OCaml 4.14.1 到 SA，官方 4.14.1 是裁判，现在是朝全量推进的
+子集。前端走官方完整类型检查（Typedtree），类型错误保留官方诊断。
+已支持：整数算术和位运算（含 63 位溢出语义）、按类型选路的比较
+（int/bool/char/unit）、真短路的 && 和 ||、let 和遮蔽、顶层函数、
+递归与互递归、自尾调用常数栈、if、标量 match（或模式、字符范围、
+as、守卫、function 多案例）、while、for、本地标量 ref、assert、
+类型缩写和 open、多态标量函数、print_int/print_char、字面量打印。
 子集外的一切响亮报错并指出位置，不静默兜底。

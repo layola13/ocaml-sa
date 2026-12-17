@@ -8,10 +8,18 @@ ok   07_let_shadow (10 bytes, exit 0)
 ok   08_strings (60 bytes, exit 0)
 ok   09_loop_rec (30 bytes, exit 0)
 ok   10_nested_if (12 bytes, exit 0)
-ok   n1_variant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_variant.ml:1:1: ocaml-sa: unsupported: type definition (variants/records are not in this slice)
-ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:17: ocaml-sa: unsupported: calling variable f (higher-order functions need closures)
-ok   n3_dynamic_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_dynamic_string.ml:1:25: ocaml-sa: unsupported: string value (only literal arguments to print_string/print_endline are in this slice; dynamic strings need the heap-value section)
-ok   n4_partial refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n4_partial.ml:2:20: ocaml-sa: unsupported: add applied to 1 arguments but defined with 2 (partial application needs closures)
-ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.ml:1:20: ocaml-sa: unsupported: qualified name List.length (modules are not in this slice)
+ok   11_typed (47 bytes, exit 0)
+ok   12_match (29 bytes, exit 0)
+ok   13_loops_refs (30 bytes, exit 0)
+ok   n10_float refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n10_float.ml:1:7: ocaml-sa: unsupported: float in parameter x of f (floats are not in this slice) 
+ok   n1_variant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_variant.ml:1:1: ocaml-sa: unsupported: type definition (variants/records are not in this slice; abbreviations work) 
+ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:11: ocaml-sa: unsupported: higher-order functions need closures: parameter f of apply has a function type 
+ok   n3_dynamic_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_dynamic_string.ml:1:1: ocaml-sa: unsupported: string value in the result of f (dynamic strings need the heap-value section) 
+ok   n4_partial refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n4_partial.ml:5:20: ocaml-sa: unsupported: add applied to 1 arguments but defined with 2 (partial application needs closures) 
+ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.ml:1:20: ocaml-sa: unsupported: qualified name Stdlib.List.length (modules are not in this slice) 
+ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
+ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
+ok   n8_string_compare refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_compare.ml:1:13: ocaml-sa: unsupported: comparison on string (structural comparison needs the heap-value section) 
+ok   n9_tuple refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n9_tuple.ml:1:1: ocaml-sa: unsupported: tuple in the result of pair (heap values are not in this slice) 
 
-15 passed; 0 failed
+23 passed; 0 failed
