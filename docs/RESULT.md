@@ -274,3 +274,72 @@ Printexc 还没做，那是标准库阶段的事。百万次抛并接住异常�
 爆栈仍是 segfault。下一节是可变状态做全：数组、逃逸 ref 的
 剩余面、while/for 的完整语义，前置的异常现在立住了，数组越界
 能抛真 Invalid_argument；扩堆那节要不要插队，我在中继里问 muse。
+
+## 第八小节：可变状态做全，数组是主体（完成）
+
+开工时我查了中继收件箱并补拉了 history，59787 之后没有任何消息，
+扩堆插队没人裁，所以按原序做数组，不停线。sa_plugin_sla 对照手记
+我也读了，这一节顺手吸收了其中一件：.sa 快照逐字节 diff 进了测试
+门禁（test/snapshot，UPDATE_SNAPSHOTS=1 才允许有意更新）。它抓的是
+重构时的发射漂移，行为对拍抓不到那一档；它不是语义裁判，语义裁判
+永远是原版 4.14.1。手记里计划对象先于发射、标准库表面数据化这两件
+我记在后续清单里，扩堆和 GC 那节借它的 drop 插入点清单做根盘点，
+合成 alloc 没人清理被 Referee 拦那个坑它处理过。单态化、所有权
+drop 插入、fallible panic 码都不借，理由手记里有，我们站在官方
+Typedtree 上，不反过来学它在 emitter 里查 AST。
+
+数组形状是查证后做的。普通数组 tag 0，长度就是块头 wosize，元素
+从偏移 0，Obj 实测。浮点数组是另一回事：tag 254 的 unboxed
+doubles，连多态 get 都得在运行时把两种形状分开。浮点还没落地，
+所以这一节的决定是已知 float array 在类型边界按名字响亮拒绝，
+create_float 和 make_float 同样点名拒绝，不假装 tag 0 的路能盖住
+它。不透明元素仍是堆值，因为浮点字面量和浮点边界先拒绝了，没有
+浮点数组能被造出来混进多态函数。
+
+一个实测才发现的细节值得单独记：原版所有造空数组的路径返回的都是
+同一个物理 [||]。字面量、make 0、copy 空、append 双空、sub 零长、
+concat [] 和 concat 一串空、init 0，全部物理相等。所以共享缓冲里
+加了一个槽位专住这个空数组，蹦床参数头区整体后移一个字。反过来
+append 一边空和 concat 单数组在原版都拷贝，我们也拷贝，语料锁着。
+
+进来的面：字面量和模式（空、精确长度、嵌套、或、守卫落空）、下标
+读写、length、make 和 create、init、copy、sub、fill、blit、append、
+concat、make_matrix 和 create_matrix。形状按本机 array.ml 来，因为
+它的边角可观察：init 0 从不调用函数，负长度在调用前抛 Array.init，
+巨大长度先调用 f 0 再死在 Array.make；make_matrix 零行时负宽度也
+成功，因为行循环根本不跑。越界全是真 Invalid_argument，消息逐条
+原语实测，index out of bounds、Array.make、Array.init、Array.sub、
+Array.fill、Array.blit，巨大长度按 Sys.max_array_length 判。求值
+顺序全右到左并有语料锁：字面量元素、赋值先值后下标后数组、make、
+sub、fill、blit、append、init 的参数都是，失败的赋值也先跑完值那
+边的副作用。Array.map、iter、sort 这一档系统覆盖没提前堆，按名字
+拒绝并有负例，留标准库阶段。
+
+逃逸 ref 和循环的剩余面核过并补了语料：ref 的 contents 字段读写和
+记录模式、ref 进数组和数组进 ref、计数器闭包加 cell 一起逃逸、
+ref 结构比较、for 界只求值一次、每轮闭包捕获各自的循环变量、
+min_int 倒数边、while true 靠异常退、嵌套循环异常穿两层、循环内
+handler 接住再继续。这些以前大多已经对，缺的是语料证明，现在有。
+
+施工里撞到的真问题：arity 按名字判把 Bytes.create（一元）误判成
+Array.create（二元），包装闭包无限递归，编译器在 24_bytes 上挂死。
+arity 现在按模块判，注释记了原因。
+
+读数：73 passed、0 failed，原有 63 项一项没退。新增 6 个语料
+（37 到 42：基础与模式、原语面、求值顺序与全部越界消息、可变状态、
+筛法排序矩阵乘法和十万元素、多态与函数数组）、1 个未捕获数组越界、
+2 个负例加 n9 换成浮点数组拒绝、1 个 .sa 快照。语料和本机 OCaml
+4.14.1 逐字节对拍 stdout 和退出码，未捕获把 stderr 也比了。证据在
+test/last-run.txt。
+
+已知欠账：浮点数组等浮点那节一起做，多态数组操作那时要学会认
+tag 254；合法长度内的大数组仍会撞 16MB arena，扩堆那节解，顺序
+我仍建议插在标准库之前；环值、标签和可选参数、深比较吃栈、没
+Stack_overflow 检测都照旧。后续清单加上手记的两件：调用和聚合
+决定收成计划对象（main.ml 变大之前）、标准库原语表数据化（标准库
+阶段一行一条，异常走真异常不走状态码）。
+
+下一节是浮点和定宽整数：SA 浮点指令先实测，float 在 4.14.1 装箱
+（tag 253）、浮点数组 tag 254、浮点记录也是特殊形状，表示和多态
+操作怎么认这些 tag 是那节的第一个设计决定，打印要对齐原版的
+float 格式化，那大概率是全节最贵的一块。

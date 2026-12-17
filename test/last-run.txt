@@ -34,11 +34,19 @@ ok   33_exn_control (45 bytes, exit 0)
 ok   34_exn_builtin (876 bytes, exit 0)
 ok   35_exn_patterns (41 bytes, exit 0)
 ok   36_exn_order (48 bytes, exit 0)
+ok   37_arrays_basic (89 bytes, exit 0)
+ok   38_array_ops (215 bytes, exit 0)
+ok   39_array_order (537 bytes, exit 0)
+ok   40_mutable (35 bytes, exit 0)
+ok   41_array_algos (39 bytes, exit 0)
+ok   42_array_poly (28 bytes, exit 0)
 ok   n10_float refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n10_float.ml:1:7: ocaml-sa: unsupported: float in parameter x of f (floats are not in this slice) 
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:22: ocaml-sa: unsupported: Stdlib.Bytes.unsafe_get (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
 ok   n12_global_in_func refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml:1:1: ocaml-sa: unsupported: modules (not in this slice) 
 ok   n13_polyvariant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n13_polyvariant.ml:1:9: ocaml-sa: unsupported: polymorphic variant in parameter arg of f 
 ok   n14_fun_protect refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n14_fun_protect.ml:1:17: ocaml-sa: unsupported: labelled or optional argument (not in this slice) 
+ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:35: ocaml-sa: unsupported: Stdlib.Array.map (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
+ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:21: ocaml-sa: unsupported: Stdlib.Array.unsafe_get (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
 ok   n1_cyclic refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_cyclic.ml:1:1: ocaml-sa: unsupported: recursive value xs (cyclic values need backpatching; recursive functions work) 
 ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:7: ocaml-sa: unsupported: labelled or optional parameter (not in this slice) 
 ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:24: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
@@ -47,11 +55,12 @@ ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.m
 ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
 ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
 ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:9: ocaml-sa: unsupported: Stdlib.String.uppercase_ascii (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
-ok   n9_array refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n9_array.ml:1:27: ocaml-sa: unsupported: array (arrays come with the mutable-state section) in a match scrutinee 
+ok   n9_array refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n9_array.ml:1:9: ocaml-sa: unsupported: float array (tag 254 unboxed doubles; floats are not in this slice) in an array literal 
 ok   u10_deep uncaught (exit 2, stderr: Fatal error: exception Not_found)
 ok   u11_oob uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("index out of bounds"))
 ok   u12_neg_create uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("Bytes.create"))
 ok   u13_func_compare uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("compare: functional value"))
+ok   u14_array_oob uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("index out of bounds"))
 ok   u1_user uncaught (exit 2, stderr: Fatal error: exception U1_user.E(42, "hi"))
 ok   u2_const uncaught (exit 2, stderr: Fatal error: exception U2_const.F)
 ok   u3_builtin uncaught (exit 2, stderr: Fatal error: exception Division_by_zero)
@@ -61,5 +70,6 @@ ok   u6_shapes uncaught (exit 2, stderr: Fatal error: exception U6_shapes.E(_, 1
 ok   u7_invalid uncaught (exit 2, stderr: Fatal error: exception Invalid_argument("index out of bounds"))
 ok   u8_failure uncaught (exit 2, stderr: Fatal error: exception Failure("boom"))
 ok   u9_local uncaught (exit 2, stderr: Fatal error: exception L(7))
+ok   snapshot (.sa byte-identical)
 
-63 passed; 0 failed
+73 passed; 0 failed

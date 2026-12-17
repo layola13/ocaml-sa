@@ -54,13 +54,13 @@ let ty_name = function
   | TArrow -> "a function"
   | THeap s | TOther s -> s
 
-let classify env t =
+let rec classify env t =
   let t = Ctype.expand_head env t in
   match Types.get_desc t with
   | Types.Tvar _ -> TOpaque
   | Types.Tarrow _ -> TArrow
   | Types.Ttuple _ -> THeap "tuple"
-  | Types.Tconstr (p, _, _) ->
+  | Types.Tconstr (p, args, _) ->
       if Path.same p Predef.path_int then TInt
       else if Path.same p Predef.path_bool then TBool
       else if Path.same p Predef.path_unit then TUnit
@@ -70,7 +70,19 @@ let classify env t =
       else if Path.same p Predef.path_list then THeap "list"
       else if Path.same p Predef.path_option then THeap "option"
       else if Path.same p Predef.path_array then
-        TOther "array (arrays come with the mutable-state section)"
+        (* Ordinary arrays are tag 0, exactly the block the heap
+           section built. A float array is not: 4.14.1 gives it tag
+           254 (Double_array_tag, caml/mlvalues.h) with unboxed
+           doubles, and even a polymorphic get has to tell the two
+           apart at runtime. Floats have not landed, so a known float
+           array refuses here by name rather than pretending the
+           tag-0 path covers it. An opaque element stays a heap
+           value, because no float array can be built to reach it:
+           every float literal and float boundary refuses first. *)
+        (match args with
+         | [ elt ] when classify env elt = TFloat ->
+             TOther "float array (tag 254 unboxed doubles; floats are not in this slice)"
+         | _ -> THeap "array")
       else if Path.same p Predef.path_bytes then TBytes
       else if Path.same p Predef.path_int32 || Path.same p Predef.path_int64
               || Path.same p Predef.path_nativeint then
@@ -257,6 +269,11 @@ let gen_string_literal f str =
   emit f "%s = call @ocaml_str_of_const(&%s, %d)" r c (String.length str);
   r
 
+let empty_array_reg f =
+  let r = fresh f in
+  emit f "%s = load %s+160 as i64" r f.bounce;
+  r
+
 
 (* ---------- exceptions: the return channel ---------- *)
 
@@ -276,8 +293,10 @@ let gen_string_literal f str =
 
    Buffer layout in words: 0 bounce flag, 1 closure, 2 count,
    3 exception pending, 4 exception value, 5 the identifier counter,
-   6.. builtin exception identifiers, then the trampoline headroom
-   and argument words. *)
+   6..19 builtin exception identifiers, 20 the shared empty array
+   (stock 4.14.1 returns one physical [||] from every empty-making
+   path, probed, so we keep exactly one here), then the trampoline
+   headroom and argument words. *)
 let exn_flag_off = 24
 let exn_val_off = 32
 let exn_counter_off = 40
@@ -592,7 +611,22 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
         bb;
       label f lsucc;
       shared
-  | Tpat_array _ -> unsupported loc "array pattern (arrays come with the mutable-state section)"
+  | Tpat_array pats ->
+      (* An array is a tag-0 block whose length is its wosize, so
+         the pattern is one length test and then ordinary fields.
+         The type guarantees a block here; a known float array
+         never reaches this point. *)
+      let _ = require_value loc "an array pattern" pat.pat_env pat.pat_type in
+      let n = fresh f in
+      emit f "%s = call @ocaml_array_len(%s)" n scrut;
+      jump_if_false (test_eq f n (Int64.of_int (List.length pats)));
+      List.concat
+        (List.mapi
+           (fun i p ->
+             let v = fresh f in
+             emit f "%s = load %s+%d as i64" v scrut (8 * i);
+             gen_pat f env v p ~lfail)
+           pats)
   | Tpat_variant _ -> unsupported loc "polymorphic variant pattern"
   | Tpat_lazy _ -> unsupported loc "lazy pattern"
 
@@ -999,8 +1033,12 @@ let stdlib_arity fn =
                 |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
                 |"&&"|"||"|"^"|":=")), _ -> Some 2
         | Some _, _ -> Some 1
-        | None, Some (_, ("get"|"make")) -> Some 2
-        | None, Some (_, ("sub"|"set")) -> Some 3
+        (* Bytes.create takes one argument and Array.create two;
+           keying arity by name alone sent Bytes.create into the
+           wrapper path and the compiler looped building wrappers. *)
+        | None, Some ("Bytes", "create") -> Some 1
+        | None, Some (_, ("get"|"make"|"create"|"init"|"append")) -> Some 2
+        | None, Some (_, ("sub"|"set"|"make_matrix"|"create_matrix")) -> Some 3
         | None, Some (_, "fill") -> Some 4
         | None, Some (_, ("blit"|"blit_string")) -> Some 5
         | None, Some _ -> Some 1
@@ -1328,7 +1366,18 @@ let rec gen f (env : env) e : string =
           emit f "jmp %s" lj);
       label f lj;
       r
-  | Texp_array _ -> unsupported loc "array literal (arrays come with the mutable-state section)"
+  | Texp_array exprs ->
+      let _ = require_value loc "an array literal" e.exp_env e.exp_type in
+      List.iter
+        (fun a ->
+          let _ = require_value a.exp_loc "an array element" a.exp_env a.exp_type in ())
+        exprs;
+      (* Elements evaluate right to left, probed like every other
+         constructor. The empty literal is the shared [||], because
+         stock says [||] == [||]. *)
+      (match exprs with
+       | [] -> empty_array_reg f
+       | _ -> alloc_block f 0 (gen_right_to_left gen f env exprs))
   | Texp_lazy _ -> unsupported loc "lazy"
   | Texp_object _ -> unsupported loc "object"
   | Texp_new _ -> unsupported loc "new"
@@ -2005,6 +2054,165 @@ and gen_stdlib_module f env loc m name args =
        | [ n ] ->
            tag_int f (checked "Char.chr" (-1L) (call "ocaml_char_of_int" [ untag f n ]))
        | _ -> assert false)
+
+  (* Ordinary arrays: tag 0, length in the header wosize, elements
+     from offset 0, all probed with Obj on stock 4.14.1 (a float
+     array is tag 254 and refuses at the type boundary instead).
+     This is the primitive surface the language needs, in the shape
+     of the installed array.ml; systematic Array module coverage
+     (map, iter, sort and friends) is standard-library work. Every
+     Invalid_argument message below was probed per primitive, and
+     arguments evaluate right to left through regs, which the probe
+     confirmed for get, set, make, sub, fill, blit and append. *)
+  | ("Array", "length") ->
+      arity 1; tag_int f (call "ocaml_array_len" (regs ()))
+  | ("Array", "get") ->
+      arity 2;
+      (match regs () with
+       | [ a; i ] ->
+           let i = untag f i in
+           let n = call "ocaml_array_len" [ a ] in
+           let bad = call "ocaml_check_range" [ n; i; "1" ] in
+           raise_if f (test_eq f bad 1L)
+             (fun () -> raise_invalid f "index out of bounds");
+           let off = fresh f in
+           emit f "%s = mul %s, 8" off i;
+           let ptr = fresh f in
+           emit f "%s = add %s, %s" ptr a off;
+           let v = fresh f in
+           emit f "%s = load %s+0 as i64" v ptr;
+           v
+       | _ -> assert false)
+  | ("Array", "set") ->
+      arity 3;
+      (match regs () with
+       | [ a; i; v ] ->
+           let i = untag f i in
+           let n = call "ocaml_array_len" [ a ] in
+           let bad = call "ocaml_check_range" [ n; i; "1" ] in
+           raise_if f (test_eq f bad 1L)
+             (fun () -> raise_invalid f "index out of bounds");
+           let off = fresh f in
+           emit f "%s = mul %s, 8" off i;
+           let ptr = fresh f in
+           emit f "%s = add %s, %s" ptr a off;
+           emit f "store %s+0, %s as i64" ptr v;
+           unit_reg f
+       | _ -> assert false)
+  | ("Array", ("make" | "create")) ->
+      arity 2;
+      (match regs () with
+       | [ n; v ] ->
+           checked "Array.make" 0L
+             (call "ocaml_array_make" [ untag f n; v; f.bounce ])
+       | _ -> assert false)
+  | ("Array", "init") ->
+      arity 2;
+      (match regs () with
+       | [ n; fn ] ->
+           (* The installed array.ml shape, because its corners are
+              observable: zero never calls the function and returns
+              the shared empty array, a negative length raises
+              Array.init before any call, and a huge length calls
+              f 0 first and only then fails in Array.make. *)
+           let n = untag f n in
+           let r = fresh f in
+           let lempty = fresh_label f "INITEMPTY" in
+           let lsome = fresh_label f "INITSOME" in
+           let ljoin = fresh_label f "INITJOIN" in
+           emit f "br %s -> %s, %s" (test_eq f n 0L) lempty lsome;
+           label f lempty;
+           emit f "%s = load %s+160 as i64" r f.bounce;
+           emit f "jmp %s" ljoin;
+           label f lsome;
+           let neg = fresh f in
+           emit f "%s = slt %s, 0" neg n;
+           raise_if f neg (fun () -> raise_invalid f "Array.init");
+           let first = apply_regs f fn [ imm_reg f 0L ] in
+           let a =
+             checked "Array.make" 0L
+               (call "ocaml_array_make" [ n; first; f.bounce ])
+           in
+           let i = fresh f in
+           emit f "%s = 1" i;
+           let lcond = fresh_label f "INITCOND" in
+           let lbody = fresh_label f "INITBODY" in
+           let lend = fresh_label f "INITEND" in
+           emit f "jmp %s" lcond;
+           label f lcond;
+           let more = fresh f in
+           emit f "%s = slt %s, %s" more i n;
+           emit f "br %s -> %s, %s" more lbody lend;
+           label f lbody;
+           let v = apply_regs f fn [ tag_int f i ] in
+           let off = fresh f in
+           emit f "%s = mul %s, 8" off i;
+           let ptr = fresh f in
+           emit f "%s = add %s, %s" ptr a off;
+           emit f "store %s+0, %s as i64" ptr v;
+           let next = fresh f in
+           emit f "%s = add %s, 1" next i;
+           emit f "%s = add %s, 0" i next;
+           emit f "jmp %s" lcond;
+           label f lend;
+           emit f "%s = add %s, 0" r a;
+           label f ljoin;
+           r
+       | _ -> assert false)
+  | ("Array", "copy") ->
+      arity 1;
+      (match regs () with
+       | [ a ] -> call "ocaml_array_sub" [ a; "0"; call "ocaml_array_len" [ a ]; f.bounce ]
+       | _ -> assert false)
+  | ("Array", "sub") ->
+      arity 3;
+      (match regs () with
+       | [ a; o; n ] ->
+           checked "Array.sub" 0L
+             (call "ocaml_array_sub_checked" [ a; untag f o; untag f n; f.bounce ])
+       | _ -> assert false)
+  | ("Array", "fill") ->
+      arity 4;
+      (match regs () with
+       | [ a; o; n; v ] ->
+           checked_status "Array.fill"
+             (call "ocaml_array_fill" [ a; untag f o; untag f n; v ])
+       | _ -> assert false)
+  | ("Array", "blit") ->
+      arity 5;
+      (match regs () with
+       | [ src; so; dst; do_; n ] ->
+           checked_status "Array.blit"
+             (call "ocaml_array_blit"
+                [ src; untag f so; dst; untag f do_; untag f n ])
+       | _ -> assert false)
+  | ("Array", "append") ->
+      arity 2;
+      (match regs () with
+       | [ a; b ] -> call "ocaml_array_append" [ a; b; f.bounce ]
+       | _ -> assert false)
+  | ("Array", "concat") ->
+      arity 1;
+      (match regs () with
+       | [ l ] -> call "ocaml_array_concat" [ l; f.bounce ]
+       | _ -> assert false)
+  | ("Array", ("make_matrix" | "create_matrix")) ->
+      arity 3;
+      (match regs () with
+       | [ sx; sy; v ] ->
+           checked "Array.make" 0L
+             (call "ocaml_array_matrix" [ untag f sx; untag f sy; v; f.bounce ])
+       | _ -> assert false)
+  | ("Array", ("create_float" | "make_float")) ->
+      unsupported loc
+        "Stdlib.Array.%s (float arrays are tag 254 unboxed doubles; floats are not in this slice)"
+        name
+  | ("Array", _) ->
+      unsupported loc
+        "Stdlib.Array.%s (the standard library comes after basic syntax; \
+         array primitives in this slice are length, get, set, make, \
+         create, init, copy, sub, fill, blit, append, concat and make_matrix)"
+        name
   | _ when m <> "String" && m <> "Bytes" && m <> "Char" ->
       unsupported loc
         "Stdlib.%s.%s (modules and the standard library come after basic syntax)"
@@ -2036,7 +2244,7 @@ and gen_stdlib_module f env loc m name args =
    because the arguments left over have to survive the call that
    consumes the first part, bounces and all. *)
 
-let bounce_args_offset = 8 * 1044
+let bounce_args_offset = 8 * 1045
 
 let rec gen_tail f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
@@ -2523,6 +2731,244 @@ L_EQ:
     return 0
 
 
+// Ordinary arrays, the real 4.14.1 shape probed with Obj: tag 0,
+// the length is the header wosize, elements sit from offset 0. A
+// float array is tag 254 with unboxed doubles and never reaches
+// here, because the frontend refuses a known float array by name
+// and no float can be built to smuggle one in through a polymorphic
+// function. Every path that makes an empty array returns the one
+// shared [||] in the buffer at +160, because stock says all of
+// those results are physically equal. Bounds failures return a
+// sentinel and the call site raises, as with strings.
+@ocaml_array_len(a: i64) -> i64:
+L_ENTRY:
+    hdr = load a-8 as i64
+    n = lshr hdr, 10
+    return n
+
+// Sys.max_array_length on 64-bit 4.14.1 is 18014398509481983,
+// probed; beyond it stock Array.make raises Invalid_argument, and
+// the sentinel here lets the call site say exactly that. Lengths
+// inside the limit can still exhaust the 16MB arena, which is the
+// known heap debt, not an array semantics choice.
+@ocaml_array_make(n: i64, v: i64, bounce: i64) -> i64:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_BAD, L_1
+L_1:
+    big = sgt n, 18014398509481983
+    br big -> L_BAD, L_2
+L_2:
+    zero = eq n, 0
+    br zero -> L_EMPTY, L_OK
+L_BAD:
+    return 0
+L_EMPTY:
+    e = load bounce+160 as i64
+    return e
+L_OK:
+    a = call @ocaml_alloc(n, 0)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    p = add a, off
+    store p+0, v as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return a
+
+// Word copy that survives overlap in both directions, the way
+// caml_array_blit behaves when source and destination are one array.
+@ocaml_array_copy_words(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> void:
+L_ENTRY:
+    db = mul doff, 8
+    d = add dst, db
+    sb = mul soff, 8
+    s = add src, sb
+    gt = sgt d, s
+    br gt -> L_BACK, L_FWD0
+L_FWD0:
+    i = 0
+L_FWD:
+    more = slt i, n
+    br more -> L_FB, L_DONE
+L_FB:
+    off = mul i, 8
+    sp = add s, off
+    v = load sp+0 as i64
+    dp = add d, off
+    store dp+0, v as i64
+    i = add i, 1
+    jmp L_FWD
+L_BACK:
+    i = add n, 0
+L_BCOND:
+    more = sgt i, 0
+    br more -> L_BB, L_DONE
+L_BB:
+    i = sub i, 1
+    off = mul i, 8
+    sp = add s, off
+    v = load sp+0 as i64
+    dp = add d, off
+    store dp+0, v as i64
+    jmp L_BCOND
+L_DONE:
+    return
+
+@ocaml_array_sub(a: i64, off: i64, n: i64, bounce: i64) -> i64:
+L_ENTRY:
+    zero = eq n, 0
+    br zero -> L_EMPTY, L_OK
+L_EMPTY:
+    e = load bounce+160 as i64
+    return e
+L_OK:
+    r = call @ocaml_alloc(n, 0)
+    call @ocaml_array_copy_words(r, 0, a, off, n)
+    return r
+
+@ocaml_array_sub_checked(a: i64, off: i64, n: i64, bounce: i64) -> i64:
+L_ENTRY:
+    total = call @ocaml_array_len(a)
+    bad = call @ocaml_check_range(total, off, n)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 0
+L_OK:
+    r = call @ocaml_array_sub(a, off, n, bounce)
+    return r
+
+@ocaml_array_fill(a: i64, off: i64, n: i64, v: i64) -> i64:
+L_ENTRY:
+    total = call @ocaml_array_len(a)
+    bad = call @ocaml_check_range(total, off, n)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 1
+L_OK:
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    t = add off, i
+    bo = mul t, 8
+    p = add a, bo
+    store p+0, v as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return 0
+
+@ocaml_array_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> i64:
+L_ENTRY:
+    ts = call @ocaml_array_len(src)
+    bad = call @ocaml_check_range(ts, soff, n)
+    br bad -> L_BAD, L_1
+L_1:
+    td = call @ocaml_array_len(dst)
+    bad2 = call @ocaml_check_range(td, doff, n)
+    br bad2 -> L_BAD, L_OK
+L_BAD:
+    return 1
+L_OK:
+    call @ocaml_array_copy_words(dst, doff, src, soff, n)
+    return 0
+
+// Stock append copies even when one side is empty, so a plain
+// allocate-and-copy is already exact, with the shared empty array
+// for the both-empty case.
+@ocaml_array_append(a: i64, b: i64, bounce: i64) -> i64:
+L_ENTRY:
+    la = call @ocaml_array_len(a)
+    lb = call @ocaml_array_len(b)
+    n = add la, lb
+    zero = eq n, 0
+    br zero -> L_EMPTY, L_OK
+L_EMPTY:
+    e = load bounce+160 as i64
+    return e
+L_OK:
+    r = call @ocaml_alloc(n, 0)
+    call @ocaml_array_copy_words(r, 0, a, 0, la)
+    call @ocaml_array_copy_words(r, la, b, 0, lb)
+    return r
+
+// Concat walks the list twice: once for the total, once to copy.
+// The empty list and a list of empties both give the shared [||],
+// and a single array still gets copied, all probed.
+@ocaml_array_concat(l0: i64, bounce: i64) -> i64:
+L_ENTRY:
+    total = 0
+    l = add l0, 0
+L_COUNT:
+    imm = and l, 1
+    br imm -> L_MADE, L_ONE
+L_ONE:
+    a = load l+0 as i64
+    n = call @ocaml_array_len(a)
+    total = add total, n
+    l = load l+8 as i64
+    jmp L_COUNT
+L_MADE:
+    zero = eq total, 0
+    br zero -> L_EMPTY, L_OK
+L_EMPTY:
+    e = load bounce+160 as i64
+    return e
+L_OK:
+    r = call @ocaml_alloc(total, 0)
+    pos = 0
+    l = add l0, 0
+L_COPY:
+    imm2 = and l, 1
+    br imm2 -> L_DONE, L_STEP
+L_STEP:
+    a2 = load l+0 as i64
+    n2 = call @ocaml_array_len(a2)
+    call @ocaml_array_copy_words(r, pos, a2, 0, n2)
+    pos = add pos, n2
+    l = load l+8 as i64
+    jmp L_COPY
+L_DONE:
+    return r
+
+// The installed array.ml shape: rows are created one by one, so
+// they never share, zero rows succeed even with a negative width
+// because the row loop never runs, and a bad dimension that does
+// run fails as Array.make.
+@ocaml_array_matrix(sx: i64, sy: i64, v: i64, bounce: i64) -> i64:
+L_ENTRY:
+    e = load bounce+160 as i64
+    res = call @ocaml_array_make(sx, e, bounce)
+    bad = eq res, 0
+    br bad -> L_BAD, L_ROWS
+L_BAD:
+    return 0
+L_ROWS:
+    i = 0
+L_C:
+    more = slt i, sx
+    br more -> L_B, L_E
+L_B:
+    row = call @ocaml_array_make(sy, v, bounce)
+    badrow = eq row, 0
+    br badrow -> L_BAD, L_STORE
+L_STORE:
+    off = mul i, 8
+    p = add res, off
+    store p+0, row as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return res
+
+
 // Closures are tag-247 blocks: code, closinfo, a block of arguments
 // supplied so far, then captures. SA names a function as a value
 // only through a @const vtable, so this loads the code pointer out.
@@ -2539,10 +2985,12 @@ L_ENTRY:
 // state so prepending can never overwrite a pending exception.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2068, 0)
+    p = call @ocaml_alloc(2069, 0)
     store p+0, 0 as i64
     store p+24, 0 as i64
     store p+40, 2 as i64
+    e = call @ocaml_alloc(0, 0)
+    store p+160, e as i64
     return p
 
 @ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
@@ -2653,7 +3101,7 @@ L_BOUNCE:
     store bounce+0, 0 as i64
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
-    args = add bounce, 8352
+    args = add bounce, 8360
     head = 1024
     jmp L_LOOP
 L_RET:

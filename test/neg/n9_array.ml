@@ -1,1 +1,2 @@
-let () = print_int (match [|1;2|] with _ -> 0)
+let a = [|1.0; 2.0|]
+let () = print_int (Array.length a)

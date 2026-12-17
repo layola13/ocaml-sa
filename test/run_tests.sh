@@ -35,7 +35,9 @@ declare -A WANT=(
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
-  [n9_array]="array (arrays come with the mutable-state section)"
+  [n9_array]="float array (tag 254 unboxed doubles; floats are not in this slice)"
+  [n15_array_map]="Stdlib.Array.map (the standard library comes after basic syntax"
+  [n16_array_unsafe]="Stdlib.Array.unsafe_get (the standard library comes after basic syntax"
   [n11_unsafe]="Stdlib.Bytes.unsafe_get"
   [n12_global_in_func]="modules (not in this slice)"
   [n13_polyvariant]="polymorphic variant"
@@ -77,6 +79,22 @@ for src in "$HERE"/test/uncaught/*.ml; do
     fail=$((fail+1)); failed="$failed $n"
   fi
 done
+# .sa snapshot diff, borrowed from the sa_plugin_sla equivalence gate.
+# The differential corpus catches behaviour; this catches emission
+# drift during a refactor that behaviour alone would let through.
+# It is a regression snapshot of our own output, never a semantic
+# oracle. Update it deliberately with UPDATE_SNAPSHOTS=1 when a
+# section changes the runtime or the lowering on purpose, and say
+# so in RESULT.
+"$HERE/_build/default/bin/main.exe" "$HERE/test/snapshot/prog.ml" -o "$WORK/snapshot.sa" 2> "$WORK/snapshot.diag"
+if [ "${UPDATE_SNAPSHOTS:-0}" = 1 ]; then cp "$WORK/snapshot.sa" "$HERE/test/snapshot/prog.sa.expected"; fi
+if cmp -s "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa"; then
+  echo "ok   snapshot (.sa byte-identical)"; pass=$((pass+1))
+else
+  echo "FAIL snapshot (.sa drift; rerun with UPDATE_SNAPSHOTS=1 if deliberate)"
+  diff "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa" | head -n 40 | sed 's/^/  /'
+  fail=$((fail+1)); failed="$failed snapshot"
+fi
 echo
 echo "$pass passed; $fail failed${failed:+; failed:$failed}"
 [ "$fail" = 0 ]
