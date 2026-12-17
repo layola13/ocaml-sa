@@ -83,3 +83,8 @@ panic，不是 OCaml 的真异常；互递归尾调用还涨栈。
 把精确释放、arena、运行时 GC 三个候选加约束送 muse 裁了，中继消息
 59753，我的倾向是 arena 起步、分配走统一运行时入口、布局从第一天
 按 4.14.1 块头，GC 以后换入不动前端。
+
+本节提交 e52a5cd4a35839ea4e418f9264b5dfd8939ecb14 已用 GitHub fine
+token 的 Git Data API 推送到 layola13/ocaml-sa 的 main，ls-remote
+回读远端头与本地一致。本行所在的收尾提交随后同法推送并核头，
+最终头以远端为准。
