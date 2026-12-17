@@ -40,6 +40,7 @@ declare -A WANT=(
   [n12_global_in_func]="modules (not in this slice)"
   [n13_polyvariant]="polymorphic variant"
   [n10_float]="float in parameter x of f"
+  [n14_fun_protect]="labelled or optional argument (not in this slice)"
 )
 for src in "$HERE"/test/neg/*.ml; do
   n="$(basename "$src" .ml)"
@@ -51,21 +52,29 @@ for src in "$HERE"/test/neg/*.ml; do
     echo "FAIL $n (wrong diagnostic)"; sed 's/^/  /' "$WORK/$n.diag"; fail=$((fail+1)); failed="$failed $n"
   fi
 done
-# Known deviations, locked rather than hidden. Bounds failures and
-# functional-value comparison panic
-# (exit 133) until the exception section; stock raises
-# Invalid_argument and exits 2 uncaught. This check passes only while
-# the deviation is exactly that shape, so real exceptions will make
-# it fail loudly and force the update.
-for src in "$HERE"/test/deviation/*.ml; do
-  n="dev_$(basename "$src" .ml)"
-  ocaml "$src" > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"; ref_code=$?
-  "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1
+# Uncaught exceptions. The referee here is ocamlc, not script mode,
+# because stock prints a different shape in each: a compiled program
+# says Fatal error: exception ..., and ours is a compiled program.
+# Stdout, stderr and the exit code all compare byte for byte, which
+# covers the exception name, the argument shapes and the file, line
+# and column inside Match_failure and Assert_failure. The three old
+# deviation locks live here now, promoted to real comparisons.
+for src in "$HERE"/test/uncaught/*.ml; do
+  n="$(basename "$src" .ml)"
+  cp "$src" "$WORK/$n.ml"
+  ocamlc -w -8 -o "$WORK/$n.refbin" "$WORK/$n.ml" > "$WORK/$n.refbuild.log" 2>&1
+  timeout 10 "$WORK/$n.refbin" > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"; ref_code=$?
+  if ! "$HERE/compile.sh" "$WORK/$n.ml" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
+    echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
+  fi
   timeout 10 "$WORK/$n" > "$WORK/$n.out" 2> "$WORK/$n.err"; code=$?
-  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$ref_code" = 2 ] && [ "$code" = 133 ] && grep -q Invalid_argument "$WORK/$n.ref.err"; then
-    echo "ok   $n deviation locked (stock Invalid_argument exit 2, ours panic exit 133, same stdout)"; pass=$((pass+1))
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && cmp -s "$WORK/$n.ref.err" "$WORK/$n.err" && [ "$code" = "$ref_code" ]; then
+    echo "ok   $n uncaught (exit $code, stderr: $(cat "$WORK/$n.err"))"; pass=$((pass+1))
   else
-    echo "FAIL $n (deviation changed: ref=$ref_code got=$code)"; fail=$((fail+1)); failed="$failed $n"
+    echo "FAIL $n (exit ref=$ref_code got=$code)"
+    diff "$WORK/$n.ref" "$WORK/$n.out" | sed 's/^/  stdout /'
+    diff "$WORK/$n.ref.err" "$WORK/$n.err" | sed 's/^/  stderr /'
+    fail=$((fail+1)); failed="$failed $n"
   fi
 done
 echo

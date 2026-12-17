@@ -76,8 +76,7 @@ let classify env t =
               || Path.same p Predef.path_nativeint then
         TOther "sized int (floats and sized ints are not in this slice)"
       else if Path.same p Predef.path_lazy_t then TOther "lazy"
-      else if Path.same p Predef.path_exn then
-        TOther "exception (exceptions are not in this slice)"
+      else if Path.same p Predef.path_exn then THeap "exn"
       else THeap (Path.name p)
   | Types.Tobject _ -> TOther "object"
   | Types.Tvariant _ -> TOther "polymorphic variant"
@@ -106,9 +105,12 @@ let require_value loc what env t =
 (* ---------- emitter state ---------- *)
 
 type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
-              bounce : string; mutable max_args : int }
+              bounce : string; mutable max_args : int;
+              mutable handler : string option }
 
-let new_func bounce = { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0 }
+let new_func bounce =
+  { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
+    handler = None }
 
 let fresh f =
   f.tmp <- f.tmp + 1;
@@ -255,6 +257,147 @@ let gen_string_literal f str =
   emit f "%s = call @ocaml_str_of_const(&%s, %d)" r c (String.length str);
   r
 
+
+(* ---------- exceptions: the return channel ---------- *)
+
+(* SA has no non-local jump. Labels and jumps stay inside a function,
+   call_indirect is an ordinary call, and panic or a trap simply
+   exits, which I checked in the ocaml-sci backend before choosing.
+   Unwinding would mean hand-written native escape code that the
+   Referee cannot verify, so exceptions travel on a return channel
+   instead: the pending flag and the exception value live in the same
+   buffer main already allocates for bounces, and every call that can
+   raise checks the flag on the way back. A local handler takes the
+   jump; without one the function returns a dummy with the flag still
+   set, and the trampoline looks at the flag before it goes around
+   again. Tail calls keep stock semantics through this, because a
+   call inside a try body is not a tail call in OCaml either. The
+   handler has to stay alive, and gen_tail treats it that way.
+
+   Buffer layout in words: 0 bounce flag, 1 closure, 2 count,
+   3 exception pending, 4 exception value, 5 the identifier counter,
+   6.. builtin exception identifiers, then the trampoline headroom
+   and argument words. *)
+let exn_flag_off = 24
+let exn_val_off = 32
+let exn_counter_off = 40
+let builtin_base_off = 48
+
+(* Name as the constructor is known in paths, the name stored in the
+   identifier, and the stock 4.14.1 unique number, all probed from
+   the installed toolchain rather than remembered. *)
+let builtins =
+  [ ("Match_failure", "Match_failure", -8);
+    ("Assert_failure", "Assert_failure", -11);
+    ("Invalid_argument", "Invalid_argument", -4);
+    ("Failure", "Failure", -3);
+    ("Not_found", "Not_found", -7);
+    ("Out_of_memory", "Out_of_memory", -1);
+    ("Stack_overflow", "Stack_overflow", -9);
+    ("Sys_error", "Sys_error", -2);
+    ("End_of_file", "End_of_file", -5);
+    ("Division_by_zero", "Division_by_zero", -6);
+    ("Sys_blocked_io", "Sys_blocked_io", -10);
+    ("Undefined_recursive_module", "Undefined_recursive_module", -12);
+    ("Exit", "Stdlib.Exit", 0);
+    ("Sys.Break", "Stdlib.Sys.Break", 1) ]
+
+let builtin_slot name =
+  let rec go i = function
+    | [] -> None
+    | (n, _, _) :: _ when n = name -> Some (builtin_base_off + (8 * i))
+    | _ :: rest -> go (i + 1) rest
+  in
+  go 0 builtins
+
+let builtin_id f name =
+  match builtin_slot name with
+  | Some off ->
+      let r = fresh f in
+      emit f "%s = load %s+%d as i64" r f.bounce off;
+      r
+  | None -> failwith ("unknown builtin exception " ^ name)
+
+(* Leave the current expression for the nearest handler, or for the
+   caller with the flag still set. A fresh label follows, because SA
+   wants a label after every terminator and generation continues. *)
+let leave_for_handler f =
+  (match f.handler with
+   | Some l -> emit f "jmp %s" l
+   | None -> emit f "return 1");
+  label f (fresh_label f "DEAD")
+
+let raise_value f v =
+  emit f "store %s+%d, %s as i64" f.bounce exn_val_off v;
+  emit f "store %s+%d, 1 as i64" f.bounce exn_flag_off;
+  leave_for_handler f
+
+(* After any call that can raise. *)
+let check_exn f =
+  let flag = fresh f in
+  emit f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
+  let lraise = fresh_label f "EXN" in
+  let lok = fresh_label f "EXNOK" in
+  emit f "br %s -> %s, %s" flag lraise lok;
+  label f lraise;
+  (match f.handler with
+   | Some l -> emit f "jmp %s" l
+   | None -> emit f "return 1");
+  label f lok
+
+
+let raise_if f t make =
+  let lraise = fresh_label f "RAISE" in
+  let lok = fresh_label f "RAISEOK" in
+  emit f "br %s -> %s, %s" t lraise lok;
+  label f lraise;
+  make ();
+  label f lok
+
+(* An exception identifier is the real 4.14.1 block, probed with Obj:
+   tag 248, field 0 the name string, field 1 a unique integer. A
+   constant exception is the identifier itself, and one with arguments
+   is a tag-0 block whose field 0 is the identifier. The counter in
+   the buffer is what makes a local [let exception] fresh at every
+   evaluation, structurally as well as physically. *)
+let make_exn_id f name unique =
+  let nm = gen_string_literal f name in
+  let u =
+    match unique with
+    | Some n -> imm_reg f (Int64.of_int n)
+    | None ->
+        let c = fresh f in
+        emit f "%s = load %s+%d as i64" c f.bounce exn_counter_off;
+        let n = fresh f in
+        emit f "%s = add %s, 1" n c;
+        emit f "store %s+%d, %s as i64" f.bounce exn_counter_off n;
+        tag_int f c
+  in
+  alloc_block f 248 [ nm; u ]
+
+let make_exn f id args =
+  match args with
+  | [] -> id
+  | _ -> alloc_block f 0 (id :: args)
+
+let raise_builtin f name args = raise_value f (make_exn f (builtin_id f name) args)
+
+let raise_invalid f msg =
+  raise_builtin f "Invalid_argument" [ gen_string_literal f msg ]
+
+(* Match_failure and Assert_failure carry (file, line, column), with
+   the file exactly as it was named on the command line and a
+   zero-based column, all probed against stock 4.14.1. *)
+let raise_loc_exn f name loc =
+  let pos = loc.Location.loc_start in
+  let file = gen_string_literal f pos.Lexing.pos_fname in
+  let tup =
+    alloc_block f 0
+      [ file; imm_reg f (Int64.of_int pos.Lexing.pos_lnum);
+        imm_reg f (Int64.of_int (pos.Lexing.pos_cnum - pos.Lexing.pos_bol)) ]
+  in
+  raise_builtin f name [ tup ]
+
 let unit_pat pat =
   match pat.pat_desc with
   | Tpat_construct (_, cstr, [], _) -> cstr.Types.cstr_name = "()"
@@ -280,7 +423,34 @@ let test_eq f r n =
    Nested patterns recurse, or-patterns backtrack into their second
    side, and both sides of an or copy their bindings into shared
    registers so the case body sees one environment either way. *)
-let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
+
+(* Where an exception identifier comes from at a use site. A local or
+   top-level declaration bound it in the environment like any other
+   value, which is also how closures capture it; the builtins live
+   in the shared buffer, because every function already receives
+   that pointer and SA has no mutable globals to put them in. *)
+let exn_id_of_path f env loc path =
+  match path with
+  | Path.Pident id -> (
+      match lookup env id with
+      | Some (Reg r) -> r
+      | None ->
+          unsupported loc "exception %s whose declaration is not in scope here"
+            (Ident.name id))
+  | _ -> (
+      let name =
+        match qualified path with
+        | Some [ "Stdlib"; n ] -> Some n
+        | Some [ "Stdlib"; "Sys"; "Break" ] -> Some "Sys.Break"
+        | _ -> None
+      in
+      match name with
+      | Some n when builtin_slot n <> None -> builtin_id f n
+      | _ ->
+          unsupported loc "exception %s (modules are not in this slice)"
+            (Path.name path))
+
+let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
   let loc = pat.pat_loc in
   let jump_if_false t =
     let lok = fresh_label f "POK" in
@@ -292,7 +462,7 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
   | Tpat_var (id, _) ->
       let _ = require_value loc "a pattern variable" pat.pat_env pat.pat_type in
       [ (id, scrut) ]
-  | Tpat_alias (p, id, _) -> (id, scrut) :: gen_pat f scrut p ~lfail
+  | Tpat_alias (p, id, _) -> (id, scrut) :: gen_pat f env scrut p ~lfail
   | Tpat_constant (Const_int n) ->
       jump_if_false (test_eq f scrut (val_long (Int64.of_int n)));
       []
@@ -314,12 +484,49 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
           []
       | Types.Cstr_unboxed -> (
           match args with
-          | [ p ] -> gen_pat f scrut p ~lfail
+          | [ p ] -> gen_pat f env scrut p ~lfail
           | _ -> unsupported loc "unboxed constructor %s with %d arguments"
                    cstr.Types.cstr_name (List.length args))
-      | Types.Cstr_extension _ ->
-          unsupported loc "extension constructor %s (exceptions are not in this slice)"
-            cstr.Types.cstr_name
+      | Types.Cstr_extension (path, constant) ->
+          let id = exn_id_of_path f env loc path in
+          if constant then begin
+            (* A constant exception is its identifier, so identity
+               is the whole test. *)
+            let t = fresh f in
+            emit f "%s = eq %s, %s" t scrut id;
+            jump_if_false t;
+            []
+          end else begin
+            let imm = fresh f in
+            emit f "%s = and %s, 1" imm scrut;
+            jump_if_false (test_eq f imm 0L);
+            let hdr = fresh f in
+            emit f "%s = load %s-8 as i64" hdr scrut;
+            let t = fresh f in
+            emit f "%s = and %s, 255" t hdr;
+            jump_if_false (test_eq f t 0L);
+            let got = fresh f in
+            emit f "%s = load %s+0 as i64" got scrut;
+            let same = fresh f in
+            emit f "%s = eq %s, %s" same got id;
+            jump_if_false same;
+            if cstr.Types.cstr_inlined <> None then
+              (* An inlined record under an exception: the record
+                 fields follow the identifier in the same block, and
+                 the record pattern knows the offset through the
+                 label positions plus one. *)
+              List.concat_map
+                (fun p -> gen_pat_record_offset f env scrut 1 p ~lfail)
+                args
+            else
+              List.concat
+                (List.mapi
+                   (fun i p ->
+                     let v = fresh f in
+                     emit f "%s = load %s+%d as i64" v scrut (8 * (i + 1));
+                     gen_pat f env v p ~lfail)
+                   args)
+          end
       | Types.Cstr_block tag ->
           let imm = fresh f in
           emit f "%s = and %s, 1" imm scrut;
@@ -332,14 +539,14 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
           if cstr.Types.cstr_inlined <> None then
             (* An inlined record lives directly in the constructor
                block, so its record pattern reads the scrutinee. *)
-            List.concat_map (fun p -> gen_pat f scrut p ~lfail) args
+            List.concat_map (fun p -> gen_pat f env scrut p ~lfail) args
           else
             List.concat
               (List.mapi
                  (fun i p ->
                    let v = fresh f in
                    emit f "%s = load %s+%d as i64" v scrut (8 * i);
-                   gen_pat f v p ~lfail)
+                   gen_pat f env v p ~lfail)
                  args))
   | Tpat_tuple pats ->
       List.concat
@@ -347,12 +554,12 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
            (fun i p ->
              let v = fresh f in
              emit f "%s = load %s+%d as i64" v scrut (8 * i);
-             gen_pat f v p ~lfail)
+             gen_pat f env v p ~lfail)
            pats)
   | Tpat_record (fields, _) -> (
       match fields with
       | (_, { Types.lbl_repres = Types.Record_unboxed _; _ }, p) :: _ ->
-          gen_pat f scrut p ~lfail
+          gen_pat f env scrut p ~lfail
       | _ ->
           List.concat_map
             (fun (_, lbl, p) ->
@@ -362,12 +569,12 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
                | _ -> ());
               let v = fresh f in
               emit f "%s = load %s+%d as i64" v scrut (8 * lbl.Types.lbl_pos);
-              gen_pat f v p ~lfail)
+              gen_pat f env v p ~lfail)
             fields)
   | Tpat_or (a, b, _) ->
       let lb = fresh_label f "OR" in
       let lsucc = fresh_label f "ORSUCC" in
-      let ba = gen_pat f scrut a ~lfail:lb in
+      let ba = gen_pat f env scrut a ~lfail:lb in
       let shared = List.map (fun (id, _) -> (id, fresh f)) ba in
       List.iter
         (fun (id, r) ->
@@ -376,7 +583,7 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
         ba;
       emit f "jmp %s" lsucc;
       label f lb;
-      let bb = gen_pat f scrut b ~lfail in
+      let bb = gen_pat f env scrut b ~lfail in
       List.iter
         (fun (id, r) ->
           match List.find_opt (fun (i, _) -> Ident.same i id) shared with
@@ -388,6 +595,23 @@ let rec gen_pat f scrut pat ~lfail : (Ident.t * string) list =
   | Tpat_array _ -> unsupported loc "array pattern (arrays come with the mutable-state section)"
   | Tpat_variant _ -> unsupported loc "polymorphic variant pattern"
   | Tpat_lazy _ -> unsupported loc "lazy pattern"
+
+
+(* The record pattern under an exception constructor, with its
+   fields shifted by the identifier word in front of them. *)
+and gen_pat_record_offset f env scrut off pat ~lfail =
+  match pat.pat_desc with
+  | Tpat_record (fields, _) ->
+      List.concat_map
+        (fun (_, lbl, p) ->
+          let v = fresh f in
+          emit f "%s = load %s+%d as i64" v scrut
+            (8 * (off + lbl.Types.lbl_pos));
+          gen_pat f env v p ~lfail)
+        fields
+  | Tpat_alias (p, id, _) ->
+      (id, scrut) :: gen_pat_record_offset f env scrut off p ~lfail
+  | _ -> gen_pat f env scrut pat ~lfail
 
 let bind_pat f env bs =
   List.fold_left
@@ -405,7 +629,7 @@ type param = { p_id : Ident.t option; p_name : string; p_loc : Location.t;
 (* The body of a top-level function is either a plain expression or a
    match on the last parameter, which is what [function] with several
    cases means after type checking. *)
-type body = Expr of expression | Match_param of Ident.t * computation case list
+type body = Expr of expression | Match_param of Ident.t * Location.t * computation case list
 
 let rec collect_params acc e =
   match e.exp_desc with
@@ -437,7 +661,7 @@ let rec collect_params acc e =
           let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc; p_pat = None } in
           ( acc @ [ p ],
             Match_param
-              ( param,
+              ( param, e.exp_loc,
                 List.map
                   (fun c -> { c with c_lhs = as_computation_pattern c.c_lhs })
                   cases ) ))
@@ -486,8 +710,24 @@ let rec value_pat (p : computation general_pattern) : pattern =
   | Tpat_value v -> (v :> pattern)
   | Tpat_or (a, b, row) ->
       { p with pat_desc = Tpat_or (value_pat a, value_pat b, row) }
-  | _ ->
-      unsupported p.pat_loc "exception pattern (exceptions are not in this slice)"
+  | _ -> unsupported p.pat_loc "exception pattern in a value position"
+
+(* A match case can carry a value side, an exception side, or both
+   joined by an or-pattern. Splitting it here keeps one case compiler
+   for match, try and function cases alike. *)
+let rec split_pat (p : computation general_pattern) : pattern option * pattern option =
+  match p.pat_desc with
+  | Tpat_value v -> (Some (v :> pattern), None)
+  | Tpat_exception v -> (None, Some (v :> pattern))
+  | Tpat_or (a, b, row) ->
+      let va, ea = split_pat a and vb, eb = split_pat b in
+      let join x y =
+        match (x, y) with
+        | Some x, Some y -> Some { p with pat_desc = Tpat_or (x, y, row) }
+        | Some _, None -> x
+        | None, _ -> y
+      in
+      (join va vb, join ea eb)
 
 let rec pat_ids pat =
   match pat.pat_desc with
@@ -500,6 +740,26 @@ let rec pat_ids pat =
   | Tpat_or (a, b, _) -> pat_ids a @ pat_ids b
   | Tpat_variant (_, Some p, _) -> pat_ids p
   | Tpat_lazy p -> pat_ids p
+  | _ -> []
+
+
+(* Exception identifiers a pattern mentions. They are ordinary
+   captures, because a declaration bound the identifier like a value. *)
+let rec pat_exn_ids pat =
+  match pat.pat_desc with
+  | Tpat_construct (_, cstr, ps, _) ->
+      (match cstr.Types.cstr_tag with
+       | Types.Cstr_extension (Path.Pident id, _) -> [ id ]
+       | _ -> [])
+      @ List.concat_map pat_exn_ids ps
+  | Tpat_alias (p, _, _) -> pat_exn_ids p
+  | Tpat_tuple ps -> List.concat_map pat_exn_ids ps
+  | Tpat_record (fields, _) ->
+      List.concat_map (fun (_, _, p) -> pat_exn_ids p) fields
+  | Tpat_array ps -> List.concat_map pat_exn_ids ps
+  | Tpat_or (a, b, _) -> pat_exn_ids a @ pat_exn_ids b
+  | Tpat_variant (_, Some p, _) -> pat_exn_ids p
+  | Tpat_lazy p -> pat_exn_ids p
   | _ -> []
 
 (* Free variables of an expression, in first-mention order. Only
@@ -519,7 +779,12 @@ let free_vars e =
         if not (bound_in bound id) then add id
     | Texp_ident _ | Texp_constant _ | Texp_unreachable -> ()
     | Texp_let (Nonrecursive, bindings, body) ->
-        List.iter (fun vb -> go bound vb.vb_expr) bindings;
+        List.iter
+          (fun vb ->
+            List.iter (fun id -> if not (bound_in bound id) then add id)
+              (pat_exn_ids vb.vb_pat);
+            go bound vb.vb_expr)
+          bindings;
         let bound =
           List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
         in
@@ -533,6 +798,8 @@ let free_vars e =
     | Texp_function { param; cases; _ } ->
         List.iter
           (fun c ->
+            List.iter (fun id -> if not (bound_in bound id) then add id)
+              (pat_exn_ids c.c_lhs);
             let bound = param :: (pat_ids c.c_lhs @ bound) in
             Option.iter (go bound) c.c_guard;
             go bound c.c_rhs)
@@ -544,15 +811,34 @@ let free_vars e =
         go bound scrut;
         List.iter
           (fun c ->
-            let bound = pat_ids (value_pat c.c_lhs) @ bound in
+            let v, x = split_pat c.c_lhs in
+            let pats = List.filter_map Fun.id [ v; x ] in
+            List.iter
+              (fun pat ->
+                List.iter (fun id -> if not (bound_in bound id) then add id)
+                  (pat_exn_ids pat))
+              pats;
+            let bound = List.concat_map pat_ids pats @ bound in
             Option.iter (go bound) c.c_guard;
             go bound c.c_rhs)
           cases
     | Texp_try (e, cases) ->
         go bound e;
-        List.iter (fun c -> go bound c.c_rhs) cases
+        List.iter
+          (fun c ->
+            List.iter (fun id -> if not (bound_in bound id) then add id)
+              (pat_exn_ids c.c_lhs);
+            let bound = pat_ids c.c_lhs @ bound in
+            Option.iter (go bound) c.c_guard;
+            go bound c.c_rhs)
+          cases
     | Texp_tuple es | Texp_array es -> List.iter (go bound) es
-    | Texp_construct (_, _, es) -> List.iter (go bound) es
+    | Texp_construct (_, cstr, es) ->
+        (match cstr.Types.cstr_tag with
+         | Types.Cstr_extension (Path.Pident id, _) ->
+             if not (bound_in bound id) then add id
+         | _ -> ());
+        List.iter (go bound) es
     | Texp_variant (_, e) -> Option.iter (go bound) e
     | Texp_record { fields; extended_expression; _ } ->
         Array.iter
@@ -570,7 +856,12 @@ let free_vars e =
         go bound lo; go bound hi; go (id :: bound) body
     | Texp_assert e | Texp_lazy e | Texp_open (_, e) -> go bound e
     | Texp_letmodule (_, _, _, _, e) -> go bound e
-    | Texp_letexception (_, e) -> go bound e
+    | Texp_letexception (ec, e) ->
+        (match ec.ext_kind with
+         | Text_rebind (Path.Pident id, _) ->
+             if not (bound_in bound id) then add id
+         | _ -> ());
+        go (ec.ext_id :: bound) e
     | _ -> ()
   in
   go [] e;
@@ -587,7 +878,7 @@ let free_of_function params body =
   let all =
     match body with
     | Expr e -> free_vars e
-    | Match_param (_, cases) ->
+    | Match_param (_, _, cases) ->
         List.concat_map
           (fun c ->
             let ids = pat_ids (value_pat c.c_lhs) in
@@ -759,6 +1050,19 @@ let stdlib_closure f fn =
 
 (* ---------- code generation ---------- *)
 
+
+let case_tuple c = (c.c_lhs, c.c_guard, c.c_rhs)
+
+let split_cases cases =
+  let values = ref [] and exns = ref [] in
+  List.iter
+    (fun c ->
+      let v, x = split_pat c.c_lhs in
+      Option.iter (fun pat -> values := !values @ [ (pat, c.c_guard, c.c_rhs) ]) v;
+      Option.iter (fun pat -> exns := !exns @ [ (pat, c.c_guard, c.c_rhs) ]) x)
+    cases;
+  (!values, !exns)
+
 let rec gen f (env : env) e : string =
   let loc = e.exp_loc in
   match e.exp_desc with
@@ -774,9 +1078,35 @@ let rec gen f (env : env) e : string =
           match args with
           | [ a ] -> gen f env a
           | _ -> unsupported loc "unboxed constructor %s" cstr.Types.cstr_name)
-      | Types.Cstr_extension _ ->
-          unsupported loc "extension constructor %s (exceptions are not in this slice)"
-            cstr.Types.cstr_name
+      | Types.Cstr_extension (path, constant) ->
+          let id = exn_id_of_path f env loc path in
+          if constant then id
+          else if cstr.Types.cstr_inlined <> None then
+            (* An inlined record under an exception: the fields sit
+               in the exception block itself, after the identifier. *)
+            (match args with
+             | [ { exp_desc = Texp_record { fields; _ }; _ } ] ->
+                 let overrides =
+                   List.fold_left
+                     (fun acc (lbl, def) ->
+                       match def with
+                       | Overridden (_, e) -> (lbl.Types.lbl_pos, gen f env e) :: acc
+                       | Kept _ -> acc)
+                     [] (List.rev (Array.to_list fields))
+                 in
+                 alloc_block f 0
+                   (id
+                    :: List.map
+                         (fun (lbl, _) -> List.assoc lbl.Types.lbl_pos overrides)
+                         (Array.to_list fields))
+             | _ -> unsupported loc "inlined record exception %s" cstr.Types.cstr_name)
+          else begin
+            List.iter
+              (fun a ->
+                let _ = require_value a.exp_loc "an exception field" a.exp_env a.exp_type in ())
+              args;
+            alloc_block f 0 (id :: gen_right_to_left gen f env args)
+          end
       | Types.Cstr_block tag ->
           if cstr.Types.cstr_inlined <> None then
             (* The one argument is a record expression carrying the
@@ -835,14 +1165,28 @@ let rec gen f (env : env) e : string =
       let _ =
         require_value scrut.exp_loc "a match scrutinee" scrut.exp_env scrut.exp_type
       in
-      let s = gen f env scrut in
+      let values, exns = split_cases cases in
       let r = fresh f in
       let lj = fresh_label f "MJOIN" in
-      gen_cases f env s cases
-        ~branch:(fun env e ->
-          let v = gen f env e in
-          emit f "%s = add %s, 0" r v;
-          emit f "jmp %s" lj);
+      let branch env e =
+        let v = gen f env e in
+        emit f "%s = add %s, 0" r v;
+        emit f "jmp %s" lj
+      in
+      (match exns with
+       | [] ->
+           let s = gen f env scrut in
+           gen_cases f env s values ~branch
+             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" loc)
+       | _ ->
+           let lh = fresh_label f "MHANDLER" in
+           let saved = f.handler in
+           f.handler <- Some lh;
+           let s = gen f env scrut in
+           f.handler <- saved;
+           gen_cases f env s values ~branch
+             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" loc);
+           emit_handler f env lh exns ~branch);
       label f lj;
       r
   | Texp_sequence (a, b) ->
@@ -898,7 +1242,7 @@ let rec gen f (env : env) e : string =
       let lp = fresh_label f "AFAIL" in
       emit f "br %s -> %s, %s" c lo lp;
       label f lp;
-      emit f "panic(3)";
+      raise_loc_exn f "Assert_failure" loc;
       label f lo;
       unit_reg f
   | Texp_open (_, e) -> gen f env e
@@ -915,7 +1259,7 @@ let rec gen f (env : env) e : string =
       | Types.Record_float ->
           unsupported loc "float record (floats are not in this slice)"
       | Types.Record_extension _ ->
-          unsupported loc "extension record (exceptions are not in this slice)"
+          unsupported loc "extension record outside its constructor"
       | Types.Record_unboxed _ -> (
           match Array.to_list fields with
           | [ (_, Overridden (_, e)) ] -> gen f env e
@@ -967,7 +1311,23 @@ let rec gen f (env : env) e : string =
       let p = gen f env r in
       emit f "store %s+%d, %s as i64" p (8 * lbl.Types.lbl_pos) v;
       unit_reg f
-  | Texp_try _ -> unsupported loc "try/with (exceptions are not in this slice)"
+  | Texp_try (body, cases) ->
+      let r = fresh f in
+      let lj = fresh_label f "TJOIN" in
+      let lh = fresh_label f "HANDLER" in
+      let saved = f.handler in
+      f.handler <- Some lh;
+      let v = gen f env body in
+      f.handler <- saved;
+      emit f "%s = add %s, 0" r v;
+      emit f "jmp %s" lj;
+      emit_handler f env lh (List.map case_tuple cases)
+        ~branch:(fun env e ->
+          let v = gen f env e in
+          emit f "%s = add %s, 0" r v;
+          emit f "jmp %s" lj);
+      label f lj;
+      r
   | Texp_array _ -> unsupported loc "array literal (arrays come with the mutable-state section)"
   | Texp_lazy _ -> unsupported loc "lazy"
   | Texp_object _ -> unsupported loc "object"
@@ -975,7 +1335,8 @@ let rec gen f (env : env) e : string =
   | Texp_send _ -> unsupported loc "method call"
   | Texp_override _ -> unsupported loc "object override"
   | Texp_letmodule _ -> unsupported loc "let module (modules are not in this slice)"
-  | Texp_letexception _ -> unsupported loc "let exception"
+  | Texp_letexception (ec, body) ->
+      gen f (gen_exception_decl f env ec) body
   | Texp_pack _ -> unsupported loc "first-class module"
   | Texp_letop _ -> unsupported loc "let operator"
   | Texp_unreachable -> unsupported loc "unreachable"
@@ -983,28 +1344,56 @@ let rec gen f (env : env) e : string =
   | Texp_instvar _ | Texp_setinstvar _ -> unsupported loc "instance variable"
   | Texp_extension_constructor _ -> unsupported loc "extension constructor"
 
-and gen_cases f env scrut cases ~branch =
+and gen_cases f env scrut cases ~branch ~fallthrough =
   match cases with
-  | [] ->
-      (* Guards can make an exhaustive match fall through. OCaml
-         raises Match_failure; until exceptions land we stop loudly
-         with panic, and RESULT records the difference. *)
-      emit f "panic(4)"
-  | case :: rest ->
-      let pat = value_pat case.c_lhs in
+  | [] -> fallthrough ()
+  | (pat, guard, rhs) :: rest ->
       let lnext = fresh_label f "NEXT" in
-      let bs = gen_pat f scrut pat ~lfail:lnext in
+      let bs = gen_pat f env scrut pat ~lfail:lnext in
       let env' = bind_pat f env bs in
-      (match case.c_guard with
-       | None -> branch env' case.c_rhs
+      (match guard with
+       | None -> branch env' rhs
        | Some g ->
            let c = untag f (gen f env' g) in
            let lbody = fresh_label f "GUARD" in
            emit f "br %s -> %s, %s" c lbody lnext;
            label f lbody;
-           branch env' case.c_rhs);
+           branch env' rhs);
       label f lnext;
-      gen_cases f env scrut rest ~branch
+      gen_cases f env scrut rest ~branch ~fallthrough
+
+(* The handler half of a try, or of a match with exception cases.
+   The pending flag clears before any case runs, so a guard or a body
+   that raises travels to the outer handler, and falling off the end
+   re-raises the original exception value untouched. *)
+and emit_handler f env lhandler cases ~branch =
+  label f lhandler;
+  emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
+  let exn = fresh f in
+  emit f "%s = load %s+%d as i64" exn f.bounce exn_val_off;
+  gen_cases f env exn cases ~branch
+    ~fallthrough:(fun () -> raise_value f exn)
+
+
+(* A declaration binds the identifier like any other value. A fresh
+   block at every evaluation is the whole semantics of a local
+   exception: two evaluations of the same [let exception] must not
+   catch each other, and the runtime counter keeps even structural
+   comparison honest. A rebind aliases the original identifier, so
+   raising one name and catching the other works. Top-level names
+   carry the module, as stock prints them; the caller decides the
+   display name through the global below. *)
+and gen_exception_decl ?display f env ec =
+  let r =
+    match ec.ext_kind with
+    | Text_rebind (path, _) -> exn_id_of_path f env ec.ext_loc path
+    | Text_decl _ ->
+        let name = Option.value display ~default:ec.ext_name.txt in
+        make_exn_id f name None
+  in
+  let v = rename (Ident.name ec.ext_id) in
+  emit f "%s = add %s, 0" v r;
+  (ec.ext_id, Reg v) :: env
 
 and gen_binding f rhs_env acc vb =
   let pat = vb.vb_pat in
@@ -1035,11 +1424,11 @@ and gen_binding f rhs_env acc vb =
       let s = gen f rhs_env vb.vb_expr in
       let lp = fresh_label f "LETFAIL" in
       let lo = fresh_label f "LETOK" in
-      let bs = gen_pat f s pat ~lfail:lp in
+      let bs = gen_pat f rhs_env s pat ~lfail:lp in
       let acc = bind_pat f acc bs in
       emit f "jmp %s" lo;
       label f lp;
-      emit f "panic(4)";
+      raise_loc_exn f "Match_failure" pat.pat_loc;
       label f lo;
       acc
 
@@ -1160,6 +1549,7 @@ and apply_regs f clos regs =
   let r = fresh f in
   emit f "%s = call @ocaml_apply(%s, v_argbuf, %d, %s)" r clos
     (List.length regs) f.bounce;
+  check_exn f;
   r
 
 and is_exact_stdlib fn nargs =
@@ -1216,6 +1606,10 @@ and gen_stdlib f env loc name args =
   let runtime_cmp x y =
     let r = fresh f in
     emit f "%s = call @ocaml_compare(%s, %s)" r x y;
+    (* 2 is the runtime saying it met a closure; the message is
+       stock 4.14.1's, probed. *)
+    raise_if f (test_eq f r 2L)
+      (fun () -> raise_invalid f "compare: functional value");
     r
   in
   let compare_op op =
@@ -1251,7 +1645,7 @@ and gen_stdlib f env loc name args =
     let lo = fresh_label f "DIVOK" in
     emit f "br %s -> %s, %s" z lp lo;
     label f lp;
-    emit f "panic(2)";
+    raise_builtin f "Division_by_zero" [];
     label f lo;
     let r = fresh f in
     emit f "%s = %s %s, %s" r op x y;
@@ -1503,7 +1897,23 @@ and gen_stdlib f env loc name args =
           let x = untag f (gen f env a) in
           let r = fresh f in
           emit f "%s = call @ocaml_char_of_int(%s)" r x;
+          raise_if f (test_eq f r (-1L)) (fun () -> raise_invalid f "char_of_int");
           tag_int f r)
+  | "raise" | "raise_notrace" ->
+      one (fun a ->
+          let v = gen f env a in
+          raise_value f v;
+          unit_reg f)
+  | "failwith" ->
+      one (fun a ->
+          let v = gen f env a in
+          raise_builtin f "Failure" [ v ];
+          unit_reg f)
+  | "invalid_arg" ->
+      one (fun a ->
+          let v = gen f env a in
+          raise_builtin f "Invalid_argument" [ v ];
+          unit_reg f)
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
 
 
@@ -1518,6 +1928,17 @@ and gen_stdlib_module f env loc m name args =
     emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
     r
   in
+  (* The runtime returns a sentinel on a bounds failure and the
+     call site raises, because only the call site knows which
+     stock 4.14.1 message belongs to this primitive. *)
+  let checked msg sentinel r =
+    raise_if f (test_eq f r sentinel) (fun () -> raise_invalid f msg);
+    r
+  in
+  let checked_status msg r =
+    let _ = checked msg 1L r in
+    unit_reg f
+  in
   let arity n =
     if List.length args <> n then
       unsupported loc "%s.%s applied to %d arguments (partial application needs closures)"
@@ -1529,27 +1950,34 @@ and gen_stdlib_module f env loc m name args =
   | ("String", "get") | ("Bytes", "get") ->
       arity 2;
       (match regs () with
-       | [ s; i ] -> tag_int f (call "ocaml_str_get" [ s; untag f i ])
+       | [ s; i ] ->
+           tag_int f (checked "index out of bounds" (-1L)
+                        (call "ocaml_str_get" [ s; untag f i ]))
        | _ -> assert false)
   | ("String", "sub") | ("Bytes", "sub") ->
       arity 3;
       (match regs () with
-       | [ s; o; n ] -> call "ocaml_str_sub" [ s; untag f o; untag f n ]
+       | [ s; o; n ] ->
+           checked "String.sub / Bytes.sub" 0L
+             (call "ocaml_str_sub" [ s; untag f o; untag f n ])
        | _ -> assert false)
   | ("String", "make") | ("Bytes", "make") ->
       arity 2;
       (match regs () with
-       | [ n; c ] -> call "ocaml_bytes_make" [ untag f n; untag f c ]
+       | [ n; c ] ->
+           checked "Bytes.create" 0L (call "ocaml_bytes_make" [ untag f n; untag f c ])
        | _ -> assert false)
   | ("Bytes", "create") ->
       arity 1;
-      (match regs () with [ n ] -> call "ocaml_bytes_alloc" [ untag f n ] | _ -> assert false)
+      (match regs () with
+       | [ n ] -> checked "Bytes.create" 0L (call "ocaml_bytes_alloc" [ untag f n ])
+       | _ -> assert false)
   | ("Bytes", "set") ->
       arity 3;
       (match regs () with
        | [ s; i; c ] ->
-           emit f "call @ocaml_bytes_set(%s, %s, %s)" s (untag f i) (untag f c);
-           unit_reg f
+           checked_status "index out of bounds"
+             (call "ocaml_bytes_set" [ s; untag f i; untag f c ])
        | _ -> assert false)
   | ("Bytes", ("of_string" | "to_string" | "copy")) | ("String", "copy") ->
       arity 1; call "ocaml_str_copy" (regs ())
@@ -1557,23 +1985,25 @@ and gen_stdlib_module f env loc m name args =
       arity 5;
       (match regs () with
        | [ src; so; dst; do_; n ] ->
-           emit f "call @ocaml_blit(%s, %s, %s, %s, %s)" src (untag f so) dst
-             (untag f do_) (untag f n);
-           unit_reg f
+           checked_status
+             (if name = "blit" then "Bytes.blit"
+              else "String.blit / Bytes.blit_string")
+             (call "ocaml_blit"
+                [ src; untag f so; dst; untag f do_; untag f n ])
        | _ -> assert false)
   | ("Bytes", "fill") ->
       arity 4;
       (match regs () with
        | [ s; o; n; c ] ->
-           emit f "call @ocaml_bytes_fill(%s, %s, %s, %s)" s (untag f o)
-             (untag f n) (untag f c);
-           unit_reg f
+           checked_status "String.fill / Bytes.fill"
+             (call "ocaml_bytes_fill" [ s; untag f o; untag f n; untag f c ])
        | _ -> assert false)
   | ("Char", "code") -> arity 1; (match regs () with [ x ] -> x | _ -> assert false)
   | ("Char", "chr") ->
       arity 1;
       (match regs () with
-       | [ n ] -> tag_int f (call "ocaml_char_of_int" [ untag f n ])
+       | [ n ] ->
+           tag_int f (checked "Char.chr" (-1L) (call "ocaml_char_of_int" [ untag f n ]))
        | _ -> assert false)
   | _ when m <> "String" && m <> "Bytes" && m <> "Char" ->
       unsupported loc
@@ -1606,7 +2036,7 @@ and gen_stdlib_module f env loc m name args =
    because the arguments left over have to survive the call that
    consumes the first part, bounces and all. *)
 
-let bounce_args_offset = 8 * 1027
+let bounce_args_offset = 8 * 1044
 
 let rec gen_tail f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
@@ -1625,8 +2055,37 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       let _ =
         require_value scrut.exp_loc "a match scrutinee" scrut.exp_env scrut.exp_type
       in
-      let s = gen f env scrut in
-      gen_cases f env s cases ~branch:(fun env e -> gen_tail f env self e)
+      let values, exns = split_cases cases in
+      let branch env e = gen_tail f env self e in
+      (match exns with
+       | [] ->
+           let s = gen f env scrut in
+           gen_cases f env s values ~branch
+             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" e.exp_loc)
+       | _ ->
+           let lh = fresh_label f "MHANDLER" in
+           let saved = f.handler in
+           f.handler <- Some lh;
+           let s = gen f env scrut in
+           f.handler <- saved;
+           gen_cases f env s values ~branch
+             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" e.exp_loc);
+           emit_handler f env lh exns ~branch)
+  | Texp_try (body, cases) ->
+      (* A call in the try body is not a tail call, in stock OCaml
+         either, because the handler has to stay alive. The body
+         therefore generates normally and returns its value, while
+         handler branches keep true tail position. *)
+      let lh = fresh_label f "HANDLER" in
+      let saved = f.handler in
+      f.handler <- Some lh;
+      let v = gen f env body in
+      f.handler <- saved;
+      emit f "return %s" v;
+      emit_handler f env lh (List.map case_tuple cases)
+        ~branch:(fun env e -> gen_tail f env self e)
+  | Texp_letexception (ec, body) ->
+      gen_tail f (gen_exception_decl f env ec) self body
   | Texp_sequence (a, b) ->
       let _ = gen f env a in
       gen_tail f env self b
@@ -1682,6 +2141,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
 type top =
   | Group of rec_flag * value_binding list
   | Init of expression
+  | Exception_decl of extension_constructor
 
 let classify structure =
   List.concat_map
@@ -1698,15 +2158,19 @@ let classify structure =
             (fun d ->
               match d.typ_kind with
               | Ttype_open ->
-                  unsupported d.typ_loc "open type (exceptions are not in this slice)"
+                  unsupported d.typ_loc "open type other than exn"
               | _ -> ())
             decls;
           []
       | Tstr_open _ -> []
       | Tstr_module _ | Tstr_recmodule _ | Tstr_modtype _ | Tstr_include _ ->
           unsupported item.str_loc "modules (not in this slice)"
-      | Tstr_exception _ | Tstr_typext _ ->
-          unsupported item.str_loc "exception definition (exceptions are not in this slice)"
+      | Tstr_exception te -> [ Exception_decl te.tyexn_constructor ]
+      | Tstr_typext te ->
+          if Path.same te.tyext_path Predef.path_exn then
+            List.map (fun ec -> Exception_decl ec) te.tyext_constructors
+          else
+            unsupported item.str_loc "open type extension other than exn"
       | Tstr_primitive _ -> unsupported item.str_loc "external primitive"
       | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
       | Tstr_attribute _ -> [])
@@ -1714,7 +2178,15 @@ let classify structure =
 
 let runtime = {|
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@extern sa_io_write_all(handle: u64, &msg: ptr, len: u64) -> i32
 @const OCAML_MINUS = utf8:"-"
+@const OCAML_FATAL = utf8:"Fatal error: exception "
+@const OCAML_LPAREN = utf8:"("
+@const OCAML_RPAREN = utf8:")"
+@const OCAML_COMMA = utf8:", "
+@const OCAML_QUOTE = utf8:"\""
+@const OCAML_UNDER = utf8:"_"
+@const OCAML_NL = utf8:"\n"
 
 @ocaml_print_char(c: i64) -> void:
 L_ENTRY:
@@ -1774,10 +2246,8 @@ L_ENTRY:
 // caml/mlvalues.h, the bytes themselves from offset 0, zero padding,
 // and the very last byte holding the padding count, so the length is
 // wosize*8 - last_byte - 1. Bytes are the same block, mutable.
-// Bounds failures panic(5) for now. Stock OCaml raises
-// Invalid_argument and an uncaught one exits 2; the exception
-// section replaces every panic here, and a deviation test locks the
-// current behaviour so it cannot pass for agreement.
+// A bounds failure returns a sentinel, and the generated call site
+// raises Invalid_argument with the stock message for that primitive.
 @ocaml_str_len(s: i64) -> i64:
 L_ENTRY:
     hdr = load s-8 as i64
@@ -1795,7 +2265,7 @@ L_ENTRY:
     neg = slt n, 0
     br neg -> L_BAD, L_OK
 L_BAD:
-    panic(5)
+    return 0
 L_OK:
     t = add n, 8
     w = sdiv t, 8
@@ -1886,7 +2356,7 @@ L_ENTRY:
     call @ocaml_copy_bytes(s, 0, a, 0, n)
     return s
 
-@ocaml_check_range(total: i64, off: i64, n: i64) -> void:
+@ocaml_check_range(total: i64, off: i64, n: i64) -> i64:
 L_ENTRY:
     a = slt off, 0
     br a -> L_BAD, L_1
@@ -1898,14 +2368,18 @@ L_2:
     c = sgt e, total
     br c -> L_BAD, L_OK
 L_BAD:
-    panic(5)
+    return 1
 L_OK:
-    return
+    return 0
 
 @ocaml_str_sub(a: i64, off: i64, n: i64) -> i64:
 L_ENTRY:
     total = call @ocaml_str_len(a)
-    call @ocaml_check_range(total, off, n)
+    bad = call @ocaml_check_range(total, off, n)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 0
+L_OK:
     s = call @ocaml_bytes_alloc(n)
     call @ocaml_copy_bytes(s, 0, a, off, n)
     return s
@@ -1913,18 +2387,26 @@ L_ENTRY:
 @ocaml_str_get(a: i64, i: i64) -> i64:
 L_ENTRY:
     total = call @ocaml_str_len(a)
-    call @ocaml_check_range(total, i, 1)
+    bad = call @ocaml_check_range(total, i, 1)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return -1
+L_OK:
     p = add a, i
     v = load p+0 as u8
     return v
 
-@ocaml_bytes_set(a: i64, i: i64, c: i64) -> void:
+@ocaml_bytes_set(a: i64, i: i64, c: i64) -> i64:
 L_ENTRY:
     total = call @ocaml_str_len(a)
-    call @ocaml_check_range(total, i, 1)
+    bad = call @ocaml_check_range(total, i, 1)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 1
+L_OK:
     p = add a, i
     store p+0, c as u8
-    return
+    return 0
 
 @ocaml_bytes_make(n: i64, c: i64) -> i64:
 L_ENTRY:
@@ -1941,10 +2423,14 @@ L_B:
 L_E:
     return s
 
-@ocaml_bytes_fill(a: i64, off: i64, n: i64, c: i64) -> void:
+@ocaml_bytes_fill(a: i64, off: i64, n: i64, c: i64) -> i64:
 L_ENTRY:
     total = call @ocaml_str_len(a)
-    call @ocaml_check_range(total, off, n)
+    bad = call @ocaml_check_range(total, off, n)
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 1
+L_OK:
     i = 0
 L_C:
     more = slt i, n
@@ -1956,16 +2442,22 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
-    return
+    return 0
 
-@ocaml_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> void:
+@ocaml_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> i64:
 L_ENTRY:
     ts = call @ocaml_str_len(src)
-    call @ocaml_check_range(ts, soff, n)
+    bad = call @ocaml_check_range(ts, soff, n)
+    br bad -> L_BAD, L_1
+L_1:
     td = call @ocaml_str_len(dst)
-    call @ocaml_check_range(td, doff, n)
+    bad2 = call @ocaml_check_range(td, doff, n)
+    br bad2 -> L_BAD, L_OK
+L_BAD:
+    return 1
+L_OK:
     call @ocaml_copy_bytes(dst, doff, src, soff, n)
-    return
+    return 0
 
 @ocaml_char_of_int(n: i64) -> i64:
 L_ENTRY:
@@ -1975,7 +2467,7 @@ L_1:
     b = sgt n, 255
     br b -> L_BAD, L_OK
 L_BAD:
-    panic(5)
+    return -1
 L_OK:
     return n
 
@@ -2039,13 +2531,18 @@ L_ENTRY:
     fn = load vt+0 as i64
     return fn
 
-// The bounce buffer main allocates once: flag, closure, count, 1024
-// words of headroom, then 1024 argument words. The headroom lets the
-// trampoline prepend earlier arguments in place.
+// The shared buffer main allocates once: bounce flag, closure,
+// count, exception pending flag and value, the identifier counter,
+// the builtin exception identifiers, 1024 words of headroom, then
+// 1024 argument words. The headroom lets the trampoline prepend
+// earlier arguments in place, and it starts after the exception
+// state so prepending can never overwrite a pending exception.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2051, 0)
+    p = call @ocaml_alloc(2068, 0)
     store p+0, 0 as i64
+    store p+24, 0 as i64
+    store p+40, 2 as i64
     return p
 
 @ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
@@ -2112,6 +2609,9 @@ L_OVER:
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
     res = call @ocaml_apply(clos, args, want, bounce)
+    pend = load bounce+24 as i64
+    br pend -> L_RET, L_OVEROK
+L_OVEROK:
     clos = add res, 0
     args = add rem, 0
     n = add remn, 0
@@ -2144,13 +2644,16 @@ L_CALL:
     raw = call_indirect code(clos, complete, bounce)
     res = add raw, 0
     !raw
+    pend = load bounce+24 as i64
+    br pend -> L_RET, L_NOEXN
+L_NOEXN:
     flag = load bounce+0 as i64
     br flag -> L_BOUNCE, L_RET
 L_BOUNCE:
     store bounce+0, 0 as i64
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
-    args = add bounce, 8216
+    args = add bounce, 8352
     head = 1024
     jmp L_LOOP
 L_RET:
@@ -2159,8 +2662,8 @@ L_RET:
 
 // Structural compare as 4.14.1 defines it. Two blocks where either
 // is a closure stop here first, even the same closure: stock raises
-// Invalid_argument "compare: functional value", we panic(5) until
-// exceptions land, and a deviation test locks the shape. A closure
+// Invalid_argument "compare: functional value"; this returns the
+// sentinel 2 and the call site raises it. A closure
 // against an immediate still orders normally, as stock does.
 // Otherwise identical words are equal,
 // an immediate sorts before any block, blocks order by tag, then by
@@ -2183,7 +2686,7 @@ L_BCHK:
     isc2 = eq tb0, 247
     br isc2 -> L_FUNC, L_SAMECHK
 L_FUNC:
-    panic(5)
+    return 2
 L_SAMECHK:
     same = eq a, b
     br same -> L_EQ, L_NE
@@ -2255,6 +2758,136 @@ L_TAIL:
 L_GE:
     gt = sgt sa, sb
     br gt -> L_GT, L_EQ
+// The uncaught-exception printer, shaped by what compiled stock
+// 4.14.1 actually prints, which I probed rather than guessed:
+// Fatal error: exception NAME, then arguments in parentheses where
+// an immediate prints as an integer, a string prints quoted with
+// its raw bytes, and any other block prints as an underscore.
+// Match_failure and Assert_failure are the special case stock also
+// makes, because their one argument is a location tuple and stock
+// expands it. Script mode prints a different shape; a compiled
+// program should match a compiled program, so the stderr corpus
+// takes ocamlc as its referee.
+@ocaml_eprint_str(s: i64) -> void:
+L_ENTRY:
+    n = call @ocaml_str_len(s)
+    st = call @sa_io_write_all(3, &s, n)
+    return
+
+@ocaml_eprint_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    st = call @sa_io_write_all(3, &OCAML_MINUS, 1)
+    m = sub 0, n
+    call @ocaml_eprint_i64(m)
+    return
+L_POS:
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    q = sdiv n, 10
+    call @ocaml_eprint_i64(q)
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    st2 = call @sa_io_write_all(3, &buf, 1)
+    !buf
+    return
+
+@ocaml_print_exn_arg(v: i64) -> void:
+L_ENTRY:
+    imm = and v, 1
+    br imm -> L_IMM, L_BLK
+L_IMM:
+    n = ashr v, 1
+    call @ocaml_eprint_i64(n)
+    return
+L_BLK:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    isstr = eq tag, 252
+    br isstr -> L_STR, L_UNDER
+L_STR:
+    a = call @sa_io_write_all(3, &OCAML_QUOTE, 1)
+    call @ocaml_eprint_str(v)
+    b = call @sa_io_write_all(3, &OCAML_QUOTE, 1)
+    return
+L_UNDER:
+    c = call @sa_io_write_all(3, &OCAML_UNDER, 1)
+    return
+
+@ocaml_uncaught(bounce: i64) -> void:
+L_ENTRY:
+    exn = load bounce+32 as i64
+    hdr = load exn-8 as i64
+    tag = and hdr, 255
+    isid = eq tag, 248
+    br isid -> L_CONST, L_ARGS0
+L_CONST:
+    id = add exn, 0
+    nargs = 0
+    jmp L_HEAD
+L_ARGS0:
+    id = load exn+0 as i64
+    size = lshr hdr, 10
+    nargs = sub size, 1
+L_HEAD:
+    a = call @sa_io_write_all(3, &OCAML_FATAL, 23)
+    name = load id+0 as i64
+    call @ocaml_eprint_str(name)
+    has = sgt nargs, 0
+    br has -> L_SOME, L_DONE
+L_SOME:
+    mid = load bounce+48 as i64
+    ism = eq id, mid
+    br ism -> L_LOC, L_CHKA
+L_CHKA:
+    aid = load bounce+56 as i64
+    isa = eq id, aid
+    br isa -> L_LOC, L_PLAIN
+L_LOC:
+    tup = load exn+8 as i64
+    b = call @sa_io_write_all(3, &OCAML_LPAREN, 1)
+    file = load tup+0 as i64
+    call @ocaml_print_exn_arg(file)
+    c = call @sa_io_write_all(3, &OCAML_COMMA, 2)
+    line = load tup+8 as i64
+    call @ocaml_print_exn_arg(line)
+    d = call @sa_io_write_all(3, &OCAML_COMMA, 2)
+    col = load tup+16 as i64
+    call @ocaml_print_exn_arg(col)
+    e = call @sa_io_write_all(3, &OCAML_RPAREN, 1)
+    jmp L_DONE
+L_PLAIN:
+    b2 = call @sa_io_write_all(3, &OCAML_LPAREN, 1)
+    i = 0
+L_LOOP:
+    more = slt i, nargs
+    br more -> L_ONE, L_END
+L_ONE:
+    first = eq i, 0
+    br first -> L_ARG, L_SEP
+L_SEP:
+    c2 = call @sa_io_write_all(3, &OCAML_COMMA, 2)
+L_ARG:
+    w = add i, 1
+    off = mul w, 8
+    p = add exn, off
+    v = load p+0 as i64
+    call @ocaml_print_exn_arg(v)
+    i = add i, 1
+    jmp L_LOOP
+L_END:
+    e2 = call @sa_io_write_all(3, &OCAML_RPAREN, 1)
+L_DONE:
+    z = call @sa_io_write_all(3, &OCAML_NL, 1)
+    return
+
 |}
 
 let compile ~source_name structure =
@@ -2267,15 +2900,37 @@ let compile ~source_name structure =
   let bounce = rename "bounce" in
   let f = new_func bounce in
   emit f "%s = call @ocaml_make_bounce()" bounce;
+  (* The builtin identifiers live in the shared buffer, and the
+     whole of main sits under the uncaught handler, so an exception
+     nobody catches prints the stock diagnostic and exits 2. *)
+  List.iteri
+    (fun i (_, display, unique) ->
+      let id = make_exn_id f display (Some unique) in
+      emit f "store %s+%d, %s as i64" bounce (builtin_base_off + (8 * i)) id)
+    builtins;
+  f.handler <- Some "L_UNCAUGHT";
+  let module_name =
+    let base = Filename.remove_extension source_name in
+    if base = "" then base
+    else
+      String.make 1 (Char.uppercase_ascii base.[0])
+      ^ String.sub base 1 (String.length base - 1)
+  in
   let _ =
     List.fold_left
       (fun env top ->
         match top with
         | Init e -> let _ = gen f env e in env
+        | Exception_decl ec ->
+            gen_exception_decl
+              ~display:(module_name ^ "." ^ ec.ext_name.txt) f env ec
         | Group (rec_flag, bindings) -> gen_bindings f env rec_flag bindings)
       [] tops
   in
   emit f "return 0";
+  label f "L_UNCAUGHT";
+  emit f "call @ocaml_uncaught(%s)" bounce;
+  emit f "return 2";
   let bodies = Buffer.create 4096 in
   let index = ref 0 in
   while !index < List.length !code_defs do
@@ -2311,11 +2966,11 @@ let compile ~source_name structure =
           | Some pat ->
               let lp = fresh_label g "PARAMFAIL" in
               let lo = fresh_label g "PARAMOK" in
-              let bs = gen_pat g r pat ~lfail:lp in
+              let bs = gen_pat g env r pat ~lfail:lp in
               let env = bind_pat g env bs in
               emit g "jmp %s" lo;
               label g lp;
-              emit g "panic(4)";
+              raise_loc_exn g "Match_failure" pat.pat_loc;
               label g lo;
               env)
         env cd.cd_params regs
@@ -2323,14 +2978,19 @@ let compile ~source_name structure =
     let self = Option.map (fun id -> (id, regs)) cd.cd_self in
     (match cd.cd_body with
      | Expr e -> gen_tail g env self e
-     | Match_param (pid, cases) ->
+     | Match_param (pid, mloc, cases) ->
          let s =
            match lookup env pid with
            | Some (Reg r) -> r
            | _ -> failwith "match parameter not bound"
          in
-         gen_cases g env s cases
-           ~branch:(fun env e -> gen_tail g env self e));
+         gen_cases g env s (fst (split_cases cases))
+           ~branch:(fun env e -> gen_tail g env self e)
+           ~fallthrough:(fun () -> raise_loc_exn g "Match_failure" mloc));
+    (* A raise at the very end leaves a dead label behind, so every
+       body closes with a label and a dummy return. *)
+    label g (fresh_label g "END");
+    emit g "return 1";
     Printf.bprintf bodies "\n@%s(%s: i64, %s: i64, %s: i64) -> i64:\nL_ENTRY:\n"
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
