@@ -1,0 +1,66 @@
+// hand-written SA smoke: recursion + dynamic byte printing, no sa_std
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const NL = utf8:"\n"
+@const MINUS = utf8:"-"
+
+@print_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    !neg
+    call @sa_print_bytes(&MINUS, 1)
+    m = sub 0, n
+    call @print_i64(m)
+    !m
+    return
+L_POS:
+    !neg
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    !big
+    q = sdiv n, 10
+    call @print_i64(q)
+    !q
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    !r
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    !c
+    call @sa_print_bytes(&buf, 1)
+    !buf
+    return
+
+@fib(n: i64) -> i64:
+L_ENTRY:
+    small = slt n, 2
+    br small -> L_BASE, L_REC
+L_BASE:
+    !small
+    return n
+L_REC:
+    !small
+    n1 = sub n, 1
+    a = call @fib(n1)
+    !n1
+    n2 = sub n, 2
+    b = call @fib(n2)
+    !n2
+    s = add a, b
+    !a
+    !b
+    return s
+
+@main() -> i32:
+L_ENTRY:
+    r = call @fib(15)
+    call @print_i64(r)
+    !r
+    call @sa_print_bytes(&NL, 1)
+    call @print_i64(-42)
+    call @sa_print_bytes(&NL, 1)
+    return 0
