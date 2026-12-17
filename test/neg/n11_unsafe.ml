@@ -1,1 +1,1 @@
-let () = print_int (Random.int 10)
+let () = Arg.parse [] (fun _ -> ()) "usage"

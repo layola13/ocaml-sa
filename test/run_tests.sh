@@ -29,19 +29,19 @@ done
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
   [n3_stdlib_string]="Stdlib.Printf.printf (not vendored"
-  [n5_map]="module alias to Stdlib.Map.Make (its module is not part of this compilation)"
+  [n5_map]="Stdlib.Sys.command (not vendored"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
-  [n8_string_closure]="Stdlib.Hashtbl.create (not vendored"
-  [n15_array_map]="Stdlib.Digest.string (not vendored"
+  [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
+  [n15_array_map]="Stdlib.Digest.file (not vendored"
   [n16_array_unsafe]="Stdlib.Marshal.to_string (not vendored"
-  [n11_unsafe]="Stdlib.Random.int (not vendored"
+  [n11_unsafe]="Stdlib.Arg.parse (not vendored"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n23_sig_label_order]="is not compatible with the type"
-  [n24_sys]="Stdlib.Sys.getenv (not vendored"
+  [n24_sys]="Stdlib.Weak.length (not vendored"
   [n25_missing_label]="has type b:int -> int"
   [n19_recmodule]="external primitive caml_f (no row in the primitive table"
   [n20_first_class]="module alias to Unix (its module is not part of this compilation)"
@@ -141,6 +141,15 @@ if python3 "$HERE/test/stdlib_sweep.py" > "$WORK/sweep.log" 2>&1; then
 else
   echo "FAIL sweep"; sed 's/^/  /' "$WORK/sweep.log"
   fail=$((fail+1)); failed="$failed sweep"
+fi
+# Single-function size gate: sci warns past 2000 lines and refuses
+# past 5000, and the frontend splits rather than asking the backend
+# to raise anything. Every .sa this run generated gets measured.
+if python3 "$HERE/test/fn_size.py" > "$WORK/fn_size.log" 2>&1; then
+  echo "ok   $(cat "$WORK/fn_size.log")"; pass=$((pass+1))
+else
+  echo "FAIL fn-size"; sed 's/^/  /' "$WORK/fn_size.log"
+  fail=$((fail+1)); failed="$failed fn-size"
 fi
 echo
 echo "$pass passed; $fail failed${failed:+; failed:$failed}"

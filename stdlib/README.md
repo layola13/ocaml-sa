@@ -44,3 +44,13 @@ byte copying, filling and comparison underneath map onto sa_std's
 `memmove`, `memset` and `memcmp`, probed for overlap and sign first.
 Buffer keeps the official self-doubling bytes rather than sa_std's
 growvec, which is a fixed reservation that panics past its limit.
+
+Section 17 added `map.ml`, `set.ml`, `hashtbl.ml` and `random.ml`.
+Hashtbl's source has exactly one external, `caml_hash`, which the
+runtime now implements value for value against 4.14.1, so bucket
+layout, resize timing and iteration order come from the official
+source for free. Random seeds through Digest; Digest itself is not
+vendored, because its MD5 core maps onto sa_std's `sa_md5` and only
+the hex face is ours. `Digest.channel`, `Digest.file` and
+`Digest.input` wait for the IO section, and the sweep lists them as
+uncovered rather than pretending.

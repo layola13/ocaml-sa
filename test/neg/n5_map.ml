@@ -1,2 +1,1 @@
-module M = Map.Make (Int)
-let () = print_int (M.cardinal M.empty)
+let () = print_int (Sys.command "true")

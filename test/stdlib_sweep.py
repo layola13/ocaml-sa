@@ -18,7 +18,25 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "sweep")
 MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
-           "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer"]
+           "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
+           "Hashtbl", "Random", "Digest"]
+# Surfaces the top-level scan cannot see because they live inside a
+# signature in the .mli: Map and Set keep everything in module type
+# S, Hashtbl's two functors return S and SeededS beside its
+# top-level values, and Random.State is a plain submodule whose
+# vals are indented. Each entry is (module, regex locating the
+# signature, key prefix); the prefix keeps Hashtbl.Make.create from
+# colliding with the top-level Hashtbl.create, while Map and Set
+# have no top level to collide with and keep the bare name. The
+# expressions run against the instantiations in HEADER.
+SIGNATURES = [
+    ("Array", r"module Floatarray\s*:\s*sig\b", "Array.Floatarray"),
+    ("Map", r"module type S\s*=\s*sig\b", "Map"),
+    ("Set", r"module type S\s*=\s*sig\b", "Set"),
+    ("Hashtbl", r"module type S\s*=\s*sig\b", "Hashtbl.Make"),
+    ("Hashtbl", r"module type SeededS\s*=\s*sig\b", "Hashtbl.MakeSeeded"),
+    ("Random", r"module State\s*:\s*sig\b", "Random.State"),
+]
 
 # name -> OCaml expression evaluating to a string. Helpers si/sb/sl/ss
 # are defined in the generated program.
@@ -527,7 +545,464 @@ CASES = {
     'Buffer.add_int64_be': 'let b=Buffer.create 1 in Buffer.add_int64_be b 72623859790382856L; hexb (Buffer.to_bytes b)',
     'Buffer.add_int32_le': 'let b=Buffer.create 1 in Buffer.add_int32_le b 305419896l; hexb (Buffer.to_bytes b)',
     'Buffer.add_int64_le': 'let b=Buffer.create 1 in Buffer.add_int64_le b 72623859790382856L; hexb (Buffer.to_bytes b)',
+    # Map (module type S, run as SweepMap = Map.Make (Int) on the
+    # sweep_map / sweep_map2 fixtures in HEADER: keys 1,2,3,5,7,8,9
+    # with value = key*10, and an overlapping 0,3,4,9,10, so merge,
+    # union and split all meet real conflicts and gaps). A case that
+    # must also raise prints its normal result first, then lets the
+    # exception reach run's handler, which puts both on one line.
+    "Map.empty": "smp SweepMap.empty ^ si (SweepMap.cardinal SweepMap.empty)",
+    "Map.is_empty": "sb (SweepMap.is_empty SweepMap.empty) ^ \"/\" ^ sb (SweepMap.is_empty sweep_map)",
+    "Map.mem": "sb (SweepMap.mem 7 sweep_map) ^ \"/\" ^ sb (SweepMap.mem 4 sweep_map) ^ \"/\" ^ sb (SweepMap.mem 1 SweepMap.empty)",
+    "Map.add": "let m = SweepMap.add 4 40 (SweepMap.add 3 33 sweep_map) in smp m ^ \" old=\" ^ si (SweepMap.find 3 sweep_map)",
+    "Map.update": "smp (SweepMap.update 7 (fun _ -> None) (SweepMap.update 4 (fun o -> match o with Some _ -> Some (-1) | None -> Some 44) (SweepMap.update 3 (fun o -> match o with Some v -> Some (v + 1) | None -> None) sweep_map)))",
+    "Map.singleton": "smp (SweepMap.singleton 42 420) ^ si (SweepMap.cardinal (SweepMap.singleton 42 420))",
+    "Map.remove": "smp (SweepMap.remove 4 (SweepMap.remove 1 (SweepMap.remove 9 sweep_map))) ^ \" old=\" ^ si (SweepMap.cardinal sweep_map)",
+    "Map.merge": "smp (SweepMap.merge (fun k a b -> match a, b with Some x, Some y -> Some (x + y) | Some x, None -> if k mod 2 = 0 then Some x else None | None, Some y -> Some (y + 1) | None, None -> None) sweep_map sweep_map2)",
+    "Map.union": "smp (SweepMap.union (fun k a b -> if k = 9 then None else Some (a + b + k)) sweep_map sweep_map2)",
+    "Map.compare": "si (SweepMap.compare compare sweep_map sweep_map) ^ \"/\" ^ si (SweepMap.compare compare sweep_map sweep_map2) ^ \"/\" ^ si (SweepMap.compare compare sweep_map2 sweep_map) ^ \"/\" ^ si (SweepMap.compare compare (SweepMap.add 3 31 sweep_map) sweep_map) ^ \"/\" ^ si (SweepMap.compare compare SweepMap.empty sweep_map)",
+    "Map.equal": "sb (SweepMap.equal (=) sweep_map (SweepMap.of_seq (SweepMap.to_rev_seq sweep_map))) ^ \"/\" ^ sb (SweepMap.equal (=) sweep_map sweep_map2) ^ \"/\" ^ sb (SweepMap.equal (fun a b -> a / 10 = b / 10) sweep_map (SweepMap.add 3 39 sweep_map))",
+    "Map.iter": "let r = ref \"\" in SweepMap.iter (fun k v -> r := !r ^ si k ^ \":\" ^ si v ^ \",\") sweep_map; !r",
+    "Map.fold": "SweepMap.fold (fun k v a -> a ^ si k ^ \":\" ^ si v ^ \",\") sweep_map \"<\" ^ \">\"",
+    "Map.for_all": "sb (SweepMap.for_all (fun k v -> v = k * 10) sweep_map) ^ \"/\" ^ sb (SweepMap.for_all (fun k _ -> k < 9) sweep_map) ^ \"/\" ^ sb (SweepMap.for_all (fun _ _ -> false) SweepMap.empty)",
+    "Map.exists": "sb (SweepMap.exists (fun k v -> k = 7 && v = 70) sweep_map) ^ \"/\" ^ sb (SweepMap.exists (fun k _ -> k = 4) sweep_map)",
+    "Map.filter": "smp (SweepMap.filter (fun k v -> k mod 2 = 1 && v > 20) sweep_map)",
+    "Map.filter_map": "smp (SweepMap.filter_map (fun k v -> if k mod 2 = 0 then Some (v / 10 + k) else None) sweep_map)",
+    "Map.partition": "let a, b = SweepMap.partition (fun k _ -> k mod 2 = 0) sweep_map in smp a ^ smp b",
+    "Map.cardinal": "si (SweepMap.cardinal sweep_map) ^ \"/\" ^ si (SweepMap.cardinal SweepMap.empty) ^ \"/\" ^ si (SweepMap.cardinal (SweepMap.add 3 33 sweep_map))",
+    "Map.bindings": "sbindings (SweepMap.bindings sweep_map2)",
+    "Map.min_binding": "print_string (spair (SweepMap.min_binding sweep_map) ^ \"/\"); spair (SweepMap.min_binding SweepMap.empty)",
+    "Map.min_binding_opt": "spairopt (SweepMap.min_binding_opt sweep_map2) ^ \"/\" ^ spairopt (SweepMap.min_binding_opt SweepMap.empty)",
+    "Map.max_binding": "print_string (spair (SweepMap.max_binding sweep_map) ^ \"/\"); spair (SweepMap.max_binding SweepMap.empty)",
+    "Map.max_binding_opt": "spairopt (SweepMap.max_binding_opt sweep_map2) ^ \"/\" ^ spairopt (SweepMap.max_binding_opt SweepMap.empty)",
+    # choose needs no special care: the official source both sides
+    # run defines it as min_binding, so the choice is deterministic
+    # even where the .mli only promises an arbitrary binding.
+    "Map.choose": "spair (SweepMap.choose sweep_map) ^ \"/\" ^ spair (SweepMap.choose (SweepMap.remove 5 sweep_map)) ^ \"/\" ^ spair (SweepMap.choose (SweepMap.singleton 42 420))",
+    "Map.choose_opt": "spairopt (SweepMap.choose_opt sweep_map2) ^ \"/\" ^ spairopt (SweepMap.choose_opt SweepMap.empty)",
+    "Map.split": "let l, o, r = SweepMap.split 5 sweep_map in let l2, o2, r2 = SweepMap.split 4 sweep_map in smp l ^ so o ^ smp r ^ \"|\" ^ smp l2 ^ so o2 ^ smp r2",
+    "Map.find": "print_string (si (SweepMap.find 7 sweep_map) ^ \"/\" ^ si (SweepMap.find 1 sweep_map) ^ \"/\"); si (SweepMap.find 4 sweep_map)",
+    "Map.find_opt": "so (SweepMap.find_opt 8 sweep_map) ^ \"/\" ^ so (SweepMap.find_opt 6 sweep_map)",
+    "Map.find_first": "print_string (spair (SweepMap.find_first (fun k -> k >= 4) sweep_map) ^ \"/\"); spair (SweepMap.find_first (fun k -> k > 100) sweep_map)",
+    "Map.find_first_opt": "spairopt (SweepMap.find_first_opt (fun k -> k >= 9) sweep_map) ^ \"/\" ^ spairopt (SweepMap.find_first_opt (fun k -> k > 100) sweep_map)",
+    "Map.find_last": "print_string (spair (SweepMap.find_last (fun k -> k <= 6) sweep_map) ^ \"/\"); spair (SweepMap.find_last (fun k -> k < 0) sweep_map)",
+    "Map.find_last_opt": "spairopt (SweepMap.find_last_opt (fun k -> k <= 1) sweep_map) ^ \"/\" ^ spairopt (SweepMap.find_last_opt (fun k -> k < 0) sweep_map)",
+    "Map.map": "smp (SweepMap.map (fun v -> v + 1) sweep_map)",
+    "Map.mapi": "smp (SweepMap.mapi (fun k v -> k * 1000 + v) sweep_map)",
+    "Map.to_seq": "sbindings (List.of_seq (SweepMap.to_seq sweep_map))",
+    "Map.to_rev_seq": "sbindings (List.of_seq (SweepMap.to_rev_seq sweep_map))",
+    "Map.to_seq_from": "sbindings (List.of_seq (SweepMap.to_seq_from 4 sweep_map)) ^ \"|\" ^ sbindings (List.of_seq (SweepMap.to_seq_from 9 sweep_map)) ^ \"|\" ^ sbindings (List.of_seq (SweepMap.to_seq_from 100 sweep_map))",
+    "Map.add_seq": "smp (SweepMap.add_seq (List.to_seq [(4, 40); (3, 33); (11, 110); (4, 44)]) sweep_map)",
+    "Map.of_seq": "smp (SweepMap.of_seq (List.to_seq [(5, 50); (1, 10); (5, 55); (-2, 20)]))",
+    # Set (module type S, run as SweepSet = Set.Make (Int) on
+    # sweep_set = 1,2,3,5,7,8,9 and sweep_set2 = 0,3,4,9,10).
+    "Set.empty": "sst SweepSet.empty ^ si (SweepSet.cardinal SweepSet.empty)",
+    "Set.is_empty": "sb (SweepSet.is_empty SweepSet.empty) ^ \"/\" ^ sb (SweepSet.is_empty sweep_set)",
+    "Set.mem": "sb (SweepSet.mem 7 sweep_set) ^ \"/\" ^ sb (SweepSet.mem 4 sweep_set) ^ \"/\" ^ sb (SweepSet.mem 1 SweepSet.empty)",
+    "Set.add": "let s = SweepSet.add 4 (SweepSet.add 3 sweep_set) in sst s ^ \" old=\" ^ si (SweepSet.cardinal sweep_set)",
+    "Set.singleton": "sst (SweepSet.singleton 42) ^ si (SweepSet.cardinal (SweepSet.singleton 42))",
+    "Set.remove": "sst (SweepSet.remove 4 (SweepSet.remove 1 (SweepSet.remove 9 sweep_set))) ^ \" old=\" ^ si (SweepSet.cardinal sweep_set)",
+    "Set.union": "sst (SweepSet.union sweep_set sweep_set2)",
+    "Set.inter": "sst (SweepSet.inter sweep_set sweep_set2) ^ sst (SweepSet.inter sweep_set (SweepSet.of_list [100; 200]))",
+    "Set.disjoint": "sb (SweepSet.disjoint sweep_set sweep_set2) ^ \"/\" ^ sb (SweepSet.disjoint sweep_set (SweepSet.of_list [0; 4; 6])) ^ \"/\" ^ sb (SweepSet.disjoint SweepSet.empty sweep_set)",
+    "Set.diff": "sst (SweepSet.diff sweep_set sweep_set2) ^ sst (SweepSet.diff sweep_set2 sweep_set)",
+    "Set.compare": "si (SweepSet.compare sweep_set sweep_set) ^ \"/\" ^ si (SweepSet.compare sweep_set sweep_set2) ^ \"/\" ^ si (SweepSet.compare sweep_set2 sweep_set) ^ \"/\" ^ si (SweepSet.compare (SweepSet.remove 9 sweep_set) sweep_set) ^ \"/\" ^ si (SweepSet.compare SweepSet.empty sweep_set)",
+    "Set.equal": "sb (SweepSet.equal sweep_set (SweepSet.of_seq (SweepSet.to_rev_seq sweep_set))) ^ \"/\" ^ sb (SweepSet.equal sweep_set sweep_set2) ^ \"/\" ^ sb (SweepSet.equal (SweepSet.add 3 sweep_set) sweep_set)",
+    "Set.subset": "sb (SweepSet.subset (SweepSet.inter sweep_set sweep_set2) sweep_set) ^ \"/\" ^ sb (SweepSet.subset sweep_set sweep_set2) ^ \"/\" ^ sb (SweepSet.subset sweep_set sweep_set) ^ \"/\" ^ sb (SweepSet.subset SweepSet.empty sweep_set)",
+    "Set.iter": "let r = ref \"\" in SweepSet.iter (fun x -> r := !r ^ si x ^ \",\") sweep_set; !r",
+    # map and filter_map divide by two on purpose: distinct elements
+    # collide, so the cardinal proves the rebuild deduplicates.
+    "Set.map": "sst (SweepSet.map (fun x -> x / 2) sweep_set) ^ sst (SweepSet.map (fun x -> -x) sweep_set2)",
+    "Set.fold": "SweepSet.fold (fun x a -> a ^ si x ^ \",\") sweep_set \"<\" ^ \">\"",
+    "Set.for_all": "sb (SweepSet.for_all (fun x -> x > 0) sweep_set) ^ \"/\" ^ sb (SweepSet.for_all (fun x -> x < 9) sweep_set) ^ \"/\" ^ sb (SweepSet.for_all (fun _ -> false) SweepSet.empty)",
+    "Set.exists": "sb (SweepSet.exists (fun x -> x = 7) sweep_set) ^ \"/\" ^ sb (SweepSet.exists (fun x -> x = 4) sweep_set)",
+    "Set.filter": "sst (SweepSet.filter (fun x -> x mod 2 = 1 && x > 2) sweep_set)",
+    "Set.filter_map": "sst (SweepSet.filter_map (fun x -> if x > 2 then Some (x / 2) else None) sweep_set)",
+    "Set.partition": "let a, b = SweepSet.partition (fun x -> x mod 2 = 0) sweep_set in sst a ^ sst b",
+    "Set.cardinal": "si (SweepSet.cardinal sweep_set) ^ \"/\" ^ si (SweepSet.cardinal SweepSet.empty) ^ \"/\" ^ si (SweepSet.cardinal (SweepSet.add 3 sweep_set))",
+    "Set.elements": "sl (SweepSet.elements sweep_set2)",
+    "Set.min_elt": "print_string (si (SweepSet.min_elt sweep_set) ^ \"/\"); si (SweepSet.min_elt SweepSet.empty)",
+    "Set.min_elt_opt": "so (SweepSet.min_elt_opt sweep_set2) ^ \"/\" ^ so (SweepSet.min_elt_opt SweepSet.empty)",
+    "Set.max_elt": "print_string (si (SweepSet.max_elt sweep_set) ^ \"/\"); si (SweepSet.max_elt SweepSet.empty)",
+    "Set.max_elt_opt": "so (SweepSet.max_elt_opt sweep_set2) ^ \"/\" ^ so (SweepSet.max_elt_opt SweepSet.empty)",
+    "Set.choose": "si (SweepSet.choose sweep_set) ^ \"/\" ^ si (SweepSet.choose (SweepSet.remove 5 sweep_set)) ^ \"/\" ^ si (SweepSet.choose (SweepSet.singleton 42))",
+    "Set.choose_opt": "so (SweepSet.choose_opt sweep_set2) ^ \"/\" ^ so (SweepSet.choose_opt SweepSet.empty)",
+    "Set.split": "let l, p, r = SweepSet.split 5 sweep_set in let l2, p2, r2 = SweepSet.split 4 sweep_set in sst l ^ sb p ^ sst r ^ \"|\" ^ sst l2 ^ sb p2 ^ sst r2",
+    "Set.find": "print_string (si (SweepSet.find 7 sweep_set) ^ \"/\" ^ si (SweepSet.find 1 sweep_set) ^ \"/\"); si (SweepSet.find 4 sweep_set)",
+    "Set.find_opt": "so (SweepSet.find_opt 8 sweep_set) ^ \"/\" ^ so (SweepSet.find_opt 6 sweep_set)",
+    "Set.find_first": "print_string (si (SweepSet.find_first (fun x -> x >= 4) sweep_set) ^ \"/\"); si (SweepSet.find_first (fun x -> x > 100) sweep_set)",
+    "Set.find_first_opt": "so (SweepSet.find_first_opt (fun x -> x >= 9) sweep_set) ^ \"/\" ^ so (SweepSet.find_first_opt (fun x -> x > 100) sweep_set)",
+    "Set.find_last": "print_string (si (SweepSet.find_last (fun x -> x <= 6) sweep_set) ^ \"/\"); si (SweepSet.find_last (fun x -> x < 0) sweep_set)",
+    "Set.find_last_opt": "so (SweepSet.find_last_opt (fun x -> x <= 1) sweep_set) ^ \"/\" ^ so (SweepSet.find_last_opt (fun x -> x < 0) sweep_set)",
+    "Set.of_list": "sst (SweepSet.of_list [5; 1; 5; (-2); 1; 9])",
+    "Set.to_seq_from": "sl (List.of_seq (SweepSet.to_seq_from 4 sweep_set)) ^ \"|\" ^ sl (List.of_seq (SweepSet.to_seq_from 9 sweep_set)) ^ \"|\" ^ sl (List.of_seq (SweepSet.to_seq_from 100 sweep_set))",
+    "Set.to_seq": "sl (List.of_seq (SweepSet.to_seq sweep_set))",
+    "Set.to_rev_seq": "sl (List.of_seq (SweepSet.to_rev_seq sweep_set))",
+    "Set.add_seq": "sst (SweepSet.add_seq (List.to_seq [4; 3; 11; 4]) sweep_set)",
+    "Set.of_seq": "sst (SweepSet.of_seq (List.to_seq [5; 1; 5; (-2)]))",
+    # Random. Every case seeds itself first, so cases cannot
+    # contaminate each other through the default state, and every
+    # draw is bound with let before any string gets built: the
+    # evaluation order of ^ operands is unspecified, so draws
+    # written inline in a concatenation could legitimately come
+    # out in a different order on the two compilers. Sequences go
+    # through sdraws for the same reason (List.init calls its
+    # function back to front). The entropy-seeded entry points
+    # check ranges only, never values.
+    #
+    # Random.init also draws from the default state first, before
+    # seeding. It is the first case in run order to touch that
+    # state -- the Hashtbl cases before it only use their private
+    # Random.State -- so those two values pin the vendored default
+    # seed array. A future case placed before this one that draws
+    # from the default generator would break that, loudly.
+    "Random.init": "let d1 = Random.bits () in let d2 = Random.int 1000 in Random.init 42; let a = sdraws 6 (fun () -> Random.int 1000) in Random.init 42; let b = sdraws 6 (fun () -> Random.int 1000) in Random.init (-12345); let c = sdraws 4 (fun () -> Random.int 100) in Random.init 0; let e = sdraws 4 (fun () -> Random.int 100) in si d1 ^ \"/\" ^ si d2 ^ \"|\" ^ sl a ^ sl b ^ sl c ^ sl e",
+    # The empty seed array becomes [|0|] in the official source, so
+    # the second and third sequences have to agree; the hundred-
+    # element seed runs past the 55-word state.
+    "Random.full_init": "Random.full_init [|1; 2; 3|]; let a = sdraws 5 (fun () -> Random.int 1000) in Random.full_init [||]; let b = sdraws 5 (fun () -> Random.int 1000) in Random.full_init [|0|]; let c = sdraws 5 (fun () -> Random.int 1000) in Random.full_init (Array.init 100 (fun i -> i * 7 - 50)); let d = sdraws 5 (fun () -> Random.int 1000) in sl a ^ sl b ^ sl c ^ sl d",
+    "Random.self_init": "Random.self_init (); let xs = sdraws 100 (fun () -> Random.int 1000) in let b = Random.bits () in let f = Random.float 1. in let i32 = Random.int32 100l in let i64 = Random.int64 100L in sb (List.for_all (fun x -> x >= 0 && x < 1000) xs) ^ \"/\" ^ sb (b >= 0 && b < 1073741824) ^ \"/\" ^ sb (f >= 0. && f <= 1.) ^ \"/\" ^ sb (i32 >= 0l && i32 < 100l) ^ \"/\" ^ sb (i64 >= 0L && i64 < 100L)",
+    "Random.bits": "Random.init 42; let a = sdraws 8 (fun () -> Random.bits ()) in sl a ^ sb (List.for_all (fun x -> x >= 0 && x < 1073741824) a)",
+    # The exceptions are part of the sample, and the draw after
+    # them proves a refused bound does not advance the state.
+    "Random.int": "Random.init 42; let a = sdraws 6 (fun () -> Random.int 100) in let b = Random.int 1 in let c = Random.int 0x3FFFFFFF in let e1 = sinvalid (fun () -> si (Random.int 0)) in let e2 = sinvalid (fun () -> si (Random.int (-5))) in let e3 = sinvalid (fun () -> si (Random.int 0x40000000)) in let d = Random.int 100 in sl a ^ si b ^ \"/\" ^ si c ^ \"|\" ^ e1 ^ \",\" ^ e2 ^ \",\" ^ e3 ^ \"|\" ^ si d",
+    # Bounds chosen around the source's branches: plain intaux up
+    # to 0x3FFFFFFF, the 31-bit path up to 0x7FFFFFFF, and the
+    # 62-bit path past it, max_int included.
+    "Random.full_int": "Random.init 42; let a = Random.full_int 100 in let b = Random.full_int 0x3FFFFFFF in let c = Random.full_int 0x40000000 in let d = Random.full_int 0x7FFFFFFF in let e = Random.full_int 0x80000000 in let f = Random.full_int 5000000000 in let g = Random.full_int max_int in let h = Random.full_int 1 in let e1 = sinvalid (fun () -> si (Random.full_int 0)) in let e2 = sinvalid (fun () -> si (Random.full_int (-1))) in let i = Random.full_int max_int in sl [a; b; c; d; e; f; g; h; i] ^ \"|\" ^ e1 ^ \",\" ^ e2",
+    "Random.int32": "Random.init 42; let a = sdraws 4 (fun () -> Random.int32 1000l) in let b = Random.int32 1l in let c = Random.int32 Int32.max_int in let e1 = sinvalid (fun () -> Int32.to_string (Random.int32 0l)) in let e2 = sinvalid (fun () -> Int32.to_string (Random.int32 (-5l))) in sjoin Int32.to_string a ^ Int32.to_string b ^ \"/\" ^ Int32.to_string c ^ \"|\" ^ e1 ^ \",\" ^ e2",
+    # On 64-bit nativeint routes through int64, exception message
+    # included, and the sample says so rather than hiding it.
+    "Random.nativeint": "Random.init 42; let a = sdraws 4 (fun () -> Random.nativeint 1000n) in let b = Random.nativeint 1n in let c = Random.nativeint Nativeint.max_int in let e1 = sinvalid (fun () -> Nativeint.to_string (Random.nativeint 0n)) in sjoin Nativeint.to_string a ^ Nativeint.to_string b ^ \"/\" ^ Nativeint.to_string c ^ \"|\" ^ e1",
+    "Random.int64": "Random.init 42; let a = sdraws 4 (fun () -> Random.int64 1000L) in let b = Random.int64 1L in let c = Random.int64 Int64.max_int in let e1 = sinvalid (fun () -> Int64.to_string (Random.int64 0L)) in let e2 = sinvalid (fun () -> Int64.to_string (Random.int64 (-5L))) in sjoin Int64.to_string a ^ Int64.to_string b ^ \"/\" ^ Int64.to_string c ^ \"|\" ^ e1 ^ \",\" ^ e2",
+    # Floats print with their exact bits beside the decimal:
+    # string_of_float keeps twelve significant digits, which is
+    # not enough to catch a last-bit difference in the draw.
+    "Random.float": "Random.init 42; let a = sdraws 3 (fun () -> Random.float 1.) in let b = Random.float 100. in let c = Random.float 0. in let d = Random.float (-2.5) in let e = Random.float 1e300 in sjoin sfl a ^ sfl b ^ \"|\" ^ sfl c ^ \"|\" ^ sfl d ^ \"|\" ^ sfl e",
+    "Random.bool": "Random.init 42; sbools (sdraws 24 (fun () -> Random.bool ()))",
+    "Random.bits32": "Random.init 42; sjoin Int32.to_string (sdraws 5 (fun () -> Random.bits32 ()))",
+    "Random.bits64": "Random.init 42; sjoin Int64.to_string (sdraws 5 (fun () -> Random.bits64 ()))",
+    "Random.nativebits": "Random.init 42; sjoin Nativeint.to_string (sdraws 5 (fun () -> Random.nativebits ()))",
+    # get_state hands back a copy: the default generator moves on
+    # without touching it, set_state replays the same sequence,
+    # and the saved state itself still yields that sequence's head.
+    "Random.get_state": "Random.init 42; let _ = sdraws 3 (fun () -> Random.int 1000) in let s = Random.get_state () in let a = sdraws 5 (fun () -> Random.int 1000) in Random.set_state s; let b = sdraws 5 (fun () -> Random.int 1000) in let c = Random.State.int s 1000 in sl a ^ sl b ^ si c",
+    "Random.set_state": "let s = Random.State.make [|7; 8|] in let a = sdraws 5 (fun () -> Random.State.int s 1000) in Random.set_state (Random.State.make [|7; 8|]); let b = sdraws 5 (fun () -> Random.int 1000) in Random.init 42; let saved = Random.get_state () in let _ = sdraws 10 (fun () -> Random.int 1000) in Random.set_state saved; let c = sdraws 5 (fun () -> Random.int 1000) in Random.set_state saved; let d = sdraws 5 (fun () -> Random.int 1000) in sl a ^ sl b ^ sl c ^ sl d",
+    # Random.State: independent states on a different seed from
+    # the default-state cases, interleaved where independence is
+    # the point.
+    "Random.State.make": "let a = Random.State.make [|1234567|] in let b = Random.State.make [|1; 2; 3|] in let a1 = sdraws 3 (fun () -> Random.State.int a 1000) in let b1 = sdraws 3 (fun () -> Random.State.int b 1000) in let a2 = sdraws 3 (fun () -> Random.State.int a 1000) in let e = Random.State.make [||] in let e1 = sdraws 3 (fun () -> Random.State.int e 1000) in let big = Random.State.make (Array.init 100 (fun i -> i * 13 + 1)) in let g = sdraws 3 (fun () -> Random.State.int big 1000) in sl a1 ^ sl b1 ^ sl a2 ^ sl e1 ^ sl g",
+    "Random.State.make_self_init": "let s = Random.State.make_self_init () in let t = Random.State.make_self_init () in let xs = sdraws 100 (fun () -> Random.State.int s 100) in let b = Random.State.bits t in let f = Random.State.float t 10. in sb (List.for_all (fun x -> x >= 0 && x < 100) xs) ^ \"/\" ^ sb (b >= 0 && b < 1073741824) ^ \"/\" ^ sb (f >= 0. && f <= 10.)",
+    "Random.State.copy": "let s = Random.State.make [|1234567|] in let _ = sdraws 3 (fun () -> Random.State.int s 1000) in let c = Random.State.copy s in let a = sdraws 5 (fun () -> Random.State.int s 1000) in let b = sdraws 5 (fun () -> Random.State.int c 1000) in let _ = sdraws 10 (fun () -> Random.State.int s 1000) in let d = Random.State.int c 1000 in sl a ^ sl b ^ si d",
+    "Random.State.bits": "let s = Random.State.make [|1234567|] in sl (sdraws 8 (fun () -> Random.State.bits s))",
+    "Random.State.int": "let s = Random.State.make [|1234567|] in let a = sdraws 6 (fun () -> Random.State.int s 100) in let b = Random.State.int s 0x3FFFFFFF in let e1 = sinvalid (fun () -> si (Random.State.int s 0)) in let e2 = sinvalid (fun () -> si (Random.State.int s (-5))) in let e3 = sinvalid (fun () -> si (Random.State.int s 0x40000000)) in let d = Random.State.int s 100 in sl a ^ si b ^ \"|\" ^ e1 ^ \",\" ^ e2 ^ \",\" ^ e3 ^ \"|\" ^ si d",
+    "Random.State.full_int": "let s = Random.State.make [|1234567|] in let a = Random.State.full_int s 100 in let b = Random.State.full_int s 0x40000000 in let c = Random.State.full_int s 0x80000000 in let d = Random.State.full_int s max_int in let e1 = sinvalid (fun () -> si (Random.State.full_int s 0)) in let e2 = sinvalid (fun () -> si (Random.State.full_int s (-1))) in sl [a; b; c; d] ^ \"|\" ^ e1 ^ \",\" ^ e2",
+    "Random.State.int32": "let s = Random.State.make [|1234567|] in let a = sdraws 4 (fun () -> Random.State.int32 s 1000l) in let b = Random.State.int32 s Int32.max_int in let e1 = sinvalid (fun () -> Int32.to_string (Random.State.int32 s 0l)) in sjoin Int32.to_string a ^ Int32.to_string b ^ \"|\" ^ e1",
+    "Random.State.nativeint": "let s = Random.State.make [|1234567|] in let a = sdraws 4 (fun () -> Random.State.nativeint s 1000n) in let b = Random.State.nativeint s Nativeint.max_int in let e1 = sinvalid (fun () -> Nativeint.to_string (Random.State.nativeint s 0n)) in sjoin Nativeint.to_string a ^ Nativeint.to_string b ^ \"|\" ^ e1",
+    "Random.State.int64": "let s = Random.State.make [|1234567|] in let a = sdraws 4 (fun () -> Random.State.int64 s 1000L) in let b = Random.State.int64 s Int64.max_int in let e1 = sinvalid (fun () -> Int64.to_string (Random.State.int64 s 0L)) in sjoin Int64.to_string a ^ Int64.to_string b ^ \"|\" ^ e1",
+    "Random.State.float": "let s = Random.State.make [|1234567|] in let a = sdraws 3 (fun () -> Random.State.float s 1.) in let b = Random.State.float s (-2.5) in sjoin sfl a ^ sfl b",
+    "Random.State.bool": "let s = Random.State.make [|1234567|] in sbools (sdraws 24 (fun () -> Random.State.bool s))",
+    "Random.State.bits32": "let s = Random.State.make [|1234567|] in sjoin Int32.to_string (sdraws 5 (fun () -> Random.State.bits32 s))",
+    "Random.State.bits64": "let s = Random.State.make [|1234567|] in sjoin Int64.to_string (sdraws 5 (fun () -> Random.State.bits64 s))",
+    "Random.State.nativebits": "let s = Random.State.make [|1234567|] in sjoin Nativeint.to_string (sdraws 5 (fun () -> Random.State.nativebits s))",
+    # Digest's string face. channel, file and input need real file
+    # IO and stay out of CASES on purpose: the enumeration still
+    # counts them, the report names them uncovered, and the exit
+    # code judges only the lines that ran, so honest coverage does
+    # not turn the gate red before the IO section lands.
+    "Digest.compare": "sl [Digest.compare (Digest.string \"a\") (Digest.string \"b\"); Digest.compare (Digest.string \"b\") (Digest.string \"a\"); Digest.compare (Digest.string \"a\") (Digest.string \"a\"); Digest.compare (Digest.from_hex \"00000000000000000000000000000000\") (Digest.from_hex \"ff000000000000000000000000000000\"); Digest.compare (Digest.from_hex \"01000000000000000000000000000000\") (Digest.from_hex \"00000000000000000000000000000000\"); Digest.compare (Digest.from_hex \"00000000000000000000000000000001\") (Digest.from_hex \"00000000000000000000000000000000\")]",
+    "Digest.equal": "sb (Digest.equal (Digest.string \"abc\") (Digest.string \"abc\")) ^ \"/\" ^ sb (Digest.equal (Digest.string \"abc\") (Digest.string \"abd\")) ^ \"/\" ^ sb (Digest.equal (Digest.string \"\") (Digest.from_hex \"d41d8cd98f00b204e9800998ecf8427e\"))",
+    # Lengths sit on MD5's padding boundaries (55/56, 63/64/65,
+    # 119/120/128), and the byte patterns cover NULs and every
+    # byte value, since a digest that stops at a NUL or pads a
+    # block wrong still looks right on \"abc\".
+    "Digest.string": "sjoin (fun n -> Digest.to_hex (Digest.string (String.make n 'x'))) [0; 1; 3; 55; 56; 57; 63; 64; 65; 119; 120; 128; 1000] ^ Digest.to_hex (Digest.string \"a\\000b\\000\") ^ \"/\" ^ Digest.to_hex (Digest.string (String.init 256 Char.chr)) ^ \"/\" ^ Digest.to_hex (Digest.string \"The quick brown fox jumps over the lazy dog\")",
+    "Digest.bytes": "let b = Bytes.of_string \"abc\" in let a = Digest.to_hex (Digest.bytes b) in Bytes.set b 0 'z'; a ^ \"/\" ^ Digest.to_hex (Digest.bytes b) ^ \"/\" ^ Digest.to_hex (Digest.bytes (Bytes.create 0)) ^ \"/\" ^ Digest.to_hex (Digest.bytes (Bytes.init 200 (fun i -> Char.chr (i mod 256))))",
+    "Digest.substring": "Digest.to_hex (Digest.substring \"hello world\" 6 5) ^ \"/\" ^ Digest.to_hex (Digest.substring \"hello\" 0 5) ^ \"/\" ^ Digest.to_hex (Digest.substring \"hello\" 5 0) ^ \"/\" ^ Digest.to_hex (Digest.substring \"hello\" 2 0) ^ \"|\" ^ sinvalid (fun () -> Digest.to_hex (Digest.substring \"abc\" (-1) 1)) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.substring \"abc\" 0 (-1))) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.substring \"abc\" 2 2)) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.substring \"abc\" 4 0))",
+    # Stock routes subbytes through substring, so its exception
+    # says Digest.substring on both sides.
+    "Digest.subbytes": "let b = Bytes.of_string \"hello world\" in Digest.to_hex (Digest.subbytes b 6 5) ^ \"/\" ^ Digest.to_hex (Digest.subbytes b 11 0) ^ \"/\" ^ Digest.to_hex (Digest.subbytes b 0 11) ^ \"|\" ^ sinvalid (fun () -> Digest.to_hex (Digest.subbytes b 10 2)) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.subbytes b (-1) 2))",
+    # output writes the raw sixteen bytes, and a real MD5's bytes
+    # are binary: they would break the one-line-per-case format
+    # and the harness's text decoding of the captured output,
+    # stdout and stderr alike. Digest.t is exposed as a string,
+    # though, so the sample outputs a known digest whose bytes
+    # happen to be printable (the hex below spells
+    # "raw-digest-bytes") and the line still proves output writes
+    # the digest verbatim rather than its hex.
+    "Digest.output": "print_string \"[\"; Digest.output stdout (Digest.from_hex \"7261772d6469676573742d6279746573\"); \"]\"",
+    "Digest.to_hex": "Digest.to_hex (Digest.string \"abc\") ^ \"/\" ^ Digest.to_hex (Digest.string \"\") ^ \"|\" ^ sinvalid (fun () -> Digest.to_hex (String.make 15 'a')) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (String.make 17 'a')) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex \"\")",
+    "Digest.from_hex": "Digest.to_hex (Digest.from_hex \"900150983cd24fb0d6963f7d28e17f72\") ^ \"/\" ^ Digest.to_hex (Digest.from_hex \"900150983CD24FB0D6963F7D28E17F72\") ^ \"/\" ^ Digest.to_hex (Digest.from_hex \"900150983cD24Fb0d6963F7d28E17f72\") ^ \"|\" ^ sinvalid (fun () -> Digest.to_hex (Digest.from_hex \"abcd\")) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.from_hex \"900150983cd24fb0d6963f7d28e17f7200\")) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.from_hex \"900150983cd24fb0d6963f7d28e17f7z\")) ^ \",\" ^ sinvalid (fun () -> Digest.to_hex (Digest.from_hex \"900150983cd24fb0d6963f7d28e17f7 \"))",
 }
+
+
+# Hashtbl's three interfaces -- the generic top level, Make, and
+# MakeSeeded -- declare the same twenty-two operations, so one
+# generator writes their samples against the three instantiations
+# in HEADER and the interfaces cannot drift apart in coverage. The
+# samples print traversal order in full and never sort: both sides
+# run the official bucket array over a caml_hash that matches value
+# for value, so iter, fold and to_seq order is exactly what this is
+# here to prove, and sorting would hide a bucket-layout bug behind
+# a green line. Randomised tables are the exception and check
+# function only (length, find, mem, an order-free sum), because
+# their seed is real entropy on both sides.
+#
+# Every mutation is sequenced with ; or let before a string gets
+# built, for the same unspecified-evaluation-order reason as the
+# Random cases. The fixture has real collisions at sixteen buckets
+# (date, lemon and mango share one, elder and nut another) and a
+# shadowed "fig", so head insertion, in-place replace and remove
+# restoring the hidden binding all show up in the order. The big
+# table starts at sixteen buckets and takes three hundred
+# bindings, which resizes it four times.
+def _hashtbl_interface(mod, fixture, big, show, create):
+    buckets = "; ".join(
+        f"({mod}.stats ({create(n)})).Hashtbl.num_buckets"
+        for n in (-5, 0, 1, 16, 17, 32, 33, 100, 1000))
+    return {
+        "create": f"sl [{buckets}] ^ {show} ({create(16)}) ^ si ({mod}.length ({create(16)}))",
+        # clear keeps the bucket array the resizes grew; reset
+        # shrinks back to the initial size. The stats lines say
+        # which is which, and both tables get reused afterwards.
+        "clear": f"let h = {big} in {mod}.clear h; let t = {fixture} in {mod}.clear t; {mod}.add t \"new\" 5; sstats ({mod}.stats h) ^ \"|\" ^ {show} t ^ si ({mod}.length t)",
+        "reset": f"let h = {big} in {mod}.reset h; let t = {fixture} in {mod}.reset t; {mod}.add t \"fig\" 51; {mod}.add t \"apple\" 1; sstats ({mod}.stats h) ^ \"|\" ^ {show} t",
+        # Mutating the copy and then the original: neither may see
+        # the other's edits, including the in-place replaces.
+        "copy": f"let h = {fixture} in let c = {mod}.copy h in {mod}.replace c \"fig\" 7; {mod}.remove c \"apple\"; {mod}.add c \"pear\" 121; {mod}.replace h \"nut\" 8; {show} h ^ \"|\" ^ {show} c ^ sl ({mod}.find_all c \"fig\")",
+        "add": f"let h = {fixture} in {mod}.add h \"pear\" 121; {mod}.add h \"apple\" 1000; {show} h ^ si ({mod}.length h) ^ \"/\" ^ si ({mod}.find h \"apple\") ^ sl ({mod}.find_all h \"apple\")",
+        "find": f"let h = {fixture} in print_string (si ({mod}.find h \"fig\") ^ \"/\" ^ si ({mod}.find h \"apple\") ^ \"/\" ^ si ({mod}.find h \"olive\") ^ \"/\"); si ({mod}.find h \"pear\")",
+        "find_opt": f"let h = {fixture} in so ({mod}.find_opt h \"fig\") ^ \"/\" ^ so ({mod}.find_opt h \"pear\") ^ \"/\" ^ so ({mod}.find_opt ({create(16)}) \"fig\")",
+        "find_all": f"let h = {fixture} in {mod}.add h \"fig\" 1000; sl ({mod}.find_all h \"fig\") ^ sl ({mod}.find_all h \"apple\") ^ sl ({mod}.find_all h \"pear\")",
+        "mem": f"let h = {fixture} in let a = {mod}.mem h \"fig\" in let b = {mod}.mem h \"pear\" in {mod}.remove h \"fig\"; let c = {mod}.mem h \"fig\" in {mod}.remove h \"fig\"; sb a ^ \"/\" ^ sb b ^ \"/\" ^ sb c ^ \"/\" ^ sb ({mod}.mem h \"fig\")",
+        # Removing the shadowing "fig" restores the hidden 51;
+        # removing an absent key does nothing; "date" sits at the
+        # tail of a three-long bucket.
+        "remove": f"let h = {fixture} in {mod}.remove h \"fig\"; let a = {mod}.find h \"fig\" in {mod}.remove h \"pear\"; {mod}.remove h \"apple\"; {mod}.remove h \"date\"; si a ^ \"|\" ^ {show} h ^ si ({mod}.length h)",
+        # "lemon" is the middle of its bucket and "fig" has a hidden
+        # binding: replace rewrites the cell it finds, so positions
+        # and the hidden value survive, while "pear" arrives new.
+        "replace": f"let h = {fixture} in {mod}.replace h \"lemon\" 888; {mod}.replace h \"fig\" 777; {mod}.replace h \"pear\" 121; {show} h ^ sl ({mod}.find_all h \"fig\") ^ si ({mod}.length h)",
+        "iter": f"let r = ref \"\" and n = ref 0 in {mod}.iter (fun k v -> incr n; r := !r ^ k ^ \":\" ^ si v ^ \";\") {fixture}; !r ^ si !n",
+        # Drops "fig" (both bindings) and "nut", rewrites the rest.
+        "filter_map_inplace": f"let h = {fixture} in {mod}.filter_map_inplace (fun k v -> if String.length k <= 3 then None else if k = \"apple\" then Some (v + 1000) else Some (v * 2)) h; {show} h ^ si ({mod}.length h)",
+        # Full order for the fixture, plus an order-sensitive
+        # rolling code over the resized table: three hundred
+        # bindings printed whole would bury the report when it
+        # mismatches, but the code still changes if any two
+        # bindings swap places.
+        "fold": f"{mod}.fold (fun k v a -> a ^ k ^ \":\" ^ si v ^ \";\") {fixture} \"<\" ^ \">|\" ^ si ({mod}.fold (fun _ v a -> (a * 31 + v) land 0xffffffff) {big} 0) ^ \"/\" ^ si ({mod}.fold (fun _ v a -> a + v) {fixture} 0)",
+        "length": f"let h = {fixture} in let a = {mod}.length h in {mod}.add h \"fig\" 1; let b = {mod}.length h in {mod}.remove h \"fig\"; {mod}.remove h \"pear\"; si a ^ \"/\" ^ si ({mod}.length ({create(16)})) ^ \"/\" ^ si b ^ \"/\" ^ si ({mod}.length h)",
+        "stats": f"sstats ({mod}.stats {fixture}) ^ \"|\" ^ sstats ({mod}.stats ({create(16)})) ^ \"|\" ^ sstats ({mod}.stats {big})",
+        "to_seq": f"skvs (List.of_seq ({mod}.to_seq {fixture}))",
+        "to_seq_keys": f"String.concat \",\" (List.of_seq ({mod}.to_seq_keys {fixture}))",
+        "to_seq_values": f"sl (List.of_seq ({mod}.to_seq_values {fixture}))",
+        "add_seq": f"let h = {fixture} in {mod}.add_seq h (List.to_seq [(\"pear\", 121); (\"fig\", 1000); (\"plum\", 131); (\"pear\", 122)]); {show} h ^ sl ({mod}.find_all h \"pear\") ^ si ({mod}.length h)",
+        "replace_seq": f"let h = {fixture} in {mod}.replace_seq h (List.to_seq [(\"lemon\", 888); (\"pear\", 121); (\"lemon\", 889); (\"fig\", 777)]); {show} h ^ si ({mod}.length h)",
+        # of_seq replaces as it goes, so the late "fig" and "apple"
+        # rewrite the cells the early ones made instead of shadowing
+        # them -- the order differs from the fixture's on purpose.
+        "of_seq": f"let h = {mod}.of_seq (List.to_seq (sweep_words @ [(\"fig\", 999); (\"pear\", 121); (\"apple\", 1000)])) in {show} h ^ sstats ({mod}.stats h)",
+    }
+
+
+def _hashtbl_functional(mod, h="h"):
+    """What a randomised table can honestly be asked: everything
+    that does not depend on bucket order. find_all stays in because
+    the bindings of one key are promised in reverse introduction
+    order however the buckets fell."""
+    return (f"si ({mod}.length {h}) ^ \"/\" ^ si ({mod}.find {h} \"fig\") "
+            f"^ sl ({mod}.find_all {h} \"fig\") ^ \"/\" "
+            f"^ sb ({mod}.mem {h} \"apple\") ^ sb ({mod}.mem {h} \"pear\") "
+            f"^ \"/\" ^ si ({mod}.fold (fun _ v a -> a + v) {h} 0)")
+
+
+for _prefix, _args in (
+        ("Hashtbl", ("Hashtbl", "(sweep_ht ())", "(sweep_ht_big ())", "sht",
+                     lambda n: f"Hashtbl.create ~random:false ({n})")),
+        ("Hashtbl.Make", ("SweepHash", "(sweep_make ())", "(sweep_make_big ())",
+                          "shmake", lambda n: f"SweepHash.create ({n})")),
+        ("Hashtbl.MakeSeeded",
+         ("SweepSeeded", "(sweep_seeded ())", "(sweep_seeded_big ())", "shseeded",
+          lambda n: f"SweepSeeded.create ~random:false ({n})"))):
+    CASES.update({f"{_prefix}.{name}": expr
+                  for name, expr in _hashtbl_interface(*_args).items()})
+
+# The two interfaces with a ~random parameter also show the default
+# table in full order -- before randomize runs, the default is the
+# deterministic one -- and a ~random:true table checked for
+# function only. Make has no parameter to show; its tables are
+# never randomised, which the randomize case proves at the end.
+CASES["Hashtbl.create"] += (
+    " ^ \"|\" ^ sht (sweep_ht_fill (Hashtbl.create 16))"
+    " ^ \"|\" ^ (let h = sweep_ht_fill (Hashtbl.create ~random:true 16) in "
+    + _hashtbl_functional("Hashtbl") + ")")
+CASES["Hashtbl.MakeSeeded.create"] += (
+    " ^ \"|\" ^ shseeded (sweep_seeded_fill (SweepSeeded.create 16))"
+    " ^ \"|\" ^ (let h = sweep_seeded_fill (SweepSeeded.create ~random:true 16) in "
+    + _hashtbl_functional("SweepSeeded") + ")")
+# Only the generic table takes arbitrary keys, so the key shapes
+# live here: ints across the range, tuples, and floats, where
+# compare makes nan findable and -0. shadows 0.
+CASES["Hashtbl.add"] += (
+    " ^ \"|\" ^ sbindings (List.of_seq (Hashtbl.to_seq (sweep_ht_int ())))"
+    " ^ \"|\" ^ sweep_ht_tuple () ^ \"|\" ^ sweep_ht_float ()")
+
+CASES.update({
+    # False here because randomize runs last (see main) and the
+    # harness scrubs OCAMLRUNPARAM; the randomize case shows the
+    # transition itself.
+    "Hashtbl.is_randomized": "sb (Hashtbl.is_randomized ())",
+    # Process-wide and one-way, so main moves this case to the very
+    # end of the program. After it, default generic and seeded
+    # tables get real entropy and answer functional questions only,
+    # while ~random:false and Make -- whose hash takes no seed --
+    # still print their full deterministic order.
+    "Hashtbl.randomize":
+        "let before = Hashtbl.is_randomized () in Hashtbl.randomize (); "
+        "let h = sweep_ht_fill (Hashtbl.create 16) in "
+        "let s = sweep_seeded_fill (SweepSeeded.create 16) in "
+        "sb before ^ \"->\" ^ sb (Hashtbl.is_randomized ()) ^ \"|\" ^ "
+        + _hashtbl_functional("Hashtbl") + " ^ \"|\" ^ "
+        + _hashtbl_functional("SweepSeeded", "s")
+        + " ^ \"|\" ^ sht (sweep_ht ()) ^ \"|\" ^ shmake (sweep_make ())",
+    # rebuild rehashes into a fresh array of the same size, tail-
+    # appending each bucket, so order and histogram survive; the
+    # rolling codes check that on the resized table too, and the
+    # ~random:true rebuild answers for function only.
+    "Hashtbl.rebuild":
+        "let h = sweep_ht () in let r = Hashtbl.rebuild ~random:false h in "
+        "let d = Hashtbl.rebuild h in Hashtbl.replace r \"fig\" 7; "
+        "let b = sweep_ht_big () in let rb = Hashtbl.rebuild ~random:false b in "
+        "let code = fun t -> Hashtbl.fold (fun _ v a -> (a * 31 + v) land 0xffffffff) t 0 in "
+        "let x = Hashtbl.rebuild ~random:true h in "
+        "sht d ^ \"|\" ^ si (Hashtbl.find h \"fig\") ^ \"/\" ^ si (Hashtbl.find r \"fig\") "
+        "^ \"|\" ^ si (code b) ^ \"/\" ^ si (code rb) ^ sstats (Hashtbl.stats rb) "
+        "^ \"|\" ^ " + _hashtbl_functional("Hashtbl", "x"),
+    # The polymorphic hash, value for value. Labels keep a mismatch
+    # readable. No closures: their hash takes in a code pointer, so
+    # the value is not reproducible across compilers and a sample
+    # would be testing addresses, not caml_hash. Cyclic structures
+    # do belong here -- the .mli promises termination, and the
+    # count budget is what delivers it.
+    "Hashtbl.hash": """shashes [
+      ("i0", Hashtbl.hash 0); ("i1", Hashtbl.hash 1);
+      ("i-1", Hashtbl.hash (-1)); ("i42", Hashtbl.hash 42);
+      ("i-999", Hashtbl.hash (-999)); ("imax", Hashtbl.hash max_int);
+      ("imin", Hashtbl.hash min_int);
+      ("s-empty", Hashtbl.hash ""); ("s-a", Hashtbl.hash "a");
+      ("s-abc", Hashtbl.hash "abc"); ("s-nul", Hashtbl.hash "a\\000b");
+      ("s-nulonly", Hashtbl.hash "\\000\\000\\000");
+      ("s-ff", Hashtbl.hash "\\255\\254\\253");
+      ("s31", Hashtbl.hash (String.make 31 'x'));
+      ("s32", Hashtbl.hash (String.make 32 'x'));
+      ("s33", Hashtbl.hash (String.make 33 'x'));
+      ("s-long", Hashtbl.hash (String.init 200 (fun i -> Char.chr (i mod 251))));
+      ("s-1000", Hashtbl.hash (String.make 1000 'x'));
+      ("f0", Hashtbl.hash 0.); ("f-0", Hashtbl.hash (-0.));
+      ("f-nan", Hashtbl.hash nan); ("f1.5", Hashtbl.hash 1.5);
+      ("f-1.5", Hashtbl.hash (-1.5)); ("f-inf", Hashtbl.hash infinity);
+      ("f--inf", Hashtbl.hash neg_infinity);
+      ("f-big", Hashtbl.hash 1e300); ("f-denorm", Hashtbl.hash 5e-324);
+      ("true", Hashtbl.hash true); ("false", Hashtbl.hash false);
+      ("unit", Hashtbl.hash ()); ("char", Hashtbl.hash 'a');
+      ("char0", Hashtbl.hash '\\000');
+      ("none", Hashtbl.hash None); ("some1", Hashtbl.hash (Some 1));
+      ("some-s", Hashtbl.hash (Some "a"));
+      ("pair", Hashtbl.hash (1, 2)); ("pair-s", Hashtbl.hash (1, "a"));
+      ("triple", Hashtbl.hash (1, "a", 3.5));
+      ("pair-ss", Hashtbl.hash ("a", "b"));
+      ("tuple5", Hashtbl.hash (1, 2, 3, 4, 5));
+      ("list-empty", Hashtbl.hash []); ("list1", Hashtbl.hash [1]);
+      ("list3", Hashtbl.hash [1; 2; 3]);
+      ("list-s", Hashtbl.hash ["a"; "b"]);
+      ("list-f", Hashtbl.hash [1.5; 2.5]);
+      ("rec", Hashtbl.hash { sx = 1; sy = "a"; sz = 1.5 });
+      ("frec", Hashtbl.hash { fa = 1.5; fb = 2.5 });
+      ("varA", Hashtbl.hash SweepA); ("varD", Hashtbl.hash SweepD);
+      ("varB", Hashtbl.hash (SweepB 1));
+      ("varC", Hashtbl.hash (SweepC ("a", 2)));
+      ("arr-empty", Hashtbl.hash ([||] : int array));
+      ("arr", Hashtbl.hash [|1; 2; 3|]);
+      ("arr-f", Hashtbl.hash [|1.5; 2.5|]);
+      ("arr-f-empty", Hashtbl.hash ([||] : float array));
+      ("arr-s", Hashtbl.hash [|"a"; "b"|]);
+      ("arr-nested", Hashtbl.hash [|[|1|]; [|2; 3|]|]);
+      ("i32-0", Hashtbl.hash 0l); ("i32", Hashtbl.hash 123456l);
+      ("i32-1", Hashtbl.hash (-1l));
+      ("i32max", Hashtbl.hash Int32.max_int);
+      ("i64-0", Hashtbl.hash 0L);
+      ("i64", Hashtbl.hash 1234567890123L);
+      ("i64-1", Hashtbl.hash (-1L));
+      ("i64min", Hashtbl.hash Int64.min_int);
+      ("native", Hashtbl.hash 123456n);
+      ("bytes", Hashtbl.hash (Bytes.of_string "abc"));
+      ("ref", Hashtbl.hash (ref 1));
+      ("exn-failure", Hashtbl.hash (Failure "x"));
+      ("exn-notfound", Hashtbl.hash Not_found);
+      ("exn-invalid", Hashtbl.hash (Invalid_argument "y"));
+      ("lazy", Hashtbl.hash (Lazy.from_val 42));
+      ("cyclic", sweep_cyclic_hash ());
+      ("list50", Hashtbl.hash (List.init 50 (fun i -> i)));
+      ("list50-late", Hashtbl.hash (List.init 50 (fun i -> if i = 49 then 999 else i)));
+      ("list50-early", Hashtbl.hash (List.init 50 (fun i -> if i = 0 then 999 else i)));
+      ("tree8", Hashtbl.hash (sweep_tree 8 0));
+      ("chain200", Hashtbl.hash (sweep_chain 200));
+      ("nested", Hashtbl.hash [[[[1; 2]; [3]]; [[4]]]; [[[5; 6]]]]);
+      ("f0-eq", if Hashtbl.hash 0. = Hashtbl.hash (-0.) then 1 else 0)]""",
+    # hash is hash_param 10 100, so that pair repeats values from
+    # the case above on purpose. A total past 256 caps at 256, a
+    # zero or negative budget hashes nothing, and the deep list
+    # and tree separate the meaningful budget from the total one:
+    # list50-late above collides with list50 at the default budget
+    # and stops colliding once the budget reaches the tail.
+    "Hashtbl.hash_param": """shashes [
+      ("0-0", Hashtbl.hash_param 0 0 [1; 2; 3]);
+      ("0-100", Hashtbl.hash_param 0 100 [1; 2; 3]);
+      ("neg", Hashtbl.hash_param (-1) (-1) [1; 2; 3]);
+      ("1-1", Hashtbl.hash_param 1 1 (List.init 50 (fun i -> i)));
+      ("1-100", Hashtbl.hash_param 1 100 (List.init 50 (fun i -> i)));
+      ("2-100", Hashtbl.hash_param 2 100 (List.init 50 (fun i -> i)));
+      ("5-10", Hashtbl.hash_param 5 10 (List.init 50 (fun i -> i)));
+      ("10-3", Hashtbl.hash_param 10 3 (List.init 50 (fun i -> i)));
+      ("3-0", Hashtbl.hash_param 3 0 (List.init 50 (fun i -> i)));
+      ("10-100", Hashtbl.hash_param 10 100 (List.init 50 (fun i -> i)));
+      ("10-256", Hashtbl.hash_param 10 256 (List.init 50 (fun i -> i)));
+      ("10-1000", Hashtbl.hash_param 10 1000 (List.init 50 (fun i -> i)));
+      ("100-100", Hashtbl.hash_param 100 100 (List.init 50 (fun i -> i)));
+      ("1000-1000", Hashtbl.hash_param 1000 1000 (List.init 50 (fun i -> i)));
+      ("deep-late", Hashtbl.hash_param 1000 1000 (List.init 50 (fun i -> if i = 49 then 999 else i)));
+      ("str-1-1", Hashtbl.hash_param 1 1 "abcdefghijklmnopqrstuvwxyz");
+      ("str-0-100", Hashtbl.hash_param 0 100 "abcdefghijklmnopqrstuvwxyz");
+      ("nested-4-8", Hashtbl.hash_param 4 8 [List.init 20 (fun i -> i); List.init 20 (fun i -> i + 100)]);
+      ("nested-100-256", Hashtbl.hash_param 100 256 [List.init 20 (fun i -> i); List.init 20 (fun i -> i + 100)]);
+      ("tree-1000", Hashtbl.hash_param 1000 1000 (sweep_tree 8 0));
+      ("tree-4-8", Hashtbl.hash_param 4 8 (sweep_tree 8 0));
+      ("chain-1000", Hashtbl.hash_param 1000 1000 (sweep_chain 200));
+      ("tuple-2-2", Hashtbl.hash_param 2 2 (1, "a", 3.5, [1; 2; 3]));
+      ("farr-1-1", Hashtbl.hash_param 1 1 [|1.5; 2.5; 3.5|])]""",
+    "Hashtbl.seeded_hash": """shashes [
+      ("0-abc", Hashtbl.seeded_hash 0 "abc");
+      ("42-abc", Hashtbl.seeded_hash 42 "abc");
+      ("-1-abc", Hashtbl.seeded_hash (-1) "abc");
+      ("neg", Hashtbl.seeded_hash (-12345) "abc");
+      ("max", Hashtbl.seeded_hash max_int (1, "a"));
+      ("min", Hashtbl.seeded_hash min_int (1, "a"));
+      ("42-int", Hashtbl.seeded_hash 42 12345);
+      ("42-list", Hashtbl.seeded_hash 42 [1; 2; 3]);
+      ("12345-fig", Hashtbl.seeded_hash 12345 "fig");
+      ("42-empty", Hashtbl.seeded_hash 42 "");
+      ("42-nan", Hashtbl.seeded_hash 42 nan);
+      ("42-tree", Hashtbl.seeded_hash 42 (sweep_tree 8 0))]""",
+    "Hashtbl.seeded_hash_param": """shashes [
+      ("10-100-42", Hashtbl.seeded_hash_param 10 100 42 "abc");
+      ("10-100-0", Hashtbl.seeded_hash_param 10 100 0 "abc");
+      ("1-1-42", Hashtbl.seeded_hash_param 1 1 42 (List.init 50 (fun i -> i)));
+      ("0-0-42", Hashtbl.seeded_hash_param 0 0 42 [1; 2; 3]);
+      ("1000-1000-neg", Hashtbl.seeded_hash_param 1000 1000 (-7) (List.init 50 (fun i -> i)));
+      ("4-8-12345", Hashtbl.seeded_hash_param 4 8 12345 (sweep_tree 8 0));
+      ("10-100-max", Hashtbl.seeded_hash_param 10 100 max_int (1, "a", 3.5))]""",
+})
 
 HEADER = """
 let si = string_of_int
@@ -543,6 +1018,132 @@ let dec d =
   string_of_int (Uchar.utf_decode_length d) ^ ":"
   ^ string_of_int (Uchar.to_int (Uchar.utf_decode_uchar d)) ^ ":"
   ^ sb (Uchar.utf_decode_is_valid d)
+module SweepMap = Map.Make (Int)
+module SweepSet = Set.Make (Int)
+let spair (k, v) = string_of_int k ^ ":" ^ string_of_int v
+let sbindings l =
+  "{" ^ List.fold_left (fun a p -> a ^ spair p ^ ";") "" l ^ "}"
+let smp m = sbindings (SweepMap.bindings m)
+let sst s = sl (SweepSet.elements s)
+let spairopt = function Some p -> "Some " ^ spair p | None -> "None"
+(* Built out of order on purpose, so choose sees a tree the
+   rebalancing actually shaped, not a degenerate insert run. *)
+let sweep_map =
+  List.fold_left (fun m (k, v) -> SweepMap.add k v m) SweepMap.empty
+    [(5, 50); (1, 10); (9, 90); (3, 30); (7, 70); (2, 20); (8, 80)]
+let sweep_map2 =
+  List.fold_left (fun m (k, v) -> SweepMap.add k v m) SweepMap.empty
+    [(9, 900); (4, 400); (3, 300); (10, 1000); (0, 5)]
+let sweep_set = SweepSet.of_list [5; 1; 9; 3; 7; 2; 8; 3]
+let sweep_set2 = SweepSet.of_list [9; 4; 3; 10; 0; 4]
+let sinvalid f = try f () with Invalid_argument s -> "Invalid:" ^ s
+let sjoin f l =
+  "[" ^ List.fold_left (fun a x -> a ^ f x ^ ";") "" l ^ "]"
+(* Draws in the order they happen. List.init calls its function
+   back to front, so a sequence of Random draws through it would
+   print reversed against the order the state actually moved. *)
+let rec sdraws n f =
+  if n <= 0 then [] else let x = f () in x :: sdraws (n - 1) f
+let sfl x = string_of_float x ^ "/" ^ Int64.to_string (Int64.bits_of_float x)
+let sbools l =
+  List.fold_left (fun a b -> a ^ (if b then "t" else "f")) "" l
+let shashes l =
+  String.concat " " (List.map (fun (n, v) -> n ^ "=" ^ si v) l)
+(* Shapes for the hash cases: a mixed record, an all-float record
+   (the flat float block), constant and carrying constructors, and
+   structures deep enough to run out of hash budget. *)
+type sweep_rec = { sx : int; sy : string; sz : float }
+type sweep_frec = { fa : float; fb : float }
+type sweep_var = SweepA | SweepB of int | SweepC of string * int | SweepD
+type sweep_tree = SweepLeaf of int | SweepNode of sweep_tree * sweep_tree
+let rec sweep_tree d n =
+  if d = 0 then SweepLeaf n
+  else SweepNode (sweep_tree (d - 1) n, sweep_tree (d - 1) (n + 1))
+let rec sweep_chain n =
+  if n = 0 then SweepLeaf 0 else SweepNode (SweepLeaf n, sweep_chain (n - 1))
+type sweep_cyc = { mutable snext : sweep_cyc option; sid : int }
+let sweep_cyclic_hash () =
+  let a = { snext = None; sid = 7 } in
+  let b = { snext = Some a; sid = 8 } in
+  a.snext <- Some b;
+  Hashtbl.hash a
+(* Hashtbl fixtures. The builders return a fresh table per call
+   because the cases mutate what they get. Make hashes with
+   Hashtbl.hash itself, so its order matches the generic table's;
+   MakeSeeded offsets the library seed, because ~random:false
+   passes seed 0 and an unoffset seeded_hash would leave the
+   deterministic samples never exercising a nonzero seed. *)
+module SweepHash = Hashtbl.Make (struct
+    type t = string
+    let equal = String.equal
+    let hash = Hashtbl.hash
+  end)
+module SweepSeeded = Hashtbl.MakeSeeded (struct
+    type t = string
+    let equal = String.equal
+    let hash seed s = Hashtbl.seeded_hash (seed + 12345) s
+  end)
+let sweep_words =
+  [("apple", 1); ("banana", 11); ("cherry", 21); ("date", 31);
+   ("elder", 41); ("fig", 51); ("grape", 61); ("kiwi", 71);
+   ("lemon", 81); ("mango", 91); ("nut", 101); ("olive", 111)]
+let skvs l =
+  "{" ^ List.fold_left (fun a (k, v) -> a ^ k ^ ":" ^ si v ^ ";") "" l ^ "}"
+let sht h = skvs (List.of_seq (Hashtbl.to_seq h))
+let shmake h = skvs (List.of_seq (SweepHash.to_seq h))
+let shseeded h = skvs (List.of_seq (SweepSeeded.to_seq h))
+let sstats s =
+  si s.Hashtbl.num_bindings ^ "/" ^ si s.Hashtbl.num_buckets ^ "/"
+  ^ si s.Hashtbl.max_bucket_length ^ sa s.Hashtbl.bucket_histogram
+let sweep_ht_fill h =
+  List.iter (fun (k, v) -> Hashtbl.add h k v) sweep_words;
+  Hashtbl.add h "fig" 999; h
+let sweep_make_fill h =
+  List.iter (fun (k, v) -> SweepHash.add h k v) sweep_words;
+  SweepHash.add h "fig" 999; h
+let sweep_seeded_fill h =
+  List.iter (fun (k, v) -> SweepSeeded.add h k v) sweep_words;
+  SweepSeeded.add h "fig" 999; h
+let sweep_ht () = sweep_ht_fill (Hashtbl.create ~random:false 16)
+let sweep_make () = sweep_make_fill (SweepHash.create 16)
+let sweep_seeded () = sweep_seeded_fill (SweepSeeded.create ~random:false 16)
+(* Sixteen buckets to three hundred bindings: four resizes, ending
+   at 256 buckets, so stats and the order code both see rehashing
+   that really happened. *)
+let sweep_ht_big () =
+  let h = Hashtbl.create ~random:false 16 in
+  for i = 0 to 299 do Hashtbl.add h ("k" ^ si i) i done; h
+let sweep_make_big () =
+  let h = SweepHash.create 16 in
+  for i = 0 to 299 do SweepHash.add h ("k" ^ si i) i done; h
+let sweep_seeded_big () =
+  let h = SweepSeeded.create ~random:false 16 in
+  for i = 0 to 299 do SweepSeeded.add h ("k" ^ si i) i done; h
+let sweep_ht_int () =
+  let h = Hashtbl.create ~random:false 16 in
+  List.iter (fun (k, v) -> Hashtbl.add h k v)
+    [(0, 0); (1, 10); (-1, 20); (42, 30); (1000, 40); (-999, 50);
+     (7, 60); (8, 70); (9, 80); (10, 90); (123456, 100);
+     (max_int, 110); (min_int, 120)];
+  h
+let sweep_ht_tuple () =
+  let h = Hashtbl.create ~random:false 16 in
+  List.iter (fun (k, v) -> Hashtbl.add h k v)
+    [(("a", 1), 10); (("a", 2), 20); (("b", 1), 30); (("", 0), 40);
+     (("a", -1), 50); (("longer key", 999), 60)];
+  "{" ^ List.fold_left
+          (fun a ((s, i), v) -> a ^ s ^ "," ^ si i ^ ":" ^ si v ^ ";")
+          "" (List.of_seq (Hashtbl.to_seq h))
+  ^ "}" ^ si (Hashtbl.find h ("a", 2))
+let sweep_ht_float () =
+  let h = Hashtbl.create ~random:false 16 in
+  Hashtbl.add h nan 1; Hashtbl.add h 0. 2; Hashtbl.add h (-0.) 3;
+  Hashtbl.add h 1.5 4; Hashtbl.add h infinity 5;
+  "{" ^ List.fold_left
+          (fun a (k, v) -> a ^ string_of_float k ^ ":" ^ si v ^ ";")
+          "" (List.of_seq (Hashtbl.to_seq h))
+  ^ "}" ^ si (Hashtbl.find h nan) ^ "/" ^ si (Hashtbl.find h 0.)
+  ^ sl (Hashtbl.find_all h (-0.)) ^ si (Hashtbl.length h)
 let run name f =
   print_string name; print_char '=';
   (try print_string (f ())
@@ -569,11 +1170,24 @@ def surface():
         text = re.sub(r"\(\*.*?\*\)", "", text, flags=re.S)
         for m in re.finditer(r"^(?:val|external)\s+([a-z][a-zA-Z0-9_']*)", text, re.M):
             names.append(f"{mod}.{m.group(1)}")
-    # The one submodule in the surface so far: Array.Floatarray's
-    # externals are indented in array.mli, so the top-level regex
-    # misses them and they join by name.
-    names += [f"Array.Floatarray.{n}" for n in
-              ["create", "length", "get", "set", "unsafe_get", "unsafe_set"]]
+    # The nested surfaces in SIGNATURES. Cut each signature out
+    # first and scan only inside it: scanning a whole file for
+    # indented vals would also catch the input signatures --
+    # OrderedType's compare, HashedType's equal and hash -- which
+    # are the caller's to supply, not the library's to test. None
+    # of these signatures nests a sig of its own, so the first end
+    # at the start of a line closes it; if a future one does nest
+    # one, this cut needs to count depth instead.
+    for mod, locator, prefix in SIGNATURES:
+        path = os.path.join(stdlib, mod.lower() + ".mli")
+        text = re.sub(r"\(\*.*?\*\)", "", open(path).read(), flags=re.S)
+        sig = re.search(locator + r"(.*?)^\s*end\b",
+                        text, flags=re.S | re.M)
+        if sig is None:
+            raise SystemExit(f"sweep: no {prefix} signature found in {path}")
+        for m in re.finditer(r"^\s*(?:val|external)\s+([a-z][a-zA-Z0-9_']*)",
+                             sig.group(1), re.M):
+            names.append(f"{prefix}.{m.group(1)}")
     return names
 
 
@@ -582,6 +1196,14 @@ def main():
     names = surface()
     covered = [n for n in names if n in CASES]
     missing = [n for n in names if n not in CASES]
+    # Hashtbl.randomize is a process-wide, one-way switch, and
+    # of_seq and the default create have no ~random:false to hide
+    # behind, so the case that flips it runs last whatever order
+    # the .mli declares things in. Everything before it can then
+    # compare bucket order honestly, defaults included.
+    if "Hashtbl.randomize" in covered:
+        covered.remove("Hashtbl.randomize")
+        covered.append("Hashtbl.randomize")
     src = os.path.join(WORK, "sweep.ml")
     with open(src, "w") as f:
         f.write(HEADER)
@@ -599,7 +1221,16 @@ def main():
                 f.write(f"  run {json.dumps(name)} (fun () -> {CASES[name]});\n")
             f.write("  ()\n")
         f.write("let () = " + "; ".join(f"chunk{i} ()" for i in range(len(chunks))) + "\n")
-    ref = subprocess.run(["ocaml", src], capture_output=True, text=True)
+    # An OCAMLRUNPARAM with the R flag in the caller's environment
+    # would randomise default hash tables on both sides, each with
+    # its own entropy, and the order cases would fail for a reason
+    # that has nothing to do with the compiler. The vendored
+    # hashtbl reads the same variables stock does, so both runs get
+    # them scrubbed.
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("OCAMLRUNPARAM", "CAMLRUNPARAM")}
+    ref = subprocess.run(["ocaml", src], capture_output=True, text=True,
+                         env=env)
     build = subprocess.run(
         [os.path.join(HERE, "compile.sh"), src, "-o", os.path.join(WORK, "sweep")],
         capture_output=True, text=True)
@@ -608,7 +1239,8 @@ def main():
         print(build.stdout[-2000:], build.stderr[-2000:])
         return 1
     got = subprocess.run([os.path.join(WORK, "sweep")],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=30,
+                         env=env)
     ref_lines = ref.stdout.splitlines()
     got_lines = got.stdout.splitlines()
     passed = sum(1 for a, b in zip(ref_lines, got_lines) if a == b)

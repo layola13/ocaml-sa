@@ -813,3 +813,49 @@ sweep 分块绕开了，但真程序的大 main 会撞同一面墙，单子发�
 函子，形状已经通了；Hashtbl 要自己实现 caml_hash，因为哈希值可观察；
 IO/Sys 等 arena_alloc 切新后端后接 fd 出口最顺。Printf 仍是最贵的一块，
 我排在这两节之后。
+
+## 第十七小节：Map/Set/Hashtbl/Random/Digest，加前端函数拆分和 arena_alloc（完成）
+
+map.ml、set.ml、hashtbl.ml、random.ml 未改一字 vendored。Hashtbl 的官方
+源码只有一个 external，就是 caml_hash，所以桶结构、resize 时机和迭代序
+都靠 vendoring 免费拿到，硬活全在哈希。caml_hash 先写成 Python 模型对
+本机 4.14.1 逐值验过（定向 1516 组参数、随机共享/环图 9600 组、真实值
+186 组），再翻成 SA 运行时：MurmurHash3 的 MIX 和 fmix32、广度优先
+256 队列、count 在循环头检查、浮点归一 -0. 和所有 NaN、自定义块按
+tag 分路。Hashtbl.hash 的数值和原版逐值一致，非随机迭代序直接比不排序，
+randomize 之后只比功能。闭包哈希含代码地址，跨实现不可复现，sweep 不打
+它的具体值，注释写了为什么。这一节还挖出一个旧 bug：全序 compare f f
+原版回 0，我们先查 closure tag 而抛异常，现在 total 且同字先回 0，
+关系比较没有这个捷径，f = f 仍抛、[|nan|] 同指针仍不等。
+
+Random 是官方源码，init 42 的序列和原版一致，播种走 Digest。Digest 的
+MD5 本体映射 sa_std 的 sa_md5（28 个向量对 hashlib 全对），十六进制面是
+薄适配；channel/file/input 还没做，sweep 如实列 uncovered，负例锁
+Digest.file 拒绝。Sys.getenv 接 sa_env_get，未设和设为空串分得开。
+
+函数大小按用户纠正的口径在前端拆，不靠后端抬上限。实测旧 sweep 里
+2149 个函数只有两个超过 2000 行：main 8896 行，因为所有 vendored 单元
+都初始化在 main 里；还有一个 Uchar 的 UTF-8 解码函数 2024 行。现在每个
+单元在自己的初始化函数里跑，单元内按结构项分块、环境寄存器经堆块携带；
+表达式和剩余 match case 超过行预算就 outline 成闭包，尾位置走蹦床保常数
+栈，异常走同一条返回通道。深算术链要靠预测而不是预算，因为它先降到叶子
+才开始发指令。拆不下去的形状（单个巨大模式、巨大字面量这类）在前端响亮
+报错，不把后端必拒的函数交出去。门禁 test/fn_size.py 测这一跑生成的每个
+.sa：28652 个函数、107 个文件，最大 1704 行，上限 2000。后端 47b6f6a
+的阈值和 sci 对不上：referee.ml 是默认一百万条指令才报错、没有警告，
+sci 是 2000 警告、5000 报错，已在中继请 bear 校准，并收回抬上限的请求。
+
+后端切到 bear-ocaml-asm 47b6f6a。ocaml_alloc 一处从 alloc 加释放根换成
+arena_alloc，其余分配调用点不动；堆从 16MiB 变成 256MiB。40 万 cons
+输出 400000 和 80000200000，约 0.9 秒。arena 耗尽仍然一声不吭退出 235、
+没有诊断，这条发了 bear，它比容量本身更值得先修。
+
+读数：130 passed、0 failed，原有 125 项没退。sweep 691/691 和原版逐行
+一致，覆盖 691/694，缺的正是 Digest 的文件三件。语料新增 75 到 78：
+Map/Set 真程序、Hashtbl 词频和倒排索引加 2228 绑定的 resize、Random
+洗牌和 Digest 清单、以及一个专门撑爆函数的语料（三百句顺序、二百 case
+的 match、深算术链、十万次尾循环）。快照故意重新生成，16347 行。
+
+下一节建议 IO/Sys：新后端已经在手，sa_fd_read/write/close、errno 和
+CPU 时间都在 b9823e2 里，重定向 stdin 读起来像 EOF 这个已知偏差能一并
+修掉，Digest 的文件三件也顺手补齐。Printf 在它之后。

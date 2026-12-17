@@ -108,11 +108,12 @@ let require_value loc what env t =
 
 type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               bounce : string; mutable max_args : int;
-              mutable handler : string option }
+              mutable handler : string option; mutable lines : int;
+              mutable fresh_root : bool }
 
 let new_func bounce =
   { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
-    handler = None }
+    handler = None; lines = 0; fresh_root = true }
 
 let fresh f =
   f.tmp <- f.tmp + 1;
@@ -123,9 +124,10 @@ let fresh_label f base =
   Printf.sprintf "L_%s_%d" base f.lab
 
 let emit f fmt =
+  f.lines <- f.lines + 1;
   Printf.ksprintf (fun s -> Buffer.add_string f.buf ("    " ^ s ^ "\n")) fmt
 
-let label f l = Buffer.add_string f.buf (l ^ ":\n")
+let label f l = f.lines <- f.lines + 1; Buffer.add_string f.buf (l ^ ":\n")
 
 let consts : (string * string) list ref = ref []
 
@@ -216,7 +218,16 @@ let vendored_modules =
     ("Bytes", [ "Seq"; "Int"; "Char"; "Uchar" ]);
     ("String", [ "Bytes"; "Seq"; "Char"; "Uchar" ]);
     ("Array", [ "Seq" ]);
-    ("Buffer", [ "Bytes"; "String"; "Seq"; "Uchar" ]) ]
+    ("Buffer", [ "Bytes"; "String"; "Seq"; "Uchar" ]);
+    ("Map", [ "Seq" ]); ("Set", [ "Seq" ]);
+    (* Random's seeding runs Digest.string over the seed, which is a
+       primitive table row rather than a vendored unit, so the only
+       unit dependencies are Array, Int and Char. *)
+    ("Random", [ "Array"; "Int"; "Char"; "String" ]);
+    (* Hashtbl's one external is caml_hash, and the runtime now has
+       it exact, so the official bucket array gives stock iteration
+       order for free. Sys.getenv and Obj.size are table rows. *)
+    ("Hashtbl", [ "Array"; "Seq"; "String"; "Random" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -1688,6 +1699,9 @@ let stdlib_arity fn =
            keying arity by name alone sent Bytes.create into the
            wrapper path and the compiler looped building wrappers. *)
         | None, Some ("Bytes", "create") -> Some 1
+        | None, Some ("Digest", ("compare" | "equal")) -> Some 2
+        | None, Some ("Digest", ("substring" | "subbytes")) -> Some 3
+        | None, Some ("Digest", "output") -> Some 2
         | None, Some ("Fun", "protect") -> Some 2
         | None, Some ("Lazy", ("map"|"map_val")) -> Some 2
         | None, Some ("Fun", "id") -> Some 1
@@ -1802,7 +1816,83 @@ type prim_entry = {
   prim_gen : func -> env -> Location.t -> string list -> string;
 }
 
+(* sci warns past 2000 lines in one function and refuses past 5000,
+   on purpose, and staying under it is the frontend's job rather
+   than the backend's limit to raise. The mechanism is a line
+   budget: every function counts what it emits, and once it is
+   past the budget, a subexpression big enough to be worth a call
+   moves into its own closure instead. The helper starts with a
+   fresh budget, so a huge expression splits recursively, and a
+   tail position bounces into the helper so constant stack
+   survives. Patterns get the same treatment in gen_cases, where
+   the remaining cases move out together, because a hundred small
+   cases would otherwise grow the function on tests alone.
+   Initialization splits by unit in compile, which is where the
+   real offender was: sweep's main had reached 8896 lines while
+   every runtime function sat under 400. *)
+let line_budget = 1150
+
+let expr_weight e =
+  let n = ref 0 and unsafe = ref false in
+  let it =
+    { Tast_iterator.default_iterator with
+      Tast_iterator.expr =
+        (fun it e ->
+          incr n;
+          match e.exp_desc with
+          (* A nested function or suspension is already its own
+             code definition; only building the closure lands here. *)
+          | Texp_function _ | Texp_lazy _ -> ()
+          | Texp_letmodule _ | Texp_pack _ -> unsafe := true
+          | Texp_open (od, _) ->
+              (match od.open_expr.mod_desc with
+               | Tmod_ident _ ->
+                   Tast_iterator.default_iterator.Tast_iterator.expr it e
+               | _ -> unsafe := true)
+          | _ -> Tast_iterator.default_iterator.Tast_iterator.expr it e);
+      Tast_iterator.pat =
+        (fun it p ->
+          incr n;
+          Tast_iterator.default_iterator.Tast_iterator.pat it p) }
+  in
+  it.Tast_iterator.expr it e;
+  if !unsafe then 0 else !n
+
+(* How a match branch continues, here and in an outlined helper.
+   The helper forms exist because gen_cases can move its remaining
+   cases into another function, where the original result register
+   and join label do not exist and a tail branch must bounce rather
+   than call, or recursion through the helper would grow the stack. *)
+type case_cont = {
+  cc_branch : env -> expression -> unit;
+  cc_rebranch : func -> env -> expression -> unit;
+  cc_call : string -> string -> unit;
+  cc_helper_call : func -> string -> string -> unit;
+}
+
 let rec gen f (env : env) e : string =
+  let root = f.fresh_root in
+  f.fresh_root <- false;
+  let w = expr_weight e in
+  (* The prediction matters as much as the budget: a long
+     arithmetic chain descends to its leaves before it emits
+     anything, so a budget-only check never sees a large
+     subexpression again once the lines start coming. The root
+     expression itself never outlines, or the helper would just
+     outline itself forever. *)
+  let deep =
+    match e.exp_desc with
+    | Texp_apply _ | Texp_construct _ | Texp_tuple _ | Texp_array _
+    | Texp_record _ -> true
+    | _ -> false
+  in
+  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 3 > 1850)) then
+    match outline_expr f env e with
+    | Some r -> r
+    | None -> gen_here f env e
+  else gen_here f env e
+
+and gen_here f (env : env) e : string =
   let loc = e.exp_loc in
   match e.exp_desc with
   | Texp_constant (Const_int n) -> imm_reg f (Int64.of_int n)
@@ -1918,6 +2008,9 @@ let rec gen f (env : env) e : string =
               | Some ("Sys", "max_string_length") ->
                   imm_reg f 144115188075855863L
               | Some ("Sys", "big_endian") -> imm_reg f 0L
+              | Some ("Nativeint", "size") -> imm_reg f 64L
+              | Some ("Int32", "size") -> imm_reg f 32L
+              | Some ("Int64", "size") -> imm_reg f 64L
               | Some (m, c) when vendored_unit_name m <> None -> (
                   match
                     (match vendored_unit_name m with
@@ -1968,25 +2061,21 @@ let rec gen f (env : env) e : string =
       let values, exns = split_cases cases in
       let r = fresh f in
       let lj = fresh_label f "MJOIN" in
-      let branch env e =
-        let v = gen f env e in
-        emit f "%s = add %s, 0" r v;
-        emit f "jmp %s" lj
-      in
+      let cont = value_cont f r lj in
       (match exns with
        | [] ->
            let s = gen f env scrut in
-           gen_cases f env s values ~branch
-             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" loc)
+           gen_cases f env s values ~cont
+             ~fallthrough:(fun g _ -> raise_loc_exn g "Match_failure" loc)
        | _ ->
            let lh = fresh_label f "MHANDLER" in
            let saved = f.handler in
            f.handler <- Some lh;
            let s = gen f env scrut in
            f.handler <- saved;
-           gen_cases f env s values ~branch
-             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" loc);
-           emit_handler f env lh exns ~branch);
+           gen_cases f env s values ~cont
+             ~fallthrough:(fun g _ -> raise_loc_exn g "Match_failure" loc);
+           emit_handler f env lh exns ~cont);
       label f lj;
       r
   | Texp_sequence (a, b) ->
@@ -2150,10 +2239,7 @@ let rec gen f (env : env) e : string =
       emit f "%s = add %s, 0" r v;
       emit f "jmp %s" lj;
       emit_handler f env lh (List.map case_tuple cases)
-        ~branch:(fun env e ->
-          let v = gen f env e in
-          emit f "%s = add %s, 0" r v;
-          emit f "jmp %s" lj);
+        ~cont:(value_cont f r lj);
       label f lj;
       r
   | Texp_array exprs ->
@@ -2247,35 +2333,82 @@ let rec gen f (env : env) e : string =
   | Texp_instvar _ | Texp_setinstvar _ -> unsupported loc "instance variable"
   | Texp_extension_constructor _ -> unsupported loc "extension constructor"
 
-and gen_cases f env scrut cases ~branch ~fallthrough =
+and gen_cases f env scrut cases ~cont ~fallthrough =
   match cases with
-  | [] -> fallthrough ()
+  | [] -> fallthrough f scrut
+  | _ when f.lines > line_budget && List.length cases >= 4 -> (
+      (* The remaining cases move out together. Captures are what
+         the guards, bodies and exception patterns mention beyond
+         their own bindings; the scrutinee travels as the argument,
+         so falling off the end can still re-raise the very same
+         exception value. *)
+      let caps =
+        List.concat_map
+          (fun (pat, guard, rhs) ->
+            let bound = pat_ids pat in
+            (pat_exn_ids pat
+             @ List.concat_map free_vars (Option.to_list guard @ [ rhs ]))
+            |> List.filter (fun id ->
+                   not (List.exists (Ident.same id) bound)))
+          cases
+        |> List.fold_left
+             (fun a id ->
+               if List.exists (Ident.same id) a then a else a @ [ id ])
+             []
+      in
+      if List.exists (fun id -> lookup env id = None) caps then
+        gen_cases_here f env scrut cases ~cont ~fallthrough
+      else
+        let sid = Ident.create_local "scrut" in
+        let params =
+          [ { p_id = Some sid; p_name = "scrut";
+              p_loc = (let pat, _, _ = List.hd cases in pat.pat_loc);
+              p_pat = None; p_default = None } ]
+        in
+        let body g genv regs =
+          gen_cases g genv (List.hd regs) cases
+            ~cont:{ cont with cc_branch = cont.cc_rebranch g;
+                              cc_call = cont.cc_helper_call g }
+            ~fallthrough
+        in
+        let cd =
+          register_code ~self:None ~display:"cases" params (Custom body) caps
+        in
+        cont.cc_call
+          (emit_closure f cd
+             (List.map (capture_reg (let pat, _, _ = List.hd cases in pat.pat_loc) env) caps))
+          scrut)
+  | _ -> gen_cases_here f env scrut cases ~cont ~fallthrough
+
+and gen_cases_here f env scrut cases ~cont ~fallthrough =
+  match cases with
+  | [] -> fallthrough f scrut
   | (pat, guard, rhs) :: rest ->
       let lnext = fresh_label f "NEXT" in
       let bs = gen_pat f env scrut pat ~lfail:lnext in
       let env' = bind_pat f env bs in
       (match guard with
-       | None -> branch env' rhs
+       | None -> cont.cc_branch env' rhs
        | Some g ->
            let c = untag f (gen f env' g) in
            let lbody = fresh_label f "GUARD" in
            emit f "br %s -> %s, %s" c lbody lnext;
            label f lbody;
-           branch env' rhs);
+           cont.cc_branch env' rhs);
       label f lnext;
-      gen_cases f env scrut rest ~branch ~fallthrough
+      gen_cases f env scrut rest ~cont ~fallthrough
 
 (* The handler half of a try, or of a match with exception cases.
    The pending flag clears before any case runs, so a guard or a body
    that raises travels to the outer handler, and falling off the end
    re-raises the original exception value untouched. *)
-and emit_handler f env lhandler cases ~branch =
+and emit_handler f env lhandler cases ~cont =
   label f lhandler;
   emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
   let exn = fresh f in
   emit f "%s = load %s+%d as i64" exn f.bounce exn_val_off;
-  gen_cases f env exn cases ~branch
-    ~fallthrough:(fun () -> raise_value f exn)
+  gen_cases f env exn cases ~cont
+    ~fallthrough:(fun g s -> raise_value g s)
 
 
 (* A declaration binds the identifier like any other value. A fresh
@@ -2517,6 +2650,44 @@ and apply_regs f clos regs =
     (List.length regs) f.bounce;
   check_exn f;
   r
+
+(* Move one expression into its own unit closure and call it now.
+   Captures are the expression's free identifiers, and the call goes
+   through the ordinary apply, so an exception inside travels the
+   same return channel and lands in the same handler. When a free
+   identifier is not a register here the outline declines and the
+   expression generates in place, because a wrong capture is a
+   semantics bug while a long function is only a size problem, and
+   the size gate will say so out loud. *)
+and outline_closure f env e =
+  let caps = free_vars e in
+  if List.exists (fun id -> lookup env id = None) caps then None
+  else
+    let params =
+      [ { p_id = None; p_name = "unit"; p_loc = e.exp_loc; p_pat = None;
+          p_default = None } ]
+    in
+    let cd = register_code ~self:None ~display:"part" params (Expr e) caps in
+    Some (emit_closure f cd (List.map (capture_reg e.exp_loc env) caps))
+
+and outline_expr f env e =
+  Option.map (fun clos -> apply_regs f clos [ unit_reg f ])
+    (outline_closure f env e)
+
+and value_cont f r lj =
+  { cc_branch =
+      (fun env e ->
+        let v = gen f env e in
+        emit f "%s = add %s, 0" r v;
+        emit f "jmp %s" lj);
+    cc_rebranch = (fun g env e -> emit g "return %s" (gen g env e));
+    cc_call =
+      (fun clos scrut ->
+        let v = apply_regs f clos [ scrut ] in
+        emit f "%s = add %s, 0" r v;
+        emit f "jmp %s" lj);
+    cc_helper_call =
+      (fun g clos scrut -> emit g "return %s" (apply_regs g clos [ scrut ])) }
 
 and is_exact_stdlib fn nargs =
   match fn.exp_desc with
@@ -2799,6 +2970,18 @@ and external_prims : (string * prim_entry) list =
          let r = fresh f in
          emit f "%s = call @ocaml_obj_tag(%s)" r x;
          tag_int f r));
+    ("caml_hash", ary 4 (fun f -> function
+         | [ count; limit; seed; x ] ->
+             tag_int f
+               (call f "ocaml_hash"
+                  [ untag f count; untag f limit; untag f seed; x ])
+         | _ -> assert false));
+    ("caml_sys_random_seed", one (fun f _ _ _ ->
+         (* The vendored random.ml declares it unit -> int array; the
+            entropy underneath is sa_std's getrandom, probed. *)
+         let r = fresh f in
+         emit f "%s = call @ocaml_random_seed()" r;
+         r));
     (* String, Bytes and Array externals, for the vendored official
        sources. This table is now the only mechanism for those
        modules: the older hand-written match in gen_stdlib_module
@@ -2928,7 +3111,196 @@ and module_prims : ((string * string) * prim_entry) list =
      printer and raises with backtraces, and Printexc is a later
      section. id and protect already live below; const, flip and
      negate join them here as table rows. *)
-  [ (("Fun", "const"),
+  (* Obj is not vendored whole: its official source drags in
+     ephemerons and the GC, which do not exist here yet. The
+     vendored Hashtbl needs repr and size (it tells a current table
+     from an old one by block size), and tag and is_int are the same
+     one load, so those four plus the identities are rows. The rest
+     of Obj still refuses by name. *)
+  [ (("Obj", "repr"),
+     { prim_arity = 1;
+       prim_gen = (fun _ _ _ rs -> match rs with [ x ] -> x | _ -> assert false) });
+    (("Obj", "obj"),
+     { prim_arity = 1;
+       prim_gen = (fun _ _ _ rs -> match rs with [ x ] -> x | _ -> assert false) });
+    (("Obj", "magic"),
+     { prim_arity = 1;
+       prim_gen = (fun _ _ _ rs -> match rs with [ x ] -> x | _ -> assert false) });
+    (("Obj", "size"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] ->
+             let h = fresh f in
+             emit f "%s = load %s-8 as i64" h x;
+             let r = fresh f in
+             emit f "%s = lshr %s, 10" r h;
+             tag_int f r
+         | _ -> assert false) });
+    (("Obj", "tag"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_obj_tag(%s)" r x;
+             tag_int f r
+         | _ -> assert false) });
+    (("Obj", "is_int"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] ->
+             let r = fresh f in
+             emit f "%s = and %s, 1" r x;
+             bool_reg f r
+         | _ -> assert false) });
+    (("Sys", "getenv"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_getenv(%s)" r x;
+             raise_if f (test_eq f r 0L)
+               (fun () -> raise_builtin f "Not_found" []);
+             r
+         | _ -> assert false) });
+    (("Sys", "getenv_opt"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_getenv(%s)" r x;
+             let out = fresh f in
+             let ln = fresh_label f "ENVNONE" in
+             let ls = fresh_label f "ENVSOME" in
+             let lj = fresh_label f "ENVJOIN" in
+             emit f "br %s -> %s, %s" (test_eq f r 0L) ln ls;
+             label f ln;
+             emit f "%s = add %s, 0" out (imm_reg f 0L);
+             emit f "jmp %s" lj;
+             label f ls;
+             emit f "%s = add %s, 0" out (alloc_block f 0 [ r ]);
+             emit f "jmp %s" lj;
+             label f lj;
+             out
+         | _ -> assert false) });
+    (* Digest's string face. The official digest.ml is not vendored
+       whole because file and channel need real file IO, which is
+       the IO section's work; these rows follow its shape exactly,
+       including which name a bad substring raises under. The MD5
+       itself is sa_std's, probed against hashlib. *)
+    (("Digest", "string"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s ] ->
+             let n = fresh f in
+             emit f "%s = call @ocaml_str_len(%s)" n s;
+             let r = fresh f in
+             emit f "%s = call @ocaml_md5_string(%s, 0, %s)" r s n;
+             r
+         | _ -> assert false) });
+    (("Digest", "bytes"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s ] ->
+             let n = fresh f in
+             emit f "%s = call @ocaml_str_len(%s)" n s;
+             let r = fresh f in
+             emit f "%s = call @ocaml_md5_string(%s, 0, %s)" r s n;
+             r
+         | _ -> assert false) });
+    (("Digest", "substring"),
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s; ofs; len ] ->
+             let total = fresh f in
+             emit f "%s = call @ocaml_str_len(%s)" total s;
+             let bad = fresh f in
+             emit f "%s = call @ocaml_check_range(%s, %s, %s)" bad total
+               (untag f ofs) (untag f len);
+             raise_if f (test_eq f bad 1L)
+               (fun () -> raise_invalid f "Digest.substring");
+             let r = fresh f in
+             emit f "%s = call @ocaml_md5_string(%s, %s, %s)" r s
+               (untag f ofs) (untag f len);
+             r
+         | _ -> assert false) });
+    (("Digest", "subbytes"),
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s; ofs; len ] ->
+             let total = fresh f in
+             emit f "%s = call @ocaml_str_len(%s)" total s;
+             let bad = fresh f in
+             emit f "%s = call @ocaml_check_range(%s, %s, %s)" bad total
+               (untag f ofs) (untag f len);
+             (* digest.ml routes subbytes through substring, so the
+                message says substring in stock too. *)
+             raise_if f (test_eq f bad 1L)
+               (fun () -> raise_invalid f "Digest.substring");
+             let r = fresh f in
+             emit f "%s = call @ocaml_md5_string(%s, %s, %s)" r s
+               (untag f ofs) (untag f len);
+             r
+         | _ -> assert false) });
+    (("Digest", "to_hex"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ d ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_digest_to_hex(%s)" r d;
+             raise_if f (test_eq f r 0L)
+               (fun () -> raise_invalid f "Digest.to_hex");
+             r
+         | _ -> assert false) });
+    (("Digest", "from_hex"),
+     { prim_arity = 1;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ s ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_digest_from_hex(%s)" r s;
+             raise_if f (test_eq f r 0L)
+               (fun () -> raise_invalid f "Digest.from_hex");
+             r
+         | _ -> assert false) });
+    (("Digest", "compare"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; b ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_str_compare(%s, %s)" r a b;
+             tag_int f r
+         | _ -> assert false) });
+    (("Digest", "equal"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; b ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_str_compare(%s, %s)" r a b;
+             bool_reg f (test_eq f r 0L)
+         | _ -> assert false) });
+    (("Digest", "output"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ h; d ] ->
+             let n = fresh f in
+             emit f "%s = call @ocaml_str_len(%s)" n d;
+             emit f "call @ocaml_chan_output(%s, %s, 0, %s)" (untag f h) d n;
+             unit_reg f
+         | _ -> assert false) });
+    (("Fun", "const"),
      { prim_arity = 2;
        prim_gen = (fun _ _ _ rs ->
          match rs with [ c; _ ] -> c | _ -> assert false) });
@@ -4025,7 +4397,7 @@ and bind_signature f env mode loc env_t src sg =
       | _ -> (env, m))
     (env, empty_module) sg
 
-and gen_structure f env ~prefix ~mode structure =
+and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
   List.fold_left
     (fun (env, m) item ->
       match item.str_desc with
@@ -4181,7 +4553,7 @@ and gen_structure f env ~prefix ~mode structure =
                    mr_values = (Ident.name vd.val_id, l) :: m.mr_values } ))
       | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
       | Tstr_attribute _ -> (env, m))
-    (env, empty_module) structure.str_items
+    (env, m0) structure.str_items
 
 (* Recursive modules share the block shape, with the blocks existing
    before any body runs. Every field starts as the null word, bodies
@@ -4483,7 +4855,33 @@ let emit_bounce f clos regs =
   emit f "store %s+0, 1 as i64" f.bounce;
   emit f "return 1"
 
-let rec gen_tail f env (self : (Ident.t * string list) option) e =
+let rec tail_cont f self =
+  { cc_branch = (fun env e -> gen_tail f env self e);
+    (* The helper loses the self tail-call shortcut, because the
+       parameter registers it would reassign belong to another
+       frame. It bounces through the closure instead, which is
+       still constant stack. *)
+    cc_rebranch = (fun g env e -> gen_tail g env None e);
+    cc_call = (fun clos scrut -> emit_bounce f clos [ scrut ]);
+    cc_helper_call = (fun g clos scrut -> emit_bounce g clos [ scrut ]) }
+
+and gen_tail f env (self : (Ident.t * string list) option) e =
+  let root = f.fresh_root in
+  f.fresh_root <- false;
+  let w = expr_weight e in
+  let deep =
+    match e.exp_desc with
+    | Texp_apply _ | Texp_construct _ | Texp_tuple _ | Texp_array _
+    | Texp_record _ -> true
+    | _ -> false
+  in
+  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 3 > 1850)) then
+    match outline_closure f env e with
+    | Some clos -> emit_bounce f clos [ unit_reg f ]
+    | None -> gen_tail_here f env self e
+  else gen_tail_here f env self e
+
+and gen_tail_here f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
   | Texp_ifthenelse (cond, then_e, else_e) ->
       let c = untag f (gen f env cond) in
@@ -4501,21 +4899,21 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
         require_value scrut.exp_loc "a match scrutinee" scrut.exp_env scrut.exp_type
       in
       let values, exns = split_cases cases in
-      let branch env e = gen_tail f env self e in
+      let cont = tail_cont f self in
       (match exns with
        | [] ->
            let s = gen f env scrut in
-           gen_cases f env s values ~branch
-             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" e.exp_loc)
+           gen_cases f env s values ~cont
+             ~fallthrough:(fun g _ -> raise_loc_exn g "Match_failure" e.exp_loc)
        | _ ->
            let lh = fresh_label f "MHANDLER" in
            let saved = f.handler in
            f.handler <- Some lh;
            let s = gen f env scrut in
            f.handler <- saved;
-           gen_cases f env s values ~branch
-             ~fallthrough:(fun () -> raise_loc_exn f "Match_failure" e.exp_loc);
-           emit_handler f env lh exns ~branch)
+           gen_cases f env s values ~cont
+             ~fallthrough:(fun g _ -> raise_loc_exn g "Match_failure" e.exp_loc);
+           emit_handler f env lh exns ~cont)
   | Texp_try (body, cases) ->
       (* A call in the try body is not a tail call, in stock OCaml
          either, because the handler has to stay alive. The body
@@ -4528,7 +4926,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       f.handler <- saved;
       emit f "return %s" v;
       emit_handler f env lh (List.map case_tuple cases)
-        ~branch:(fun env e -> gen_tail f env self e)
+        ~cont:(tail_cont f self)
   | Texp_letexception (ec, body) ->
       gen_tail f (gen_exception_decl f env ec) self body
   | Texp_sequence (a, b) ->
@@ -4565,7 +4963,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
         (* An application with holes builds a wrapper closure, so it
            is a value and not a tail call, however deep in tail
            position it sits. The wrapper's own body bounces. *)
-        let r = gen f env e in
+        let r = gen_here f env e in
         emit f "return %s" r
       end
       else
@@ -4578,7 +4976,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
         | _ -> false
       in
       if is_exact_stdlib fn (List.length args) || qualified_unknown then begin
-        let r = gen f env e in
+        let r = gen_here f env e in
         emit f "return %s" r
       end
       else if List.length args > 1024 then
@@ -4601,7 +4999,7 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
             emit_bounce f (gen f env fn) regs
       end
   | _ ->
-      let r = gen f env e in
+      let r = gen_here f env e in
       emit f "return %s" r
 
 
@@ -4612,6 +5010,11 @@ let runtime = {|
 @extern memmove(&d: ptr, &s: ptr, n: u64) -> i64
 @extern memset(&d: ptr, c: i64, n: u64) -> i64
 @extern memcmp(&a: ptr, &b: ptr, n: u64) -> i64
+@extern sa_env_get(&name: ptr, nlen: u64) -> i64
+@extern sa_md5(&data: ptr, len: u64, &out: ptr) -> i64
+@extern sa_crypto_random_bytes(&buf: ptr, len: u64) -> i64
+@extern sa_time_unix_ns() -> i64
+@extern sa_std_process_id() -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
 @extern sa_math_log(x: f64) -> f64
@@ -4675,25 +5078,27 @@ L_DIG:
     !buf
     return
 
-// The one allocation entry for every OCaml heap block. SA alloc is a
-// bump arena in the backend (16MB static heap, release is a machine
-// no-op), and its heap base is not aligned, so we over-allocate and
-// align here: immediates are odd, blocks must be even. Layout is the
-// real 4.14.1 one, header at -8 (wosize lsl 10, white, tag), fields
-// from offset 0. A later GC replaces this function, not the frontend.
+// The one allocation entry for every OCaml heap block. arena_alloc
+// transfers ownership to the arena at birth, which is exactly the
+// lifetime a garbage-collected block has: nothing releases it, and
+// the aligned pointer derived here stays valid because the root
+// never goes away. The heap base is not aligned, so we over-allocate
+// and align here: immediates are odd, blocks must be even. Layout is
+// the real 4.14.1 one, header at -8 (wosize lsl 10, white, tag),
+// fields from offset 0. A later GC replaces this function, not the
+// frontend.
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     words = add n, 1
     bytes = mul words, 8
     over = add bytes, 15
-    p = alloc over
+    p = arena_alloc over
     a1 = add p, 15
     base = and a1, -16
     sz = shl n, 10
     hdr = or sz, tag
     store base+0, hdr as i64
     v = add base, 8
-    !p
     return v
 
 // Strings and bytes, the real 4.14.1 block: String_tag 252 from
@@ -5624,8 +6029,12 @@ L_OK:
     return w
 
 
-// Structural compare as 4.14.1 defines it. Two blocks where either
-// is a closure stop here first, even the same closure: stock raises
+// Structural compare as 4.14.1 defines it. The total order answers
+// 0 for the same word before anything else, even a closure, which
+// is what lets a closure be a Hashtbl key in stock; the relational
+// compares get no such shortcut, because a = a must still find the
+// NaN inside. Past that, two blocks where either
+// is a closure stop here: stock raises
 // Invalid_argument "compare: functional value"; this returns the
 // sentinel 2 and the call site raises it. A closure
 // against an immediate still orders normally, as stock does.
@@ -5656,6 +6065,11 @@ L_BSTEP:
     b = load b+0 as i64
     jmp L_BFWD
 L_GO:
+    same9 = eq a, b
+    br same9 -> L_SAME9, L_GO2
+L_SAME9:
+    br total -> L_EQ, L_GO2
+L_GO2:
     aimm = and a, 1
     br aimm -> L_SAMECHK, L_ACHK
 L_ACHK:
@@ -7497,6 +7911,522 @@ L_ENTRY:
     z = call @sa_io_write_all(3, &OCAML_NL, 1)
     return
 
+// Digest's hex face, in the shape of the installed digest.ml: the
+// digest is a 16-byte string, to_hex doubles it in lowercase, and
+// from_hex takes both cases back. A bad length or digit answers the
+// null word and the call site raises Invalid_argument with stock's
+// message, because only the call site knows which name stock used.
+@ocaml_digest_to_hex(d: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(d)
+    bad = ne n, 16
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 0
+L_OK:
+    r = call @ocaml_bytes_alloc(32)
+    i = 0
+L_C:
+    more = slt i, 16
+    br more -> L_B, L_E
+L_B:
+    p = add d, i
+    x = load p+0 as u8
+    hi = lshr x, 4
+    lo = and x, 15
+    j = mul i, 2
+    c = call @ocaml_hex_digit(hi)
+    q = add r, j
+    store q+0, c as u8
+    c2 = call @ocaml_hex_digit(lo)
+    q2 = add q, 1
+    store q2+0, c2 as u8
+    i = add i, 1
+    jmp L_C
+L_E:
+    return r
+
+@ocaml_hex_digit(n: i64) -> i64:
+L_ENTRY:
+    small = slt n, 10
+    br small -> L_D, L_A
+L_D:
+    r = add n, 48
+    return r
+L_A:
+    r = add n, 87
+    return r
+
+@ocaml_digest_from_hex(s: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(s)
+    bad = ne n, 32
+    br bad -> L_BAD, L_OK
+L_BAD:
+    return 0
+L_OK:
+    r = call @ocaml_bytes_alloc(16)
+    i = 0
+L_C:
+    more = slt i, 16
+    br more -> L_B, L_E
+L_B:
+    j = mul i, 2
+    p = add s, j
+    a = load p+0 as u8
+    p2 = add p, 1
+    b = load p2+0 as u8
+    da = call @ocaml_hex_value(a)
+    bad2 = slt da, 0
+    br bad2 -> L_BAD, L_1
+L_1:
+    db = call @ocaml_hex_value(b)
+    bad3 = slt db, 0
+    br bad3 -> L_BAD, L_2
+L_2:
+    hi = shl da, 4
+    v = add hi, db
+    q = add r, i
+    store q+0, v as u8
+    i = add i, 1
+    jmp L_C
+L_E:
+    return r
+
+@ocaml_hex_value(c: i64) -> i64:
+L_ENTRY:
+    d0 = sge c, 48
+    br d0 -> L_D1, L_NO
+L_D1:
+    d1 = sle c, 57
+    br d1 -> L_DIG, L_U0
+L_DIG:
+    r = sub c, 48
+    return r
+L_U0:
+    u0 = sge c, 65
+    br u0 -> L_U1, L_NO
+L_U1:
+    u1 = sle c, 70
+    br u1 -> L_UP, L_L0
+L_UP:
+    r = sub c, 55
+    return r
+L_L0:
+    l0 = sge c, 97
+    br l0 -> L_L1, L_NO
+L_L1:
+    l1 = sle c, 102
+    br l1 -> L_LO, L_NO
+L_LO:
+    r = sub c, 87
+    return r
+L_NO:
+    return -1
+
+// Environment, MD5 and entropy map onto sa_std, probed first (the
+// readings live in komodo-evidence/sa-std-probes-3). sa_env_get
+// answers the null word for an unset name and a real descriptor,
+// length at +0 and bytes at +16, for one set to the empty string,
+// which is exactly the distinction Sys.getenv needs for Not_found.
+// Names compare by pointer and length, so a tag-252 string goes in
+// without a NUL copy. One wrinkle to remember: a full arena also
+// answers null, and nothing here can tell that from unset.
+@ocaml_getenv(name: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(name)
+    d = call @sa_env_get(&name, n)
+    missing = eq d, 0
+    br missing -> L_NO, L_OK
+L_NO:
+    return 0
+L_OK:
+    len = load d+0 as i64
+    s = call @ocaml_bytes_alloc(len)
+    src = add d, 16
+    call @ocaml_copy_bytes(s, 0, src, 0, len)
+    return s
+
+// sa_md5 writes the raw sixteen bytes into the caller's buffer and
+// nothing else, checked with sentinels on both sides, so the output
+// can be the tag-252 digest string itself. Twenty-eight vectors
+// matched hashlib, padding boundaries and a megabyte included. The
+// incremental hash_new/update/digest family is a canned stub, so
+// Digest.file in the IO section will read the file whole.
+@ocaml_md5_string(s: i64, ofs: i64, len: i64) -> i64:
+L_ENTRY:
+    d = call @ocaml_bytes_alloc(16)
+    src = add s, ofs
+    st = call @sa_md5(&src, len, &d)
+    return d
+
+// caml_sys_random_seed: an int array of real entropy.
+// sa_crypto_random_bytes issues getrandom and loops over partial
+// reads, but it does not retry EINTR and can answer 6 with the
+// buffer half full, so the loop here checks the status and asks
+// again. If entropy never arrives the seed falls back to the clock
+// and the pid, because self_init must not fail.
+@ocaml_random_seed() -> i64:
+L_ENTRY:
+    buf = stack_alloc 64
+    tries = 0
+L_TRY:
+    st = call @sa_crypto_random_bytes(&buf, 64)
+    ok = eq st, 0
+    br ok -> L_HAVE, L_AGAIN
+L_AGAIN:
+    tries = add tries, 1
+    more = slt tries, 16
+    br more -> L_TRY, L_FALL
+L_FALL:
+    t = call @sa_time_unix_ns()
+    pid = call @sa_std_process_id()
+    i = 0
+L_FC:
+    fmore = slt i, 8
+    br fmore -> L_FB, L_HAVE
+L_FB:
+    t = mul t, 6364136223846793005
+    t = add t, pid
+    off = mul i, 8
+    p = add buf, off
+    store p+0, t as i64
+    i = add i, 1
+    jmp L_FC
+L_HAVE:
+    a = call @ocaml_alloc(16, 0)
+    i = 0
+L_C:
+    cmore = slt i, 16
+    br cmore -> L_B, L_E
+L_B:
+    off = mul i, 4
+    p = add buf, off
+    w = load p+0 as i64
+    v = and w, 1073741823
+    tagged = shl v, 1
+    tagged = add tagged, 1
+    o2 = mul i, 8
+    q = add a, o2
+    store q+0, tagged as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    !buf
+    return a
+
+// caml_hash, exact. The hash value is observable, and the bucket
+// array in the vendored hashtbl.ml only gives stock iteration order
+// if this agrees with stock word for word, so the algorithm was
+// recovered against the installed 4.14.1 rather than remembered:
+// MIX and the finalizer are invertible, which let single-value
+// hashes be read backwards to the word that was mixed, and the
+// result then matched stock on thousands of directed and random
+// cases (komodo-evidence/caml-hash/SPEC.md). The corners that
+// matter: a 64-bit integer folds to one word before one MIX, with
+// a sign term for intnat that Int64 does not have; count is tested
+// at the loop head, so count <= 0 mixes nothing at all, not even a
+// header; limit below zero or past 256 becomes 256 while 0 stays
+// 0, and the root always takes a slot; a header is tag | size<<10
+// truncated to 32 bits, never the word in memory.
+//
+// One shape differs from stock on purpose. Stock tells a code
+// pointer from a block by address class, and we have no heap range
+// to test against, so queue entries carry a raw flag and a
+// closure's code field enters the queue marked raw. The observable
+// result is the same kind of thing stock does: closures are not
+// special, every field queues, the environment counts, and the
+// concrete value depends on a code address either way.
+@ocaml_hash_mix(h: i64, w0: i64) -> i64:
+L_ENTRY:
+    w = mul w0, 3432918353
+    w = and w, 4294967295
+    a = shl w, 15
+    b = lshr w, 17
+    w = or a, b
+    w = and w, 4294967295
+    w = mul w, 461845907
+    w = and w, 4294967295
+    h = xor h, w
+    a = shl h, 13
+    b = lshr h, 19
+    h = or a, b
+    h = and h, 4294967295
+    h = mul h, 5
+    h = add h, 3864292196
+    h = and h, 4294967295
+    return h
+
+@ocaml_hash_final(h: i64) -> i64:
+L_ENTRY:
+    a = lshr h, 16
+    h = xor h, a
+    h = mul h, 2246822507
+    h = and h, 4294967295
+    a = lshr h, 13
+    h = xor h, a
+    h = mul h, 3266489909
+    h = and h, 4294967295
+    a = lshr h, 16
+    h = xor h, a
+    return h
+
+// intnat folds with a sign term; Int64 folds without one, so the
+// two disagree on every negative value and must not share code.
+@ocaml_hash_intnat(h: i64, d: i64) -> i64:
+L_ENTRY:
+    lo = and d, 4294967295
+    hi = lshr d, 32
+    v = xor lo, hi
+    neg = slt d, 0
+    br neg -> L_NEG, L_GO
+L_NEG:
+    v = xor v, 4294967295
+L_GO:
+    r = call @ocaml_hash_mix(h, v)
+    return r
+
+@ocaml_hash_int64(h: i64, d: i64) -> i64:
+L_ENTRY:
+    lo = and d, 4294967295
+    hi = lshr d, 32
+    v = xor lo, hi
+    r = call @ocaml_hash_mix(h, v)
+    return r
+
+@ocaml_hash_double(h: i64, bits: i64) -> i64:
+L_ENTRY:
+    mz = eq bits, -9223372036854775808
+    br mz -> L_ZERO, L_CHK
+L_ZERO:
+    bits = 0
+    jmp L_GO
+L_CHK:
+    nan = call @ocaml_float_is_nan(bits)
+    br nan -> L_NAN, L_GO
+L_NAN:
+    bits = 9218868437227405313
+L_GO:
+    lo = and bits, 4294967295
+    h = call @ocaml_hash_mix(h, lo)
+    hi = lshr bits, 32
+    h = call @ocaml_hash_mix(h, hi)
+    return h
+
+// Murmur shape: whole little-endian words, then the tail packed the
+// same way, then the length xored in without a MIX. No truncation,
+// a long string mixes all of itself.
+@ocaml_hash_string(h: i64, s: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(s)
+    i = 0
+L_C:
+    j = add i, 4
+    more = sle j, n
+    br more -> L_B, L_TAIL
+L_B:
+    w = 0
+    k = 0
+L_W:
+    wmore = slt k, 4
+    br wmore -> L_WB, L_WE
+L_WB:
+    t = add i, k
+    p = add s, t
+    c = load p+0 as u8
+    sh = mul k, 8
+    c = shl c, sh
+    w = or w, c
+    k = add k, 1
+    jmp L_W
+L_WE:
+    h = call @ocaml_hash_mix(h, w)
+    i = add i, 4
+    jmp L_C
+L_TAIL:
+    left = sub n, i
+    none = eq left, 0
+    br none -> L_LEN, L_TB
+L_TB:
+    w = 0
+    k = 0
+L_TW:
+    wmore = slt k, left
+    br wmore -> L_TWB, L_TWE
+L_TWB:
+    t = add i, k
+    p = add s, t
+    c = load p+0 as u8
+    sh = mul k, 8
+    c = shl c, sh
+    w = or w, c
+    k = add k, 1
+    jmp L_TW
+L_TWE:
+    h = call @ocaml_hash_mix(h, w)
+L_LEN:
+    nn = and n, 4294967295
+    h = xor h, nn
+    return h
+
+@ocaml_hash(count: i64, limit: i64, seed: i64, x: i64) -> i64:
+L_ENTRY:
+    h = and seed, 4294967295
+    neg = slt limit, 0
+    br neg -> L_CAP, L_CHKCAP
+L_CHKCAP:
+    big = sgt limit, 256
+    br big -> L_CAP, L_GO
+L_CAP:
+    limit = 256
+L_GO:
+    q = stack_alloc 4096
+    store q+0, x as i64
+    store q+8, 0 as i64
+    head = 0
+    tail = 1
+    limit = sub limit, 1
+L_LOOP:
+    have = slt head, tail
+    br have -> L_CHKC, L_DONE
+L_CHKC:
+    pos = sgt count, 0
+    br pos -> L_POP, L_DONE
+L_POP:
+    off = mul head, 16
+    p = add q, off
+    v = load p+0 as i64
+    raw = load p+8 as i64
+    head = add head, 1
+    br raw -> L_RAW, L_FWD
+L_RAW:
+    h = call @ocaml_hash_intnat(h, v)
+    count = sub count, 1
+    jmp L_LOOP
+L_FWD:
+    odd = and v, 1
+    br odd -> L_IMM, L_BLK
+L_IMM:
+    h = call @ocaml_hash_intnat(h, v)
+    count = sub count, 1
+    jmp L_LOOP
+L_BLK:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    isf = eq tag, 250
+    br isf -> L_STEP, L_DISP
+L_STEP:
+    v = load v+0 as i64
+    jmp L_FWD
+L_DISP:
+    size = lshr hdr, 10
+    t = eq tag, 252
+    br t -> L_STR, L_D1
+L_STR:
+    h = call @ocaml_hash_string(h, v)
+    count = sub count, 1
+    jmp L_LOOP
+L_D1:
+    t = eq tag, 253
+    br t -> L_FLT, L_D2
+L_FLT:
+    bits = load v+0 as i64
+    h = call @ocaml_hash_double(h, bits)
+    count = sub count, 1
+    jmp L_LOOP
+L_D2:
+    t = eq tag, 254
+    br t -> L_FARY, L_D3
+L_FARY:
+    i = 0
+L_FC:
+    more = slt i, size
+    br more -> L_FCHK, L_LOOP
+L_FCHK:
+    pos = sgt count, 0
+    br pos -> L_FB, L_LOOP
+L_FB:
+    off = mul i, 8
+    p = add v, off
+    bits = load p+0 as i64
+    h = call @ocaml_hash_double(h, bits)
+    count = sub count, 1
+    i = add i, 1
+    jmp L_FC
+L_D3:
+    t = eq tag, 248
+    br t -> L_OBJ, L_D4
+L_OBJ:
+    idw = load v+8 as i64
+    id = ashr idw, 1
+    h = call @ocaml_hash_intnat(h, id)
+    count = sub count, 1
+    jmp L_LOOP
+L_D4:
+    t = eq tag, 255
+    br t -> L_CUS, L_D5
+L_CUS:
+    kind = load v+0 as i64
+    data = load v+8 as i64
+    t = eq kind, 32
+    br t -> L_C32, L_C1
+L_C32:
+    w = and data, 4294967295
+    h = call @ocaml_hash_mix(h, w)
+    jmp L_CDONE
+L_C1:
+    t = eq kind, 64
+    br t -> L_C64, L_CNAT
+L_C64:
+    h = call @ocaml_hash_int64(h, data)
+    jmp L_CDONE
+L_CNAT:
+    h = call @ocaml_hash_intnat(h, data)
+L_CDONE:
+    count = sub count, 1
+    jmp L_LOOP
+L_D5:
+    t = eq tag, 251
+    br t -> L_LOOP, L_ORD
+L_ORD:
+    hw = shl size, 10
+    hw = or hw, tag
+    hw = and hw, 4294967295
+    h = call @ocaml_hash_mix(h, hw)
+    i = 0
+L_QC:
+    more = slt i, size
+    br more -> L_QCHK, L_LOOP
+L_QCHK:
+    room = sgt limit, 0
+    br room -> L_QB, L_LOOP
+L_QB:
+    off = mul i, 8
+    p = add v, off
+    fld = load p+0 as i64
+    israw = 0
+    isc = eq tag, 247
+    br isc -> L_QCLO, L_QPUT
+L_QCLO:
+    first = eq i, 0
+    br first -> L_QRAW, L_QPUT
+L_QRAW:
+    israw = 1
+L_QPUT:
+    o2 = mul tail, 16
+    p2 = add q, o2
+    store p2+0, fld as i64
+    store p2+8, israw as i64
+    tail = add tail, 1
+    limit = sub limit, 1
+    i = add i, 1
+    jmp L_QC
+L_DONE:
+    h = call @ocaml_hash_final(h)
+    r = and h, 1073741823
+    !q
+    return r
+
 |}
 
 let compile ~source_name units =
@@ -7523,10 +8453,79 @@ let compile ~source_name units =
      runs them. Each unit registers its table only once it is done,
      because a unit cannot mention itself by name anyway (probed:
      stock says Unbound module). *)
+  (* Each unit initializes in its own functions, never in main.
+     That is the size fix that mattered most: every vendored unit
+     used to land in one main, and the sweep's main had reached
+     8896 lines against sci's 2000 warning and 5000 wall. A unit
+     still splits further at structure-item boundaries when a
+     chunk passes the budget, with the live environment spilled to
+     a block the next chunk reloads; flattened values already sit
+     in slots, so the block only carries registers. An exception
+     leaves the chunk on the return channel and main checks the
+     flag after every call, which keeps the uncaught diagnostic
+     exactly where it was. *)
+  let init_funcs = ref [] in
+  let init_counter = ref 0 in
   List.iter
     (fun (unit_name, structure) ->
-      let _, m = gen_structure f [] ~prefix:(Some unit_name) ~mode:Flatten structure in
-      unit_modules := (unit_name, m) :: !unit_modules)
+      let items = ref structure.str_items in
+      let env = ref [] and m = ref empty_module in
+      let carry = ref None in
+      let carry_reg = ref (imm_reg f 0L) in
+      while !items <> [] do
+        incr init_counter;
+        let name =
+          Printf.sprintf "ocaml_init_%s_%d" (sanitize unit_name) !init_counter
+        in
+        let gb = rename "bounce" in
+        let g = new_func gb in
+        let carry_param = rename "carry" in
+        (match !carry with
+         | None -> ()
+         | Some ids ->
+             env :=
+               List.mapi
+                 (fun i id ->
+                   let v = rename (Ident.name id) in
+                   emit g "%s = load %s+%d as i64" v carry_param (8 * i);
+                   (id, Reg v))
+                 ids);
+        let first = ref true in
+        while !items <> [] && (!first || g.lines <= line_budget) do
+          first := false;
+          let item = List.hd !items in
+          items := List.tl !items;
+          let env', m' =
+            gen_structure ~m0:!m g !env ~prefix:(Some unit_name)
+              ~mode:Flatten { structure with str_items = [ item ] }
+          in
+          env := env'; m := m'
+        done;
+        let result =
+          if !items = [] then imm_reg g 0L
+          else begin
+            let ids =
+              List.fold_left
+                (fun a (id, _) ->
+                  if List.exists (Ident.same id) a then a else a @ [ id ])
+                [] !env
+            in
+            carry := Some ids;
+            alloc_block g 0
+              (List.map
+                 (fun id ->
+                   match lookup !env id with Some (Reg r) -> r | None -> assert false)
+                 ids)
+          end
+        in
+        emit g "return %s" result;
+        init_funcs := !init_funcs @ [ (name, gb, carry_param, g) ];
+        let r = fresh f in
+        emit f "%s = call @%s(%s, %s)" r name bounce !carry_reg;
+        carry_reg := r;
+        check_exn f
+      done;
+      unit_modules := (unit_name, !m) :: !unit_modules)
     units;
   emit f "return 0";
   label f "L_UNCAUGHT";
@@ -7603,12 +8602,20 @@ let compile ~source_name units =
            | _ -> failwith "match parameter not bound"
          in
          gen_cases g env s (fst (split_cases cases))
-           ~branch:(fun env e -> gen_tail g env self e)
-           ~fallthrough:(fun () -> raise_loc_exn g "Match_failure" mloc));
+           ~cont:(tail_cont g self)
+           ~fallthrough:(fun h _ -> raise_loc_exn h "Match_failure" mloc));
     (* A raise at the very end leaves a dead label behind, so every
        body closes with a label and a dummy return. *)
     label g (fresh_label g "END");
     emit g "return 1";
+    if g.lines > 2000 then
+      unsupported Location.none
+        "generated function %s still has %d lines after outlining \
+         (sci warns past 2000 and refuses past 5000; this shape \
+         needs a finer split than the frontend has yet, and it \
+         refuses here rather than handing the backend a function \
+         it must reject)"
+        cd.cd_name g.lines;
     Printf.bprintf bodies "\n@%s(%s: i64, %s: i64, %s: i64) -> i64:\nL_ENTRY:\n"
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
@@ -7647,6 +8654,21 @@ let compile ~source_name units =
     (fun (n, s) -> Printf.bprintf out "@const %s = utf8:\"%s\"\n" n (escape_sa s))
     !consts;
   Buffer.add_buffer out bodies;
+  List.iter
+    (fun (name, gb, carry_param, g) ->
+      if g.lines > 2000 then
+        unsupported Location.none
+          "initialization chunk %s still has %d lines after splitting \
+           (sci warns past 2000 and refuses past 5000; a single \
+           structure item this large needs a finer split than the \
+           frontend has yet)"
+          name g.lines;
+      Printf.bprintf out "\n@%s(%s: i64, %s: i64) -> i64:\nL_ENTRY:\n" name gb
+        carry_param;
+      if g.max_args > 0 then
+        Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+      Buffer.add_buffer out g.buf)
+    !init_funcs;
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
