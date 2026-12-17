@@ -1,1 +1,1 @@
-let () = Arg.parse [] (fun _ -> ()) "usage"
+let () = Gc.full_major ()

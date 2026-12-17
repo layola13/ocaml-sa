@@ -925,3 +925,58 @@ exists 写 errno、跟随链接的 stat、信号处理整体。
 下一节按用户确认的顺序是 Printf，然后 GC。Printf 要做真格式化：
 CamlinternalFormat 那套、%f 的精确浮点、%a/%t、格式串当值传递，窄字面量
 通道到时候退役。
+
+## 示例集（2026-12-17，f368588 + 2a3f68a，已推）
+
+examples/ 从只有 hello 变成每块已支持功能一个真程序，加用户点名的
+递归变体解释器 expr.ml 和一行管道 CLI。每个示例进门禁，在独立
+目录和原版对拍 stdout、退出码和整个目录；README 有索引和如实的
+还缺清单，.sa 不进仓库（一条命令生成，没死代码消除前几万行）。
+管道 hello 撞出真缺口：右手是函数字面量时类型检查器不改写 |>，
+现在 |> 和 @@ 按原版顺序求值、尾位置走 trampoline，弃用的 & 和 or
+同批补齐。151 passed。
+
+## Printf、Format、Arg 和浮点解析（2026-12-17，未提交）
+
+勘察说 GADT 风险已解除，实际也正是如此：格式字面量到手已是构造器
+树，camlinternalFormatBasics、camlinternalFormat、printf、format、
+arg 五份官方源码未改一字编进来，我们只补底下 C 形状的转换原语。
+原语写在编译器内嵌的 OCaml 运行时单元里，SA 里那份 @ocaml_format_int
+删了；整数四种位宽共用一份，浮点数字来自精确十进制展开、ties to
+even，%h 读位型。形状外的格式响亮拒绝，Uchar 的 %04X 没被收紧误伤。
+窄 sprintf 拦截退役，^^、string_of_format、format_of_string 补齐，
+扫描认顶层 CamlinternalFormat 家和 ^^。
+
+可扩展变体放开了。底下机制本来就通用，删拒绝就够，但单独验过
+type Format.stag += Bold | Color of int | RGB of {r;g;b} 跨单元。
+顺手修了两个真 bug：function String_tag s -> ... 的扩展标识符以前
+不算捕获（vendored Format 第一个撞上），单文件 buffer.ml 以前会把
+vendored Buffer 遮蔽掉。
+
+验收：test/printf_matrix.py 生成程序对拍，6774 个转换用例加 7700 个
+浮点位型乘 27 种格式共 207900 例，6136114 字节和原版一致。矩阵必须
+分块跑，因为没 GC 时二十万次格式化会耗尽 256MiB arena 退出 235；
+这是真实限制，记在这里而不是把矩阵缩小藏起来。语料 80/81 盖
+channel 和 Buffer 的脸、%a/%t、子格式、坏转换的延迟异常、盒子断行、
+tabulation、几何和 stag。sweep 扩到 Printf、Format、Arg 全面，
+1066/1066 行一致，覆盖 1064/1071，未覆盖只剩 backend_type、信号
+三件、Marshal 两件、Immediate64。
+
+CLI 语料单列：6 个程序（wc、日志过滤、CSV 汇总、目录清单、文本
+替换、词频），首次编过 2 个，缺口两类——Arg 没 vendored、
+float_of_string 没有正确舍入解析。两个都修了：Arg 只想要 Printf；
+浮点解析写了精确版，十进制数字成大整数、一次精确除法决定舍入，
+十六进制、下划线、inf/nan、次正规边界都盖，600 次 %.17g 往返
+位型不变。修完 6/6，14 次运行在沙盒里和原版比 stdout、stderr、
+退出码和整个目录，0 失败。wc 和 CSV 的自包含版进了 examples，
+旧示例也美化成 Printf 写法，用户 hello 行原样进 hello_printf.ml。
+
+已知偏差：格式树每次求值新分配，物理相等和原版不同；Scanf 留
+下一节（parse_format 已编进来）；acosh 一家没后端出口，响亮拒绝。
+后端默认切到 4f3e917，全量门禁没红。scripts/setup-toolchain.sh
+写了 OCaml 4.14.1 + dune 3.14.0 的安装，apt 只用 Azure 源。
+快照因运行时故意变化重新生成。
+
+读数：161 项门禁（160 过加快照路径修正后单验，见 test/last-run.txt
+注记），fn-size 92855 个函数、144 个文件，最大 1704 行，上限 2000；
+IO 107 passed、1 known-fail。

@@ -62,3 +62,16 @@ onto sa_std; Filename needs only `caml_sys_open`/`caml_sys_close`
 rows in the primitive table and one literal `Printf.sprintf` for
 temporary names, which the frontend's narrow literal-format path
 covers until the Printf section does formats properly.
+
+The Printf section added `camlinternalFormatBasics.ml`,
+`camlinternalFormat.ml`, `printf.ml`, `format.ml` and `arg.ml`,
+again unmodified. The format GADT needed nothing special -- a format
+literal arrives from the type checker as an ordinary constructor
+tree, and the uniform representation does not care that its type was
+indexed -- so the only new runtime work is the C-shaped conversions
+the official sources declare as externals (`caml_format_int` and its
+sized siblings, `caml_format_float`, `caml_hexstring_of_float`),
+which live in the compiler's OCaml runtime unit and round exactly.
+Format extends its own `stag` type, which is what opened extensible
+variants up beyond `exn`. Arg came along because the CLI programs
+needed it, and it only wanted Printf.

@@ -26,15 +26,15 @@ let rec eval env = function
 let rec show = function
   | Const n -> string_of_int n
   | Var x -> x
-  | Add (a, b) -> "(" ^ show a ^ " + " ^ show b ^ ")"
-  | Mul (a, b) -> "(" ^ show a ^ " * " ^ show b ^ ")"
+  | Add (a, b) -> Printf.sprintf "(%s + %s)" (show a) (show b)
+  | Mul (a, b) -> Printf.sprintf "(%s * %s)" (show a) (show b)
   | Let (x, value, body) ->
-      "(let " ^ x ^ " = " ^ show value ^ " in " ^ show body ^ ")"
+      Printf.sprintf "(let %s = %s in %s)" x (show value) (show body)
 
 let () =
   let env = [ ("x", 10); ("y", 32) ] in
   let run e =
-    print_endline (show e ^ " = " ^ string_of_int (eval env e))
+    Printf.printf "%s = %d\n" (show e) (eval env e)
   in
   run (Add (Var "x", Var "y"));                       (* 42 *)
   run (Mul (Add (Var "x", Const 2), Const 3));

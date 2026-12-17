@@ -7,14 +7,12 @@ let () =
   Buffer.add_string b "multiplication table\n";
   for i = 1 to 5 do
     for j = 1 to 5 do
-      let cell = string_of_int (i * j) in
-      Buffer.add_string b (String.make (4 - String.length cell) ' ');
-      Buffer.add_string b cell
+      Printf.bprintf b "%4d" (i * j)
     done;
     Buffer.add_char b '\n'
   done;
   print_string (Buffer.contents b);
-  print_endline ("(" ^ string_of_int (Buffer.length b) ^ " bytes)");
+  Printf.printf "(%d bytes)\n" (Buffer.length b);
 
   (* Buffer 也能当输出目标一点点喂，最后整块写到 channel。 *)
   Buffer.clear b;
@@ -28,6 +26,4 @@ let () =
 
   let big = Buffer.create 16 in
   for i = 1 to 10000 do Buffer.add_string big (string_of_int i) done;
-  print_endline
-    ("1..10000 written out is " ^ string_of_int (Buffer.length big)
-    ^ " bytes")
+  Printf.printf "1..10000 written out is %d bytes\n" (Buffer.length big)

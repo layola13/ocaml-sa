@@ -232,10 +232,26 @@ let vendored_modules =
        the channel primitives, so they vendor cleanly once channels
        are real. Filename needs caml_sys_open and caml_sys_close,
        which are primitive rows over the runtime unit, and one
-       Printf.sprintf for temp names, which the literal-format path
-       covers until the Printf section does formats properly. *)
+       Printf.sprintf for temp names. *)
     ("In_channel", [ "Bytes" ]); ("Out_channel", []);
-    ("Filename", [ "String"; "Buffer"; "List"; "Random" ]) ]
+    (* Printf and Format are the official sources whole. The format
+       GADT needed nothing special -- a format literal arrives from
+       the type checker as an ordinary constructor tree, and the
+       uniform representation does not care that its type was
+       indexed -- so the only new runtime work is the six C-shaped
+       conversions in the primitive table. Format also extends its
+       own stag type, which is what opened extensible variants up
+       beyond exn. *)
+    ("CamlinternalFormatBasics", []);
+    ("CamlinternalFormat",
+     [ "CamlinternalFormatBasics"; "Buffer"; "Bytes"; "String"; "Char";
+       "Int" ]);
+    ("Printf", [ "CamlinternalFormat"; "Buffer" ]);
+    ("Format",
+     [ "CamlinternalFormat"; "Buffer"; "Bytes"; "String"; "Int"; "List";
+       "Queue"; "Stack" ]);
+    ("Arg", [ "Printf"; "Buffer"; "String"; "List"; "Array"; "Int" ]);
+    ("Filename", [ "String"; "Buffer"; "List"; "Random"; "Printf" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -1537,8 +1553,14 @@ let free_of_function params body =
             let es =
               (match c.c_guard with Some g -> [ g ] | None -> []) @ [ c.c_rhs ]
             in
-            List.concat_map free_vars es
-            |> List.filter (fun id -> not (List.exists (Ident.same id) ids)))
+            (* Extension identifiers in the patterns are captures
+               too: function String_tag s -> ... in the vendored
+               Format is where missing them first showed. *)
+            (let v, x = split_pat c.c_lhs in
+             List.concat_map pat_exn_ids (List.filter_map Fun.id [ v; x ]))
+            @ (List.concat_map free_vars es
+               |> List.filter
+                    (fun id -> not (List.exists (Ident.same id) ids))))
           cases
   in
   List.fold_left
@@ -1711,7 +1733,7 @@ let stdlib_arity fn =
                 |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
                 |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
                 |"mod_float"|"ldexp"
-                |"&&"|"||"|"&"|"or"|"^"|":="|"@"|"|>"|"@@")), _ -> Some 2
+                |"&&"|"||"|"&"|"or"|"^"|":="|"@"|"|>"|"@@"|"^^")), _ -> Some 2
         | Some ("input" | "output" | "really_input" | "unsafe_really_input"
                 | "output_substring"), _ -> Some 4
         | Some ("open_in_gen" | "open_out_gen"), _ -> Some 3
@@ -2780,9 +2802,6 @@ and gen_apply f env loc fn args =
   | None ->
       let args = List.map Option.get args in
       (match fn.exp_desc with
-       | Texp_ident (path, _, _)
-         when stdlib_module path = Some ("Printf", "sprintf") ->
-           gen_sprintf f env loc args
        | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
            match stdlib_name path, stdlib_module path with
            | Some s, _ -> gen_stdlib f env loc s args
@@ -3019,10 +3038,32 @@ and external_prims : (string * prim_entry) list =
          let v = fresh f in
          emit f "%s = load %s+0 as u8" v p;
          tag_int f v));
-    ("caml_format_int", two (fun f _ _ fmt n ->
-         let r = fresh f in
-         emit f "%s = call @ocaml_format_int(%s, %s)" r fmt (untag f n);
-         r));
+    (* The C-shaped conversions CamlinternalFormat leans on, in the
+       OCaml runtime unit beside the channels: width and padding
+       already happened in the official OCaml layer, so these take
+       the narrow shapes that layer sends (plus Uchar's %04X) and
+       refuse the rest by name. Float digits come from the exact
+       decimal expansion, ties to even, which is what glibc printf
+       prints for stock. *)
+    ("caml_format_int", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "format_int63") rs) });
+    ("caml_int32_format", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "format_int32_rt") rs) });
+    ("caml_int64_format", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "format_int64_rt") rs) });
+    ("caml_nativeint_format", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "format_nativeint_rt") rs) });
+    ("caml_format_float", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "format_float_rt") rs) });
+    ("caml_hexstring_of_float",
+     { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "hexstring_of_float_rt") rs) });
     ("caml_obj_truncate", two (fun f _ _ a n ->
          (* Shrink a block in place: keep the tag, replace wosize.
             Stock's List sort used this in a commented-out fast path;
@@ -3461,101 +3502,6 @@ and module_prims : ((string * string) * prim_entry) list =
              r
          | _ -> assert false) }) ]
 
-(* Printf.sprintf for literal formats, enough for the vendored
-   Filename's temp names and ordinary %s/%d/%x work. This is not
-   the Printf section: formats are read here in the frontend, only
-   the conversions below exist, and anything else refuses by name
-   rather than printing something plausible. The format string
-   rides in the Format constructor the type checker built, beside
-   the typed format tree. *)
-and gen_sprintf f env loc args =
-  let fmt, args =
-    match args with
-    | { exp_desc = Texp_construct (_, _, [ _; s ]); _ } :: rest -> (
-        match s.exp_desc with
-        | Texp_constant (Const_string (fmt, _, _)) -> (fmt, rest)
-        | _ -> unsupported loc "Printf.sprintf with a non-literal format")
-    | _ -> unsupported loc "Printf.sprintf with a non-literal format"
-  in
-  let regs = gen_right_to_left gen f env args in
-  let remaining = ref regs in
-  let next () =
-    match !remaining with
-    | r :: rest -> remaining := rest; r
-    | [] -> unsupported loc "Printf.sprintf format %S with too few arguments" fmt
-  in
-  let cat a b =
-    let r = fresh f in
-    emit f "%s = call @ocaml_str_cat(%s, %s)" r a b;
-    r
-  in
-  let n = String.length fmt in
-  let rec go i acc lit =
-    let flush acc lit =
-      if lit = "" then acc else cat acc (gen_string_literal f lit)
-    in
-    if i >= n then flush acc lit
-    else if fmt.[i] <> '%' then go (i + 1) acc (lit ^ String.make 1 fmt.[i])
-    else if i + 1 < n && fmt.[i + 1] = '%' then go (i + 2) acc (lit ^ "%")
-    else begin
-      (* One conversion: flags, width, precision, then the letter.
-         Integer shapes go to caml_format_int whole, because it
-         already knows width, precision and bases exactly. *)
-      let j = ref (i + 1) in
-      while !j < n && String.contains "-+ 0#" fmt.[!j] do incr j done;
-      while !j < n && fmt.[!j] >= '0' && fmt.[!j] <= '9' do incr j done;
-      if !j < n && fmt.[!j] = '.' then begin
-        incr j;
-        while !j < n && fmt.[!j] >= '0' && fmt.[!j] <= '9' do incr j done
-      end;
-      if !j >= n then unsupported loc "Printf.sprintf format %S ends mid-conversion" fmt;
-      let spec = String.sub fmt i (!j - i + 1) in
-      let acc = flush acc lit in
-      let piece =
-        match fmt.[!j] with
-        | 's' when spec = "%s" -> next ()
-        | 'c' when spec = "%c" ->
-            let r = fresh f in
-            emit f "%s = call @ocaml_bytes_alloc(1)" r;
-            let c = untag f (next ()) in
-            emit f "store %s+0, %s as u8" r c;
-            r
-        | 'B' when spec = "%B" ->
-            let x = next () in
-            let r = fresh f in
-            let lt = fresh_label f "FMTB" in
-            let le = fresh_label f "FMTB2" in
-            let lj = fresh_label f "FMTBJ" in
-            emit f "br %s -> %s, %s" (untag f x) lt le;
-            label f lt;
-            emit f "%s = add %s, 0" r (gen_string_literal f "true");
-            emit f "jmp %s" lj;
-            label f le;
-            emit f "%s = add %s, 0" r (gen_string_literal f "false");
-            label f lj;
-            r
-        | 'd' | 'i' | 'x' | 'X' | 'o' | 'u' ->
-            let spec =
-              if fmt.[!j] = 'i' then String.sub spec 0 (String.length spec - 1) ^ "d"
-              else spec
-            in
-            let r = fresh f in
-            emit f "%s = call @ocaml_format_int(%s, %s)" r
-              (gen_string_literal f spec) (untag f (next ()));
-            r
-        | c ->
-            unsupported loc
-              "Printf.sprintf conversion %%%c in %S (the Printf section                does formats properly; literal %%s, %%c, %%B and the                integer family work now)"
-              c fmt
-      in
-      go (!j + 1) (cat acc piece) ""
-    end
-  in
-  let r = go 0 (gen_string_literal f "") "" in
-  if !remaining <> [] then
-    unsupported loc "Printf.sprintf format %S with too many arguments" fmt;
-  r
-
 and gen_stdlib f env loc name args =
   (* Two operands, right one first, as 4.14.1 does it. *)
   let two () =
@@ -3924,10 +3870,9 @@ and gen_stdlib f env loc name args =
       unsupported loc
         "Stdlib.%s (Marshal is its own section; the channel under it is real)"
         name
-  | ("read_float" | "read_float_opt") ->
-      unsupported loc
-        "Stdlib.%s (correctly rounded decimal parsing is still owed)"
-        name
+  | ("read_float" | "read_float_opt" | "float_of_string_opt") ->
+      apply_regs f (runtime_value f loc name)
+        (gen_right_to_left gen f env args)
   | "string_of_bool" ->
       one (fun a ->
           let x = untag f (gen f env a) in
@@ -4019,6 +3964,51 @@ and gen_stdlib f env loc name args =
           let r = fresh f in
           emit f "%s = fptosi %s" r (unbox_float f (gen f env a));
           tag_int f (trunc63 f r))
+  | "string_of_format" ->
+      (* A format is Format (tree, string), one block, so the string
+         is field 1 and format_of_string is the identity the stock
+         external says it is. *)
+      one (fun a ->
+          let p = gen f env a in
+          let r = fresh f in
+          emit f "%s = load %s+8 as i64" r p;
+          r)
+  | "format_of_string" -> one (gen f env)
+  | "valid_float_lexem" ->
+      one (fun a ->
+          apply_regs f (runtime_value f loc "valid_float_lexem")
+            [ gen f env a ])
+  | "^^" ->
+      (* Stock's own definition: concat_fmt from the vendored
+         CamlinternalFormatBasics over the two trees, and the two
+         strings joined with "%," between them, which is why
+         string_of_format ("%d" ^^ "%s") shows the seam. The scan
+         pulls Basics in whenever (^^) appears. *)
+      let _, x, y = two () in
+      let field p i =
+        let r = fresh f in
+        emit f "%s = load %s+%d as i64" r p (8 * i);
+        r
+      in
+      let concat =
+        match
+          Option.bind
+            (List.assoc_opt "CamlinternalFormatBasics" !unit_modules)
+            (fun t -> List.assoc_opt "concat_fmt" t.mr_values)
+        with
+        | Some l -> load_locn f env loc l
+        | None ->
+            unsupported loc
+              "(^^) without CamlinternalFormatBasics in the compilation"
+      in
+      let tree = apply_regs f concat [ field x 0; field y 0 ] in
+      let cat a b =
+        let r = fresh f in
+        emit f "%s = call @ocaml_str_cat(%s, %s)" r a b;
+        r
+      in
+      alloc_block f 0
+        [ tree; cat (cat (field x 1) (gen_string_literal f "%,")) (field y 1) ]
   | "string_of_float" ->
       one (fun a ->
           let r = fresh f in
@@ -4048,8 +4038,9 @@ and gen_stdlib f env loc name args =
           emit f "%s = call @ocaml_modf_frac(%s, %s)" fr bits i;
           alloc_block f 0 [ box_float f fr; box_float f i ])
   | "float_of_string" ->
-      unsupported loc
-        "Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser)"
+      one (fun a ->
+          apply_regs f (runtime_value f loc "float_of_string_rt")
+            [ gen f env a ])
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
 
 
@@ -4699,19 +4690,18 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
       | Tstr_exception te ->
           gen_exn_item f env m ~prefix ~mode te.tyexn_constructor
       | Tstr_typext te ->
-          if Path.same te.tyext_path Predef.path_exn then
-            List.fold_left
-              (fun (env, m) ec -> gen_exn_item f env m ~prefix ~mode ec)
-              (env, m) te.tyext_constructors
-          else unsupported item.str_loc "open type extension other than exn"
-      | Tstr_type (_, decls) ->
-          List.iter
-            (fun d ->
-              match d.typ_kind with
-              | Ttype_open -> unsupported d.typ_loc "open type other than exn"
-              | _ -> ())
-            decls;
-          (env, m)
+          (* Any extensible variant, not just exn. Nothing underneath
+             ever cared which open type a constructor belonged to: the
+             identifier is the same tag-248 block, construction and
+             patterns already went through Cstr_extension, and module
+             tables already carried Sig_typext items, so Format.stag
+             and a user's own open type needed the refusal lifted
+             rather than new machinery. An open type declaration
+             itself has no runtime act at all. *)
+          List.fold_left
+            (fun (env, m) ec -> gen_exn_item f env m ~prefix ~mode ec)
+            (env, m) te.tyext_constructors
+      | Tstr_type _ -> (env, m)
       | Tstr_open od -> (
           (* An open of an identifier keeps qualified paths in the
              Typedtree (probed), so table resolution already covers
@@ -7431,386 +7421,6 @@ L_E:
     !buf
     return s
 
-// caml_format_int, which Int.to_string rides on. The format is one
-// integer conversion: flags, width, precision, then d i u x X o,
-// probed against stock including the unsigned mask (values are
-// 63-bit, so %u and %x of -1 print 2^63-1 in decimal and hex).
-// Literal text around the conversion is copied; stock mangles a
-// suffix by inserting an l, which is a bug in its %ld rewriting
-// that we do not reproduce.
-@ocaml_format_int(fmt: i64, n: i64) -> i64:
-L_ENTRY:
-    flen = call @ocaml_str_len(fmt)
-    i = 0
-    out = stack_alloc 160
-    oi = 0
-L_PREFIX:
-    more = slt i, flen
-    br more -> L_PCHK, L_NOCONV
-L_PCHK:
-    p = add fmt, i
-    c = load p+0 as u8
-    pct = eq c, 37
-    br pct -> L_SPEC, L_PCOPY
-L_PCOPY:
-    dp = add out, oi
-    store dp+0, c as u8
-    oi = add oi, 1
-    i = add i, 1
-    jmp L_PREFIX
-L_NOCONV:
-    jmp L_FINISH
-L_SPEC:
-    i = add i, 1
-    fminus = 0
-    fplus = 0
-    fspace = 0
-    fhash = 0
-    fzero = 0
-L_FLAGS:
-    more = slt i, flen
-    br more -> L_FCHK, L_NOCONV
-L_FCHK:
-    p = add fmt, i
-    c = load p+0 as u8
-    t = eq c, 45
-    br t -> L_FMINUS, L_F2
-L_FMINUS:
-    fminus = 1
-    i = add i, 1
-    jmp L_FLAGS
-L_F2:
-    t = eq c, 43
-    br t -> L_FPLUS, L_F3
-L_FPLUS:
-    fplus = 1
-    i = add i, 1
-    jmp L_FLAGS
-L_F3:
-    t = eq c, 32
-    br t -> L_FSPACE, L_F4
-L_FSPACE:
-    fspace = 1
-    i = add i, 1
-    jmp L_FLAGS
-L_F4:
-    t = eq c, 35
-    br t -> L_FHASH, L_F5
-L_FHASH:
-    fhash = 1
-    i = add i, 1
-    jmp L_FLAGS
-L_F5:
-    t = eq c, 48
-    br t -> L_FZERO, L_WIDTH0
-L_FZERO:
-    fzero = 1
-    i = add i, 1
-    jmp L_FLAGS
-L_WIDTH0:
-    width = 0
-L_WIDTH:
-    more = slt i, flen
-    br more -> L_WCHK, L_NOCONV
-L_WCHK:
-    p = add fmt, i
-    c = load p+0 as u8
-    lo = sge c, 48
-    hi = sle c, 57
-    both = and lo, hi
-    br both -> L_WDIG, L_PREC0
-L_WDIG:
-    d = sub c, 48
-    width = mul width, 10
-    width = add width, d
-    i = add i, 1
-    jmp L_WIDTH
-L_PREC0:
-    prec = -1
-    t = eq c, 46
-    br t -> L_PREC1, L_CONV
-L_PREC1:
-    prec = 0
-    i = add i, 1
-L_PREC:
-    more = slt i, flen
-    br more -> L_PRCHK, L_NOCONV
-L_PRCHK:
-    p = add fmt, i
-    c = load p+0 as u8
-    lo = sge c, 48
-    hi = sle c, 57
-    both = and lo, hi
-    br both -> L_PRDIG, L_CONV
-L_PRDIG:
-    d = sub c, 48
-    prec = mul prec, 10
-    prec = add prec, d
-    i = add i, 1
-    jmp L_PREC
-L_CONV:
-    p = add fmt, i
-    conv = load p+0 as u8
-    i = add i, 1
-    base = 10
-    upper = 0
-    signed = 1
-    t = eq conv, 120
-    br t -> L_HEX, L_C2
-L_HEX:
-    base = 16
-    signed = 0
-    jmp L_VALUE
-L_C2:
-    t = eq conv, 88
-    br t -> L_HEXU, L_C3
-L_HEXU:
-    base = 16
-    upper = 1
-    signed = 0
-    jmp L_VALUE
-L_C3:
-    t = eq conv, 111
-    br t -> L_OCT, L_C4
-L_OCT:
-    base = 8
-    signed = 0
-    jmp L_VALUE
-L_C4:
-    t = eq conv, 117
-    br t -> L_UNS, L_VALUE
-L_UNS:
-    signed = 0
-L_VALUE:
-    neg = 0
-    mag = add n, 0
-    br signed -> L_SIGNED, L_UNSIGNED
-L_SIGNED:
-    t = slt n, 0
-    br t -> L_NEG, L_DIGITS
-L_NEG:
-    neg = 1
-    mag = sub 0, n
-    jmp L_DIGITS
-L_UNSIGNED:
-    mag = and n, 9223372036854775807
-L_DIGITS:
-    dbuf = stack_alloc 64
-    di = 64
-    zero_val = eq mag, 0
-    br zero_val -> L_ZCHK, L_DLOOP
-L_ZCHK:
-    jmp L_DLOOP
-L_DLOOP:
-    di = sub di, 1
-    q = udiv mag, base
-    r = urem mag, base
-    small = slt r, 10
-    br small -> L_DNUM, L_DLET
-L_DNUM:
-    ch = add r, 48
-    jmp L_DSTORE
-L_DLET:
-    br upper -> L_DUP, L_DLO
-L_DUP:
-    ch = add r, 55
-    jmp L_DSTORE
-L_DLO:
-    ch = add r, 87
-L_DSTORE:
-    dp = add dbuf, di
-    store dp+0, ch as u8
-    mag = add q, 0
-    more = ne mag, 0
-    br more -> L_DLOOP, L_ASSEMBLE
-L_ASSEMBLE:
-    ndig = sub 64, di
-    pad_prec = 0
-    t = sgt prec, ndig
-    br t -> L_PP, L_SIGNLEN
-L_PP:
-    pad_prec = sub prec, ndig
-L_SIGNLEN:
-    sign_len = 0
-    br neg -> L_SL1, L_SL2
-L_SL1:
-    sign_len = 1
-    jmp L_PFXLEN
-L_SL2:
-    t = or fplus, fspace
-    br t -> L_SL3, L_PFXLEN
-L_SL3:
-    br signed -> L_SL4, L_PFXLEN
-L_SL4:
-    sign_len = 1
-L_PFXLEN:
-    pfx_len = 0
-    br zero_val -> L_BODYLEN, L_PFX1
-L_PFX1:
-    br fhash -> L_PFX2, L_BODYLEN
-L_PFX2:
-    t = eq base, 16
-    br t -> L_PFX3, L_PFX4
-L_PFX3:
-    pfx_len = 2
-    jmp L_BODYLEN
-L_PFX4:
-    t = eq base, 8
-    br t -> L_PFX5, L_BODYLEN
-L_PFX5:
-    pfx_len = 1
-L_BODYLEN:
-    body_len = add sign_len, pfx_len
-    body_len = add body_len, pad_prec
-    body_len = add body_len, ndig
-    pad_width = 0
-    t = sgt width, body_len
-    br t -> L_PW, L_LEAD
-L_PW:
-    pad_width = sub width, body_len
-L_LEAD:
-    zero_pad = 0
-    t = and fzero, fminus
-    br t -> L_LEAD2, L_ZP2
-L_ZP2:
-    t = sge prec, 0
-    br t -> L_LEAD2, L_ZP3
-L_ZP3:
-    zero_pad = fzero
-L_LEAD2:
-    br fminus -> L_SIGN, L_LEAD3
-L_LEAD3:
-    br zero_pad -> L_SIGN, L_LEADSP
-L_LEADSP:
-    k = 0
-L_LEADLOOP:
-    more = slt k, pad_width
-    br more -> L_LEADB, L_SIGN
-L_LEADB:
-    dp = add out, oi
-    store dp+0, 32 as u8
-    oi = add oi, 1
-    k = add k, 1
-    jmp L_LEADLOOP
-L_SIGN:
-    br neg -> L_SIGNNEG, L_SIGN2
-L_SIGNNEG:
-    dp = add out, oi
-    store dp+0, 45 as u8
-    oi = add oi, 1
-    jmp L_PFX
-L_SIGN2:
-    br signed -> L_SIGN3, L_PFX
-L_SIGN3:
-    br fplus -> L_SIGNPLUS, L_SIGN4
-L_SIGNPLUS:
-    dp = add out, oi
-    store dp+0, 43 as u8
-    oi = add oi, 1
-    jmp L_PFX
-L_SIGN4:
-    br fspace -> L_SIGNSP, L_PFX
-L_SIGNSP:
-    dp = add out, oi
-    store dp+0, 32 as u8
-    oi = add oi, 1
-L_PFX:
-    t = eq pfx_len, 2
-    br t -> L_PFXHEX, L_PFXOCT
-L_PFXHEX:
-    dp = add out, oi
-    store dp+0, 48 as u8
-    oi = add oi, 1
-    dp = add out, oi
-    br upper -> L_PFXU, L_PFXL
-L_PFXU:
-    store dp+0, 88 as u8
-    jmp L_PFXDONE
-L_PFXL:
-    store dp+0, 120 as u8
-L_PFXDONE:
-    oi = add oi, 1
-    jmp L_ZEROS
-L_PFXOCT:
-    t = eq pfx_len, 1
-    br t -> L_PFXO, L_ZEROS
-L_PFXO:
-    dp = add out, oi
-    store dp+0, 48 as u8
-    oi = add oi, 1
-L_ZEROS:
-    zeros = add pad_prec, 0
-    br zero_pad -> L_ZADD, L_ZLOOP0
-L_ZADD:
-    br fminus -> L_ZLOOP0, L_ZADD2
-L_ZADD2:
-    zeros = add zeros, pad_width
-L_ZLOOP0:
-    k = 0
-L_ZLOOP:
-    more = slt k, zeros
-    br more -> L_ZB, L_DIGOUT0
-L_ZB:
-    dp = add out, oi
-    store dp+0, 48 as u8
-    oi = add oi, 1
-    k = add k, 1
-    jmp L_ZLOOP
-L_DIGOUT0:
-    k = 0
-L_DIGOUT:
-    more = slt k, ndig
-    br more -> L_DIGB, L_TRAIL
-L_DIGB:
-    t = add di, k
-    sp = add dbuf, t
-    v = load sp+0 as u8
-    dp = add out, oi
-    store dp+0, v as u8
-    oi = add oi, 1
-    k = add k, 1
-    jmp L_DIGOUT
-L_TRAIL:
-    br fminus -> L_TRAILSP, L_SUFFIX
-L_TRAILSP:
-    k = 0
-L_TRAILLOOP:
-    more = slt k, pad_width
-    br more -> L_TRAILB, L_SUFFIX
-L_TRAILB:
-    dp = add out, oi
-    store dp+0, 32 as u8
-    oi = add oi, 1
-    k = add k, 1
-    jmp L_TRAILLOOP
-L_SUFFIX:
-    more = slt i, flen
-    br more -> L_SUFCHK, L_FINISH
-L_SUFCHK:
-    p = add fmt, i
-    c = load p+0 as u8
-    dp = add out, oi
-    store dp+0, c as u8
-    oi = add oi, 1
-    i = add i, 1
-    jmp L_SUFFIX
-L_FINISH:
-    s = call @ocaml_bytes_alloc(oi)
-    j = 0
-L_COPY:
-    more = slt j, oi
-    br more -> L_COPYB, L_DONE
-L_COPYB:
-    sp = add out, j
-    v = load sp+0 as u8
-    dp = add s, j
-    store dp+0, v as u8
-    j = add j, 1
-    jmp L_COPY
-L_DONE:
-    !out
-    return s
-
 // List append, iterative with a tail pointer so a long left list
 // does not eat stack; the right list is shared, as stock shares it.
 @ocaml_list_append(a: i64, b: i64) -> i64:
@@ -9105,7 +8715,12 @@ let compile ~source_name units =
         carry_reg := r;
         check_exn f
       done;
-      unit_modules := (unit_name, !m) :: !unit_modules)
+      (* A lone buffer.ml keeps Buffer as its display prefix but
+         must not take the vendored unit's place in the table;
+         project unit names are unique, so first registration
+         winning costs nothing there. *)
+      if not (List.mem_assoc unit_name !unit_modules) then
+        unit_modules := (unit_name, !m) :: !unit_modules)
     units;
   (* Normal exit runs the at_exit chain, which ends in flush_all,
      so unclosed files and buffered stdout land. An uncaught
@@ -10042,6 +9657,843 @@ let sys_command cmd =
 
 let sys_enable_runtime_warnings b = runtime_warnings := b
 let sys_runtime_warnings_enabled () = !runtime_warnings
+
+(* ---------- C-shaped format primitives ---------- *)
+
+(* caml_format_int and friends, caml_format_float and
+   caml_hexstring_of_float: the handful of C conversions the
+   official CamlinternalFormat leans on. The OCaml layer above them
+   already does width, padding, %a, %t and the format tree itself,
+   so what arrives here is narrow -- one integer conversion, or a
+   float conversion with an optional sign flag and a precision --
+   and anything outside those shapes refuses by name instead of
+   printing something plausible. The integer side keeps width and
+   precision anyway, because the vendored Uchar asks for %04X and a
+   primitive that only served Printf would break it.
+
+   Float digits are exact, the same construction string_of_float
+   uses in the SA runtime: a finite double is m*2^e, its decimal
+   expansion is a finite integer times a power of ten, and building
+   that integer in base ten makes correct rounding a plain look at
+   the dropped digits. Ties go to even, which is what glibc printf
+   does under the default rounding mode and therefore what stock
+   prints. Output goes through a doubling bytes buffer on the heap,
+   so a precision of a hundred thousand is a big string rather than
+   a smashed stack buffer. *)
+
+type fmt_buf = { mutable fb_bytes : bytes; mutable fb_len : int }
+
+let fb_create () = { fb_bytes = bytes_create 64; fb_len = 0 }
+
+let fb_ensure b n =
+  let cap = bytes_length b.fb_bytes in
+  if b.fb_len + n > cap then begin
+    let rec grow c = if c >= b.fb_len + n then c else grow (c * 2) in
+    let nb = bytes_create (grow (max cap 64)) in
+    bytes_blit b.fb_bytes 0 nb 0 b.fb_len;
+    b.fb_bytes <- nb
+  end
+
+let fb_char b c =
+  fb_ensure b 1;
+  bytes_unsafe_set b.fb_bytes b.fb_len c;
+  b.fb_len <- b.fb_len + 1
+
+let fb_string b s =
+  let n = string_length s in
+  fb_ensure b n;
+  string_blit s 0 b.fb_bytes b.fb_len n;
+  b.fb_len <- b.fb_len + n
+
+let fb_repeat b c n =
+  if n > 0 then begin
+    fb_ensure b n;
+    for i = 0 to n - 1 do bytes_unsafe_set b.fb_bytes (b.fb_len + i) c done;
+    b.fb_len <- b.fb_len + n
+  end
+
+let fb_contents b =
+  let s = bytes_create b.fb_len in
+  bytes_blit b.fb_bytes 0 s 0 b.fb_len;
+  bytes_to_string s
+
+let fmt_bad what fmt =
+  invalid_arg
+    ("ocaml-sa: " ^ what ^ " format " ^ fmt
+     ^ " (outside the conversion shapes CamlinternalFormat sends; "
+     ^ "the primitive refuses it rather than guessing)")
+
+let fmt_is_digit c = c >= '0' && c <= '9'
+
+(* A decimal number in a format string, capped so a hostile
+   precision cannot wrap the 63-bit int and come out small. The cap
+   sits far past anything the 256MiB arena could hold anyway, so a
+   capped value still fails loudly at allocation rather than
+   printing a short string. *)
+let fmt_number fmt i =
+  let n = ref 0 in
+  while !i < string_length fmt && fmt_is_digit (string_unsafe_get fmt !i) do
+    if !n < 1000000000 then
+      n := !n * 10 + (code (string_unsafe_get fmt !i) - 48);
+    incr i
+  done;
+  !n
+
+let format_int_w bits fmt n =
+  let len = string_length fmt in
+  if len < 2 || string_unsafe_get fmt 0 <> '%' then fmt_bad "caml_format_int" fmt;
+  let i = ref 1 in
+  let fminus = ref false and fplus = ref false and fspace = ref false in
+  let fhash = ref false and fzero = ref false in
+  let rec flags () =
+    if !i < len then
+      match string_unsafe_get fmt !i with
+      | '-' -> fminus := true; incr i; flags ()
+      | '+' -> fplus := true; incr i; flags ()
+      | ' ' -> fspace := true; incr i; flags ()
+      | '#' -> fhash := true; incr i; flags ()
+      | '0' -> fzero := true; incr i; flags ()
+      | _ -> ()
+  in
+  flags ();
+  let width = fmt_number fmt i in
+  let prec =
+    if !i < len && string_unsafe_get fmt !i = '.' then begin
+      incr i; fmt_number fmt i
+    end else -1
+  in
+  (* The length letters CamlinternalFormat writes (%ld, %Ld, %nd).
+     The width is already known from which primitive was called, so
+     the letter only has to be stepped over. *)
+  if !i < len
+     && (string_unsafe_get fmt !i = 'l' || string_unsafe_get fmt !i = 'L'
+         || string_unsafe_get fmt !i = 'n')
+  then incr i;
+  if !i <> len - 1 then fmt_bad "caml_format_int" fmt;
+  let conv = string_unsafe_get fmt !i in
+  let base, upper, signed =
+    match conv with
+    | 'd' | 'i' -> (10, false, true)
+    | 'u' -> (10, false, false)
+    | 'x' -> (16, false, false)
+    | 'X' -> (16, true, false)
+    | 'o' -> (8, false, false)
+    | _ -> fmt_bad "caml_format_int" fmt
+  in
+  let masked =
+    if bits >= 64 then n
+    else
+      Int64.logand n
+        (Int64.sub (Int64.shift_left 1L bits) 1L)
+  in
+  let neg = signed && Int64.compare n 0L < 0 in
+  let mag =
+    if signed then (if neg then Int64.neg n else n) else masked
+  in
+  (* Digits from the end of a scratch buffer. Int64.neg of min_int
+     is min_int itself, whose unsigned reading is exactly the
+     magnitude, so unsigned division handles every corner without a
+     special case. Precision zero with value zero prints no digits
+     at all, as C says. *)
+  let dbuf = bytes_create 64 in
+  let di = ref 64 in
+  let m = ref mag in
+  if mag = 0L then begin
+    if prec <> 0 then begin
+      decr di; bytes_unsafe_set dbuf !di '0'
+    end
+  end else
+    while !m <> 0L do
+      let r = Int64.to_int (Int64.unsigned_rem !m (Int64.of_int base)) in
+      m := Int64.unsigned_div !m (Int64.of_int base);
+      decr di;
+      bytes_unsafe_set dbuf !di
+        (chr (if r < 10 then 48 + r else if upper then 55 + r else 87 + r))
+    done;
+  let ndig = 64 - !di in
+  let prec_zeros = if prec > ndig then prec - ndig else 0 in
+  (* # on octal forces a leading zero, on top of precision padding
+     only when the padding did not already supply one: %#.3o of 64
+     is 0100, %#.5o of 8 is 00010, and %#.0o of 0 is 0. *)
+  let hash_zero =
+    if !fhash && base = 8 && prec_zeros = 0
+       && (ndig = 0 || bytes_unsafe_get dbuf !di <> '0')
+    then 1 else 0
+  in
+  let prefix =
+    if !fhash && base = 16 && mag <> 0L then (if upper then "0X" else "0x")
+    else ""
+  in
+  let sign =
+    if neg then "-"
+    else if signed && !fplus then "+"
+    else if signed && !fspace then " "
+    else ""
+  in
+  let body =
+    string_length sign + string_length prefix + hash_zero + prec_zeros + ndig
+  in
+  let pad = if width > body then width - body else 0 in
+  (* The 0 flag pads with zeros after the sign and prefix, and C
+     ignores it when a precision or a minus flag is present. *)
+  let zero_pad = !fzero && not !fminus && prec < 0 in
+  let b = fb_create () in
+  if not !fminus && not zero_pad then fb_repeat b ' ' pad;
+  fb_string b sign;
+  fb_string b prefix;
+  if zero_pad then fb_repeat b '0' pad;
+  fb_repeat b '0' (hash_zero + prec_zeros);
+  fb_ensure b ndig;
+  bytes_blit dbuf !di b.fb_bytes b.fb_len ndig;
+  b.fb_len <- b.fb_len + ndig;
+  if !fminus then fb_repeat b ' ' pad;
+  fb_contents b
+
+let format_int63 fmt n = format_int_w 63 fmt (Int64.of_int n)
+let format_int32_rt fmt n = format_int_w 32 fmt (Int64.of_int32 n)
+let format_int64_rt fmt n = format_int_w 64 fmt n
+let format_nativeint_rt fmt n = format_int_w 64 fmt (Int64.of_nativeint n)
+
+(* The exact decimal expansion of a finite nonzero double:
+   little-endian base-ten digits in a bytes buffer, the digit count,
+   and q with value = digits * 10^q. m*5^1074 is the longest case
+   at well under 800 digits, and a few hundred multiplications by a
+   small factor cost nothing next to the allocation they feed. *)
+let fmt_exact m0 e2 =
+  let dig = bytes_create 1100 in
+  let nd = ref 0 in
+  let m = ref m0 in
+  while Int64.compare !m 0L > 0 do
+    bytes_unsafe_set dig !nd (chr (Int64.to_int (Int64.rem !m 10L)));
+    m := Int64.div !m 10L;
+    incr nd
+  done;
+  let mul_small k =
+    let carry = ref 0 in
+    for i = 0 to !nd - 1 do
+      let t = code (bytes_unsafe_get dig i) * k + !carry in
+      bytes_unsafe_set dig i (chr (t mod 10));
+      carry := t / 10
+    done;
+    while !carry > 0 do
+      bytes_unsafe_set dig !nd (chr (!carry mod 10));
+      carry := !carry / 10;
+      incr nd
+    done
+  in
+  (* Chunked factors: 5^13 and 2^30 both keep a digit times the
+     factor plus carry far inside a 63-bit int, and they cut the
+     number of passes over the digits by an order of magnitude,
+     which a program printing many floats would otherwise feel. *)
+  let rec power base chunk chunk_pow n =
+    if n >= chunk then begin mul_small chunk_pow; power base chunk chunk_pow (n - chunk) end
+    else for _ = 1 to n do mul_small base done
+  in
+  let q =
+    if e2 < 0 then begin power 5 13 1220703125 (-e2); e2 end
+    else begin power 2 30 1073741824 e2; 0 end
+  in
+  (dig, !nd, q)
+
+(* Round the exact digits to [keep] significant digits, ties to
+   even. The answer is big-endian digits, how many of them are real
+   (the rest of the kept positions are zeros, which matters when a
+   precision asks for a hundred thousand digits of 1.5), and the
+   decimal exponent of the first digit. None means the value rounds
+   to zero at this precision, which only %f can ask for. *)
+let fmt_round dig nd x keep =
+  let digit i = code (bytes_unsafe_get dig (nd - 1 - i)) in
+  let rest_nonzero i =
+    let rec go j = j < nd && (digit j <> 0 || go (j + 1)) in
+    go i
+  in
+  if keep < 0 then None
+  else if keep = 0 then
+    (* The unit is ten times the leading digit's place, so only a
+       leading digit past five, or five with something below it,
+       reaches one unit; a lone five is a tie and zero is even. *)
+    if digit 0 > 5 || (digit 0 = 5 && rest_nonzero 1) then
+      let sigd = bytes_create 1 in
+      bytes_unsafe_set sigd 0 (chr 1);
+      Some (sigd, 1, x + 1)
+    else None
+  else if nd <= keep then begin
+    let sigd = bytes_create nd in
+    for i = 0 to nd - 1 do bytes_unsafe_set sigd i (chr (digit i)) done;
+    Some (sigd, nd, x)
+  end else begin
+    let sigd = bytes_create keep in
+    for i = 0 to keep - 1 do bytes_unsafe_set sigd i (chr (digit i)) done;
+    let rd = digit keep in
+    let up =
+      rd > 5
+      || (rd = 5
+          && (rest_nonzero (keep + 1)
+              || code (bytes_unsafe_get sigd (keep - 1)) mod 2 = 1))
+    in
+    if not up then Some (sigd, keep, x)
+    else begin
+      let i = ref (keep - 1) in
+      while !i >= 0 && code (bytes_unsafe_get sigd !i) = 9 do
+        bytes_unsafe_set sigd !i (chr 0);
+        decr i
+      done;
+      if !i < 0 then begin
+        (* 999... rounded up: one, then zeros the layouts supply,
+           and the exponent moves. *)
+        bytes_unsafe_set sigd 0 (chr 1);
+        Some (sigd, 1, x + 1)
+      end else begin
+        bytes_unsafe_set sigd !i (chr (code (bytes_unsafe_get sigd !i) + 1));
+        Some (sigd, keep, x)
+      end
+    end
+  end
+
+let fmt_sig_digit sigd ns i =
+  if i < ns then code (bytes_unsafe_get sigd i) else 0
+
+let fmt_sig_range b sigd ns lo hi =
+  (* Real digits first, then the zero run in one fill, so a huge
+     precision does not pay a call per zero. *)
+  let real = min hi ns in
+  for i = lo to real - 1 do
+    fb_char b (chr (48 + code (bytes_unsafe_get sigd i)))
+  done;
+  fb_repeat b '0' (hi - max lo real)
+
+(* Fixed layout: [prec] digits after the point, however large the
+   integer part or the precision. *)
+let fmt_fixed b rounded prec =
+  match rounded with
+  | None ->
+      fb_char b '0';
+      if prec > 0 then begin fb_char b '.'; fb_repeat b '0' prec end
+  | Some (sigd, ns, x) ->
+      let intlen = x + 1 in
+      if intlen <= 0 then begin
+        fb_string b "0.";
+        fb_repeat b '0' (-intlen);
+        fmt_sig_range b sigd ns 0 (prec + intlen)
+      end else begin
+        fmt_sig_range b sigd ns 0 intlen;
+        if prec > 0 then begin
+          fb_char b '.';
+          fmt_sig_range b sigd ns intlen (intlen + prec)
+        end
+      end
+
+let fmt_exponent b c x =
+  fb_char b c;
+  fb_char b (if x < 0 then '-' else '+');
+  let a = abs x in
+  if a < 10 then fb_char b '0';
+  fb_string b (string_of_int a)
+
+(* Scientific layout, optionally stripping the mantissa's trailing
+   zeros the way %g wants. *)
+let fmt_sci b rounded prec ec strip =
+  let sigd, ns, x =
+    match rounded with
+    | Some r -> r
+    | None -> (bytes_create 0, 0, 0)
+  in
+  let last = ref prec in
+  if strip then
+    while !last > 0 && fmt_sig_digit sigd ns !last = 0 do decr last done;
+  fb_char b (chr (48 + fmt_sig_digit sigd ns 0));
+  if !last > 0 then begin
+    fb_char b '.';
+    fmt_sig_range b sigd ns 1 (!last + 1)
+  end;
+  fmt_exponent b ec x
+
+let format_float_rt fmt v =
+  let len = string_length fmt in
+  if len < 2 || string_unsafe_get fmt 0 <> '%' then fmt_bad "caml_format_float" fmt;
+  let i = ref 1 in
+  let fplus = ref false and fspace = ref false in
+  let rec flags () =
+    if !i < len then
+      match string_unsafe_get fmt !i with
+      | '+' -> fplus := true; incr i; flags ()
+      | ' ' -> fspace := true; incr i; flags ()
+      | _ -> ()
+  in
+  flags ();
+  let prec =
+    if !i < len && string_unsafe_get fmt !i = '.' then begin
+      incr i; fmt_number fmt i
+    end else 6
+  in
+  if !i <> len - 1 then fmt_bad "caml_format_float" fmt;
+  let conv = string_unsafe_get fmt !i in
+  (match conv with
+   | 'f' | 'e' | 'E' | 'g' | 'G' -> ()
+   | _ -> fmt_bad "caml_format_float" fmt);
+  let bits = Int64.bits_of_float v in
+  let neg = Int64.compare bits 0L < 0 in
+  let exp = Int64.to_int (Int64.logand (Int64.shift_right_logical bits 52) 2047L) in
+  let frac = Int64.logand bits 4503599627370495L in
+  let b = fb_create () in
+  (* The sign comes from the bit pattern, not the rounded value:
+     %.0f of -0.4 is -0, and a negative NaN keeps its minus even
+     under %+f, all probed against stock. *)
+  if neg then fb_char b '-'
+  else if !fplus then fb_char b '+'
+  else if !fspace then fb_char b ' ';
+  let upper = conv = 'E' || conv = 'G' in
+  if exp = 2047 then
+    fb_string b
+      (if frac <> 0L then (if upper then "NAN" else "nan")
+       else if upper then "INF" else "inf")
+  else begin
+    let m, e2 =
+      if exp = 0 then (frac, -1074)
+      else (Int64.add frac 4503599627370496L, exp - 1075)
+    in
+    if m = 0L then
+      (match conv with
+       | 'f' -> fmt_fixed b None prec
+       | 'e' | 'E' ->
+           fmt_sci b None prec (if upper then 'E' else 'e') false
+       | _ -> fb_char b '0')
+    else begin
+      let dig, nd, q = fmt_exact m e2 in
+      let x = nd - 1 + q in
+      match conv with
+      | 'f' -> fmt_fixed b (fmt_round dig nd x (x + 1 + prec)) prec
+      | 'e' | 'E' ->
+          fmt_sci b (fmt_round dig nd x (prec + 1)) prec
+            (if upper then 'E' else 'e') false
+      | _ ->
+          (* %g: precision zero counts as one, and the choice between
+             fixed and scientific uses the exponent after rounding,
+             so %.6g of 999999.5 is 1e+06 rather than 1000000. *)
+          let p = max prec 1 in
+          (match fmt_round dig nd x p with
+           | None -> fb_char b '0'
+           | Some (_, _, x') as r ->
+               if x' >= -4 && x' < p then begin
+                 let start = b.fb_len in
+                 fmt_fixed b r (p - 1 - x');
+                 let has_dot = ref false in
+                 for j = start to b.fb_len - 1 do
+                   if bytes_unsafe_get b.fb_bytes j = '.' then has_dot := true
+                 done;
+                 if !has_dot then begin
+                   while bytes_unsafe_get b.fb_bytes (b.fb_len - 1) = '0' do
+                     b.fb_len <- b.fb_len - 1
+                   done;
+                   if bytes_unsafe_get b.fb_bytes (b.fb_len - 1) = '.' then
+                     b.fb_len <- b.fb_len - 1
+                 end
+               end else
+                 fmt_sci b r (p - 1) (if upper then 'E' else 'e') true)
+    end
+  end;
+  fb_contents b
+
+(* caml_hexstring_of_float, straight from the bit pattern. A
+   negative precision means as many digits as necessary (trailing
+   zero nibbles trimmed); a stated precision rounds the 52 fraction
+   bits to that many hex digits, ties to even, and a carry can take
+   the leading digit to 2 without renormalizing, because stock
+   prints %.0h of max_float as 0x2p+1023. Subnormals keep exponent
+   -1022 with a zero leading digit. Infinity and NaN get their OCaml
+   names here, unlike caml_format_float's C spellings, and the sign
+   character is '-', '+' or ' ' as CamlinternalFormat passes it. *)
+let hexstring_of_float_rt v prec signc =
+  let bits = Int64.bits_of_float v in
+  let neg = Int64.compare bits 0L < 0 in
+  let exp = Int64.to_int (Int64.logand (Int64.shift_right_logical bits 52) 2047L) in
+  let frac = Int64.logand bits 4503599627370495L in
+  let b = fb_create () in
+  if neg then fb_char b '-'
+  else if signc = '+' || signc = ' ' then fb_char b signc;
+  if exp = 2047 then fb_string b (if frac <> 0L then "nan" else "infinity")
+  else begin
+    let leading = ref (if exp = 0 then 0 else 1) in
+    let e = if exp = 0 then (if frac = 0L then 0 else -1022) else exp - 1023 in
+    let dig = bytes_create 13 in
+    for i = 0 to 12 do
+      bytes_unsafe_set dig i
+        (chr
+           (Int64.to_int
+              (Int64.logand (Int64.shift_right_logical frac (48 - 4 * i)) 15L)))
+    done;
+    let ndig = ref 13 in
+    if prec < 0 then begin
+      while !ndig > 0 && code (bytes_unsafe_get dig (!ndig - 1)) = 0 do
+        decr ndig
+      done
+    end else if prec < 13 then begin
+      ndig := prec;
+      let rd = code (bytes_unsafe_get dig prec) in
+      let rec rest j =
+        j < 13 && (code (bytes_unsafe_get dig j) <> 0 || rest (j + 1))
+      in
+      let last =
+        if prec = 0 then !leading else code (bytes_unsafe_get dig (prec - 1))
+      in
+      if rd > 8 || (rd = 8 && (rest (prec + 1) || last mod 2 = 1)) then begin
+        let i = ref (prec - 1) in
+        while !i >= 0 && code (bytes_unsafe_get dig !i) = 15 do
+          bytes_unsafe_set dig !i (chr 0);
+          decr i
+        done;
+        if !i < 0 then leading := !leading + 1
+        else
+          bytes_unsafe_set dig !i (chr (code (bytes_unsafe_get dig !i) + 1))
+      end
+    end else ndig := 13;
+    fb_string b "0x";
+    fb_char b (chr (48 + !leading));
+    let shown = if prec < 0 then !ndig else prec in
+    if shown > 0 then begin
+      fb_char b '.';
+      for i = 0 to min shown !ndig - 1 do
+        let d = code (bytes_unsafe_get dig i) in
+        fb_char b (chr (if d < 10 then 48 + d else 87 + d))
+      done;
+      fb_repeat b '0' (shown - min shown !ndig)
+    end;
+    fb_char b 'p';
+    fb_char b (if e < 0 then '-' else '+');
+    fb_string b (string_of_int (abs e))
+  end;
+  fb_contents b
+
+(* Stdlib.valid_float_lexem, the system-use helper string_of_float
+   is spelled with in stock: a trailing dot when the text is all
+   digits and minus signs, the text itself otherwise. *)
+let valid_float_lexem s =
+  let l = string_length s in
+  let rec loop i =
+    if i >= l then s ^ "."
+    else
+      match string_unsafe_get s i with
+      | '0' .. '9' | '-' -> loop (i + 1)
+      | _ -> s
+  in
+  loop 0
+external array_make : int -> int -> int array = "caml_make_vect"
+external array_length : int array -> int = "%array_length"
+external ag : int array -> int -> int = "%array_unsafe_get"
+external aset : int array -> int -> int -> unit = "%array_unsafe_set"
+
+(* caml_float_of_string, correctly rounded. Stock leans on glibc
+   strtod after stripping underscores, and glibc rounds to nearest,
+   ties to even, so this has to be exact rather than close: the
+   decimal digits become a big integer, the power of ten becomes
+   another, and one exact division gives enough bits plus a
+   remainder that says whether the tail is zero, a tie, or past
+   it. Hexadecimal floats are exact by construction. Big integers
+   are base 2^30 in an int array, little end first; division is
+   bit by bit, which is plenty for the few thousand bits a double
+   can ask about, and much easier to trust than Knuth D. *)
+type bigint = { mutable bl : int array; mutable bn : int }
+
+let bi_make () = { bl = [|0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0|]; bn = 0 }
+let bi_norm a =
+  while a.bn > 0 && (ag a.bl (a.bn - 1)) = 0 do a.bn <- a.bn - 1 done
+let bi_push a v =
+  if a.bn = array_length a.bl then begin
+    let b = array_make (2 * a.bn) 0 in
+    for i = 0 to a.bn - 1 do aset b (i) (ag a.bl (i)) done; a.bl <- b
+  end;
+  aset a.bl (a.bn) v; a.bn <- a.bn + 1
+let bi_copy a =
+  let b = array_make (array_length a.bl) 0 in for i = 0 to a.bn - 1 do aset b (i) (ag a.bl (i)) done; { bl = b; bn = a.bn }
+let bi_mul_small a m =
+  let carry = ref 0 in
+  for i = 0 to a.bn - 1 do
+    let v = (ag a.bl (i)) * m + !carry in
+    aset a.bl (i) (v land 0x3fffffff); carry := v lsr 30
+  done;
+  while !carry > 0 do bi_push a (!carry land 0x3fffffff); carry := !carry lsr 30 done
+let bi_add_small a v =
+  let carry = ref v and i = ref 0 in
+  while !carry > 0 do
+    if !i = a.bn then bi_push a 0;
+    let x = (ag a.bl (!i)) + !carry in
+    aset a.bl (!i) (x land 0x3fffffff); carry := x lsr 30; incr i
+  done
+let bi_bitlen a =
+  if a.bn = 0 then 0
+  else
+    let top = (ag a.bl (a.bn - 1)) and n = ref 0 in
+    while top lsr !n > 0 do incr n done;
+    (a.bn - 1) * 30 + !n
+let bi_bit a i =
+  if i / 30 >= a.bn then 0 else ((ag a.bl (i / 30)) lsr (i mod 30)) land 1
+let bi_shl a n =
+  let words = n / 30 and bits = n mod 30 in
+  let b = bi_make () in
+  for _ = 1 to words do bi_push b 0 done;
+  let carry = ref 0 in
+  for i = 0 to a.bn - 1 do
+    let v = ((ag a.bl (i)) lsl bits) lor !carry in
+    bi_push b (v land 0x3fffffff); carry := v lsr 30
+  done;
+  if !carry > 0 then bi_push b !carry;
+  bi_norm b; b
+let bi_cmp a b =
+  if a.bn <> b.bn then compare a.bn b.bn
+  else
+    let i = ref (a.bn - 1) and r = ref 0 in
+    while !i >= 0 && !r = 0 do r := compare (ag a.bl (!i)) (ag b.bl (!i)); decr i done;
+    !r
+let bi_sub a b =
+  let borrow = ref 0 in
+  for i = 0 to a.bn - 1 do
+    let x = (ag a.bl (i)) - (if i < b.bn then (ag b.bl (i)) else 0) - !borrow in
+    if x < 0 then (aset a.bl (i) (x + 0x40000000); borrow := 1)
+    else (aset a.bl (i) x; borrow := 0)
+  done;
+  bi_norm a
+
+(* floor(a / b) as a smallish big integer, with the remainder. *)
+let bi_divmod a b =
+  let q = bi_make () and r = bi_copy a in
+  let shift = bi_bitlen a - bi_bitlen b in
+  for i = shift downto 0 do
+    let d = bi_shl b i in
+    if bi_cmp r d >= 0 then begin
+      bi_sub r d;
+      while q.bn <= i / 30 do bi_push q 0 done;
+      aset q.bl (i / 30) ((ag q.bl (i / 30)) lor (1 lsl (i mod 30)))
+    end
+  done;
+  bi_norm q; (q, r)
+
+let bi_pow10 n =
+  let a = bi_make () in
+  bi_push a 1;
+  let n = ref n in
+  while !n >= 9 do bi_mul_small a 1000000000; n := !n - 9 done;
+  while !n > 0 do bi_mul_small a 10; decr n done;
+  a
+
+(* Round (bits, sticky) where value = bits * 2^e plus a tail that is
+   zero when sticky = 0, exactly half of the last kept unit is
+   handled by the caller widening bits first. Here bits has at
+   least 60 bits or is exact, and tail says: 0 exact below bits,
+   1 nonzero below the last bit of bits. *)
+let float_of_bits_scaled sign bits e tail =
+  let len = bi_bitlen bits in
+  if len = 0 then if sign then -0. else 0.
+  else
+    (* Normalise so the leading bit sits at position 52, keeping
+       two guard bits below it in the integer we round. *)
+    let want = 55 in
+    let shift = len - want in
+    let guard_tail = ref tail in
+    let m =
+      if shift > 0 then begin
+        for i = 0 to shift - 1 do
+          if bi_bit bits i = 1 then guard_tail := 1
+        done;
+        let v = ref 0L in
+        for i = want - 1 downto 0 do
+          v := Int64.logor (Int64.shift_left !v 1)
+                 (Int64.of_int (bi_bit bits (shift + i)))
+        done; !v
+      end else begin
+        let v = ref 0L in
+        for i = len - 1 downto 0 do
+          v := Int64.logor (Int64.shift_left !v 1) (Int64.of_int (bi_bit bits i))
+        done;
+        Int64.shift_left !v (-shift)
+      end
+    in
+    let e = e + shift in
+    (* value = m * 2^e + tail, m has 55 bits (leading at 54), or
+       fewer when the input was exact and small -- no, the shift
+       above always leaves the leading bit at 54. *)
+    let exp = e + 54 in
+    if exp > 1023 then if sign then neg_infinity else infinity
+    else
+      let keep, e2 =
+        if exp >= -1022 then (52, exp)
+        else (52 - (-1022 - exp), -1022)
+      in
+      if keep < 0 then
+        (* Below half of the smallest subnormal, unless exactly
+           the tie cases the widened bits still show. *)
+        if keep = -1 && (Int64.logand m (Int64.pred (Int64.shift_left 1L 54)) <> 0L
+                         || !guard_tail = 1)
+        then Int64.float_of_bits
+               (Int64.logor (if sign then Int64.min_int else 0L) 1L)
+        else if sign then -0. else 0.
+      else
+        let drop = 54 - keep in
+        let kept = Int64.shift_right_logical m drop in
+        let rest = Int64.logand m (Int64.pred (Int64.shift_left 1L drop)) in
+        let half = Int64.shift_left 1L (drop - 1) in
+        let up =
+          rest > half || (rest = half && (!guard_tail = 1 || Int64.logand kept 1L = 1L))
+        in
+        let kept = if up then Int64.succ kept else kept in
+        let kept, e2 =
+          if exp >= -1022 && kept = Int64.shift_left 1L 53 then
+            (Int64.shift_left 1L 52, e2 + 1)
+          else (kept, e2)
+        in
+        if e2 > 1023 then if sign then neg_infinity else infinity
+        else
+          let bits64 =
+            if exp >= -1022 || kept >= Int64.shift_left 1L 52 then
+              Int64.logor
+                (Int64.shift_left (Int64.of_int (e2 + 1023)) 52)
+                (Int64.logand kept (Int64.pred (Int64.shift_left 1L 52)))
+            else kept
+          in
+          Int64.float_of_bits
+            (Int64.logor (if sign then Int64.min_int else 0L) bits64)
+
+let float_of_string_rt orig =
+  let fail () = raise (Failure "float_of_string") in
+  (* Stock strips underscores first, wherever they are. *)
+  let s =
+    let b = bytes_create (string_length orig) and n = ref 0 in
+    for i = 0 to string_length orig - 1 do
+      if (string_unsafe_get orig (i)) <> '_' then (bytes_unsafe_set b !n (string_unsafe_get orig (i)); incr n)
+    done;
+    (let c = bytes_create !n in bytes_blit b 0 c 0 !n; bytes_to_string c)
+  in
+  let len = string_length s and i = ref 0 in
+  while !i < len && ((string_unsafe_get s (!i)) = ' ' || (string_unsafe_get s (!i)) = '\t' || (string_unsafe_get s (!i)) = '\n' || (string_unsafe_get s (!i)) = '\011' || (string_unsafe_get s (!i)) = '\012' || (string_unsafe_get s (!i)) = '\r') do incr i done;
+  let sign = ref false in
+  if !i < len && ((string_unsafe_get s (!i)) = '-' || (string_unsafe_get s (!i)) = '+') then (sign := (string_unsafe_get s (!i)) = '-'; incr i);
+  let rest =
+    let b = bytes_create (len - !i) in
+    for j = 0 to len - !i - 1 do
+      let c = (string_unsafe_get s (!i + j)) in
+      bytes_unsafe_set b j
+        (if c >= 'A' && c <= 'Z' then chr (code c + 32) else c)
+    done;
+    bytes_to_string b
+  in
+  if rest = "inf" || rest = "infinity" then
+    if !sign then neg_infinity else infinity
+  else if rest = "nan" || (string_length rest > 5 && ((string_unsafe_get rest (0)) = 'n' && (string_unsafe_get rest (1)) = 'a' && (string_unsafe_get rest (2)) = 'n' && (string_unsafe_get rest (3)) = '(')
+                           && (string_unsafe_get rest (string_length rest - 1)) = ')') then
+    Int64.float_of_bits
+      (Int64.logor (if !sign then Int64.min_int else 0L) 0x7ff8000000000000L)
+  else if string_length rest >= 2 && ((string_unsafe_get rest (0)) = '0' && (string_unsafe_get rest (1)) = 'x') then begin
+    (* Hexadecimal: digits are exact bits, p gives the power of two. *)
+    i := !i + 2;
+    let digits = bi_make () and ndig = ref 0 and frac = ref 0 in
+    let seen_dot = ref false in
+    let hexval c =
+      if c >= '0' && c <= '9' then code c - 48
+      else if c >= 'a' && c <= 'f' then code c - 87
+      else if c >= 'A' && c <= 'F' then code c - 55
+      else -1
+    in
+    while !i < len && (hexval (string_unsafe_get s (!i)) >= 0 || ((string_unsafe_get s (!i)) = '.' && not !seen_dot)) do
+      if (string_unsafe_get s (!i)) = '.' then seen_dot := true
+      else begin
+        bi_mul_small digits 16; bi_add_small digits (hexval (string_unsafe_get s (!i)));
+        incr ndig; if !seen_dot then incr frac
+      end;
+      incr i
+    done;
+    if !ndig = 0 then fail ();
+    let p = ref 0 in
+    if !i < len && ((string_unsafe_get s (!i)) = 'p' || (string_unsafe_get s (!i)) = 'P') then begin
+      incr i;
+      let ps = ref 1 in
+      if !i < len && ((string_unsafe_get s (!i)) = '-' || (string_unsafe_get s (!i)) = '+') then
+        (if (string_unsafe_get s (!i)) = '-' then ps := -1; incr i);
+      let start = !i in
+      while !i < len && (string_unsafe_get s (!i)) >= '0' && (string_unsafe_get s (!i)) <= '9' do
+        if !p < 100000 then p := !p * 10 + (code (string_unsafe_get s (!i)) - 48);
+        incr i
+      done;
+      if !i = start then fail ();
+      p := !ps * !p
+    end;
+    if !i <> len then fail ();
+    float_of_bits_scaled !sign digits (!p - 4 * !frac) 0
+  end else begin
+    let digits = bi_make () and ndig = ref 0 and frac = ref 0 in
+    let seen_dot = ref false and nsig = ref 0 and sticky = ref 0 in
+    let dropped = ref 0 in
+    while !i < len && (((string_unsafe_get s (!i)) >= '0' && (string_unsafe_get s (!i)) <= '9')
+                       || ((string_unsafe_get s (!i)) = '.' && not !seen_dot)) do
+      if (string_unsafe_get s (!i)) = '.' then seen_dot := true
+      else begin
+        let d = code (string_unsafe_get s (!i)) - 48 in
+        incr ndig;
+        if !seen_dot then incr frac;
+        (* Two thousand significant digits decide every double;
+           past that only whether the tail is nonzero matters. *)
+        if digits.bn = 0 && d = 0 then ()
+        else if !nsig < 2000 then (bi_mul_small digits 10; bi_add_small digits d; incr nsig)
+        else (incr dropped; if d <> 0 then sticky := 1)
+      end;
+      incr i
+    done;
+    if !ndig = 0 then fail ();
+    let e10 = ref 0 in
+    if !i < len && ((string_unsafe_get s (!i)) = 'e' || (string_unsafe_get s (!i)) = 'E') then begin
+      incr i;
+      let es = ref 1 in
+      if !i < len && ((string_unsafe_get s (!i)) = '-' || (string_unsafe_get s (!i)) = '+') then
+        (if (string_unsafe_get s (!i)) = '-' then es := -1; incr i);
+      let start = !i in
+      while !i < len && (string_unsafe_get s (!i)) >= '0' && (string_unsafe_get s (!i)) <= '9' do
+        if !e10 < 100000 then e10 := !e10 * 10 + (code (string_unsafe_get s (!i)) - 48);
+        incr i
+      done;
+      if !i = start then fail ();
+      e10 := !es * !e10
+    end;
+    if !i <> len then fail ();
+    if digits.bn = 0 then (if !sign then -0. else 0.)
+    else
+      let k = !e10 - !frac + !dropped in
+      let approx = !nsig + k in
+      if approx > 400 then (if !sign then neg_infinity else infinity)
+      else if approx < -400 then (if !sign then -0. else 0.)
+      else if k >= 0 then begin
+        let n = bi_copy digits in
+        let p = bi_pow10 k in
+        (* n * p by schoolbook, base 2^30 keeps products in int *)
+        let r = bi_make () in
+        for a = 0 to n.bn + p.bn do bi_push r 0 done;
+        for a = 0 to n.bn - 1 do
+          let carry = ref 0 in
+          for b = 0 to p.bn - 1 do
+            let v = (ag r.bl (a + b)) + (ag n.bl (a)) * (ag p.bl (b)) + !carry in
+            aset r.bl (a + b) (v land 0x3fffffff); carry := v lsr 30
+          done;
+          let j = ref (a + p.bn) in
+          while !carry > 0 do
+            let v = (ag r.bl (!j)) + !carry in
+            aset r.bl (!j) (v land 0x3fffffff); carry := v lsr 30; incr j
+          done
+        done;
+        bi_norm r;
+        float_of_bits_scaled !sign r 0 !sticky
+      end else begin
+        let den = bi_pow10 (-k) in
+        (* Scale so the quotient carries well past 55 bits. *)
+        let t = bi_bitlen den - bi_bitlen digits + 80 in
+        let num, e = if t >= 0 then (bi_shl digits t, -t) else (digits, 0) in
+        let den = if t >= 0 then den else bi_shl den (-t) in
+        let e = if t >= 0 then e else -t in
+        let q, r = bi_divmod num den in
+        float_of_bits_scaled !sign q e (if r.bn > 0 || !sticky = 1 then 1 else 0)
+      end
+  end
+
+let float_of_string_opt s =
+  try Some (float_of_string_rt s) with Failure _ -> None
+let read_float () = float_of_string_rt (read_line ())
+let read_float_opt () = float_of_string_opt (read_line ())
 |runtime}
 
 let typecheck ?source ~includes ~unit input =
@@ -10091,6 +10543,7 @@ let referenced_vendored structures =
   let note path =
     let m =
       match qualified path with
+      | Some [ "Stdlib"; "^^" ] -> Some "CamlinternalFormatBasics"
       | Some ("Stdlib" :: "StdLabels" :: m :: _) ->
           Some (m ^ "Labels" |> fun x ->
             match x with
@@ -10106,6 +10559,15 @@ let referenced_vendored structures =
              | "ArrayLabels" -> "Array"
              | _ -> m)
       | Some ("CamlinternalAtomic" :: _) -> Some "CamlinternalAtomic"
+      (* The format units sit at the top level, not under Stdlib:
+         CamlinternalFormat.output_acc and the format tree's own
+         constructors arrive spelled this way. (^^) needs
+         CamlinternalFormatBasics.concat_fmt, and a program that
+         only concatenates formats and prints the string would
+         otherwise mention no vendored unit at all. *)
+      | Some ("CamlinternalFormatBasics" :: _) ->
+          Some "CamlinternalFormatBasics"
+      | Some ("CamlinternalFormat" :: _) -> Some "CamlinternalFormat"
       | _ -> None
     in
     match m with
@@ -10140,7 +10602,17 @@ let referenced_vendored structures =
           (match me.mod_desc with
            | Tmod_ident (path, _) -> note path
            | _ -> ());
-          Tast_iterator.default_iterator.Tast_iterator.module_expr it me) }
+          Tast_iterator.default_iterator.Tast_iterator.module_expr it me);
+      structure_item =
+        (fun it item ->
+          (* Extending Format.stag is a use of Format even when the
+             program never prints: the stag identifiers have to come
+             from the same unit the printer will read them in. *)
+          (match item.str_desc with
+           | Tstr_typext te -> note te.tyext_path
+           | _ -> ());
+          Tast_iterator.default_iterator.Tast_iterator.structure_item it
+            item) }
   in
   List.iter (it.Tast_iterator.structure it) structures;
   !found
@@ -10220,7 +10692,10 @@ let () =
     (* Vendored standard library units the program mentions,
        initialized before every user unit, in dependency order. A
        user unit with the same name shadows the vendored one. *)
-    let shadowed = List.map fst units in
+    (* Only a project unit can shadow: a lone file keeps its base
+       name for exception display, and buffer.ml using Buffer is an
+       ordinary program, not a redefinition of the library. *)
+    let shadowed = if project then List.map fst units else [] in
     let needed =
       vendored_closure ~shadowed
         (referenced_vendored (List.map snd units))

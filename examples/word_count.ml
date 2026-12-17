@@ -20,9 +20,9 @@ let () =
            if x <> y then compare y x else compare a b)
   in
   List.iter
-    (fun (w, n) -> print_endline ("  " ^ w ^ ": " ^ string_of_int n))
+    (fun (w, n) -> Printf.printf "  %-8s %d\n" w n)
     ranked;
-  print_endline ("distinct words: " ^ string_of_int (Hashtbl.length counts));
+  Printf.printf "distinct words: %d\n" (Hashtbl.length counts);
 
   (* add 是叠上去的，find_all 看得见每一层，remove 只掀掉最上面那层。 *)
   let h = Hashtbl.create ~random:false 4 in
@@ -32,5 +32,5 @@ let () =
     ("stacked: "
     ^ String.concat " " (List.map string_of_int (Hashtbl.find_all h "k")));
   Hashtbl.remove h "k";
-  print_endline ("after one remove: " ^ string_of_int (Hashtbl.find h "k"));
-  print_endline ("hash of a tuple: " ^ string_of_int (Hashtbl.hash ("cat", 3)))
+  Printf.printf "after one remove: %d\n" (Hashtbl.find h "k");
+  Printf.printf "hash of a tuple: %d\n" (Hashtbl.hash ("cat", 3))

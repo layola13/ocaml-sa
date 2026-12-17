@@ -20,20 +20,19 @@ let () =
   (* 卖掉三支铅笔：mutable 字段原地改，列表里那条记录跟着变。 *)
   (match inventory with pencil :: _ -> pencil.stock <- pencil.stock - 3 | [] -> ());
 
+  (* Printf 的宽度把表对齐：%-9s 左对齐名字，%4d 右对齐数字。 *)
   List.iter
     (fun ({ name; price; stock; tags } as item) ->
-      print_endline
-        (name ^ ": " ^ string_of_int stock ^ " in stock at "
-        ^ string_of_int price ^ "c, worth " ^ string_of_int (value item)
-        ^ "c [" ^ String.concat ", " tags ^ "]"))
+      Printf.printf "%-9s %4d in stock at %5dc, worth %7dc [%s]\n" name stock
+        price (value item) (String.concat ", " tags))
     inventory;
 
   let total = List.fold_left (fun acc i -> acc + value i) 0 inventory in
-  print_endline ("total value: " ^ string_of_int total ^ "c");
+  Printf.printf "total value: %dc (%.2f in dollars)\n" total (float_of_int total /. 100.);
 
   (* with 造一份改过的副本，打折价算出来，标价还在。 *)
   let mug = List.nth inventory 2 in
   let sale = { mug with price = mug.price * 3 / 4 } in
   let pair = (mug.name, mug.price - sale.price) in
   let name, saved = pair in
-  print_endline ("sale on " ^ name ^ " saves " ^ string_of_int saved ^ "c")
+  Printf.printf "sale on %s saves %dc\n" name saved

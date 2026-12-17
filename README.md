@@ -12,8 +12,10 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
 
-后端默认找 ../ocaml-sci-47b 的 main.exe（bear-ocaml-asm 47b6f6a），
-可用 OCAML_SCI 环境变量指别处。需要 OCaml 4.14.1、dune，以及 as 和 ld。
+后端默认找 ../ocaml-sci-4f3 的 main.exe（bear-ocaml-asm 4f3e917），
+可用 OCAML_SCI 环境变量指别处。需要 OCaml 4.14.1、dune 3.14.0，
+以及 as 和 ld；scripts/setup-toolchain.sh 是这台机器上的安装步骤，
+包括 apt 只用 Azure 源那件小事（cogentco 镜像会卡住，看着像装死了）。
 
 ## Hello, world
 
@@ -72,10 +74,16 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | file_io.ml | 真 channel 写读、seek、二进制、Digest，自己清理 | `./compile.sh examples/file_io.ml -o /tmp/file_io` |
 | sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
 | pipeline_cli.ml | 一行管道读文件挑行写回，AI 最常写的形状 | `./compile.sh examples/pipeline_cli.ml -o /tmp/pipe` |
+| hello_printf.ml | 用户原样的 Printf 管道版 hello | `./compile.sh examples/hello_printf.ml -o /tmp/hello2` |
+| printf.ml | 对齐表格、整数的各种读法、%a/%t、格式串当值 | `./compile.sh examples/printf.ml -o /tmp/printf` |
+| format_boxes.ml | Format 盒子排版，同一棵树三个边距 | `./compile.sh examples/format_boxes.ml -o /tmp/boxes` |
+| cli_wc.ml | 小 wc：管道、filter_map、fold 总计 | `./compile.sh examples/cli_wc.ml -o /tmp/wc` |
+| cli_csv.ml | CSV 按类汇总，坏行单独报 | `./compile.sh examples/cli_csv.ml -o /tmp/csv` |
 | project/ | 三个单元加 .mli，ocamldep 定序 | `./compile.sh --project examples/project -o /tmp/project` |
 
-Printf 和 Format 正在做，就是下一节；落地之后这里会补上它们的
-示例，上面几个拼字符串拼得难看的也会改成 Printf 写法。
+test/cli/ 还有六个完整的 AI 风格小工具（wc、日志过滤、CSV 汇总、
+目录清单、文本替换、词频），门禁里真跑：两边各一个沙盒，
+比 stdout、stderr、退出码和跑完的整个目录。
 
 ## 现在支持什么
 
@@ -92,14 +100,18 @@ ref、while、for；模块、多文件工程和 .mli、函子、递归模块、
 标准库是映射不是重写。纯值的官方源码未改一字 vendored 在 stdlib/，
 由 ocaml-sa 自己编译：List、Seq、Option、Result、Queue、Stack、Bool、
 Int、Char、Uchar、Bytes、String、Array、Buffer、Map、Set、Random、
-Hashtbl、Filename、In_channel、Out_channel。channel 和 Sys 是真的，
+Hashtbl、Filename、In_channel、Out_channel，Printf 和 Format 连同
+CamlinternalFormat，还有 Arg。格式字面量到我们手里已经是构造器树，
+所以 GADT 不用特殊照顾；底下几个 C 形状的转换原语是我们的，
+浮点打印和 float_of_string 解析都精确舍入，矩阵扫了二十万个位型。
+可扩展变体也放开了，type Format.stag += ... 跨单元能用。channel 和 Sys 是真的，
 跑在后端 fd 出口上；Digest 的 MD5 映射 sa_std。sweep 枚举官方 .mli
 逐个值对拍，覆盖和通过率都印在读数里，见 docs/RESULT.md。
 
-还没支持的也如实说。Printf 和 Format 正在做；对象和类没有；
-环值（let rec xs = 1 :: xs）响亮拒绝，要回填；GC 还没做，
-现在是 arena，堆块不回收，256MiB 用完就退出；Marshal、Scanf、
-Printexc、Arg、Weak、Unix 库都还没进；float_of_string 欠正确舍入的
-十进制解析；Sys 的信号 handler 没有后端出口，常量是真的。
+还没支持的也如实说。对象和类没有；环值（let rec xs = 1 :: xs）
+响亮拒绝，要回填；GC 还没做，现在是 arena，堆块不回收，256MiB
+用完就退出 235——长时间打印的程序会先撞上这个；Marshal、Scanf、
+Printexc、Weak、Unix 库都还没进；acosh 一家没有后端出口；
+Sys 的信号 handler 也没有，常量是真的。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差
 用测试锁着，不冒充一致。

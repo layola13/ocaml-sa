@@ -1,1 +1,1 @@
-let () = Printf.printf "%d" 1
+let () = Scanf.scanf "%d" (fun n -> print_int n)

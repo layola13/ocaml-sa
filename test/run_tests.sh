@@ -28,17 +28,17 @@ done
 # OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
-  [n3_stdlib_string]="Stdlib.Printf.printf (not vendored"
+  [n3_stdlib_string]="Stdlib.Scanf.scanf (not vendored"
   [n5_map]="Stdlib.Sys.set_signal (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
   [n15_array_map]="Stdlib.output_value (Marshal is its own section"
   [n16_array_unsafe]="Stdlib.Marshal.to_string (not vendored"
-  [n11_unsafe]="Stdlib.Arg.parse (not vendored"
+  [n11_unsafe]="Stdlib.Gc.full_major (not vendored"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
-  [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
+  [n17_float_of_string]="Stdlib.acosh (not in this slice"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n23_sig_label_order]="is not compatible with the type"
   [n24_sys]="Stdlib.Weak.length (not vendored"
@@ -167,6 +167,21 @@ else
   echo "FAIL snapshot (.sa drift; rerun with UPDATE_SNAPSHOTS=1 if deliberate)"
   diff "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa" | head -n 40 | sed 's/^/  /'
   fail=$((fail+1)); failed="$failed snapshot"
+fi
+# Printf matrix and the AI-style CLI programs. The matrix is the
+# conversion evidence (bit patterns, not hand-picked decimals);
+# the CLI harness runs whole small tools in sandboxes.
+if python3 "$HERE/test/printf_matrix.py" > "$WORK/matrix.log" 2>&1; then
+  echo "ok   $(cat "$WORK/matrix.log")"; pass=$((pass+1))
+else
+  echo "FAIL printf_matrix"; sed 's/^/  /' "$WORK/matrix.log"
+  fail=$((fail+1)); failed="$failed printf_matrix"
+fi
+if python3 "$HERE/test/cli_harness.py" > "$WORK/cli.log" 2>&1; then
+  echo "ok   $(cat "$WORK/cli.log")"; pass=$((pass+1))
+else
+  echo "FAIL cli"; sed 's/^/  /' "$WORK/cli.log"
+  fail=$((fail+1)); failed="$failed cli"
 fi
 # Standard library sweep: every value the stock .mli files declare
 # for the vendored modules, one sample expression each, stock 4.14.1

@@ -21,7 +21,7 @@ WORK = os.path.join(HERE, "test", "_work", "sweep")
 MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
            "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
            "Hashtbl", "Random", "Digest", "Sys", "Filename",
-           "In_channel", "Out_channel"]
+           "In_channel", "Out_channel", "Printf", "Format", "Arg"]
 # Surfaces the top-level scan cannot see because they live inside a
 # signature in the .mli: Map and Set keep everything in module type
 # S, Hashtbl's two functors return S and SeededS beside its
@@ -1844,8 +1844,9 @@ CASES.update({
       so a ^ "/" ^ so b""",
     "Stdlib.read_int": r"""let a = read_int () in
       let b = scaught (fun () -> si (read_int ())) in
-      let c = scaught (fun () -> si (read_int ())) in
-      si a ^ "|" ^ b ^ "|" ^ c""",
+      si a ^ "|" ^ b""",
+    "Stdlib.read_float_opt": r"""(match read_float_opt () with Some x -> sfl x | None -> "none")""",
+    "Stdlib.read_float": r"""scaught (fun () -> sfl (read_float ())) ^ "|" ^ scaught (fun () -> sfl (read_float ()))""",
     "Stdlib.open_out": r"""sreset ();
       swrite "sandbox/f" "old longer";
       let oc = open_out "sandbox/f" in
@@ -2230,6 +2231,166 @@ for _sig in ["sigabrt", "sigalrm", "sigfpe", "sighup", "sigill",
              "sigurg", "sigxcpu", "sigxfsz"]:
     CASES[f"Sys.{_sig}"] = f"si Sys.{_sig}"
 
+# Printf and Format. The conversions themselves live in
+# printf_matrix.py, which can run two hundred thousand floats;
+# these cases cover the named surface. Format's pp_ family and its
+# unprefixed mirror on std_formatter are the same operations, so
+# one table of bodies generates both -- the mirror redirects
+# std_formatter into a buffer and puts everything back, geometry
+# and tag settings included, because a case that sets the margin
+# to 12 must not decide how the next case breaks its boxes.
+_FORMAT_BODIES = {
+    "open_box": 'Format.pp_open_box fmt 2; Format.pp_print_string fmt "a b"; Format.pp_close_box fmt (); ""',
+    "close_box": 'Format.pp_open_hvbox fmt 2; Format.pp_print_string fmt "x"; Format.pp_print_space fmt (); Format.pp_print_string fmt "y"; Format.pp_close_box fmt (); ""',
+    "open_hbox": 'Format.pp_set_margin fmt 8; Format.pp_open_hbox fmt (); Format.pp_print_string fmt "aaaa"; Format.pp_print_space fmt (); Format.pp_print_string fmt "bbbb"; Format.pp_close_box fmt (); ""',
+    "open_vbox": 'Format.pp_open_vbox fmt 3; Format.pp_print_string fmt "a"; Format.pp_print_space fmt (); Format.pp_print_string fmt "b"; Format.pp_close_box fmt (); ""',
+    "open_hvbox": 'Format.pp_set_margin fmt 10; Format.pp_open_hvbox fmt 2; Format.pp_print_string fmt "aaaa"; Format.pp_print_space fmt (); Format.pp_print_string fmt "bbbb"; Format.pp_print_space fmt (); Format.pp_print_string fmt "cccc"; Format.pp_close_box fmt (); ""',
+    "open_hovbox": 'Format.pp_set_margin fmt 10; Format.pp_open_hovbox fmt 2; Format.pp_print_string fmt "aaaa"; Format.pp_print_space fmt (); Format.pp_print_string fmt "bbbb"; Format.pp_print_space fmt (); Format.pp_print_string fmt "cccc"; Format.pp_close_box fmt (); ""',
+    "print_string": 'Format.pp_print_string fmt "hi there"; ""',
+    "print_bytes": 'Format.pp_print_bytes fmt (Bytes.of_string "bytes"); ""',
+    "print_as": 'Format.pp_set_margin fmt 10; Format.pp_open_hvbox fmt 0; Format.pp_print_as fmt 1 "longstring"; Format.pp_print_space fmt (); Format.pp_print_string fmt "x"; Format.pp_close_box fmt (); ""',
+    "print_int": 'Format.pp_print_int fmt (-42); ""',
+    "print_float": 'Format.pp_print_float fmt 1.5; Format.pp_print_string fmt "/"; Format.pp_print_float fmt (-0.25); ""',
+    "print_char": "Format.pp_print_char fmt 'q'; \"\"",
+    "print_bool": 'Format.pp_print_bool fmt true; Format.pp_print_string fmt "/"; Format.pp_print_bool fmt false; ""',
+    "print_space": 'Format.pp_print_string fmt "a"; Format.pp_print_space fmt (); Format.pp_print_string fmt "b"; ""',
+    "print_cut": 'Format.pp_print_string fmt "a"; Format.pp_print_cut fmt (); Format.pp_print_string fmt "b"; ""',
+    "print_break": 'Format.pp_set_margin fmt 8; Format.pp_open_hvbox fmt 2; Format.pp_print_string fmt "aaaa"; Format.pp_print_break fmt 1 4; Format.pp_print_string fmt "bbbb"; Format.pp_close_box fmt (); ""',
+    "force_newline": 'Format.pp_print_string fmt "a"; Format.pp_force_newline fmt (); Format.pp_print_string fmt "b"; ""',
+    "print_if_newline": 'Format.pp_print_string fmt "a"; Format.pp_print_if_newline fmt (); Format.pp_force_newline fmt (); Format.pp_print_string fmt "b"; ""',
+    "print_flush": 'Format.pp_print_string fmt "a"; Format.pp_print_flush fmt (); Format.pp_print_string fmt "b"; ""',
+    "print_newline": 'Format.pp_print_string fmt "a"; Format.pp_print_newline fmt (); ""',
+    "set_margin": 'Format.pp_set_margin fmt 33; si (Format.pp_get_margin fmt ())',
+    "get_margin": 'si (Format.pp_get_margin fmt ())',
+    "set_max_indent": 'Format.pp_set_max_indent fmt 9; si (Format.pp_get_max_indent fmt ())',
+    "get_max_indent": 'si (Format.pp_get_max_indent fmt ())',
+    "set_geometry": 'Format.pp_set_geometry fmt ~max_indent:10 ~margin:50; let g = Format.pp_get_geometry fmt () in si g.Format.max_indent ^ "/" ^ si g.Format.margin ^ "|" ^ scaught (fun () -> Format.pp_set_geometry fmt ~max_indent:60 ~margin:50; "ok")',
+    "safe_set_geometry": 'Format.pp_safe_set_geometry fmt ~max_indent:60 ~margin:50; Format.pp_safe_set_geometry fmt ~max_indent:0 ~margin:0; let g = Format.pp_get_geometry fmt () in si g.Format.max_indent ^ "/" ^ si g.Format.margin',
+    "update_geometry": 'Format.pp_update_geometry fmt (fun g -> { g with Format.margin = 44 }); let g = Format.pp_get_geometry fmt () in si g.Format.margin ^ "|" ^ scaught (fun () -> Format.pp_update_geometry fmt (fun g -> { g with Format.margin = 1 }); "ok")',
+    "get_geometry": 'let g = Format.pp_get_geometry fmt () in si g.Format.max_indent ^ "/" ^ si g.Format.margin',
+    "set_max_boxes": 'Format.pp_set_max_boxes fmt 3; si (Format.pp_get_max_boxes fmt ())',
+    "get_max_boxes": 'si (Format.pp_get_max_boxes fmt ())',
+    "over_max_boxes": 'Format.pp_set_max_boxes fmt 1; Format.pp_open_hvbox fmt 0; Format.pp_open_hvbox fmt 0; let r = sb (Format.pp_over_max_boxes fmt ()) in Format.pp_print_string fmt "deep"; Format.pp_close_box fmt (); Format.pp_close_box fmt (); Format.pp_set_max_boxes fmt 0; r',
+    "open_tbox": 'Format.pp_open_tbox fmt (); Format.pp_set_tab fmt (); Format.pp_print_string fmt "a"; Format.pp_print_tab fmt (); Format.pp_print_string fmt "b"; Format.pp_close_tbox fmt (); ""',
+    "close_tbox": 'Format.pp_open_tbox fmt (); Format.pp_print_string fmt "x"; Format.pp_close_tbox fmt (); Format.pp_print_string fmt "y"; ""',
+    "set_tab": 'Format.pp_open_tbox fmt (); Format.pp_print_string fmt "aa"; Format.pp_set_tab fmt (); Format.pp_print_tbreak fmt 0 0; Format.pp_print_string fmt "b"; Format.pp_print_tab fmt (); Format.pp_print_string fmt "c"; Format.pp_close_tbox fmt (); ""',
+    "print_tab": 'Format.pp_open_tbox fmt (); Format.pp_set_tab fmt (); Format.pp_print_string fmt "long"; Format.pp_print_tbreak fmt 0 0; Format.pp_print_tab fmt (); Format.pp_print_string fmt "x"; Format.pp_close_tbox fmt (); ""',
+    "print_tbreak": 'Format.pp_open_tbox fmt (); Format.pp_print_string fmt "a"; Format.pp_print_tbreak fmt 2 3; Format.pp_print_string fmt "b"; Format.pp_close_tbox fmt (); ""',
+    "set_ellipsis_text": 'Format.pp_set_ellipsis_text fmt "...more"; Format.pp_get_ellipsis_text fmt ()',
+    "get_ellipsis_text": 'Format.pp_get_ellipsis_text fmt ()',
+    "open_stag": 'Format.pp_set_mark_tags fmt true; Format.pp_open_stag fmt (Format.String_tag "b"); Format.pp_print_string fmt "x"; Format.pp_close_stag fmt (); ""',
+    "close_stag": 'Format.pp_set_mark_tags fmt true; Format.pp_open_stag fmt (Format.String_tag "i"); Format.pp_print_string fmt "y"; Format.pp_close_stag fmt (); Format.pp_print_string fmt "z"; ""',
+    "set_tags": 'Format.pp_set_tags fmt true; let r = sb (Format.pp_get_mark_tags fmt ()) ^ sb (Format.pp_get_print_tags fmt ()) in Format.pp_open_stag fmt (Format.String_tag "b"); Format.pp_print_string fmt "x"; Format.pp_close_stag fmt (); r',
+    "set_print_tags": 'Format.pp_set_print_tags fmt true; sb (Format.pp_get_print_tags fmt ())',
+    "set_mark_tags": 'Format.pp_set_mark_tags fmt true; sb (Format.pp_get_mark_tags fmt ())',
+    "get_print_tags": 'sb (Format.pp_get_print_tags fmt ())',
+    "get_mark_tags": 'sb (Format.pp_get_mark_tags fmt ())',
+    "open_tag": 'Format.pp_set_mark_tags fmt true; Format.pp_open_tag fmt "b"; Format.pp_print_string fmt "x"; Format.pp_close_tag fmt (); ""',
+    "close_tag": 'Format.pp_set_mark_tags fmt true; Format.pp_open_tag fmt "i"; Format.pp_print_string fmt "y"; Format.pp_close_tag fmt (); ""',
+}
+for _name, _body in _FORMAT_BODIES.items():
+    CASES[f"Format.pp_{_name}"] = f"sfmt (fun fmt -> {_body})"
+    # The mirror: same body with the pp_ prefix and the formatter
+    # argument removed. Bodies only ever mention fmt as that
+    # argument, which is what makes the rewrite safe.
+    _std = _body.replace("Format.pp_", "Format.")
+    _std = re.sub(r"\bfmt\b\s*", "", _std)
+    CASES[f"Format.{_name}"] = f"sstd (fun () -> {_std})"
+
+CASES.update({
+    "Format.pp_print_custom_break": 'sfmt (fun fmt -> Format.pp_set_margin fmt 10; Format.pp_open_hvbox fmt 0; Format.pp_print_string fmt "aaaa"; Format.pp_print_custom_break fmt ~fits:("", 1, "") ~breaks:(";", 0, ""); Format.pp_print_string fmt "bbbb"; Format.pp_print_custom_break fmt ~fits:("", 1, "") ~breaks:(";", 0, ""); Format.pp_print_string fmt "cccc"; Format.pp_close_box fmt (); "")',
+    "Format.check_geometry": 'sbools [Format.check_geometry { Format.max_indent = 10; margin = 50 }; Format.check_geometry { Format.max_indent = 50; margin = 50 }; Format.check_geometry { Format.max_indent = 1; margin = 50 }]',
+    "Format.pp_print_list": 'sesc (Format.asprintf "%a|%a" (Format.pp_print_list Format.pp_print_int) [1;2] (Format.pp_print_list ~pp_sep:(fun f () -> Format.fprintf f ",@ ") Format.pp_print_int) [1;2;3])',
+    "Format.pp_print_seq": 'sesc (Format.asprintf "%a" (Format.pp_print_seq ~pp_sep:(fun f () -> Format.pp_print_string f "-") Format.pp_print_int) (List.to_seq [1;2;3]))',
+    "Format.pp_print_text": 'sfmt (fun fmt -> Format.pp_set_margin fmt 12; Format.pp_print_text fmt "some text with spaces to wrap"; "")',
+    "Format.pp_print_option": 'sesc (Format.asprintf "%a|%a|%a" (Format.pp_print_option Format.pp_print_int) (Some 3) (Format.pp_print_option Format.pp_print_int) None (Format.pp_print_option ~none:(fun f () -> Format.pp_print_string f "nil") Format.pp_print_int) None)',
+    "Format.pp_print_result": 'sesc (Format.asprintf "%a|%a" (Format.pp_print_result ~ok:Format.pp_print_int ~error:Format.pp_print_string) (Ok 3) (Format.pp_print_result ~ok:Format.pp_print_int ~error:Format.pp_print_string) (Error "bad"))',
+    "Format.pp_print_either": 'sesc (Format.asprintf "%a|%a" (Format.pp_print_either ~left:Format.pp_print_int ~right:Format.pp_print_string) (Either.Left 3) (Format.pp_print_either ~left:Format.pp_print_int ~right:Format.pp_print_string) (Either.Right "r"))',
+    "Format.formatter_of_out_channel": 'sreset (); let oc = open_out_bin "sandbox/f" in let fmt = Format.formatter_of_out_channel oc in Format.fprintf fmt "@[<hv>%d@ %s@]@." 1 "x"; close_out oc; sesc (sread "sandbox/f")',
+    "Format.std_formatter": 'sstd (fun () -> Format.fprintf Format.std_formatter "std %d@." 1; "")',
+    "Format.err_formatter": 'Format.fprintf Format.err_formatter "sweep-err-formatter@."; "unit"',
+    "Format.formatter_of_buffer": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer b in Format.fprintf fmt "%d@." 2; sesc (Buffer.contents b)',
+    "Format.stdbuf": 'Buffer.clear Format.stdbuf; Format.fprintf Format.str_formatter "in stdbuf"; let a = Buffer.contents Format.stdbuf in ignore (Format.flush_str_formatter ()); a',
+    "Format.str_formatter": 'ignore (Format.flush_str_formatter ()); Format.fprintf Format.str_formatter "@[<hv>%d@ x@]" 3; sesc (Format.flush_str_formatter ())',
+    "Format.flush_str_formatter": 'ignore (Format.flush_str_formatter ()); Format.fprintf Format.str_formatter "abc"; let a = Format.flush_str_formatter () in a ^ "/" ^ Format.flush_str_formatter () ^ "/"',
+    "Format.make_formatter": 'let b = Buffer.create 8 in let flushes = ref 0 in let fmt = Format.make_formatter (fun s i n -> Buffer.add_substring b s i n) (fun () -> incr flushes) in Format.fprintf fmt "made %d@." 4; sesc (Buffer.contents b) ^ "|" ^ si !flushes',
+    "Format.formatter_of_out_functions": 'let b = Buffer.create 8 in let src = Format.formatter_of_buffer b in let fmt = Format.formatter_of_out_functions (Format.pp_get_formatter_out_functions src ()) in Format.fprintf fmt "via funs %d@." 5; sesc (Buffer.contents b)',
+    "Format.make_symbolic_output_buffer": 'let s = Format.make_symbolic_output_buffer () in let fmt = Format.formatter_of_symbolic_output_buffer s in Format.fprintf fmt "@[<hv>a@ b@]@."; sitems (Format.get_symbolic_output_buffer s)',
+    "Format.clear_symbolic_output_buffer": 'let s = Format.make_symbolic_output_buffer () in Format.add_symbolic_output_item s (Format.Output_string "x"); Format.clear_symbolic_output_buffer s; sitems (Format.get_symbolic_output_buffer s)',
+    "Format.get_symbolic_output_buffer": 'let s = Format.make_symbolic_output_buffer () in Format.add_symbolic_output_item s (Format.Output_string "x"); Format.add_symbolic_output_item s Format.Output_newline; sitems (Format.get_symbolic_output_buffer s)',
+    "Format.flush_symbolic_output_buffer": 'let s = Format.make_symbolic_output_buffer () in let fmt = Format.formatter_of_symbolic_output_buffer s in Format.fprintf fmt "queued"; let before = List.length (Format.get_symbolic_output_buffer s) in Format.pp_print_flush fmt (); si before ^ "|" ^ sitems (Format.flush_symbolic_output_buffer s) ^ "|" ^ sitems (Format.get_symbolic_output_buffer s)',
+    "Format.add_symbolic_output_item": 'let s = Format.make_symbolic_output_buffer () in List.iter (Format.add_symbolic_output_item s) [Format.Output_string "a"; Format.Output_spaces 3; Format.Output_newline; Format.Output_indent 2]; sitems (Format.get_symbolic_output_buffer s)',
+    "Format.formatter_of_symbolic_output_buffer": 'let s = Format.make_symbolic_output_buffer () in let fmt = Format.formatter_of_symbolic_output_buffer s in Format.pp_set_margin fmt 8; Format.fprintf fmt "@[<v 2>a@ b@]@."; sitems (Format.get_symbolic_output_buffer s)',
+    "Format.fprintf": 'sfmt (fun fmt -> Format.fprintf fmt "@[<hv 2>%d@ %s@ %a@ %t@]@." 1 "x" Format.pp_print_int 2 (fun f -> Format.pp_print_string f "t"); "")',
+    "Format.printf": 'sstd (fun () -> Format.printf "@[<hv>%d@ x@]@." 1; "")',
+    "Format.eprintf": 'Format.eprintf "sweep-eprintf %d@." 1; "unit"',
+    "Format.sprintf": 'sesc (Format.sprintf "@[<hv>%d@ x@]" 1)',
+    "Format.asprintf": 'sesc (Format.asprintf "@[<hv 2>aaaa@ bbbb@ cccc@ dddd@ eeee@]")',
+    "Format.dprintf": 'let d = Format.dprintf "%i@ %i" 1 2 in sesc (Format.asprintf "@[<v>%t@]" d)',
+    "Format.ifprintf": 'let n = ref 0 in Format.ifprintf Format.std_formatter "%d %s" (incr n; 1) (incr n; "x"); si !n',
+    "Format.kfprintf": 'sfmt (fun fmt -> Format.kfprintf (fun _ -> ()) fmt "k %d" 1; "after")',
+    "Format.kdprintf": 'sesc (Format.kdprintf (fun d -> Format.asprintf "@[<v>%t@]" d) "%i@ %i" 1 2)',
+    "Format.ikfprintf": 'let n = ref 0 in Format.ikfprintf (fun _ -> "done" ^ si !n) Format.std_formatter "%d" (incr n; 1)',
+    "Format.ksprintf": 'Format.ksprintf (fun s -> "[" ^ s ^ "]") "@[<hv>%d@]" 1',
+    "Format.kasprintf": 'Format.kasprintf (fun s -> "[" ^ s ^ "]") "@[<hv>%d@]" 1',
+    "Format.bprintf": 'let b = Buffer.create 8 in Format.bprintf b "@[<hv>%d@ x@]@." 1; sesc (Buffer.contents b)',
+    "Format.kprintf": 'Format.kprintf (fun s -> s ^ "!") "%d" 1',
+    "Format.pp_set_formatter_out_channel": 'sreset (); let oc = open_out_bin "sandbox/f" in let fmt = Format.formatter_of_buffer (Buffer.create 8) in Format.pp_set_formatter_out_channel fmt oc; Format.fprintf fmt "moved %d@." 1; close_out oc; sesc (sread "sandbox/f")',
+    "Format.set_formatter_out_channel": 'sreset (); let oc = open_out_bin "sandbox/f" in let saved = Format.pp_get_formatter_out_functions Format.std_formatter () in Format.set_formatter_out_channel oc; Format.printf "std moved@."; Format.pp_set_formatter_out_functions Format.std_formatter saved; close_out oc; sesc (sread "sandbox/f")',
+    "Format.pp_set_formatter_output_functions": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer (Buffer.create 8) in Format.pp_set_formatter_output_functions fmt (fun s i n -> Buffer.add_substring b s i n) (fun () -> ()); Format.fprintf fmt "out %d@." 1; sesc (Buffer.contents b)',
+    "Format.set_formatter_output_functions": 'sstd (fun () -> "see pp_") ^ (let b = Buffer.create 8 in let saved = Format.pp_get_formatter_out_functions Format.std_formatter () in Format.set_formatter_output_functions (fun s i n -> Buffer.add_substring b s i n) (fun () -> ()); Format.printf "std out@."; Format.pp_set_formatter_out_functions Format.std_formatter saved; sesc (Buffer.contents b))',
+    "Format.pp_get_formatter_output_functions": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer b in let out, flush = Format.pp_get_formatter_output_functions fmt () in out "direct" 0 6; flush (); Buffer.contents b',
+    "Format.get_formatter_output_functions": 'sstd (fun () -> let out, flush = Format.get_formatter_output_functions () in out "direct" 0 6; flush (); "")',
+    "Format.pp_set_formatter_out_functions": 'let b = Buffer.create 8 in let src = Format.formatter_of_buffer b in let fmt = Format.formatter_of_buffer (Buffer.create 8) in Format.pp_set_formatter_out_functions fmt (Format.pp_get_formatter_out_functions src ()); Format.fprintf fmt "moved@."; sesc (Buffer.contents b)',
+    "Format.set_formatter_out_functions": 'let b = Buffer.create 8 in let saved = Format.pp_get_formatter_out_functions Format.std_formatter () in Format.set_formatter_out_functions (Format.pp_get_formatter_out_functions (Format.formatter_of_buffer b) ()); Format.printf "std moved@."; Format.pp_set_formatter_out_functions Format.std_formatter saved; sesc (Buffer.contents b)',
+    "Format.pp_get_formatter_out_functions": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer b in let f = Format.pp_get_formatter_out_functions fmt () in f.Format.out_string "s" 0 1; f.Format.out_newline (); f.Format.out_spaces 2; f.Format.out_indent 3; f.Format.out_flush (); sesc (Buffer.contents b)',
+    "Format.get_formatter_out_functions": 'sstd (fun () -> let f = Format.get_formatter_out_functions () in f.Format.out_string "s" 0 1; f.Format.out_newline (); "")',
+    "Format.pp_set_formatter_stag_functions": 'sfmt (fun fmt -> Format.pp_set_mark_tags fmt true; Format.pp_set_formatter_stag_functions fmt { Format.mark_open_stag = (function Format.String_tag s -> "[" ^ s ^ "]" | _ -> "?"); mark_close_stag = (fun _ -> "[/]"); print_open_stag = ignore; print_close_stag = ignore }; Format.fprintf fmt "@{<b>x@}"; "")',
+    "Format.set_formatter_stag_functions": 'sstd (fun () -> Format.set_mark_tags true; Format.set_formatter_stag_functions { Format.mark_open_stag = (function Format.String_tag s -> "[" ^ s ^ "]" | _ -> "?"); mark_close_stag = (fun _ -> "[/]"); print_open_stag = ignore; print_close_stag = ignore }; Format.printf "@{<b>x@}"; "")',
+    "Format.pp_get_formatter_stag_functions": 'let fmt = Format.formatter_of_buffer (Buffer.create 8) in let f = Format.pp_get_formatter_stag_functions fmt () in f.Format.mark_open_stag (Format.String_tag "b") ^ f.Format.mark_close_stag (Format.String_tag "b")',
+    "Format.get_formatter_stag_functions": 'let f = Format.get_formatter_stag_functions () in f.Format.mark_open_stag (Format.String_tag "b") ^ f.Format.mark_close_stag (Format.String_tag "b")',
+    "Format.pp_set_formatter_tag_functions": 'sfmt (fun fmt -> Format.pp_set_mark_tags fmt true; Format.pp_set_formatter_tag_functions fmt { Format.mark_open_tag = (fun s -> "[" ^ s ^ "]"); mark_close_tag = (fun _ -> "[/]"); print_open_tag = ignore; print_close_tag = ignore }; Format.fprintf fmt "@{<b>x@}"; "")',
+    "Format.set_formatter_tag_functions": 'sstd (fun () -> Format.set_mark_tags true; Format.set_formatter_tag_functions { Format.mark_open_tag = (fun s -> "[" ^ s ^ "]"); mark_close_tag = (fun _ -> "[/]"); print_open_tag = ignore; print_close_tag = ignore }; Format.printf "@{<b>x@}"; "")',
+    "Format.pp_get_formatter_tag_functions": 'let fmt = Format.formatter_of_buffer (Buffer.create 8) in let f = Format.pp_get_formatter_tag_functions fmt () in f.Format.mark_open_tag "b" ^ f.Format.mark_close_tag "b"',
+    "Format.get_formatter_tag_functions": 'let f = Format.get_formatter_tag_functions () in f.Format.mark_open_tag "b" ^ f.Format.mark_close_tag "b"',
+    "Format.pp_set_all_formatter_output_functions": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer (Buffer.create 8) in Format.pp_set_all_formatter_output_functions fmt ~out:(fun s i n -> Buffer.add_substring b s i n) ~flush:(fun () -> ()) ~newline:(fun () -> Buffer.add_string b "<nl>") ~spaces:(fun n -> Buffer.add_string b ("<sp" ^ si n ^ ">")); Format.fprintf fmt "@[<v 2>a@ b@]@."; Buffer.contents b',
+    "Format.set_all_formatter_output_functions": 'let b = Buffer.create 8 in let saved = Format.pp_get_formatter_out_functions Format.std_formatter () in Format.set_all_formatter_output_functions ~out:(fun s i n -> Buffer.add_substring b s i n) ~flush:(fun () -> ()) ~newline:(fun () -> Buffer.add_string b "<nl>") ~spaces:(fun n -> Buffer.add_string b ("<sp" ^ si n ^ ">")); Format.printf "@[<v 2>a@ b@]@."; Format.pp_set_formatter_out_functions Format.std_formatter saved; Buffer.contents b',
+    "Format.pp_get_all_formatter_output_functions": 'let b = Buffer.create 8 in let fmt = Format.formatter_of_buffer b in let out, flush, newline, spaces = Format.pp_get_all_formatter_output_functions fmt () in out "s" 0 1; newline (); spaces 2; flush (); sesc (Buffer.contents b)',
+    "Format.get_all_formatter_output_functions": 'sstd (fun () -> let out, flush, newline, spaces = Format.get_all_formatter_output_functions () in out "s" 0 1; newline (); spaces 1; flush (); "")',
+    "Printf.fprintf": 'sreset (); let oc = open_out_bin "sandbox/f" in Printf.fprintf oc "%05d %s %.2f\\n" 42 "x" 3.14159; close_out oc; sesc (sread "sandbox/f")',
+    "Printf.printf": 'Printf.printf "[printf %d]" 1; ":done"',
+    "Printf.eprintf": 'Printf.eprintf "sweep-printf-eprintf %d\\n" 1; "unit"',
+    "Printf.sprintf": 'Printf.sprintf "%#x %S %a %t %%" 255 "a\\n" (fun () v -> "v" ^ si v) 3 (fun () -> "t")',
+    "Printf.bprintf": 'let b = Buffer.create 8 in Printf.bprintf b "%d-%s" 1 "x"; Buffer.contents b',
+    "Printf.ifprintf": 'let n = ref 0 in Printf.ifprintf stdout "%d %s" (incr n; 1) (incr n; "x"); si !n',
+    "Printf.ibprintf": 'let n = ref 0 in let b = Buffer.create 8 in Printf.ibprintf b "%d" (incr n; 1); si !n ^ "/" ^ Buffer.contents b',
+    "Printf.kfprintf": 'sreset (); let oc = open_out_bin "sandbox/f" in let r = Printf.kfprintf (fun _ -> "after") oc "%d" 1 in close_out oc; sread "sandbox/f" ^ r',
+    "Printf.ikfprintf": 'Printf.ikfprintf (fun _ -> "done") stdout "%d" 1',
+    "Printf.ksprintf": 'Printf.ksprintf (fun s -> "[" ^ s ^ "]") "%d" 1',
+    "Printf.kbprintf": 'let b = Buffer.create 8 in Printf.kbprintf (fun b -> Buffer.contents b ^ "!") b "%d" 1',
+    "Printf.ikbprintf": 'let b = Buffer.create 8 in Printf.ikbprintf (fun b -> "empty:" ^ Buffer.contents b) b "%d" 1',
+    "Printf.kprintf": 'Printf.kprintf (fun s -> s ^ "!") "%d" 1',
+})
+
+CASES.update({
+    # Arg.parse itself reads Sys.argv, whose sweep arguments are
+    # not options; parse_argv does the real work on a given array,
+    # and the CLI harness runs parse in whole programs.
+    "Arg.parse": 'let n = ref 0 and anon = ref [] in Arg.parse [("--flag", Arg.Set_int n, "N")] (fun a -> anon := a :: !anon) "usage"; si !n ^ "|" ^ String.concat "," (List.rev !anon)',
+    "Arg.parse_dynamic": 'let n = ref 0 in Arg.parse_dynamic (ref [("--flag", Arg.Set_int n, "N")]) (fun _ -> ()) "usage"; si !n',
+    "Arg.parse_argv": 'let n = ref 0 and seen = ref [] in Arg.parse_argv [|"prog"; "-n"; "5"; "-v"; "file"|] [("-n", Arg.Set_int n, "N"); ("-v", Arg.Unit (fun () -> seen := "v" :: !seen), " verbose")] (fun a -> seen := a :: !seen) "usage"; si !n ^ "|" ^ String.concat "," (List.rev !seen)',
+    "Arg.parse_argv_dynamic": 'let spec = ref [] in spec := [("-x", Arg.Unit (fun () -> spec := [("-y", Arg.Unit (fun () -> ()), " y")]), " x")]; Arg.parse_argv_dynamic [|"prog"; "-x"; "-y"|] spec (fun _ -> ()) "usage"; "dynamic-ok"', 
+    "Arg.parse_and_expand_argv_dynamic": 'sreset (); swrite "sandbox/args" "-n\\n7\\n"; let n = ref 0 in Arg.parse_and_expand_argv_dynamic (ref 0) (ref [|"prog"; "-args"; "sandbox/args"|]) (ref [("-n", Arg.Set_int n, "N"); ("-args", Arg.Expand Arg.read_arg, "FILE")]) (fun _ -> ()) "usage"; si !n',
+    "Arg.parse_expand": 'let n = ref 0 in Arg.parse_expand [("--flag", Arg.Set_int n, "N")] (fun _ -> ()) "usage"; si !n',
+    "Arg.usage": 'scaught (fun () -> Arg.usage [("-n", Arg.Set_int (ref 0), "N count")] "usage: prog"; "shown")',
+    "Arg.usage_string": 'sesc (Arg.usage_string [("-n", Arg.Set_int (ref 0), "N count"); ("-v", Arg.Unit (fun () -> ()), " verbose")] "usage: prog")',
+    "Arg.align": 'String.concat "|" (List.map (fun (k, _, d) -> k ^ "=" ^ d) (Arg.align [("-n", Arg.Set_int (ref 0), "N count"); ("--verbose", Arg.Unit (fun () -> ()), " be loud")]))',
+    "Arg.current": 'si !Arg.current',
+    "Arg.read_arg": 'sreset (); Arg.write_arg "sandbox/args" [|"a"; "b c"; ""|]; String.concat "," (Array.to_list (Arg.read_arg "sandbox/args"))',
+    "Arg.read_arg0": 'sreset (); Arg.write_arg0 "sandbox/args" [|"a"; "b c"|]; String.concat "," (Array.to_list (Arg.read_arg0 "sandbox/args"))',
+    "Arg.write_arg": 'sreset (); Arg.write_arg "sandbox/args" [|"x"; "y z"|]; sesc (sread "sandbox/args")',
+    "Arg.write_arg0": 'sreset (); Arg.write_arg0 "sandbox/args" [|"x"; "y z"|]; sesc (sread "sandbox/args")',
+})
 # Why each uncovered name has no case. The enumeration still counts
 # them, the report prints them with these reasons, and the exit
 # code judges only the lines that ran, so honest coverage does not
@@ -2249,8 +2410,6 @@ UNCOVERED = {
     "Sys.Immediate64.Make.repr": "a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles",
     "Stdlib.output_value": "Marshal is its own section; the channel under it is real and covered",
     "Stdlib.input_value": "Marshal is its own section, as output_value",
-    "Stdlib.read_float": "correctly rounded decimal parsing is still owed",
-    "Stdlib.read_float_opt": "correctly rounded decimal parsing is still owed, as read_float",
 }
 
 HEADER = """
@@ -2431,6 +2590,46 @@ let soptstr = function Some s -> "Some [" ^ s ^ "]" | None -> "None"
 let sperm p =
   ignore (Sys.command ("stat -c %a " ^ p ^ " > sandbox/.perm 2>/dev/null"));
   String.trim (sread "sandbox/.perm")
+(* Format cases. sfmt runs a body on a fresh buffer formatter and
+   escapes what landed, because boxes make newlines and the sweep
+   compares one line per case. sstd does the same for the
+   unprefixed family by pointing std_formatter at a buffer, then
+   restoring the output functions, geometry, tag settings and tag
+   functions it may have changed. *)
+let sfmt f =
+  let b = Buffer.create 64 in
+  let fmt = Format.formatter_of_buffer b in
+  let r = f fmt in
+  Format.pp_print_flush fmt ();
+  sesc (Buffer.contents b) ^ "|" ^ r
+let sstd f =
+  let b = Buffer.create 64 in
+  let saved_out = Format.pp_get_formatter_out_functions Format.std_formatter () in
+  let saved_geo = Format.pp_get_geometry Format.std_formatter () in
+  let saved_stag = Format.pp_get_formatter_stag_functions Format.std_formatter () in
+  Format.pp_set_formatter_out_functions Format.std_formatter
+    (Format.pp_get_formatter_out_functions (Format.formatter_of_buffer b) ());
+  let r = f () in
+  Format.pp_print_flush Format.std_formatter ();
+  Format.pp_set_formatter_out_functions Format.std_formatter saved_out;
+  Format.pp_set_geometry Format.std_formatter
+    ~max_indent:saved_geo.Format.max_indent ~margin:saved_geo.Format.margin;
+  Format.pp_set_formatter_stag_functions Format.std_formatter saved_stag;
+  Format.pp_set_mark_tags Format.std_formatter false;
+  Format.pp_set_print_tags Format.std_formatter false;
+  Format.pp_set_ellipsis_text Format.std_formatter ".";
+  Format.pp_set_max_boxes Format.std_formatter 0;
+  sesc (Buffer.contents b) ^ "|" ^ r
+let sitems l =
+  String.concat ";"
+    (List.map
+       (function
+        | Format.Output_string s -> "S(" ^ s ^ ")"
+        | Format.Output_flush -> "FL"
+        | Format.Output_newline -> "NL"
+        | Format.Output_spaces n -> "SP" ^ si n
+        | Format.Output_indent n -> "IN" ^ si n)
+       l)
 let run name f =
   print_string name; print_char '=';
   (try print_string (f ())
@@ -2572,7 +2771,7 @@ def main():
                 "OCAML_SA_SWEEP_EMPTY": ""})
     os.umask(0o022)
     args = ["sweep-arg", "second arg", "--flag=1", ""]
-    stdin = "hello stdin\nnot-an-int\n0x2a\n-17\n12x\n"
+    stdin = "hello stdin\nnot-an-int\n0x2a\n-17\n12x\n2.5e2\nnot-a-float\n"
     ref = subprocess.run(["ocaml", src] + args, capture_output=True,
                          text=True, env=env, cwd=WORK, input=stdin,
                          timeout=60)

@@ -12,7 +12,7 @@
 # in that same dependency order.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-47b/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-4f3/_build/default/bin/main.exe}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 if [ "${1:-}" = "--project" ]; then
   DIR="$(cd "$2" && pwd)"; shift 2
