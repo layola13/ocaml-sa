@@ -60,17 +60,22 @@ ok   59_lazy_basic (212 bytes, exit 0)
 ok   60_lazy_exceptions (119 bytes, exit 0)
 ok   61_lazy_patterns (182 bytes, exit 0)
 ok   62_lazy_compare (481 bytes, exit 0)
+ok   63_functor_map (27 bytes, exit 0)
+ok   64_functor_state (27 bytes, exit 0)
+ok   65_functor_shapes (20 bytes, exit 0)
+ok   66_recmodules (16 bytes, exit 0)
+ok   67_first_class (23 bytes, exit 0)
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:22: ocaml-sa: unsupported: Stdlib.Bytes.unsafe_get (the standard library comes after basic syntax; string and bytes primitives in this slice are length, get, set, create, make, sub, copy, blit, fill and the of/to conversions) 
-ok   n12_global_in_func refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml:1:10: ocaml-sa: unsupported: functor (modules here are flattened at compile time; functors          need runtime module blocks and come in a later section) 
+ok   n12_global_in_func refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml", line 2, characters 11-35: Error: Modules do not match: sig val y : int end is not included in        sig val x : int end 
 ok   n13_hash_collision refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n13_hash_collision.ml", line 5, characters 34-43: Error: Variant tags `Ntntoxtb and `Yakksjos have the same hash value.        Change one of them. 
 ok   n15_array_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n15_array_map.ml:1:35: ocaml-sa: unsupported: Stdlib.Array.map (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
 ok   n16_array_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n16_array_unsafe.ml:1:21: ocaml-sa: unsupported: Stdlib.Array.unsafe_get (the standard library comes after basic syntax; array primitives in this slice are length, get, set, make, create, init, copy, sub, fill, blit, append, concat and make_matrix) 
 ok   n17_float_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n17_float_of_string.ml:1:22: ocaml-sa: unsupported: Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser) 
 ok   n18_int64_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n18_int64_of_string.ml:1:41: ocaml-sa: unsupported: Stdlib.Int64.of_string (the standard library comes after basic syntax; sized-int primitives in this slice are arithmetic, shifts, conversions and compare) 
-ok   n19_recmodule refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n19_recmodule.ml:1:1: ocaml-sa: unsupported: recursive module (needs backpatched module blocks; a later section) 
+ok   n19_recmodule refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n19_recmodule.ml:1:33: ocaml-sa: unsupported: external primitive 
 ok   n1_cyclic refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_cyclic.ml:1:1: ocaml-sa: unsupported: recursive value xs (cyclic values need backpatching; recursive functions and lazy bindings work) 
-ok   n20_first_class refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n20_first_class.ml:3:9: ocaml-sa: unsupported: first-class module 
-ok   n21_let_module refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n21_let_module.ml:1:12: ocaml-sa: unsupported: let module (a local module re-evaluated per call needs runtime module blocks; a later section) 
+ok   n20_first_class refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n20_first_class.ml:1:12: ocaml-sa: unsupported: module alias to Unix (its module is not part of this compilation) 
+ok   n21_let_module refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n21_let_module.ml:1:1: ocaml-sa: unsupported: classes 
 ok   n22_external_lib refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n22_external_lib.ml:1:21: ocaml-sa: unsupported: qualified name Unix.getpid (its module is not part of this compilation; external libraries are not linked yet) 
 ok   n23_sig_label_order refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n23_sig_label_order.ml", line 1, characters 51-81: Error: Signature mismatch:        Modules do not match: 
 ok   n24_fun_flip refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n24_fun_flip.ml:1:21: ocaml-sa: unsupported: Stdlib.Fun.flip (the standard library comes after basic syntax;          id and protect are in because labels were what blocked them) 
@@ -92,6 +97,8 @@ ok   u17_variant_block uncaught (exit 2, stderr: Fatal error: exception U17_vari
 ok   u18_undefined uncaught (exit 2, stderr: Fatal error: exception CamlinternalLazy.Undefined)
 ok   u19_lazy_arg uncaught (exit 2, stderr: Fatal error: exception U19_lazy_arg.E(_, "still a suspension"))
 ok   u1_user uncaught (exit 2, stderr: Fatal error: exception U1_user.E(42, "hi"))
+ok   u20_functor_exn uncaught (exit 2, stderr: Fatal error: exception U20_functor_exn.F(X).E(5))
+ok   u21_unit_exn uncaught (exit 2, stderr: Fatal error: exception E(1))
 ok   u2_const uncaught (exit 2, stderr: Fatal error: exception U2_const.F)
 ok   u3_builtin uncaught (exit 2, stderr: Fatal error: exception Division_by_zero)
 ok   u4_match uncaught (exit 2, stderr: Fatal error: exception Match_failure("/home/hatch/workspace/projects/ocaml-sa/test/_work/u4_match.ml", 1, 16))
@@ -101,6 +108,7 @@ ok   u7_invalid uncaught (exit 2, stderr: Fatal error: exception Invalid_argumen
 ok   u8_failure uncaught (exit 2, stderr: Fatal error: exception Failure("boom"))
 ok   u9_local uncaught (exit 2, stderr: Fatal error: exception L(7))
 ok   project_diamond (50 bytes, exit 0)
+ok   project_functors (10 bytes, exit 0)
 ok   project_interfaces (37 bytes, exit 0)
 ok   project_labels (34 bytes, exit 0)
 ok   project_lazy (67 bytes, exit 0)
@@ -108,4 +116,4 @@ ok   project_variants (36 bytes, exit 0)
 ok   cycle refused by ocamldep
 ok   snapshot (.sa byte-identical)
 
-109 passed; 0 failed
+117 passed; 0 failed

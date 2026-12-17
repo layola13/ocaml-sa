@@ -219,7 +219,8 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
    hash、行多态交给 Typedtree、强制转换是恒等）、lazy（完成，
    tag 246 悬置、tag 250 forward、现成值不悬置，blackholing 和
    异常记忆在运行时，compare 跟随 forward 但从不强制）、函子
-   （下一节，模块表要变成运行时块）、对象和类、GADT 的可编译
+   （完成，运行时块只给需要的路径，普通模块仍展平、快照未动；
+   递归模块和一等模块共用同一块）、对象和类、GADT 的可编译
    部分。按日常代码命中率排，对象大概率最后。
 
 标准库，基础语法立住之后系统做，顺序按依赖。路线用户已定：OCaml

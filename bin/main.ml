@@ -79,7 +79,7 @@ let rec classify env t =
       else THeap (Path.name p)
   | Types.Tobject _ -> TOther "object"
   | Types.Tvariant _ -> THeap "polymorphic variant"
-  | Types.Tpackage _ -> TOther "first-class module"
+  | Types.Tpackage _ -> THeap "first-class module"
   | Types.Tpoly (t, _) -> classify env t
       (* An explicitly annotated variant binding arrives wrapped
          in Tpoly, probed; the wrapper says nothing about the word. *)
@@ -194,29 +194,81 @@ let stdlib_module p =
   | Some [ "Stdlib"; "StdLabels"; m; s ] -> Some (m ^ "Labels", s)
   | _ -> None
 
-(* ---------- modules and the global slot table ---------- *)
+(* ---------- modules: flattened tables and runtime blocks ---------- *)
 
-(* The link model is whole-program flattening. Every module-level
-   value and exception identifier gets one word in the shared buffer,
-   past the trampoline's argument area, and initialization code for
-   every unit and submodule runs in main in dependency order. SA has
-   no mutable globals, but every function already receives the buffer
-   pointer, so a cross-module reference is one load at the use site
-   and needs no capture plumbing at all. A module at compile time is
-   just three name tables: values, exceptions, submodules. Aliases
-   share the same tables, include copies entries into the including
-   module, and a signature constraint filters them, which is exactly
-   what those constructs mean at runtime once types have done their
-   work. Functors would need this table to become a runtime block
-   passed as an argument, which is why they are a later section and
-   refuse loudly here. *)
-type module_runtime = {
-  mr_values : (string * int) list;
-  mr_exns : (string * int) list;
-  mr_modules : (string * module_runtime) list;
+(* Ordinary modules keep the link model the module section built,
+   because it was right for them. The whole program flattens, every
+   module-level value and exception identifier gets one word in the
+   shared buffer past the trampoline's argument area, and a
+   cross-module reference is one load at the use site with no capture
+   plumbing. Aliases share tables, include copies entries, and a
+   signature constraint filters them.
+
+   A functor breaks that model in one specific way: its body runs
+   again at every application, with a different argument and fresh
+   state, so neither the argument nor the result can be a fixed set
+   of slots. Those paths, and only those paths, get a runtime block.
+   The block is a plain tag-0 block whose fields are the signature's
+   exported runtime items in signature order, values, exceptions and
+   submodules alike, which is the shape stock OCaml uses too. A
+   functor itself is an ordinary closure from argument block to
+   result block, so it rides the existing apply, bounce and
+   exception machinery without a second calling convention.
+
+   What joins the two halves is the location type below. A compile
+   time module table no longer says "slot 1234"; it says where a
+   word lives, and a slot is just the case where the base is the
+   shared buffer and the field chain is empty. A runtime block bound
+   to an identifier (a functor parameter, a let module, a recursive
+   module inside a functor) is captured by closures exactly like
+   any other value, because free-variable analysis knows which
+   module identifiers are runtime words. A runtime block at
+   structure level lives in a global slot instead, so later units
+   reach it the same way they reach everything else. *)
+type module_mode = Flatten | Runtime
+
+type base = BIdent of Ident.t | BSlot of int
+
+(* The flag on a field chain marks recursive-module fields, whose
+   words start as the null word and fill in during initialization.
+   Loading one early must raise Undefined_recursive_module rather
+   than hand a null pointer to the rest of the program. *)
+type locn = LReg of string | LField of base * int list * bool
+
+(* The runtime layout of a module type. Types and module types take
+   no field, hidden items take no field, and an absent submodule
+   (an alias the type checker already resolved) takes no field,
+   all of which matches what a signature actually exports at
+   runtime. A functor layout remembers both sides, because a
+   constraint can hand us a functor whose own parameter or result
+   fields differ from the ones the signature promises, and that
+   difference needs a wrapper closure rather than a shrug. *)
+type layout =
+  | LSignature of (string * layout_item) list
+  | LFunctor of layout option * layout
+
+and layout_item = LIValue | LIExn | LIModule of layout
+
+type functor_info = {
+  fn_clos : locn;
+  fn_param : layout option;
+  fn_result : layout;
 }
 
-let empty_module = { mr_values = []; mr_exns = []; mr_modules = [] }
+type module_runtime = {
+  mr_values : (string * locn) list;
+  mr_exns : (string * locn) list;
+  mr_modules : (string * module_runtime) list;
+  mr_functor : functor_info option;
+  mr_self : locn option;
+  (* The block itself, when one exists. A flattened structure has
+     none and materializes on demand; an application result has
+     one, and aliases of it should share it rather than copy it. *)
+}
+
+let empty_module =
+  { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
+    mr_self = None }
 
 let globals_base_off = 8 * 2071
 let global_slots = ref 0
@@ -229,6 +281,19 @@ let alloc_slot () =
 let module_idents : (Ident.t * module_runtime) list ref = ref []
 let unit_modules : (string * module_runtime) list ref = ref []
 
+(* Module identifiers that are runtime words in an environment.
+   Free-variable analysis consults this set, so a closure mentioning
+   X.foo captures the block X itself, while a flattened module,
+   whose fields are slots, captures nothing. *)
+let runtime_module_idents : Ident.t list ref = ref []
+
+let register_runtime_module id =
+  if not (List.exists (Ident.same id) !runtime_module_idents) then
+    runtime_module_idents := id :: !runtime_module_idents
+
+let is_runtime_module id =
+  List.exists (Ident.same id) !runtime_module_idents
+
 let rec resolve_module = function
   | Path.Pident id ->
       if Ident.persistent id then List.assoc_opt (Ident.name id) !unit_modules
@@ -240,7 +305,7 @@ let rec resolve_module = function
       Option.bind (resolve_module p) (fun m -> List.assoc_opt s m.mr_modules)
   | Path.Papply _ -> None
 
-let global_slot_of get = function
+let locn_of get = function
   | Path.Pdot (p, s) ->
       Option.bind (resolve_module p) (fun m -> List.assoc_opt s (get m))
   | _ -> None
@@ -249,6 +314,67 @@ let load_slot f off =
   let r = fresh f in
   emit f "%s = load %s+%d as i64" r f.bounce off;
   r
+
+let rec layout_of loc env mty =
+  match Mtype.scrape env mty with
+  | Types.Mty_signature sg ->
+      LSignature
+        (List.filter_map
+           (fun item ->
+             match item with
+             | Types.Sig_value (id, _, Types.Exported) ->
+                 Some (Ident.name id, LIValue)
+             | Types.Sig_typext (id, _, _, Types.Exported) ->
+                 Some (Ident.name id, LIExn)
+             | Types.Sig_module (id, Types.Mp_present, md, _, Types.Exported) ->
+                 Some (Ident.name id, LIModule (layout_of loc env md.Types.md_type))
+             | Types.Sig_class (id, _, _, Types.Exported) ->
+                 unsupported loc "class %s in a module signature" (Ident.name id)
+             | _ -> None)
+           sg)
+  | Types.Mty_functor (param, result) ->
+      let p =
+        match param with
+        | Types.Unit -> None
+        | Types.Named (_, mty) -> Some (layout_of loc env mty)
+      in
+      LFunctor (p, layout_of loc env result)
+  | Types.Mty_alias path -> (
+      match Env.find_module path env with
+      | md -> layout_of loc env md.Types.md_type
+      | exception Not_found -> LSignature [])
+  | Types.Mty_ident _ ->
+      (* An abstract module type exports nothing a program can name,
+         so its block is empty rather than an error. *)
+      LSignature []
+
+(* The compile-time table for a block that already exists somewhere.
+   Submodules extend the field chain; nothing loads until a use
+   site asks for a word, which is what lets a recursive module's
+   closures see fields that fill in after the closures were built. *)
+let rec table_of_layout base idx checked = function
+  | LSignature items ->
+      List.fold_left
+        (fun (i, m) (name, item) ->
+          let here = LField (base, idx @ [ i ], checked) in
+          let m =
+            match item with
+            | LIValue -> { m with mr_values = (name, here) :: m.mr_values }
+            | LIExn -> { m with mr_exns = (name, here) :: m.mr_exns }
+            | LIModule lay ->
+                { m with
+                  mr_modules =
+                    (name, table_of_layout base (idx @ [ i ]) checked lay)
+                    :: m.mr_modules }
+          in
+          (i + 1, m))
+        (0, empty_module) items
+      |> snd |> fun m -> { m with mr_self = Some (LField (base, idx, checked)) }
+  | LFunctor (p, r) ->
+      { empty_module with
+        mr_functor =
+          Some { fn_clos = LField (base, idx, checked); fn_param = p;
+                 fn_result = r } }
 
 (* ---------- constant strings ---------- *)
 
@@ -511,6 +637,47 @@ let raise_loc_exn f name loc =
   in
   raise_builtin f name [ tup ]
 
+(* Read a module word from wherever the table said it lives. A slot
+   with no field chain emits exactly the load the flattened model
+   always emitted, so ordinary projects do not drift. A checked
+   field is a recursive module's, and the null word it starts with
+   is not a value any OCaml program can produce, which makes it a
+   safe sentinel. The location in the exception is the use site;
+   stock reports the enclosing recursive binding instead, and
+   RESULT records that difference rather than hiding it. *)
+let load_locn f env loc = function
+  | LReg r -> r
+  | LField (base, idx, checked) ->
+      let start =
+        match base with
+        | BSlot off -> load_slot f off
+        | BIdent id -> (
+            match lookup env id with
+            | Some (Reg r) -> r
+            | None ->
+                unsupported loc
+                  "runtime module %s that is not in scope here"
+                  (Ident.name id))
+      in
+      if checked then begin
+        let z = fresh f in
+        emit f "%s = eq %s, 0" z start;
+        raise_if f z (fun () ->
+            raise_loc_exn f "Undefined_recursive_module" loc)
+      end;
+      List.fold_left
+        (fun r i ->
+          let v = fresh f in
+          emit f "%s = load %s+%d as i64" v r (8 * i);
+          if checked then begin
+            let z = fresh f in
+            emit f "%s = eq %s, 0" z v;
+            raise_if f z (fun () ->
+                raise_loc_exn f "Undefined_recursive_module" loc)
+          end;
+          v)
+        start idx
+
 let unit_pat pat =
   match pat.pat_desc with
   | Tpat_construct (_, cstr, [], _) -> cstr.Types.cstr_name = "()"
@@ -564,8 +731,8 @@ let exn_id_of_path f env loc path =
       match name with
       | Some n when builtin_slot n <> None -> builtin_id f n
       | _ -> (
-          match global_slot_of (fun m -> m.mr_exns) path with
-          | Some off -> load_slot f off
+          match locn_of (fun m -> m.mr_exns) path with
+          | Some l -> load_locn f env loc l
           | None ->
               unsupported loc
                 "exception %s (its module is not part of this compilation)"
@@ -838,6 +1005,12 @@ type body =
   | Expr of expression
   | Match_param of Ident.t * Location.t * computation case list
   | Apply_row of Ident.t * Ident.t list
+  | Custom of (func -> env -> string list -> unit)
+  (* A functor is a closure whose body is a module, and a layout
+     wrapper is a closure whose body converts blocks. Neither is a
+     source expression, so the module generator hands the drain a
+     generator instead of a tree; parameters, captures, the bounce
+     buffer and the exception channel all stay the ordinary ones. *)
 
 (* Labelled and optional parameters need no label machinery at
    runtime, and probed Typedtree is why. The official type checker
@@ -996,13 +1169,38 @@ let rec pat_ids pat =
   | _ -> []
 
 
+(* The runtime word a qualified path hangs from, if it has one.
+   X.foo where X is a functor parameter needs the block X; M.foo
+   where M flattened into slots needs nothing, and Stdlib paths
+   need nothing either. *)
+let rec path_base = function
+  | Path.Pident id -> Some id
+  | Path.Pdot (p, _) -> path_base p
+  | Path.Papply _ -> None
+
+let runtime_base path =
+  match path_base path with
+  | Some id when is_runtime_module id -> Some id
+  | _ -> None
+
+let signature_ids sg =
+  List.filter_map
+    (function
+      | Types.Sig_value (id, _, _) | Types.Sig_typext (id, _, _, _)
+      | Types.Sig_module (id, _, _, _, _) -> Some id
+      | _ -> None)
+    sg
+
 (* Exception identifiers a pattern mentions. They are ordinary
-   captures, because a declaration bound the identifier like a value. *)
+   captures, because a declaration bound the identifier like a value;
+   an exception inside a runtime module captures the block instead. *)
 let rec pat_exn_ids pat =
   match pat.pat_desc with
   | Tpat_construct (_, cstr, ps, _) ->
       (match cstr.Types.cstr_tag with
        | Types.Cstr_extension (Path.Pident id, _) -> [ id ]
+       | Types.Cstr_extension (path, _) ->
+           Option.to_list (runtime_base path)
        | _ -> [])
       @ List.concat_map pat_exn_ids ps
   | Tpat_alias (p, _, _) -> pat_exn_ids p
@@ -1015,22 +1213,33 @@ let rec pat_exn_ids pat =
   | Tpat_lazy p -> pat_exn_ids p
   | _ -> []
 
-(* Free variables of an expression, in first-mention order. Only
-   Pident paths can be captures; Stdlib paths are qualified and the
-   code generator handles them by name. Unsupported constructs are
-   walked where that is easy and ignored where it is not, because
-   generation refuses them with a proper diagnostic either way. *)
-let free_vars e =
+(* Free variables, in first-mention order, of an expression or of a
+   whole module. A functor body needs the module walk: its closure
+   captures the outer values and runtime blocks the structure
+   mentions, with each structure item binding its names for the
+   items after it, exactly as initialization will run them.
+   Qualified paths capture only when their base is a runtime block;
+   flattened modules and Stdlib are handled by slot and by name. *)
+let free_collect ?(immediate = false) ?(bases = []) walk =
+  let runtime_base path =
+    match path_base path with
+    | Some id when is_runtime_module id || List.exists (Ident.same id) bases ->
+        Some id
+    | _ -> None
+  in
   let acc = ref [] in
   let add id =
     if not (List.exists (Ident.same id) !acc) then acc := !acc @ [ id ]
   in
   let bound_in bound id = List.exists (Ident.same id) bound in
+  let add_free bound id = if not (bound_in bound id) then add id in
   let rec go bound e =
     match e.exp_desc with
     | Texp_ident (Path.Pident id, _, _) ->
         if not (bound_in bound id) then add id
-    | Texp_ident _ | Texp_constant _ | Texp_unreachable -> ()
+    | Texp_ident (path, _, _) ->
+        Option.iter (add_free bound) (runtime_base path)
+    | Texp_constant _ | Texp_unreachable -> ()
     | Texp_let (Nonrecursive, bindings, body) ->
         List.iter
           (fun vb ->
@@ -1048,6 +1257,8 @@ let free_vars e =
         in
         List.iter (fun vb -> go bound vb.vb_expr) bindings;
         go bound body
+    | Texp_function _ when immediate -> ()
+    | Texp_lazy _ when immediate -> ()
     | Texp_function { param; cases; _ } ->
         List.iter
           (fun c ->
@@ -1088,8 +1299,9 @@ let free_vars e =
     | Texp_tuple es | Texp_array es -> List.iter (go bound) es
     | Texp_construct (_, cstr, es) ->
         (match cstr.Types.cstr_tag with
-         | Types.Cstr_extension (Path.Pident id, _) ->
-             if not (bound_in bound id) then add id
+         | Types.Cstr_extension (Path.Pident id, _) -> add_free bound id
+         | Types.Cstr_extension (path, _) ->
+             Option.iter (add_free bound) (runtime_base path)
          | _ -> ());
         List.iter (go bound) es
     | Texp_variant (_, e) -> Option.iter (go bound) e
@@ -1107,18 +1319,103 @@ let free_vars e =
     | Texp_while (a, b) -> go bound a; go bound b
     | Texp_for (id, _, lo, hi, _, body) ->
         go bound lo; go bound hi; go (id :: bound) body
-    | Texp_assert e | Texp_lazy e | Texp_open (_, e) -> go bound e
-    | Texp_letmodule (_, _, _, _, e) -> go bound e
+    | Texp_assert e | Texp_lazy e -> go bound e
+    | Texp_open (od, e) ->
+        (match od.open_expr.mod_desc with
+         | Tmod_ident _ -> ()
+         | _ -> go_module bound od.open_expr);
+        go (signature_ids od.open_bound_items @ bound) e
+    | Texp_letmodule (id, _, _, me, e) ->
+        go_module bound me;
+        go (Option.to_list id @ bound) e
+    | Texp_pack me -> go_module bound me
     | Texp_letexception (ec, e) ->
         (match ec.ext_kind with
-         | Text_rebind (Path.Pident id, _) ->
-             if not (bound_in bound id) then add id
+         | Text_rebind (Path.Pident id, _) -> add_free bound id
+         | Text_rebind (path, _) ->
+             Option.iter (add_free bound) (runtime_base path)
          | _ -> ());
         go (ec.ext_id :: bound) e
     | _ -> ()
+  and go_module bound me =
+    match me.mod_desc with
+    | Tmod_ident (path, _) -> Option.iter (add_free bound) (runtime_base path)
+    | Tmod_structure st -> ignore (go_structure bound st)
+    | Tmod_functor (param, body) ->
+        let bound =
+          match param with
+          | Unit -> bound
+          | Named (id, _, _) -> Option.to_list id @ bound
+        in
+        go_module bound body
+    | Tmod_apply (a, b, _) -> go_module bound a; go_module bound b
+    | Tmod_constraint (inner, _, _, _) -> go_module bound inner
+    | Tmod_unpack (e, _) -> go bound e
+  and go_structure bound st =
+    List.fold_left
+      (fun bound item ->
+        match item.str_desc with
+        | Tstr_eval (e, _) -> go bound e; bound
+        | Tstr_value (Recursive, bindings) ->
+            let bound =
+              List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
+            in
+            List.iter
+              (fun vb ->
+                List.iter (add_free bound) (pat_exn_ids vb.vb_pat);
+                go bound vb.vb_expr)
+              bindings;
+            bound
+        | Tstr_value (Nonrecursive, bindings) ->
+            List.iter
+              (fun vb ->
+                List.iter (add_free bound) (pat_exn_ids vb.vb_pat);
+                go bound vb.vb_expr)
+              bindings;
+            List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
+        | Tstr_exception te ->
+            go_exception bound te.tyexn_constructor
+        | Tstr_typext te ->
+            List.fold_left go_exception bound te.tyext_constructors
+        | Tstr_module mb ->
+            go_module bound mb.mb_expr;
+            Option.to_list mb.mb_id @ bound
+        | Tstr_recmodule mbs ->
+            let bound =
+              List.concat_map (fun mb -> Option.to_list mb.mb_id) mbs @ bound
+            in
+            List.iter (fun mb -> go_module bound mb.mb_expr) mbs;
+            bound
+        | Tstr_include incl ->
+            go_module bound incl.incl_mod;
+            signature_ids incl.incl_type @ bound
+        | Tstr_open od ->
+            (match od.open_expr.mod_desc with
+             | Tmod_ident _ -> ()
+             | _ -> go_module bound od.open_expr);
+            signature_ids od.open_bound_items @ bound
+        | _ -> bound)
+      bound st.str_items
+  and go_exception bound ec =
+    (match ec.ext_kind with
+     | Text_rebind (Path.Pident id, _) -> add_free bound id
+     | Text_rebind (path, _) -> Option.iter (add_free bound) (runtime_base path)
+     | _ -> ());
+    ec.ext_id :: bound
   in
-  go [] e;
+  walk go go_module;
   !acc
+
+let free_vars e = free_collect (fun go _ -> go [] e)
+let free_of_module me = free_collect (fun _ go_module -> go_module [] me)
+
+(* What a module touches while it initializes, as opposed to what
+   its functions will touch later. Recursive modules initialize in
+   an order this decides, because a closure can name a sibling block
+   long before the sibling's fields exist, but an immediate load
+   cannot. *)
+let immediate_of_module bases me =
+  free_collect ~immediate:true ~bases (fun _ go_module -> go_module [] me)
 
 let free_of_function params body =
   let bound =
@@ -1144,6 +1441,7 @@ let free_of_function params body =
     param_free
     @ match body with
     | Apply_row (fn, args) -> fn :: args
+    | Custom _ -> []
     | Expr e -> free_vars e
     | Match_param (_, _, cases) ->
         List.concat_map
@@ -1537,8 +1835,8 @@ let rec gen f (env : env) e : string =
                    | None -> assert false)
               | Some _ -> stdlib_closure f e
               | None -> (
-                  match global_slot_of (fun m -> m.mr_values) path with
-                  | Some off -> load_slot f off
+                  match locn_of (fun m -> m.mr_values) path with
+                  | Some l -> load_locn f env loc l
                   | None ->
                       unsupported loc
                         "qualified name %s (its module is not part of this \
@@ -1647,7 +1945,18 @@ let rec gen f (env : env) e : string =
       raise_loc_exn f "Assert_failure" loc;
       label f lo;
       unit_reg f
-  | Texp_open (_, e) -> gen f env e
+  | Texp_open (od, e) -> (
+      match od.open_expr.mod_desc with
+      | Tmod_ident _ -> gen f env e
+      | _ ->
+          let env, src =
+            gen_module_expr f env ~prefix:None ~mode:Runtime od.open_expr
+          in
+          let env, _ =
+            bind_signature f env Runtime loc od.open_expr.mod_env src
+              od.open_bound_items
+          in
+          gen f env e)
   | Texp_apply (fn, args) -> gen_apply f env loc fn args
   | Texp_function _ -> make_closure f env ~self:None ~display:"fun" e
   | Texp_tuple exprs ->
@@ -1788,10 +2097,35 @@ let rec gen f (env : env) e : string =
   | Texp_new _ -> unsupported loc "new"
   | Texp_send _ -> unsupported loc "method call"
   | Texp_override _ -> unsupported loc "object override"
-  | Texp_letmodule _ -> unsupported loc "let module (a local module re-evaluated per call needs runtime module blocks; a later section)"
+  | Texp_letmodule (id, _, _, me, body) ->
+      (* A local module is a block bound to its identifier, built at
+         every evaluation, which is the whole point of writing one
+         inside a function. *)
+      let env, m = gen_module_expr f env ~prefix:None ~mode:Runtime me in
+      let env, m =
+        bind_module f env Runtime loc id me.mod_type me.mod_env m
+      in
+      (match id with
+       | Some id -> module_idents := (id, m) :: !module_idents
+       | None -> ());
+      gen f env body
   | Texp_letexception (ec, body) ->
       gen f (gen_exception_decl f env ec) body
-  | Texp_pack _ -> unsupported loc "first-class module"
+  | Texp_pack me ->
+      (* A first-class module is the block its package signature
+         promises, and unpacking anchors that same block under a
+         name again. Nothing else is needed, because the signature
+         was the layout all along. *)
+      let env, m = gen_module_expr f env ~prefix:None ~mode:Runtime me in
+      let lay =
+        match Types.get_desc (Ctype.expand_head e.exp_env e.exp_type) with
+        | Types.Tpackage (path, _) -> (
+            match (Env.find_modtype path e.exp_env).Types.mtd_type with
+            | Some mty -> layout_of loc e.exp_env mty
+            | None -> LSignature [])
+        | _ -> layout_of loc me.mod_env me.mod_type
+      in
+      materialize f env loc m lay
   | Texp_letop _ -> unsupported loc "let operator"
   | Texp_unreachable -> unsupported loc "unreachable"
   | Texp_variant (label, arg) -> (
@@ -3168,6 +3502,615 @@ and gen_stdlib_module f env loc m name args =
          create, make, sub, copy, blit, fill and the of/to conversions)"
         m name
 
+
+(* ---------- structures, modules, functors ---------- *)
+
+(* Materializing is where a compile-time table becomes the block a
+   signature promises. Fields are picked by name, so a module with
+   extra values, or the same values in another order, still produces
+   exactly the promised layout; that one decision covers most of
+   what stock's module coercions do. Values move as words, so a ref
+   in the argument is the same ref inside the functor, and an
+   exception identifier keeps its identity across the boundary. *)
+and materialize f env loc m lay =
+  match lay with
+  | LSignature items ->
+      alloc_block f 0
+        (List.map
+           (fun (name, item) ->
+             match item with
+             | LIValue -> (
+                 match List.assoc_opt name m.mr_values with
+                 | Some l -> load_locn f env loc l
+                 | None ->
+                     unsupported loc
+                       "module value %s (its module is not part of this \
+                        compilation)" name)
+             | LIExn -> (
+                 match List.assoc_opt name m.mr_exns with
+                 | Some l -> load_locn f env loc l
+                 | None ->
+                     unsupported loc
+                       "module exception %s (its module is not part of \
+                        this compilation)" name)
+             | LIModule sub_lay -> (
+                 match List.assoc_opt name m.mr_modules with
+                 | Some sub -> materialize f env loc sub sub_lay
+                 | None ->
+                     unsupported loc
+                       "submodule %s (its module is not part of this \
+                        compilation)" name))
+           items)
+  | LFunctor (p, r) -> (
+      match m.mr_functor with
+      | None -> unsupported loc "a plain module where a functor was promised"
+      | Some info ->
+          if info.fn_param = p && info.fn_result = r then
+            load_locn f env loc info.fn_clos
+          else wrap_functor f env loc info p r)
+
+(* A functor under a signature that promises different fields than
+   the functor itself uses. The common case is a result signature
+   hiding values, but a parameter signature can also add or reorder
+   them, and both directions need conversion, so the wrapper
+   converts the argument block into the functor's own layout, calls
+   it, and converts the result back. It is an ordinary closure, so
+   applications cannot tell it apart from the functor it wraps. *)
+and wrap_functor f env loc info p r =
+  let clos = load_locn f env loc info.fn_clos in
+  let clos_id = Ident.create_local "functor" in
+  let param =
+    { p_id = None; p_name = "module"; p_loc = loc; p_pat = None;
+      p_default = None }
+  in
+  let body g env regs =
+    let arg = List.hd regs in
+    let convert env reg from_lay to_lay =
+      match (from_lay, to_lay) with
+      | None, _ | _, None -> unit_reg g
+      | Some from_lay, Some to_lay ->
+          if from_lay = to_lay then reg
+          else begin
+            let id = Ident.create_local "module" in
+            let env = (id, Reg reg) :: env in
+            materialize g env loc (table_of_layout (BIdent id) [] false from_lay)
+              to_lay
+          end
+    in
+    let arg = convert env arg p info.fn_param in
+    let clos =
+      match lookup env clos_id with
+      | Some (Reg r) -> r
+      | None -> failwith "functor wrapper lost its closure"
+    in
+    let result = apply_regs g clos [ arg ] in
+    let result = convert env result (Some info.fn_result) (Some r) in
+    emit g "return %s" result
+  in
+  let cd =
+    register_code ~self:None ~display:"functor_wrapper" [ param ]
+      (Custom body) [ clos_id ]
+  in
+  emit_closure f cd [ clos ]
+
+(* A signature constraint, without building anything the program
+   may not need. Hidden values keep their slots or fields, because
+   the module's own closures may still reach them, but they stop
+   being reachable by name; an abstract type needs no runtime act
+   at all. Only a functor whose promised layout differs pays for a
+   wrapper, and it pays here, where the promise is made. *)
+and constrain_module f env loc m lay =
+  match lay with
+  | LSignature items ->
+      List.fold_left
+        (fun acc (name, item) ->
+          match item with
+          | LIValue -> (
+              match List.assoc_opt name m.mr_values with
+              | Some l -> { acc with mr_values = (name, l) :: acc.mr_values }
+              | None -> acc)
+          | LIExn -> (
+              match List.assoc_opt name m.mr_exns with
+              | Some l -> { acc with mr_exns = (name, l) :: acc.mr_exns }
+              | None -> acc)
+          | LIModule sub_lay -> (
+              match List.assoc_opt name m.mr_modules with
+              | Some sub ->
+                  { acc with
+                    mr_modules =
+                      (name, constrain_module f env loc sub sub_lay)
+                      :: acc.mr_modules }
+              | None -> acc))
+        empty_module items
+  | LFunctor (p, r) -> (
+      match m.mr_functor with
+      | Some info when info.fn_param = p && info.fn_result = r -> m
+      | Some info ->
+          { empty_module with
+            mr_functor =
+              Some
+                { fn_clos = LReg (wrap_functor f env loc info p r);
+                  fn_param = p; fn_result = r } }
+      | None -> unsupported loc "a plain module under a functor signature")
+
+(* Put a block where later code can reach it. At structure level in
+   a flattened unit that means a global slot, because another unit
+   may name this module and slots are the one address every function
+   already holds. Inside a functor or a function it means an
+   identifier in the environment, which closures then capture. *)
+and anchor_block f env mode lay reg =
+  match mode with
+  | Flatten ->
+      let off = alloc_slot () in
+      emit f "store %s+%d, %s as i64" f.bounce off reg;
+      (env, table_of_layout (BSlot off) [] false lay)
+  | Runtime ->
+      let id = Ident.create_local "module" in
+      register_runtime_module id;
+      ((id, Reg reg) :: env, table_of_layout (BIdent id) [] false lay)
+
+(* Bind a module the program named. A flattened plain module stays
+   flattened, which is why ordinary projects emit what they always
+   emitted. Everything inside a runtime context gets a block or a
+   closure bound to its own identifier, even an alias: a closure
+   mentioning the alias then captures that one word, instead of the
+   compiler having to know which other block the alias's fields
+   happened to hang from. *)
+and bind_module f env mode loc id_opt mty env_t m =
+  let lay = layout_of loc env_t mty in
+  match (mode, m.mr_functor) with
+  | Flatten, Some info -> (
+      match info.fn_clos with
+      | LField (BSlot _, _, _) -> (env, m)
+      | _ ->
+          let reg = load_locn f env loc info.fn_clos in
+          let off = alloc_slot () in
+          emit f "store %s+%d, %s as i64" f.bounce off reg;
+          ( env,
+            { m with
+              mr_functor =
+                Some { info with fn_clos = LField (BSlot off, [], false) };
+              mr_self = Some (LField (BSlot off, [], false)) } ))
+  | Flatten, None -> (env, m)
+  | Runtime, _ ->
+      let id =
+        match id_opt with
+        | Some id -> id
+        | None -> Ident.create_local "module"
+      in
+      register_runtime_module id;
+      let reg =
+        match (m.mr_functor, m.mr_self) with
+        | Some info, _ -> load_locn f env loc info.fn_clos
+        | None, Some l -> load_locn f env loc l
+        | None, None -> materialize f env loc m lay
+      in
+      ((id, Reg reg) :: env, table_of_layout (BIdent id) [] false lay)
+
+(* The names an include or a non-trivial open brings in. The type
+   checker mints fresh identifiers for them (probed), so the
+   signature is the map: each value loads once here, where
+   initialization order guarantees it exists, and aliasing stays
+   physical because the word itself moves. An open of a plain
+   identifier never reaches this, because its references keep their
+   qualified paths. *)
+and bind_signature f env mode loc env_t src sg =
+  List.fold_left
+    (fun (env, m) item ->
+      match item with
+      | Types.Sig_value (id, _, _) -> (
+          match List.assoc_opt (Ident.name id) src.mr_values with
+          | Some l ->
+              let r = load_locn f env loc l in
+              let v = rename (Ident.name id) in
+              emit f "%s = add %s, 0" v r;
+              ( (id, Reg v) :: env,
+                { m with mr_values = (Ident.name id, l) :: m.mr_values } )
+          | None -> (env, m))
+      | Types.Sig_typext (id, _, _, _) -> (
+          match List.assoc_opt (Ident.name id) src.mr_exns with
+          | Some l ->
+              let r = load_locn f env loc l in
+              let v = rename (Ident.name id) in
+              emit f "%s = add %s, 0" v r;
+              ( (id, Reg v) :: env,
+                { m with mr_exns = (Ident.name id, l) :: m.mr_exns } )
+          | None -> (env, m))
+      | Types.Sig_module (id, Types.Mp_present, md, _, _) -> (
+          match List.assoc_opt (Ident.name id) src.mr_modules with
+          | Some sub ->
+              let env, sub =
+                if mode = Runtime then
+                  bind_module f env mode loc (Some id) md.Types.md_type
+                    env_t sub
+                else (env, sub)
+              in
+              module_idents := (id, sub) :: !module_idents;
+              (env, { m with mr_modules = (Ident.name id, sub) :: m.mr_modules })
+          | None -> (env, m))
+      | _ -> (env, m))
+    (env, empty_module) sg
+
+and gen_structure f env ~prefix ~mode structure =
+  List.fold_left
+    (fun (env, m) item ->
+      match item.str_desc with
+      | Tstr_eval (e, _) ->
+          let _ = gen f env e in
+          (env, m)
+      | Tstr_value (rec_flag, bindings) ->
+          let env = gen_bindings f env rec_flag bindings in
+          let ids =
+            List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings
+            |> List.fold_left
+                 (fun a id -> if List.exists (Ident.same id) a then a else a @ [id])
+                 []
+          in
+          let m =
+            List.fold_left
+              (fun m id ->
+                match lookup env id with
+                | Some (Reg r) ->
+                    (* A flattened unit stores every value in its slot
+                       as it initializes. A runtime structure keeps
+                       the register, because the same body will run
+                       again at the next application and a slot would
+                       make two applications share state. *)
+                    let l =
+                      match mode with
+                      | Flatten ->
+                          let off = alloc_slot () in
+                          emit f "store %s+%d, %s as i64" f.bounce off r;
+                          LField (BSlot off, [], false)
+                      | Runtime -> LReg r
+                    in
+                    { m with mr_values = (Ident.name id, l) :: m.mr_values }
+                | None -> m)
+              m ids
+          in
+          (env, m)
+      | Tstr_exception te ->
+          gen_exn_item f env m ~prefix ~mode te.tyexn_constructor
+      | Tstr_typext te ->
+          if Path.same te.tyext_path Predef.path_exn then
+            List.fold_left
+              (fun (env, m) ec -> gen_exn_item f env m ~prefix ~mode ec)
+              (env, m) te.tyext_constructors
+          else unsupported item.str_loc "open type extension other than exn"
+      | Tstr_type (_, decls) ->
+          List.iter
+            (fun d ->
+              match d.typ_kind with
+              | Ttype_open -> unsupported d.typ_loc "open type other than exn"
+              | _ -> ())
+            decls;
+          (env, m)
+      | Tstr_open od -> (
+          (* An open of an identifier keeps qualified paths in the
+             Typedtree (probed), so table resolution already covers
+             it, shadowing included. An open of an application or a
+             structure is another matter: it has effects, its names
+             are fresh identifiers, and both facts need real code. *)
+          match od.open_expr.mod_desc with
+          | Tmod_ident _ -> (env, m)
+          | _ ->
+              let env, src =
+                gen_module_expr f env ~prefix:None ~mode od.open_expr
+              in
+              let env, _ =
+                bind_signature f env mode item.str_loc od.open_expr.mod_env
+                  src od.open_bound_items
+              in
+              (env, m))
+      | Tstr_modtype _ -> (env, m)
+      | Tstr_module mb ->
+          let name = mb.mb_name.txt in
+          let sub_prefix =
+            match (prefix, name) with
+            | Some p, Some n -> Some (p ^ "." ^ n)
+            | None, _ -> None
+            | Some _, None -> prefix
+          in
+          let env, sub =
+            gen_module_expr f env ~prefix:sub_prefix ~mode mb.mb_expr
+          in
+          let env, sub =
+            bind_module f env mode mb.mb_loc mb.mb_id mb.mb_expr.mod_type
+              mb.mb_expr.mod_env sub
+          in
+          (match mb.mb_id with
+           | Some id -> module_idents := (id, sub) :: !module_idents
+           | None -> ());
+          let m =
+            match name with
+            | Some n -> { m with mr_modules = (n, sub) :: m.mr_modules }
+            | None -> m
+          in
+          (env, m)
+      | Tstr_include incl ->
+          let env, src = gen_module_expr f env ~prefix ~mode incl.incl_mod in
+          let env, included =
+            bind_signature f env mode item.str_loc incl.incl_mod.mod_env src
+              incl.incl_type
+          in
+          ( env,
+            { m with
+              mr_values = included.mr_values @ m.mr_values;
+              mr_exns = included.mr_exns @ m.mr_exns;
+              mr_modules = included.mr_modules @ m.mr_modules } )
+      | Tstr_recmodule mbs -> gen_recmodules f env m ~prefix ~mode mbs
+      | Tstr_primitive _ -> unsupported item.str_loc "external primitive"
+      | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
+      | Tstr_attribute _ -> (env, m))
+    (env, empty_module) structure.str_items
+
+(* Recursive modules share the block shape, with the blocks existing
+   before any body runs. Every field starts as the null word, bodies
+   initialize in immediate-dependency order (stock reorders them
+   too, probed: a module that loads a sibling's value runs after the
+   sibling, whatever order the source wrote), and each body stores
+   its fields when it finishes. A function called during
+   initialization that reaches a field nobody has stored yet raises
+   Undefined_recursive_module, which is what the checked flag on
+   these locations is for. *)
+and gen_recmodules f env m ~prefix ~mode mbs =
+  let loc = (List.hd mbs).mb_loc in
+  let entries =
+    List.map
+      (fun mb ->
+        let lay = layout_of mb.mb_loc mb.mb_expr.mod_env mb.mb_expr.mod_type in
+        let items =
+          match lay with LSignature items -> items | LFunctor _ -> []
+        in
+        let zero = const_reg f 0L in
+        (* A recursive functor needs no block, only a word its
+           closure will land in; the null word marks it undefined
+           until then, same as a field. *)
+        let blk =
+          match lay with
+          | LSignature _ -> alloc_block f 0 (List.map (fun _ -> zero) items)
+          | LFunctor _ ->
+              let r = rename "functor" in
+              emit f "%s = add %s, 0" r zero;
+              r
+        in
+        (mb, lay, items, blk))
+      mbs
+  in
+  let env, tables =
+    List.fold_left
+      (fun (env, tables) (mb, lay, _, blk) ->
+        let env, table =
+          match mode with
+          | Flatten ->
+              let off = alloc_slot () in
+              emit f "store %s+%d, %s as i64" f.bounce off blk;
+              (env, table_of_layout (BSlot off) [] true lay)
+          | Runtime ->
+              let id =
+                match mb.mb_id with
+                | Some id -> id
+                | None -> Ident.create_local "module"
+              in
+              register_runtime_module id;
+              ((id, Reg blk) :: env, table_of_layout (BIdent id) [] true lay)
+        in
+        (match mb.mb_id with
+         | Some id -> module_idents := (id, table) :: !module_idents
+         | None -> ());
+        (env, tables @ [ table ]))
+      (env, []) entries
+  in
+  let rec_ids = List.concat_map (fun mb -> Option.to_list mb.mb_id) mbs in
+  let deps mb =
+    List.filter
+      (fun id ->
+        List.exists (Ident.same id) rec_ids
+        && not (match mb.mb_id with Some own -> Ident.same own id | None -> false))
+      (immediate_of_module rec_ids mb.mb_expr)
+  in
+  (* Ready modules first, source order among them. A remaining cycle
+     keeps source order; the type checker has already refused the
+     cycles no order can initialize, and the checked loads catch the
+     rest at runtime exactly as stock does. *)
+  let rec order done_ids remaining =
+    match remaining with
+    | [] -> []
+    | _ ->
+        let ready, _rest =
+          List.partition
+            (fun (mb, _, _, _) ->
+              List.for_all
+                (fun d -> List.exists (Ident.same d) done_ids)
+                (deps mb))
+            remaining
+        in
+        let next, rest =
+          match ready with
+          | [] -> (List.hd remaining, List.tl remaining)
+          | first :: _ ->
+              ( first,
+                List.filter (fun e -> e != first) remaining )
+        in
+        let mb, _, _, _ = next in
+        next :: order (Option.to_list mb.mb_id @ done_ids) rest
+  in
+  let env =
+    List.fold_left
+      (fun env (mb, lay, items, blk) ->
+        let sub_prefix =
+          match (prefix, mb.mb_name.txt) with
+          | Some p, Some n -> Some (p ^ "." ^ n)
+          | None, _ -> None
+          | Some _, None -> prefix
+        in
+        (* The body always generates in a runtime context, even in a
+           flattened unit, because its values belong in this block
+           and nowhere else. *)
+        let env, src =
+          gen_module_expr f env ~prefix:sub_prefix ~mode:Runtime mb.mb_expr
+        in
+        (match lay with
+         | LFunctor _ ->
+             let clos = materialize f env loc src lay in
+             emit f "%s = add %s, 0" blk clos;
+             (* A flattened recursive functor also lands in its slot,
+                which is where its table says the closure lives. *)
+             (match
+                List.find_opt
+                  (fun (mb', _) -> mb' == mb)
+                  (List.combine mbs tables)
+              with
+              | Some (_, { mr_functor = Some { fn_clos = LField (BSlot off, [], _); _ }; _ }) ->
+                  emit f "store %s+%d, %s as i64" f.bounce off clos
+              | _ -> ())
+         | LSignature _ -> ());
+        List.iteri
+          (fun i (name, item) ->
+            let reg =
+              match item with
+              | LIValue ->
+                  load_locn f env loc (List.assoc name src.mr_values)
+              | LIExn -> load_locn f env loc (List.assoc name src.mr_exns)
+              | LIModule sub_lay ->
+                  materialize f env loc (List.assoc name src.mr_modules)
+                    sub_lay
+            in
+            emit f "store %s+%d, %s as i64" blk (8 * i) reg)
+          items;
+        env)
+      env (order [] entries)
+  in
+  let m =
+    List.fold_left2
+      (fun m mb table ->
+        match mb.mb_name.txt with
+        | Some n -> { m with mr_modules = (n, table) :: m.mr_modules }
+        | None -> m)
+      m mbs tables
+  in
+  (env, m)
+
+and gen_exn_item f env m ~prefix ~mode ec =
+  (* Exception display names, probed shape by shape: a named functor
+     parameter shows as F(X).E, nested parameters stack, and a unit
+     functor or a local module resets the name to the bare E, which
+     is why the prefix is an option and None stays None through
+     submodules. *)
+  let display =
+    match prefix with
+    | Some p -> p ^ "." ^ ec.ext_name.txt
+    | None -> ec.ext_name.txt
+  in
+  let env = gen_exception_decl ~display f env ec in
+  match lookup env ec.ext_id with
+  | Some (Reg r) ->
+      let l =
+        match mode with
+        | Flatten ->
+            let off = alloc_slot () in
+            emit f "store %s+%d, %s as i64" f.bounce off r;
+            LField (BSlot off, [], false)
+        | Runtime -> LReg r
+      in
+      (env, { m with mr_exns = (ec.ext_name.txt, l) :: m.mr_exns })
+  | None -> (env, m)
+
+and gen_module_expr f env ~prefix ~mode me =
+  match me.mod_desc with
+  | Tmod_structure s -> gen_structure f env ~prefix ~mode s
+  | Tmod_ident (path, _) -> (
+      match resolve_module path with
+      | Some m -> (env, m)
+      | None ->
+          unsupported me.mod_loc
+            "module alias to %s (its module is not part of this compilation)"
+            (Path.name path))
+  | Tmod_constraint (inner, mty, _, _) ->
+      let env, m = gen_module_expr f env ~prefix ~mode inner in
+      (env, constrain_module f env me.mod_loc m (layout_of me.mod_loc me.mod_env mty))
+  | Tmod_functor (param, body) ->
+      (* A functor is a closure from argument block to result block,
+         built where it is defined and capturing what its body
+         mentions of the outside. The body generates in a runtime
+         context every time the closure runs, so two applications
+         share nothing: refs, lazy suspensions and exception
+         identifiers are all fresh per application, and the runtime
+         exception counter keeps even structural comparison honest
+         about which application an exception came from. *)
+      let param_id, param_lay, body_prefix =
+        match param with
+        | Unit -> (None, None, None)
+        | Named (id, name, mty) ->
+            let lay = layout_of me.mod_loc mty.mty_env mty.mty_type in
+            (match id with
+             | Some id ->
+                 register_runtime_module id;
+                 module_idents :=
+                   (id, table_of_layout (BIdent id) [] false lay)
+                   :: !module_idents
+             | None -> ());
+            let shown = match name.txt with Some n -> n | None -> "_" in
+            ( id, Some lay,
+              Option.map (fun p -> p ^ "(" ^ shown ^ ")") prefix )
+      in
+      let result_lay = layout_of body.mod_loc body.mod_env body.mod_type in
+      let captures = free_of_module me in
+      let param_rec =
+        { p_id = param_id;
+          p_name =
+            (match param_id with Some id -> Ident.name id | None -> "module");
+          p_loc = me.mod_loc; p_pat = None; p_default = None }
+      in
+      let gen_body g env _regs =
+        let env, m =
+          gen_module_expr g env ~prefix:body_prefix ~mode:Runtime body
+        in
+        let r = materialize g env body.mod_loc m result_lay in
+        emit g "return %s" r
+      in
+      let cd =
+        register_code ~self:None
+          ~display:(match prefix with Some p -> p | None -> "functor")
+          [ param_rec ] (Custom gen_body) captures
+      in
+      let clos =
+        emit_closure f cd (List.map (capture_reg me.mod_loc env) captures)
+      in
+      ( env,
+        { empty_module with
+          mr_functor =
+            Some
+              { fn_clos = LReg clos; fn_param = param_lay;
+                fn_result = result_lay };
+          mr_self = Some (LReg clos) } )
+  | Tmod_apply (fn, arg, _) ->
+      (* The argument evaluates before the functor expression,
+         probed: G(A)(B) runs B's effects before A's. Materializing
+         the argument only loads words, so it can wait until the
+         functor's own layout is known. *)
+      let env, arg_m = gen_module_expr f env ~prefix:None ~mode arg in
+      let env, fn_m = gen_module_expr f env ~prefix ~mode fn in
+      let info =
+        match fn_m.mr_functor with
+        | Some info -> info
+        | None ->
+            unsupported me.mod_loc
+              "functor application whose functor is not part of this \
+               compilation"
+      in
+      let arg_reg =
+        match info.fn_param with
+        | None -> unit_reg f
+        | Some lay -> materialize f env arg.mod_loc arg_m lay
+      in
+      let clos = load_locn f env me.mod_loc info.fn_clos in
+      let result = apply_regs f clos [ arg_reg ] in
+      anchor_block f env mode info.fn_result result
+  | Tmod_unpack (e, mty) ->
+      let reg = gen f env e in
+      anchor_block f env mode (layout_of me.mod_loc me.mod_env mty) reg
+
 (* Tail position, and the constant-stack story in one place.
 
    A self tail call still becomes parameter reassignment plus a jump
@@ -3254,7 +4197,29 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       gen_tail f env self b
   | Texp_let (rec_flag, bindings, body) ->
       gen_tail f (gen_bindings f env rec_flag bindings) self body
-  | Texp_open (_, e) -> gen_tail f env self e
+  | Texp_open (od, e) -> (
+      match od.open_expr.mod_desc with
+      | Tmod_ident _ -> gen_tail f env self e
+      | _ ->
+          let env, src =
+            gen_module_expr f env ~prefix:None ~mode:Runtime od.open_expr
+          in
+          let env, _ =
+            bind_signature f env Runtime e.exp_loc od.open_expr.mod_env src
+              od.open_bound_items
+          in
+          gen_tail f env self e)
+  | Texp_letmodule (id, _, _, me, body) ->
+      (* The body keeps tail position, so a loop that builds a local
+         module per turn still bounces instead of nesting applies. *)
+      let env, m = gen_module_expr f env ~prefix:None ~mode:Runtime me in
+      let env, m =
+        bind_module f env Runtime e.exp_loc id me.mod_type me.mod_env m
+      in
+      (match id with
+       | Some id -> module_idents := (id, m) :: !module_idents
+       | None -> ());
+      gen_tail f env self body
   | Texp_apply (fn, args) ->
       let args = supplied_args args in
       if List.exists (fun a -> a = None) args then begin
@@ -3300,190 +4265,6 @@ let rec gen_tail f env (self : (Ident.t * string list) option) e =
       let r = gen f env e in
       emit f "return %s" r
 
-
-(* ---------- structures, modules, whole-program linking ---------- *)
-
-(* Filter a module table through a signature. This is all a signature
-   constraint does at runtime: hidden values keep their slots (the
-   module's own closures may still capture them) but stop being
-   reachable by name, and an abstract type needs no runtime act at
-   all because values of it are ordinary words. Submodule signatures
-   filter recursively. *)
-let rec filter_module loc m = function
-  | Types.Mty_signature sg ->
-      List.fold_left
-        (fun acc item ->
-          match item with
-          | Types.Sig_value (id, _, _) -> (
-              match List.assoc_opt (Ident.name id) m.mr_values with
-              | Some off ->
-                  { acc with mr_values = (Ident.name id, off) :: acc.mr_values }
-              | None -> acc)
-          | Types.Sig_typext (id, _, _, _) -> (
-              match List.assoc_opt (Ident.name id) m.mr_exns with
-              | Some off ->
-                  { acc with mr_exns = (Ident.name id, off) :: acc.mr_exns }
-              | None -> acc)
-          | Types.Sig_module (id, _, md, _, _) -> (
-              match List.assoc_opt (Ident.name id) m.mr_modules with
-              | Some sub ->
-                  { acc with
-                    mr_modules =
-                      (Ident.name id, filter_module loc sub md.Types.md_type)
-                      :: acc.mr_modules }
-              | None -> acc)
-          | _ -> acc)
-        empty_module (List.rev sg)
-  | Types.Mty_alias path -> (
-      match resolve_module path with Some a -> a | None -> m)
-  | Types.Mty_ident _ -> m
-  | Types.Mty_functor _ ->
-      unsupported loc "functor type (functors need runtime module blocks; a later section)"
-
-let rec gen_structure f env ~prefix structure =
-  List.fold_left
-    (fun (env, m) item ->
-      match item.str_desc with
-      | Tstr_eval (e, _) ->
-          let _ = gen f env e in
-          (env, m)
-      | Tstr_value (rec_flag, bindings) ->
-          let env = gen_bindings f env rec_flag bindings in
-          let ids =
-            List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings
-            |> List.fold_left
-                 (fun a id -> if List.exists (Ident.same id) a then a else a @ [id])
-                 []
-          in
-          let m =
-            List.fold_left
-              (fun m id ->
-                match lookup env id with
-                | Some (Reg r) ->
-                    let off = alloc_slot () in
-                    emit f "store %s+%d, %s as i64" f.bounce off r;
-                    { m with mr_values = (Ident.name id, off) :: m.mr_values }
-                | None -> m)
-              m ids
-          in
-          (env, m)
-      | Tstr_exception te ->
-          let env, m = gen_exn_item f env m ~prefix te.tyexn_constructor in
-          (env, m)
-      | Tstr_typext te ->
-          if Path.same te.tyext_path Predef.path_exn then
-            List.fold_left
-              (fun (env, m) ec -> gen_exn_item f env m ~prefix ec)
-              (env, m) te.tyext_constructors
-          else unsupported item.str_loc "open type extension other than exn"
-      | Tstr_type (_, decls) ->
-          List.iter
-            (fun d ->
-              match d.typ_kind with
-              | Ttype_open -> unsupported d.typ_loc "open type other than exn"
-              | _ -> ())
-            decls;
-          (env, m)
-      | Tstr_open _ ->
-          (* Open keeps qualified paths in the Typedtree (probed), so
-             slot resolution already covers it, shadowing included:
-             the type checker decided which path each name means. *)
-          (env, m)
-      | Tstr_modtype _ -> (env, m)
-      | Tstr_module mb ->
-          let name = mb.mb_name.txt in
-          let sub_prefix =
-            match name with
-            | Some n -> if prefix = "" then n else prefix ^ "." ^ n
-            | None -> prefix
-          in
-          let sub = gen_module_expr f env ~prefix:sub_prefix mb.mb_expr in
-          (match mb.mb_id with
-           | Some id -> module_idents := (id, sub) :: !module_idents
-           | None -> ());
-          let m =
-            match name with
-            | Some n -> { m with mr_modules = (n, sub) :: m.mr_modules }
-            | None -> m
-          in
-          (env, m)
-      | Tstr_include incl ->
-          let src = gen_module_expr f env ~prefix incl.incl_mod in
-          (* Include mints fresh idents for the included names
-             (probed), so the included signature is the map: each
-             entry loads the source slot once, here in main where
-             initialization order guarantees it is already filled,
-             and the same slot joins this module's table. Aliasing
-             is therefore physical, not a copy. *)
-          List.fold_left
-            (fun (env, m) item ->
-              match item with
-              | Types.Sig_value (id, _, _) -> (
-                  match List.assoc_opt (Ident.name id) src.mr_values with
-                  | Some off ->
-                      let r = load_slot f off in
-                      let v = rename (Ident.name id) in
-                      emit f "%s = add %s, 0" v r;
-                      ( (id, Reg v) :: env,
-                        { m with mr_values = (Ident.name id, off) :: m.mr_values } )
-                  | None -> (env, m))
-              | Types.Sig_typext (id, _, _, _) -> (
-                  match List.assoc_opt (Ident.name id) src.mr_exns with
-                  | Some off ->
-                      let r = load_slot f off in
-                      let v = rename (Ident.name id) in
-                      emit f "%s = add %s, 0" v r;
-                      ( (id, Reg v) :: env,
-                        { m with mr_exns = (Ident.name id, off) :: m.mr_exns } )
-                  | None -> (env, m))
-              | Types.Sig_module (id, _, _, _, _) -> (
-                  match List.assoc_opt (Ident.name id) src.mr_modules with
-                  | Some sub ->
-                      module_idents := (id, sub) :: !module_idents;
-                      ( env,
-                        { m with mr_modules = (Ident.name id, sub) :: m.mr_modules } )
-                  | None -> (env, m))
-              | _ -> (env, m))
-            (env, m) incl.incl_type
-      | Tstr_recmodule _ ->
-          unsupported item.str_loc
-            "recursive module (needs backpatched module blocks; a later section)"
-      | Tstr_primitive _ -> unsupported item.str_loc "external primitive"
-      | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
-      | Tstr_attribute _ -> (env, m))
-    (env, empty_module) structure.str_items
-
-and gen_exn_item f env m ~prefix ec =
-  let display =
-    if prefix = "" then ec.ext_name.txt else prefix ^ "." ^ ec.ext_name.txt
-  in
-  let env = gen_exception_decl ~display f env ec in
-  match lookup env ec.ext_id with
-  | Some (Reg r) ->
-      let off = alloc_slot () in
-      emit f "store %s+%d, %s as i64" f.bounce off r;
-      (env, { m with mr_exns = (ec.ext_name.txt, off) :: m.mr_exns })
-  | None -> (env, m)
-
-and gen_module_expr f env ~prefix me =
-  match me.mod_desc with
-  | Tmod_structure s -> snd (gen_structure f env ~prefix s)
-  | Tmod_ident (path, _) -> (
-      match resolve_module path with
-      | Some m -> m
-      | None ->
-          unsupported me.mod_loc
-            "module alias to %s (its module is not part of this compilation)"
-            (Path.name path))
-  | Tmod_constraint (inner, mty, _, _) ->
-      filter_module me.mod_loc (gen_module_expr f env ~prefix inner) mty
-  | Tmod_functor _ ->
-      unsupported me.mod_loc
-        "functor (modules here are flattened at compile time; functors          need runtime module blocks and come in a later section)"
-  | Tmod_apply _ ->
-      unsupported me.mod_loc
-        "functor application (functors need runtime module blocks; a later section)"
-  | Tmod_unpack _ -> unsupported me.mod_loc "first-class module unpack"
 
 let runtime = {|
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
@@ -5929,7 +6710,7 @@ let compile ~source_name units =
      stock says Unbound module). *)
   List.iter
     (fun (unit_name, structure) ->
-      let _, m = gen_structure f [] ~prefix:unit_name structure in
+      let _, m = gen_structure f [] ~prefix:(Some unit_name) ~mode:Flatten structure in
       unit_modules := (unit_name, m) :: !unit_modules)
     units;
   emit f "return 0";
@@ -5992,6 +6773,7 @@ let compile ~source_name units =
     let self = Option.map (fun id -> (id, regs)) cd.cd_self in
     (match cd.cd_body with
      | Expr e -> gen_tail g env self e
+     | Custom gen_body -> gen_body g env regs
      | Apply_row (fn_id, row) ->
          let reg_of id =
            match lookup env id with
@@ -6071,6 +6853,7 @@ let capitalize base =
    does not carry. Writing our own .cmi writer would be a second
    implementation of a format we gain nothing by owning yet. *)
 let typecheck ~includes ~unit input =
+  Env.reset_cache ();
   Load_path.init (includes @ [ Config.standard_library ]);
   let ic = open_in_bin input in
   let lexbuf = Lexing.from_channel ic in
@@ -6081,10 +6864,17 @@ let typecheck ~includes ~unit input =
     Typemod.initial_env ~loc:Location.none ~safe_string:true
       ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
   in
+  (* A unit with an interface type-checks against the stock .cmi
+     in the build directory. A unit without one must not write its
+     own .cmi over the stock one: a later .mli that mentions this
+     unit recorded the stock digest, and overwriting it makes the
+     project inconsistent, which the functor project found. *)
   let prefix =
     match includes with
-    | d :: _ -> Filename.concat d (String.uncapitalize_ascii unit)
-    | [] -> "/tmp/ocaml_sa_unit"
+    | d :: _
+      when Sys.file_exists (Filename.remove_extension input ^ ".mli") ->
+        Filename.concat d (String.uncapitalize_ascii unit)
+    | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit
   in
   let impl = Typemod.type_implementation input prefix unit env ast in
   impl.structure
