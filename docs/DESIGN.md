@@ -205,9 +205,11 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
    原语面按 array.ml 的形状做，越界抛真 Invalid_argument 并逐条
    对齐消息。浮点数组 tag 254 按名字拒绝，等浮点那节。逃逸 ref 和
    while/for 的剩余面补了语料证明。.sa 快照 diff 进了测试门禁。
-6. 浮点和定宽整数：float、int32/int64/nativeint、它们的运算符和
-   打印。前置是 SA 浮点指令实测，float 在 4.14.1 是装箱的，
-   表示选择要单独裁。
+6. 浮点和定宽整数（完成）：float tag 253 装箱，浮点数组和全 float
+   记录 tag 254 unboxed，tag 判定在运行时，因为多态代码也会造出
+   和读到浮点数组。比较带 total 标志分 NaN 的两种语义，
+   string_of_float 走精确大整数展开，13091 个位型对拍零不一致。
+   定宽整数是 tag 255。后端 fcmp 和 pow 的坑记在 SA-NOTES。
 7. 模块和工程级编译：多文件、.cmi、模块别名和 include，先不做
    函子，把 dune 工程整体吃进来。前置是前面几节的单文件语义立住，
    这是"OCaml 工程编译成 SA 工程"那半句话的落点。

@@ -54,13 +54,13 @@ let ty_name = function
   | TArrow -> "a function"
   | THeap s | TOther s -> s
 
-let rec classify env t =
+let classify env t =
   let t = Ctype.expand_head env t in
   match Types.get_desc t with
   | Types.Tvar _ -> TOpaque
   | Types.Tarrow _ -> TArrow
   | Types.Ttuple _ -> THeap "tuple"
-  | Types.Tconstr (p, args, _) ->
+  | Types.Tconstr (p, _, _) ->
       if Path.same p Predef.path_int then TInt
       else if Path.same p Predef.path_bool then TBool
       else if Path.same p Predef.path_unit then TUnit
@@ -69,24 +69,11 @@ let rec classify env t =
       else if Path.same p Predef.path_float then TFloat
       else if Path.same p Predef.path_list then THeap "list"
       else if Path.same p Predef.path_option then THeap "option"
-      else if Path.same p Predef.path_array then
-        (* Ordinary arrays are tag 0, exactly the block the heap
-           section built. A float array is not: 4.14.1 gives it tag
-           254 (Double_array_tag, caml/mlvalues.h) with unboxed
-           doubles, and even a polymorphic get has to tell the two
-           apart at runtime. Floats have not landed, so a known float
-           array refuses here by name rather than pretending the
-           tag-0 path covers it. An opaque element stays a heap
-           value, because no float array can be built to reach it:
-           every float literal and float boundary refuses first. *)
-        (match args with
-         | [ elt ] when classify env elt = TFloat ->
-             TOther "float array (tag 254 unboxed doubles; floats are not in this slice)"
-         | _ -> THeap "array")
+      else if Path.same p Predef.path_array then THeap "array"
       else if Path.same p Predef.path_bytes then TBytes
-      else if Path.same p Predef.path_int32 || Path.same p Predef.path_int64
-              || Path.same p Predef.path_nativeint then
-        TOther "sized int (floats and sized ints are not in this slice)"
+      else if Path.same p Predef.path_int32 then THeap "int32"
+      else if Path.same p Predef.path_int64 then THeap "int64"
+      else if Path.same p Predef.path_nativeint then THeap "nativeint"
       else if Path.same p Predef.path_lazy_t then TOther "lazy"
       else if Path.same p Predef.path_exn then THeap "exn"
       else THeap (Path.name p)
@@ -110,8 +97,7 @@ let require_value loc what env t =
   let c = classify env t in
   match c with
   | TInt | TBool | TUnit | TChar | TOpaque | THeap _ | TString | TBytes
-  | TArrow -> c
-  | TFloat -> unsupported loc "float in %s (floats are not in this slice)" what
+  | TArrow | TFloat -> c
   | TOther _ -> unsupported loc "%s in %s" (ty_name c) what
 
 (* ---------- emitter state ---------- *)
@@ -273,6 +259,46 @@ let empty_array_reg f =
   let r = fresh f in
   emit f "%s = load %s+160 as i64" r f.bounce;
   r
+
+(* Floats and sized ints, in the real 4.14.1 shapes probed with Obj.
+   A float value is a tag-253 block of one word holding the f64 bit
+   pattern, so it travels through closures, tuples and the bounce
+   buffer as an ordinary word, and a type variable still erases to a
+   word. SA's float instructions work on those same bit patterns in
+   i64 slots (the backend moves them through XMM registers), which I
+   verified with a hand-written probe before relying on it. Floats
+   sit unboxed only where 4.14.1 puts them unboxed: tag-254 float
+   arrays and all-float records, and the access sites box and unbox.
+   Sized ints are tag-255 custom blocks of two words; stock puts a
+   custom-operations pointer first, we put a small kind word there
+   instead (32, 64 or 65 for nativeint), because SA has no such
+   table and nothing outside Obj can see the difference. The data
+   word holds the value sign-extended, which makes Int32 compare a
+   plain signed compare. *)
+let box_float f bits = alloc_block f 253 [ bits ]
+
+let unbox_float f r =
+  let v = fresh f in
+  emit f "%s = load %s+0 as i64" v r;
+  v
+
+let float_bits_reg f x = const_reg f (Int64.bits_of_float x)
+
+let box_sized f kind raw = alloc_block f 255 [ const_reg f (Int64.of_int kind); raw ]
+
+let unbox_sized f r =
+  let v = fresh f in
+  emit f "%s = load %s+8 as i64" v r;
+  v
+
+(* Keep an Int32 result inside 32 bits, sign-extended. Int64 and
+   Nativeint on this target are the whole word, so they need none. *)
+let trunc32 f r =
+  let a = fresh f in
+  emit f "%s = shl %s, 32" a r;
+  let b = fresh f in
+  emit f "%s = ashr %s, 32" b a;
+  b
 
 
 (* ---------- exceptions: the return channel ---------- *)
@@ -491,11 +517,30 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
   | Tpat_constant (Const_string (str, _, _)) ->
       let lit = gen_string_literal f str in
       let k = fresh f in
-      emit f "%s = call @ocaml_compare(%s, %s)" k scrut lit;
+      emit f "%s = call @ocaml_compare(%s, %s, 0)" k scrut lit;
       jump_if_false (test_eq f k 0L);
       []
-  | Tpat_constant _ ->
-      unsupported loc "this literal pattern (floats and sized ints are not in this slice)"
+  | Tpat_constant (Const_float lit) ->
+      (* Float pattern equality is OCaml float equality, not a bit
+         test: stock matches -0. against 0., probed, and no literal
+         can spell NaN. *)
+      let bits = unbox_float f scrut in
+      let k = fresh f in
+      emit f "%s = call @ocaml_float_compare(%s, %Ld, 0)" k bits
+        (Int64.bits_of_float (float_of_string lit));
+      jump_if_false (test_eq f k 0L);
+      []
+  | Tpat_constant
+      (Const_int32 _ | Const_int64 _ | Const_nativeint _ as c) ->
+      let n =
+        match c with
+        | Const_int32 n -> Int64.of_int32 n
+        | Const_int64 n -> n
+        | Const_nativeint n -> Int64.of_nativeint n
+        | _ -> assert false
+      in
+      jump_if_false (test_eq f (unbox_sized f scrut) n);
+      []
   | Tpat_construct (_, cstr, args, _) -> (
       match cstr.Types.cstr_tag with
       | Types.Cstr_constant i ->
@@ -582,12 +627,12 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
       | _ ->
           List.concat_map
             (fun (_, lbl, p) ->
-              (match lbl.Types.lbl_repres with
-               | Types.Record_float ->
-                   unsupported loc "float record (floats are not in this slice)"
-               | _ -> ());
               let v = fresh f in
               emit f "%s = load %s+%d as i64" v scrut (8 * lbl.Types.lbl_pos);
+              let v =
+                if lbl.Types.lbl_repres = Types.Record_float then box_float f v
+                else v
+              in
               gen_pat f env v p ~lfail)
             fields)
   | Tpat_or (a, b, _) ->
@@ -623,8 +668,10 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
       List.concat
         (List.mapi
            (fun i p ->
+             (* The runtime get boxes a tag-254 element, so a
+                polymorphic array pattern works on float arrays. *)
              let v = fresh f in
-             emit f "%s = load %s+%d as i64" v scrut (8 * i);
+             emit f "%s = call @ocaml_array_get_word(%s, %d)" v scrut i;
              gen_pat f env v p ~lfail)
            pats)
   | Tpat_variant _ -> unsupported loc "polymorphic variant pattern"
@@ -1031,12 +1078,21 @@ let stdlib_arity fn =
         match stdlib_name path, stdlib_module path with
         | Some (("+"|"-"|"*"|"/"|"mod"|"land"|"lor"|"lxor"|"lsl"|"asr"|"lsr"
                 |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
+                |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
+                |"mod_float"|"ldexp"
                 |"&&"|"||"|"^"|":=")), _ -> Some 2
         | Some _, _ -> Some 1
         (* Bytes.create takes one argument and Array.create two;
            keying arity by name alone sent Bytes.create into the
            wrapper path and the compiler looped building wrappers. *)
         | None, Some ("Bytes", "create") -> Some 1
+        | None, Some (("Float"|"Int32"|"Int64"|"Nativeint"),
+                      ("add"|"sub"|"mul"|"div"|"rem"|"logand"|"logor"|"logxor"
+                       |"shift_left"|"shift_right"|"shift_right_logical"
+                       |"compare"|"equal"|"min"|"max"|"min_num"|"max_num"
+                       |"atan2"|"hypot"|"copysign"|"pow"|"fmod"|"ldexp"
+                       |"unsigned_div"|"unsigned_rem"|"unsigned_compare")) ->
+            Some 2
         | None, Some (_, ("get"|"make"|"create"|"init"|"append")) -> Some 2
         | None, Some (_, ("sub"|"set"|"make_matrix"|"create_matrix")) -> Some 3
         | None, Some (_, "fill") -> Some 4
@@ -1048,6 +1104,35 @@ let stdlib_arity fn =
   match by_name with
   | Some n -> n
   | None -> List.length (fst (all_arrows fn.exp_env fn.exp_type))
+
+(* Module constants that are values, not functions. The values come
+   from this compiler's own 4.14.1 Stdlib, so they cannot drift. *)
+let stdlib_const m c =
+  match m, c with
+  | "Float", "nan" -> Some (`Float Float.nan)
+  | "Float", "infinity" -> Some (`Float Float.infinity)
+  | "Float", "neg_infinity" -> Some (`Float Float.neg_infinity)
+  | "Float", "max_float" -> Some (`Float Float.max_float)
+  | "Float", "min_float" -> Some (`Float Float.min_float)
+  | "Float", "epsilon" -> Some (`Float Float.epsilon)
+  | "Float", "zero" -> Some (`Float 0.)
+  | "Float", "one" -> Some (`Float 1.)
+  | "Float", "minus_one" -> Some (`Float (-1.))
+  | "Float", "pi" -> Some (`Float Float.pi)
+  | ("Int32"|"Int64"|"Nativeint"), ("zero"|"one"|"minus_one"|"max_int"|"min_int") ->
+      let kind = match m with "Int32" -> 32 | "Int64" -> 64 | _ -> 65 in
+      let n =
+        match c, kind with
+        | "zero", _ -> 0L
+        | "one", _ -> 1L
+        | "minus_one", _ -> -1L
+        | "max_int", 32 -> 2147483647L
+        | "min_int", 32 -> -2147483648L
+        | "max_int", _ -> Int64.max_int
+        | _ -> Int64.min_int
+      in
+      Some (`Sized (kind, n))
+  | _ -> None
 
 let stdlib_closure f fn =
   let pts, _rt = arrows fn.exp_env (stdlib_arity fn) fn.exp_type in
@@ -1107,8 +1192,16 @@ let rec gen f (env : env) e : string =
   | Texp_constant (Const_int n) -> imm_reg f (Int64.of_int n)
   | Texp_constant (Const_char c) -> imm_reg f (Int64.of_int (Char.code c))
   | Texp_constant (Const_string (str, _, _)) -> gen_string_literal f str
-  | Texp_constant _ ->
-      unsupported loc "this literal (floats and sized ints are not in this slice)"
+  | Texp_constant (Const_float lit) ->
+      (* The official frontend kept the spelling; float_of_string on
+         it here is the same 4.14.1 parser, so the bits are exactly
+         the stock ones. A fresh box per evaluation matches stock
+         bytecode physical equality, probed. *)
+      box_float f (float_bits_reg f (float_of_string lit))
+  | Texp_constant (Const_int32 n) -> box_sized f 32 (const_reg f (Int64.of_int32 n))
+  | Texp_constant (Const_int64 n) -> box_sized f 64 (const_reg f n)
+  | Texp_constant (Const_nativeint n) ->
+      box_sized f 65 (const_reg f (Int64.of_nativeint n))
   | Texp_construct (_, cstr, args) -> (
       match cstr.Types.cstr_tag with
       | Types.Cstr_constant i -> imm_reg f (Int64.of_int i)
@@ -1173,9 +1266,25 @@ let rec gen f (env : env) e : string =
           match stdlib_name path with
           | Some "max_int" -> imm_reg f 4611686018427387903L
           | Some "min_int" -> imm_reg f (-4611686018427387904L)
+          | Some ("nan"|"infinity"|"neg_infinity"|"max_float"|"min_float"
+                  |"epsilon_float" as c) ->
+              box_float f
+                (float_bits_reg f
+                   (match c with
+                    | "nan" -> nan
+                    | "infinity" -> infinity
+                    | "neg_infinity" -> neg_infinity
+                    | "max_float" -> max_float
+                    | "min_float" -> min_float
+                    | _ -> epsilon_float))
           | Some _ -> stdlib_closure f e
           | None -> (
               match stdlib_module path with
+              | Some (m, c) when stdlib_const m c <> None ->
+                  (match stdlib_const m c with
+                   | Some (`Float x) -> box_float f (float_bits_reg f x)
+                   | Some (`Sized (k, n)) -> box_sized f k (const_reg f n)
+                   | None -> assert false)
               | Some _ -> stdlib_closure f e
               | None ->
                   unsupported loc "qualified name %s (modules are not in this slice)"
@@ -1294,8 +1403,6 @@ let rec gen f (env : env) e : string =
       alloc_block f 0 (gen_right_to_left gen f env exprs)
   | Texp_record { fields; representation; extended_expression } -> (
       match representation with
-      | Types.Record_float ->
-          unsupported loc "float record (floats are not in this slice)"
       | Types.Record_extension _ ->
           unsupported loc "extension record outside its constructor"
       | Types.Record_unboxed _ -> (
@@ -1305,9 +1412,17 @@ let rec gen f (env : env) e : string =
               match extended_expression with
               | Some r -> gen f env r
               | None -> unsupported loc "unboxed record shape"))
-      | Types.Record_regular | Types.Record_inlined _ ->
+      | Types.Record_regular | Types.Record_inlined _ | Types.Record_float ->
+          (* An all-float record is tag 254 with the doubles unboxed
+             in the block, probed; a mixed record keeps boxed float
+             fields in a tag-0 block. Kept fields of an extended
+             float record are already bit patterns. *)
+          let is_float = representation = Types.Record_float in
           let tag =
-            match representation with Types.Record_inlined t -> t | _ -> 0
+            match representation with
+            | Types.Record_inlined t -> t
+            | Types.Record_float -> 254
+            | _ -> 0
           in
           (* Overrides evaluate right to left, then the extended
              record itself, which matches the 4.14.1 probe. *)
@@ -1315,7 +1430,10 @@ let rec gen f (env : env) e : string =
             List.fold_left
               (fun acc (lbl, def) ->
                 match def with
-                | Overridden (_, e) -> (lbl.Types.lbl_pos, gen f env e) :: acc
+                | Overridden (_, e) ->
+                    let v = gen f env e in
+                    (lbl.Types.lbl_pos,
+                     if is_float then unbox_float f v else v) :: acc
                 | Kept _ -> acc)
               [] (List.rev (Array.to_list fields))
           in
@@ -1337,7 +1455,11 @@ let rec gen f (env : env) e : string =
   | Texp_field (r, _, lbl) -> (
       match lbl.Types.lbl_repres with
       | Types.Record_unboxed _ -> gen f env r
-      | Types.Record_float -> unsupported loc "float record field"
+      | Types.Record_float ->
+          let p = gen f env r in
+          let v = fresh f in
+          emit f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
+          box_float f v
       | _ ->
           let p = gen f env r in
           let v = fresh f in
@@ -1346,6 +1468,10 @@ let rec gen f (env : env) e : string =
   | Texp_setfield (r, _, lbl, e) ->
       (* The value evaluates before the target, as in 4.14.1. *)
       let v = gen f env e in
+      let v =
+        if lbl.Types.lbl_repres = Types.Record_float then unbox_float f v
+        else v
+      in
       let p = gen f env r in
       emit f "store %s+%d, %s as i64" p (8 * lbl.Types.lbl_pos) v;
       unit_reg f
@@ -1377,7 +1503,15 @@ let rec gen f (env : env) e : string =
          stock says [||] == [||]. *)
       (match exprs with
        | [] -> empty_array_reg f
-       | _ -> alloc_block f 0 (gen_right_to_left gen f env exprs))
+       | _ ->
+           (* Even [|x|] with x a type variable is a float array at
+              runtime when x turns out to be a float, probed, so the
+              tag decision belongs to the runtime and not to the
+              static type. *)
+           let a = alloc_block f 0 (gen_right_to_left gen f env exprs) in
+           let r = fresh f in
+           emit f "%s = call @ocaml_array_maybe_float(%s)" r a;
+           r)
   | Texp_lazy _ -> unsupported loc "lazy"
   | Texp_object _ -> unsupported loc "object"
   | Texp_new _ -> unsupported loc "new"
@@ -1652,32 +1786,49 @@ and gen_stdlib f env loc name args =
      the runtime compare, which walks blocks by header exactly as
      4.14.1 does; strings and floats cannot reach it because every
      boundary refuses them. *)
-  let runtime_cmp x y =
+  let runtime_cmp total x y =
     let r = fresh f in
-    emit f "%s = call @ocaml_compare(%s, %s)" r x y;
+    emit f "%s = call @ocaml_compare(%s, %s, %d)" r x y total;
     (* 2 is the runtime saying it met a closure; the message is
        stock 4.14.1's, probed. *)
     raise_if f (test_eq f r 2L)
       (fun () -> raise_invalid f "compare: functional value");
     r
   in
+  (* A relational compare returns 3 when it met NaN anywhere inside,
+     because stock says every ordering against NaN is false while
+     <> is true, and that holds nested in lists and through type
+     variables too, probed. Only compare asks for the total order,
+     where NaN sorts before everything. *)
+  let cmp_bool op k =
+    let eqc n = test_eq f k n in
+    let either a b =
+      let r = fresh f in
+      emit f "%s = or %s, %s" r a b;
+      r
+    in
+    match op with
+    | "eq" -> eqc 0L
+    | "ne" ->
+        let r = fresh f in
+        emit f "%s = ne %s, 0" r k;
+        r
+    | "slt" -> eqc (-1L)
+    | "sgt" -> eqc 1L
+    | "sle" -> either (eqc (-1L)) (eqc 0L)
+    | _ -> either (eqc 1L) (eqc 0L)
+  in
   let compare_op op =
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
-     | TFloat -> unsupported loc "comparison on float"
      | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
      | _ -> ());
     if is_word c then begin
       let r = fresh f in
       emit f "%s = %s %s, %s" r op x y;
       bool_reg f r
-    end else begin
-      let k = runtime_cmp x y in
-      let r = fresh f in
-      emit f "%s = %s %s, 0" r op k;
-      bool_reg f r
-    end
+    end else bool_reg f (cmp_bool op (runtime_cmp 0 x y))
   in
   let physical op =
     let _, x, y = two () in
@@ -1725,16 +1876,15 @@ and gen_stdlib f env loc name args =
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
-     | TFloat | TOther _ ->
-         unsupported loc "%s on %s" name (ty_name c)
+     | TOther _ -> unsupported loc "%s on %s" name (ty_name c)
      | _ -> ());
-    let k = fresh f in
-    if is_word c then
-      emit f "%s = %s %s, %s" k (if is_min then "sle" else "sge") x y
-    else begin
-      let d = runtime_cmp x y in
-      emit f "%s = %s %s, 0" k (if is_min then "sle" else "sge") d
-    end;
+    let k =
+      if is_word c then begin
+        let k = fresh f in
+        emit f "%s = %s %s, %s" k (if is_min then "sle" else "sge") x y;
+        k
+      end else cmp_bool (if is_min then "sle" else "sge") (runtime_cmp 0 x y)
+    in
     let r = fresh f in
     let lt = fresh_label f "PICKA" in
     let le = fresh_label f "PICKB" in
@@ -1751,6 +1901,28 @@ and gen_stdlib f env loc name args =
   in
   let one k =
     match args with [ a ] -> k a | _ -> unsupported loc "%s with %d arguments" name (List.length args)
+  in
+  (* Float operands unbox, one SA float instruction works on the bit
+     patterns, and the result boxes again. The backend's fcmp family
+     is not used for OCaml comparisons: a probe showed fcmp_eq, lt and
+     le all answer 1 against NaN, so comparisons go through the
+     runtime, which knows the unordered case. *)
+  let fbinop op =
+    let _, x, y = two () in
+    let r = fresh f in
+    emit f "%s = %s %s, %s" r op (unbox_float f x) (unbox_float f y);
+    box_float f r
+  in
+  let fcall1 fn a =
+    let r = fresh f in
+    emit f "%s = call @%s(%s)" r fn (unbox_float f (gen f env a));
+    box_float f r
+  in
+  let fcall2 fn =
+    let _, x, y = two () in
+    let r = fresh f in
+    emit f "%s = call @%s(%s, %s)" r fn (unbox_float f x) (unbox_float f y);
+    box_float f r
   in
   match name with
   | "+" -> binop "add" true
@@ -1785,7 +1957,7 @@ and gen_stdlib f env loc name args =
       let a, x, y = two () in
       let c = classify a.exp_env a.exp_type in
       (match c with
-         | TFloat | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
+         | TOther _ -> unsupported loc "comparison on %s" (ty_name c)
        | _ -> ());
       if is_word c then begin
         let lt_ = fresh f in
@@ -1807,7 +1979,7 @@ and gen_stdlib f env loc name args =
         label f lj;
         tag_int f r
       end else
-        tag_int f (runtime_cmp x y)
+        tag_int f (runtime_cmp 1 x y)
   | "min" -> choose true
   | "max" -> choose false
   | "&&" -> short_circuit true
@@ -1963,6 +2135,82 @@ and gen_stdlib f env loc name args =
           let v = gen f env a in
           raise_builtin f "Invalid_argument" [ v ];
           unit_reg f)
+  | "+." -> fbinop "fadd"
+  | "-." -> fbinop "fsub"
+  | "*." -> fbinop "fmul"
+  | "/." -> fbinop "fdiv"
+  | "**" -> fcall2 "ocaml_pow"
+  | "atan2" -> fcall2 "sa_math_atan2"
+  | "hypot" -> fcall2 "sa_math_hypot"
+  | "copysign" -> fcall2 "ocaml_copysign"
+  | "mod_float" -> fcall2 "ocaml_fmod"
+  | "ldexp" ->
+      let _, x, y = two () in
+      let r = fresh f in
+      emit f "%s = call @ocaml_ldexp(%s, %s)" r (unbox_float f x) (untag f y);
+      box_float f r
+  | "~-." ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = fneg %s" r (unbox_float f (gen f env a));
+          box_float f r)
+  | "~+." -> one (gen f env)
+  | ("sqrt"|"exp"|"log"|"log10"|"expm1"|"log1p"|"cos"|"sin"|"tan"
+     |"acos"|"asin"|"atan"|"cosh"|"sinh"|"tanh"|"ceil"|"floor") ->
+      one (fcall1 ("sa_math_" ^ name))
+  | "abs_float" -> one (fcall1 "ocaml_fabs")
+  | "float_of_int" | "float" ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = sitofp %s" r (untag f (gen f env a));
+          box_float f r)
+  | "int_of_float" | "truncate" ->
+      (* cvttsd2si truncates and gives the indefinite word for NaN,
+         infinity and overflow; the 63-bit truncation after it is
+         exactly what turns those into stock's 0 and wraps 2^62,
+         probed against 4.14.1. *)
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = fptosi %s" r (unbox_float f (gen f env a));
+          tag_int f (trunc63 f r))
+  | "string_of_float" ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = call @ocaml_string_of_float_bits(%s)" r
+            (unbox_float f (gen f env a));
+          r)
+  | "print_float" ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = call @ocaml_string_of_float_bits(%s)" r
+            (unbox_float f (gen f env a));
+          emit f "call @ocaml_print_str(%s)" r;
+          unit_reg f)
+  | "classify_float" ->
+      one (fun a ->
+          let r = fresh f in
+          emit f "%s = call @ocaml_classify_float(%s)" r
+            (unbox_float f (gen f env a));
+          tag_int f r)
+  | "frexp" ->
+      one (fun a ->
+          let bits = unbox_float f (gen f env a) in
+          let m = fresh f in
+          emit f "%s = call @ocaml_frexp_mant(%s)" m bits;
+          let e = fresh f in
+          emit f "%s = call @ocaml_frexp_exp(%s)" e bits;
+          alloc_block f 0 [ box_float f m; tag_int f e ])
+  | "modf" ->
+      one (fun a ->
+          let bits = unbox_float f (gen f env a) in
+          let i = fresh f in
+          emit f "%s = call @ocaml_trunc(%s)" i bits;
+          let fr = fresh f in
+          emit f "%s = call @ocaml_modf_frac(%s, %s)" fr bits i;
+          alloc_block f 0 [ box_float f fr; box_float f i ])
+  | "float_of_string" ->
+      unsupported loc
+        "Stdlib.float_of_string (correctly rounded decimal parsing is          standard-library work; literals already go through the          official parser)"
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
 
 
@@ -2075,13 +2323,7 @@ and gen_stdlib_module f env loc m name args =
            let bad = call "ocaml_check_range" [ n; i; "1" ] in
            raise_if f (test_eq f bad 1L)
              (fun () -> raise_invalid f "index out of bounds");
-           let off = fresh f in
-           emit f "%s = mul %s, 8" off i;
-           let ptr = fresh f in
-           emit f "%s = add %s, %s" ptr a off;
-           let v = fresh f in
-           emit f "%s = load %s+0 as i64" v ptr;
-           v
+           call "ocaml_array_get_word" [ a; i ]
        | _ -> assert false)
   | ("Array", "set") ->
       arity 3;
@@ -2092,11 +2334,7 @@ and gen_stdlib_module f env loc m name args =
            let bad = call "ocaml_check_range" [ n; i; "1" ] in
            raise_if f (test_eq f bad 1L)
              (fun () -> raise_invalid f "index out of bounds");
-           let off = fresh f in
-           emit f "%s = mul %s, 8" off i;
-           let ptr = fresh f in
-           emit f "%s = add %s, %s" ptr a off;
-           emit f "store %s+0, %s as i64" ptr v;
+           emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
            unit_reg f
        | _ -> assert false)
   | ("Array", ("make" | "create")) ->
@@ -2145,11 +2383,7 @@ and gen_stdlib_module f env loc m name args =
            emit f "br %s -> %s, %s" more lbody lend;
            label f lbody;
            let v = apply_regs f fn [ tag_int f i ] in
-           let off = fresh f in
-           emit f "%s = mul %s, 8" off i;
-           let ptr = fresh f in
-           emit f "%s = add %s, %s" ptr a off;
-           emit f "store %s+0, %s as i64" ptr v;
+           emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
            let next = fresh f in
            emit f "%s = add %s, 1" next i;
            emit f "%s = add %s, 0" i next;
@@ -2204,9 +2438,218 @@ and gen_stdlib_module f env loc m name args =
              (call "ocaml_array_matrix" [ untag f sx; untag f sy; v; f.bounce ])
        | _ -> assert false)
   | ("Array", ("create_float" | "make_float")) ->
-      unsupported loc
-        "Stdlib.Array.%s (float arrays are tag 254 unboxed doubles; floats are not in this slice)"
-        name
+      arity 1;
+      (match regs () with
+       | [ n ] ->
+           checked "Float.Array.create" 0L
+             (call "ocaml_array_create_float" [ untag f n; f.bounce ])
+       | _ -> assert false)
+
+  (* Float and the sized ints. One shared lowering per family, keyed
+     by module, because Int32 differs from Int64 only in the 32-bit
+     truncation after each operation and Nativeint is the whole word
+     on this target. Division keeps stock's corners: zero raises
+     Division_by_zero, and min_int / -1 wraps back to min_int, which
+     needs a guard because the hardware would trap. Shifts mask the
+     count the way the hardware does, which is also what stock does,
+     probed with counts past the width. *)
+  | (("Float" | "Int32" | "Int64" | "Nativeint"), _) ->
+      let kind = match m with "Int32" -> 32 | "Int64" -> 64 | _ -> 65 in
+      let fin r = if kind = 32 then trunc32 f r else r in
+      let one k =
+        arity 1; match regs () with [ x ] -> k x | _ -> assert false
+      in
+      let two k =
+        arity 2; match regs () with [ x; y ] -> k x y | _ -> assert false
+      in
+      let f1 fn = one (fun x -> box_float f (call fn [ unbox_float f x ])) in
+      let sbits x = unbox_sized f x in
+      let sbin op =
+        two (fun x y ->
+            let r = fresh f in
+            emit f "%s = %s %s, %s" r op (sbits x) (sbits y);
+            box_sized f kind (fin r))
+      in
+      let divrem op unsigned =
+        two (fun x y ->
+            let x = sbits x and y = sbits y in
+            raise_if f (test_eq f y 0L)
+              (fun () -> raise_builtin f "Division_by_zero" []);
+            if unsigned then begin
+              let r = fresh f in
+              let x = if kind = 32 then begin
+                  let a = fresh f in
+                  emit f "%s = and %s, 4294967295" a x; a
+                end else x in
+              let y = if kind = 32 then begin
+                  let a = fresh f in
+                  emit f "%s = and %s, 4294967295" a y; a
+                end else y in
+              emit f "%s = %s %s, %s" r op x y;
+              box_sized f kind (fin r)
+            end else begin
+              let r = fresh f in
+              let minv = if kind = 32 then -2147483648L else Int64.min_int in
+              let a = test_eq f x minv in
+              let b = test_eq f y (-1L) in
+              let both = fresh f in
+              emit f "%s = and %s, %s" both a b;
+              let lw = fresh_label f "DIVWRAP" in
+              let lo = fresh_label f "DIVOK" in
+              let lj = fresh_label f "DIVJOIN" in
+              emit f "br %s -> %s, %s" both lw lo;
+              label f lw;
+              emit f "%s = %Ld" r (if op = "sdiv" then minv else 0L);
+              emit f "jmp %s" lj;
+              label f lo;
+              let q = fresh f in
+              emit f "%s = %s %s, %s" q op x y;
+              emit f "%s = add %s, 0" r (fin q);
+              label f lj;
+              box_sized f kind r
+            end)
+      in
+      let shift op =
+        two (fun x y ->
+            let x = sbits x in
+            let n = fresh f in
+            emit f "%s = and %s, %d" n (untag f y) (if kind = 32 then 31 else 63);
+            let x =
+              if op = "lshr" && kind = 32 then begin
+                let a = fresh f in
+                emit f "%s = and %s, 4294967295" a x; a
+              end else x
+            in
+            let r = fresh f in
+            emit f "%s = %s %s, %s" r op x n;
+            box_sized f kind (fin r))
+      in
+      if m = "Float" then
+        (match name with
+         | "add" -> two (fun x y -> let r = fresh f in
+               emit f "%s = fadd %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+         | "sub" -> two (fun x y -> let r = fresh f in
+               emit f "%s = fsub %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+         | "mul" -> two (fun x y -> let r = fresh f in
+               emit f "%s = fmul %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+         | "div" -> two (fun x y -> let r = fresh f in
+               emit f "%s = fdiv %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+         | "neg" -> one (fun x -> let r = fresh f in
+               emit f "%s = fneg %s" r (unbox_float f x); box_float f r)
+         | "abs" -> f1 "ocaml_fabs"
+         | "trunc" -> f1 "ocaml_trunc"
+         | "round" -> f1 "ocaml_round"
+         | "succ" -> f1 "ocaml_fsucc"
+         | "pred" -> f1 "ocaml_fpred"
+         | ("sqrt"|"exp"|"log"|"log10"|"expm1"|"log1p"|"cos"|"sin"|"tan"
+            |"acos"|"asin"|"atan"|"cosh"|"sinh"|"tanh"|"ceil"|"floor") ->
+             f1 ("sa_math_" ^ name)
+         | "log2" -> f1 "sa_math_log2"
+         | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ unbox_float f x; unbox_float f y ]))
+         | "fmod" -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
+         | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ unbox_float f x; unbox_float f y ]))
+         | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ unbox_float f x; unbox_float f y ]))
+         | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ unbox_float f x; unbox_float f y ]))
+         | "ldexp" -> two (fun x y -> box_float f (call "ocaml_ldexp" [ unbox_float f x; untag f y ]))
+         | "of_int" -> one (fun x -> let r = fresh f in
+               emit f "%s = sitofp %s" r (untag f x); box_float f r)
+         | "to_int" -> one (fun x -> let r = fresh f in
+               emit f "%s = fptosi %s" r (unbox_float f x); tag_int f (trunc63 f r))
+         | "to_string" -> one (fun x -> call "ocaml_string_of_float_bits" [ unbox_float f x ])
+         | "classify" -> one (fun x -> tag_int f (call "ocaml_classify_float" [ unbox_float f x ]))
+         | ("is_nan"|"is_infinite"|"is_finite"|"is_integer"|"sign_bit") ->
+             one (fun x ->
+                 bool_reg f
+                   (call "ocaml_float_pred"
+                      [ unbox_float f x;
+                        string_of_int
+                          (match name with
+                           | "is_nan" -> 0 | "is_infinite" -> 1
+                           | "is_finite" -> 2 | "is_integer" -> 3 | _ -> 4) ]))
+         | "compare" -> two (fun x y ->
+               tag_int f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "1" ]))
+         | "equal" -> two (fun x y ->
+               bool_reg f (test_eq f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "0" ]) 0L))
+         | ("min"|"max"|"min_num"|"max_num") ->
+             two (fun x y ->
+                 let code = match name with
+                   | "min" -> 0 | "max" -> 1 | "min_num" -> 2 | _ -> 3 in
+                 box_float f (call "ocaml_float_minmax"
+                                [ unbox_float f x; unbox_float f y; string_of_int code ]))
+         | "frexp" -> one (fun x ->
+               let b = unbox_float f x in
+               alloc_block f 0 [ box_float f (call "ocaml_frexp_mant" [ b ]);
+                                 tag_int f (call "ocaml_frexp_exp" [ b ]) ])
+         | "modf" -> one (fun x ->
+               let b = unbox_float f x in
+               let i = call "ocaml_trunc" [ b ] in
+               alloc_block f 0 [ box_float f (call "ocaml_modf_frac" [ b; i ]);
+                                 box_float f i ])
+         | "to_bits" -> one (fun x -> box_sized f 64 (unbox_float f x))
+         | "of_bits" -> one (fun x -> box_float f (unbox_sized f x))
+         | "of_string" | "of_string_opt" ->
+             unsupported loc
+               "Stdlib.Float.%s (correctly rounded decimal parsing is standard-library work)"
+               name
+         | _ ->
+             unsupported loc
+               "Stdlib.Float.%s (the standard library comes after basic syntax; \
+                the float primitives in this slice are arithmetic, math, \
+                conversions, compare and classification)"
+               name)
+      else
+        (match name with
+         | "add" -> sbin "add"
+         | "sub" -> sbin "sub"
+         | "mul" -> sbin "mul"
+         | "logand" -> sbin "and"
+         | "logor" -> sbin "or"
+         | "logxor" -> sbin "xor"
+         | "div" -> divrem "sdiv" false
+         | "rem" -> divrem "srem" false
+         | "unsigned_div" -> divrem "udiv" true
+         | "unsigned_rem" -> divrem "urem" true
+         | "shift_left" -> shift "shl"
+         | "shift_right" -> shift "ashr"
+         | "shift_right_logical" -> shift "lshr"
+         | "lognot" -> one (fun x -> let r = fresh f in
+               emit f "%s = not %s" r (sbits x); box_sized f kind (fin r))
+         | "neg" -> one (fun x -> let r = fresh f in
+               emit f "%s = sub 0, %s" r (sbits x); box_sized f kind (fin r))
+         | "succ" -> one (fun x -> let r = fresh f in
+               emit f "%s = add %s, 1" r (sbits x); box_sized f kind (fin r))
+         | "pred" -> one (fun x -> let r = fresh f in
+               emit f "%s = sub %s, 1" r (sbits x); box_sized f kind (fin r))
+         | "abs" -> one (fun x -> box_sized f kind (fin (call "ocaml_i64_abs" [ sbits x ])))
+         | "of_int" -> one (fun x -> box_sized f kind (fin (untag f x)))
+         | "to_int" -> one (fun x -> tag_int f (trunc63 f (sbits x)))
+         | "of_float" -> one (fun x ->
+               box_sized f kind (call "ocaml_sized_of_float" [ unbox_float f x; string_of_int kind ]))
+         | "to_float" -> one (fun x -> let r = fresh f in
+               emit f "%s = sitofp %s" r (sbits x); box_float f r)
+         | "to_string" -> one (fun x -> call "ocaml_i64_to_string" [ sbits x ])
+         | "to_int32" -> one (fun x -> box_sized f 32 (trunc32 f (sbits x)))
+         | "to_int64" -> one (fun x -> box_sized f 64 (sbits x))
+         | "to_nativeint" -> one (fun x -> box_sized f 65 (sbits x))
+         | "of_int32" -> one (fun x -> box_sized f kind (sbits x))
+         | "of_int64" | "of_nativeint" -> one (fun x -> box_sized f kind (fin (sbits x)))
+         | "bits_of_float" -> one (fun x -> box_sized f kind (unbox_float f x))
+         | "float_of_bits" -> one (fun x -> box_float f (sbits x))
+         | "compare" -> two (fun x y -> tag_int f (call "ocaml_i64_compare" [ sbits x; sbits y ]))
+         | "unsigned_compare" -> two (fun x y ->
+               tag_int f (call "ocaml_sized_ucompare" [ sbits x; sbits y; string_of_int kind ]))
+         | "equal" -> two (fun x y ->
+               let r = fresh f in
+               emit f "%s = eq %s, %s" r (sbits x) (sbits y); bool_reg f r)
+         | ("min"|"max") -> two (fun x y ->
+               box_sized f kind (call "ocaml_i64_minmax"
+                                   [ sbits x; sbits y; if name = "min" then "0" else "1" ]))
+         | _ ->
+             unsupported loc
+               "Stdlib.%s.%s (the standard library comes after basic syntax; \
+                sized-int primitives in this slice are arithmetic, shifts, \
+                conversions and compare)"
+               m name)
   | ("Array", _) ->
       unsupported loc
         "Stdlib.Array.%s (the standard library comes after basic syntax; \
@@ -2387,6 +2830,26 @@ let classify structure =
 let runtime = {|
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
 @extern sa_io_write_all(handle: u64, &msg: ptr, len: u64) -> i32
+@extern sa_math_sqrt(x: f64) -> f64
+@extern sa_math_exp(x: f64) -> f64
+@extern sa_math_log(x: f64) -> f64
+@extern sa_math_log10(x: f64) -> f64
+@extern sa_math_log2(x: f64) -> f64
+@extern sa_math_expm1(x: f64) -> f64
+@extern sa_math_log1p(x: f64) -> f64
+@extern sa_math_cos(x: f64) -> f64
+@extern sa_math_sin(x: f64) -> f64
+@extern sa_math_tan(x: f64) -> f64
+@extern sa_math_acos(x: f64) -> f64
+@extern sa_math_asin(x: f64) -> f64
+@extern sa_math_atan(x: f64) -> f64
+@extern sa_math_cosh(x: f64) -> f64
+@extern sa_math_sinh(x: f64) -> f64
+@extern sa_math_tanh(x: f64) -> f64
+@extern sa_math_ceil(x: f64) -> f64
+@extern sa_math_floor(x: f64) -> f64
+@extern sa_math_atan2(x: f64, y: f64) -> f64
+@extern sa_math_hypot(x: f64, y: f64) -> f64
 @const OCAML_MINUS = utf8:"-"
 @const OCAML_FATAL = utf8:"Fatal error: exception "
 @const OCAML_LPAREN = utf8:"("
@@ -2767,7 +3230,19 @@ L_EMPTY:
     e = load bounce+160 as i64
     return e
 L_OK:
-    a = call @ocaml_alloc(n, 0)
+    tag = 0
+    w = add v, 0
+    imm = and v, 1
+    br imm -> L_ALLOC, L_CHK
+L_CHK:
+    t = call @ocaml_block_tag(v)
+    isf = eq t, 253
+    br isf -> L_FLOAT, L_ALLOC
+L_FLOAT:
+    tag = 254
+    w = load v+0 as i64
+L_ALLOC:
+    a = call @ocaml_alloc(n, tag)
     i = 0
 L_C:
     more = slt i, n
@@ -2775,7 +3250,7 @@ L_C:
 L_B:
     off = mul i, 8
     p = add a, off
-    store p+0, v as i64
+    store p+0, w as i64
     i = add i, 1
     jmp L_C
 L_E:
@@ -2828,7 +3303,8 @@ L_EMPTY:
     e = load bounce+160 as i64
     return e
 L_OK:
-    r = call @ocaml_alloc(n, 0)
+    t = call @ocaml_block_tag(a)
+    r = call @ocaml_alloc(n, t)
     call @ocaml_array_copy_words(r, 0, a, off, n)
     return r
 
@@ -2851,6 +3327,13 @@ L_ENTRY:
 L_BAD:
     return 1
 L_OK:
+    w = add v, 0
+    t = call @ocaml_block_tag(a)
+    isf = eq t, 254
+    br isf -> L_UNBOX, L_GO
+L_UNBOX:
+    w = load v+0 as i64
+L_GO:
     i = 0
 L_C:
     more = slt i, n
@@ -2859,7 +3342,7 @@ L_B:
     t = add off, i
     bo = mul t, 8
     p = add a, bo
-    store p+0, v as i64
+    store p+0, w as i64
     i = add i, 1
     jmp L_C
 L_E:
@@ -2894,7 +3377,13 @@ L_EMPTY:
     e = load bounce+160 as i64
     return e
 L_OK:
-    r = call @ocaml_alloc(n, 0)
+    t = call @ocaml_block_tag(a)
+    za = eq la, 0
+    br za -> L_TB, L_ALLOC
+L_TB:
+    t = call @ocaml_block_tag(b)
+L_ALLOC:
+    r = call @ocaml_alloc(n, t)
     call @ocaml_array_copy_words(r, 0, a, 0, la)
     call @ocaml_array_copy_words(r, la, b, 0, lb)
     return r
@@ -2905,6 +3394,7 @@ L_OK:
 @ocaml_array_concat(l0: i64, bounce: i64) -> i64:
 L_ENTRY:
     total = 0
+    tag = 0
     l = add l0, 0
 L_COUNT:
     imm = and l, 1
@@ -2912,6 +3402,11 @@ L_COUNT:
 L_ONE:
     a = load l+0 as i64
     n = call @ocaml_array_len(a)
+    nz = sgt n, 0
+    br nz -> L_TAG, L_ADD
+L_TAG:
+    tag = call @ocaml_block_tag(a)
+L_ADD:
     total = add total, n
     l = load l+8 as i64
     jmp L_COUNT
@@ -2922,7 +3417,7 @@ L_EMPTY:
     e = load bounce+160 as i64
     return e
 L_OK:
-    r = call @ocaml_alloc(total, 0)
+    r = call @ocaml_alloc(total, tag)
     pos = 0
     l = add l0, 0
 L_COPY:
@@ -3116,7 +3611,7 @@ L_RET:
 // Otherwise identical words are equal,
 // an immediate sorts before any block, blocks order by tag, then by
 // fields left to right, then by size. Returns a raw -1/0/1.
-@ocaml_compare(a: i64, b: i64) -> i64:
+@ocaml_compare(a: i64, b: i64, total: i64) -> i64:
 L_ENTRY:
     aimm = and a, 1
     br aimm -> L_SAMECHK, L_ACHK
@@ -3137,7 +3632,12 @@ L_FUNC:
     return 2
 L_SAMECHK:
     same = eq a, b
-    br same -> L_EQ, L_NE
+    br same -> L_SAME, L_NE
+L_SAME:
+    br total -> L_EQ, L_SAME2
+L_SAME2:
+    ai0 = and a, 1
+    br ai0 -> L_EQ, L_NE
 L_EQ:
     return 0
 L_NE:
@@ -3164,9 +3664,33 @@ L_BLKS:
     br teq -> L_SAMETAG, L_TAG
 L_SAMETAG:
     isstr = eq ta, 252
-    br isstr -> L_STRCMP, L_SIZE
+    br isstr -> L_STRCMP, L_CHKF
 L_STRCMP:
     r = call @ocaml_str_compare(a, b)
+    return r
+L_CHKF:
+    isf = eq ta, 253
+    br isf -> L_FCMP, L_CHKS
+L_FCMP:
+    fa = load a+0 as i64
+    fb = load b+0 as i64
+    r = call @ocaml_float_compare(fa, fb, total)
+    return r
+L_CHKS:
+    iss = eq ta, 255
+    br iss -> L_SCMP, L_SIZE
+L_SCMP:
+    ka = load a+0 as i64
+    kb = load b+0 as i64
+    keq = eq ka, kb
+    br keq -> L_SDATA, L_SKD
+L_SKD:
+    r = call @ocaml_i64_compare(ka, kb)
+    return r
+L_SDATA:
+    da = load a+8 as i64
+    db = load b+8 as i64
+    r = call @ocaml_i64_compare(da, db)
     return r
 L_TAG:
     lt = slt ta, tb
@@ -3192,7 +3716,14 @@ L_BODY:
     pb = add b, off
     fa = load pa+0 as i64
     fb = load pb+0 as i64
-    r = call @ocaml_compare(fa, fb)
+    isfa = eq ta, 254
+    br isfa -> L_FELEM, L_ELEM
+L_FELEM:
+    r = call @ocaml_float_compare(fa, fb, total)
+    jmp L_GOT
+L_ELEM:
+    r = call @ocaml_compare(fa, fb, total)
+L_GOT:
     nz = ne r, 0
     br nz -> L_RET, L_NEXT
 L_RET:
@@ -3206,6 +3737,1151 @@ L_TAIL:
 L_GE:
     gt = sgt sa, sb
     br gt -> L_GT, L_EQ
+// Floats. The bit pattern is the value everywhere in here, because
+// SA's float instructions take f64 bits in i64 slots and the backend
+// moves them through XMM registers, which a hand-written probe
+// verified instruction by instruction. The probe also showed why
+// the backend's fcmp family cannot answer OCaml comparisons on its
+// own: fcmp_eq, fcmp_lt and fcmp_le all answer 1 against NaN, since
+// ucomisd sets the unordered flags and a plain setcc reads them as
+// equal. fcmp_gt does answer 0, so the compare below tests NaN from
+// the bits first and then asks fcmp_gt in both directions.
+//
+// A relational compare returns 3 for unordered, because stock says
+// every ordering against NaN is false while <> is true. compare
+// passes total=1 instead, and NaN sorts before everything, even
+// neg_infinity, probed.
+@ocaml_float_is_nan(x: i64) -> i64:
+L_ENTRY:
+    sh = lshr x, 52
+    e = and sh, 2047
+    ismax = eq e, 2047
+    br ismax -> L_CHK, L_NO
+L_CHK:
+    m = and x, 4503599627370495
+    nz = ne m, 0
+    return nz
+L_NO:
+    return 0
+
+@ocaml_float_compare(x: i64, y: i64, total: i64) -> i64:
+L_ENTRY:
+    xn = call @ocaml_float_is_nan(x)
+    yn = call @ocaml_float_is_nan(y)
+    either = or xn, yn
+    br either -> L_NAN, L_ORD
+L_NAN:
+    br total -> L_TOTAL, L_UNORD
+L_UNORD:
+    return 3
+L_TOTAL:
+    br xn -> L_XN, L_YN
+L_XN:
+    br yn -> L_EQ, L_LT
+L_YN:
+    return 1
+L_ORD:
+    gt = fcmp_gt x, y
+    br gt -> L_GT, L_1
+L_1:
+    lt = fcmp_gt y, x
+    br lt -> L_LT, L_EQ
+L_LT:
+    return -1
+L_GT:
+    return 1
+L_EQ:
+    return 0
+
+@ocaml_fabs(x: i64) -> i64:
+L_ENTRY:
+    r = and x, 9223372036854775807
+    return r
+
+@ocaml_copysign(x: i64, y: i64) -> i64:
+L_ENTRY:
+    a = and x, 9223372036854775807
+    b = and y, -9223372036854775808
+    r = or a, b
+    return r
+
+@ocaml_classify_float(x: i64) -> i64:
+L_ENTRY:
+    sh = lshr x, 52
+    e = and sh, 2047
+    m = and x, 4503599627370495
+    ismax = eq e, 2047
+    br ismax -> L_MAX, L_1
+L_MAX:
+    nz = ne m, 0
+    br nz -> L_NAN, L_INF
+L_NAN:
+    return 4
+L_INF:
+    return 3
+L_1:
+    zero_e = eq e, 0
+    br zero_e -> L_SMALL, L_NORMAL
+L_SMALL:
+    nz2 = ne m, 0
+    br nz2 -> L_SUB, L_ZERO
+L_SUB:
+    return 1
+L_ZERO:
+    return 2
+L_NORMAL:
+    return 0
+
+// 0 is_nan, 1 is_infinite, 2 is_finite, 3 is_integer, 4 sign_bit
+@ocaml_float_pred(x: i64, which: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    w0 = eq which, 0
+    br w0 -> L_NAN, L_1
+L_NAN:
+    r = eq c, 4
+    return r
+L_1:
+    w1 = eq which, 1
+    br w1 -> L_INF, L_2
+L_INF:
+    r = eq c, 3
+    return r
+L_2:
+    w2 = eq which, 2
+    br w2 -> L_FIN, L_3
+L_FIN:
+    r = slt c, 3
+    return r
+L_3:
+    w3 = eq which, 3
+    br w3 -> L_INT, L_SIGN
+L_INT:
+    fin = slt c, 3
+    br fin -> L_INT2, L_NO
+L_INT2:
+    t = call @ocaml_trunc(x)
+    k = call @ocaml_float_compare(x, t, 0)
+    r = eq k, 0
+    return r
+L_NO:
+    return 0
+L_SIGN:
+    r = slt x, 0
+    return r
+
+@ocaml_trunc(x: i64) -> i64:
+L_ENTRY:
+    sh = lshr x, 52
+    e0 = and sh, 2047
+    e = sub e0, 1023
+    neg = slt e, 0
+    br neg -> L_ZERO, L_1
+L_ZERO:
+    r = and x, -9223372036854775808
+    return r
+L_1:
+    big = sge e, 52
+    br big -> L_SAME, L_MASK
+L_SAME:
+    return x
+L_MASK:
+    n = sub 52, e
+    one = shl 1, n
+    low = sub one, 1
+    inv = not low
+    r = and x, inv
+    return r
+
+// Round half away from zero, which is Float.round, probed. The
+// fraction comes from an exact subtraction: past 2^52 the trunc is
+// the value itself, and below that the difference fits.
+@ocaml_round(x: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    fin = slt c, 3
+    br fin -> L_GO, L_SAME
+L_SAME:
+    return x
+L_GO:
+    a = call @ocaml_fabs(x)
+    t = call @ocaml_trunc(a)
+    d = fsub a, t
+    half = 4602678819172646912
+    k = call @ocaml_float_compare(d, half, 0)
+    up = sge k, 0
+    br up -> L_UP, L_DOWN
+L_UP:
+    one = 4607182418800017408
+    r = fadd t, one
+    jmp L_SIGN
+L_DOWN:
+    r = add t, 0
+L_SIGN:
+    s = call @ocaml_copysign(r, x)
+    return s
+
+@ocaml_fsucc(x: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    isnan = eq c, 4
+    br isnan -> L_SAME, L_1
+L_1:
+    isinf = eq c, 3
+    br isinf -> L_INF, L_2
+L_INF:
+    pos = sgt x, 0
+    br pos -> L_SAME, L_STEP
+L_2:
+    iszero = eq c, 2
+    br iszero -> L_TINY, L_STEP
+L_TINY:
+    return 1
+L_STEP:
+    pos2 = sgt x, 0
+    br pos2 -> L_ADD, L_SUB
+L_ADD:
+    r = add x, 1
+    return r
+L_SUB:
+    r = sub x, 1
+    return r
+L_SAME:
+    return x
+
+@ocaml_fpred(x: i64) -> i64:
+L_ENTRY:
+    n = fneg x
+    s = call @ocaml_fsucc(n)
+    r = fneg s
+    return r
+
+// 0 min, 1 max, 2 min_num, 3 max_num. Float.min and max propagate
+// NaN, the _num pair returns the number, and -0. counts as smaller
+// than 0. for all four, probed.
+@ocaml_float_minmax(x: i64, y: i64, which: i64) -> i64:
+L_ENTRY:
+    xn = call @ocaml_float_is_nan(x)
+    yn = call @ocaml_float_is_nan(y)
+    either = or xn, yn
+    br either -> L_NAN, L_ORD
+L_NAN:
+    num = sge which, 2
+    br num -> L_NUM, L_PROP
+L_PROP:
+    return 9221120237041090560
+L_NUM:
+    br xn -> L_Y, L_X
+L_ORD:
+    k = call @ocaml_float_compare(x, y, 0)
+    eqv = eq k, 0
+    br eqv -> L_ZEROS, L_CMP
+L_ZEROS:
+    same = eq x, y
+    br same -> L_X, L_DIFFZERO
+L_DIFFZERO:
+    wantmin = and which, 1
+    br wantmin -> L_POSZERO, L_NEGZERO
+L_NEGZERO:
+    return -9223372036854775808
+L_POSZERO:
+    return 0
+L_CMP:
+    wantmax = and which, 1
+    lt = slt k, 0
+    br wantmax -> L_MAX, L_MIN
+L_MIN:
+    br lt -> L_X, L_Y
+L_MAX:
+    br lt -> L_Y, L_X
+L_X:
+    return x
+L_Y:
+    return y
+
+@ocaml_ldexp(x0: i64, n0: i64) -> i64:
+L_ENTRY:
+    x = add x0, 0
+    n = add n0, 0
+L_LOOP:
+    pos = sgt n, 0
+    br pos -> L_UP, L_CHKDN
+L_UP:
+    step = 500
+    small = slt n, 500
+    br small -> L_UPS, L_UPGO
+L_UPS:
+    step = add n, 0
+L_UPGO:
+    e = add step, 1023
+    fac = shl e, 52
+    x = fmul x, fac
+    n = sub n, step
+    jmp L_LOOP
+L_CHKDN:
+    neg = slt n, 0
+    br neg -> L_DN, L_DONE
+L_DN:
+    step = -500
+    small = sgt n, -500
+    br small -> L_DNS, L_DNGO
+L_DNS:
+    step = add n, 0
+L_DNGO:
+    e = add step, 1023
+    fac = shl e, 52
+    x = fmul x, fac
+    n = sub n, step
+    jmp L_LOOP
+L_DONE:
+    return x
+
+// frexp splits at the bits. A subnormal scales up by 2^64 first so
+// it has an exponent field to read, and the exponent pays that back.
+@ocaml_frexp_exp(x: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    normal = eq c, 0
+    br normal -> L_N, L_1
+L_N:
+    sh = lshr x, 52
+    e = and sh, 2047
+    r = sub e, 1022
+    return r
+L_1:
+    sub_ = eq c, 1
+    br sub_ -> L_SUB, L_ZERO
+L_SUB:
+    y = call @ocaml_ldexp(x, 64)
+    sh = lshr y, 52
+    e = and sh, 2047
+    t = sub e, 1022
+    r = sub t, 64
+    return r
+L_ZERO:
+    return 0
+
+@ocaml_frexp_mant(x: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    normal = eq c, 0
+    br normal -> L_N, L_1
+L_1:
+    sub_ = eq c, 1
+    br sub_ -> L_SUB, L_SAME
+L_SUB:
+    y = call @ocaml_ldexp(x, 64)
+    r = call @ocaml_frexp_mant(y)
+    return r
+L_SAME:
+    return x
+L_N:
+    a = and x, -4503599627370496
+    b = and x, 4503599627370495
+    sign = and x, -9223372036854775808
+    t = or sign, b
+    r = or t, 4602678819172646912
+    return r
+
+@ocaml_modf_frac(x: i64, i: i64) -> i64:
+L_ENTRY:
+    c = call @ocaml_classify_float(x)
+    fin = slt c, 3
+    br fin -> L_GO, L_NAN
+L_NAN:
+    isnan = eq c, 4
+    br isnan -> L_SAME, L_NEGNAN
+L_SAME:
+    return x
+L_NEGNAN:
+    r = and x, -9223372036854775808
+    return r
+L_GO:
+    d = fsub x, i
+    r = call @ocaml_copysign(d, x)
+    return r
+
+// fmod by scaled subtraction. Each step subtracts the divisor scaled
+// by a power of two to just under the remainder, so every subtraction
+// is exact and a huge ratio like 1e30 mod 3 still lands exactly,
+// where trunc(x/y)*y would round twice.
+@ocaml_fmod(x: i64, y: i64) -> i64:
+L_ENTRY:
+    cx = call @ocaml_classify_float(x)
+    cy = call @ocaml_classify_float(y)
+    xn = eq cx, 4
+    br xn -> L_X, L_1
+L_1:
+    yn = eq cy, 4
+    br yn -> L_NEGNAN, L_2
+L_2:
+    yz = eq cy, 2
+    br yz -> L_NEGNAN, L_3
+L_3:
+    xi = eq cx, 3
+    br xi -> L_NEGNAN, L_4
+L_4:
+    yi = eq cy, 3
+    br yi -> L_X, L_5
+L_5:
+    xz = eq cx, 2
+    br xz -> L_X, L_GO
+L_X:
+    return x
+L_NEGNAN:
+    return -2251799813685248
+L_GO:
+    r = call @ocaml_fabs(x)
+    d = call @ocaml_fabs(y)
+L_LOOP:
+    k = call @ocaml_float_compare(r, d, 0)
+    lt = slt k, 0
+    br lt -> L_DONE, L_STEP
+L_STEP:
+    er = call @ocaml_frexp_exp(r)
+    ed = call @ocaml_frexp_exp(d)
+    n = sub er, ed
+    t = call @ocaml_ldexp(d, n)
+    k2 = call @ocaml_float_compare(t, r, 0)
+    gt = sgt k2, 0
+    br gt -> L_HALF, L_SUB
+L_HALF:
+    n1 = sub n, 1
+    t = call @ocaml_ldexp(d, n1)
+L_SUB:
+    r = fsub r, t
+    jmp L_LOOP
+L_DONE:
+    s = call @ocaml_copysign(r, x)
+    return s
+
+// The backend's sa_math_pow feeds f2xm1 a value outside its range
+// and answers 1.48 for 2.25 ** 1.5, probed, so pow lives here.
+// Integer exponents square and multiply, everything else goes
+// through exp and log, and the special cases follow what stock
+// 4.14.1 does, probed: 0 ** 0 is 1, a negative base with a
+// fractional exponent is -nan, an odd integer keeps the sign.
+@ocaml_pow_int(x: i64, n0: i64) -> i64:
+L_ENTRY:
+    n = add n0, 0
+    neg = slt n, 0
+    br neg -> L_NEG, L_GO
+L_NEG:
+    n = sub 0, n
+L_GO:
+    r = 4607182418800017408
+    b = add x, 0
+L_LOOP:
+    more = sgt n, 0
+    br more -> L_STEP, L_DONE
+L_STEP:
+    odd = and n, 1
+    br odd -> L_MUL, L_SQ
+L_MUL:
+    r = fmul r, b
+L_SQ:
+    b = fmul b, b
+    n = ashr n, 1
+    jmp L_LOOP
+L_DONE:
+    br neg -> L_INV, L_RET
+L_INV:
+    one = 4607182418800017408
+    r = fdiv one, r
+L_RET:
+    return r
+
+@ocaml_pow(x: i64, y: i64) -> i64:
+L_ENTRY:
+    xn0 = call @ocaml_float_is_nan(x)
+    br xn0 -> L_X, L_0
+L_0:
+    yn0 = call @ocaml_float_is_nan(y)
+    br yn0 -> L_Y, L_00
+L_Y:
+    return y
+L_00:
+    cy = call @ocaml_classify_float(y)
+    yz = eq cy, 2
+    br yz -> L_ONE, L_1
+L_ONE:
+    return 4607182418800017408
+L_1:
+    isone = eq x, 4607182418800017408
+    br isone -> L_ONE, L_2
+L_2:
+    cx = call @ocaml_classify_float(x)
+    xn = eq cx, 4
+    br xn -> L_X, L_3
+L_3:
+    yn = eq cy, 4
+    br yn -> L_NEGNAN, L_4
+L_X:
+    return x
+L_NEGNAN:
+    return -2251799813685248
+L_4:
+    yint = call @ocaml_float_pred(y, 3)
+    negbase = slt x, 0
+    xz = eq cx, 2
+    br xz -> L_ZERO, L_5
+L_ZERO:
+    pos = sgt y, 0
+    br yint -> L_ZEROINT, L_ZEROGEN
+L_ZEROGEN:
+    br pos -> L_POSZERO, L_POSINF
+L_POSZERO:
+    return 0
+L_POSINF:
+    return 9218868437227405312
+L_ZEROINT:
+    t = call @ocaml_trunc(y)
+    half = call @ocaml_ldexp(t, -1)
+    h = call @ocaml_float_pred(half, 3)
+    odd = eq h, 0
+    br pos -> L_ZP, L_ZN
+L_ZP:
+    br odd -> L_X, L_POSZERO
+L_ZN:
+    br odd -> L_ZNODD, L_POSINF
+L_ZNODD:
+    s = call @ocaml_copysign(9218868437227405312, x)
+    return s
+L_5:
+    br negbase -> L_NEGBASE, L_POSBASE
+L_NEGBASE:
+    br yint -> L_INT, L_NEGNAN
+L_POSBASE:
+    br yint -> L_INTCHK, L_GEN
+L_INTCHK:
+    a = call @ocaml_fabs(y)
+    k = call @ocaml_float_compare(a, 4666723172467343360, 0)
+    small = sle k, 0
+    br small -> L_INT, L_GEN
+L_INT:
+    a2 = call @ocaml_fabs(y)
+    k2 = call @ocaml_float_compare(a2, 4666723172467343360, 0)
+    small2 = sle k2, 0
+    br small2 -> L_DOSQ, L_GENNEG
+L_DOSQ:
+    n = fptosi y
+    r = call @ocaml_pow_int(x, n)
+    return r
+L_GENNEG:
+    ax = call @ocaml_fabs(x)
+    lg = call @sa_math_log(ax)
+    p = fmul y, lg
+    r = call @sa_math_exp(p)
+    half = call @ocaml_ldexp(y, -1)
+    h = call @ocaml_float_pred(half, 3)
+    odd = eq h, 0
+    br odd -> L_FLIP, L_RET
+L_FLIP:
+    r = fneg r
+L_RET:
+    return r
+L_GEN:
+    lg = call @sa_math_log(x)
+    p = fmul y, lg
+    r = call @sa_math_exp(p)
+    return r
+
+@ocaml_sized_of_float(x: i64, kind: i64) -> i64:
+L_ENTRY:
+    r = fptosi x
+    is32 = eq kind, 32
+    br is32 -> L_32, L_RET
+L_32:
+    lo = slt r, -2147483648
+    br lo -> L_MIN, L_1
+L_1:
+    hi = sgt r, 2147483647
+    br hi -> L_MIN, L_RET
+L_MIN:
+    return -2147483648
+L_RET:
+    return r
+
+@ocaml_i64_abs(x: i64) -> i64:
+L_ENTRY:
+    neg = slt x, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    r = sub 0, x
+    return r
+L_POS:
+    return x
+
+@ocaml_i64_compare(x: i64, y: i64) -> i64:
+L_ENTRY:
+    lt = slt x, y
+    br lt -> L_LT, L_1
+L_1:
+    gt = sgt x, y
+    br gt -> L_GT, L_EQ
+L_LT:
+    return -1
+L_GT:
+    return 1
+L_EQ:
+    return 0
+
+@ocaml_sized_ucompare(x0: i64, y0: i64, kind: i64) -> i64:
+L_ENTRY:
+    x = add x0, 0
+    y = add y0, 0
+    is32 = eq kind, 32
+    br is32 -> L_32, L_GO
+L_32:
+    x = and x, 4294967295
+    y = and y, 4294967295
+L_GO:
+    lt = ult x, y
+    br lt -> L_LT, L_1
+L_1:
+    gt = ult y, x
+    br gt -> L_GT, L_EQ
+L_LT:
+    return -1
+L_GT:
+    return 1
+L_EQ:
+    return 0
+
+@ocaml_i64_minmax(x: i64, y: i64, wantmax: i64) -> i64:
+L_ENTRY:
+    lt = slt x, y
+    br wantmax -> L_MAX, L_MIN
+L_MIN:
+    br lt -> L_X, L_Y
+L_MAX:
+    br lt -> L_Y, L_X
+L_X:
+    return x
+L_Y:
+    return y
+
+// Sized-int to_string. The magnitude works unsigned, because
+// Int64.min_int has no positive twin to negate into.
+@ocaml_i64_to_string(n: i64) -> i64:
+L_ENTRY:
+    buf = stack_alloc 32
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    m = sub 0, n
+    jmp L_GO
+L_POS:
+    m = add n, 0
+L_GO:
+    i = 32
+L_LOOP:
+    i = sub i, 1
+    q = udiv m, 10
+    r = urem m, 10
+    c = add r, 48
+    p = add buf, i
+    store p+0, c as u8
+    m = add q, 0
+    more = ne m, 0
+    br more -> L_LOOP, L_SIGN
+L_SIGN:
+    br neg -> L_MINUS, L_COPY
+L_MINUS:
+    i = sub i, 1
+    p = add buf, i
+    store p+0, 45 as u8
+L_COPY:
+    len = sub 32, i
+    s = call @ocaml_bytes_alloc(len)
+    j = 0
+L_C:
+    more = slt j, len
+    br more -> L_B, L_E
+L_B:
+    t = add i, j
+    sp = add buf, t
+    v = load sp+0 as u8
+    dp = add s, j
+    store dp+0, v as u8
+    j = add j, 1
+    jmp L_C
+L_E:
+    !buf
+    return s
+
+// Float arrays. The tag decision lives here and not in the type,
+// because stock makes [|x|] a float array when a type variable turns
+// out to hold a float, and a polymorphic get has to box a tag-254
+// element either way. All of that was probed before this section
+// chose the runtime as the place that knows.
+@ocaml_block_tag(a: i64) -> i64:
+L_ENTRY:
+    h = load a-8 as i64
+    t = and h, 255
+    return t
+
+@ocaml_array_get_word(a: i64, i: i64) -> i64:
+L_ENTRY:
+    off = mul i, 8
+    p = add a, off
+    v = load p+0 as i64
+    t = call @ocaml_block_tag(a)
+    isf = eq t, 254
+    br isf -> L_BOX, L_PLAIN
+L_BOX:
+    b = call @ocaml_alloc(1, 253)
+    store b+0, v as i64
+    return b
+L_PLAIN:
+    return v
+
+@ocaml_array_set_word(a: i64, i: i64, v0: i64) -> void:
+L_ENTRY:
+    v = add v0, 0
+    t = call @ocaml_block_tag(a)
+    isf = eq t, 254
+    br isf -> L_UNBOX, L_GO
+L_UNBOX:
+    v = load v0+0 as i64
+L_GO:
+    off = mul i, 8
+    p = add a, off
+    store p+0, v as i64
+    return
+
+@ocaml_array_maybe_float(a: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_array_len(a)
+    zero = eq n, 0
+    br zero -> L_SAME, L_CHK
+L_CHK:
+    v = load a+0 as i64
+    imm = and v, 1
+    br imm -> L_SAME, L_TAG
+L_TAG:
+    t = call @ocaml_block_tag(v)
+    isf = eq t, 253
+    br isf -> L_CONV, L_SAME
+L_SAME:
+    return a
+L_CONV:
+    r = call @ocaml_alloc(n, 254)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    sp = add a, off
+    b = load sp+0 as i64
+    bits = load b+0 as i64
+    dp = add r, off
+    store dp+0, bits as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return r
+
+@ocaml_array_create_float(n: i64, bounce: i64) -> i64:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_BAD, L_1
+L_1:
+    big = sgt n, 18014398509481983
+    br big -> L_BAD, L_2
+L_2:
+    zero = eq n, 0
+    br zero -> L_EMPTY, L_OK
+L_BAD:
+    return 0
+L_EMPTY:
+    e = load bounce+160 as i64
+    return e
+L_OK:
+    a = call @ocaml_alloc(n, 254)
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    p = add a, off
+    store p+0, 0 as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    return a
+
+
+// string_of_float, exact. Stock 4.14.1 is caml_format_float with
+// "%.12g": correctly rounded to 12 significant digits, ties to
+// even, then a trailing dot when the result has no '.', 'e' or 'n'
+// (so integers read as floats, and nan/inf keep their names). We
+// don't approximate any of that. A finite nonzero double is m*2^e
+// with m a 53-bit integer, and its exact decimal expansion is a
+// finite integer times a power of ten: for e >= 0 that's m*2^e, and
+// for e < 0 it's m*5^(-e) * 10^e. Building that integer digit by
+// digit in base 10 costs at most 1074 multiplications by 5 over a
+// few hundred digits, which is nothing, and once the exact digits
+// are in hand the rounding is a plain look at the 13th digit and
+// whether anything below it is nonzero. An exact tie only happens
+// when the expansion ends in a lone 5, and that case rounds to
+// even, matching glibc printf under the default rounding mode.
+//
+// Dependencies on the existing runtime: @ocaml_bytes_alloc only
+// (which brings @ocaml_alloc with it). No @const, no externs.
+
+@ocaml_fmt_put(out: i64, pos: i64, c: i64) -> i64:
+L_ENTRY:
+    p = add out, pos
+    store p+0, c as u8
+    r = add pos, 1
+    return r
+
+@ocaml_fmt_zeros(out: i64, pos: i64, n: i64) -> i64:
+L_ENTRY:
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    pos = call @ocaml_fmt_put(out, pos, 48)
+    i = add i, 1
+    jmp L_C
+L_E:
+    return pos
+
+// Write sig[lo..hi) as ASCII digits.
+@ocaml_fmt_sig(out: i64, pos: i64, sig: i64, lo: i64, hi: i64) -> i64:
+L_ENTRY:
+    i = add lo, 0
+L_C:
+    more = slt i, hi
+    br more -> L_B, L_E
+L_B:
+    p = add sig, i
+    d = load p+0 as u8
+    c = add d, 48
+    pos = call @ocaml_fmt_put(out, pos, c)
+    i = add i, 1
+    jmp L_C
+L_E:
+    return pos
+
+// Little-endian base-10 digits times a small factor (2 or 5), so
+// the carry never reaches 10 and one pass settles everything.
+@ocaml_fmt_mul_small(dig: i64, nd: i64, k: i64) -> i64:
+L_ENTRY:
+    carry = 0
+    i = 0
+L_C:
+    more = slt i, nd
+    br more -> L_B, L_CARRY
+L_B:
+    p = add dig, i
+    d = load p+0 as u8
+    t = mul d, k
+    t = add t, carry
+    q = sdiv t, 10
+    r = srem t, 10
+    store p+0, r as u8
+    carry = add q, 0
+    i = add i, 1
+    jmp L_C
+L_CARRY:
+    some = sgt carry, 0
+    br some -> L_CB, L_E
+L_CB:
+    p = add dig, nd
+    r = srem carry, 10
+    store p+0, r as u8
+    carry = sdiv carry, 10
+    nd = add nd, 1
+    jmp L_CARRY
+L_E:
+    return nd
+
+@ocaml_string_of_float_bits(bits: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 64
+    dig = stack_alloc 1024
+    sig = stack_alloc 16
+    pos = 0
+    sign = lshr bits, 63
+    t = lshr bits, 52
+    exp = and t, 2047
+    frac = and bits, 4503599627370495
+    br sign -> L_SIGN, L_CLASS
+L_SIGN:
+    pos = call @ocaml_fmt_put(out, pos, 45)
+    jmp L_CLASS
+L_CLASS:
+    special = eq exp, 2047
+    br special -> L_SPECIAL, L_FINITE
+L_SPECIAL:
+    isnan = ne frac, 0
+    br isnan -> L_NAN, L_INF
+L_NAN:
+    pos = call @ocaml_fmt_put(out, pos, 110)
+    pos = call @ocaml_fmt_put(out, pos, 97)
+    pos = call @ocaml_fmt_put(out, pos, 110)
+    jmp L_FINISH
+L_INF:
+    pos = call @ocaml_fmt_put(out, pos, 105)
+    pos = call @ocaml_fmt_put(out, pos, 110)
+    pos = call @ocaml_fmt_put(out, pos, 102)
+    jmp L_FINISH
+L_FINITE:
+    sub0 = eq exp, 0
+    br sub0 -> L_SUB, L_NORM
+L_SUB:
+    m = add frac, 0
+    e2 = -1074
+    jmp L_ZERO
+L_NORM:
+    m = add frac, 4503599627370496
+    e2 = sub exp, 1075
+    jmp L_ZERO
+L_ZERO:
+    iszero = eq m, 0
+    br iszero -> L_ISZERO, L_DIGITS
+L_ISZERO:
+    pos = call @ocaml_fmt_put(out, pos, 48)
+    jmp L_FINISH
+L_DIGITS:
+    nd = 0
+L_MDIG:
+    more = sgt m, 0
+    br more -> L_MDB, L_SCALE
+L_MDB:
+    p = add dig, nd
+    r = srem m, 10
+    store p+0, r as u8
+    m = sdiv m, 10
+    nd = add nd, 1
+    jmp L_MDIG
+L_SCALE:
+    neg = slt e2, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    k = 5
+    times = sub 0, e2
+    q = add e2, 0
+    jmp L_MUL
+L_POS:
+    k = 2
+    times = add e2, 0
+    q = 0
+    jmp L_MUL
+L_MUL:
+    more = sgt times, 0
+    br more -> L_MULB, L_EXACT
+L_MULB:
+    nd = call @ocaml_fmt_mul_small(dig, nd, k)
+    times = sub times, 1
+    jmp L_MUL
+L_EXACT:
+    a = sub nd, 1
+    x = add a, q
+    big = sgt nd, 12
+    br big -> L_NS12, L_NSSMALL
+L_NS12:
+    ns = 12
+    jmp L_COPY0
+L_NSSMALL:
+    ns = add nd, 0
+    jmp L_COPY0
+L_COPY0:
+    i = 0
+L_COPY:
+    more = slt i, ns
+    br more -> L_COPYB, L_ROUNDQ
+L_COPYB:
+    a = sub nd, 1
+    j = sub a, i
+    p = add dig, j
+    d = load p+0 as u8
+    sp = add sig, i
+    store sp+0, d as u8
+    i = add i, 1
+    jmp L_COPY
+L_ROUNDQ:
+    big = sgt nd, 12
+    br big -> L_ROUND, L_STRIP
+L_ROUND:
+    j = sub nd, 13
+    p = add dig, j
+    rd = load p+0 as u8
+    gt5 = sgt rd, 5
+    br gt5 -> L_UP, L_LE5
+L_LE5:
+    lt5 = slt rd, 5
+    br lt5 -> L_STRIP, L_HALFQ
+L_HALFQ:
+    i = 0
+L_REST:
+    more = slt i, j
+    br more -> L_RESTB, L_TIE
+L_RESTB:
+    p = add dig, i
+    d = load p+0 as u8
+    nz = ne d, 0
+    br nz -> L_UP, L_RESTN
+L_RESTN:
+    i = add i, 1
+    jmp L_REST
+L_TIE:
+    p = add sig, 11
+    d = load p+0 as u8
+    odd = and d, 1
+    br odd -> L_UP, L_STRIP
+L_UP:
+    i = 11
+L_INC:
+    done = slt i, 0
+    br done -> L_CARRY, L_INCB
+L_INCB:
+    p = add sig, i
+    d = load p+0 as u8
+    d1 = add d, 1
+    is10 = eq d1, 10
+    br is10 -> L_INCZ, L_INCD
+L_INCZ:
+    store p+0, 0 as u8
+    i = sub i, 1
+    jmp L_INC
+L_INCD:
+    store p+0, d1 as u8
+    jmp L_STRIP
+L_CARRY:
+    store sig+0, 1 as u8
+    x = add x, 1
+    jmp L_STRIP
+L_STRIP:
+    many = sgt ns, 1
+    br many -> L_STRIPB, L_LAYOUT
+L_STRIPB:
+    a = sub ns, 1
+    p = add sig, a
+    d = load p+0 as u8
+    isz = eq d, 0
+    br isz -> L_STRIP1, L_LAYOUT
+L_STRIP1:
+    ns = sub ns, 1
+    jmp L_STRIP
+L_LAYOUT:
+    lo = slt x, -4
+    br lo -> L_SCI, L_LAYOUT2
+L_LAYOUT2:
+    hi = sge x, 12
+    br hi -> L_SCI, L_FIXED
+L_FIXED:
+    negx = slt x, 0
+    br negx -> L_SMALL, L_BIG
+L_SMALL:
+    pos = call @ocaml_fmt_put(out, pos, 48)
+    pos = call @ocaml_fmt_put(out, pos, 46)
+    a = sub 0, x
+    z = sub a, 1
+    pos = call @ocaml_fmt_zeros(out, pos, z)
+    pos = call @ocaml_fmt_sig(out, pos, sig, 0, ns)
+    jmp L_FINISH
+L_BIG:
+    intlen = add x, 1
+    enough = sge ns, intlen
+    br enough -> L_INT, L_INTPAD
+L_INTPAD:
+    pos = call @ocaml_fmt_sig(out, pos, sig, 0, ns)
+    z = sub intlen, ns
+    pos = call @ocaml_fmt_zeros(out, pos, z)
+    jmp L_FINISH
+L_INT:
+    pos = call @ocaml_fmt_sig(out, pos, sig, 0, intlen)
+    fracq = sgt ns, intlen
+    br fracq -> L_FRAC, L_FINISH
+L_FRAC:
+    pos = call @ocaml_fmt_put(out, pos, 46)
+    pos = call @ocaml_fmt_sig(out, pos, sig, intlen, ns)
+    jmp L_FINISH
+L_SCI:
+    pos = call @ocaml_fmt_sig(out, pos, sig, 0, 1)
+    many = sgt ns, 1
+    br many -> L_SCIFRAC, L_EXP
+L_SCIFRAC:
+    pos = call @ocaml_fmt_put(out, pos, 46)
+    pos = call @ocaml_fmt_sig(out, pos, sig, 1, ns)
+    jmp L_EXP
+L_EXP:
+    pos = call @ocaml_fmt_put(out, pos, 101)
+    negx = slt x, 0
+    br negx -> L_EXPNEG, L_EXPPOS
+L_EXPNEG:
+    pos = call @ocaml_fmt_put(out, pos, 45)
+    ax = sub 0, x
+    jmp L_EXPDIG
+L_EXPPOS:
+    pos = call @ocaml_fmt_put(out, pos, 43)
+    ax = add x, 0
+    jmp L_EXPDIG
+L_EXPDIG:
+    hundreds = sge ax, 100
+    br hundreds -> L_EXPH, L_EXPT
+L_EXPH:
+    d = sdiv ax, 100
+    c = add d, 48
+    pos = call @ocaml_fmt_put(out, pos, c)
+    jmp L_EXPT
+L_EXPT:
+    a = sdiv ax, 10
+    d = srem a, 10
+    c = add d, 48
+    pos = call @ocaml_fmt_put(out, pos, c)
+    d = srem ax, 10
+    c = add d, 48
+    pos = call @ocaml_fmt_put(out, pos, c)
+    jmp L_FINISH
+L_FINISH:
+    i = 0
+L_SCAN:
+    more = slt i, pos
+    br more -> L_SCANB, L_DOT
+L_SCANB:
+    p = add out, i
+    c = load p+0 as u8
+    a = eq c, 46
+    br a -> L_MAKE, L_SCAN2
+L_SCAN2:
+    a = eq c, 101
+    br a -> L_MAKE, L_SCAN3
+L_SCAN3:
+    a = eq c, 110
+    br a -> L_MAKE, L_SCANN
+L_SCANN:
+    i = add i, 1
+    jmp L_SCAN
+L_DOT:
+    pos = call @ocaml_fmt_put(out, pos, 46)
+    jmp L_MAKE
+L_MAKE:
+    s = call @ocaml_bytes_alloc(pos)
+    i = 0
+L_CPY:
+    more = slt i, pos
+    br more -> L_CPYB, L_DONE
+L_CPYB:
+    p = add out, i
+    c = load p+0 as u8
+    dp = add s, i
+    store dp+0, c as u8
+    i = add i, 1
+    jmp L_CPY
+L_DONE:
+    !out
+    !dig
+    !sig
+    return s
+
 // The uncaught-exception printer, shaped by what compiled stock
 // 4.14.1 actually prints, which I probed rather than guessed:
 // Fatal error: exception NAME, then arguments in parentheses where

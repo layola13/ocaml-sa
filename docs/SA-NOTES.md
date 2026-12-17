@@ -142,3 +142,15 @@ explain 是真实现，build-c 和 sab-disasm 是 deferred 桩。
 3. && 和 || 必须真短路，用分支降级，不能降成 and/or 指令，
    不然右侧副作用和除零时机都错。
 4. 字符串字面量收集成 @const，长度在编译期数。动态字符串等堆值那一节。
+
+## 浮点实测（第九节）
+
+- fadd/fsub/fmul/fdiv/fneg/sitofp/fptosi 在 i64 槽位里吃 f64 位型，
+  后端搬 XMM，结果回普通槽位。手写探针逐条对过位型。
+- fcmp_eq、fcmp_lt、fcmp_le 对 NaN 回 1（ucomisd 无序标志加裸
+  setcc），只有 fcmp_gt、fcmp_ge 回 0。别直接拿它们当语言比较。
+- fptosi 是 cvttsd2si，NaN 和溢出回 INT_MIN。
+- sa_math_pow 不可信：f2xm1 超量程，2.25 ** 1.5 回 1.48。sqrt、exp、
+  sin、floor 等 x87 家族探针下位型正确，参数是整数寄存器里的 f64
+  位型，结果在 xmm0。
+- sa_fmt_f64 是粗糙定点格式化，大数溢出，不是 printf。

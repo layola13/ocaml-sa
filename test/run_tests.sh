@@ -35,13 +35,13 @@ declare -A WANT=(
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.String.uppercase_ascii (the standard library comes after basic syntax"
-  [n9_array]="float array (tag 254 unboxed doubles; floats are not in this slice)"
   [n15_array_map]="Stdlib.Array.map (the standard library comes after basic syntax"
   [n16_array_unsafe]="Stdlib.Array.unsafe_get (the standard library comes after basic syntax"
   [n11_unsafe]="Stdlib.Bytes.unsafe_get"
   [n12_global_in_func]="modules (not in this slice)"
   [n13_polyvariant]="polymorphic variant"
-  [n10_float]="float in parameter x of f"
+  [n17_float_of_string]="Stdlib.float_of_string (correctly rounded decimal parsing"
+  [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n14_fun_protect]="labelled or optional argument (not in this slice)"
 )
 for src in "$HERE"/test/neg/*.ml; do

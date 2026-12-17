@@ -1,0 +1,57 @@
+let pb b = print_endline (if b then "true" else "false")
+let pi n = print_int n; print_newline ()
+let () =
+ print_endline (Int32.to_string (Int32.add 40l 2l));
+ print_endline (Int32.to_string (Int32.add Int32.max_int 1l));
+ print_endline (Int32.to_string (Int32.sub Int32.min_int 1l));
+ print_endline (Int32.to_string (Int32.mul 65536l 65536l));
+ print_endline (Int32.to_string (Int32.div (-7l) 2l));
+ print_endline (Int32.to_string (Int32.rem (-7l) 3l));
+ print_endline (Int32.to_string (Int32.div Int32.min_int (-1l)));
+ print_endline (Int32.to_string (Int32.rem Int32.min_int (-1l)));
+ print_endline (Int32.to_string (Int32.shift_left 1l 33));
+ print_endline (Int32.to_string (Int32.shift_right (-8l) 33));
+ print_endline (Int32.to_string (Int32.shift_right_logical (-1l) 1));
+ print_endline (Int32.to_string (Int32.logand 12l 10l));
+ print_endline (Int32.to_string (Int32.logor 12l 10l));
+ print_endline (Int32.to_string (Int32.logxor 12l 10l));
+ print_endline (Int32.to_string (Int32.lognot 0l));
+ print_endline (Int32.to_string (Int32.unsigned_div (-1l) 2l));
+ print_endline (Int32.to_string (Int32.unsigned_rem (-1l) 10l));
+ print_endline (Int32.to_string (Int32.abs Int32.min_int));
+ print_endline (Int64.to_string Int64.min_int);
+ print_endline (Int64.to_string (Int64.add Int64.max_int 1L));
+ print_endline (Int64.to_string (Int64.div Int64.min_int (-1L)));
+ print_endline (Int64.to_string (Int64.shift_left 1L 65));
+ print_endline (Int64.to_string (Int64.shift_right_logical (-1L) 1));
+ print_endline (Int64.to_string (Int64.unsigned_div (-1L) 3L));
+ print_endline (Int64.to_string (Int64.bits_of_float 1.5));
+ print_endline (string_of_float (Int64.float_of_bits 4609434218613702656L));
+ print_endline (Nativeint.to_string Nativeint.max_int);
+ print_endline (Nativeint.to_string (Nativeint.add Nativeint.max_int 1n));
+ print_endline (Nativeint.to_string (Nativeint.shift_right_logical (-1n) 1));
+ pi (Int64.to_int (-1L)); pi (Int32.to_int Int32.min_int);
+ pi (Nativeint.to_int 42n);
+ print_endline (Int32.to_string (Int32.of_int max_int));
+ print_endline (Int64.to_string (Int64.of_int min_int));
+ print_endline (string_of_float (Int64.to_float Int64.max_int));
+ print_endline (Int64.to_string (Int64.of_float nan));
+ print_endline (Int32.to_string (Int32.of_float 1e30));
+ print_endline (Int32.to_string (Int32.of_float (-1.9)));
+ print_endline (Int64.to_string (Int64.of_int32 (-1l)));
+ print_endline (Int32.to_string (Int64.to_int32 4294967295L));
+ print_endline (Nativeint.to_string (Int64.to_nativeint (-5L)));
+ pi (compare (-1l) 1l); pi (compare [3L] [4L]); pb (3l = 3l); pb ([|3n|] = [|3n|]);
+ pi (Int32.compare 1l 2l); pi (Int64.unsigned_compare (-1L) 1L);
+ print_endline (Int64.to_string (Int64.min 3L (-4L)));
+ print_endline (Int32.to_string (Int32.succ Int32.max_int));
+ print_endline (Int64.to_string (Int64.pred 0L));
+ print_endline (Int64.to_string (Int64.neg Int64.min_int));
+ print_endline (match 42L with 42L -> "y" | _ -> "n");
+ print_endline (match -1l with -1l -> "y" | _ -> "n");
+ (try ignore (Int64.div 1L 0L) with Division_by_zero -> print_endline "dbz");
+ (try ignore (Int32.rem 1l 0l) with Division_by_zero -> print_endline "dbz32");
+ let a = [|1L; 2L|] in a.(0) <- Int64.add a.(0) a.(1);
+ print_endline (Int64.to_string a.(0));
+ let add = Int64.add in print_endline (Int64.to_string (add 1L 2L));
+ print_endline (Int64.to_string ((Int64.add 1L) 2L))
