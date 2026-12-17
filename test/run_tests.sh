@@ -116,17 +116,40 @@ else
   echo "FAIL cycle (wrong diagnostic)"; sed 's/^/  /' "$WORK/cycle.log"; fail=$((fail+1)); failed="$failed cycle"
 fi
 
-# The README example, compiled and compared against stock like
-# everything else, so the first program a reader tries cannot rot
-# while the corpus stays green.
-ocaml "$HERE/examples/hello.ml" > "$WORK/hello.ref" 2>"$WORK/hello.ref.err"; ref_code=$?
-if "$HERE/compile.sh" "$HERE/examples/hello.ml" -o "$WORK/hello" > "$WORK/hello.build.log" 2>&1 \
-   && timeout 10 "$WORK/hello" > "$WORK/hello.out" 2>"$WORK/hello.err" \
-   && cmp -s "$WORK/hello.ref" "$WORK/hello.out"; then
-  echo "ok   examples/hello ($(wc -c < "$WORK/hello.out") bytes, matches stock)"; pass=$((pass+1))
+# The examples, each compiled and compared against stock, so the
+# programs a reader tries first cannot rot while the corpus stays
+# green. Stock and ours run in separate fresh directories with the
+# same arguments, which is what lets file_io do real file work and
+# sys_info read its argv. examples/project goes through --project,
+# with stock ocamlc over the same ocamldep order as the referee.
+for src in "$HERE"/examples/*.ml; do
+  n="example_$(basename "$src" .ml)"
+  rm -rf "$WORK/$n.refdir" "$WORK/$n.rundir"
+  mkdir -p "$WORK/$n.refdir" "$WORK/$n.rundir"
+  (cd "$WORK/$n.refdir" && ocaml "$src" a b > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"); ref_code=$?
+  if ! "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
+    echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
+  fi
+  (cd "$WORK/$n.rundir" && timeout 10 "$WORK/$n" a b > "$WORK/$n.out" 2> "$WORK/$n.err"); code=$?
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$code" = "$ref_code" ]; then
+    echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, matches stock)"; pass=$((pass+1))
+  else
+    echo "FAIL $n (exit ref=$ref_code got=$code)"; diff "$WORK/$n.ref" "$WORK/$n.out" | sed 's/^/  /'
+    fail=$((fail+1)); failed="$failed $n"
+  fi
+done
+n="example_project"
+rm -rf "$WORK/$n" "$WORK/$n.refdir"
+cp -r "$HERE/examples/project" "$WORK/$n"; cp -r "$HERE/examples/project" "$WORK/$n.refdir"
+(cd "$WORK/$n.refdir" && shopt -s nullglob && files=(./*.ml ./*.mli) && ocamlc -o refbin $(ocamldep -sort "${files[@]}")) > "$WORK/$n.refbuild.log" 2>&1
+timeout 10 "$WORK/$n.refdir/refbin" > "$WORK/$n.ref" 2>"$WORK/$n.ref.err"; ref_code=$?
+if "$HERE/compile.sh" --project "$WORK/$n" -o "$WORK/$n.bin" > "$WORK/$n.build.log" 2>&1 \
+   && timeout 10 "$WORK/$n.bin" > "$WORK/$n.out" 2>"$WORK/$n.err" \
+   && cmp -s "$WORK/$n.ref" "$WORK/$n.out"; then
+  echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, matches stock)"; pass=$((pass+1))
 else
-  echo "FAIL examples/hello"; sed 's/^/  /' "$WORK/hello.build.log"; diff "$WORK/hello.ref" "$WORK/hello.out" 2>/dev/null | sed 's/^/  /'
-  fail=$((fail+1)); failed="$failed hello"
+  echo "FAIL $n"; sed 's/^/  /' "$WORK/$n.build.log"; diff "$WORK/$n.ref" "$WORK/$n.out" 2>/dev/null | sed 's/^/  /'
+  fail=$((fail+1)); failed="$failed $n"
 fi
 # .sa snapshot diff, borrowed from the sa_plugin_sla equivalence gate.
 # The differential corpus catches behaviour; this catches emission

@@ -37,15 +37,64 @@ List 是 stdlib/ 下未改一字的官方 4.14.1 源码，由 ocaml-sa 自己编
 五万多行，因为运行时和它用到的 vendored 标准库单元都编在同一个文件里，
 现在还没有做死代码消除；这不影响正确性，但别拿行数当代码质量读。
 这个示例进了 test/run_tests.sh 门禁，每轮都和原版对拍，防止以后烂掉。
+其余示例也一样，见下一节。
+
+## 示例
+
+examples/ 里每个已支持的大块至少有一个小而真的程序，带注释，
+不是把测试语料改了个名字。单个文件的编法都一样，
+`./compile.sh examples/<名字>.ml -o /tmp/<名字> && /tmp/<名字>`；
+多文件工程用 `--project`。全部进了 test/run_tests.sh 门禁，
+每轮和原版 4.14.1 逐字节对拍，原版和我们的在各自的新目录里跑，
+所以 file_io 能真写文件、sys_info 能真读 argv。
+
+| 示例 | 演示什么 | 怎么编 |
+|---|---|---|
+| hello.ml | List 和 String 的第一口，标准库链是真的 | `./compile.sh examples/hello.ml -o /tmp/hello` |
+| strings.ml | String 拆词、拼接、大小写，bytes 原地改 | `./compile.sh examples/strings.ml -o /tmp/strings` |
+| arrays.ml | 筛法求素数，排序、fold、二维数组 | `./compile.sh examples/arrays.ml -o /tmp/arrays` |
+| records.ml | 记录和元组，mutable 字段、with 副本 | `./compile.sh examples/records.ml -o /tmp/records` |
+| expr.ml | 递归变体加解释器：function 模式匹配、关联列表、Let 遮蔽 | `./compile.sh examples/expr.ml -o /tmp/expr` |
+| variants.ml | 化简表达式：多态变体、or 模式、as 绑定 | `./compile.sh examples/variants.ml -o /tmp/variants` |
+| closures.ml | 捕获、部分应用、管道，两百万次尾调用 | `./compile.sh examples/closures.ml -o /tmp/closures` |
+| exceptions.ml | 自定义异常带数据，Fun.protect 保证收尾 | `./compile.sh examples/exceptions.ml -o /tmp/exceptions` |
+| refs_and_loops.ml | ref、while、for，Collatz 和原地反转 | `./compile.sh examples/refs_and_loops.ml -o /tmp/refs` |
+| floats.ml | 数值积分算 pi，精确打印，Int64 | `./compile.sh examples/floats.ml -o /tmp/floats` |
+| labels.ml | 标签参数随便排序，可选参数带默认值 | `./compile.sh examples/labels.ml -o /tmp/labels` |
+| lazy_streams.ml | lazy 无穷流，只算一次的证明，Seq | `./compile.sh examples/lazy_streams.ml -o /tmp/lazy` |
+| maps_sets.ml | Map.Make 和 Set.Make，自己写的函子 | `./compile.sh examples/maps_sets.ml -o /tmp/maps` |
+| word_count.ml | Hashtbl 数词频，add 叠层和 remove | `./compile.sh examples/word_count.ml -o /tmp/words` |
+| text_buffer.ml | Buffer 拼乘法表，倍增扩容 | `./compile.sh examples/text_buffer.ml -o /tmp/buffer` |
+| file_io.ml | 真 channel 写读、seek、二进制、Digest，自己清理 | `./compile.sh examples/file_io.ml -o /tmp/file_io` |
+| sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
+| project/ | 三个单元加 .mli，ocamldep 定序 | `./compile.sh --project examples/project -o /tmp/project` |
+
+Printf 和 Format 正在做，就是下一节；落地之后这里会补上它们的
+示例，上面几个拼字符串拼得难看的也会改成 Printf 写法。
 
 ## 现在支持什么
 
 蓝图锁定 OCaml 4.14.1 到 SA，官方 4.14.1 是裁判，现在是朝全量推进的
 子集。前端走官方完整类型检查（Typedtree），类型错误保留官方诊断。
-已支持：整数算术和位运算（含 63 位溢出语义）、4.14.1 统一值表示下的
-元组、记录、变体、列表、option、result 和它们的模式匹配、动态字符串
-和 bytes、结构比较与物理相等、闭包和高阶函数（捕获、部分应用、
-超应用、本地和顶层互递归、闭包进堆结构、函数闭上顶层值）、真短路的
-&& 和 ||、while、for、ref、assert、类型缩写和 open。尾调用常数栈，
-互递归和未知闭包的百万级循环也不吃 arena。子集外的一切响亮报错并
-指出位置，不静默兜底；和原版的已知偏差用测试锁着，不冒充一致。
+
+语言这边：4.14.1 统一值表示下的整数、浮点、定宽整数、元组、记录、
+变体、多态变体、列表、option、result、数组、字符串和 bytes，
+模式匹配含守卫、or、as 和异常模式；闭包和高阶函数（捕获、部分应用、
+超应用、互递归），标签和可选参数，lazy，真异常和 Fun.protect，
+ref、while、for；模块、多文件工程和 .mli、函子、递归模块、
+第一类模块。尾调用常数栈，互递归和未知闭包的百万级循环也不吃 arena。
+
+标准库是映射不是重写。纯值的官方源码未改一字 vendored 在 stdlib/，
+由 ocaml-sa 自己编译：List、Seq、Option、Result、Queue、Stack、Bool、
+Int、Char、Uchar、Bytes、String、Array、Buffer、Map、Set、Random、
+Hashtbl、Filename、In_channel、Out_channel。channel 和 Sys 是真的，
+跑在后端 fd 出口上；Digest 的 MD5 映射 sa_std。sweep 枚举官方 .mli
+逐个值对拍，覆盖和通过率都印在读数里，见 docs/RESULT.md。
+
+还没支持的也如实说。Printf 和 Format 正在做；对象和类没有；
+环值（let rec xs = 1 :: xs）响亮拒绝，要回填；GC 还没做，
+现在是 arena，堆块不回收，256MiB 用完就退出；Marshal、Scanf、
+Printexc、Arg、Weak、Unix 库都还没进；float_of_string 欠正确舍入的
+十进制解析；Sys 的信号 handler 没有后端出口，常量是真的。
+子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差
+用测试锁着，不冒充一致。

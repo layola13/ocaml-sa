@@ -1711,7 +1711,7 @@ let stdlib_arity fn =
                 |"="|"<>"|"=="|"!="|"<"|"<="|">"|">="|"compare"|"min"|"max"
                 |"+."|"-."|"*."|"/."|"**"|"atan2"|"hypot"|"copysign"
                 |"mod_float"|"ldexp"
-                |"&&"|"||"|"^"|":="|"@")), _ -> Some 2
+                |"&&"|"||"|"&"|"or"|"^"|":="|"@"|"|>"|"@@")), _ -> Some 2
         | Some ("input" | "output" | "really_input" | "unsafe_really_input"
                 | "output_substring"), _ -> Some 4
         | Some ("open_in_gen" | "open_out_gen"), _ -> Some 3
@@ -3775,8 +3775,24 @@ and gen_stdlib f env loc name args =
         tag_int f (runtime_cmp 1 x y)
   | "min" -> choose true
   | "max" -> choose false
-  | "&&" -> short_circuit true
-  | "||" -> short_circuit false
+  | "&&" | "&" -> short_circuit true
+  | "||" | "or" -> short_circuit false
+  (* The pipeline and its mirror. The type checker rewrites most
+     pipelines into plain applications itself -- x |> List.map f
+     never reaches us as (|>) -- but a function literal on the
+     right, x |> fun (n, t) -> ..., stays a Stdlib call, and so
+     does (|>) used as a value. Stock evaluates the value before
+     the function on both spellings, probed with effects on each
+     side, so both do that here. Tail position gets its own case in
+     gen_tail, because a loop written as a pipeline still has to
+     bounce rather than nest applies. *)
+  | "|>" | "@@" -> (
+      match args with
+      | [ a; b ] ->
+          let value, fn = if name = "|>" then (a, b) else (b, a) in
+          let v = gen f env value in
+          apply_regs f (gen f env fn) [ v ]
+      | _ -> unsupported loc "operator %s with %d arguments" name (List.length args))
   | "not" ->
       one (fun a ->
           let x = gen f env a in
@@ -5220,7 +5236,21 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
             && (match path with Path.Pident _ -> false | _ -> true)
         | _ -> false
       in
-      if is_exact_stdlib fn (List.length args) || qualified_unknown then begin
+      let pipeline =
+        match fn.exp_desc, args with
+        | Texp_ident (path, _, _), [ a; b ] -> (
+            match stdlib_name path with
+            | Some "|>" -> Some (a, b)
+            | Some "@@" -> Some (b, a)
+            | _ -> None)
+        | _ -> None
+      in
+      if pipeline <> None then begin
+        let value, fn = Option.get pipeline in
+        let v = gen f env value in
+        emit_bounce f (gen f env fn) [ v ]
+      end
+      else if is_exact_stdlib fn (List.length args) || qualified_unknown then begin
         let r = gen_here f env e in
         emit f "return %s" r
       end

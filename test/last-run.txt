@@ -76,6 +76,7 @@ ok   75_map_set (1943 bytes, exit 0)
 ok   76_hashtbl (2617 bytes, exit 0)
 ok   77_random_digest (1958 bytes, exit 0)
 ok   78_fn_size (18 bytes, exit 0)
+ok   79_operators (50 bytes, exit 0)
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:10: ocaml-sa: unsupported: Stdlib.Arg.parse (not vendored and no row in the primitive table; later standard-library sections bring it in) 
 ok   n12_global_in_func refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml", line 2, characters 11-35: Error: Modules do not match: sig val y : int end is not included in        sig val x : int end 
 ok   n13_hash_collision refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n13_hash_collision.ml", line 5, characters 34-43: Error: Variant tags `Ntntoxtb and `Yakksjos have the same hash value.        Change one of them. 
@@ -125,7 +126,24 @@ ok   project_labels (34 bytes, exit 0)
 ok   project_lazy (67 bytes, exit 0)
 ok   project_variants (36 bytes, exit 0)
 ok   cycle refused by ocamldep
-ok   examples/hello (98 bytes, matches stock)
+ok   example_arrays (173 bytes, matches stock)
+ok   example_closures (173 bytes, matches stock)
+ok   example_exceptions (175 bytes, matches stock)
+ok   example_expr (123 bytes, matches stock)
+ok   example_file_io (248 bytes, matches stock)
+ok   example_floats (419 bytes, matches stock)
+ok   example_hello (98 bytes, matches stock)
+ok   example_labels (168 bytes, matches stock)
+ok   example_lazy_streams (157 bytes, matches stock)
+ok   example_maps_sets (181 bytes, matches stock)
+ok   example_records (197 bytes, matches stock)
+ok   example_refs_and_loops (128 bytes, matches stock)
+ok   example_strings (230 bytes, matches stock)
+ok   example_sys_info (265 bytes, matches stock)
+ok   example_text_buffer (201 bytes, matches stock)
+ok   example_variants (125 bytes, matches stock)
+ok   example_word_count (174 bytes, matches stock)
+ok   example_project (151 bytes, matches stock)
 ok   snapshot (.sa byte-identical)
 ok   sweep: 884/884 lines match stock 4.14.1 (882 cases); coverage 882/891 enumerated .mli values
   uncovered: Sys.backend_type -- deliberate difference: Other "ocaml-sa" against the reference's Bytecode
@@ -138,6 +156,6 @@ ok   sweep: 884/884 lines match stock 4.14.1 (882 cases); coverage 882/891 enume
   uncovered: Stdlib.input_value -- Marshal is its own section, as output_value
   uncovered: Sys.Immediate64.Make.repr -- a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles
 ok   io: 107 passed; 1 known-fail; 0 failed
-ok   fn-size: 47386 functions in 109 files, largest ocaml_fn_fun_1774 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
+ok   fn-size: 61117 functions in 128 files, largest ocaml_fn_fun_1774 at 1704 lines (test/_work/sweep/sweep.sa), limit 2000
 
-132 passed; 0 failed
+150 passed; 0 failed
