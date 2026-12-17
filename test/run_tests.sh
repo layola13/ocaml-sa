@@ -27,15 +27,18 @@ done
 # Two families: our own unsupported diagnostics, and the official
 # OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
-  [n1_variant]="unsupported: type definition"
+  [n1_cyclic]="recursive value xs"
   [n2_closure]="unsupported: higher-order functions need closures"
   [n3_dynamic_string]="unsupported: string value"
   [n4_partial]="partial application needs closures"
   [n5_list]="modules are not in this slice"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
-  [n8_string_compare]="comparison on string"
-  [n9_tuple]="tuple in the result of pair"
+  [n8_string_compare]="string value"
+  [n9_array]="array (arrays come with the mutable-state section)"
+  [n11_string_in_list]="string value in a constructor field"
+  [n12_global_in_func]="value xs from an outer scope"
+  [n13_polyvariant]="polymorphic variant"
   [n10_float]="float in parameter x of f"
 )
 for src in "$HERE"/test/neg/*.ml; do
