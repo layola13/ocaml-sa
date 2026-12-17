@@ -38,4 +38,4 @@ test/last-run.txt，生成的 .sa 在 test/_work/。
 异常、refs、浮点、标准库子集。已知偏差两个：除零是 SA panic（退出码
 130），不是 OCaml 的 Division_by_zero 异常；互递归尾调用还涨栈。
 
-中继：第一小节汇报 id 59724。没收到改线派单。
+中继：第一小节汇报 id 59724，第二小节 id 59729。本地提交 e457848、5a8abfb。没收到改线派单。
