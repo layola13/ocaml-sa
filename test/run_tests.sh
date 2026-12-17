@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Differential tests: reference is the stock OCaml 4.14.1, never our own
+# compiler's output. Stdout compared byte for byte, exit codes too.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="$HERE/test/_work"; mkdir -p "$WORK"
+(cd "$HERE" && dune build -j 2) || exit 1
+pass=0; fail=0; failed=""
+for src in "$HERE"/test/corpus/*.ml; do
+  n="$(basename "$src" .ml)"
+  ocaml "$src" > "$WORK/$n.ref" 2>"$WORK/$n.ref.err"; ref_code=$?
+  if ! "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
+    echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
+  fi
+  timeout 10 "$WORK/$n" > "$WORK/$n.out" 2>"$WORK/$n.err"; code=$?
+  if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$code" = "$ref_code" ]; then
+    echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, exit $code)"; pass=$((pass+1))
+  else
+    echo "FAIL $n (exit ref=$ref_code got=$code)"; diff "$WORK/$n.ref" "$WORK/$n.out" | sed 's/^/  /'
+    fail=$((fail+1)); failed="$failed $n"
+  fi
+done
+# Negative cases: must be refused with a specific diagnostic. The legal
+# controls are the corpus above (fib compiles, literals print, full
+# application works), so a compiler that refuses everything still fails.
+declare -A WANT=(
+  [n1_variant]="type definition"
+  [n2_closure]="higher-order functions need closures"
+  [n3_dynamic_string]="string value"
+  [n4_partial]="partial"
+  [n5_list]="modules are not in this slice"
+)
+for src in "$HERE"/test/neg/*.ml; do
+  n="$(basename "$src" .ml)"
+  if "$HERE/_build/default/bin/main.exe" "$src" -o "$WORK/$n.sa" 2> "$WORK/$n.diag"; then
+    echo "FAIL $n (accepted, should refuse)"; fail=$((fail+1)); failed="$failed $n"
+  elif grep -q "unsupported: .*${WANT[$n]}" "$WORK/$n.diag" && grep -qE "$n\.ml:[0-9]+:[0-9]+:" "$WORK/$n.diag"; then
+    echo "ok   $n refused: $(cat "$WORK/$n.diag")"; pass=$((pass+1))
+  else
+    echo "FAIL $n (wrong diagnostic)"; sed 's/^/  /' "$WORK/$n.diag"; fail=$((fail+1)); failed="$failed $n"
+  fi
+done
+echo
+echo "$pass passed; $fail failed${failed:+; failed:$failed}"
+[ "$fail" = 0 ]

@@ -1,0 +1,17 @@
+ok   01_arith (24 bytes, exit 0)
+ok   02_fib (5 bytes, exit 0)
+ok   03_mutual (18 bytes, exit 0)
+ok   04_overflow (93 bytes, exit 0)
+ok   05_bits (53 bytes, exit 0)
+ok   06_short_circuit (18 bytes, exit 0)
+ok   07_let_shadow (10 bytes, exit 0)
+ok   08_strings (60 bytes, exit 0)
+ok   09_loop_rec (30 bytes, exit 0)
+ok   10_nested_if (12 bytes, exit 0)
+ok   n1_variant refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_variant.ml:1:1: ocaml-sa: unsupported: type definition (variants/records are not in this slice)
+ok   n2_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n2_closure.ml:1:17: ocaml-sa: unsupported: calling variable f (higher-order functions need closures)
+ok   n3_dynamic_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_dynamic_string.ml:1:25: ocaml-sa: unsupported: string value (only literal arguments to print_string/print_endline are in this slice; dynamic strings need the heap-value section)
+ok   n4_partial refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n4_partial.ml:2:20: ocaml-sa: unsupported: add applied to 1 arguments but defined with 2 (partial application needs closures)
+ok   n5_list refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_list.ml:1:20: ocaml-sa: unsupported: qualified name List.length (modules are not in this slice)
+
+15 passed; 0 failed
