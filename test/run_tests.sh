@@ -35,7 +35,7 @@ declare -A WANT=(
   [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
   [n15_array_map]="Stdlib.output_value (Marshal is its own section"
   [n16_array_unsafe]="Stdlib.Marshal.to_string (not vendored"
-  [n11_unsafe]="Stdlib.Gc.full_major (not vendored"
+  [n11_unsafe]="Stdlib.Gc.finalise (the collector runs no finalisers yet"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.acosh (not in this slice"
@@ -201,6 +201,20 @@ if python3 "$HERE/test/run_io.py" > "$WORK/io.log" 2>&1; then
 else
   echo "FAIL io"; sed 's/^/  /' "$WORK/io.log"
   fail=$((fail+1)); failed="$failed io"
+fi
+# The collector: stress programs in a capped heap with poisoned
+# dead blocks, the old corpus shapes collecting on every
+# allocation, and the mechanical root-discipline gate over the
+# hand-written runtime.
+if python3 "$HERE/test/gc_gate.py" > "$WORK/gc_gate.log" 2>&1; then
+  echo "ok   $(cat "$WORK/gc_gate.log")"; pass=$((pass+1))
+else
+  echo "FAIL gc-gate"; sed 's/^/  /' "$WORK/gc_gate.log"; fail=$((fail+1)); failed="$failed gc-gate"
+fi
+if python3 "$HERE/test/run_gc.py" > "$WORK/gc.log" 2>&1; then
+  echo "ok   $(cat "$WORK/gc.log")"; pass=$((pass+1))
+else
+  echo "FAIL gc"; sed 's/^/  /' "$WORK/gc.log"; fail=$((fail+1)); failed="$failed gc"
 fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend

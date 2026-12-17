@@ -1,1 +1,1 @@
-let () = Gc.full_major ()
+let () = Gc.finalise (fun _ -> ()) (ref 1)

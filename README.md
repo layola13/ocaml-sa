@@ -95,7 +95,13 @@ test/cli/ 还有六个完整的 AI 风格小工具（wc、日志过滤、CSV 汇
 模式匹配含守卫、or、as 和异常模式；闭包和高阶函数（捕获、部分应用、
 超应用、互递归），标签和可选参数，lazy，真异常和 Fun.protect，
 ref、while、for；模块、多文件工程和 .mli、函子、递归模块、
-第一类模块。尾调用常数栈，互递归和未知闭包的百万级循环也不吃 arena。
+第一类模块。尾调用常数栈，互递归和未知闭包的百万级循环也不涨堆。
+
+堆有真收集器了：不移动的 mark-sweep，一段预留地址空间按需提交，
+影子栈给精确根，对象起始 bitmap 挡假指针。长跑程序不再有 arena
+上限，Printf 矩阵二十万次格式化现在一个进程跑完。Gc 模块给真读数，
+OCAML_SA_GC_HEAP_KB / MAX_KB / OFF / POISON / VERBOSE / EVERY 在启动时
+读一次，写错了响亮报错。
 
 标准库是映射不是重写。纯值的官方源码未改一字 vendored 在 stdlib/，
 由 ocaml-sa 自己编译：List、Seq、Option、Result、Queue、Stack、Bool、
@@ -109,8 +115,9 @@ CamlinternalFormat，还有 Arg。格式字面量到我们手里已经是构造�
 逐个值对拍，覆盖和通过率都印在读数里，见 docs/RESULT.md。
 
 还没支持的也如实说。对象和类没有；环值（let rec xs = 1 :: xs）
-响亮拒绝，要回填；GC 还没做，现在是 arena，堆块不回收，256MiB
-用完就退出 235——长时间打印的程序会先撞上这个；Marshal、Scanf、
+响亮拒绝，要回填；收集器还不跑终结器，所以没关的输入 channel
+会漏 fd 到进程结束，Gc.finalise 和 Weak 都响亮拒绝而不是假装；
+Marshal、Scanf、
 Printexc、Weak、Unix 库都还没进；acosh 一家没有后端出口；
 Sys 的信号 handler 也没有，常量是真的。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差

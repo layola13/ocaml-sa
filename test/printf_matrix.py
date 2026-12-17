@@ -140,11 +140,12 @@ let bits =
     for f in sweep_fmts:
         out.append(f'List.iter (fun b -> print_endline '
                    f'(Printf.sprintf "{f}" (Int64.float_of_bits b))) bits')
-    # One program, run in chunks. There is no GC yet, so two
-    # hundred thousand formatted floats in one process exhaust
-    # the 256MiB arena -- a real limit RESULT records, and not
-    # something the matrix should hide by shrinking. Each sweep
-    # format gets its own run, the boundary cases share a few.
+    # One program. It used to run in chunks, one process per sweep
+    # format, because two hundred thousand formatted floats
+    # exhausted the 256MiB arena. The collector retired that
+    # limit, so the gate now runs every chunk in one process --
+    # the matrix is GC evidence as well as conversion evidence,
+    # and the chunk mode stays only for bisecting a failure.
     head, rest = out[0], out[1:]
     defs = [x for x in rest if x.startswith("let vals")]
     rest = [x for x in rest if not x.startswith("let vals")]
@@ -157,10 +158,13 @@ let bits =
     for i, chunk in enumerate(chunks):
         body = ";\n".join(c.strip() for c in chunk)
         lines.append(f"let chunk{i} () =\n{body}")
-    lines.append("let () = match Sys.argv.(1) with")
+    lines.append("let run = function")
     for i in range(len(chunks)):
         lines.append(f'  | "{i}" -> chunk{i} ()')
     lines.append('  | n -> failwith ("chunk " ^ n)')
+    lines.append('let () = match Sys.argv.(1) with "all" -> '
+                 f'for i = 0 to {len(chunks)-1} do run (string_of_int i) done '
+                 '| n -> run n')
     return "\n".join(lines) + "\n", cases, len(sweep_fmts), len(chunks)
 
 
@@ -180,22 +184,23 @@ def main():
     got = R(); got.stdout = b""; got.returncode = 0; got.stderr = b""
     subprocess.run(["ocamlc", "-o", os.path.join(WORK, "matrix.ref"), src],
                    check=True, capture_output=True)
-    for i in range(nchunks):
-        r = subprocess.run([os.path.join(WORK, "matrix.ref"), str(i)],
-                           capture_output=True, timeout=300)
-        g = subprocess.run([os.path.join(WORK, "matrix"), str(i)],
-                           capture_output=True, timeout=300)
-        ref.stdout += r.stdout; got.stdout += g.stdout
-        if r.returncode != 0:
-            print("matrix: stock failed on chunk", i, r.stderr[-500:]); return 1
-        if g.returncode != 0:
-            got.returncode = g.returncode; got.stderr = g.stderr
-            print(f"  chunk {i} exited {g.returncode}")
+    env = dict(os.environ, OCAML_SA_GC_VERBOSE="1")
+    r = subprocess.run([os.path.join(WORK, "matrix.ref"), "all"],
+                       capture_output=True, timeout=1800)
+    g = subprocess.run([os.path.join(WORK, "matrix"), "all"],
+                       capture_output=True, timeout=1800, env=env)
+    ref.stdout = r.stdout; got.stdout = g.stdout
+    got.collections = g.stderr.decode().count("collect ")
+    if r.returncode != 0:
+        print("matrix: stock failed", r.stderr[-500:]); return 1
+    if g.returncode != 0:
+        got.returncode = g.returncode; got.stderr = g.stderr
     nbits = int(ref.stdout.split(b"bit patterns: ")[1].split(b"\n")[0])
     if got.stdout == ref.stdout and got.returncode == 0:
         print(f"printf matrix: {len(ref.stdout)} bytes identical to stock "
               f"4.14.1 ({cases} conversion cases, plus {nbits} float bit "
-              f"patterns x {nfmts} formats = {nbits * nfmts})")
+              f"patterns x {nfmts} formats = {nbits * nfmts}, one process, "
+              f"{got.collections} collections)")
         return 0
     a, b = ref.stdout.split(b"\n"), got.stdout.split(b"\n")
     shown = 0

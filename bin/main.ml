@@ -109,11 +109,14 @@ let require_value loc what env t =
 type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               bounce : string; mutable max_args : int;
               mutable handler : string option; mutable lines : int;
-              mutable fresh_root : bool }
+              mutable fresh_root : bool;
+              mutable shadow_slots : (string * int) list;
+              mutable shadow_on : bool }
 
 let new_func bounce =
   { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
-    handler = None; lines = 0; fresh_root = true }
+    handler = None; lines = 0; fresh_root = true; shadow_slots = [];
+    shadow_on = true }
 
 let fresh f =
   f.tmp <- f.tmp + 1;
@@ -123,9 +126,99 @@ let fresh_label f base =
   f.lab <- f.lab + 1;
   Printf.sprintf "L_%s_%d" base f.lab
 
+(* Shadow-stack mirroring lives here, in the one exit every emitted
+   instruction passes through, because the alternative -- teaching
+   three hundred emission sites which of their registers are roots
+   -- is a list that goes stale the first time someone adds a site.
+   A heap value can only arrive in a register three ways: a load, a
+   call result, or the add-x-0 copy this compiler uses instead of a
+   move. Everything else is arithmetic on words that have already
+   lost their pointerhood. The rule is a blacklist on purpose: an
+   instruction shape this function does not recognize gets mirrored,
+   so a future emission site errs toward retaining an object, never
+   toward losing one.
+
+   The exceptions are few and named. A code pointer must never look
+   like a root, the float math externs answer in f64 registers the
+   backend will not store as i64, the bounce flag and identifier
+   counter are plain integers read on every call, and the shadow
+   stack's own bookkeeping is not heap. Scalar calls that do get
+   mirrored (a string length, a comparison) cost one store and are
+   rejected by the marker's range and bitmap checks; that is the
+   contract, positions precise and contents conservative, and it is
+   also what makes a float bit pattern in a slot harmless.
+
+   Slots are per register name and the frame size is known by the
+   time the function prints, the same trick max_args already uses.
+   A register later reassigned with a scalar leaves a stale slot
+   behind, which retains at most one object until the frame dies;
+   clearing on every scalar write would cost more than it saves and
+   would need the same blacklist to be exact, which it is not. *)
+let scalar_ops =
+  [ "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or"; "xor";
+    "shl"; "ashr"; "lshr"; "eq"; "ne"; "slt"; "sle"; "sgt"; "sge";
+    "ult"; "ule"; "ugt"; "uge"; "not"; "fadd"; "fsub"; "fmul"; "fdiv";
+    "fneg"; "fptosi"; "sitofp"; "stack_alloc"; "arena_alloc"; "alloc" ]
+
+let mirror f line =
+  if f.shadow_on then
+    match String.index_opt line '=' with
+    | Some i when i > 1 && line.[i - 1] = ' ' && i + 2 < String.length line ->
+        let reg = String.sub line 0 (i - 1) in
+        let rhs = String.sub line (i + 2) (String.length line - i - 2) in
+        let starts p =
+          String.length rhs >= String.length p
+          && String.sub rhs 0 (String.length p) = p
+        in
+        let first_word =
+          match String.index_opt rhs ' ' with
+          | Some j -> String.sub rhs 0 j
+          | None -> rhs
+        in
+        let wanted =
+          if reg = "v_shadow" || reg = "v_argbuf" then false
+          else if starts "load " then
+            (* Only word loads can carry a pointer, and the bounce
+               flag and counter never do. *)
+            let n = String.length rhs in
+            n > 7 && String.sub rhs (n - 7) 7 = " as i64"
+            && rhs <> "load " ^ f.bounce ^ "+24 as i64"
+            && rhs <> "load " ^ f.bounce ^ "+40 as i64"
+          else if starts "call @" then
+            not (starts "call @ocaml_code_of" || starts "call @sa_math_"
+                 || starts "call @ocaml_gc_shadow"
+                 || starts "call @ocaml_gc_stat_word")
+          else if starts "add " then
+            (* The copy, and only the copy: add x, 0. *)
+            let n = String.length rhs in
+            n > 3 && String.sub rhs (n - 3) 3 = ", 0"
+          else if List.mem first_word scalar_ops then false
+          else
+            (* A bare constant is scalar; anything else is a shape
+               this function has not met, and it mirrors. *)
+            let c = rhs.[0] in
+            not ((c >= '0' && c <= '9') || c = '-' || c = '&')
+        in
+        if wanted then begin
+          let slot =
+            match List.assoc_opt reg f.shadow_slots with
+            | Some n -> n
+            | None ->
+                let n = List.length f.shadow_slots in
+                f.shadow_slots <- (reg, n) :: f.shadow_slots;
+                n
+          in
+          f.lines <- f.lines + 1;
+          Printf.bprintf f.buf "    store v_shadow+%d, %s as i64\n"
+            (8 * slot) reg
+        end
+    | _ -> ()
+
 let emit f fmt =
   f.lines <- f.lines + 1;
-  Printf.ksprintf (fun s -> Buffer.add_string f.buf ("    " ^ s ^ "\n")) fmt
+  Printf.ksprintf
+    (fun s -> Buffer.add_string f.buf ("    " ^ s ^ "\n"); mirror f s)
+    fmt
 
 let label f l = f.lines <- f.lines + 1; Buffer.add_string f.buf (l ^ ":\n")
 
@@ -1882,7 +1975,12 @@ type prim_entry = {
    Initialization splits by unit in compile, which is where the
    real offender was: sweep's main had reached 8896 lines while
    every runtime function sat under 400. *)
-let line_budget = 1150
+(* Mirror stores count toward the budget like any other line, and
+   they add roughly a third to a function that touches the heap a
+   lot, so the budget and the prediction below both tightened when
+   the collector landed. The sweep found this the honest way: a
+   function that fit at 1800 lines came back at 2242. *)
+let line_budget = 850
 
 let expr_weight e =
   let n = ref 0 and unsafe = ref false in
@@ -1938,7 +2036,7 @@ let rec gen f (env : env) e : string =
     | Texp_record _ -> true
     | _ -> false
   in
-  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 3 > 1850)) then
+  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 5 > 1750)) then
     match outline_expr f env e with
     | Some r -> r
     | None -> gen_here f env e
@@ -4414,6 +4512,79 @@ and gen_stdlib_module f env loc m name args =
       arity 1;
       box_sized f 64
         (untag f (apply_regs f (runtime_value f loc name) (regs ())))
+  (* The Gc module over the real collector. There is one heap here,
+     not a minor and a major, so the record says exactly that:
+     minor and promoted words are zero because no such heap exists,
+     major words are every word ever allocated including headers,
+     and live, free and largest-free come from the last sweep.
+     Gc.stat collects first, as stock does, so its readings are
+     current; quick_stat reports the last sweep without paying for
+     a new one. compact collects and cannot do more, because a
+     non-moving collector has nothing to slide together, and
+     compactions stays zero rather than pretending. Finalisers,
+     alarms and the control record refuse by name: a finaliser that
+     silently never runs, or a Gc.set that silently changes nothing,
+     would be worse than the refusal. *)
+  | ("Gc", ("stat" | "quick_stat")) ->
+      arity 1;
+      let _ = regs () in
+      if name = "stat" then ignore (call "ocaml_gc_collect_now" []);
+      let w i = tag_int f (call "ocaml_gc_stat_word" [ string_of_int i ]) in
+      let fw i =
+        let n = call "ocaml_gc_stat_word" [ string_of_int i ] in
+        let x = fresh f in
+        emit f "%s = sitofp %s" x n;
+        box_float f x
+      in
+      let zero_f () = box_float f (float_bits_reg f 0.) in
+      alloc_block f 0
+        [ zero_f (); zero_f (); fw 1; imm_reg f 0L; w 0; w 2;
+          imm_reg f 1L; w 3; w 4; w 5; w 6; w 7; w 6; imm_reg f 0L;
+          w 2 ]
+  | ("Gc", "counters") ->
+      arity 1;
+      let _ = regs () in
+      let n = call "ocaml_gc_stat_word" [ "1" ] in
+      let x = fresh f in
+      emit f "%s = sitofp %s" x n;
+      alloc_block f 0
+        [ box_float f (float_bits_reg f 0.);
+          box_float f (float_bits_reg f 0.); box_float f x ]
+  | ("Gc", "minor_words") ->
+      arity 1; let _ = regs () in box_float f (float_bits_reg f 0.)
+  | ("Gc", "allocated_bytes") ->
+      arity 1;
+      let _ = regs () in
+      let n = call "ocaml_gc_stat_word" [ "1" ] in
+      let b = fresh f in
+      emit f "%s = mul %s, 8" b n;
+      let x = fresh f in
+      emit f "%s = sitofp %s" x b;
+      box_float f x
+  | ("Gc", ("minor" | "major" | "full_major" | "compact")) ->
+      arity 1;
+      let _ = regs () in
+      let _ = call "ocaml_gc_collect_now" [] in
+      unit_reg f
+  | ("Gc", "major_slice") ->
+      arity 1;
+      let _ = regs () in
+      let _ = call "ocaml_gc_collect_now" [] in
+      imm_reg f 0L
+  | ("Gc", ("finalise" | "finalise_last" | "finalise_release")) ->
+      unsupported loc
+        "Stdlib.Gc.%s (the collector runs no finalisers yet, and one \
+         that silently never ran would be worse than this refusal; \
+         channels therefore leak their fd until that section)"
+        name
+  | ("Gc", ("get" | "set" | "create_alarm" | "delete_alarm" | "print_stat"
+            | "get_minor_free" | "get_bucket" | "get_credit"
+            | "huge_fallback_count" | "eventlog_pause" | "eventlog_resume")) ->
+      unsupported loc
+        "Stdlib.Gc.%s (one non-moving heap has no minor heap, buckets \
+         or control record to report honestly; Gc.stat and the \
+         OCAML_SA_GC_* variables are the real surface)"
+        name
   | _ ->
       unsupported loc
         "Stdlib.%s.%s (not vendored and no row in the primitive table; \
@@ -5126,7 +5297,7 @@ and gen_tail f env (self : (Ident.t * string list) option) e =
     | Texp_record _ -> true
     | _ -> false
   in
-  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 3 > 1850)) then
+  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 5 > 1750)) then
     match outline_closure f env e with
     | Some clos -> emit_bounce f clos [ unit_reg f ]
     | None -> gen_tail_here f env self e
@@ -5279,6 +5450,11 @@ let runtime = {|
 @extern sa_md5(&data: ptr, len: u64, &out: ptr) -> i64
 @extern sa_crypto_random_bytes(&buf: ptr, len: u64) -> i64
 @extern sa_time_unix_ns() -> i64
+@extern sa_time_instant_ns() -> i64
+@extern mmap(addr: i64, len: u64, prot: i64, flags: i64, fd: i64, off: i64) -> i64
+@extern mprotect(addr: i64, len: u64, prot: i64) -> i64
+@extern sa_modstate_get_u64(key: u64) -> u64
+@extern sa_modstate_set_u64(key: u64, value: u64) -> i32
 @extern sa_time_cpu_ns() -> i64
 @extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
 @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
@@ -5336,29 +5512,1012 @@ let runtime = {|
 @const OCAML_SH_C = utf8:"-c"
 @const OCAML_SH_DASH = utf8:"--"
 
-// The one allocation entry for every OCaml heap block. arena_alloc
-// transfers ownership to the arena at birth, which is exactly the
-// lifetime a garbage-collected block has: nothing releases it, and
-// the aligned pointer derived here stays valid because the root
-// never goes away. The heap base is not aligned, so we over-allocate
-// and align here: immediates are odd, blocks must be even. Layout is
-// the real 4.14.1 one, header at -8 (wosize lsl 10, white, tag),
-// fields from offset 0. A later GC replaces this function, not the
-// frontend.
+@const OCAML_GC_PREFIX = utf8:"ocaml-sa gc: "
+@const OCAML_GC_HEAP_KB = utf8:"OCAML_SA_GC_HEAP_KB"
+@const OCAML_GC_MAX_KB = utf8:"OCAML_SA_GC_MAX_KB"
+@const OCAML_GC_OFF = utf8:"OCAML_SA_GC_OFF"
+@const OCAML_GC_POISON = utf8:"OCAML_SA_GC_POISON"
+@const OCAML_GC_VERBOSE = utf8:"OCAML_SA_GC_VERBOSE"
+@const OCAML_GC_EVERY = utf8:"OCAML_SA_GC_EVERY"
+@const OCAML_GC_BADENV = utf8:"bad GC environment value (want a plain non-negative decimal): "
+@const OCAML_GC_MMAP = utf8:"mmap failed during GC setup, errno "
+@const OCAML_GC_MPROTECT = utf8:"mprotect failed while growing the heap, errno "
+@const OCAML_GC_SHADOW = utf8:"shadow stack overflow (32 MiB of roots; recursion this deep wants a bigger shadow stack, not a silent truncation)"
+@const OCAML_GC_TAG = utf8:"marker met tag 249/251, which this compiler never emits; the heap is corrupt or a new block shape landed without teaching the marker"
+@const OCAML_GC_OOM = utf8:"out of memory: requested words "
+@const OCAML_GC_OOM2 = utf8:", heap words "
+@const OCAML_GC_OOM3 = utf8:", live words after collecting "
+@const OCAML_GC_OOM4 = utf8:", collections "
+@const OCAML_GC_OOM5 = utf8:", cap words "
+@const OCAML_GC_OOM6 = utf8:" (raise OCAML_SA_GC_MAX_KB if the working set is real)"
+@const OCAML_GC_V1 = utf8:"collect "
+@const OCAML_GC_V2 = utf8:": live words "
+@const OCAML_GC_V3 = utf8:", heap words "
+@const OCAML_GC_V4 = utf8:", pause ns "
+
+// ---------- the garbage collector ----------
+//
+// A non-moving mark-sweep collector over one reserved address range.
+// Non-moving is the load-bearing choice: physical equality, the
+// addresses sa_std keeps, and code pointers in closures all stay
+// true without a write barrier or a forwarding story, and the price
+// (fragmentation) is paid openly with coalescing free lists and a
+// heap that grows when the live set says it should.
+//
+// The heap is one PROT_NONE|MAP_NORESERVE reservation (2 GiB by
+// default) committed from the bottom with mprotect, so membership
+// is a range comparison and a block's identity never depends on
+// which chunk it landed in. Blocks are an even number of words
+// (header plus fields, one slack word when the fields are even),
+// which keeps every header 16-aligned, every split remainder usable
+// (the smallest free block is two words: size, next), and the sweep
+// a plain linear walk whose step comes from the header itself. A
+// bitmap with one bit per word records object starts, because root
+// slots are position-precise but content-conservative: a slot may
+// hold the bit pattern of a float that happens to look like a heap
+// address, and only the bitmap can tell an object start from the
+// middle of a block. Fields go through the same validation, so Obj
+// tricks and fake pointers stop at the same gate.
+//
+// Roots come from a shadow stack, not the machine stack. Generated
+// functions mirror every register that can hold a heap value into a
+// flat frame (the emitter does it; see emit in the frontend), the
+// trampoline restores the top around each call_indirect, and the
+// hand-written runtime pushes its own small frames where a local
+// has to survive an allocation or user code. The shared bounce
+// buffer is the other root set, scanned by its real layout rather
+// than as the tag-0 block it pretends to be. Conservative machine
+// stack scanning was considered as a cross-check and dropped: the
+// backend gives no stack bounds, and the poison debug mode catches
+// missed roots more honestly than a guessed range would.
+//
+// Collection runs only inside ocaml_alloc (or an explicit Gc call),
+// single-threaded, stop-the-world. Exhaustion collects first, grows
+// second, and fails loudly with readings third. Nothing here reads
+// the environment after startup, and nothing allocates OCaml blocks.
+
+// A fatal GC error: prefix, message, newline, exit 2. Never a
+// silent fallback, never the backend arena's 235.
+@ocaml_gc_fatal(msg: ptr, len: i64) -> i64:
+L_ENTRY:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &msg, len)
+    c = call @sa_io_write_all(3, &OCAML_NL, 1)
+    call @sys_exit(2)
+    return 0
+
+@ocaml_gc_fatal_num(msg: ptr, len: i64, n: i64) -> i64:
+L_ENTRY:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &msg, len)
+    call @ocaml_eprint_i64(n)
+    c = call @sa_io_write_all(3, &OCAML_NL, 1)
+    call @sys_exit(2)
+    return 0
+
+// One environment variable, read once at startup. Missing answers
+// -1; anything that is not a plain decimal dies loudly with the
+// variable's name, because a typo'd heap size that silently becomes
+// the default is exactly the kind of lie this project refuses.
+@ocaml_gc_env(name: ptr, nlen: i64) -> i64:
+L_ENTRY:
+    d = call @sa_env_get(&name, nlen)
+    missing = eq d, 0
+    br missing -> L_NO, L_OK
+L_NO:
+    return -1
+L_OK:
+    len = load d+0 as i64
+    empty = eq len, 0
+    br empty -> L_BAD, L_GO
+L_GO:
+    v = 0
+    i = 0
+L_C:
+    more = slt i, len
+    br more -> L_B, L_DONE
+L_B:
+    off = add i, 16
+    p = add d, off
+    c = load p+0 as u8
+    lo = slt c, 48
+    br lo -> L_BAD, L_1
+L_1:
+    hi = sgt c, 57
+    br hi -> L_BAD, L_2
+L_2:
+    v = mul v, 10
+    dig = sub c, 48
+    v = add v, dig
+    huge = sgt v, 1099511627776
+    br huge -> L_BAD, L_3
+L_3:
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return v
+L_BAD:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_BADENV, 62)
+    e = call @sa_io_write_all(3, &name, nlen)
+    g = call @sa_io_write_all(3, &OCAML_NL, 1)
+    call @sys_exit(2)
+    return 0
+
+// Anonymous mmap that either works or says why not. The backend's
+// six-argument mmap is the bare syscall, so failure is a negative
+// errno in the register, never -1 in general; the probe report has
+// the table. flags 16418 is MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE.
+@ocaml_gc_mmap(len: i64, prot: i64) -> i64:
+L_ENTRY:
+    p = call @mmap(0, len, prot, 16418, -1, 0)
+    bad = slt p, 0
+    br bad -> L_BAD, L_OK
+L_BAD:
+    e = sub 0, p
+    r = call @ocaml_gc_fatal_num(&OCAML_GC_MMAP, 35, e)
+    return 0
+L_OK:
+    return p
+
+@ocaml_gc_init() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_mmap(4096, 3)
+    x = call @sa_modstate_set_u64(3405737795, st)
+    heap_kb = call @ocaml_gc_env(&OCAML_GC_HEAP_KB, 19)
+    d1 = slt heap_kb, 0
+    br d1 -> L_D1, L_1
+L_D1:
+    heap_kb = 8192
+L_1:
+    max_kb = call @ocaml_gc_env(&OCAML_GC_MAX_KB, 18)
+    d2 = slt max_kb, 0
+    br d2 -> L_D2, L_2
+L_D2:
+    max_kb = 2097152
+L_2:
+    small = slt max_kb, heap_kb
+    br small -> L_3, L_4
+L_3:
+    heap_kb = add max_kb, 0
+L_4:
+    flags = 0
+    off = call @ocaml_gc_env(&OCAML_GC_OFF, 15)
+    o1 = sgt off, 0
+    br o1 -> L_OFF, L_5
+L_OFF:
+    flags = or flags, 1
+L_5:
+    poi = call @ocaml_gc_env(&OCAML_GC_POISON, 18)
+    o2 = sgt poi, 0
+    br o2 -> L_POI, L_6
+L_POI:
+    flags = or flags, 2
+L_6:
+    ver = call @ocaml_gc_env(&OCAML_GC_VERBOSE, 19)
+    o3 = sgt ver, 0
+    br o3 -> L_VER, L_7
+L_VER:
+    flags = or flags, 4
+L_7:
+    ev = call @ocaml_gc_env(&OCAML_GC_EVERY, 17)
+    o4 = sgt ev, 0
+    br o4 -> L_EV, L_7b
+L_EV:
+    flags = or flags, 8
+L_7b:
+    store st+128, flags as i64
+    cap = mul max_kb, 1024
+    cap = add cap, 4095
+    cap = and cap, -4096
+    store st+120, cap as i64
+    base = call @ocaml_gc_mmap(cap, 0)
+    store st+0, base as i64
+    committed = mul heap_kb, 1024
+    committed = add committed, 4095
+    committed = and committed, -4096
+    z = eq committed, 0
+    br z -> L_Z, L_8
+L_Z:
+    committed = 4096
+L_8:
+    r = call @mprotect(base, committed, 3)
+    bad = slt r, 0
+    br bad -> L_BADP, L_9
+L_BADP:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
+L_9:
+    store st+8, committed as i64
+    bm = sdiv cap, 64
+    bm = add bm, 4096
+    bitmap = call @ocaml_gc_mmap(bm, 3)
+    store st+56, bitmap as i64
+    shadow = call @ocaml_gc_mmap(33554432, 3)
+    store st+32, shadow as i64
+    store st+40, shadow as i64
+    shend = add shadow, 33554432
+    store st+48, shend as i64
+    ms = sdiv cap, 2
+    ms = add ms, 4096
+    mstack = call @ocaml_gc_mmap(ms, 3)
+    store st+64, mstack as i64
+    return st
+
+// The state pointer lives in one sa_modstate slot, inserted first so
+// the linear scan behind it costs almost nothing. That one slot is
+// what lets ocaml_alloc keep its two-argument signature.
+@ocaml_gc_state() -> i64:
+L_ENTRY:
+    st = call @sa_modstate_get_u64(3405737795)
+    z = eq st, 0
+    br z -> L_INIT, L_OK
+L_INIT:
+    st = call @ocaml_gc_init()
+L_OK:
+    return st
+
+// Push a flat root frame of n words, zeroed, and answer its base.
+// Generated functions never pop their own frame: the trampoline
+// restores the top around call_indirect, which covers returns,
+// tail bounces and exceptions with one mechanism instead of three.
+@ocaml_gc_shadow_push(n: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    top = load st+40 as i64
+    bytes = mul n, 8
+    nt = add top, bytes
+    shend = load st+48 as i64
+    over = sgt nt, shend
+    br over -> L_OVER, L_OK
+L_OVER:
+    r = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
+    return 0
+L_OK:
+    store st+40, nt as i64
+    m = call @memset(&top, 0, bytes)
+    return top
+
+@ocaml_gc_shadow_top() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    top = load st+40 as i64
+    return top
+
+@ocaml_gc_shadow_restore(top: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    store st+40, top as i64
+    return
+
+// Object-start bitmap, one bit per word of the reservation.
+@ocaml_gc_bit(st: i64, p: i64) -> i64:
+L_ENTRY:
+    base = load st+0 as i64
+    off = sub p, base
+    word = sdiv off, 8
+    byte = sdiv word, 8
+    bm = load st+56 as i64
+    q = add bm, byte
+    v = load q+0 as u8
+    sh = and word, 7
+    t = lshr v, sh
+    r = and t, 1
+    return r
+
+@ocaml_gc_bit_set(st: i64, p: i64, on: i64) -> void:
+L_ENTRY:
+    base = load st+0 as i64
+    off = sub p, base
+    word = sdiv off, 8
+    byte = sdiv word, 8
+    bm = load st+56 as i64
+    q = add bm, byte
+    v = load q+0 as u8
+    sh = and word, 7
+    one = shl 1, sh
+    br on -> L_ON, L_OFF
+L_ON:
+    v = or v, one
+    jmp L_ST
+L_OFF:
+    m = not one
+    v = and v, m
+L_ST:
+    store q+0, v as u8
+    return
+
+// Is this word a pointer to a real object? Immediates and the
+// recursive-module null sentinel answer no at once. An even word
+// has to land inside the committed heap, sit 8 mod 16 from the base
+// (headers are 16-aligned, values point one word in), and carry an
+// object-start bit. The bit is the part that cannot be skipped: a
+// float bit pattern that points into the middle of a block would
+// otherwise have a field read as a header.
+@ocaml_gc_is_obj(st: i64, v: i64) -> i64:
+L_ENTRY:
+    odd = and v, 1
+    br odd -> L_NO, L_1
+L_1:
+    z = eq v, 0
+    br z -> L_NO, L_2
+L_2:
+    base = load st+0 as i64
+    off = sub v, base
+    lo = slt off, 8
+    br lo -> L_NO, L_3
+L_3:
+    committed = load st+8 as i64
+    hi = sge off, committed
+    br hi -> L_NO, L_4
+L_4:
+    a = and off, 15
+    al = eq a, 8
+    br al -> L_5, L_NO
+L_5:
+    hdr = sub v, 8
+    r = call @ocaml_gc_bit(st, hdr)
+    return r
+L_NO:
+    return 0
+
+// Mark on push, so the stack holds each live object at most once
+// and its size is bounded by the object count.
+@ocaml_gc_mark_value(st: i64, v: i64) -> void:
+L_ENTRY:
+    ok = call @ocaml_gc_is_obj(st, v)
+    br ok -> L_GO, L_NO
+L_NO:
+    return
+L_GO:
+    hdr = load v-8 as i64
+    marked = and hdr, 256
+    br marked -> L_NO2, L_1
+L_NO2:
+    return
+L_1:
+    h2 = or hdr, 256
+    store v-8, h2 as i64
+    top = load st+72 as i64
+    ms = load st+64 as i64
+    off = mul top, 8
+    p = add ms, off
+    store p+0, v as i64
+    top = add top, 1
+    store st+72, top as i64
+    return
+
+@ocaml_gc_mark_range(st: i64, p: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    q = add p, off
+    v = load q+0 as i64
+    call @ocaml_gc_mark_value(st, v)
+    i = add i, 1
+    jmp L_C
+L_E:
+    return
+
+// The bounce buffer by its real layout. It is marked by hand and
+// never scanned as the tag-0 block it pretends to be: word 1 the
+// pending closure, word 4 the exception when one is pending, words
+// 6..22 the builtin identifiers and shared empty array, the
+// argument area unconditionally up to the count (apply clears the
+// bounce flag before it uses the arguments, so scanning by flag
+// would miss roots at the most dangerous moment), and every global
+// slot from 2071 to the end of the block, hidden values included.
+@ocaml_gc_mark_bounce(st: i64) -> void:
+L_ENTRY:
+    b = load st+24 as i64
+    z = eq b, 0
+    br z -> L_NO, L_GO
+L_NO:
+    return
+L_GO:
+    hdr = load b-8 as i64
+    h2 = or hdr, 256
+    store b-8, h2 as i64
+    clos = load b+8 as i64
+    call @ocaml_gc_mark_value(st, clos)
+    pend = load b+24 as i64
+    br pend -> L_EXN, L_1
+L_EXN:
+    e = load b+32 as i64
+    call @ocaml_gc_mark_value(st, e)
+L_1:
+    p = add b, 48
+    call @ocaml_gc_mark_range(st, p, 17)
+    n = load b+16 as i64
+    lo = slt n, 0
+    br lo -> L_CL0, L_2
+L_CL0:
+    n = 0
+L_2:
+    hi = sgt n, 1024
+    br hi -> L_CL1, L_3
+L_CL1:
+    n = 1024
+L_3:
+    args = add b, 8376
+    call @ocaml_gc_mark_range(st, args, n)
+    words = lshr hdr, 10
+    gn = sub words, 2071
+    g = add b, 16568
+    call @ocaml_gc_mark_range(st, g, gn)
+    return
+
+// Scan one marked object by tag. Ordinary tags follow every field.
+// A suspension (246) and a forward (250) follow field 0, and the
+// forward block itself stays, because aliases hold it. A closure
+// (247) never follows field 0: that word is a code pointer, and
+// field 1 is an odd closinfo the validator would skip anyway. An
+// exception identifier (248) follows its name. Strings, floats,
+// float arrays and custom blocks (252..255) are leaves; the custom
+// kind word is a bare 32/64/65, not a pointer. Tags 249 and 251 are
+// never emitted, so meeting one means corruption and says so.
+@ocaml_gc_scan(st: i64, v: i64) -> void:
+L_ENTRY:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    leaf = sge tag, 252
+    br leaf -> L_DONE, L_1
+L_1:
+    a = eq tag, 249
+    br a -> L_BAD, L_2
+L_2:
+    b = eq tag, 251
+    br b -> L_BAD, L_3
+L_BAD:
+    r = call @ocaml_gc_fatal(&OCAML_GC_TAG, 132)
+    return
+L_3:
+    c = eq tag, 247
+    br c -> L_CLOS, L_4
+L_CLOS:
+    p = add v, 16
+    n = sub words, 2
+    pos = sgt n, 0
+    br pos -> L_CR, L_DONE
+L_CR:
+    call @ocaml_gc_mark_range(st, p, n)
+    return
+L_4:
+    d = eq tag, 246
+    br d -> L_ONE, L_5
+L_5:
+    e = eq tag, 250
+    br e -> L_ONE, L_6
+L_6:
+    g = eq tag, 248
+    br g -> L_ONE, L_ALL
+L_ONE:
+    z = eq words, 0
+    br z -> L_DONE, L_ONER
+L_ONER:
+    call @ocaml_gc_mark_range(st, v, 1)
+    return
+L_ALL:
+    call @ocaml_gc_mark_range(st, v, words)
+L_DONE:
+    return
+
+// Free lists: exact buckets up to 128 words (state+256, one slot
+// per even size), one first-fit list past that. The sweep coalesces
+// adjacent dead space before anything lands here, which is what
+// keeps a non-moving heap usable without a compactor.
+@ocaml_gc_push_free(st: i64, p: i64, total: i64) -> void:
+L_ENTRY:
+    store p+0, total as i64
+    small = sle total, 128
+    br small -> L_B, L_L
+L_B:
+    idx = sdiv total, 2
+    off = mul idx, 8
+    slot = add st, 256
+    slot = add slot, off
+    head = load slot+0 as i64
+    store p+8, head as i64
+    store slot+0, p as i64
+    return
+L_L:
+    head = load st+136 as i64
+    store p+8, head as i64
+    store st+136, p as i64
+    return
+
+@ocaml_gc_collect(st: i64) -> void:
+L_ENTRY:
+    t0 = call @sa_time_instant_ns()
+    c0 = call @sa_time_cpu_ns()
+    store st+72, 0 as i64
+    call @ocaml_gc_mark_bounce(st)
+    shb = load st+32 as i64
+    sht = load st+40 as i64
+    shn = sub sht, shb
+    shn = sdiv shn, 8
+    call @ocaml_gc_mark_range(st, shb, shn)
+L_MARK:
+    top = load st+72 as i64
+    more = sgt top, 0
+    br more -> L_POP, L_SWEEP
+L_POP:
+    top = sub top, 1
+    store st+72, top as i64
+    ms = load st+64 as i64
+    off = mul top, 8
+    p = add ms, off
+    v = load p+0 as i64
+    call @ocaml_gc_scan(st, v)
+    jmp L_MARK
+L_SWEEP:
+    slots = add st, 256
+    m = call @memset(&slots, 0, 520)
+    store st+136, 0 as i64
+    base = load st+0 as i64
+    bump = load st+16 as i64
+    limit = add base, bump
+    flags = load st+128 as i64
+    poison = and flags, 2
+    p = add base, 0
+    run = 0
+    run_words = 0
+    live = 0
+    live_b = 0
+    free_w = 0
+    free_b = 0
+    largest = 0
+L_C:
+    more = slt p, limit
+    br more -> L_ONE, L_FLUSH_END
+L_ONE:
+    isobj = call @ocaml_gc_bit(st, p)
+    br isobj -> L_OBJ, L_FREEBLK
+L_FREEBLK:
+    total = load p+0 as i64
+    jmp L_DEAD
+L_OBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    marked = and hdr, 256
+    br marked -> L_LIVE, L_KILL
+L_KILL:
+    call @ocaml_gc_bit_set(st, p, 0)
+    br poison -> L_POISON, L_DEAD
+L_POISON:
+    nb = mul total, 8
+    q = call @memset(&p, 90, nb)
+L_DEAD:
+    z = eq run, 0
+    br z -> L_RUN0, L_RUN1
+L_RUN0:
+    run = add p, 0
+    run_words = 0
+L_RUN1:
+    run_words = add run_words, total
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_LIVE:
+    h2 = and hdr, -257
+    store p+0, h2 as i64
+    z2 = eq run, 0
+    br z2 -> L_NORUN, L_FLUSH
+L_FLUSH:
+    call @ocaml_gc_push_free(st, run, run_words)
+    free_w = add free_w, run_words
+    free_b = add free_b, 1
+    big = sgt run_words, largest
+    br big -> L_BIG, L_F1
+L_BIG:
+    largest = add run_words, 0
+L_F1:
+    run = 0
+L_NORUN:
+    live = add live, total
+    live_b = add live_b, 1
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_FLUSH_END:
+    z3 = eq run, 0
+    br z3 -> L_STATS, L_FE
+L_FE:
+    call @ocaml_gc_push_free(st, run, run_words)
+    free_w = add free_w, run_words
+    free_b = add free_b, 1
+    big2 = sgt run_words, largest
+    br big2 -> L_BIG2, L_STATS
+L_BIG2:
+    largest = add run_words, 0
+L_STATS:
+    store st+96, live as i64
+    store st+152, live_b as i64
+    store st+160, free_w as i64
+    store st+168, free_b as i64
+    store st+176, largest as i64
+    n = load st+80 as i64
+    n = add n, 1
+    store st+80, n as i64
+    t1 = call @sa_time_instant_ns()
+    pause = sub t1, t0
+    tot = load st+104 as i64
+    tot = add tot, pause
+    store st+104, tot as i64
+    mx = load st+112 as i64
+    bigger = sgt pause, mx
+    br bigger -> L_MX, L_1
+L_MX:
+    store st+112, pause as i64
+L_1:
+    c1 = call @sa_time_cpu_ns()
+    cpu = sub c1, c0
+    ct = load st+184 as i64
+    ct = add ct, cpu
+    store st+184, ct as i64
+    verbose = and flags, 4
+    br verbose -> L_V, L_E
+L_V:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_V1, 8)
+    call @ocaml_eprint_i64(n)
+    d = call @sa_io_write_all(3, &OCAML_GC_V2, 13)
+    call @ocaml_eprint_i64(live)
+    e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
+    committed = load st+8 as i64
+    hw = sdiv committed, 8
+    call @ocaml_eprint_i64(hw)
+    g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
+    call @ocaml_eprint_i64(pause)
+    h = call @sa_io_write_all(3, &OCAML_NL, 1)
+L_E:
+    return
+
+// Try to satisfy total words without collecting: an exact bucket
+// first, then the bump pointer, then first fit over the large list
+// with a split. Answers the header address or 0.
+@ocaml_gc_try(st: i64, total: i64) -> i64:
+L_ENTRY:
+    small = sle total, 128
+    br small -> L_B, L_BUMP
+L_B:
+    idx = sdiv total, 2
+    off = mul idx, 8
+    slot = add st, 256
+    slot = add slot, off
+    head = load slot+0 as i64
+    z = eq head, 0
+    br z -> L_BUMP, L_POP
+L_POP:
+    nxt = load head+8 as i64
+    store slot+0, nxt as i64
+    return head
+L_BUMP:
+    bump = load st+16 as i64
+    bytes = mul total, 8
+    nt = add bump, bytes
+    committed = load st+8 as i64
+    fits = sle nt, committed
+    br fits -> L_BUMPHIT, L_BIGGER
+L_BUMPHIT:
+    base = load st+0 as i64
+    p = add base, bump
+    store st+16, nt as i64
+    return p
+L_BIGGER:
+    k = sdiv total, 2
+    k = add k, 1
+L_BC:
+    more = sle k, 64
+    br more -> L_BONE, L_LARGE
+L_BONE:
+    off = mul k, 8
+    slot = add st, 256
+    slot = add slot, off
+    head = load slot+0 as i64
+    z5 = eq head, 0
+    br z5 -> L_BNEXT, L_BTAKE
+L_BNEXT:
+    k = add k, 1
+    jmp L_BC
+L_BTAKE:
+    nxt = load head+8 as i64
+    store slot+0, nxt as i64
+    size = mul k, 2
+    rem = sub size, total
+    off2 = mul total, 8
+    q = add head, off2
+    call @ocaml_gc_push_free(st, q, rem)
+    return head
+L_LARGE:
+    prev = 0
+    cur = load st+136 as i64
+L_C:
+    z2 = eq cur, 0
+    br z2 -> L_NONE, L_ONE
+L_ONE:
+    size = load cur+0 as i64
+    ok = sge size, total
+    br ok -> L_TAKE, L_NEXT
+L_NEXT:
+    prev = add cur, 0
+    cur = load cur+8 as i64
+    jmp L_C
+L_TAKE:
+    nxt = load cur+8 as i64
+    z3 = eq prev, 0
+    br z3 -> L_HEAD, L_MID
+L_HEAD:
+    store st+136, nxt as i64
+    jmp L_SPLIT
+L_MID:
+    store prev+8, nxt as i64
+L_SPLIT:
+    rem = sub size, total
+    z4 = eq rem, 0
+    br z4 -> L_RET, L_SPLIT2
+L_SPLIT2:
+    off = mul total, 8
+    q = add cur, off
+    call @ocaml_gc_push_free(st, q, rem)
+L_RET:
+    return cur
+L_NONE:
+    return 0
+
+// Double the committed heap, or take what the request needs if that
+// is more, up to the cap. Physical pages arrive on first touch, so
+// committing is cheap and the pause a big heap really pays is page
+// faults in the mutator, which is where they belong.
+@ocaml_gc_grow(st: i64, need_words: i64) -> i64:
+L_ENTRY:
+    committed = load st+8 as i64
+    cap = load st+120 as i64
+    want = mul committed, 2
+    bump = load st+16 as i64
+    nb = mul need_words, 8
+    req = add bump, nb
+    more = sgt req, want
+    br more -> L_REQ, L_1
+L_REQ:
+    want = add req, 0
+L_1:
+    want = add want, 4095
+    want = and want, -4096
+    over = sgt want, cap
+    br over -> L_CAP, L_2
+L_CAP:
+    want = add cap, 0
+L_2:
+    same = sle want, committed
+    br same -> L_NO, L_GO
+L_NO:
+    return 0
+L_GO:
+    base = load st+0 as i64
+    p = add base, committed
+    len = sub want, committed
+    r = call @mprotect(p, len, 3)
+    bad = slt r, 0
+    br bad -> L_BAD, L_OK
+L_BAD:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
+    return 0
+L_OK:
+    store st+8, want as i64
+    return 1
+
+@ocaml_gc_oom(st: i64, total: i64) -> i64:
+L_ENTRY:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_OOM, 31)
+    call @ocaml_eprint_i64(total)
+    c = call @sa_io_write_all(3, &OCAML_GC_OOM2, 13)
+    committed = load st+8 as i64
+    hw = sdiv committed, 8
+    call @ocaml_eprint_i64(hw)
+    d = call @sa_io_write_all(3, &OCAML_GC_OOM3, 30)
+    live = load st+96 as i64
+    call @ocaml_eprint_i64(live)
+    e = call @sa_io_write_all(3, &OCAML_GC_OOM4, 14)
+    n = load st+80 as i64
+    call @ocaml_eprint_i64(n)
+    g = call @sa_io_write_all(3, &OCAML_GC_OOM5, 12)
+    cap = load st+120 as i64
+    cw = sdiv cap, 8
+    call @ocaml_eprint_i64(cw)
+    h = call @sa_io_write_all(3, &OCAML_GC_OOM6, 54)
+    i = call @sa_io_write_all(3, &OCAML_NL, 1)
+    call @sys_exit(2)
+    return 0
+
+// Readings for the Gc module, by index, so the frontend builds the
+// stock record shape without knowing the state layout. Every number
+// is measured: 0 collections, 1 allocated words (headers included),
+// 2 heap words, 3 live words, 4 live blocks, 5 free words, 6 free
+// blocks, 7 largest free, 8 total pause ns, 9 longest pause ns,
+// 10 allocations, 11 collector cpu ns, 12 verbose.
+@ocaml_gc_stat_word(i: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    a = eq i, 0
+    br a -> L_0, L_1c
+L_0:
+    r = load st+80 as i64
+    return r
+L_1c:
+    a = eq i, 1
+    br a -> L_1, L_2c
+L_1:
+    r = load st+88 as i64
+    return r
+L_2c:
+    a = eq i, 2
+    br a -> L_2, L_3c
+L_2:
+    c = load st+8 as i64
+    r = sdiv c, 8
+    return r
+L_3c:
+    a = eq i, 3
+    br a -> L_3, L_4c
+L_3:
+    r = load st+96 as i64
+    return r
+L_4c:
+    a = eq i, 4
+    br a -> L_4, L_5c
+L_4:
+    r = load st+152 as i64
+    return r
+L_5c:
+    a = eq i, 5
+    br a -> L_5, L_6c
+L_5:
+    r = load st+160 as i64
+    return r
+L_6c:
+    a = eq i, 6
+    br a -> L_6, L_7c
+L_6:
+    r = load st+168 as i64
+    return r
+L_7c:
+    a = eq i, 7
+    br a -> L_7, L_8c
+L_7:
+    r = load st+176 as i64
+    return r
+L_8c:
+    a = eq i, 8
+    br a -> L_8, L_9c
+L_8:
+    r = load st+104 as i64
+    return r
+L_9c:
+    a = eq i, 9
+    br a -> L_9, L_10c
+L_9:
+    r = load st+112 as i64
+    return r
+L_10c:
+    a = eq i, 10
+    br a -> L_10, L_11c
+L_10:
+    r = load st+144 as i64
+    return r
+L_11c:
+    a = eq i, 11
+    br a -> L_11, L_12
+L_11:
+    r = load st+184 as i64
+    return r
+L_12:
+    flags = load st+128 as i64
+    v = and flags, 4
+    r = sdiv v, 4
+    return r
+
+@ocaml_gc_collect_now() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_gc_collect(st)
+    return 1
+
+// The one allocation entry for every OCaml heap block, now over the
+// collector's own heap. The fast path is a bucket pop or a bump;
+// failure collects, grows when the live set is most of the heap or
+// the request still does not fit, and only then gives up, loudly.
+// Fields arrive zeroed, which the arena never promised and the
+// marker depends on: a half-built block that meets a collection
+// has to be a legal shape, and zero is a word the marker skips.
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
-    words = add n, 1
-    bytes = mul words, 8
-    over = add bytes, 15
-    p = arena_alloc over
-    a1 = add p, 15
-    base = and a1, -16
+    st = call @ocaml_gc_state()
+    neg = slt n, 0
+    br neg -> L_OOM0, L_1
+L_1:
+    total = add n, 2
+    total = and total, -2
+    cap = load st+120 as i64
+    cw = sdiv cap, 8
+    huge = sgt total, cw
+    br huge -> L_OOM, L_2
+L_2:
+    eflags = load st+128 as i64
+    every = and eflags, 8
+    br every -> L_EVERY, L_2b
+L_EVERY:
+    call @ocaml_gc_collect(st)
+L_2b:
+    p = call @ocaml_gc_try(st, total)
+    z = eq p, 0
+    br z -> L_SLOW, L_HAVE
+L_SLOW:
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_GROW, L_COLLECT
+L_COLLECT:
+    call @ocaml_gc_collect(st)
+    live = load st+96 as i64
+    committed = load st+8 as i64
+    hw = sdiv committed, 8
+    t = mul live, 10
+    u = mul hw, 7
+    crowded = sgt t, u
+    br crowded -> L_GROWFIRST, L_RETRY
+L_GROWFIRST:
+    g = call @ocaml_gc_grow(st, total)
+L_RETRY:
+    p = call @ocaml_gc_try(st, total)
+    z2 = eq p, 0
+    br z2 -> L_GROW, L_HAVE
+L_GROW:
+    g2 = call @ocaml_gc_grow(st, total)
+    br g2 -> L_RETRY2, L_OOM
+L_RETRY2:
+    p = call @ocaml_gc_try(st, total)
+    z3 = eq p, 0
+    br z3 -> L_OOM, L_HAVE
+L_OOM0:
+    total = 0
+L_OOM:
+    r = call @ocaml_gc_oom(st, total)
+    return 0
+L_HAVE:
     sz = shl n, 10
     hdr = or sz, tag
-    store base+0, hdr as i64
-    v = add base, 8
-    return v
+    store p+0, hdr as i64
+    call @ocaml_gc_bit_set(st, p, 1)
+    fields = add p, 8
+    nb = sub total, 1
+    nb = mul nb, 8
+    m = call @memset(&fields, 0, nb)
+    aw = load st+88 as i64
+    aw = add aw, total
+    store st+88, aw as i64
+    ac = load st+144 as i64
+    ac = add ac, 1
+    store st+144, ac as i64
+    return fields
 
+// A note on the many small helpers below that allocate exactly
+// once and take heap parameters: they need no frame of their own,
+// because the caller's shadow frame (or the bounce roots) already
+// holds every argument for the whole call. That is only true while
+// they allocate once and never run user code. test/gc_gate.py keeps
+// the list honest by refusing a runtime function that allocates
+// twice, or calls ocaml_apply or lazy_force, without pushing a
+// frame.
+//
 // Strings and bytes, the real 4.14.1 block: String_tag 252 from
 // caml/mlvalues.h, the bytes themselves from offset 0, zero padding,
 // and the very last byte holding the padding count, so the length is
@@ -5849,7 +7008,9 @@ L_ENTRY:
 L_ZERO:
     n = 0
 L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(n, 0)
+    store fr+0, a as i64
     i = 0
 L_C:
     more = slt i, n
@@ -5863,6 +7024,7 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return a
 
 // getdents64 underneath, dot and dotdot already skipped, order the
@@ -5879,14 +7041,19 @@ L_ENTRY:
     br bad -> L_ERR, L_OK
 L_ERR:
     e = call @sa_last_errno()
+    fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
+    store fr+0, a0 as i64
     p0 = call @ocaml_raw_pair(a0, e)
+    call @ocaml_gc_shadow_restore(fr)
     !out
     return p0
 L_OK:
     h = load out+0 as i64
     count = call @sa_fs_dir_entries_len(h)
+    fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(count, 0)
+    store fr+0, a as i64
     slot = stack_alloc 24
     i = 0
 L_C:
@@ -5908,6 +7075,7 @@ L_B:
     jmp L_C
 L_E:
     p = call @ocaml_raw_pair(a, 0)
+    call @ocaml_gc_shadow_restore(fr)
     !slot
     !out
     return p
@@ -6230,11 +7398,15 @@ L_DONE:
 // run fails as Array.make.
 @ocaml_array_matrix(sx: i64, sy: i64, v: i64, bounce: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(2)
+    store fr+0, v as i64
     e = load bounce+176 as i64
     res = call @ocaml_array_make(sx, e, bounce)
+    store fr+8, res as i64
     bad = eq res, 0
     br bad -> L_BAD, L_ROWS
 L_BAD:
+    call @ocaml_gc_shadow_restore(fr)
     return 0
 L_ROWS:
     i = 0
@@ -6252,6 +7424,7 @@ L_STORE:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return res
 
 
@@ -6263,6 +7436,13 @@ L_ENTRY:
     fn = load vt+0 as i64
     return fn
 
+// The whole block starts as immediate 1s. It used to keep arena
+// garbage in most words, which was fine while nothing scanned it;
+// now the collector reads the global slots and the argument area,
+// and garbage there would be roots nobody chose. Registering the
+// buffer in GC state before the empty-array allocation is what
+// keeps the buffer itself alive across that allocation.
+//
 // The shared buffer main allocates once: bounce flag, closure,
 // count, exception pending flag and value, the identifier counter,
 // the builtin exception identifiers, 1024 words of headroom, then
@@ -6272,7 +7452,23 @@ L_ENTRY:
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
     p = call @ocaml_alloc(2071, 0)
+    st = call @ocaml_gc_state()
+    store st+24, p as i64
+    hdr = load p-8 as i64
+    words = lshr hdr, 10
+    i = 0
+L_FILL:
+    more = slt i, words
+    br more -> L_FB, L_SET
+L_FB:
+    off = mul i, 8
+    q = add p, off
+    store q+0, 1 as i64
+    i = add i, 1
+    jmp L_FILL
+L_SET:
     store p+0, 0 as i64
+    store p+16, 0 as i64
     store p+24, 0 as i64
     store p+40, 2 as i64
     e = call @ocaml_alloc(0, 0)
@@ -6305,13 +7501,33 @@ L_E:
 // stack and arena. Over-application copies the leftover arguments
 // to the heap first, because they have to survive the call that
 // consumes the first part, bounces included.
+//
+// This loop also owns frame discipline for the whole program. It
+// pushes its own small root frame (closure, arguments, leftover,
+// completed arguments, the partial-application pair, the result),
+// and around the one call_indirect it remembers the shadow top and
+// puts it back the moment the callee returns. That single restore
+// pops every generated frame below it, which is why generated
+// functions need no epilogue: an ordinary return, a tail bounce
+// and an exception on the return channel all arrive here the same
+// way. A self tail call keeps its frame and its parameter slots
+// simply follow the reassignment; temporaries from the previous
+// turn retain their objects for one extra turn, which this version
+// accepts and RESULT records. The argument count is cleared once
+// the arguments are consumed, so the bounce area does not retain
+// the last call's arguments for the rest of the program.
 @ocaml_apply(clos0: i64, args0: i64, n0: i64, bounce: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(8)
     clos = add clos0, 0
     args = add args0, 0
     n = add n0, 0
     head = 0
+    store fr+0, clos as i64
+    store fr+8, args as i64
 L_LOOP:
+    store fr+0, clos as i64
+    store fr+8, args as i64
     supplied = load clos+16 as i64
     shdr = load supplied-8 as i64
     s = lshr shdr, 10
@@ -6326,6 +7542,7 @@ L_NOTPART:
 L_PARTIAL:
     total = add s, n
     newsup = call @ocaml_alloc(total, 0)
+    store fr+32, newsup as i64
     call @ocaml_copy_words(newsup, supplied, s)
     off = mul s, 8
     dst = add newsup, off
@@ -6335,14 +7552,18 @@ L_PARTIAL:
     newclos = call @ocaml_alloc(size, 247)
     call @ocaml_copy_words(newclos, clos, size)
     store newclos+16, newsup as i64
+    store bounce+16, 0 as i64
+    call @ocaml_gc_shadow_restore(fr)
     return newclos
 L_OVER:
     remn = sub n, want
     rem = call @ocaml_alloc(remn, 0)
+    store fr+16, rem as i64
     off = mul want, 8
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
     res = call @ocaml_apply(clos, args, want, bounce)
+    store fr+48, res as i64
     pend = load bounce+24 as i64
     br pend -> L_RET, L_OVEROK
 L_OVEROK:
@@ -6367,16 +7588,22 @@ L_INPLACE:
     jmp L_CALL
 L_ALLOCC:
     complete = call @ocaml_alloc(arity, 0)
+    store fr+24, complete as i64
     call @ocaml_copy_words(complete, supplied, s)
     off = mul s, 8
     dst = add complete, off
     call @ocaml_copy_words(dst, args, n)
     jmp L_CALL
 L_CALL:
+    store fr+24, complete as i64
     store bounce+0, 0 as i64
+    store bounce+16, 0 as i64
     code = load clos+0 as i64
+    top = call @ocaml_gc_shadow_top()
     raw = call_indirect code(clos, complete, bounce)
+    call @ocaml_gc_shadow_restore(top)
     res = add raw, 0
+    store fr+48, res as i64
     !raw
     pend = load bounce+24 as i64
     br pend -> L_RET, L_NOEXN
@@ -6391,6 +7618,7 @@ L_BOUNCE:
     head = 1024
     jmp L_LOOP
 L_RET:
+    call @ocaml_gc_shadow_restore(fr)
     return res
 
 
@@ -6409,6 +7637,10 @@ L_RET:
 // wants to find. An exception is remembered by storing a closure
 // that re-raises that same exception value, physically the same
 // block, so the computation runs once and is_val stays false.
+// The original closure needs a root slot of its own here: forcing
+// reads it into a local and then writes the blackhole over its only
+// heap reference, so during the computation the local is all that
+// keeps it alive. That was the sharpest missed root in the survey.
 // force_val passes remember=0 and leaves the blackhole in place,
 // which is why stock answers Undefined on the second call.
 @ocaml_lazy_undefined_fn(clos: i64, args: i64, bounce: i64) -> i64:
@@ -6430,18 +7662,24 @@ L_ENTRY:
 // the outer suspension remembers the source's exception itself.
 @ocaml_lazy_map_fn(clos: i64, args: i64, bounce: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(3)
     fn = load clos+24 as i64
     src = load clos+32 as i64
+    store fr+0, fn as i64
+    store fr+8, src as i64
     v = call @ocaml_lazy_force(src, bounce, 1)
+    store fr+16, v as i64
     pend = load bounce+24 as i64
     br pend -> L_PEND, L_OK
 L_PEND:
+    call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
     buf = stack_alloc 8
     store buf+0, v as i64
     r = call @ocaml_apply(fn, buf, 1, bounce)
     !buf
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 @const VT_OCAML_LAZY_UNDEFINED = vtable { call = @ocaml_lazy_undefined_fn }
@@ -6452,21 +7690,29 @@ L_OK:
 // supplied, then two capture words whether both are used or not.
 @ocaml_lazy_closure(vt: ptr, a: i64, b: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(3)
+    store fr+0, a as i64
+    store fr+8, b as i64
     code = load vt+0 as i64
     supplied = call @ocaml_alloc(0, 0)
+    store fr+16, supplied as i64
     c = call @ocaml_alloc(5, 247)
     store c+0, code as i64
     store c+8, 72057594037927943 as i64
     store c+16, supplied as i64
     store c+24, a as i64
     store c+32, b as i64
+    call @ocaml_gc_shadow_restore(fr)
     return c
 
 @ocaml_lazy_force(v: i64, bounce: i64, remember: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(4)
+    store fr+0, v as i64
     imm = and v, 1
     br imm -> L_SELF, L_BLK
 L_SELF:
+    call @ocaml_gc_shadow_restore(fr)
     return v
 L_BLK:
     hdr = load v-8 as i64
@@ -6475,19 +7721,23 @@ L_BLK:
     br isf -> L_FWD, L_CHK
 L_FWD:
     r = load v+0 as i64
+    call @ocaml_gc_shadow_restore(fr)
     return r
 L_CHK:
     isl = eq tag, 246
     br isl -> L_RUN, L_SELF2
 L_SELF2:
+    call @ocaml_gc_shadow_restore(fr)
     return v
 L_RUN:
     clos = load v+0 as i64
+    store fr+8, clos as i64
     hole = call @ocaml_lazy_closure(&VT_OCAML_LAZY_UNDEFINED, 1, 1)
     store v+0, hole as i64
     buf = stack_alloc 8
     store buf+0, 1 as i64
     res = call @ocaml_apply(clos, buf, 1, bounce)
+    store fr+16, res as i64
     !buf
     pend = load bounce+24 as i64
     br pend -> L_EXN, L_OK
@@ -6495,9 +7745,11 @@ L_EXN:
     br remember -> L_KEEP, L_PEND
 L_KEEP:
     e = load bounce+32 as i64
+    store fr+24, e as i64
     again = call @ocaml_lazy_closure(&VT_OCAML_LAZY_RERAISE, e, 1)
     store v+0, again as i64
 L_PEND:
+    call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
     store v+0, res as i64
@@ -6505,6 +7757,7 @@ L_OK:
     cleared = and old, -256
     fwd = or cleared, 250
     store v-8, fwd as i64
+    call @ocaml_gc_shadow_restore(fr)
     return res
 
 // Lazy.from_val decides at runtime, as lazy.ml does: a float, a
@@ -6553,9 +7806,12 @@ L_YES2:
 
 @ocaml_lazy_map(fn: i64, src: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
     clos = call @ocaml_lazy_closure(&VT_OCAML_LAZY_MAP, fn, src)
+    store fr+0, clos as i64
     s = call @ocaml_alloc(1, 246)
     store s+0, clos as i64
+    call @ocaml_gc_shadow_restore(fr)
     return s
 
 // map_val applies the function now when the source is already a
@@ -6563,23 +7819,31 @@ L_ENTRY:
 // checks the exception channel, as everywhere else.
 @ocaml_lazy_map_val(fn: i64, src: i64, bounce: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(4)
+    store fr+0, fn as i64
+    store fr+8, src as i64
     isv = call @ocaml_lazy_is_val(src)
     br isv -> L_NOW, L_LATER
 L_LATER:
     s = call @ocaml_lazy_map(fn, src)
+    call @ocaml_gc_shadow_restore(fr)
     return s
 L_NOW:
     v = call @ocaml_lazy_force(src, bounce, 1)
+    store fr+16, v as i64
     buf = stack_alloc 8
     store buf+0, v as i64
     r = call @ocaml_apply(fn, buf, 1, bounce)
+    store fr+24, r as i64
     !buf
     pend = load bounce+24 as i64
     br pend -> L_PEND, L_OK
 L_PEND:
+    call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
     w = call @ocaml_lazy_from_val(r)
+    call @ocaml_gc_shadow_restore(fr)
     return w
 
 
@@ -7425,9 +8689,13 @@ L_E:
 // does not eat stack; the right list is shared, as stock shares it.
 @ocaml_list_append(a: i64, b: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(3)
+    store fr+0, a as i64
+    store fr+8, b as i64
     odd = and a, 1
     br odd -> L_EMPTY, L_GO
 L_EMPTY:
+    call @ocaml_gc_shadow_restore(fr)
     return b
 L_GO:
     head = 0
@@ -7442,6 +8710,7 @@ L_LOOP:
     br first -> L_FIRST, L_LINK
 L_FIRST:
     head = add cell, 0
+    store fr+16, head as i64
     jmp L_NEXT
 L_LINK:
     store tail+8, cell as i64
@@ -7451,6 +8720,7 @@ L_NEXT:
     odd = and cur, 1
     br odd -> L_DONE, L_LOOP
 L_DONE:
+    call @ocaml_gc_shadow_restore(fr)
     return head
 
 @ocaml_obj_tag(x: i64) -> i64:
@@ -8627,7 +9897,16 @@ let compile ~source_name units =
      way join the same code queue. *)
   let bounce = rename "bounce" in
   let f = new_func bounce in
+  (* Main's root frame can only exist once the collector does, and
+     make_bounce is what starts it. The frame size is not known until
+     main finishes generating, so the push carries a placeholder the
+     printer fills in, and mirroring stays off for the one call
+     before it (the bounce buffer is rooted through GC state, not
+     through a slot). *)
+  f.shadow_on <- false;
   emit f "%s = call @ocaml_make_bounce()" bounce;
+  f.shadow_on <- true;
+  emit f "v_shadow = call @ocaml_gc_shadow_push(OCAML_SA_SHADOW_SLOTS)";
   (* The builtin identifiers live in the shared buffer, and the
      whole of main sits under the uncaught handler, so an exception
      nobody catches prints the stock diagnostic and exits 2. *)
@@ -8710,8 +9989,17 @@ let compile ~source_name units =
         in
         emit g "return %s" result;
         init_funcs := !init_funcs @ [ (name, gb, carry_param, g) ];
+        (* Init chunks do not run under the trampoline, so main does
+           the trampoline's job here: remember the shadow top, and
+           put it back when the chunk returns, however it returned.
+           The carry block is mirrored into main's own frame before
+           the restore, which is what keeps it alive between
+           chunks. *)
+        let saved_top = fresh f in
+        emit f "%s = call @ocaml_gc_shadow_top()" saved_top;
         let r = fresh f in
         emit f "%s = call @%s(%s, %s)" r name bounce !carry_reg;
+        emit f "call @ocaml_gc_shadow_restore(%s)" saved_top;
         carry_reg := r;
         check_exn f
       done;
@@ -8834,6 +10122,9 @@ let compile ~source_name units =
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
       Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+    if g.shadow_slots <> [] then
+      Printf.bprintf bodies "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
+        (List.length g.shadow_slots);
     Buffer.add_buffer bodies g.buf
   done;
   let out = Buffer.create 8192 in
@@ -8881,12 +10172,27 @@ let compile ~source_name units =
         carry_param;
       if g.max_args > 0 then
         Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+      if g.shadow_slots <> [] then
+        Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
+          (List.length g.shadow_slots);
       Buffer.add_buffer out g.buf)
     !init_funcs;
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
-  Buffer.add_buffer out f.buf;
+  (* Fill in main's frame size, now that mirroring has counted it. *)
+  let body = Buffer.contents f.buf in
+  let needle = "OCAML_SA_SHADOW_SLOTS" in
+  let rec find i =
+    if i + String.length needle <= String.length body
+       && String.sub body i (String.length needle) = needle then i
+    else find (i + 1)
+  in
+  let i = find 0 in
+  Buffer.add_substring out body 0 i;
+  Printf.bprintf out "%d" (max 1 (List.length f.shadow_slots));
+  Buffer.add_substring out body (i + String.length needle)
+    (String.length body - i - String.length needle);
   Buffer.contents out
 
 

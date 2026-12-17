@@ -11,6 +11,12 @@
 # generation needs the Typedtree, and links every unit into one .sa
 # in that same dependency order.
 set -euo pipefail
+# The backend recurses over the whole .sa file and overflows the
+# default 8MiB stack once a program passes roughly 180k lines,
+# which the GC's mirror stores made ordinary (the Printf matrix
+# found it). A bigger stack is the workaround until bear makes
+# that walk tail-recursive; the gap went to the relay.
+ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SA="${OCAML_SCI:-$HERE/../ocaml-sci-4f3/_build/default/bin/main.exe}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
