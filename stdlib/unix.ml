@@ -116,6 +116,29 @@ external cloexec_list : unit -> int list = "ocaml_sa_cloexec_list"
 external strerror_rt : int -> string = "ocaml_sa_strerror"
 external sigpipe_ignored : unit -> bool = "ocaml_sa_sigpipe_ignored"
 
+(* Signals, sigmask, itimers, ioctl and the pty master descriptor,
+   against the exits docs/SIGNALS-BEAR.md specifies. Every one sits
+   behind a capability bit, because a backend without the exit
+   answers an unknown extern with a stub that exits 99, and a
+   program that only wanted raw mode must not die over an ioctl it
+   never needed. exits_mask says which exits this build may call;
+   the rest raise by name. signal_poll is the exception that needs
+   no gate: with no handler installed it answers 0 from the
+   collector's watched mask, before any backend call. *)
+external exits_mask : unit -> int = "ocaml_sa_exits_mask"
+external signal_poll : unit -> int = "ocaml_sa_signal_poll"
+external u_sigprocmask : int -> int -> int -> int array
+  = "ocaml_sa_sigprocmask"
+external u_sigpending : unit -> int array = "ocaml_sa_sigpending"
+external u_itimer : int -> int -> int -> int -> int array = "ocaml_sa_itimer"
+external u_ioctl_buf : int -> int -> bytes -> int = "ocaml_sa_ioctl_buf"
+external u_ioctl_arg : int -> int -> int -> int = "ocaml_sa_ioctl_arg"
+external pty_spawn_h : string -> string array -> int -> int -> int array
+  = "ocaml_sa_pty_spawn"
+external pty_op : int -> int -> int -> int -> int array = "ocaml_sa_pty_op"
+external pty_master_fd : int -> int = "ocaml_sa_pty_master_fd"
+external u_alarm_ms : int -> int = "ocaml_sa_alarm_ms"
+
 (* ---------- errors ---------- *)
 
 type error =
@@ -325,6 +348,31 @@ let no_exit what =
            the note to bear in docs/UNIX-BEAR.md); refusing rather \
            than faking the semantics"))
 
+(* The same refusal for the signal batch, naming its own note. *)
+let no_signal_exit what =
+  raise
+    (Failure
+       ("Unix." ^ what
+        ^ ": the ocaml-sci backend has no exit for this yet (it is \
+           specified in docs/SIGNALS-BEAR.md and the frontend is \
+           written against it, behind the --exits capability); \
+           refusing rather than faking the semantics"))
+
+let have_signals () = exits_mask () land 1 <> 0
+let have_sigmask () = exits_mask () land 2 <> 0
+let have_itimer () = exits_mask () land 4 <> 0
+let have_ioctl () = exits_mask () land 8 <> 0
+let have_pty_fd () = exits_mask () land 16 <> 0
+
+(* Pty children and masters, in their own tables because the
+   backend's pty handle is a different registry from the spawn
+   handle and the numbers can collide. The spawn and resize stubs
+   are at the end of this file, where the terminal code is; close,
+   waitpid and kill consult these tables too, because ococ closes,
+   reaps and hangs up its terminals through the ordinary calls. *)
+let pty_children : (int * int) list ref = ref []
+let pty_masters : (int * int) list ref = ref []
+
 let handle_unix_error f x =
   try f x
   with Unix_error (e, fn, arg) ->
@@ -382,7 +430,16 @@ let dup_to fn src dst =
 
 let close fd =
   cloexec_set fd false;
+  (* A pty master here is our dup of the backend's borrowed
+     descriptor, so closing takes both: the dup goes, and the
+     session closes through its handle, which is the only close
+     bear's contract allows for the original. Skipping the second
+     half would leave the terminal open after the program closed
+     it, and the child would never see the hangup. *)
+  let handle = List.assoc_opt fd !pty_masters in
+  pty_masters := List.filter (fun (f, _) -> f <> fd) !pty_masters;
   let r = raw_close fd in
+  (match handle with Some h -> ignore (pty_op 5 h 0 0) | None -> ());
   if r < 0 then fail (-r) "close" ""
 
 let dup ?cloexec fd =
@@ -483,13 +540,23 @@ let check_range fn total ofs len =
 
 (* One read, whatever the kernel gives. EINTR surfaces as stock
    surfaces it -- ococ matches EINTR in eleven places and retries
-   itself, so swallowing it here would change its behaviour. *)
+   itself, so swallowing it here would change its behaviour. Two
+   polls bracket the blocking call, and both earn their place. The
+   one before keeps a signal that landed a moment ago from waiting
+   out a read that may never return, which is what stock's blocking
+   section does; the one on EINTR runs the handler before the
+   Unix_error goes up, so notty's winched flag is already set when
+   Term.event catches the interruption and loops, and a handler
+   that raises wins over the EINTR entirely. Both shapes were
+   probed against stock, including the raising handler. *)
 let read fd buf ofs len =
   check_range "read" (Bytes.length buf) ofs len;
   if len = 0 then 0
   else begin
+    ignore (signal_poll ());
     let r = raw_read fd buf ofs len in
-    if r < 0 then fail (-r) "read" "" else r
+    if r = -4 then begin ignore (signal_poll ()); fail 4 "read" "" end
+    else if r < 0 then fail (-r) "read" "" else r
   end
 
 (* write loops until everything is out or an error stops it, and an
@@ -504,17 +571,21 @@ let single_write fd buf ofs len =
   check_range "single_write" (Bytes.length buf) ofs len;
   if len = 0 then 0
   else begin
+    ignore (signal_poll ());
     let r = raw_write fd buf ofs len in
-    if r < 0 then fail (-r) "write" "" else r
+    if r = -4 then begin ignore (signal_poll ()); fail 4 "write" "" end
+    else if r < 0 then fail (-r) "write" "" else r
   end
 
 let write fd buf ofs len =
   check_range "write" (Bytes.length buf) ofs len;
+  ignore (signal_poll ());
   let rec go k =
     if k >= len then len
     else begin
       let r = raw_write fd buf (ofs + k) (len - k) in
-      if r < 0 then fail (-r) "write" ""
+      if r = -4 then begin ignore (signal_poll ()); fail 4 "write" "" end
+      else if r < 0 then fail (-r) "write" ""
       else if r = 0 then k
       else go (k + r)
     end
@@ -1043,6 +1114,7 @@ let register_child pid handle = children := (pid, handle) :: !children
 let forget_child pid =
   children := List.filter (fun (p, _) -> p <> pid) !children
 
+
 let getpid () = (u_ids ()).(0)
 let getppid () = (u_ids ()).(1)
 
@@ -1267,12 +1339,25 @@ let waitpid flags pid =
     (if List.mem WNOHANG flags then 1 else 0)
     lor (if List.mem WUNTRACED flags then 2 else 0)
   in
+  (* A signal already recorded won't interrupt the wait, and one
+     that arrives during it comes back EINTR with the handler not
+     yet run, so the poll brackets the syscall: handlers run first,
+     and a raising handler wins over the EINTR, as in stock. Pty
+     children are ordinary children to the kernel, so the real
+     waitpid reaps them too and answers the raw status the pty
+     handle used to compress away. *)
+  ignore (signal_poll ());
   let r = u_waitpid pid opts in
+  if r.(0) = -4 then begin ignore (signal_poll ()); fail 4 "waitpid" "" end;
   if r.(0) < 0 then fail (-r.(0)) "waitpid" "";
   if r.(0) = 0 then (0, WEXITED 0)
   else begin
     let st = status_of_raw r.(1) in
-    (match st with WSTOPPED _ -> () | _ -> forget_child r.(0));
+    (match st with
+     | WSTOPPED _ -> ()
+     | _ ->
+         forget_child r.(0);
+         pty_children := List.filter (fun (p, _) -> p <> r.(0)) !pty_children);
     (r.(0), st)
   end
 
@@ -1459,40 +1544,178 @@ let setsid () =
   if r < 0 then fail (-r) "setsid" "" else r
 
 let nice _ = no_exit "nice"
+(* ---------- signal masks, timers, waiting ----------
 
-(* The alarm clock is real: setitimer under the hood, disarming at 0,
-   answering the seconds the previous timer had left, rounded up the
-   way glibc rounds them, probed. The previous-timer arithmetic lives
-   here because sa_alarm answers only success. A negative request is
-   not a disarm: stock's unsigned conversion turns -5 into
-   4294967291 seconds, probed, so it meets the same cap as any other
-   long timer.
-   What the clock rings into depends on the disposition, and that
-   half is honest in both directions it can be: the default kills
-   the process with SIGALRM exactly as stock does, Signal_ignore is
-   a real kernel ignore now, and a handler still refuses when it is
-   installed, because delivering a callback at a safe point is its
-   own section. ococ's goal timers want that section; nothing here
-   pretends the alarm alone carries them. The backend caps the timer
-   at a day where setitimer caps nothing, so a longer request refuses
-   by name rather than ringing early, and the cap is on the note to
-   bear. *)
-let alarm n =
-  if n < 0 || n > 86400 then
-    raise
-      (Failure
-         ("Unix.alarm " ^ string_of_int n
-          ^ ": sa_alarm caps the timer at 86400 seconds where              setitimer does not, and ringing early would be a lie;              the cap is on the note to bear in docs/UNIX-GAPS.md"));
-  let now = u_now_ns () in
-  let prev =
-    if !alarm_deadline > now then
-      (!alarm_deadline - now + 999_999_999) / 1_000_000_000
-    else 0
+   The handlers themselves live in the runtime and the collector's
+   state; this is the Unix surface around them. ococ's own code
+   installs exactly one handler, SIGALRM for goal timers in
+   cli_wire, and pairs it with alarm, so that pair is the load-
+   bearing one here. Masks and the itimers have no ococ sites at
+   all. They are written anyway, and honestly, because the exits
+   are cheap once sigaction exists and a half-spelled Unix is what
+   this file keeps refusing to ship -- but each family rides its
+   own capability, so the alarm pair can land the day bear's
+   sigaction does, without waiting for the mask exits.
+
+   A frontend-only mask was considered and dropped, and the reason
+   is worth keeping. Deferring delivery would carry blocked
+   handlers correctly, but a blocked SIGTERM would still kill the
+   process, because only the kernel can hold a default disposition.
+   That is a quiet difference in exactly the place a program blocks
+   signals to be safe, so sigprocmask refuses until the kernel mask
+   exit exists. *)
+
+type sigprocmask_command = SIG_SETMASK | SIG_BLOCK | SIG_UNBLOCK
+
+(* A mask is a u64 of bit (signum-1), the kernel's sigset_t first
+   word, and it crosses to SA as two halves because bit 63 does not
+   fit an OCaml int. Numbers outside 1..64 drop out quietly, which
+   is stock's reading, probed: blocking 999, 0 or SIGKILL all
+   succeed and change nothing, the last because the kernel itself
+   refuses to block it. The answer comes back in descending system
+   number with abstract names where they exist, also probed, since
+   a caller comparing lists deserves stock's order and not ours. *)
+let mask_of_sigs sigs =
+  List.fold_left
+    (fun (lo, hi) n ->
+       let os = os_signal n in
+       if os < 1 || os > 64 then (lo, hi)
+       else if os <= 32 then (lo lor (1 lsl (os - 1)), hi)
+       else (lo, hi lor (1 lsl (os - 33))))
+    (0, 0) sigs
+
+let sigs_of_mask lo hi =
+  let rec go os acc =
+    if os > 64 then acc
+    else begin
+      let hit =
+        if os <= 32 then lo land (1 lsl (os - 1)) <> 0
+        else hi land (1 lsl (os - 33)) <> 0
+      in
+      go (os + 1) (if hit then abstract_signal os :: acc else acc)
+    end
   in
-  let r = u_alarm_ms (n * 1000) in
-  if r < 0 then fail (-r) "alarm" "";
-  alarm_deadline := (if n = 0 then 0 else now + n * 1_000_000_000);
+  go 1 []
+
+let sigprocmask cmd sigs =
+  if not (have_sigmask ()) then no_signal_exit "sigprocmask";
+  (* Pending handlers run before the mask moves. A signal the
+     backend already recorded is past the kernel's reach, so
+     blocking it now cannot hold it, and delivering it first is
+     the reading that keeps "blocked means it will not run" true
+     from the caller's side of this call. *)
+  ignore (signal_poll ());
+  let lo, hi = mask_of_sigs sigs in
+  let how = match cmd with SIG_BLOCK -> 0 | SIG_UNBLOCK -> 1 | SIG_SETMASK -> 2 in
+  let r = u_sigprocmask how lo hi in
+  if r.(0) < 0 then fail (-r.(0)) "sigprocmask" "";
+  let prev = sigs_of_mask r.(1) r.(2) in
+  (* Unblocking can release a signal the kernel was holding, and
+     stock runs its handler before the call returns in practice,
+     because the next allocation or blocking section polls. Poll
+     here and the handler has run by the time the caller looks,
+     which is what the probe measured. *)
+  ignore (signal_poll ());
   prev
+
+let sigpending () =
+  if not (have_sigmask ()) then no_signal_exit "sigpending";
+  let r = u_sigpending () in
+  sigs_of_mask r.(0) r.(1)
+
+(* Pause needs no exit of its own, which is a pleasant consequence
+   of the polling design: the pending bit stays set until a safe
+   point takes it, so there is no wakeup to lose between checking
+   and sleeping. Ten-millisecond chunks bound the latency, a
+   default-disposition signal kills or stops the process during a
+   chunk the way it should, and an ignored one changes nothing.
+   The call returns once a handler has run, and a handler that
+   raises leaves through the poll. *)
+let pause () =
+  let rec go () =
+    if signal_poll () = 0 then begin
+      ignore (u_sleep_ns 10_000_000);
+      go ()
+    end
+  in
+  go ()
+
+let sigsuspend sigs =
+  if not (have_sigmask ()) then no_signal_exit "sigsuspend";
+  let prev = sigprocmask SIG_SETMASK sigs in
+  (try pause ()
+   with exn -> ignore (sigprocmask SIG_SETMASK prev); raise exn);
+  ignore (sigprocmask SIG_SETMASK prev)
+
+type interval_timer = ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF
+
+type interval_timer_status = { it_interval : float; it_value : float }
+
+let itimer_which = function
+  | ITIMER_REAL -> 0 | ITIMER_VIRTUAL -> 1 | ITIMER_PROF -> 2
+
+let getitimer t =
+  if not (have_itimer ()) then no_signal_exit "getitimer";
+  let r = u_itimer 1 (itimer_which t) 0 0 in
+  if r.(0) < 0 then fail (-r.(0)) "getitimer" "";
+  { it_interval = float_of_int r.(1) /. 1e9;
+    it_value = float_of_int r.(2) /. 1e9 }
+
+let setitimer t st =
+  if not (have_itimer ()) then no_signal_exit "setitimer";
+  (* A negative time is the kernel's EINVAL, probed, and it has to
+     be caught here: nanoseconds through int_of_float would hand
+     the exit a negative word it might read as enormous. *)
+  if st.it_interval < 0.0 || st.it_value < 0.0 then fail 22 "setitimer" "";
+  let ns x = int_of_float (x *. 1e9 +. 0.5) in
+  let r = u_itimer 0 (itimer_which t) (ns st.it_interval) (ns st.it_value) in
+  if r.(0) < 0 then fail (-r.(0)) "setitimer" "";
+  { it_interval = float_of_int r.(1) /. 1e9;
+    it_value = float_of_int r.(2) /. 1e9 }
+
+(* Alarm is the real itimer with no interval, which is what glibc
+   makes of it too. The answer is the time the old timer had left,
+   rounded up -- 3.8 seconds left answers 4, and a 0.2-second
+   itimer answers 1, both probed. The request is an unsigned
+   32-bit count of seconds, because that is what alarm(2) takes
+   and stock hands the int straight over: alarm (-1) arms a timer
+   for 4294967295 seconds rather than cancelling, which the smoke
+   found by evaluating its arguments right to left. cli_wire arms
+   and re-arms this around its goal
+   timers, so the rounding is not decoration: a caller that reads
+   0 as "nothing was pending" would lose a timer that had most of
+   a second to run. *)
+let alarm n =
+  if have_itimer () then begin
+    let r = u_itimer 0 0 0 ((n land 4294967295) * 1_000_000_000) in
+    if r.(0) < 0 then fail (-r.(0)) "alarm" "";
+    (r.(2) + 999_999_999) / 1_000_000_000
+  end else if have_signals () then begin
+    (* Bear's sa_alarm (dbd7e1a) takes milliseconds, caps at a day
+       and doesn't answer the old timer, so the remaining time is
+       tracked here: this unit armed every alarm the process has,
+       and a deadline in the past simply reads as nothing pending.
+       The tracking is exact while alarm is the only timer, which
+       it is until the itimer exits land and take this branch over.
+       Past a day the exit refuses, and so does this, by name --
+       stock would arm it, and quietly arming a day instead would
+       fire a timer the program didn't ask for. *)
+    let secs = n land 4294967295 in
+    if secs > 86400 then
+      raise
+        (Failure
+           ("Unix.alarm: " ^ string_of_int secs
+            ^ " seconds is past sa_alarm's one-day cap and the itimer \
+               exits aren't in yet (docs/SIGNALS-BEAR.md); refusing \
+               rather than arming a shorter timer"));
+    let now = u_now_ns () in
+    let left = !alarm_deadline - now in
+    let prev = if left <= 0 then 0 else (left + 999_999_999) / 1_000_000_000 in
+    let r = u_alarm_ms (secs * 1000) in
+    if r < 0 then fail (-r) "alarm" "";
+    alarm_deadline := (if secs = 0 then 0 else now + secs * 1_000_000_000);
+    prev
+  end else no_signal_exit "alarm (sa_alarm is the exit it waits on)"
 
 type lock_command = F_ULOCK | F_LOCK | F_TLOCK | F_TEST | F_RLOCK | F_TRLOCK
 
@@ -1678,8 +1901,23 @@ let select reads writes excepts timeout =
     List.fold_left (fun a fd -> add a fd 2) acc excepts
   in
   if all = [] then begin
-    if timeout > 0.0 then
-      ignore (u_sleep_ns (int_of_float (timeout *. 1e9)));
+    (* A bare timeout is a sleep, and stock interrupts it the same
+       way: the handler runs and EINTR goes up. *)
+    if timeout > 0.0 then begin
+      ignore (signal_poll ());
+      let deadline = u_now_ns () + int_of_float (timeout *. 1e9) in
+      let rec go () =
+        let left = deadline - u_now_ns () in
+        if left > 0 then begin
+          ignore (u_sleep_ns (min left 10_000_000));
+          if signal_poll () > 0 && u_now_ns () < deadline then
+            fail 4 "select" "";
+          go ()
+        end
+      in
+      if have_signals () then go ()
+      else ignore (u_sleep_ns (int_of_float (timeout *. 1e9)))
+    end;
     ([], [], [])
   end else begin
     let fds = Array.of_list (List.map fst all) in
@@ -1706,12 +1944,25 @@ let select reads writes excepts timeout =
       all;
     (* A first zero-timeout round finds the descriptors epoll
        refuses, so their readiness does not wait out the timeout. *)
+    ignore (signal_poll ());
     let first = u_epoll fds wants 0 in
     let any_refused = Array.exists (fun m -> m < 0) first in
     let masks =
       if any_refused || tms = 0 || Array.exists (fun m -> m > 0) first
       then first
-      else u_epoll fds wants tms
+      else begin
+        let m = u_epoll fds wants tms in
+        (* The poll has to be the very next thing, because any
+           allocation in between -- the closure for Array.exists,
+           say -- is a safe point that delivers the signal first
+           and leaves this count at zero. The smoke caught exactly
+           that: the handler had run and select still called it a
+           timeout. *)
+        let delivered = signal_poll () in
+        if Array.exists (fun x -> x <> 0) m then m
+        else if delivered > 0 then fail 4 "select" ""
+        else m
+      end
     in
     (* A bad descriptor is EBADF, and an out-of-range one EINVAL,
        both checked against 4.14.1. The first version of this code
@@ -1757,10 +2008,39 @@ type tm = {
 let gettimeofday () = float_of_int (u_now_ns ()) /. 1e9
 let time () = floor (gettimeofday ())
 
-let sleepf t =
-  if t > 0.0 then ignore (u_sleep_ns (int_of_float (t *. 1e9)))
+(* Sleep runs handlers and still sleeps the whole time, which is
+   stock's shape, probed: a SIGWINCH a third of a second into
+   sleep 2 ran its handler and the call returned at two seconds,
+   while a handler that raises leaves at once. Getting that here
+   takes chunks, because the backend's sleep retries EINTR with the
+   original timespec and no remainder -- read in its emitter -- so
+   one long call would both hide the signal until the end and
+   oversleep by however much had already passed. Ten-millisecond
+   chunks against a deadline keep the duration exact and bound the
+   handler latency; the note asks bear for a sleep that answers
+   EINTR, which deletes the chunks. Without the signal exits the
+   single call stays, oversleep and all, because no handler can
+   exist to interrupt it -- only a default-disposition signal can,
+   and that one kills or stops the process rather than returning. *)
+let sleep_ns_total ns =
+  if ns > 0 then
+    if have_signals () then begin
+      ignore (signal_poll ());
+      let deadline = u_now_ns () + ns in
+      let rec go () =
+        let left = deadline - u_now_ns () in
+        if left > 0 then begin
+          ignore (u_sleep_ns (min left 10_000_000));
+          ignore (signal_poll ());
+          go ()
+        end
+      in
+      go ()
+    end else ignore (u_sleep_ns ns)
 
-let sleep n = if n > 0 then ignore (u_sleep_ns (n * 1_000_000_000))
+let sleepf t = if t > 0.0 then sleep_ns_total (int_of_float (t *. 1e9))
+
+let sleep n = if n > 0 then sleep_ns_total (n * 1_000_000_000)
 
 (* CPU times from /proc/self/stat, fields 14 to 17, in clock ticks.
    USER_HZ is 100 on every Linux this backend targets. The comm
@@ -2985,23 +3265,161 @@ type setattr_when = TCSANOW | TCSADRAIN | TCSAFLUSH
 type flush_queue = TCIFLUSH | TCOFLUSH | TCIOFLUSH
 type flow_action = TCOOFF | TCOON | TCIOFF | TCION
 
-(* Termios as far as the backend honestly goes, and no further. Its
-   only exits are raw_enter and raw_leave: save the kernel's termios,
-   apply cfmakeraw, put the saved one back. So tcgetattr answers a
-   conventional cooked record, tcsetattr recognizes the two states
-   ococ actually moves between -- a record with c_icanon cleared
-   enters raw mode, the original record leaves it -- and anything in
-   between, like tui_notty clearing only the CR translation, is
-   accepted and recorded but does not reach the kernel until raw
-   mode does it all at once.
+(* Termios, in two shapes, and the capability decides which one a
+   build gets.
 
-   That is a real deviation and it is written here rather than
-   hidden, because the alternative was refusing tcgetattr outright
-   and leaving ococ's whole TUI uncompilable over four call sites
-   that want raw mode and restore. A generic ioctl exit would make
-   this section exact in an afternoon, TCGETS and TCSETS on the raw
-   36-byte kernel struct, and the bear note asks for it in that
-   shape. notty.unix will need the real thing. *)
+   With the ioctl exit this is exact: TCGETS and TCSETS on the
+   kernel's own 36-byte struct termios, with TCSETSW and TCSETSF
+   for the drain and flush spellings. The mapping below was probed
+   field by field against stock on a pty, including the parts that
+   are easy to get quietly wrong. Tcsetattr starts from the
+   kernel's current struct and changes only the fields the record
+   names, so flags OCaml has no name for -- IUTF8, ECHOCTL, IEXTEN,
+   the ONLCR family -- survive a call that only clears echo, which
+   is what stock does and what a fresh struct would destroy. Baud
+   rates are real rates in the record and CBAUD codes in the
+   kernel, and an unknown rate is EINVAL before anything reaches
+   the kernel. One rate goes down, not two: glibc's cfsetispeed
+   makes a nonzero input rate win outright, so setting 115200 out
+   and 9600 in reads back 9600 both ways under stock, probed, and
+   spelling CIBAUD properly would be more correct than the
+   program being imitated. The
+   pty driver sanitizes some of this itself -- it forced CS8 and
+   made the input rate win in the probe -- and that is the kernel
+   talking, identically to stock, because both sides now hand it
+   the same bytes.
+
+   What exactness buys is concrete. ococ's auth prompt clears only
+   c_echo, and the secret stops echoing. Its notty setup clears
+   only CR translation, and return stays distinguishable from
+   ctrl+j without raw mode doing it by accident. And notty's own
+   four-flag setup stops becoming the whole of cfmakeraw, so ICRNL,
+   OPOST and IEXTEN keep stock's readings instead of the three
+   differences docs/NOTTY-BEAR.md measured.
+
+   Without the exit, the older shape stays: the backend's raw_enter
+   and raw_leave are all there is, so tcgetattr answers a
+   conventional cooked record, a record with c_icanon cleared
+   enters raw mode, the original leaves it, and anything in
+   between is recorded but does not reach the kernel. That
+   deviation is written here rather than hidden, because refusing
+   tcgetattr outright would leave ococ's TUI uncompilable over call
+   sites that want raw mode and restore. *)
+
+let tcgets = 0x5401
+let tcsets = 0x5402
+let tcsetsw = 0x5403
+let tcsetsf = 0x5404
+let tcsbrk = 0x5409
+let tcxonc = 0x540A
+let tcflsh = 0x540B
+let tiocswinsz = 0x5414
+
+let baud_table =
+  [ (0, 0); (50, 1); (75, 2); (110, 3); (134, 4); (150, 5); (200, 6);
+    (300, 7); (600, 8); (1200, 9); (1800, 10); (2400, 11); (4800, 12);
+    (9600, 13); (19200, 14); (38400, 15); (57600, 4097); (115200, 4098);
+    (230400, 4099); (460800, 4100); (500000, 4101); (576000, 4102);
+    (921600, 4103); (1000000, 4104); (1152000, 4105); (1500000, 4106);
+    (2000000, 4107); (2500000, 4108); (3000000, 4109); (3500000, 4110);
+    (4000000, 4111) ]
+
+let get_u32 b o =
+  Char.code (Bytes.get b o)
+  lor (Char.code (Bytes.get b (o + 1)) lsl 8)
+  lor (Char.code (Bytes.get b (o + 2)) lsl 16)
+  lor (Char.code (Bytes.get b (o + 3)) lsl 24)
+
+let set_u32 b o v =
+  for i = 0 to 3 do
+    Bytes.set b (o + i) (Char.chr ((v lsr (8 * i)) land 255))
+  done
+
+let kernel_termios fn fd =
+  let b = Bytes.create 64 in
+  let r = u_ioctl_buf fd tcgets b in
+  if r < 0 then fail (-r) fn "";
+  b
+
+let record_of_kernel b =
+  let iflag = get_u32 b 0 and oflag = get_u32 b 4 in
+  let cflag = get_u32 b 8 and lflag = get_u32 b 12 in
+  let cc i = Bytes.get b (17 + i) in
+  let rate code =
+    match List.find_opt (fun (_, c) -> c = code) baud_table with
+    | Some (r, _) -> r
+    | None -> 0
+  in
+  let ocode = cflag land 4111 in
+  let icode = (cflag lsr 16) land 4111 in
+  { c_ignbrk = iflag land 0o1 <> 0; c_brkint = iflag land 0o2 <> 0;
+    c_ignpar = iflag land 0o4 <> 0; c_parmrk = iflag land 0o10 <> 0;
+    c_inpck = iflag land 0o20 <> 0; c_istrip = iflag land 0o40 <> 0;
+    c_inlcr = iflag land 0o100 <> 0; c_igncr = iflag land 0o200 <> 0;
+    c_icrnl = iflag land 0o400 <> 0; c_ixon = iflag land 0o2000 <> 0;
+    c_ixoff = iflag land 0o10000 <> 0;
+    c_opost = oflag land 0o1 <> 0;
+    c_obaud = rate ocode;
+    c_ibaud = rate (if icode = 0 then ocode else icode);
+    c_csize = 5 + ((cflag land 0o60) lsr 4);
+    c_cstopb = (if cflag land 0o100 <> 0 then 2 else 1);
+    c_cread = cflag land 0o200 <> 0; c_parenb = cflag land 0o400 <> 0;
+    c_parodd = cflag land 0o1000 <> 0; c_hupcl = cflag land 0o2000 <> 0;
+    c_clocal = cflag land 0o4000 <> 0;
+    c_isig = lflag land 0o1 <> 0; c_icanon = lflag land 0o2 <> 0;
+    c_noflsh = lflag land 0o200 <> 0; c_echo = lflag land 0o10 <> 0;
+    c_echoe = lflag land 0o20 <> 0; c_echok = lflag land 0o40 <> 0;
+    c_echonl = lflag land 0o100 <> 0;
+    c_vintr = cc 0; c_vquit = cc 1; c_verase = cc 2; c_vkill = cc 3;
+    c_veof = cc 4; c_veol = cc 11;
+    c_vmin = Char.code (cc 6); c_vtime = Char.code (cc 5);
+    c_vstart = cc 8; c_vstop = cc 9 }
+
+let kernel_of_record b t =
+  let code rate =
+    match List.assoc_opt rate baud_table with
+    | Some c -> c
+    | None -> fail 22 "tcsetattr" ""
+  in
+  if t.c_csize < 5 || t.c_csize > 8 then fail 22 "tcsetattr" "";
+  if t.c_cstopb <> 1 && t.c_cstopb <> 2 then fail 22 "tcsetattr" "";
+  let ocode = code t.c_obaud and icode = code t.c_ibaud in
+  let set_bits word pairs =
+    List.fold_left
+      (fun w (bit, on) -> if on then w lor bit else w land lnot bit)
+      word pairs
+  in
+  set_u32 b 0
+    (set_bits (get_u32 b 0)
+       [ (0o1, t.c_ignbrk); (0o2, t.c_brkint); (0o4, t.c_ignpar);
+         (0o10, t.c_parmrk); (0o20, t.c_inpck); (0o40, t.c_istrip);
+         (0o100, t.c_inlcr); (0o200, t.c_igncr); (0o400, t.c_icrnl);
+         (0o2000, t.c_ixon); (0o10000, t.c_ixoff) ]);
+  set_u32 b 4 (set_bits (get_u32 b 4) [ (0o1, t.c_opost) ]);
+  let cflag =
+    set_bits (get_u32 b 8)
+      [ (0o100, t.c_cstopb = 2); (0o200, t.c_cread); (0o400, t.c_parenb);
+        (0o1000, t.c_parodd); (0o2000, t.c_hupcl); (0o4000, t.c_clocal) ]
+  in
+  let cflag =
+    (cflag land lnot (4111 lor (4111 lsl 16) lor 0o60))
+    lor (if icode <> 0 then icode else ocode)
+    lor ((t.c_csize - 5) lsl 4)
+  in
+  set_u32 b 8 cflag;
+  set_u32 b 12
+    (set_bits (get_u32 b 12)
+       [ (0o1, t.c_isig); (0o2, t.c_icanon); (0o200, t.c_noflsh);
+         (0o10, t.c_echo); (0o20, t.c_echoe); (0o40, t.c_echok);
+         (0o100, t.c_echonl) ]);
+  let cc i c = Bytes.set b (17 + i) c in
+  cc 0 t.c_vintr; cc 1 t.c_vquit; cc 2 t.c_verase; cc 3 t.c_vkill;
+  cc 4 t.c_veof; cc 11 t.c_veol;
+  cc 6 (Char.chr (t.c_vmin land 255));
+  cc 5 (Char.chr (t.c_vtime land 255));
+  cc 8 t.c_vstart; cc 9 t.c_vstop;
+  b
+
 let cooked_termios () =
   { c_ignbrk = false; c_brkint = true; c_ignpar = false; c_parmrk = false;
     c_inpck = false; c_istrip = false; c_inlcr = false; c_igncr = false;
@@ -3017,34 +3435,193 @@ let cooked_termios () =
 let term_sessions : (int * int * terminal_io) list ref = ref []
 
 let tcgetattr fd =
-  if u_isatty fd = 0 then fail 25 "tcgetattr" "";
-  match List.find_opt (fun (f, _, _) -> f = fd) !term_sessions with
-  | Some (_, _, t) -> { t with c_vmin = t.c_vmin }
-  | None -> cooked_termios ()
-
-let tcsetattr fd _when t =
-  if u_isatty fd = 0 then fail 25 "tcsetattr" "";
-  let existing = List.find_opt (fun (f, _, _) -> f = fd) !term_sessions in
-  if not t.c_icanon then begin
-    match existing with
-    | Some (f, s, _) when s <> 0 ->
-        term_sessions :=
-          (f, s, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
-    | _ ->
-        let r = u_raw_enter fd in
-        if r.(1) <> 0 then fail 25 "tcsetattr" "";
-        term_sessions :=
-          (fd, r.(0), t)
-          :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
-  end else begin
-    (match existing with
-     | Some (_, s, _) when s <> 0 -> ignore (u_raw_leave s)
-     | _ -> ());
-    term_sessions :=
-      (fd, 0, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+  if have_ioctl () then record_of_kernel (kernel_termios "tcgetattr" fd)
+  else begin
+    if u_isatty fd = 0 then fail 25 "tcgetattr" "";
+    match List.find_opt (fun (f, _, _) -> f = fd) !term_sessions with
+    | Some (_, _, t) -> { t with c_vmin = t.c_vmin }
+    | None -> cooked_termios ()
   end
 
-let tcdrain fd = if u_isatty fd = 0 then fail 25 "tcdrain" ""
-let tcflush _ _ = no_exit "tcflush"
-let tcflow _ _ = no_exit "tcflow"
-let tcsendbreak _ _ = no_exit "tcsendbreak"
+let tcsetattr fd when_ t =
+  if have_ioctl () then begin
+    let b = kernel_of_record (kernel_termios "tcsetattr" fd) t in
+    let req =
+      match when_ with
+      | TCSANOW -> tcsets | TCSADRAIN -> tcsetsw | TCSAFLUSH -> tcsetsf
+    in
+    let r = u_ioctl_buf fd req b in
+    if r < 0 then fail (-r) "tcsetattr" ""
+  end else begin
+    if u_isatty fd = 0 then fail 25 "tcsetattr" "";
+    let existing = List.find_opt (fun (f, _, _) -> f = fd) !term_sessions in
+    if not t.c_icanon then begin
+      match existing with
+      | Some (f, s, _) when s <> 0 ->
+          term_sessions :=
+            (f, s, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+      | _ ->
+          let r = u_raw_enter fd in
+          if r.(1) <> 0 then fail 25 "tcsetattr" "";
+          term_sessions :=
+            (fd, r.(0), t)
+            :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+    end else begin
+      (match existing with
+       | Some (_, s, _) when s <> 0 -> ignore (u_raw_leave s)
+       | _ -> ());
+      term_sessions :=
+        (fd, 0, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+    end
+  end
+
+(* The rest of the terminal family rides the same ioctl. Drain is
+   TCSBRK with a nonzero word, which is glibc's own spelling, and
+   without the exit it keeps the old reading: a tty check and
+   nothing else, since output through our channels is already in
+   the kernel's hands by the time a program asks. Flush, flow and
+   break have no honest approximation, so they refuse by name until
+   the exit lands. *)
+let tcdrain fd =
+  if have_ioctl () then begin
+    let r = u_ioctl_arg fd tcsbrk 1 in
+    if r < 0 then fail (-r) "tcdrain" ""
+  end else if u_isatty fd = 0 then fail 25 "tcdrain" ""
+
+let tcflush fd q =
+  if not (have_ioctl ()) then no_signal_exit "tcflush (sa_ioctl)";
+  let a = match q with TCIFLUSH -> 0 | TCOFLUSH -> 1 | TCIOFLUSH -> 2 in
+  let r = u_ioctl_arg fd tcflsh a in
+  if r < 0 then fail (-r) "tcflush" ""
+
+let tcflow fd a =
+  if not (have_ioctl ()) then no_signal_exit "tcflow (sa_ioctl)";
+  let v = match a with TCOOFF -> 0 | TCOON -> 1 | TCIOFF -> 2 | TCION -> 3 in
+  let r = u_ioctl_arg fd tcxonc v in
+  if r < 0 then fail (-r) "tcflow" ""
+
+let tcsendbreak fd duration =
+  if not (have_ioctl ()) then no_signal_exit "tcsendbreak (sa_ioctl)";
+  (* Bear's whitelist carries TCSBRK and not TCSBRKP, so a nonzero
+     duration still sends a break and the kernel picks its length
+     (0.25-0.5s). The note asks for TCSBRKP; until then the length
+     is the one thing this call can't honour, and refusing a break
+     over its duration would be worse. *)
+  let _ = duration in
+  let r = u_ioctl_arg fd tcsbrk 0 in
+  if r < 0 then fail (-r) "tcsendbreak" ""
+
+(* ---------- ococ's pty stubs ----------
+
+   lib/pty_stubs.c in its exact shape: spawn takes argv, env, cwd,
+   cols and rows and answers (pid, master_fd), resize takes the
+   descriptor. The backend's sa_pty_spawn is already a real forkpty
+   -- controlling terminal, own session, the winsize it was asked
+   for, all probed -- so what this layer adds is everything the C
+   stub did around it, plus the one thing only bear can give us:
+   the master descriptor itself, which sits at +8 in his handle
+   entry while the handle we get is a registry number that
+   sa_fd_read answers EBADF for. Without sa_pty_master_fd the spawn
+   refuses by name, because faking a descriptor out of a handle is
+   the kind of lie that would let ococ's engine start and then
+   write its terminal input to stdout, which is literally what the
+   first handle does today.
+
+   The stub's failure shape matters as much as its success. A
+   program that cannot be found, or a cwd that cannot be entered,
+   is a child that exits 127 with a live master, not an exception:
+   ococ surfaces it as an immediately-exited terminal, and a
+   Unix_error here would take a different path through its engine.
+   So the prechecks that make create_process honest turn into a
+   127 child here instead. The environment and the close-on-exec
+   closings ride the same wrapper spawn uses, the cwd moves in the
+   parent around the call the way stdio redirection does -- the
+   same single-threaded reasoning, with the same Threads clock on
+   it -- and the master joins the close-on-exec registry before it
+   goes back, because the C stub sets FD_CLOEXEC before returning
+   and a concurrent spawn must not inherit the terminal. *)
+
+let pty_spawn_stub argv env cwd cols rows =
+  if not (have_pty_fd ()) then
+    raise
+      (Failure
+         "pty spawn: the ocaml-sci backend does not export the pty \
+          master descriptor yet (sa_pty_master_fd, \
+          docs/SIGNALS-BEAR.md); the handle layer works, but a \
+          handle is not a Unix.file_descr and the frontend will not \
+          fake one");
+  if Array.length argv = 0 then invalid_arg "pty_spawn: empty argv";
+  let exit127 = [| "/bin/sh"; "-c"; "exit 127" |] in
+  let wrapped, enter_cwd =
+    match
+      (try Some (find_prog "pty_spawn" argv.(0) env true)
+       with Unix_error _ -> None)
+    with
+    | None -> (exit127, false)
+    | Some real ->
+        let argv, _arg0 =
+          wrap_argv "pty_spawn" real argv env true (cloexec_closings ())
+        in
+        (argv, cwd <> "")
+  in
+  let spawn_it wrapped =
+    let r = pty_spawn_h wrapped.(0) wrapped cols rows in
+    if r.(0) <> 0 || r.(1) < 0 then fail 5 "pty_spawn" "";
+    (r.(1), r.(2))
+  in
+  let handle, pid =
+    if enter_cwd then begin
+      let saved = raw_getcwd () in
+      if raw_chdir cwd <> 0 then spawn_it exit127
+      else begin
+        let v =
+          try spawn_it wrapped
+          with exn -> ignore (raw_chdir saved); raise exn
+        in
+        ignore (raw_chdir saved);
+        v
+      end
+    end else spawn_it wrapped
+  in
+  let borrowed = pty_master_fd handle in
+  if borrowed < 0 then
+    raise
+      (Failure
+         ("pty spawn: sa_pty_master_fd refused a handle sa_pty_spawn \
+           just returned, errno "
+          ^ string_of_int (-borrowed)
+          ^ "; that is a backend inconsistency, not a program error"));
+  (* The descriptor is borrowed, owned by the session, so the
+     program gets a dup it can close, set nonblocking and select
+     on without the registry entry going stale under it. Close
+     takes both halves; see there. *)
+  let master = u_dup borrowed in
+  if master < 0 then fail (-master) "pty_spawn" "";
+  cloexec_set master true;
+  pty_children := (pid, handle) :: !pty_children;
+  pty_masters := (master, handle) :: !pty_masters;
+  (pid, master)
+
+(* Resize by descriptor. With ioctl this is TIOCSWINSZ on the
+   descriptor itself, exactly the C stub, and it works on any
+   terminal rather than only ours; the kernel then sends SIGWINCH
+   to the foreground group, which is how the child learns. Without
+   ioctl the fd-to-handle map carries our own masters, and a
+   descriptor we did not spawn gets EBADF rather than a shrug. *)
+let pty_resize_stub fd cols rows =
+  if have_ioctl () then begin
+    let b = Bytes.create 8 in
+    let u16 o v =
+      Bytes.set b o (Char.chr (v land 255));
+      Bytes.set b (o + 1) (Char.chr ((v lsr 8) land 255))
+    in
+    u16 0 rows;
+    u16 2 cols;
+    let r = u_ioctl_buf fd tiocswinsz b in
+    if r < 0 then fail (-r) "pty_resize" ""
+  end else
+    match List.assoc_opt fd !pty_masters with
+    | Some h ->
+        let r = pty_op 1 h cols rows in
+        if r.(0) <> 0 then fail 9 "pty_resize" ""
+    | None -> fail 9 "pty_resize" ""

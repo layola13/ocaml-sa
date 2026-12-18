@@ -480,6 +480,43 @@ let library_units =
    for the standard library one. *)
 let vendored_included : string list ref = ref []
 
+(* Backend exits the frontend is written against but cannot assume.
+   The signal, sigmask, itimer, ioctl and pty-fd exits are specified
+   in docs/SIGNALS-BEAR.md and the frontend is complete against that
+   shape, but a backend without them turns an unknown extern into a
+   stub that exits 99, which is loud and useless: a program that
+   only ignores SIGPIPE, or only wants raw mode, worked before and
+   must not start dying over an exit it never needed. So the new
+   paths sit behind named capabilities, off until the exits land.
+   Off, the old behaviour stays exactly as it was -- recorded
+   dispositions, raw-mode termios, refusals by name -- and anything
+   that needs a missing exit raises Failure saying which one. On
+   (the --exits flag or OCAML_SA_EXITS=signals,ioctl,...), the
+   frontend calls the exits and means it. When bear's batch lands,
+   the defaults flip here and nowhere else. *)
+let exit_capabilities =
+  [ ("signals", 1); ("sigmask", 2); ("itimer", 4); ("ioctl", 8);
+    ("pty_fd", 16) ]
+
+let exits_enabled : string list ref =
+  ref
+    (match Sys.getenv_opt "OCAML_SA_EXITS" with
+     | None ->
+         (* Bear's 904f7d3 carries signals (dbd7e1a), the pty master
+            (fcfeaee) and ioctl (cab813b), so those three are simply
+            on. The kernel mask and the itimers still have no exits
+            and keep refusing by name. *)
+         [ "signals"; "ioctl"; "pty_fd" ]
+     | Some v ->
+         List.filter (fun x -> x <> "") (String.split_on_char ',' v))
+
+let has_exit name = List.mem name !exits_enabled
+
+let exits_mask () =
+  List.fold_left
+    (fun m (n, b) -> if has_exit n then m lor b else m)
+    0 exit_capabilities
+
 let vendored_unit_name m =
   (* ListLabels is include List with labels in stock; the labels
      have already become positions by the time we see the path, so
@@ -809,6 +846,26 @@ let tag_int f r =
    for br. Bools are immediates, so untag is exactly that conversion. *)
 let bool_reg f raw = tag_int f raw
 
+(* The exception channel's two words in the shared buffer. The
+   full layout is spelled out with the exception section below;
+   these two live up here because allocation has to look at the
+   flag. *)
+let exn_flag_off = 24
+let exn_val_off = 32
+
+(* After any call that can raise. *)
+let check_exn f =
+  let flag = fresh f in
+  emit f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
+  let lraise = fresh_label f "EXN" in
+  let lok = fresh_label f "EXNOK" in
+  emit f "br %s -> %s, %s" flag lraise lok;
+  label f lraise;
+  (match f.handler with
+   | Some l -> emit f "jmp %s" l
+   | None -> emit f "return 1");
+  label f lok
+
 (* Every heap block in the program comes through this one runtime
    entry, which is the seam where a later GC replaces the arena
    without the frontend changing at all. *)
@@ -816,6 +873,21 @@ let alloc_block f tag fields =
   let r = fresh f in
   emit f "%s = call @ocaml_alloc(%d, %d)" r (List.length fields) tag;
   List.iteri (fun i v -> emit f "store %s+%d, %s as i64" r (8 * i) v) fields;
+  (* Allocation is the signal safe point, the way it is in stock:
+     ocaml_alloc polls the backend's pending mask and runs handlers
+     before it allocates, so a compute-bound loop that allocates
+     hears SIGALRM without doing any IO. A handler can raise, and
+     the exception has to leave here rather than wait for the next
+     call that happens to check -- a loop of pure allocations would
+     otherwise run forever with the flag set. The fields land
+     first, so the block the collector might meet on the way out is
+     a legal shape. The check rides the signals capability, because
+     without handlers nothing new can set the flag inside alloc
+     (finalisers already could, and their delivery still waits for
+     the next checked call, which is the older, recorded gap), and
+     paying a load and a branch per block before the exit exists
+     buys nothing. *)
+  if has_exit "signals" then check_exn f;
   r
 
 (* OCaml 4.14.1 evaluates constructor fields, tuple components and
@@ -905,8 +977,6 @@ let trunc32 f r =
    (stock 4.14.1 returns one physical [||] from every empty-making
    path, probed, so we keep exactly one here), then the trampoline
    headroom and argument words. *)
-let exn_flag_off = 24
-let exn_val_off = 32
 let exn_counter_off = 40
 let builtin_base_off = 48
 
@@ -976,18 +1046,6 @@ let raise_value f v =
   emit f "store %s+%d, 1 as i64" f.bounce exn_flag_off;
   leave_for_handler f
 
-(* After any call that can raise. *)
-let check_exn f =
-  let flag = fresh f in
-  emit f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
-  let lraise = fresh_label f "EXN" in
-  let lok = fresh_label f "EXNOK" in
-  emit f "br %s -> %s, %s" flag lraise lok;
-  label f lraise;
-  (match f.handler with
-   | Some l -> emit f "jmp %s" l
-   | None -> emit f "return 1");
-  label f lok
 
 
 let raise_if f t make =
@@ -1095,6 +1153,25 @@ let runtime_value f loc name =
   with
   | Some l -> load_locn f [] loc l
   | None -> failwith ("runtime unit has no value " ^ name)
+
+(* The same door for a vendored unit, for C stubs whose honest
+   implementation lives in OCaml there -- ococ's pty spawn wants
+   unix.ml's program search, environment wrapper and descriptor
+   registries, none of which SA should re-derive. A program that
+   declares the stub without touching the unit gets a refusal that
+   says so, rather than a link-time surprise. *)
+let unit_value f loc unit name =
+  match
+    Option.bind (List.assoc_opt unit !unit_modules)
+      (fun t -> List.assoc_opt name t.mr_values)
+  with
+  | Some l -> load_locn f [] loc l
+  | None ->
+      unsupported loc
+        "this primitive is implemented in the %s unit, which the \
+         program never references; mention %s somewhere or drop the \
+         external"
+        unit unit
 
 let unit_pat pat =
   match pat.pat_desc with
@@ -2252,7 +2329,10 @@ type prim_entry = {
    lot, so the budget and the prediction below both tightened when
    the collector landed. The sweep found this the honest way: a
    function that fit at 1800 lines came back at 2242. *)
-let line_budget = 850
+let line_budget = 700
+(* Tightened again when the signal poll landed: every allocation now
+   checks the pending flag, and sweep's outlined helper came back at
+   2,038 lines under the old numbers. *)
 
 let expr_weight e =
   let n = ref 0 and unsafe = ref false in
@@ -2384,7 +2464,7 @@ and gen_unfolded f (env : env) e : string =
     | Texp_record _ -> true
     | _ -> false
   in
-  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 5 > 1750)) then
+  if w >= 16 && (f.lines > line_budget || (deep && not root && f.lines + w * 6 > 1500)) then
     match outline_expr f env e with
     | Some r -> r
     | None -> gen_here f env e
@@ -4714,6 +4794,84 @@ and external_prims : (string * prim_entry) list =
          | [ a; b; c; d ] ->
              call f "ocaml_pty_op" [ untag f a; untag f b; untag f c; untag f d ]
          | _ -> assert false));
+    (* Signals, sigmask, itimers, ioctl and the pty master
+       descriptor: the exits docs/SIGNALS-BEAR.md specifies, behind
+       the capabilities at the top of this file. The OCaml side
+       checks ocaml_sa_exits_mask before it calls any of the rest,
+       so a backend without the exits never meets its own exit-99
+       stub through here. Signal numbers crossing this line are
+       always the operating system's; the negative abstract numbers
+       are mapped in OCaml, where the table can be read. Masks
+       cross as two 32-bit halves, because bit 63 of a u64 mask
+       does not fit an OCaml int and signal 64 is real. *)
+    ("ocaml_sa_exits_mask", one (fun f _ _ _ ->
+         imm_reg f (Int64.of_int (exits_mask ()))));
+    ("ocaml_sa_signal_install", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             tag_int f (call f "ocaml_signal_install" [ untag f a; b; c ])
+         | _ -> assert false));
+    ("ocaml_sa_signal_clear", ary 1 (fun f -> function
+         | [ a ] ->
+             let _ = call f "ocaml_signal_clear" [ untag f a ] in
+             unit_reg f
+         | _ -> assert false));
+    ("ocaml_sa_signal_dispose", ary 2 (fun f -> function
+         | [ a; b ] ->
+             tag_int f (call f "ocaml_signal_dispose" [ untag f a; untag f b ])
+         | _ -> assert false));
+    (* The poll runs handlers, and a handler can raise, so the
+       exception flag gets checked before the count goes back.
+       That check is what makes a raising handler win over the
+       EINTR the caller was about to raise, which is what stock
+       does, probed. *)
+    ("ocaml_sa_signal_poll", { prim_arity = 1;
+       prim_gen = (fun f _ _ _ ->
+         let r = fresh f in
+         emit f "%s = call @ocaml_signal_poll()" r;
+         let t = tag_int f r in
+         check_exn f;
+         t) });
+    ("ocaml_sa_sigprocmask", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             call f "ocaml_sigprocmask" [ untag f a; untag f b; untag f c ]
+         | _ -> assert false));
+    ("ocaml_sa_sigpending", one (fun f _ _ _ -> call f "ocaml_sigpending" []));
+    ("ocaml_sa_itimer", ary 4 (fun f -> function
+         | [ a; b; c; d ] ->
+             call f "ocaml_itimer"
+               [ untag f a; untag f b; untag f c; untag f d ]
+         | _ -> assert false));
+    (* ioctl in the raw syscall shape: the third word is a buffer
+       address for TCGETS and a plain value for TCFLSH, so the
+       table carries two rows rather than making one of them lie
+       about its type. *)
+    ("ocaml_sa_ioctl_buf", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             tag_int f (call f "ocaml_ioctl" [ untag f a; untag f b; c ])
+         | _ -> assert false));
+    ("ocaml_sa_ioctl_arg", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             tag_int f (call f "ocaml_ioctl" [ untag f a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_alarm_ms", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_alarm_ms" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_pty_master_fd", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_pty_master_fd" [ untag f a ])
+         | _ -> assert false));
+    (* ococ's two pty C stubs, in their exact shape
+       (lib/pty_stubs.c): spawn takes argv, env, cwd, cols and rows
+       and answers (pid, master_fd); resize takes the descriptor.
+       Both live in unix.ml, because the environment wrapper, the
+       program search and the close-on-exec registry are already
+       there. Without the master-descriptor exit they raise by
+       name; the handle layer above stays available either way. *)
+    ("ocaml_pty_spawn", { prim_arity = 5;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (unit_value f loc "Unix" "pty_spawn_stub") rs) });
+    ("ocaml_pty_resize", { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (unit_value f loc "Unix" "pty_resize_stub") rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
@@ -6064,10 +6222,13 @@ and gen_stdlib_module f env loc m name args =
            (if name = "signal" then "sys_signal" else "sys_set_signal"))
         (regs ())
   | ("Sys", "catch_break") ->
-      unsupported loc
-        "Stdlib.Sys.catch_break (the backend has no signal handler \
-         exit yet; the gap is with bear, and the constants themselves \
-         work)"
+      (* A handler on SIGINT that raises Sys.Break, which is all
+         stock's catch_break is. Without the signal exits the
+         runtime refuses by name at run time, like a handler
+         does, rather than at compile time: a program that arms
+         it on a path it never takes should still compile. *)
+      arity 1;
+      apply_regs f (runtime_value f loc "sys_catch_break") (regs ())
   | ("LargeFile", ("seek_in" | "seek_out")) ->
       arity 2;
       (match regs () with
@@ -7165,6 +7326,17 @@ let runtime = {|
 @extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i64
 @extern sa_term_raw_enter(handle: u64, &out_session: ptr) -> i64
 @extern sa_time_sleep_ns(ns: u64) -> i64
+@extern sa_signal_watch(signum: i64) -> i64
+@extern sa_signal_pending() -> i64
+@extern sa_signal_ignore(signum: i64) -> i64
+@extern sa_signal_default(signum: i64) -> i64
+@extern sa_sigprocmask(how: i64, mask: i64, &old: ptr) -> i64
+@extern sa_sigpending() -> i64
+@extern sa_setitimer(which: i64, interval_ns: i64, value_ns: i64, &old_interval: ptr, &old_value: ptr) -> i64
+@extern sa_getitimer(which: i64, &interval: ptr, &value: ptr) -> i64
+@extern sa_ioctl(fd: i64, request: i64, arg: i64) -> i64
+@extern sa_pty_master_fd(handle: i64, &out_fd: ptr) -> i64
+@extern sa_alarm(ms: i64) -> i64
 @extern sa_term_raw_leave(session: u64) -> i64
 @extern sa_term_winsize(handle: u64, &out_size: ptr) -> i64
 @extern sa_unix_fork() -> i32
@@ -7175,9 +7347,6 @@ let runtime = {|
 @extern sa_unix_setpgid(pid: i32, pgid: i32) -> i32
 @extern sa_unix_getpgid(pid: i32) -> i32
 @extern sa_unix_getsid(pid: i32) -> i32
-@extern sa_signal_ignore(sig: i32) -> i32
-@extern sa_signal_default(sig: i32) -> i32
-@extern sa_alarm(ms: u64) -> i32
 @extern sa_unix_lockf(fd: i32, cmd: i32, len: i64) -> i32
 @extern sa_std_net_tcp_accept_addr(listener: u64, &out_stream: ptr, &out_addr: ptr) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
@@ -7452,6 +7621,8 @@ L_9:
     store st+224, pend as i64
     alarms = call @ocaml_gc_mmap(1048576, 3)
     store st+240, alarms as i64
+    sigh = call @ocaml_gc_mmap(4096, 3)
+    store st+1032, sigh as i64
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -7999,7 +8170,7 @@ L_PEND:
 L_PC:
     n = load st+232 as i64
     more = slt i, n
-    br more -> L_P1, L_DONE
+    br more -> L_P1, L_SIG
 L_P1:
     base = load st+224 as i64
     off = mul i, 32
@@ -8011,6 +8182,23 @@ L_P1:
     call @ocaml_gc_mark_value(st, arg)
     i = add i, 1
     jmp L_PC
+L_SIG:
+    i = 0
+L_SC:
+    more = slt i, 64
+    br more -> L_S1, L_DONE
+L_S1:
+    base = load st+1032 as i64
+    off = mul i, 16
+    p = add base, off
+    clos = load p+0 as i64
+    z = eq clos, 0
+    br z -> L_SN, L_SM
+L_SM:
+    call @ocaml_gc_mark_value(st, clos)
+L_SN:
+    i = add i, 1
+    jmp L_SC
 L_DONE:
     return
 
@@ -8786,6 +8974,239 @@ L_ENTRY:
     r = call @ocaml_gc_run_pending()
     return 1
 
+// ---------- signals ----------
+//
+// The frontend half of docs/SIGNALS-BEAR.md. The backend's sigaction
+// handler does exactly one thing -- set bit (signum-1) in a pending
+// mask, the sigset_t numbering -- and everything with OCaml meaning
+// happens here, at safe points, because an OCaml handler is
+// ordinary code that allocates and raises. The handler table lives
+// in the collector's state (st+1032, 64 entries of closure plus the
+// tagged argument the handler will see, which OCaml computed: the
+// negative abstract number when the signal has one, the operating
+// system's otherwise, probed against stock) so the marker can root
+// the closures beside the finalisers. Both words sit past the
+// free-list buckets at state+256, which run to 776 and were the
+// first thing this section collided with. st+1024 is the watched
+// mask,
+// and it is also the fast path: zero means no handler exists, and
+// ocaml_alloc pays one load and one branch for signals in a program
+// that never installs one.
+//
+// Delivery queues handlers into the collector's pending queue (kind
+// 3) and lets ocaml_gc_run_pending decide whether this is a place
+// user code can run. That reuse is the point. The bounce guards,
+// the pending-exception guard and the running flag are exactly the
+// rules a signal handler needs too, and a signal that lands while
+// the trampoline holds a call in its argument area waits in the
+// queue for the next safe point instead of running underneath it.
+// Taking the mask before knowing whether the queue can run is safe
+// for the same reason: the queue is where pending work lives, and
+// the outer run_pending loop picks up whatever an inner allocation
+// added. Handlers queue in ascending operating-system number, the
+// order stock walks its table. A bit whose handler has been cleared
+// since the signal landed is dropped, because the disposition at
+// delivery time is the one that means something.
+
+// Install a handler: backend first, so a refusal (SIGKILL and
+// SIGSTOP answer EINVAL from the kernel, and stock surfaces exactly
+// that) leaves whatever handler was there alone. A signal that
+// lands between the watch and the table only sets its pending bit,
+// and the next poll finds the table filled in.
+@ocaml_signal_install(sig: i64, clos: i64, arg: i64) -> i64:
+L_ENTRY:
+    r = call @sa_signal_watch(sig)
+    bad = slt r, 0
+    br bad -> L_OUT, L_GO
+L_GO:
+    st = call @ocaml_gc_state()
+    base = load st+1032 as i64
+    idx = sub sig, 1
+    off = mul idx, 16
+    p = add base, off
+    store p+0, clos as i64
+    store p+8, arg as i64
+    bit = shl 1, idx
+    w = load st+1024 as i64
+    w = or w, bit
+    store st+1024, w as i64
+L_OUT:
+    return r
+
+@ocaml_signal_clear(sig: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    base = load st+1032 as i64
+    idx = sub sig, 1
+    off = mul idx, 16
+    p = add base, off
+    store p+0, 0 as i64
+    bit = shl 1, idx
+    nb = not bit
+    w = load st+1024 as i64
+    w = and w, nb
+    store st+1024, w as i64
+    return 0
+
+// how: 0 ignore, 1 default. Answers 0 or the negated errno.
+@ocaml_signal_dispose(how: i64, sig: i64) -> i64:
+L_ENTRY:
+    z = eq how, 0
+    br z -> L_IGN, L_DFL
+L_IGN:
+    r = call @sa_signal_ignore(sig)
+    return r
+L_DFL:
+    r2 = call @sa_signal_default(sig)
+    return r2
+
+// Take the pending mask, queue the handlers it names, run what can
+// run, and answer how many handlers were queued. The count is what
+// lets select tell an interruption from a timeout when the backend
+// folds EINTR into zero events, and what pause waits on.
+@ocaml_signal_poll() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    w = load st+1024 as i64
+    z = eq w, 0
+    br z -> L_NONE, L_GO
+L_NONE:
+    return 0
+L_GO:
+    mask = call @sa_signal_pending()
+    z2 = eq mask, 0
+    br z2 -> L_NONE2, L_WALK
+L_NONE2:
+    return 0
+L_WALK:
+    n = 0
+    i = 0
+L_C:
+    more = slt i, 64
+    br more -> L_ONE, L_RUN
+L_ONE:
+    bit = shl 1, i
+    hit = and mask, bit
+    br hit -> L_HIT, L_N
+L_HIT:
+    base = load st+1032 as i64
+    off = mul i, 16
+    p = add base, off
+    clos = load p+0 as i64
+    z3 = eq clos, 0
+    br z3 -> L_N, L_Q
+L_Q:
+    arg = load p+8 as i64
+    call @ocaml_gc_queue(st, clos, arg, 3)
+    n = add n, 1
+L_N:
+    i = add i, 1
+    jmp L_C
+L_RUN:
+    z4 = eq n, 0
+    br z4 -> L_OUT, L_DO
+L_DO:
+    r = call @ocaml_gc_run_pending()
+L_OUT:
+    return n
+
+// The mask exits. Masks cross to OCaml as two 32-bit halves, since
+// bit 63 does not fit an OCaml int; here they are one word again,
+// bit (signum-1), the kernel's own sigset_t first word.
+@ocaml_sigprocmask(how: i64, lo: i64, hi: i64) -> i64:
+L_ENTRY:
+    h = shl hi, 32
+    mask = or lo, h
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    r = call @sa_sigprocmask(how, mask, &out)
+    old = load out+0 as i64
+    olo = and old, 4294967295
+    ohi = lshr old, 32
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(r)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(olo)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(ohi)
+    store a+16, t2 as i64
+    !out
+    return a
+
+@ocaml_sigpending() -> i64:
+L_ENTRY:
+    m = call @sa_sigpending()
+    lo = and m, 4294967295
+    hi = lshr m, 32
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(lo)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(hi)
+    store a+8, t1 as i64
+    return a
+
+// op: 0 set, 1 get. Times are nanoseconds, which is finer than the
+// kernel's timeval and loses nothing on the way back; unix.ml owns
+// the float and the alarm rounding. Answers [|status; interval;
+// value|], the previous setting for a set.
+@ocaml_itimer(op: i64, which: i64, iv: i64, v: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    o2 = add out, 8
+    z = eq op, 0
+    br z -> L_SET, L_GET
+L_SET:
+    r = call @sa_setitimer(which, iv, v, &out, &o2)
+    jmp L_MK
+L_GET:
+    r = call @sa_getitimer(which, &out, &o2)
+L_MK:
+    a1 = load out+0 as i64
+    a2 = load out+8 as i64
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(r)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(a1)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(a2)
+    store a+16, t2 as i64
+    !out
+    return a
+
+// The raw syscall shape, result or negated errno. The third word is
+// a buffer for TCGETS and a plain value for TCFLSH, which is why
+// the exit takes a word and the primitive table carries two rows.
+@ocaml_ioctl(fd: i64, req: i64, arg: i64) -> i64:
+L_ENTRY:
+    r = call @sa_ioctl(fd, req, arg)
+    return r
+
+// Bear's shape (fcfeaee): a status code and an out slot, and the
+// descriptor is borrowed -- the session owns it, and closing it
+// directly would leave a stale registry entry that can hit a reused
+// number. unix.ml dups it at once and closes through the handle, so
+// this wrapper only has to turn a bad handle into a negative word.
+@ocaml_pty_master_fd(h: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, -1 as i64
+    r = call @sa_pty_master_fd(h, &out)
+    fd = load out+0 as i32
+    z = eq r, 0
+    br z -> L_OK, L_BAD
+L_BAD:
+    fd = -9
+L_OK:
+    !out
+    return fd
+
+@ocaml_alarm_ms(ms: i64) -> i64:
+L_ENTRY:
+    r = call @sa_alarm(ms)
+    return r
+
 // The one allocation entry for every OCaml heap block, now over the
 // collector's own heap. The fast path is a bucket pop or a bump;
 // failure collects, grows when the live set is most of the heap or
@@ -8796,6 +9217,11 @@ L_ENTRY:
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    wm = load st+1024 as i64
+    br wm -> L_SIG, L_PQ
+L_SIG:
+    sr = call @ocaml_signal_poll()
+L_PQ:
     pq = load st+232 as i64
     br pq -> L_PEND, L_0
 L_PEND:
@@ -13447,6 +13873,39 @@ L_DONE:
 
 |}
 
+(* Exits that do not exist yet must not even be declared: separate
+   linking refuses an exit-99 stub, rightly, and a no-DCE build
+   keeps every runtime wrapper. Off, the wrapper answers -38
+   (ENOSYS) and unix.ml's capability check has already refused by
+   name before anyone gets here. *)
+let runtime_for_exits () =
+  let s = ref runtime in
+  let sub a b =
+    let buf = Buffer.create (String.length !s) in
+    let n = String.length a in
+    let rec go i =
+      if i + n <= String.length !s && String.sub !s i n = a then begin
+        Buffer.add_string buf b; go (i + n)
+      end else if i < String.length !s then begin
+        Buffer.add_char buf !s.[i]; go (i + 1)
+      end
+    in
+    go 0; s := Buffer.contents buf
+  in
+  if not (has_exit "sigmask") then begin
+    sub "@extern sa_sigprocmask(how: i64, mask: i64, &old: ptr) -> i64\n" "";
+    sub "@extern sa_sigpending() -> i64\n" "";
+    sub "r = call @sa_sigprocmask(how, mask, &out)" "r = -38";
+    sub "m = call @sa_sigpending()" "m = 0"
+  end;
+  if not (has_exit "itimer") then begin
+    sub "@extern sa_setitimer(which: i64, interval_ns: i64, value_ns: i64, &old_interval: ptr, &old_value: ptr) -> i64\n" "";
+    sub "@extern sa_getitimer(which: i64, &interval: ptr, &value: ptr) -> i64\n" "";
+    sub "r = call @sa_setitimer(which, iv, v, &out, &o2)" "r = -38";
+    sub "r = call @sa_getitimer(which, &out, &o2)" "r = -38"
+  end;
+  !s
+
 let compile ~source_name units =
   (* Main runs first in the compiler, even though it prints last.
      Top-level groups run in source order there, function closures
@@ -13845,7 +14304,8 @@ let compile ~source_name units =
      // 4.14.1 uniform representation: immediates 2n+1, blocks aligned with header at -8\n"
     source_name;
   Buffer.add_string out
-    (let needle = "call @ocaml_alloc(2071, 0)" in
+    (let runtime = runtime_for_exits () in
+     let needle = "call @ocaml_alloc(2071, 0)" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -13969,6 +14429,12 @@ external gc_finalise_raw : int -> ('a -> unit) -> 'a -> int
   = "ocaml_sa_gc_finalise"
 external raw_dup : int -> int = "ocaml_sa_u_dup"
 external raw_signal_disp : int -> int -> int = "ocaml_sa_signal_disp"
+external exits_mask : unit -> int = "ocaml_sa_exits_mask"
+external signal_install : int -> (int -> unit) -> int -> int
+  = "ocaml_sa_signal_install"
+external signal_clear : int -> unit = "ocaml_sa_signal_clear"
+external signal_dispose : int -> int -> int = "ocaml_sa_signal_dispose"
+external signal_poll : unit -> int = "ocaml_sa_signal_poll"
 
 (* glibc strerror in the C locale, which is what stock prints
    because the OCaml runtime never calls setlocale. Only the errnos
@@ -14066,16 +14532,21 @@ let () = out_channels := [ stderr; stdout ]
 (* A single read or write, retrying EINTR and turning EAGAIN into
    Sys_blocked_io, which is what stock does for a nonblocking fd
    with nothing ready. Other errnos come back negative so the
-   caller decides the message shape. *)
+   caller decides the message shape. The retry delivers signals
+   first, because a handler that raises has to win over the retry:
+   that is the whole mechanism behind Sys.Break interrupting a
+   blocked read_line. The poll costs nothing when no handler
+   exists, which the watched mask in the collector's state decides
+   before any backend call. *)
 let rec read_once fd buf ofs n =
   let r = raw_read fd buf ofs n in
-  if r = -4 then read_once fd buf ofs n
+  if r = -4 then begin ignore (signal_poll ()); read_once fd buf ofs n end
   else if r = -11 then raise Sys_blocked_io
   else r
 
 let rec write_once fd buf ofs n =
   let r = raw_write fd buf ofs n in
-  if r = -4 then write_once fd buf ofs n
+  if r = -4 then begin ignore (signal_poll ()); write_once fd buf ofs n end
   else if r = -11 then raise Sys_blocked_io
   else r
 
@@ -14787,68 +15258,98 @@ let cloexec_closings () =
       in
       "exec" ^ go "" fds ^ "; "
 
-(* Signal dispositions, real in the kernel now. Ignore and default
-   go through bear's sa_signal exits, so Signal_ignore on SIGPIPE
-   earns the EPIPE ococ expects instead of being true by accident of
-   the backend's startup ignore, and an ignored SIGALRM stays quiet
-   under Unix.alarm. The table still records what was asked, keyed
-   by the OS number so Sys.sigpipe and 13 are one disposition, and
-   Sys.signal answers the previous one from it. Two readings stay
-   honest rather than hidden. The backend ignores SIGPIPE before
-   this unit runs, so a program that never mentions it gets EPIPE
-   where stock dies at 141, and an ignore inherited across exec is
-   indistinguishable from the backend's own; the fix belongs in the
-   backend's startup, and the note to bear says so. A handler still
-   refuses by name: the pending-bit exit exists now, but delivering
-   a callback needs a safe point the collector and the trampoline
-   agree on, and recording one that never runs would hang cli_wire's
-   timers instead of failing them where they are armed. *)
+(* Signals. The backend's sigaction handler only sets a bit in a
+   pending mask (docs/SIGNALS-BEAR.md); the collector's state holds
+   the closures, and allocation plus the blocking calls poll the
+   mask and run handlers at safe points. This unit owns the OCaml
+   meaning on top: the number mapping, the previous disposition,
+   and stock's exact refusals, all probed against 4.14.1 before
+   they were written here.
+
+   The numbers need care, because two systems share one int. Sys.sig*
+   are negative abstract numbers in a fixed order; a positive number
+   is the operating system's own, which is how notty passes SIGWINCH
+   as a plain 28. A handler sees the abstract number when the signal
+   has one and the system's otherwise -- install on 14 and the
+   handler still hears -2, probed -- so the argument is computed
+   once, here, and stored beside the closure. Dispositions key on
+   the system number for the same reason: 14 and Sys.sigalrm are one
+   signal, and the old recorded-only table keyed on whatever the
+   caller spelled, which would have answered "default" for a
+   handler installed under the other spelling.
+
+   Without the signal exits the behaviour is what it always was.
+   Ignore and default are recorded, so Sys.signal answers the
+   previous disposition truthfully and ococ's five SIGPIPE ignores
+   compile and run (the backend ignores SIGPIPE at startup anyway,
+   which is also why the recorded initial disposition stays
+   "default": stock reports default there too, probed, whatever the
+   kernel was told). A handler refuses by name, because recording
+   one that never runs would hang cli_wire's alarm timer and freeze
+   notty's terminal size instead of failing either. *)
 type signal_handler =
   | Signal_default
   | Signal_ignore
   | Signal_handle of (int -> unit)
 
+(* Linux numbers for the abstract order, the same table unix.ml
+   carries for kill and wait status. *)
+let linux_signals =
+  [ 6; 14; 8; 1; 4; 2; 9; 13; 3; 11; 15; 10; 12; 17; 18; 19; 20; 21;
+    22; 26; 27; 7; 29; 31; 5; 23; 24; 25 ]
+
 let signal_dispositions : (int * signal_handler) list ref = ref []
 
-(* Sys.sig* are negative abstract numbers in sys.ml's fixed order;
-   positive numbers are already the kernel's. Stock's refusals are
-   kept to the letter, probed: a number no signal has is
-   Invalid_argument, and SIGKILL, SIGSTOP, 0, 32 and 33 reach the
-   kernel and come back as Sys_error. *)
-let linux_signals =
-  [| 6; 14; 8; 1; 4; 2; 9; 13; 3; 11; 15; 10; 12; 17; 18; 19; 20; 21;
-     22; 26; 27; 7; 29; 31; 5; 23; 24; 25 |]
-
+(* The system number, with stock's refusals: a number outside both
+   systems is Invalid_argument, while 0 reaches the kernel and
+   comes back EINVAL, so 0 stays a Sys_error here too. Signals 32
+   and 33 are the C library's and the kernel refuses them itself;
+   nothing here needs to know that. *)
 let os_signal n =
   if n < 0 then begin
-    if n < -28 then invalid_arg "Sys.signal: unavailable signal";
-    linux_signals.(-n - 1)
-  end else begin
-    if n > 64 then invalid_arg "Sys.signal: unavailable signal";
-    n
-  end
+    let rec go i = function
+      | [] -> invalid_arg "Sys.signal: unavailable signal"
+      | x :: r -> if i = -n then x else go (i + 1) r
+    in
+    go 1 linux_signals
+  end else if n > 64 then invalid_arg "Sys.signal: unavailable signal"
+  else n
+
+let handler_arg os =
+  let rec go i = function
+    | [] -> os
+    | x :: r -> if x = os then -i else go (i + 1) r
+  in
+  go 1 linux_signals
 
 let sys_signal n h =
-  let sg = os_signal n in
+  let os = os_signal n in
+  if os = 0 then sys_error 22;
   (match h with
-   | Signal_handle _ ->
-       raise
-         (Failure
-            "Sys.signal: the backend's pending-bit signal exit is              here, but ocaml-sa does not deliver handlers at a safe              point yet (docs/UNIX-GAPS.md); refusing rather than              recording a handler that would never run")
+   | Signal_handle f ->
+       if exits_mask () land 1 = 0 then
+         raise
+           (Failure
+              "Sys.signal: the ocaml-sci backend has no signal handler exit yet (sa_signal_watch and friends, docs/SIGNALS-BEAR.md); refusing rather than recording a handler that would never run");
+       let r = signal_install os f (handler_arg os) in
+       if r < 0 then sys_error (-r)
    | Signal_ignore | Signal_default ->
-       let r = raw_signal_disp sg (if h = Signal_ignore then 1 else 0) in
-       if r < 0 then raise (Sys_error (strerror (-r))));
+       if exits_mask () land 1 <> 0 then begin
+         let r = signal_dispose (match h with Signal_ignore -> 0 | _ -> 1) os in
+         if r < 0 then sys_error (-r);
+         signal_clear os
+       end);
   let rec find = function
     | [] -> Signal_default
-    | (x, p) :: r -> if x = sg then p else find r
+    | (x, p) :: r -> if x = os then p else find r
   in
   let rec drop = function
     | [] -> []
-    | (x, _) :: r when x = sg -> drop r
+    | (x, _) :: r when x = os -> drop r
     | e :: r -> e :: drop r
   in
   let prev = find !signal_dispositions in
-  signal_dispositions := (sg, h) :: drop !signal_dispositions;
+  signal_dispositions := (os, h) :: drop !signal_dispositions;
   prev
 
 let sys_set_signal n h = ignore (sys_signal n h)
@@ -14865,6 +15366,15 @@ let sigpipe_ignored () =
     | _ :: r -> find r
   in
   find !signal_dispositions
+(* Sys.catch_break is a SIGINT handler that raises Sys.Break, and
+   turning it off restores the default, probed. The handler runs at
+   the next safe point, so a blocked channel read retries only
+   after the poll has had its say, which is what makes Break
+   interrupt read_line rather than wait for the line. *)
+let sys_catch_break on =
+  if on then
+    sys_set_signal (-6) (Signal_handle (fun _ -> raise Sys.Break))
+  else sys_set_signal (-6) Signal_default
 
 (* ---------- Sys ---------- *)
 
@@ -16808,15 +17318,36 @@ let () =
     | "--dce" :: rest -> dce := true; parse rest
     | "--dce-stats" :: rest -> dce_stats := true; parse rest
     | "--dce-only" :: rest -> dce_only := true; parse rest
+    | "--exits" :: v :: rest ->
+        (* Backend exits this build may call, comma-separated:
+           signals, sigmask, itimer, ioctl, pty_fd. See the
+           capability comment at the top and docs/SIGNALS-BEAR.md.
+           An unknown name is an error, because a typo that silently
+           kept the old path would look exactly like a backend that
+           never landed the exit. *)
+        let names =
+          List.filter (fun x -> x <> "") (String.split_on_char ',' v)
+        in
+        List.iter
+          (fun n ->
+             if not (List.mem_assoc n exit_capabilities) then begin
+               Printf.eprintf
+                 "ocaml-sa: unknown backend exit %s (known: %s)\n" n
+                 (String.concat ", " (List.map fst exit_capabilities));
+               exit 2
+             end)
+          names;
+        exits_enabled := names;
+        parse rest
     | ("-h" | "--help") :: _ ->
         print_endline
-          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] <file.ml>... [-o out.sa]";
+          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
         exit 0
     | ("-version" | "--version") :: _ ->
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.9 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.10 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

@@ -164,7 +164,7 @@ def main():
         if prog:
             r = run([prog], os.path.dirname(prog))
             want = (b"status=false len=0 str=[] callstack=0\n"
-                    b"Term.create refused: true\n")
+                    b"Term.create ok\n")
             report(r.stdout == want and r.returncode == 0, "deviations",
                    repr(r.stdout[:200]))
     if (not only or "pty" in only) and ours.get("unix_io"):
@@ -172,12 +172,16 @@ def main():
         report(b"stdout winsize: Some (123,41)" in out and code == 0,
                "winsize on a 123x41 pty", repr(out[:160]))
     if not only or "tcattr" in only:
-        prog = build_ours("tcattr")
-        if prog:
+        prog, ref = build_ours("tcattr"), build_ref("tcattr")
+        if prog and ref:
+            # Exact termios now, so the case is differential: notty
+            # clears icanon/echo/isig/ixon and leaves ICRNL, which
+            # turns the CR into LF on both sides alike.
             out, code, before, after = pty_run(
                 prog, 24, 80, send=b"\r\n\x03\x13a")
-            report(b"read 5: 0d 0a 03 13 61" in out and code == 0,
-                   "raw input keeps CR, Ctrl-C, Ctrl-S", repr(out[:160]))
+            rout, rcode, _, _ = pty_run(ref, 24, 80, send=b"\r\n\x03\x13a")
+            report(out == rout and code == rcode == 0,
+                   "tcattr byte-identical to stock on a pty", repr(out[:160]))
             report(after == before, "revert restores the termios exactly")
     print(f"{passed} passed, {failed} failed")
     return 1 if failed else 0

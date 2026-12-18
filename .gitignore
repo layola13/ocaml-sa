@@ -4,3 +4,8 @@ test/_work_io/
 test/_work_unix/
 test/_work_seplink/
 scripts/__pycache__/
+test/signals/_smoke/
+.tmp/
+__pycache__/
+*.cmi
+*.cmo

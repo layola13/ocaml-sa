@@ -33,7 +33,7 @@ declare -A WANT=(
   [n1_cyclic]="not allowed as right-hand side of"
   [n27_cyclic_immediate]="recursive value x (it mentions the group"
   [n3_stdlib_string]="Stdlib.Complex.norm (not vendored"
-  [n5_map]="Stdlib.Sys.catch_break (the backend has no signal handler"
+  [n5_map]="Stdlib.Complex.exp (not vendored"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.Lexing.from_string (not vendored"
@@ -316,6 +316,16 @@ if python3 "$HERE/test/printexc_notty/run.py" > "$WORK/printexc_notty.log" 2>&1;
 else
   echo "FAIL printexc-notty"; sed 's/^/  /' "$WORK/printexc_notty.log"
   fail=$((fail+1)); failed="$failed printexc-notty"
+fi
+# Signals, exact termios and the pty master against the real pinned
+# backend; only the kernel mask and itimers still ride a C shim,
+# because those exits do not exist yet and the shim refuses to
+# outlive them. See test/signals/run.py.
+if python3 "$HERE/test/signals/run.py" > "$WORK/signals.log" 2>&1; then
+  echo "ok   signals: $(grep -c '^PASS' "$WORK/signals.log") passed"; pass=$((pass+1))
+else
+  echo "FAIL signals"; sed 's/^/  /' "$WORK/signals.log"
+  fail=$((fail+1)); failed="$failed signals"
 fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend

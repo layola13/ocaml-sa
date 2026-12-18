@@ -4,6 +4,20 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.10 — 信号、精确 termios、pty 主端
+
+- 信号投递跑 bear 的真出口：分配后查 pending、阻塞调用两边
+  poll，处理函数抛异常赢 EINTR。Sys.signal、catch_break、pause、
+  sigsuspend、alarm 都和原版逐字节对过。内核 mask 和 itimer 还
+  没出口，继续响亮拒绝，垫片测试保证前端形状不烂。
+- termios 换成真 ioctl，记录和内核结构双读回；notty 的 tcattr
+  从钉偏差升级成差分对拍，Term.create 现在能通。
+- pty 主端是真 fd：控制终端、winsize、resize、echo、按 pid 杀。
+- 合并修了两处：信号 poll 撑大函数、拆分预算收紧；不存在的
+  出口连声明都不发，免得分离链接撞上 exit-99 桩。
+- 读数：信号 12 项全过。门禁 208 过、2 红（sweep 和 seplink，
+  就是上面两处），修后单独重跑都绿，CI 全量复验。
+
 ## 0.1.9 — fork 家族、lockf、新后端 pin
 
 - fork 是真的：孩子继续跑本程序的代码，after_fork 忘掉父进程

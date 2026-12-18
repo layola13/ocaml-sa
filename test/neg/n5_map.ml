@@ -1,1 +1,1 @@
-let () = Sys.catch_break true
+let () = ignore (Complex.exp Complex.one)

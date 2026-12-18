@@ -1,0 +1,117 @@
+(* ococ's pty stubs, driven the way lib/pty.ml drives them:
+   nonblocking master, select, read and write as a file_descr,
+   resize by descriptor, waitpid, kill, close. The externals are
+   ococ's own declarations, copied exactly. *)
+
+external spawn_native :
+  string array -> string array -> string -> int -> int -> int * Unix.file_descr
+  = "ocaml_pty_spawn"
+
+external resize_native : Unix.file_descr -> int -> int -> unit
+  = "ocaml_pty_resize"
+
+let fails = ref 0
+
+let check name ok =
+  Printf.printf "%s %s\n%!" (if ok then "ok  " else "FAIL") name;
+  if not ok then incr fails
+
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in
+  m = 0 || go 0
+
+(* Drain the master until the needle shows up or time runs out,
+   through select and read, which is the engine's own loop. *)
+let drain_until fd needle =
+  let buf = Bytes.create 65536 in
+  let acc = ref "" in
+  let deadline = Unix.gettimeofday () +. 5.0 in
+  while (not (contains !acc needle)) && Unix.gettimeofday () < deadline do
+    let r, _, _ = Unix.select [ fd ] [] [] 0.5 in
+    if r <> [] then
+      match Unix.read fd buf 0 (Bytes.length buf) with
+      | 0 -> Unix.sleepf 0.05
+      | n -> acc := !acc ^ Bytes.sub_string buf 0 n
+      | exception Unix.Unix_error (Unix.EIO, _, _) -> Unix.sleepf 0.05
+      | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
+  done;
+  !acc
+
+let () =
+  let work = Sys.argv.(1) in
+  let env =
+    [| "TERM=xterm-256color"; "OPENCODE_TERMINAL=1"; "KOMODO_PTY=alive";
+       "PATH=/usr/bin:/bin" |]
+  in
+  let script =
+    "echo tty=$(tty) term=$TERM mark=$KOMODO_PTY cwd=$(pwd); stty size; \
+     read line; echo got:$line; stty size; exit 5"
+  in
+  let pid, master =
+    spawn_native [| "/bin/sh"; "-c"; script |] env work 111 33
+  in
+  check "pid positive" (pid > 0);
+  check "master is not a standard descriptor" (master <> Unix.stdin && master <> Unix.stdout && master <> Unix.stderr);
+  check "master isatty" (Unix.isatty master);
+  Unix.set_nonblock master;
+  Unix.set_close_on_exec master;
+  let out = drain_until master "33 111" in
+  Printf.printf "child said: %s\n%!" (String.trim out);
+  check "controlling terminal" (contains out "tty=/dev/pts/");
+  check "environment exact" (contains out "term=xterm-256color"
+                              && contains out "mark=alive");
+  check "cwd" (contains out ("cwd=" ^ work));
+  check "winsize 33 111" (contains out "33 111");
+  resize_native master 90 20;
+  let msg = Bytes.of_string "hello-pty\n" in
+  ignore (Unix.write master msg 0 (Bytes.length msg));
+  let out = drain_until master "20 90" in
+  check "echo and read" (contains out "got:hello-pty");
+  check "resize seen by child" (contains out "20 90");
+  let rec reap () =
+    match Unix.waitpid [ Unix.WNOHANG ] pid with
+    | 0, _ -> Unix.sleepf 0.05; reap ()
+    | p, Unix.WEXITED c -> (p, c)
+    | _, _ -> (-1, -1)
+  in
+  let p, c = reap () in
+  check "waitpid exit 5" (p = pid && c = 5);
+  (* A missing program and a missing cwd are 127 children with a
+     live master, the C stub's shape, not exceptions. *)
+  let pid2, m2 = spawn_native [| "nosuch-program-xyz" |] env "" 80 24 in
+  let _, st = Unix.waitpid [] pid2 in
+  check "missing program exits 127" (st = Unix.WEXITED 127);
+  let pid3, m3 =
+    spawn_native [| "/bin/sh"; "-c"; "echo never" |] env "/nosuch/dir" 80 24
+  in
+  let _, st = Unix.waitpid [] pid3 in
+  check "missing cwd exits 127" (st = Unix.WEXITED 127);
+  (* Kill a terminal's child by pid, then reap it. *)
+  let pid4, m4 =
+    spawn_native [| "/bin/sh"; "-c"; "echo up; sleep 30" |] env "" 80 24
+  in
+  Unix.set_nonblock m4;
+  ignore (drain_until m4 "up");
+  Unix.kill pid4 Sys.sighup;
+  let t0 = Unix.gettimeofday () in
+  let _, st = Unix.waitpid [] pid4 in
+  Printf.printf "killed status %s in %.1fs\n%!"
+    (match st with Unix.WEXITED c -> "exited " ^ string_of_int c
+                 | Unix.WSIGNALED n -> "signaled " ^ string_of_int n
+                 | Unix.WSTOPPED n -> "stopped " ^ string_of_int n)
+    (Unix.gettimeofday () -. t0);
+  check "kill by pid ends the child" (Unix.gettimeofday () -. t0 < 5.0);
+  (* Closes come last, because the shim finds masters by scanning
+     /proc and a reused descriptor number would hide the next
+     terminal from it. The real exit is a handle lookup and has no
+     such problem; this is the shim's limit, not the frontend's. *)
+  Unix.close master;
+  Unix.close m2;
+  Unix.close m3;
+  Unix.close m4;
+  check "closed master refuses resize"
+    (match resize_native master 80 24 with
+     | () -> false
+     | exception Unix.Unix_error _ -> true);
+  if !fails = 0 then print_endline "PTY OK" else exit 1
