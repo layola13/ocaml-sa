@@ -30,7 +30,8 @@ done
 # Two families: our own unsupported diagnostics, and the official
 # OCaml 4.14.1 type checker diagnostics, which keep their own format.
 declare -A WANT=(
-  [n1_cyclic]="recursive value xs"
+  [n1_cyclic]="not allowed as right-hand side of"
+  [n27_cyclic_immediate]="recursive value x (it mentions the group"
   [n3_stdlib_string]="Stdlib.Scanf.scanf (not vendored"
   [n5_map]="Stdlib.Sys.catch_break (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"

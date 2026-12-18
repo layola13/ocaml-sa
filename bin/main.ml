@@ -1569,6 +1569,19 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
     | Texp_for (id, _, lo, hi, _, body) ->
         go bound lo; go bound hi; go (id :: bound) body
     | Texp_assert e | Texp_lazy e -> go bound e
+    | Texp_letop { let_; ands; param; body; _ } ->
+        List.iter
+          (fun bop ->
+            (match bop.bop_op_path with
+             | Path.Pident id -> add_free bound id
+             | path -> Option.iter (add_free bound) (runtime_base path));
+            go bound bop.bop_exp)
+          (let_ :: ands);
+        List.iter (fun id -> if not (bound_in bound id) then add id)
+          (pat_exn_ids body.c_lhs);
+        let bound = param :: (pat_ids body.c_lhs @ bound) in
+        Option.iter (go bound) body.c_guard;
+        go bound body.c_rhs
     | Texp_open (od, e) ->
         (match od.open_expr.mod_desc with
          | Tmod_ident _ -> ()
@@ -2593,7 +2606,55 @@ and gen_here f (env : env) e : string =
         | _ -> layout_of loc me.mod_env me.mod_type
       in
       materialize f env loc m lay
-  | Texp_letop _ -> unsupported loc "let operator"
+  | Texp_letop { let_; ands; param; body; partial } ->
+      (* Binding operators, in the shape stock's own lambda shows
+         (-dlambda, probed): the bound expressions evaluate left to
+         right, each and operator combines the running value with
+         the next expression as soon as that expression lands, and
+         the let operator finally takes the combined value and a
+         closure over the body pattern. Ordinary application would
+         get this wrong, because arguments there evaluate right to
+         left, so the order is spelled out here and only the pieces
+         are shared: the operator is an identifier like any other,
+         which is what lets a local a local alias of Result.bind, a
+         module's operator and a Stdlib wrapper all land on the
+         same path, and the body is a syntactic function, so
+         captures, patterns, Match_failure timing and tail calls
+         keep their one implementation. ococ writes the star operator 739 times,
+         all Result.bind, and the corpus locks the order with
+         prints rather than trusting this paragraph. *)
+      let op_expr bop =
+        { e with
+          exp_desc =
+            Texp_ident
+              ( bop.bop_op_path,
+                { Location.txt = Longident.Lident bop.bop_op_name.Location.txt;
+                  loc = bop.bop_op_name.Location.loc },
+                bop.bop_op_val );
+          exp_loc = bop.bop_loc; exp_extra = [];
+          exp_type = bop.bop_op_type; exp_attributes = [] }
+      in
+      let combined =
+        List.fold_left
+          (fun left bop ->
+            let right = gen f env bop.bop_exp in
+            apply_regs f (gen f env (op_expr bop)) [ left; right ])
+          (gen f env let_.bop_exp) ands
+      in
+      let fn_type =
+        match arrows e.exp_env 2 let_.bop_op_type with
+        | [ _; t ], _ -> t
+        | _ -> e.exp_type
+      in
+      let closure =
+        make_closure f env ~self:None ~display:"letop"
+          { e with
+            exp_desc =
+              Texp_function
+                { arg_label = Nolabel; param; cases = [ body ]; partial };
+            exp_extra = []; exp_type = fn_type; exp_attributes = [] }
+      in
+      apply_regs f (gen f env (op_expr let_)) [ combined; closure ]
   | Texp_unreachable -> unsupported loc "unreachable"
   | Texp_variant (label, arg) -> (
       (* See the pattern side for the shape and the hash source. A
@@ -2749,6 +2810,109 @@ and gen_binding f rhs_env acc vb =
       label f lo;
       acc
 
+(* The statically known field count of a block a recursive binding
+   will hold, or None when this compiler cannot know it before the
+   right-hand side runs. Legality is not our question: the official
+   type checker already ran Rec_check, which accepts a binding that
+   mentions the group only when every mention is guarded or delayed
+   and the size is static in its sense. Our sense has to be stricter,
+   because Rec_check calls a unit while loop and a first-class module
+   static too, and neither is a block whose field count we can read
+   off the Typedtree here. So this answers for the shapes whose block
+   this compiler itself builds at a known width, peeling exactly the
+   wrappers Rec_check peels (let, sequence, open, let module, let
+   exception, an unboxed constructor or record), and gen_bindings
+   refuses the rest by name rather than guessing a size the collector
+   would then trust.
+
+   Local let bindings are remembered with the size of their own
+   right-hand side, computed against the environment before the
+   group, which mirrors Rec_check's non-recursive classification:
+   let rec xs = let ys = 1 :: xs in ys is a two-field block even
+   though the name that says so is local. A function under a wrapper
+   is a closure of three words plus its captures, the same arithmetic
+   emit_closure uses, which is what makes the common
+   let rec f = let r = ref 0 in fun () -> ... shape work. Two shared
+   blocks are deliberately absent. The empty array and a constant
+   exception identifier are not fresh, so copying one into a
+   placeholder would quietly break the physical equality stock
+   promises for them; a binding that needs either through a wrapper
+   refuses instead. *)
+and rec_block_size locals e =
+  let lookup_local id =
+    List.find_map
+      (fun (i, n) -> if Ident.same i id then Some n else None)
+      locals
+    |> Option.join
+  in
+  match e.exp_desc with
+  | Texp_let (_, bindings, body) ->
+      let locals =
+        List.fold_left
+          (fun acc vb ->
+            match vb.vb_pat.pat_desc with
+            | Tpat_var (id, _) -> (id, rec_block_size locals vb.vb_expr) :: acc
+            | _ -> acc)
+          locals bindings
+      in
+      rec_block_size locals body
+  | Texp_sequence (_, e) | Texp_open (_, e) -> rec_block_size locals e
+  | Texp_letmodule (_, _, _, _, e) | Texp_letexception (_, e) ->
+      rec_block_size locals e
+  | Texp_ident (Path.Pident id, _, _) -> lookup_local id
+  | Texp_function _ ->
+      let params, body = collect_params [] e in
+      if params = [] then None
+      else Some (3 + List.length (free_of_function params body))
+  | Texp_lazy inner ->
+      if not (lazy_already_value inner) then Some 1
+      else if lazy_needs_forward inner.exp_env inner.exp_type then Some 1
+      else rec_block_size locals inner
+  | Texp_constant (Const_string (str, _, _)) ->
+      Some ((String.length str + 8) / 8)
+  | Texp_constant (Const_float _) -> Some 1
+  | Texp_constant (Const_int32 _ | Const_int64 _ | Const_nativeint _) -> Some 2
+  | Texp_tuple es -> Some (List.length es)
+  | Texp_array [] -> None
+  | Texp_array es -> Some (List.length es)
+  | Texp_variant (_, Some _) -> Some 2
+  | Texp_record { fields; representation; extended_expression } -> (
+      match representation with
+      | Types.Record_regular | Types.Record_inlined _ | Types.Record_float ->
+          Some (Array.length fields)
+      | Types.Record_unboxed _ -> (
+          match Array.to_list fields with
+          | [ (_, Overridden (_, e)) ] -> rec_block_size locals e
+          | _ -> Option.bind extended_expression (rec_block_size locals))
+      | Types.Record_extension _ -> None)
+  | Texp_construct (_, cstr, args) -> (
+      match cstr.Types.cstr_tag with
+      | Types.Cstr_constant _ -> None
+      | Types.Cstr_unboxed -> (
+          match args with [ a ] -> rec_block_size locals a | _ -> None)
+      | Types.Cstr_extension (_, true) -> None
+      | Types.Cstr_extension (_, false) ->
+          if cstr.Types.cstr_inlined <> None then
+            match args with
+            | [ { exp_desc = Texp_record { fields; _ }; _ } ] ->
+                Some (1 + Array.length fields)
+            | _ -> None
+          else Some (1 + List.length args)
+      | Types.Cstr_block _ ->
+          if cstr.Types.cstr_inlined <> None then
+            match args with [ a ] -> rec_block_size locals a | _ -> None
+          else Some (List.length args))
+  | Texp_apply (fn, [ (_, Some _) ]) -> (
+      (* ref is the one application Rec_check treats as a constructor,
+         because %makemutable guards its argument. A user external
+         spelling the same primitive does not reach here usefully:
+         the primitive table has no row for it, so gen would refuse
+         the application itself. *)
+      match fn.exp_desc with
+      | Texp_ident (path, _, _) when stdlib_name path = Some "ref" -> Some 1
+      | _ -> None)
+  | _ -> None
+
 and gen_bindings f env rec_flag bindings =
   match rec_flag with
   | Nonrecursive ->
@@ -2775,29 +2939,86 @@ and gen_bindings f env rec_flag bindings =
         List.filter (fun vb -> not (is_function vb || is_lazy vb)) bindings
       in
       (* A recursive group may carry plain values the functions
-         capture, like let rec f n = n + x and x = 42. Plain values
-         that mention the group are cyclic data and need general
-         backpatching of blocks, which is its own debt and refuses
-         here, a tuple holding a lazy that mentions the tuple
-         included. A lazy binding itself is different: its block can
-         exist before its computation can possibly run, so streams
-         and mutual function/lazy groups work below. *)
-      let env =
+         capture, like let rec f n = n + x and x = 42, and it may
+         carry cyclic data, like let rec xs = 1 :: xs. The official
+         type checker already decided which mentions are legal, so
+         what is left here is addresses. A binding that mentions the
+         group and holds a block of statically known width gets its
+         final block allocated before any right-hand side that can
+         name it runs, which is the in-place update stock itself
+         uses; the right-hand side then evaluates through ordinary
+         gen, with the placeholder standing in for the name, and the
+         finished block is copied over the placeholder. Going through
+         gen rather than a second constructor walk is the load-bearing
+         choice: field evaluation order, an array that turns out to
+         hold floats, an extended record, a lazy inside a tuple and a
+         function under a let all keep the one implementation they
+         already had, and the copy is what makes the address come
+         out right anyway. Rec_check guarantees no right-hand side
+         dereferences a group name, so nothing can read a placeholder
+         while it is still zeros.
+
+         Plain values still evaluate first, because a cyclic
+         right-hand side may name one (let rec xs = n :: xs and n = 1)
+         and a closure may capture one. A discarded binding that
+         mentions the group runs after the group exists. What refuses
+         is a mention whose block width this compiler cannot know in
+         advance -- an immediate, a first-class module, a partial
+         application with holes, the shared empty array -- and it
+         refuses by name, because a guessed width is a collector
+         corruption, not a wrong answer. *)
+      let mentions vb =
+        List.exists
+          (fun id -> List.exists (Ident.same id) rec_ids)
+          (free_vars vb.vb_expr)
+      in
+      let cyclic, discarded, plain =
         List.fold_left
-          (fun acc vb ->
-            if
-              List.exists
-                (fun id -> List.exists (Ident.same id) rec_ids)
-                (free_vars vb.vb_expr)
-            then
-              unsupported vb.vb_loc
-                "recursive value %s (cyclic values need backpatching; \
-                 recursive functions and lazy bindings work)"
-                (match pat_ids vb.vb_pat with
-                 | id :: _ -> Ident.name id
-                 | [] -> "pattern");
-            gen_binding f env acc vb)
-          env others
+          (fun (cyc, disc, plain) vb ->
+            if not (mentions vb) then (cyc, disc, plain @ [ vb ])
+            else
+              match vb.vb_pat.pat_desc with
+              | Tpat_any -> (cyc, disc @ [ vb ], plain)
+              | Tpat_var (id, _) -> (
+                  match rec_block_size [] vb.vb_expr with
+                  | Some n -> (cyc @ [ (id, vb, n) ], disc, plain)
+                  | None ->
+                      unsupported vb.vb_loc
+                        "recursive value %s (it mentions the group, but \
+                         its block width is not known before the \
+                         right-hand side runs; constructors, tuples, \
+                         records, arrays, ref cells, functions and lazy \
+                         values under let, sequence and open work, while \
+                         an immediate, a first-class module, a partial \
+                         application with holes and the shared empty \
+                         array do not yet)"
+                        (Ident.name id))
+              | _ ->
+                  unsupported vb.vb_loc
+                    "recursive pattern that mentions its own group")
+          ([], [], []) others
+      in
+      let env = List.fold_left (fun acc vb -> gen_binding f env acc vb) env plain in
+      (* The placeholders. Tag 0 and the zeros ocaml_alloc promises
+         make each one a legal shape at every moment a collection can
+         happen, which is only inside an allocation or an explicit Gc
+         call, and the shadow mirror sees the call result like any
+         other root. The real tag arrives with the copy, so a float
+         array or an inlined record needs nothing special here. *)
+      let placeholders =
+        List.map
+          (fun (id, vb, n) ->
+            let _ =
+              require_value vb.vb_pat.pat_loc "a let rec binding"
+                vb.vb_pat.pat_env vb.vb_pat.pat_type
+            in
+            let r = fresh f in
+            emit f "%s = call @ocaml_alloc(%d, 0)" r n;
+            (id, vb, n, r))
+          cyclic
+      in
+      let env =
+        List.map (fun (id, _, _, r) -> (id, Reg r)) placeholders @ env
       in
       let id_of vb =
         match vb.vb_pat.pat_desc with
@@ -2897,6 +3118,58 @@ and gen_bindings f env rec_flag bindings =
               | None -> ())
             cd.cd_captures)
         !pending_closures;
+      (* Now the cyclic right-hand sides, in source order, with the
+         whole group in scope: placeholders for the cyclic names,
+         finished closures and suspensions for the rest. Each result
+         is copied over its placeholder as soon as it exists. The
+         copy is loads and stores only, with no call and no
+         allocation between the first field and the header, so no
+         collection can observe the block halfway between two tags;
+         the mark bit is masked off the copied header for the same
+         reason the sweep clears it. The width check in front is
+         cheap insurance for rec_block_size: a disagreement there
+         would otherwise hand the collector a header that lies, and
+         a loud Failure beats a corrupt heap. The temporary block
+         the right-hand side built becomes garbage, exactly as
+         stock's dummy update leaves one. *)
+      let full_env = List.map (fun (id, v) -> (id, Reg v)) group @ env in
+      List.iter
+        (fun (id, vb, n, blk) ->
+          let tmp = gen f full_env vb.vb_expr in
+          let imm = fresh f in
+          emit f "%s = and %s, 1" imm tmp;
+          let lbad = fresh_label f "RECBAD" in
+          let lchk = fresh_label f "RECCHK" in
+          let lok = fresh_label f "RECOK" in
+          emit f "br %s -> %s, %s" imm lbad lchk;
+          label f lchk;
+          let hdr = fresh f in
+          emit f "%s = load %s-8 as i64" hdr tmp;
+          let w = fresh f in
+          emit f "%s = lshr %s, 10" w hdr;
+          let good = fresh f in
+          emit f "%s = eq %s, %d" good w n;
+          emit f "br %s -> %s, %s" good lok lbad;
+          label f lbad;
+          raise_builtin f "Failure"
+            [ gen_string_literal f
+                (Printf.sprintf
+                   "ocaml-sa: recursive value %s did not produce the %d-word block its shape promised"
+                   (Ident.name id) n) ];
+          label f lok;
+          for i = 0 to n - 1 do
+            let v = fresh f in
+            emit f "%s = load %s+%d as i64" v tmp (8 * i);
+            emit f "store %s+%d, %s as i64" blk (8 * i) v
+          done;
+          let clean = fresh f in
+          emit f "%s = and %s, -257" clean hdr;
+          emit f "store %s-8, %s as i64" blk clean)
+        placeholders;
+      List.iter (fun vb -> ignore (gen f full_env vb.vb_expr)) discarded;
+      let group =
+        group @ List.map (fun (id, _, _, r) -> (id, r)) placeholders
+      in
       List.fold_left
         (fun acc (id, v) ->
           let name = rename (Ident.name id) in

@@ -68,6 +68,7 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | refs_and_loops.ml | ref、while、for，Collatz 和原地反转 | `./compile.sh examples/refs_and_loops.ml -o /tmp/refs` |
 | floats.ml | 数值积分算 pi，精确打印，Int64 | `./compile.sh examples/floats.ml -o /tmp/floats` |
 | labels.ml | 标签参数随便排序，可选参数带默认值 | `./compile.sh examples/labels.ml -o /tmp/labels` |
+| cyclic.ml | let rec 的环列表和双向树，物理相等都对 | `./compile.sh examples/cyclic.ml -o /tmp/cyclic` |
 | lazy_streams.ml | lazy 无穷流，只算一次的证明，Seq | `./compile.sh examples/lazy_streams.ml -o /tmp/lazy` |
 | maps_sets.ml | Map.Make 和 Set.Make，自己写的函子 | `./compile.sh examples/maps_sets.ml -o /tmp/maps` |
 | word_count.ml | Hashtbl 数词频，add 叠层和 remove | `./compile.sh examples/word_count.ml -o /tmp/words` |
@@ -100,7 +101,7 @@ test/cli/ 还有六个完整的 AI 风格小工具（wc、日志过滤、CSV 汇
 模式匹配含守卫、or、as 和异常模式；闭包和高阶函数（捕获、部分应用、
 超应用、互递归），标签和可选参数，lazy，真异常和 Fun.protect，
 ref、while、for；模块、多文件工程和 .mli、函子、递归模块、
-第一类模块。尾调用常数栈，互递归和未知闭包的百万级循环也不涨堆。
+第一类模块，let rec 的环值，绑定运算符（let* / and+，顺序照原版）。尾调用常数栈，互递归和未知闭包的百万级循环也不涨堆。
 
 堆有真收集器了：不移动的 mark-sweep，一段预留地址空间按需提交，
 影子栈给精确根，对象起始 bitmap 挡假指针。长跑程序不再有 arena
@@ -126,8 +127,8 @@ select、本地时间都和原版差分对拍，sqlite3 长命子进程是真形
 但 fork、exec 原地、信号 handler、termios 全状态还没有后端
 出口，调用时响亮拒绝或如实记录，清单和偏差见 docs/UNIX-RESULT.md，
 给 bear 的出口单在 docs/UNIX-BEAR.md。还没支持的也如实说：
-对象和类、环值、Scanf、Printexc、Threads 都还没进（几条线在
-并行写，合并顺序死代码消除、Scanf）；acosh 一家没有后端出口；
+对象和类、Scanf、Printexc、Threads 都还没进（几条线在并行写，
+Scanf 是下一节）；acosh 一家没有后端出口；
 Sys 的信号 handler 也没有，Signal_ignore 只记录处置，
 SIGPIPE 还会带走进程，这是当前最要紧的后端缺口。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差
