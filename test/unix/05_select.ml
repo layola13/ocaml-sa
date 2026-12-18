@@ -15,7 +15,15 @@ let () =
   let a, _, _ = Unix.select [fd] [] [] 5.0 in
   Printf.printf "devnull ready %b fast %b\n" (a = [fd])
     (Unix.gettimeofday () -. t0 < 1.0);
-  (try ignore (Unix.select [Obj.magic 99] [] [] 0.0); print_endline "bad ok"
+  (* A descriptor we opened and closed ourselves: magic numbers
+     are environment luck, since fd 99 is open in some harnesses
+     and closed in others, which is how this case once passed
+     locally and failed in CI. *)
+  let dead = Unix.openfile "/dev/null" [Unix.O_RDONLY] 0 in
+  Unix.close dead;
+  (try ignore (Unix.select [dead] [] [] 0.0); print_endline "bad ok"
    with Unix.Unix_error (e, fn, _) -> Printf.printf "bad %s %b\n" fn (e = Unix.EBADF));
+  (try ignore (Unix.select [Obj.magic 9999] [] [] 0.0); print_endline "range ok"
+   with Unix.Unix_error (e, fn, _) -> Printf.printf "range %s %b\n" fn (e = Unix.EINVAL));
   let a, b, c = Unix.select [] [] [] 0.05 in
   Printf.printf "empty %d %d %d\n" (List.length a) (List.length b) (List.length c)

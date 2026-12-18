@@ -1374,7 +1374,9 @@ let close_process_full (ic, oc, ec) =
    descriptor counts as ready in every set it was asked about, and
    if any are present the wait does not sleep at all. Hangup and
    error events count as readable and writable, as select reports
-   them, and exceptional conditions get EPOLLPRI plus errors. EINTR
+   them, and exceptional conditions get EPOLLPRI plus errors. A
+   descriptor that is not open answers status 2 and is EBADF, as
+   stock has it. EINTR
    never surfaces, because the backend folds it into zero events;
    a caller that would have retried on EINTR sees a timeout-shaped
    answer instead, which is on the bear note. *)
@@ -1400,6 +1402,22 @@ let select reads writes excepts timeout =
       if timeout < 0.0 then -1
       else int_of_float (timeout *. 1000.0 +. 0.5)
     in
+    (* Probe every descriptor with dup before epoll sees them.
+       epoll_create allocates a descriptor of its own, and it gets
+       the lowest free number, which is exactly a just-closed
+       descriptor the caller may be selecting on; ctl then adds
+       the epoll instance to itself and answers a status that is
+       neither bad-fd nor refused. dup answers EBADF for a closed
+       descriptor without keeping anything, so the check happens
+       while the number still means what the caller meant. *)
+    List.iter
+      (fun (fd, _) ->
+        if fd < 0 || fd >= 1024 then fail_e EINVAL "select" ""
+        else begin
+          let d = u_dup fd in
+          if d < 0 then fail_e EBADF "select" "" else ignore (raw_close d)
+        end)
+      all;
     (* A first zero-timeout round finds the descriptors epoll
        refuses, so their readiness does not wait out the timeout. *)
     let first = u_epoll fds wants 0 in
@@ -1409,10 +1427,16 @@ let select reads writes excepts timeout =
       then first
       else u_epoll fds wants tms
     in
-    (* A bad descriptor counts as ready, which is what stock does:
-       its select is poll underneath and POLLNVAL comes back as
-       readiness rather than EBADF, checked against 4.14.1. The
-       caller's next read is what raises. *)
+    (* A bad descriptor is EBADF, and an out-of-range one EINVAL,
+       both checked against 4.14.1. The first version of this code
+       counted a bad descriptor as ready, on the theory that stock
+       select is poll underneath and POLLNVAL is readiness; it
+       passed locally because fd 99 happened to be open in the
+       development environment, so stock called it ready too, and
+       CI, where 99 is closed, caught the difference. Status 2 from
+       epoll_ctl is the bad descriptor; status 6 is the refused
+       regular file that really does count as ready. *)
+    if Array.exists (fun m -> m = -2) masks then fail_e EBADF "select" "";
     let mask_of fd =
       let rec go i =
         if i >= Array.length fds then 0

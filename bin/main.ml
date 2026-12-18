@@ -2986,12 +2986,89 @@ and is_exact_stdlib fn nargs =
       && nargs = stdlib_arity fn
   | _ -> false
 
+(* Vendored values whose definition in the official source is one
+   external declaration, applied at exactly that external's arity,
+   lower straight to the primitive instead of through the closure
+   the vendored unit built for them. The vendored closure's body is
+   the primitive and nothing else, so this is the same lowering with
+   the apply removed -- and the apply was the profile: an array read
+   paid a slot load, an argument buffer and ocaml_apply around a
+   load, which is most of why x25519 ran 158x stock. The table is
+   the audit: a name belongs here only while its vendored definition
+   is the external named beside it, which the comment on each row
+   group records. Partial application, a labelled hole, or the value
+   used as a value all keep the ordinary closure path, as does a
+   user's own Array module, whose path is not Stdlib.Array. Arguments
+   still evaluate right to left, and the function position it
+   replaces was a slot load with no effect, so evaluation order and
+   the exception a bad index raises are unchanged. *)
+and direct_prims =
+  [ (* stdlib/array.ml: external length/get/set/unsafe_*/make/create/
+       concat, in declaration order there. *)
+    (("Array", "length"), "%array_length");
+    (("Array", "get"), "%array_safe_get");
+    (("Array", "set"), "%array_safe_set");
+    (("Array", "unsafe_get"), "%array_unsafe_get");
+    (("Array", "unsafe_set"), "%array_unsafe_set");
+    (("Array", "make"), "caml_make_vect");
+    (("Array", "create"), "caml_make_vect");
+    (("Array", "concat"), "caml_array_concat");
+    (* stdlib/string.ml: external length/get/unsafe_get/equal, and
+       get_uint8 which is the same external as get. *)
+    (("String", "length"), "%string_length");
+    (("String", "get"), "%string_safe_get");
+    (("String", "unsafe_get"), "%string_unsafe_get");
+    (("String", "get_uint8"), "%string_safe_get");
+    (("String", "equal"), "caml_string_equal");
+    (* stdlib/bytes.ml: external length/get/set/unsafe_*/create/
+       equal/unsafe_to_string/unsafe_of_string, and the uint8 pair. *)
+    (("Bytes", "length"), "%bytes_length");
+    (("Bytes", "get"), "%bytes_safe_get");
+    (("Bytes", "set"), "%bytes_safe_set");
+    (("Bytes", "unsafe_get"), "%bytes_unsafe_get");
+    (("Bytes", "unsafe_set"), "%bytes_unsafe_set");
+    (("Bytes", "create"), "caml_create_bytes");
+    (("Bytes", "equal"), "caml_bytes_equal");
+    (("Bytes", "unsafe_to_string"), "%bytes_to_string");
+    (("Bytes", "unsafe_of_string"), "%bytes_of_string");
+    (("Bytes", "get_uint8"), "%bytes_safe_get");
+    (("Bytes", "unsafe_get_uint8"), "%bytes_unsafe_get");
+    (("Bytes", "set_int8"), "%bytes_safe_set");
+    (* set_uint8 is a plain alias of set_int8 in the vendored source. *)
+    (("Bytes", "set_uint8"), "%bytes_safe_set");
+    (("Bytes", "unsafe_set_uint8"), "%bytes_unsafe_set") ]
+
+and direct_prim fn nargs =
+  match fn.exp_desc with
+  | Texp_ident (path, _, _) -> (
+      match stdlib_module path with
+      | Some (m, name) ->
+          let m =
+            match m with
+            | "ArrayLabels" -> "Array"
+            | "StringLabels" -> "String"
+            | "BytesLabels" -> "Bytes"
+            | _ -> m
+          in
+          (match List.assoc_opt (m, name) direct_prims with
+           | Some prim -> (
+               match List.assoc_opt prim external_prims with
+               | Some entry when entry.prim_arity = nargs -> Some entry
+               | _ -> None)
+           | None -> None)
+      | None -> None)
+  | _ -> None
+
 and gen_apply f env loc fn args =
   let args = supplied_args args in
   match List.find_opt (fun a -> a = None) args with
   | None ->
       let args = List.map Option.get args in
-      (match fn.exp_desc with
+      (match direct_prim fn (List.length args) with
+       | Some entry ->
+           entry.prim_gen f env loc (gen_right_to_left gen f env args)
+       | None -> (
+      match fn.exp_desc with
        | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
            match stdlib_name path, stdlib_module path with
            | Some s, _ -> gen_stdlib f env loc s args
@@ -3006,7 +3083,7 @@ and gen_apply f env loc fn args =
               wrapper closure and the positions already line up. *)
            let regs = gen_right_to_left gen f env args in
            let clos = gen f env fn in
-           apply_regs f clos regs)
+           apply_regs f clos regs))
   | Some _ ->
       (* Holes, which is what f ~c:3 leaves when a and b come first.
          Stock does not eta-expand the whole application, and the
@@ -3110,13 +3187,56 @@ and external_prims : (string * prim_entry) list =
   (* Bounds for the safe accessors. The runtime sentinel shape does
      not work for a 64-bit load, where every word is a real answer,
      so the range test happens here, before the access. *)
+  (* The length, range and word helpers are inlined at the prim
+     site. They were three runtime calls around every array access,
+     and the profile that asked for this (x25519 at 158x stock, 94%
+     of the inner iteration in the apply around Array.get) leaves
+     no room to keep paying them once the apply is gone. Each body
+     below is the runtime helper's own instructions moved here, not
+     a re-derivation: the header word layout, the padding byte, the
+     tag-254 float box and unbox. The runtime copies stay for the
+     pattern matcher and the runtime's own internal uses. The range
+     test drops the n<0 arm of ocaml_check_range because n is a
+     literal at every call site here and never negative; off+n
+     cannot overflow a 63-bit index plus a small literal. *)
   let range f total off n =
-    let bad = call f "ocaml_check_range" [ total; off; string_of_int n ] in
+    let e = fresh f in
+    emit f "%s = add %s, %d" e off n;
+    let c = fresh f in
+    emit f "%s = sgt %s, %s" c e total;
+    let a = fresh f in
+    emit f "%s = slt %s, 0" a off;
+    let bad = fresh f in
+    emit f "%s = or %s, %s" bad a c;
     raise_if f (test_eq f bad 1L)
       (fun () -> raise_invalid f "index out of bounds")
   in
-  let str_len f x = call f "ocaml_str_len" [ x ] in
-  let arr_len f x = call f "ocaml_array_len" [ x ] in
+  let str_len f x =
+    let hdr = fresh f in
+    emit f "%s = load %s-8 as i64" hdr x;
+    let w = fresh f in
+    emit f "%s = lshr %s, 10" w hdr;
+    let nb = fresh f in
+    emit f "%s = mul %s, 8" nb w;
+    let last = fresh f in
+    emit f "%s = sub %s, 1" last nb;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp x last;
+    let pad = fresh f in
+    emit f "%s = load %s+0 as u8" pad pp;
+    let t = fresh f in
+    emit f "%s = sub %s, %s" t nb pad;
+    let r = fresh f in
+    emit f "%s = sub %s, 1" r t;
+    r
+  in
+  let arr_len f x =
+    let hdr = fresh f in
+    emit f "%s = load %s-8 as i64" hdr x;
+    let r = fresh f in
+    emit f "%s = lshr %s, 10" r hdr;
+    r
+  in
   let get_byte f safe x i =
     let i = untag f i in
     if safe then range f (str_len f x) i 1;
@@ -3145,15 +3265,73 @@ and external_prims : (string * prim_entry) list =
     emit f "call @ocaml_bytes_set_ne(%s, %s, %s, %d)" x i v n;
     unit_reg f
   in
+  (* ocaml_array_get_word inlined, float box included. The element
+     type is not consulted: a tag-254 array boxes on the way out
+     whoever asks, exactly as the runtime helper did, so a float
+     array read through a polymorphic alias behaves the same. The
+     box allocation can collect; a and the loaded word are mirrored
+     by the emitter's ordinary rule, and the fresh box is stored
+     into before anything else can allocate. *)
   let arr_get f safe a i =
     let i = untag f i in
     if safe then range f (arr_len f a) i 1;
-    call f "ocaml_array_get_word" [ a; i ]
+    let off = fresh f in
+    emit f "%s = mul %s, 8" off i;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp a off;
+    let v = fresh f in
+    emit f "%s = load %s+0 as i64" v pp;
+    let hdr = fresh f in
+    emit f "%s = load %s-8 as i64" hdr a;
+    let t = fresh f in
+    emit f "%s = and %s, 255" t hdr;
+    let isf = fresh f in
+    emit f "%s = eq %s, 254" isf t;
+    let r = fresh f in
+    let lbox = fresh_label f "ARRBOX" in
+    let lplain = fresh_label f "ARRPLAIN" in
+    let ljoin = fresh_label f "ARRJOIN" in
+    emit f "br %s -> %s, %s" isf lbox lplain;
+    label f lbox;
+    let b = fresh f in
+    emit f "%s = call @ocaml_alloc(1, 253)" b;
+    emit f "store %s+0, %s as i64" b v;
+    emit f "%s = add %s, 0" r b;
+    emit f "jmp %s" ljoin;
+    label f lplain;
+    emit f "%s = add %s, 0" r v;
+    emit f "jmp %s" ljoin;
+    label f ljoin;
+    r
   in
   let arr_set f safe a i v =
     let i = untag f i in
     if safe then range f (arr_len f a) i 1;
-    emit f "call @ocaml_array_set_word(%s, %s, %s)" a i v;
+    let hdr = fresh f in
+    emit f "%s = load %s-8 as i64" hdr a;
+    let t = fresh f in
+    emit f "%s = and %s, 255" t hdr;
+    let isf = fresh f in
+    emit f "%s = eq %s, 254" isf t;
+    let w = fresh f in
+    let lunbox = fresh_label f "ARRUNBOX" in
+    let lgo = fresh_label f "ARRGO" in
+    let lstore = fresh_label f "ARRSTORE" in
+    emit f "br %s -> %s, %s" isf lunbox lgo;
+    label f lunbox;
+    let u = fresh f in
+    emit f "%s = load %s+0 as i64" u v;
+    emit f "%s = add %s, 0" w u;
+    emit f "jmp %s" lstore;
+    label f lgo;
+    emit f "%s = add %s, 0" w v;
+    emit f "jmp %s" lstore;
+    label f lstore;
+    let off = fresh f in
+    emit f "%s = mul %s, 8" off i;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp a off;
+    emit f "store %s+0, %s as i64" pp w;
     unit_reg f
   in
   [ ("%identity", one (fun _ _ _ x -> x));
@@ -5983,7 +6161,10 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
         let v = gen f env value in
         emit_bounce f (gen f env fn) [ v ]
       end
-      else if is_exact_stdlib fn (List.length args) || qualified_unknown then begin
+      else if
+        direct_prim fn (List.length args) <> None
+        || is_exact_stdlib fn (List.length args) || qualified_unknown
+      then begin
         let r = gen_here f env e in
         emit f "return %s" r
       end

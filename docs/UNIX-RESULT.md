@@ -108,10 +108,13 @@ Unix stream sockets, `MSG_PEEK`, shutdown, timeouts and DNS all pass
 against stock. Select rides on epoll, which turned out to fit
 unusually well: timeouts are accurate, and regular files,
 directories and `/dev/null` come back with exactly the status stock
-treats as ready at once. A bad descriptor counts as ready too,
-because stock's select is poll underneath and `POLLNVAL` isn't
-`EBADF`; I checked that against 4.14.1 rather than trusting the
-manual.
+treats as ready at once. A bad descriptor is `EBADF` and an
+out-of-range one `EINVAL`, as stock has it; the first version
+counted a bad descriptor as ready and passed locally only because
+fd 99 was open in that environment, which CI caught on the 0.1.2
+push (run 50226035977, 173 passed, 1 failed, the failure being
+exactly this). Fixed in 0.1.3, and the test now closes its own
+descriptor instead of trusting a magic number.
 
 Time didn't surrender to UTC. The unit does its own calendar
 arithmetic, parses TZif 1 to 3 and common POSIX TZ strings, and
