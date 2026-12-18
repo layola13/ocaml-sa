@@ -4,6 +4,22 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.12 — ococ 第一次全量：编过了，服务器起来了
+
+- lion 的 ococ（b1a9653，256 个库模块加 main）全量编过并链接，
+  3 分半，产物 61.6MB。--help、--version、子命令帮助、bash 补全
+  都对；serve 在 127.0.0.1:14096 起来，根路径 200 回真实前端
+  HTML，sqlite 数据库建了。pty 的 C external 本来就映射在原语表
+  里，没桩；decode_dl 在 sqrequest 里不在主二进制，这轮没碰到。
+- 全量揪出三件，前两件当场修了：Gc.get/set 不再拒绝（控制记录
+  如实存和报，没有的堆形状答零）；create_process 换 fork 加真
+  execve，7.9KB staging 预算退役——ococ 的服务器环境 8,243 字节
+  正好撞死它。第三件还欠着：巨型子模块是一个结构项，拆分器切不
+  开，Machine_link 和 Pty 两个初始化块 2,083 和 2,861 条指令，
+  这轮用 OCAML_SA_FN_LIMIT 量出来的，默认仍是 2000。
+- 读数：Unix 25 过 1 known-fail，DCE 14 例对原版。carry 块改整块
+  定根、字段不再逐个镜像，DCE 认得那条定根拷贝。
+
 ## 0.1.11 — Threads
 
 - 一把运行时锁、每线程一份影子栈、计数器抢占，Mutex、

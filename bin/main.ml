@@ -2366,6 +2366,15 @@ type prim_entry = {
    the collector landed. The sweep found this the honest way: a
    function that fit at 1800 lines came back at 2242. *)
 let line_budget = 700
+
+(* sci warns past 2,000 and refuses past 5,000, and 2,000 is the
+   rule here. The override exists for measuring a program the
+   splitter cannot yet cut -- ococ's giant submodule is one
+   structure item -- without pretending the reading is a pass. *)
+let fn_limit =
+  match Sys.getenv_opt "OCAML_SA_FN_LIMIT" with
+  | Some v -> int_of_string v
+  | None -> 2000
 (* Tightened again when the signal poll landed: every allocation now
    checks the pending flag, and sweep's outlined helper came back at
    2,038 lines under the old numbers. *)
@@ -6497,8 +6506,37 @@ and gen_stdlib_module f env loc m name args =
   | ("Gc", "print_stat") ->
       arity 1;
       apply_regs f (runtime_value f loc "gc_print_stat") (regs ())
-  | ("Gc", ("get" | "set"
-            | "get_minor_free" | "get_bucket" | "get_credit"
+  | ("Gc", "get") ->
+      arity 1;
+      let _ = regs () in
+      let defaults = [ 0; 15; 120; 0; 500; 1048576; 0; 1; 44; 100; 8192 ] in
+      alloc_block f 0
+        (List.mapi
+           (fun i d ->
+             let v = call "ocaml_gc_control_word" [ string_of_int i; "0"; "0" ] in
+             let seen = call "ocaml_gc_control_word" [ "11"; "0"; "0" ] in
+             (* Before any set the words are zero, so the default
+                rides in arithmetically on the seen flag. *)
+             let a = fresh f and b = fresh f and out = fresh f in
+             emit f "%s = sub 1, %s" a seen;
+             emit f "%s = mul %s, %d" b a d;
+             emit f "%s = add %s, %s" out v b;
+             tag_int f out)
+           defaults)
+  | ("Gc", "set") ->
+      arity 1;
+      (match regs () with
+       | [ c ] ->
+           for i = 0 to 10 do
+             let v = fresh f in
+             emit f "%s = load %s+%d as i64" v c (8 * i);
+             ignore (call "ocaml_gc_control_word"
+                       [ string_of_int i; untag f v; "1" ])
+           done;
+           ignore (call "ocaml_gc_control_word" [ "11"; "1"; "1" ]);
+           unit_reg f
+       | _ -> assert false)
+  | ("Gc", ("get_minor_free" | "get_bucket" | "get_credit"
             | "huge_fallback_count" | "eventlog_pause" | "eventlog_resume")) ->
       unsupported loc
         "Stdlib.Gc.%s (one non-moving heap has no minor heap, buckets \
@@ -9761,6 +9799,27 @@ L_ENTRY:
 // 2 heap words, 3 live words, 4 live blocks, 5 free words, 6 free
 // blocks, 7 largest free, 8 total pause ns, 9 longest pause ns,
 // 10 allocations, 11 collector cpu ns, 12 verbose.
+// The control record, words st+1120..1200, zero until first set.
+// ococ tunes space_overhead at startup, and refusing that refused
+// the whole program over a hint. The record is stored and reported
+// faithfully; what this collector cannot honor (a minor heap size,
+// an allocation policy) it also cannot pretend to, so get answers
+// zeros there and the deviation is written down.
+@ocaml_gc_control_word(i: i64, v: i64, set: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    off = mul i, 8
+    p = add st, 1120
+    p = add p, off
+    z = eq set, 0
+    br z -> L_GET, L_SET
+L_SET:
+    store p+0, v as i64
+    return v
+L_GET:
+    r = load p+0 as i64
+    return r
+
 @ocaml_gc_stat_word(i: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
@@ -14880,15 +14939,24 @@ let compile ~source_name units =
         (match !carry with
          | None -> ()
          | Some ids ->
+             (* The carry block roots everything in it, so the loads
+                need no mirrors of their own: ococ's machine_link
+                carries hundreds of registers between chunks, and a
+                mirror each pushed a chunk past 2,000 lines on
+                bookkeeping alone. One copy roots the block. *)
+             let root = rename "carry_root" in
+             emit g "%s = add %s, 0" root carry_param;
+             g.shadow_on <- false;
              env :=
                List.mapi
                  (fun i id ->
                    let v = rename (Ident.name id) in
                    emit g "%s = load %s+%d as i64" v carry_param (8 * i);
                    (id, Reg v))
-                 ids);
+                 ids;
+             g.shadow_on <- true);
         let first = ref true in
-        while !items <> [] && (!first || g.lines <= line_budget) do
+        while !items <> [] && (!first || g.lines <= line_budget - (match !carry with Some ids -> List.length ids | None -> 0)) do
           first := false;
           let item = List.hd !items in
           items := List.tl !items;
@@ -15079,7 +15147,7 @@ let compile ~source_name units =
      initialization should keep it far from the line, so crossing it
      means something else is growing main and deserves to be heard
      about here rather than from the backend. *)
-  if f.lines > 2000 then
+  if f.lines > fn_limit then
     unsupported Location.none
       "generated main still has %d lines after segmenting \
        initialization (sci warns past 2000 and refuses past 5000; \
@@ -15160,7 +15228,7 @@ let compile ~source_name units =
        body closes with a label and a dummy return. *)
     label g (fresh_label g "END");
     emit g "return 1";
-    if g.lines > 2000 then
+    if g.lines > fn_limit then
       unsupported Location.none
         "generated function %s still has %d lines after outlining \
          (sci warns past 2000 and refuses past 5000; this shape \
@@ -15212,7 +15280,7 @@ let compile ~source_name units =
   Buffer.add_buffer out bodies;
   List.iter
     (fun (name, gb, carry_param, g) ->
-      if g.lines > 2000 then
+      if g.lines > fn_limit then
         unsupported Location.none
           "initialization chunk %s still has %d lines after splitting \
            (sci warns past 2000 and refuses past 5000; a single \
@@ -18705,7 +18773,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.11 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.12 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

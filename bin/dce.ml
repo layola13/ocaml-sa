@@ -820,7 +820,12 @@ let eliminate_fragments fragments =
              let ok =
                match def with
                | Some (_, rhs) -> (
-                   match load_shape rhs with Some (b, _) -> b = cp | None -> false)
+                   (* The rooting copy counts too: it keeps the block
+                      alive for the collector and reads no field. *)
+                   rhs = "add " ^ cp ^ ", 0"
+                   || (match load_shape rhs with
+                       | Some (b, _) -> b = cp
+                       | None -> false))
                | None -> false
              in
              if not ok then

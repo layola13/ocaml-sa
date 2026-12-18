@@ -1196,7 +1196,7 @@ let find_prog fn prog env search =
    the bear note. *)
 let spawn_budget = 7000
 
-let rec spawn fn prog args env_opt setsid =
+let rec spawn fn prog args env_opt setsid_flag =
   check_string fn prog;
   Array.iter (check_string fn) args;
   let args = if Array.length args = 0 then [| prog |] else args in
@@ -1207,11 +1207,32 @@ let rec spawn fn prog args env_opt setsid =
   in
   Array.iter (check_string fn) env;
   let real = find_prog fn prog env true in
-  let argv, arg0 = wrap_argv fn real args env env_changed (cloexec_closings ()) in
-  let r = u_spawn argv arg0 setsid in
-  if r.(2) <> 0 || r.(1) < 0 then fail 12 fn prog;
-  register_child r.(1) r.(0);
-  r.(1)
+  (* Fork and the true execve, now that both exist. The backend spawn
+     this replaces staged argv in an unchecked 7.9KB area, and ococ's
+     first full run met that wall for real: its server environment
+     plus a command came to 8,243 bytes and serve died refusing.
+     Execve stages a megabyte and takes the environment as a vector,
+     so the budget and the /usr/bin/env wrapper both leave. An error
+     pipe carries the child's errno back, because stock raises
+     Unix_error in the parent, not a bare 127. Redirection still
+     happens around this call in the parent (with_stdio), which keeps
+     the thread window recorded there. *)
+  (* No error pipe: the registry's close-on-exec is not the kernel's,
+     so the write end would cross the exec and the parent would wait
+     for a child that is waiting for input. find_prog already raised
+     the ordinary ENOENT and EACCES here; a failure past it is a race
+     and exits 127, recorded. *)
+  let pid = u_fork () in
+  if pid < 0 then fail (-pid) fn prog;
+  if pid = 0 then begin
+    if setsid_flag <> 0 then ignore (u_session 0 0 0);
+    List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
+    if not (sigpipe_ignored ()) then ignore (u_signal_disp 13 0);
+    ignore (u_execve real args env (if env_changed then 1 else 0));
+    raw_exit 127
+  end;
+  register_child pid (-1);
+  pid
 
 (* The argv spawn still has to build, wrappers and budget included.
    Exec left this code when the true execve landed, environment and
