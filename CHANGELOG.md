@@ -4,6 +4,26 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.18 — Unix.access 的回归语料：依赖门那条形状钉进门禁
+
+- 用户报的 optional tools not found（zstd、ffmpeg、rg 装了却报
+  缺）病根不在 PATH 查找，在 access 的权限位模拟：stat 拿权限位
+  加 uid/gid 和补充组自己判 R/W/X，看不见 ACL、真 DAC override、
+  noexec，描述符到上限时连 open 都做不了直接 EMFILE。任意一种
+  落在三个工具身上、没落在系统工具身上，打出来的就是那一行。
+  修法是让内核回答：bear 的 sa_access（faccessat、真 uid）随
+  0.1.14 的 pin 已经无条件接上，没有能力位要开——这一节核对了
+  那条路确实在主树里，补的是它一直缺的回归语料。
+- 新语料 unix 31_access_path：依赖门的 find_in_path 形状、长
+  PATH、遮挡条目、链接链、errno 形状，最后把描述符开到上限再
+  查一遍。ACL 和真 DAC 需要第二个属主，单 uid 的 harness 摆不
+  出来，那部分在 komodo-evidence/path-access-bug/probes/ 的证据
+  脚本里，语料注释里也说了。补丁里给旧后端留的权限位兜底没有
+  合：pin 已经过了 sa_access，兜底只会把答错的形状留回来。
+- 门禁：全量 212 过 0 败（22m43s）。Unix 32 过 0 known-fail
+  （含新语料），threads 27 过 1 known-fail，IO 115 过，
+  signals 12 过。
+
 ## 0.1.17 — 子进程 stdio 搬进子进程：gzip 不再漏进 TUI
 
 - 用户实测的两件同根：TUI 里 gzip 的 "compressed data not written
