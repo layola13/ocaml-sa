@@ -92,3 +92,24 @@ order because constructor tags and field indices come from that
 this directory, since the unit is large and a program that prints a
 line should not carry a time zone parser. `docs/UNIX-RESULT.md` has
 the coverage, the deviations and the readings.
+
+The Scanf section added `scanf.ml`, again unmodified. The toolchain
+was not installed that day -- the system's own apt replay held the
+lock -- so the file came out of the cached 4.14.1 `.deb` instead,
+and it is byte-identical to `stdlib/scanf.ml` at the upstream
+4.14.1 tag (sha256
+`eabda24303f1e8315fc2402e10195fec72f4edcd441d50b768fe3666d9be96b7`).
+The five files vendored in the Printf section were checked against
+that same tag at the same time and all matched, which is what makes
+the provenance one line rather than two. `Scanning` comes with it,
+signature constraint and all, because the scanning buffer is an
+ordinary record over a `unit -> char` closure and the channels
+under it were already real. The only new runtime work is the three
+sized integer parsers `scanf.ml` declares as externals
+(`caml_int32_of_string` and its siblings, since the sized modules
+are not reachable from Scanf in stock either); they follow the
+stock runtime's `parse_intnat`, unsigned accumulation and range
+rules included, and the module names `Int32.of_string` and friends
+reach the same functions. Float tokens go through the exact parser
+the Printf section built, so there is no second float parser to
+disagree with the first.

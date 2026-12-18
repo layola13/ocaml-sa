@@ -359,6 +359,23 @@ let vendored_modules =
      [ "CamlinternalFormat"; "Buffer"; "Bytes"; "String"; "Int"; "List";
        "Queue"; "Stack" ]);
     ("Arg", [ "Printf"; "Buffer"; "String"; "List"; "Array"; "Int" ]);
+    (* Scanf is the official source whole too, Scanning submodule
+       and all: the scanning buffer is an ordinary record over a
+       [unit -> char] closure, the format tree arrives from the type
+       checker exactly as Printf's does (the Scanf-only constructors
+       -- Scan_char_set, Scan_get_counter, Scan_next_char, Reader --
+       needed nothing from the frontend), and the reader
+       heterogeneous list is the same GADT shape make_printf already
+       compiled. The only runtime work underneath is the three sized
+       integer parsers scanf.ml declares as externals, because
+       Int32.of_string and friends were not reachable from Scanf in
+       stock either. Channels, [input], [float_of_string] and
+       [int_of_string] were already real, so lookahead, End_of_file
+       and the close-at-end file buffers all come from the official
+       source rather than from a description of it. *)
+    ("Scanf",
+     [ "CamlinternalFormat"; "Printf"; "Buffer"; "Bytes"; "String"; "Int";
+       "List" ]);
     ("Filename", [ "String"; "Buffer"; "List"; "Random"; "Printf" ]);
     (* Marshal, Weak, Ephemeron and Obj are the official sources
        whole, over primitives that now exist for real: the marshal
@@ -3705,6 +3722,28 @@ and external_prims : (string * prim_entry) list =
      { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "hexstring_of_float_rt") rs) });
+    (* The string parsers under the names official sources declare
+       them by. The vendored scanf.ml asks for the three sized ones
+       itself, since Int32.of_string and friends are not reachable
+       from Scanf in stock either; the plain int and float parsers
+       get rows too, because a program declaring the external by
+       hand is asking for the same runtime function the Stdlib name
+       already reaches, exact float rounding included. *)
+    ("caml_int_of_string", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "int_of_string") rs) });
+    ("caml_float_of_string", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "float_of_string_rt") rs) });
+    ("caml_int32_of_string", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "int32_of_string_rt") rs) });
+    ("caml_int64_of_string", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "int64_of_string_rt") rs) });
+    ("caml_nativeint_of_string", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "nativeint_of_string_rt") rs) });
     ("caml_obj_truncate", two (fun f _ _ a n ->
          let _ = call f "ocaml_obj_truncate" [ a; untag f n ] in
          unit_reg f));
@@ -5349,10 +5388,12 @@ and gen_stdlib_module f env loc m name args =
                                  box_float f i ])
          | "to_bits" -> one (fun x -> box_sized f 64 (unbox_float f x))
          | "of_bits" -> one (fun x -> box_float f (unbox_sized f x))
-         | "of_string" | "of_string_opt" ->
-             unsupported loc
-               "Stdlib.Float.%s (correctly rounded decimal parsing is standard-library work)"
-               name
+         | "of_string" ->
+             one (fun x ->
+                 apply_regs f (runtime_value f loc "float_of_string_rt") [ x ])
+         | "of_string_opt" ->
+             one (fun x ->
+                 apply_regs f (runtime_value f loc "float_of_string_opt") [ x ])
          | _ ->
              unsupported loc
                "Stdlib.Float.%s (the standard library comes after basic syntax; \
@@ -5406,6 +5447,24 @@ and gen_stdlib_module f env loc m name args =
          | ("min"|"max") -> two (fun x y ->
                box_sized f kind (call "ocaml_i64_minmax"
                                    [ sbits x; sbits y; if name = "min" then "0" else "1" ]))
+         | ("of_string" | "of_string_opt") ->
+             (* The runtime parser the vendored scanf.ml brought in
+                through the primitive table; the module name reaches
+                the same function, so %Ld and Int64.of_string cannot
+                disagree about a range. *)
+             one (fun x ->
+                 let base =
+                   match m with
+                   | "Int32" -> "int32"
+                   | "Int64" -> "int64"
+                   | _ -> "nativeint"
+                 in
+                 apply_regs f
+                   (runtime_value f loc
+                      (base
+                       ^ (if name = "of_string" then "_of_string_rt"
+                          else "_of_string_opt")))
+                   [ x ])
          | _ ->
              unsupported loc
                "Stdlib.%s.%s (the standard library comes after basic syntax; \
@@ -12493,8 +12552,33 @@ let compile ~source_name units =
      exactly where it was. *)
   let init_funcs = ref [] in
   let init_counter = ref 0 in
+  (* Exception display names for the vendored units. Stock prints
+     Stdlib.Scanf.Scan_failure and Stdlib.Queue.Empty, because those
+     units live under Stdlib, while the Camlinternal ones sit at the
+     top level and stay bare -- CamlinternalFormat.Type_mismatch
+     really does escape, through the ignored-reader ambiguity
+     scanf.ml's own comment describes, so the difference is
+     observable and not a guess. Scanf is what made this worth
+     fixing: an uncaught Scan_failure is an ordinary thing for a
+     program to die of, where Queue.Empty mostly gets caught.
+
+     Only the first unit of a name can be the vendored one, since the
+     driver puts them before every user unit. That is what keeps a
+     lone queue.ml that uses Queue honest: its own exceptions keep
+     the bare prefix its file name gives them. *)
+  let seen_units = ref [] in
   List.iter
     (fun (unit_name, structure) ->
+      let display_prefix =
+        let vendored =
+          List.mem unit_name !vendored_included
+          && not (List.mem unit_name !seen_units)
+        in
+        seen_units := unit_name :: !seen_units;
+        if vendored && not (String.starts_with ~prefix:"Camlinternal" unit_name)
+        then "Stdlib." ^ unit_name
+        else unit_name
+      in
       let items = ref structure.str_items in
       let env = ref [] and m = ref empty_module in
       let carry = ref None in
@@ -12523,7 +12607,7 @@ let compile ~source_name units =
           let item = List.hd !items in
           items := List.tl !items;
           let env', m' =
-            gen_structure ~m0:!m g !env ~prefix:(Some unit_name)
+            gen_structure ~m0:!m g !env ~prefix:(Some display_prefix)
               ~mode:Flatten { structure with str_items = [ item ] }
           in
           env := env'; m := m'
@@ -13395,6 +13479,114 @@ let int_of_string s =
 
 let int_of_string_opt s =
   try Some (int_of_string s) with Failure _ -> None
+
+(* caml_int32_of_string, caml_int64_of_string and
+   caml_nativeint_of_string: the three externals the vendored
+   scanf.ml declares for itself, because the sized modules are not
+   reachable from Scanf in stock either. One parser for the three,
+   keyed by width, and it follows the stock runtime's parse_intnat
+   step for step rather than the 63-bit shape above -- the magnitude
+   accumulates as an unsigned 64-bit word with the runtime's own
+   overflow checks (the threshold before the multiply, the wrap
+   test after the addition), because a plain limit cannot spell
+   2^64-1 in a signed word and a long digit string must fail
+   instead of wrapping into range.
+
+   The range rules are the runtime's, probed against 4.14.1 before
+   they were written here. A signed spelling (plain decimal) stops
+   at the signed range, so Int32.of_string "2147483648" fails while
+   "0u4294967295" and "0xffffffff" are both -1; an unsigned spelling
+   (0x/0o/0b/0u) reaches the full width and then wraps into the
+   negative half, and a minus in front of one is tolerated the same
+   way, which is why "-0xffffffffffffffff" is 1. Scanf leans on
+   exactly this: it prefixes "0u"/"0x"/"0o"/"0b" onto the token it
+   scanned for %u/%x/%o/%b and lets the primitive decide the range,
+   so a parser that only knew the signed range would make %Lx
+   refuse half its inputs. The Failure message names the module
+   function even when Scanf asked, because stock's does --
+   sscanf "9223372036854775808" "%Ld" comes back as a Scan_failure
+   ending in "Int64.of_string".
+
+   Digits are the runtime's parse_digit, 0-9 and a-f/A-F only, the
+   first character after the sign and base must be one of them, and
+   underscores may appear anywhere after it, trailing included:
+   "42__" is 42, "_42" and "0x_42" fail. Anything else fails too,
+   an embedded NUL included, since the runtime checks that it
+   stopped at the end of the string. *)
+let parse_int_string_bits errmsg nbits s =
+  let fail () = raise (Failure errmsg) in
+  let n = string_length s in
+  if n = 0 then fail ();
+  let sign, i0 =
+    match string_unsafe_get s 0 with
+    | '-' -> (-1, 1)
+    | '+' -> (1, 1)
+    | _ -> (1, 0)
+  in
+  let base, signedness, i0 =
+    if i0 + 1 < n && string_unsafe_get s i0 = '0' then
+      match string_unsafe_get s (i0 + 1) with
+      | 'x' | 'X' -> (16, false, i0 + 2)
+      | 'o' | 'O' -> (8, false, i0 + 2)
+      | 'b' | 'B' -> (2, false, i0 + 2)
+      | 'u' | 'U' -> (10, false, i0 + 2)
+      | _ -> (10, true, i0)
+    else (10, true, i0)
+  in
+  let digit c =
+    match c with
+    | '0' .. '9' -> code c - code '0'
+    | 'a' .. 'f' -> code c - code 'a' + 10
+    | 'A' .. 'F' -> code c - code 'A' + 10
+    | _ -> -1
+  in
+  if i0 >= n then fail ();
+  let d0 = digit (string_unsafe_get s i0) in
+  if d0 < 0 || d0 >= base then fail ();
+  let base64 = Int64.of_int base in
+  let threshold = Int64.unsigned_div (-1L) base64 in
+  let rec go i acc =
+    if i >= n then acc
+    else begin
+      let c = string_unsafe_get s i in
+      if c = '_' then go (i + 1) acc
+      else begin
+        let d = digit c in
+        if d < 0 || d >= base then fail ();
+        let d = Int64.of_int d in
+        if Int64.unsigned_compare acc threshold > 0 then fail ();
+        let acc = Int64.add (Int64.mul acc base64) d in
+        if Int64.unsigned_compare acc d < 0 then fail ();
+        go (i + 1) acc
+      end
+    end
+  in
+  let res = go (i0 + 1) (Int64.of_int d0) in
+  if signedness then begin
+    let half = Int64.shift_left 1L (nbits - 1) in
+    if sign >= 0 then begin
+      if Int64.unsigned_compare res half >= 0 then fail ()
+    end else if Int64.unsigned_compare res half > 0 then fail ()
+  end else if nbits < 64
+              && Int64.unsigned_compare res (Int64.shift_left 1L nbits) >= 0
+  then fail ();
+  if sign < 0 then Int64.neg res else res
+
+let int32_of_string_rt s =
+  Int64.to_int32 (parse_int_string_bits "Int32.of_string" 32 s)
+let int64_of_string_rt s = parse_int_string_bits "Int64.of_string" 64 s
+(* Nativeint is the whole word on this target, as it is everywhere
+   else in the compiler; a 32-bit target would change the width
+   here and in box_sized together. *)
+let nativeint_of_string_rt s =
+  Int64.to_nativeint (parse_int_string_bits "Nativeint.of_string" 64 s)
+
+let int32_of_string_opt s =
+  try Some (int32_of_string_rt s) with Failure _ -> None
+let int64_of_string_opt s =
+  try Some (int64_of_string_rt s) with Failure _ -> None
+let nativeint_of_string_opt s =
+  try Some (nativeint_of_string_rt s) with Failure _ -> None
 
 let read_int () = int_of_string (read_line ())
 let read_int_opt () = int_of_string_opt (read_line ())

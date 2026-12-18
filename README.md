@@ -81,6 +81,7 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
 | pipeline_cli.ml | 一行管道读文件挑行写回，AI 最常写的形状 | `./compile.sh examples/pipeline_cli.ml -o /tmp/pipe` |
 | hello_printf.ml | 用户原样的 Printf 管道版 hello | `./compile.sh examples/hello_printf.ml -o /tmp/hello2` |
+| scanf.ml | 格式串当日志解析器，坏行带字符编号单独报 | `./compile.sh examples/scanf.ml -o /tmp/scanf` |
 | printf.ml | 对齐表格、整数的各种读法、%a/%t、格式串当值 | `./compile.sh examples/printf.ml -o /tmp/printf` |
 | format_boxes.ml | Format 盒子排版，同一棵树三个边距 | `./compile.sh examples/format_boxes.ml -o /tmp/boxes` |
 | cli_wc.ml | 小 wc：管道、filter_map、fold 总计 | `./compile.sh examples/cli_wc.ml -o /tmp/wc` |
@@ -113,7 +114,7 @@ OCAML_SA_GC_HEAP_KB / MAX_KB / OFF / POISON / VERBOSE / EVERY 在启动时
 由 ocaml-sa 自己编译：List、Seq、Option、Result、Queue、Stack、Bool、
 Int、Char、Uchar、Bytes、String、Array、Buffer、Map、Set、Random、
 Hashtbl、Filename、In_channel、Out_channel，Printf 和 Format 连同
-CamlinternalFormat，还有 Arg、Marshal、Weak、Ephemeron、Obj。
+CamlinternalFormat，还有 Arg、Marshal、Weak、Ephemeron、Obj、Scanf（Scanning 一起）。
 Marshal 的流和原版 4.14.1 双向逐字节互通，环和物理共享都对；
 闭包只能在同一个 ocaml-sa 程序里往返，原版会响亮拒绝。格式字面量到我们手里已经是构造器树，
 所以 GADT 不用特殊照顾；底下几个 C 形状的转换原语是我们的，
@@ -127,8 +128,7 @@ select、本地时间都和原版差分对拍，sqlite3 长命子进程是真形
 但 fork、exec 原地、信号 handler、termios 全状态还没有后端
 出口，调用时响亮拒绝或如实记录，清单和偏差见 docs/UNIX-RESULT.md，
 给 bear 的出口单在 docs/UNIX-BEAR.md。还没支持的也如实说：
-对象和类、Scanf、Printexc、Threads 都还没进（几条线在并行写，
-Scanf 是下一节）；acosh 一家没有后端出口；
+对象和类、Printexc、Threads 都还没进（几条线在并行写）；acosh 一家没有后端出口；
 Sys 的信号 handler 也没有，Signal_ignore 只记录处置，
 SIGPIPE 还会带走进程，这是当前最要紧的后端缺口。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差

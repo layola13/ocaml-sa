@@ -32,7 +32,7 @@ done
 declare -A WANT=(
   [n1_cyclic]="not allowed as right-hand side of"
   [n27_cyclic_immediate]="recursive value x (it mentions the group"
-  [n3_stdlib_string]="Stdlib.Scanf.scanf (not vendored"
+  [n3_stdlib_string]="Stdlib.Complex.norm (not vendored"
   [n5_map]="Stdlib.Sys.catch_break (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
@@ -43,7 +43,7 @@ declare -A WANT=(
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.acosh (not in this slice"
-  [n18_int64_of_string]="Stdlib.Int64.of_string"
+  [n18_int64_of_string]="Stdlib.Int64.unsigned_to_int"
   [n23_sig_label_order]="is not compatible with the type"
   [n24_sys]="Stdlib.Gc.eventlog_pause (one non-moving heap"
   [n25_missing_label]="has type b:int -> int"
@@ -215,6 +215,17 @@ if python3 "$HERE/test/printf_matrix.py" > "$WORK/matrix.log" 2>&1; then
 else
   echo "FAIL printf_matrix"; sed 's/^/  /' "$WORK/matrix.log"
   fail=$((fail+1)); failed="$failed printf_matrix"
+fi
+# The Scanf matrix, Printf's mirror: generated integer and float
+# spellings through every conversion and width, the ones that have
+# to fail included, plus float bit patterns printed and scanned
+# back. The corpus locks the shapes a person writes; this is where
+# the range rules in our parsers get checked at every edge.
+if python3 "$HERE/test/scanf_matrix.py" > "$WORK/scanf_matrix.log" 2>&1; then
+  echo "ok   $(cat "$WORK/scanf_matrix.log")"; pass=$((pass+1))
+else
+  echo "FAIL scanf_matrix"; sed 's/^/  /' "$WORK/scanf_matrix.log"
+  fail=$((fail+1)); failed="$failed scanf_matrix"
 fi
 if python3 "$HERE/test/cli_harness.py" > "$WORK/cli.log" 2>&1; then
   echo "ok   $(cat "$WORK/cli.log")"; pass=$((pass+1))

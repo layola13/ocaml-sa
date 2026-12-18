@@ -1314,3 +1314,89 @@ GC 压力（cyclic_values 62 次收集，右手边里先 churn 逼收集撞上�
 读数：门禁 186 passed、0 failed、12m41（0.1.3 是 177，多的九项是
 语料 89-94、n27、cyclic 工程和示例）。CI 上一轮（0.1.3 c005deb，
 run 50237079592）写这节时还在跑，读数拿到再报。
+
+## Scanf（0.1.5，2026-12-18）
+
+这一节在独立 worktree 里写的，基线是 GC 的 8bcb4b9，合并时主线
+已经过了 Marshal、Unix、死代码消除和环值。冲突全是并列新增
+（单元表、sweep 的模块和签名表、CASES），取并集就完；主仓那份
+小 Scanf 留在证据目录对照，以 worktree 完整版为准。草稿同样没
+跑过，合并后编译器一次编过，语料一次全过。
+
+scanf.ml 官方源码未改一字编进来，Scanning 子模块一起。工具链那天
+不在（apt 被系统重放占着），源码从 apt 缓存里 4.14.1 的 .deb 解出来
+取的，和上游 4.14.1 tag 逐字节一致；已有五份 vendored 文件也跟同一
+tag 比过，全同，出处这条线是立得住的。前端没为 Scanf 加任何东西：
+Scan_char_set、Scan_get_counter、Scan_next_char、Reader 这几个 Scanf
+独有的构造器，到手就是普通构造器树，reader 的异质列表和 make_printf
+是同一个 GADT 形状，统一表示不在乎类型被索引过。Scanning 是签名
+约束过的嵌套模块，现有模块表直接就走通了。
+
+真正的新运行时只有三个定宽整数解析原语。scanf.ml 自己声明
+caml_int32_of_string 一家，因为原版里 Scanf 也够不着 Int32.of_string。
+一份按宽度分键的解析器，照原版 C 运行时的 parse_intnat 一步一步来：
+幅度用无符号 64 位累加，乘法前查阈值、加法后查回绕，因为有符号字
+拼不出 2^64-1 这个上限，长数字串必须失败而不是绕回范围内。范围
+规则也是运行时的，先探后写：普通十进制停在有符号边，0x/0o/0b/0u
+到达全宽再绕进负半边，前面带负号也一样容忍，所以
+"-0xffffffffffffffff" 是 1。Scanf 正靠这个，它给 %u/%x/%o/%b 的 token
+拼上前缀再让原语定范围，只认有符号范围的解析器会让 %Lx 拒绝一半
+输入。Failure 消息带模块名，Scanf 问的也一样，%Ld 溢出的
+Scan_failure 结尾还是 "Int64.of_string"。浮点没写第二份：token 走
+Printf 那节的精确 float_of_string，位型由矩阵守。顺手把模块面接上，
+Int32/Int64/Nativeint 的 of_string 和 of_string_opt 到同一份解析器，
+Float.of_string 那个拒绝消息自从精确解析落地就过期了，一并退役；
+手写 external 声明 caml_int_of_string、caml_float_of_string 也走原语表。
+
+顺手修了一个真偏差：vendored 单元的异常显示名以前只带文件名，
+原版印的是 Stdlib.Scanf.Scan_failure、Stdlib.Queue.Empty。没捕获的
+Scan_failure 是程序很普通的死法，这回值得修。Camlinternal 那几个
+单元在顶层，不带前缀——CamlinternalFormat.Type_mismatch 真能逃出来，
+就是 scanf.ml 自己注释里说的忽略 reader 歧义，所以这个区别是探出来
+的，不是猜的。只有同名的第一个单元算 vendored，单文件 scanf.ml 用
+Scanf 时自己的异常还是裸前缀。
+
+失败的三种形状值得单独记，因为 scanf.ml 的注释自己说这个区别
+「subliminal」：输入被证明对不上是 Scan_failure 带字符编号，输入
+就是没了是 End_of_file 一个字都不带，token 中途被截断又是
+Scan_failure。%s 永远不抛 End_of_file，空 token 是答案；%a、%t、%*、
+%- 这些格式类型检查过得了（格式语言也是 Printf 的），扫描器运行时
+响亮拒绝并点名整个格式串。kscanf 交给错误函数的是没包装过的异常，
+"bad input at char number" 那层是 bscanf 自己的错误函数加的，
+Invalid_argument 根本不进错误函数。
+
+测试面：语料 95 盖转换和失败形状，96 盖缓冲区、lookahead、计数器、
+%r（含递归 reader 和 %( %) 里面的 reader）、从输入读格式串、第一类
+模块和 include，97 单独打定宽解析器的边。IO 53 是 scanf over 真
+stdin（管道、文件、CRLF、垃圾、截断、空、关闭的描述符），54 是真
+文件，token 和数字故意跨 1024 字节的填充边界，fscanf/kfscanf 的
+memoise 也在里面。test/scanf_matrix.py 是 Printf 矩阵的镜子：生成的
+整数和浮点拼法过每种转换和宽度，必须失败的那些包括在内，浮点位型
+印出来再扫回去比位型，%S/%C 过每个字节。未捕获加了 Scan_failure、
+End_of_file、Type_mismatch 和 Queue.Empty，工程加了 scanf_config
+（一个单元扫、另一个单元接异常），GC 压力加了 scanf_gc。
+examples/scanf.ml 解析日志，坏行单独报。
+
+sweep 扩到 Scanf 和 Scanning 全面。两个坑值得记：scanf.mli 里
+Scanning 的 val 顶格写，不先把 sig 切出来，枚举会发明 Scanf.stdin；
+读 stdin 的三个用例必须挪到最后，因为扫描缓冲按 1024 字节取
+channel，按 .mli 顺序跑的话 scanf 会把 read_* 的脚本全吞进缓冲区，
+两边都读到文件尾，sweep 还保持绿——那才是最危险的部分。
+
+读数：门禁 195 passed、1 failed，失败是 84_marshal 在门禁里
+超时（那一跑整机被其他线占着，25m59 对上一节 12m41；84 单独
+重跑 4.4 秒、和原版逐字节相同，所以记成争抢超时，不算通过也
+不藏）。scanf 矩阵 283,614 字节和原版相同（2866 个拼法用例加
+1423 个浮点位型乘 4 种拼法，一个进程 26 次收集），sweep
+1307/1307 行、覆盖 1305/1319，IO 115 过 1 known-fail，GC 压力
+加 scanf_gc 189 次收集，fn-size 106,928 个函数最大 1368 行。
+快照故意重生成两份并核过 diff：归一编号后只有新解析器、
+Stdlib. 异常名前缀和偏移漂移，--no-dce 61,872 -> 63,534 行，
+用户拿到的那份行数没变。CI 上一轮（0.1.4 7eaf4f2，run
+50240500764）success，0.1.3 那轮也 success。
+
+已知偏差和没做的：格式树每次求值新分配，物理相等和原版不同，
+Printf 那节记的还成立；Scanning 的内部面（next_char、peek_char
+那套）在 .mli 之外，用户代码够不着，vendored 单元里有但没单独测；
+Int64.unsigned_to_int 还响亮拒绝，负例 n18 换到它身上，n3 换成
+Complex.norm。性能没单独测；矩阵 18 秒里浮点精确展开占大头，这句还没剖分确认。

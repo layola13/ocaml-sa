@@ -1,0 +1,51 @@
+{
+  "variants": [
+    {
+      "name": "pipe",
+      "stdin": {
+        "mode": "pipe",
+        "text": "42 apples 2.5\nx=7;y=8\nlast-no-newline"
+      }
+    },
+    {
+      "name": "file",
+      "stdin": {
+        "mode": "file",
+        "text": "42 apples 2.5\nx=7;y=8\nlast-no-newline"
+      }
+    },
+    {
+      "name": "crlf",
+      "stdin": {
+        "mode": "pipe",
+        "text": "42 apples 2.5\r\nx=7;y=8\r\nlast\r\n"
+      }
+    },
+    {
+      "name": "junk",
+      "stdin": {
+        "mode": "pipe",
+        "text": "not-a-number apples\n"
+      }
+    },
+    {
+      "name": "truncated",
+      "stdin": {
+        "mode": "pipe",
+        "text": "42 app"
+      }
+    },
+    {
+      "name": "empty",
+      "stdin": {
+        "mode": "null"
+      }
+    },
+    {
+      "name": "closed",
+      "stdin": {
+        "mode": "closed"
+      }
+    }
+  ]
+}

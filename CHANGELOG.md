@@ -4,6 +4,20 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.5 — Scanf
+
+- 官方 scanf.ml 未改一字编进来，Scanning 子模块一起。前端没为
+  它加东西，格式树到手就是普通构造器树；底下只有三个定宽整数
+  解析原语是我们的，照原版 C 运行时的范围规则，所以 %Lx 读满
+  64 位、%Ld 停在有符号边。Int32/Int64/Nativeint 的 of_string
+  一家接到同一份解析器。
+- vendored 单元的异常显示名补上 Stdlib. 前缀（Camlinternal 那
+  几个在顶层，不带），未捕获的 Scan_failure 和 Queue.Empty 现在
+  和原版逐字相同。
+- 读数：scanf 矩阵 283,614 字节和原版相同，sweep 1307/1307、
+  覆盖 1305/1319，IO 115 过。门禁 195 passed、1 failed，失败是
+  84_marshal 在整机争抢下超时，单独重跑逐字节相同，如实记。
+
 ## 0.1.4 — 环值、绑定运算符
 
 - let rec 的环值真能编了：环列表、记录和数组的双向引用、环元组、

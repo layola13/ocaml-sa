@@ -22,7 +22,7 @@ MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
            "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
            "Hashtbl", "Random", "Digest", "Sys", "Filename",
            "In_channel", "Out_channel", "Printf", "Format", "Arg",
-           "Marshal", "Weak", "Obj", "Gc"]
+           "Marshal", "Weak", "Obj", "Gc", "Scanf"]
 # Surfaces the top-level scan cannot see because they live inside a
 # signature in the .mli: Map and Set keep everything in module type
 # S, Hashtbl's two functors return S and SeededS beside its
@@ -44,6 +44,11 @@ SIGNATURES = [
     ("Ephemeron", r"module type SeededS\s*=\s*sig\b", "Ephemeron.K1.MakeSeeded"),
     ("Obj", r"module Ephemeron:\s*sig\b", "Obj.Ephemeron"),
     ("Obj", r"module Closure : sig\b", "Obj.Closure"),
+    # Scanning's vals sit at the start of the line in scanf.mli,
+    # unlike every other nested signature here, so surface() also
+    # cuts this sig out of the top-level scan; without that the
+    # enumeration invents Scanf.stdin and friends.
+    ("Scanf", r"module Scanning\s*:\s*sig\b", "Scanf.Scanning"),
 ]
 
 # name -> OCaml expression evaluating to a string. Helpers si/sb/sl/ss
@@ -1840,9 +1845,13 @@ CASES.update({
     "Stdlib.prerr_endline": r"""prerr_endline "sweep-stderr-endline"; "unit" """,
     "Stdlib.prerr_newline": r"""prerr_newline (); "unit" """,
     # The stdin script, in the order main() writes it:
-    # "hello stdin", "not-an-int", "0x2a", "-17", "12x", and then
-    # end of input. Each reader takes the lines the comments here
-    # promise it, so changing one case means changing the script.
+    # "hello stdin", "not-an-int", "0x2a", "-17", "12x", "2.5e2",
+    # "not-a-float", "3.25", and then the Scanf tail that main()
+    # moves to the end of the run. Each reader takes the lines the
+    # comments here promise it, so changing one case means changing
+    # the script. read_float used to end at end of input; it reads a
+    # real float now, and the Scanf cases own the end of the script
+    # and the End_of_file past it.
     "Stdlib.read_line": r"""let s = read_line () in
       "[" ^ s ^ "]/" ^ si (String.length s)""",
     "Stdlib.read_int_opt": r"""let a = read_int_opt () in
@@ -2614,6 +2623,125 @@ for _k, _mk, _key in (("K2", "let a = String.make 2 'a' and b = String.make 2 'b
         f"Ephemeron.{_k}.Bucket.clear": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} Ephemeron.{_k}.Bucket.add bk {_key} 1; Ephemeron.{_k}.Bucket.clear bk; si (Ephemeron.{_k}.Bucket.length bk) ^ {_keep}",
     })
 
+CASES.update({
+    # Scanf and Scanning, the official scanf.ml whole. The corpus
+    # (87/88) carries the conversion matrix and the IO harness
+    # carries stdin and files in sandboxes; these cases keep the
+    # enumeration honest, one real use per .mli value, with the
+    # failure shapes folded in through scaught. The three cases
+    # that read stdin are moved to the end by main(), because a
+    # scanning buffer would otherwise swallow the read_* script.
+    "Scanf.bscanf": r'''let ib = Scanf.Scanning.from_string "42x 7" in
+      let a = Scanf.bscanf ib "%d" (fun n -> n) in
+      let b = Scanf.bscanf ib "%c %d%n" (fun c n k -> Printf.sprintf "%c%d@%d" c n k) in
+      si a ^ "|" ^ b ^ "|" ^ scaught (fun () -> Scanf.bscanf ib "%d" si)''',
+    "Scanf.sscanf": r'''Scanf.sscanf "apples=42 2.5 true ffffffffffffffff" "%[^=]=%d %f %B %Lx"
+        (fun s n x b i -> Printf.sprintf "%s %d %.17g %b %Ld" s n x b i)
+      ^ "|" ^ Scanf.sscanf "1_000 0x2a 'c' \"s\\n\"" "%d %i %C %S"
+        (fun a b c s -> Printf.sprintf "%d %d %c %s" a b c (String.escaped s))
+      ^ "|" ^ scaught (fun () -> Scanf.sscanf "x" "%d" si)
+      ^ "|" ^ scaught (fun () -> Scanf.sscanf "" "%d" si)
+      ^ "|" ^ scaught (fun () -> Scanf.sscanf "1" "%*d" (fun _ n -> si n))''',
+    # Runs first of the three stdin cases main() moves to the end:
+    # the script's tail is "42 apples 2.5\nx=7\nlast-no-newline".
+    "Scanf.scanf": r'''Scanf.scanf "%d %s %f\n" (fun n s x -> Printf.sprintf "%d %s %.17g" n s x)''',
+    "Scanf.kscanf": r'''let show = function Scanf.Scan_failure m -> "Scan_failure:" ^ m | Failure m -> "Failure:" ^ m | End_of_file -> "End_of_file" | _ -> "other" in
+      Scanf.kscanf (Scanf.Scanning.from_string "x") (fun _ e -> show e) "%d" si
+      ^ "|" ^ Scanf.kscanf (Scanf.Scanning.from_string "") (fun _ e -> show e) "%d" si
+      ^ "|" ^ Scanf.kscanf (Scanf.Scanning.from_string "9999999999999999999") (fun _ e -> show e) "%d" si''',
+    "Scanf.ksscanf": r'''Scanf.ksscanf "42" (fun _ _ -> "ef") "%d" si
+      ^ "|" ^ Scanf.ksscanf "x" (fun _ _ -> "ef") "%d" si''',
+    "Scanf.bscanf_format": r'''let ib = Scanf.Scanning.from_string "\"%d-%s\" rest" in
+      let f = Scanf.bscanf_format ib "%d-%s" (fun f -> f) in
+      let s = Scanf.bscanf ib " %s" (fun s -> s) in
+      string_of_format f ^ " " ^ s''',
+    "Scanf.sscanf_format": r'''Scanf.sscanf_format "\"%d %s\"" "%d %s" string_of_format
+      ^ "|" ^ scaught (fun () -> Scanf.sscanf_format "\"%s\"" "%d" string_of_format)''',
+    "Scanf.format_from_string": r'''let f = Scanf.format_from_string "%05d-%s" "%d-%s" in
+      Scanf.sscanf "00042-x" f (fun n s -> Printf.sprintf "%d %s" n s)
+      ^ "|" ^ scaught (fun () -> ignore (Scanf.format_from_string "%q" "%d"); "ok")''',
+    "Scanf.unescaped": r'''String.escaped (Scanf.unescaped "a\\n\\x41b")
+      ^ "|" ^ sb (let s = "a\n\t\"\\ \000\255" in Scanf.unescaped (String.escaped s) = s)
+      ^ "|" ^ scaught (fun () -> Scanf.unescaped "\"")''',
+    "Scanf.fscanf": r'''sreset (); swrite "sandbox/f" "name = apples\ncount = 42\n";
+      let ic = open_in "sandbox/f" in
+      let a = Scanf.fscanf ic "name = %s\n" (fun s -> s) in
+      let b = Scanf.fscanf ic "count = %d\n" (fun n -> n) in
+      close_in ic; a ^ " " ^ si b''',
+    "Scanf.kfscanf": r'''sreset (); swrite "sandbox/f" "2.5\n";
+      let ic = open_in "sandbox/f" in
+      let a = Scanf.kfscanf ic (fun _ _ -> "ef") "%f\n" (fun x -> Printf.sprintf "%.17g" x) in
+      let b = Scanf.kfscanf ic (fun _ e -> match e with End_of_file -> "ef End_of_file" | _ -> "ef other") "%d" si in
+      close_in ic; a ^ "|" ^ b''',
+    # Scanning.stdin continues where Scanf.scanf stopped, lookahead
+    # and counters included, because it is the same buffer.
+    "Scanf.Scanning.stdin": r'''let ib = Scanf.Scanning.stdin in
+      let n = Scanf.bscanf ib "%_c=%d\n" (fun n -> n) in
+      Scanf.Scanning.name_of_input ib ^ " " ^ si n''',
+    "Scanf.Scanning.open_in": r'''sreset (); swrite "sandbox/f" "42 apples\n";
+      let ib = Scanf.Scanning.open_in "sandbox/f" in
+      let r = Scanf.bscanf ib "%d %s" (fun n s -> si n ^ " " ^ s) in
+      Scanf.Scanning.close_in ib;
+      r ^ "|" ^ sb (Scanf.Scanning.open_in "-" == Scanf.Scanning.stdin)
+      ^ "|" ^ scaught (fun () -> ignore (Scanf.Scanning.open_in "sandbox/missing"); "ok")''',
+    "Scanf.Scanning.open_in_bin": r'''sreset (); swrite "sandbox/f" "A\000B\255 7";
+      let ib = Scanf.Scanning.open_in_bin "sandbox/f" in
+      let r = Scanf.bscanf ib "%c%c%c%c %d" (fun a b c d n -> Printf.sprintf "%d %d %d %d %d" (Char.code a) (Char.code b) (Char.code c) (Char.code d) n) in
+      Scanf.Scanning.close_in ib; r''',
+    "Scanf.Scanning.close_in": r'''sreset (); swrite "sandbox/f" "42 7";
+      let ic = open_in "sandbox/f" in
+      let ib = Scanf.Scanning.from_channel ic in
+      let n = Scanf.bscanf ib "%d" (fun n -> n) in
+      Scanf.Scanning.close_in ib;
+      si n ^ "|" ^ scaught (fun () -> input_line ic)
+      ^ "|" ^ (let ib = Scanf.Scanning.from_string "9" in Scanf.Scanning.close_in ib; Scanf.bscanf ib "%d" si)''',
+    "Scanf.Scanning.from_file": r'''sreset (); swrite "sandbox/f" "x=7";
+      let ib = Scanf.Scanning.from_file "sandbox/f" in
+      let r = Scanf.bscanf ib "%_c=%d" si in
+      Scanf.Scanning.close_in ib; r''',
+    "Scanf.Scanning.from_file_bin": r'''sreset (); swrite "sandbox/f" "\255";
+      let ib = Scanf.Scanning.from_file_bin "sandbox/f" in
+      let r = Scanf.bscanf ib "%c" (fun c -> si (Char.code c)) in
+      Scanf.Scanning.close_in ib; r''',
+    "Scanf.Scanning.from_string": r'''let ib = Scanf.Scanning.from_string "a=1 b=2" in
+      let a = Scanf.bscanf ib "%_c=%d " (fun n -> n) in
+      let b = Scanf.bscanf ib "%_c=%d" (fun n -> n) in
+      si a ^ " " ^ si b''',
+    "Scanf.Scanning.from_function": r'''let rest = ref "7 8" in
+      let next () = match !rest with "" -> raise End_of_file | x -> rest := String.sub x 1 (String.length x - 1); x.[0] in
+      let ib = Scanf.Scanning.from_function next in
+      let a = Scanf.bscanf ib "%d" (fun n -> n) in
+      let b = Scanf.bscanf ib " %d" (fun n -> n) in
+      si a ^ " " ^ si b ^ " " ^ sb (Scanf.Scanning.end_of_input ib)''',
+    "Scanf.Scanning.from_channel": r'''sreset (); swrite "sandbox/f" "first\ncount = 42\n";
+      let ic = open_in "sandbox/f" in
+      let line = input_line ic in
+      let ib = Scanf.Scanning.from_channel ic in
+      let n = Scanf.bscanf ib "count = %d" (fun n -> n) in
+      Scanf.Scanning.close_in ib; line ^ " " ^ si n''',
+    "Scanf.Scanning.end_of_input": r'''let ib = Scanf.Scanning.from_string "42" in
+      let a = Scanf.Scanning.end_of_input ib in
+      let n = Scanf.bscanf ib "%d" (fun n -> n) in
+      sb a ^ " " ^ si n ^ " " ^ sb (Scanf.Scanning.end_of_input ib)
+      ^ " " ^ sb (Scanf.Scanning.end_of_input (Scanf.Scanning.from_string ""))''',
+    "Scanf.Scanning.beginning_of_input": r'''let ib = Scanf.Scanning.from_string "42" in
+      let a = Scanf.Scanning.beginning_of_input ib in
+      let n = Scanf.bscanf ib "%d" (fun n -> n) in
+      sb a ^ " " ^ si n ^ " " ^ sb (Scanf.Scanning.beginning_of_input ib)''',
+    "Scanf.Scanning.name_of_input": r'''sreset (); swrite "sandbox/f" "1";
+      let ib = Scanf.Scanning.open_in "sandbox/f" in
+      let a = Scanf.Scanning.name_of_input ib in
+      Scanf.Scanning.close_in ib;
+      a ^ "|" ^ Scanf.Scanning.name_of_input (Scanf.Scanning.from_string "x")
+      ^ "|" ^ Scanf.Scanning.name_of_input (Scanf.Scanning.from_function (fun () -> 'x'))
+      ^ "|" ^ (let ic = open_in "sandbox/f" in let s = Scanf.Scanning.name_of_input (Scanf.Scanning.from_channel ic) in close_in ic; s)''',
+    # Last of the stdin cases: stdib is stdin, so this reads the
+    # script's last word and then past its end.
+    "Scanf.Scanning.stdib": r'''let same = Scanf.Scanning.stdib == Scanf.Scanning.stdin in
+      let s = Scanf.bscanf Scanf.Scanning.stdib "%s" (fun s -> s) in
+      sb same ^ " " ^ s ^ " " ^ sb (Scanf.Scanning.end_of_input Scanf.Scanning.stdib)
+      ^ "|" ^ scaught (fun () -> Scanf.bscanf Scanf.Scanning.stdib "%d" si)''',
+})
 
 # Why each uncovered name has no case. The enumeration still counts
 # them, the report prints them with these reasons, and the exit
@@ -2644,6 +2772,7 @@ UNCOVERED = {
 }
 
 HEADER = """
+[@@@warning "-3"]
 let si = string_of_int
 let sb b = if b then "true" else "false"
 let sl l =
@@ -2800,6 +2929,7 @@ let scaught f =
   | End_of_file -> "End_of_file"
   | Invalid_argument s -> "Invalid:" ^ s
   | Failure s -> "Failure:" ^ s
+  | Scanf.Scan_failure s -> "Scan_failure:" ^ s
   | Not_found -> "Not_found"
 let rec sclean p =
   if Sys.file_exists p then
@@ -2923,6 +3053,8 @@ let run name f =
    | Invalid_argument s -> print_string ("Invalid:" ^ s)
    | Not_found -> print_string "Not_found"
    | Division_by_zero -> print_string "Division_by_zero"
+   | Scanf.Scan_failure s -> print_string ("Scan_failure:" ^ s)
+   | End_of_file -> print_string "End_of_file"
    | Queue.Empty -> print_string "Queue.Empty"
    | Stack.Empty -> print_string "Stack.Empty"
    | Seq.Forced_twice -> print_string "Forced_twice");
@@ -2939,6 +3071,12 @@ def surface():
         text = open(path).read()
         # Drop comments so commented-out declarations do not count.
         text = re.sub(r"\(\*.*?\*\)", "", text, flags=re.S)
+        if mod == "Scanf":
+            # The Scanning signature is not indented, so its vals
+            # would read as top-level Scanf values. SIGNATURES picks
+            # them up under their real prefix instead.
+            text = re.sub(r"module Scanning\s*:\s*sig\b.*?^\s*end\b", "",
+                          text, flags=re.S | re.M)
         for m in re.finditer(r"^(?:val|external)\s+([a-z][a-zA-Z0-9_']*)", text, re.M):
             names.append(f"{mod}.{m.group(1)}")
     # The nested surfaces in SIGNATURES. Cut each signature out
@@ -3019,6 +3157,19 @@ def main():
     names = surface()
     covered = [n for n in names if n in CASES]
     missing = [n for n in names if n not in CASES]
+    # The three Scanf cases that read stdin run after everything
+    # else that touches it, in this order. A scanning buffer takes
+    # the channel in 1024-byte chunks, so a scanf in .mli order
+    # would swallow the whole read_* script into its buffer and
+    # those cases would all read end of input -- on both sides,
+    # which is the dangerous part, because the sweep would stay
+    # green while covering nothing. The IO harness owns scanf over
+    # pipes, files and closed descriptors; here the cases just have
+    # to read real input without stealing anyone else's.
+    stdin_cases = ["Scanf.scanf", "Scanf.Scanning.stdin",
+                   "Scanf.Scanning.stdib"]
+    moved = [n for n in stdin_cases if n in covered]
+    covered = [n for n in covered if n not in stdin_cases] + moved
     # Hashtbl.randomize is a process-wide, one-way switch, and
     # of_seq and the default create have no ~random:false to hide
     # behind, so the case that flips it runs last whatever order
@@ -3066,9 +3217,10 @@ def main():
     # stat do not depend on the caller's shell. The arguments go
     # after argv.(0) on both sides -- a script path for stock, the
     # binary for us -- and include a space and an empty string,
-    # the two arguments quoting bugs eat. stdin is a five-line
-    # script the read_* cases consume in .mli order, ending at
-    # end of input on purpose; nothing else may read it.
+    # the two arguments quoting bugs eat. stdin is a script the
+    # read_* cases consume in .mli order, with a Scanf tail after
+    # it that main() runs last, ending past end of input on
+    # purpose; nothing else may read it.
     tmp = os.path.join(WORK, "tmp")
     os.makedirs(tmp, exist_ok=True)
     env.update({"TMPDIR": tmp,
@@ -3076,7 +3228,8 @@ def main():
                 "OCAML_SA_SWEEP_EMPTY": ""})
     os.umask(0o022)
     args = ["sweep-arg", "second arg", "--flag=1", ""]
-    stdin = "hello stdin\nnot-an-int\n0x2a\n-17\n12x\n2.5e2\nnot-a-float\n"
+    stdin = ("hello stdin\nnot-an-int\n0x2a\n-17\n12x\n2.5e2\n"
+             "not-a-float\n3.25\n42 apples 2.5\nx=7\nlast-no-newline")
     ref = subprocess.run(["ocaml", src] + args, capture_output=True,
                          text=True, env=env, cwd=WORK, input=stdin,
                          timeout=60)
