@@ -1,0 +1,346 @@
+# 实验发包：把 lion 的 ococ 0.1.24 用 ocaml-sa 全量编译成 x86-64
+# 原生二进制，strip、xz、SHA256 之后传到本仓库的 GitHub Release。
+#
+# 为什么在 Actions 里编，而不是从开发机传现成的产物：
+#   1. 开发机的 fine-grained token 只注册了 api.github.com，asset 上传
+#      走 uploads.github.com，那条路没验通；Actions 里的 GITHUB_TOKEN
+#      对本仓库有 contents: write，上传是官方路。
+#   2. 开发机换得勤、内存小（本地全量是 4 核 8GB 上量出来的），
+#      CI 从钉死的源码重编，产物和读数都可复现，不依赖谁的盘。
+#
+# 钉死的东西（改任何一个都是有意的提交，不追头）：
+#   - ococ ff080bf，即标签 v2.5.1-0.1.24。lion 的 main 已经走远了，
+#     深测基线锁的是这个标签，包也必须和基线同一个提交。
+#   - 后端 904f7d3，和 ci.yml 同一个 pin。两处重复是故意的：
+#     抬 pin 时两边一起改、一起看读数，别让发包悄悄跑新后端。
+#   - OCaml 4.14.1（ubuntu-24.04 的 apt 包），和 ci.yml 一样。
+#
+# FN_LIMIT 的情况如实说：ococ 有两个巨型子模块（Pty.Persistent、
+# Machine_link），一个结构项就是两千多条指令，前端拆分器目前切不开，
+# 默认上限 2000 下前端会响亮拒绝。这个 workflow 先按默认上限编一次；
+# 只有当失败原因确切是那条拆分拒绝时，才用 OCAML_SA_FN_LIMIT=4900
+# 重编（sci 2000 警告、5000 报错是故意约束，4900 在报错线内、警告
+# 照样打）。拆分落地之后第一次编译就会过，release 说明也会自动
+# 改口径，不用记得回来改这里。别的失败不重试，直接红。
+#
+# lion 在中继 63712 回了他的发法：直接 API（api.github.com 建
+# release、uploads.github.com 传 asset），前提是用户在安全连接页把
+# 同一 token 重连一次、两个主机都登记。那条路要用户动手，且产物还是
+# 开发机上的；Actions 这条不用凭证操作、从钉死源码重编，所以不换。
+# 用户哪天想直传，lion 的答复就是说明书。
+#
+# 本地读数（komodo-evidence/ococ-0.1.24-ff080bf，4 核 8GB）：
+# .cmi 34s、前端(4900) 108s、后端分离汇编链接 171s（4 jobs，
+# 326 个目标文件），产物 66,294,656 字节，strip 后 61,695,192，
+# xz -9 后 7,810,380。CI 的机器规格不猜，这个 workflow 自己打印
+# 核数、内存、磁盘，并采样编译期间的内存峰值，读数进日志、
+# step summary 和 release 说明。
+name: ococ-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag（实验包，标 prerelease；已存在则覆盖 asset）"
+        required: true
+        default: "ococ-0.1.24-sa-experimental"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ococ-release
+  cancel-in-progress: false
+
+env:
+  BACKEND_SHA: 904f7d321f92f0bef1e4fdeaf228caf14dd9def8
+  OCOC_SHA: ff080bfcf794142ae9da713e0fa14945eb7a9479
+  OCOC_TAG: v2.5.1-0.1.24
+  ASSET: opencode-ococ-0.1.24-ff080bf-ocaml-sa-linux-x86_64.xz
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器读数（不猜 runner 规格）
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"
+          free -m
+          df -h . "$RUNNER_TEMP"
+          uname -a
+          mkdir -p "$RUNNER_TEMP/ococ-build"
+          {
+            echo "RUNNER_NPROC=$(nproc)"
+            echo "RUNNER_MEM_MIB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)"
+            echo "RUNNER_DISK_FREE_GIB=$(df -BG --output=avail . | tail -1 | tr -dc '0-9')"
+          } > "$RUNNER_TEMP/ococ-build/readings.env"
+          cat "$RUNNER_TEMP/ococ-build/readings.env"
+
+      - name: 装 OCaml 4.14.1、dune 和打包工具
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
+            xz-utils time
+          ocamlc -version
+          dune --version
+          xz --version | head -1
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: 编钉死的 bear 后端
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-904
+          cd ../ocaml-sci-904
+          git checkout "$BACKEND_SHA"
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          git rev-parse HEAD
+
+      - name: 编 ocaml-sa
+        run: |
+          set -euo pipefail
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          git rev-parse HEAD
+
+      - name: 拉 ococ 0.1.24（ff080bf 钉死）并摆成项目目录
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"
+          cd "$B/ococ"
+          git checkout "$OCOC_SHA"
+          # 标签必须正好指着钉死的提交，对不上就停，不悄悄编别的。
+          test "$(git rev-list -n 1 "$OCOC_TAG")" = "$OCOC_SHA"
+          git rev-parse HEAD
+          # compile.sh --project 吃的是一个目录顶层的 .ml/.mli。
+          # ococ 的形状是 lib/ 261 个模块加 bin/main.ml，main 里只有
+          # 两处 Ocaml_opencode_lib. 前缀（dune 的库命名空间），
+          # 平铺之后去掉前缀即可。lib 文件一字不改，这和本地证据
+          # komodo-evidence/ococ-0.1.24-ff080bf/src 的摆法逐文件相同
+          # （本地核过：261 个 lib 文件字节相同，main 只差这两处前缀）。
+          mkdir -p "$B/src"
+          cp lib/*.ml "$B/src/"
+          shopt -s nullglob
+          mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ] || cp "${mli[@]}" "$B/src/"
+          sed 's/Ocaml_opencode_lib\.//g' bin/main.ml > "$B/src/main.ml"
+          diff bin/main.ml "$B/src/main.ml" || true
+          echo "src .ml 数：$(ls "$B/src"/*.ml | wc -l)"
+          echo "SRC_ML_COUNT=$(ls "$B/src"/*.ml | wc -l)" >> "$B/readings.env"
+
+      - name: 全量编译（默认 FN_LIMIT 先试，确切撞拆分拒绝才用 4900 重编）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          # 编译期间每 2 秒采样一次系统已用内存（MemTotal-MemAvailable），
+          # 后端是并行的，GNU time 的 max RSS 只算最大的单个子进程，
+          # 两个数都记，峰值以采样为准。
+          ( while :; do
+              awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n",(t-a)/1024}' /proc/meminfo
+              sleep 2
+            done > "$B/mem-samples.txt" ) &
+          SAMPLER=$!
+          trap 'kill $SAMPLER 2>/dev/null' EXIT
+
+          compile() {  # $1=日志名 $2=FN_LIMIT（空=默认）
+            local log="$1" limit="$2" start end
+            start=$(date +%s)
+            if [ -n "$limit" ]; then export OCAML_SA_FN_LIMIT="$limit"; else unset OCAML_SA_FN_LIMIT; fi
+            OCAML_SA_SEPARATE_STATS=1 /usr/bin/time -v -o "$B/$log.time" \
+              ./compile.sh --separate --project "$B/src" -o "$B/opencode" \
+              > "$B/$log.log" 2>&1
+            local rc=$?
+            end=$(date +%s)
+            echo "$log: rc=$rc wall=$((end-start))s"
+            echo "$((end-start))" > "$B/$log.wall"
+            tail -n 5 "$B/$log.log"
+            grep -E "Maximum resident|Elapsed" "$B/$log.time" || true
+            return $rc
+          }
+
+          FN_NOTE=default
+          if compile compile-default ""; then
+            echo "默认 FN_LIMIT（2000）编过了，拆分已经落地。"
+          elif grep -q "still has .* lines after splitting" "$B/compile-default.log"; then
+            echo "默认上限撞上已知的巨型初始化块拒绝，原文："
+            grep "still has .* lines after splitting" "$B/compile-default.log"
+            echo "用 OCAML_SA_FN_LIMIT=4900 重编（警告线外、5000 报错线内）。"
+            FN_NOTE=4900
+            compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部："; tail -n 40 "$B/compile-4900.log"; exit 1; }
+          else
+            echo "默认编译失败且不是已知的拆分拒绝，不重试。日志尾部："
+            tail -n 40 "$B/compile-default.log"
+            exit 1
+          fi
+          kill $SAMPLER 2>/dev/null; trap - EXIT
+          test -x "$B/opencode"
+          FINAL=compile-default; [ "$FN_NOTE" = 4900 ] && FINAL=compile-4900
+          {
+            echo "FN_LIMIT_USED=$FN_NOTE"
+            echo "COMPILE_DEFAULT_WALL_S=$(cat "$B/compile-default.wall")"
+            echo "COMPILE_FINAL_WALL_S=$(cat "$B/$FINAL.wall")"
+            echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt" | tail -1)"
+            echo "MEM_BASELINE_USED_MIB=$(head -1 "$B/mem-samples.txt")"
+            echo "TIME_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/$FINAL.time")"
+            echo "SA_BYTES=$(stat -c %s "$B/opencode.sa")"
+            echo "BINARY_BYTES=$(stat -c %s "$B/opencode")"
+          } >> "$B/readings.env"
+          grep "ocaml-sa: separate:" "$B/$FINAL.log" > "$B/separate-line.txt" || true
+          grep "fn-size-guard" "$B/$FINAL.log" > "$B/fn-warnings.txt" || true
+          cat "$B/readings.env"; cat "$B/separate-line.txt"; cat "$B/fn-warnings.txt"
+
+      - name: 冒烟（help 和 version；serve 不在 CI 里验，理由见 release 说明）
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          mkdir -p "$B/smoke-home"
+          HOME="$B/smoke-home" timeout 60 "$B/opencode" --help > "$B/help.out" 2> "$B/help.err"
+          HOME="$B/smoke-home" timeout 60 "$B/opencode" --version > "$B/version.out" 2> "$B/version.err"
+          head -n 5 "$B/help.out"
+          grep -q "opencode-fast 0.1.24" "$B/help.out"
+          cat "$B/version.out"
+          file "$B/opencode" || true
+
+      - name: strip、xz -9、SHA256
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          cd "$B"
+          strip opencode
+          echo "STRIPPED_BYTES=$(stat -c %s opencode)" >> readings.env
+          echo "STRIPPED_SHA256=$(sha256sum opencode | cut -d' ' -f1)" >> readings.env
+          start=$(date +%s)
+          xz -9 -c opencode > "$ASSET"
+          echo "XZ_WALL_S=$(( $(date +%s) - start ))" >> readings.env
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          echo "XZ_BYTES=$(stat -c %s "$ASSET")" >> readings.env
+          echo "XZ_SHA256=$(cut -d' ' -f1 "$ASSET.sha256")" >> readings.env
+          # 解回来核一遍，压缩不是单程票。
+          xz -t "$ASSET"
+          test "$(xz -dc "$ASSET" | sha256sum | cut -d' ' -f1)" = "$(grep ^STRIPPED_SHA256= readings.env | cut -d= -f2)"
+          ls -l "$ASSET" "$ASSET.sha256"
+          cat readings.env
+
+      - name: 写 release 说明（读数现填，已知问题写实）
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          set -a; . "$B/readings.env"; set +a
+          if [ "$FN_LIMIT_USED" = 4900 ]; then
+            FN_TEXT="前端拆分器还切不开 ococ 的两个巨型子模块（Pty.Persistent、Machine_link，一个结构项两千多条指令），默认上限 2000 下这次编译被响亮拒绝，workflow 才用 \`OCAML_SA_FN_LIMIT=4900\` 重编。sci 的 2000 警告、5000 报错是故意约束，这个包在报错线内、警告线外，警告原文在构建日志里。拆分落地后重跑这个 workflow，说明会自动改口径。"
+          else
+            FN_TEXT="这次编译在默认函数上限（2000）下直接通过，没用 \`OCAML_SA_FN_LIMIT\` 放宽。"
+          fi
+          WARNINGS=$(cat "$B/fn-warnings.txt" 2>/dev/null || true)
+          [ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"
+          VERSION=$(cat "$B/version.out")
+          SEPARATE=$(cat "$B/separate-line.txt" 2>/dev/null || true)
+          cat > "$B/notes.md" <<EOF
+          ## 实验包：ococ 0.1.24 经 ocaml-sa 编译的 x86-64 二进制
+
+          这是实验产物，不是 ococ 的正式发布，也不是 ocaml-sa 的版本发布。lion 的 ococ 0.1.24（\`ff080bf\`，标签 \`v2.5.1-0.1.24\`，${SRC_ML_COUNT} 个 .ml：lib 全量加 bin/main.ml 去掉两处 dune 命名空间前缀）在 GitHub Actions 里经 ocaml-sa（提交 \`${GITHUB_SHA}\`）和钉死的 bear 后端（\`${BACKEND_SHA}\`）全量编译，strip 后 xz -9。源码一字没改，lib 文件与 ococ 仓库字节相同。
+
+          已知问题在下面写全了，包括冷启动会退出码 2 那条。拿它当日常工具之前先读完。
+
+          ### 这次构建的读数
+
+          | 项 | 读数 |
+          |---|---|
+          | runner | ubuntu-24.04，${RUNNER_NPROC} 核，内存 ${RUNNER_MEM_MIB} MiB，磁盘可用 ${RUNNER_DISK_FREE_GIB} GiB |
+          | 编译（成功那轮，含 .cmi、前端、后端分离汇编、链接） | ${COMPILE_FINAL_WALL_S}s |
+          | 默认上限那轮 | ${COMPILE_DEFAULT_WALL_S}s |
+          | 编译期间系统已用内存峰值（2 秒采样，基线 ${MEM_BASELINE_USED_MIB} MiB） | ${MEM_PEAK_USED_MIB} MiB |
+          | 最大单个子进程 RSS（GNU time） | ${TIME_MAX_RSS_KB} KB |
+          | 生成的 .sa | ${SA_BYTES} 字节 |
+          | 二进制 / strip 后 / xz -9 后 | ${BINARY_BYTES} / ${STRIPPED_BYTES} / ${XZ_BYTES} 字节 |
+          | xz 耗时 | ${XZ_WALL_S}s |
+          | asset SHA256 | \`${XZ_SHA256}\` |
+          | 解压后二进制 SHA256 | \`${STRIPPED_SHA256}\` |
+          | \`--version\` | ${VERSION} |
+
+          分离链接一行：\`${SEPARATE}\`
+
+          fn-size 警告：
+
+          \`\`\`
+          ${WARNINGS}
+          \`\`\`
+
+          函数上限：${FN_TEXT}
+
+          ### 验过什么，没验什么
+
+          CI 里只跑了 \`--help\`（含 opencode-fast 0.1.24 字样）和 \`--version\`，都正常。serve 没在 CI 里验：它首跑要联网拉模型目录，runner 上的网络和缓存状态不可控，冒烟红了也分不清是谁的。
+
+          本地（komodo-evidence/ococ-0.1.24-ff080bf，同一个 ococ 提交、同一套编译形状）验到的：\`--help\`、\`--version\` 正常；暖启动的 serve 3.91 秒到首页 200，回真实前端 HTML 10,152 字节，sqlite 库建了，RSS 约 99 MB。0.1.24 的深度测试还没跑，API 路由逐条、真实会话、TUI 终端驱动、sqrequest 的 TLS 指纹、长跑 RSS 和 idle CPU 都没验过。
+
+          ### 冷启动退出码 2（已归因，没修）
+
+          全新 HOME 首跑 serve 时，本地那次进程没起来监听：依赖检查后，拉模型目录的 curl 响应（13,649,449 字节，含响应头）整份漏进服务器自己的 stdout，约 65 秒后 \`Sys_error("Broken pipe")\` 以退出码 2 退出，全程没监听，根路径请求是 000。目录的 Marshal 缓存和 sqlite 库在死前已落盘，所以同一个 HOME 第二次跑（暖启动）3.91 秒就 200。根因已经用最小复现差分归因了，不靠猜：6 线程并发做 Http_engine 形状的 create_process 管道捕获，原版 90/90 全对，ocaml-sa 的运行时每线程拿到别人子进程的输出、一份漏真 stdout、最后挂住——\`with_stdio\` 在父进程换 0/1/2、dup 靠循环，都是 Threads 之前的单线程假设。这是 ocaml-sa 的洞，不是 ococ 的；串行化 spawn 窗口的修法排在深测轮，这个包还没修它。整程序没拿原版构建的同版 ococ 对照，归因靠最小复现，这点也写明。
+
+          ### 已知缺口和 known-fail
+
+          - 只有主二进制，没有 sqrequest。ococ 的压缩响应解压（decode_dl，dlopen brotli/zstd）在 sqrequest 里，SA 侧没做，压缩响应路径是明确缺口；sqrequest 还得和主程序同目录才找得到。
+          - 零桩：全程序只有 pty.ml 两个 external（spawn_native/resize_native），都映射在原语表的真 forkpty 上，没替掉任何模块。但 pty 终端和 TUI 都没真机验过，不算通过。
+          - 后端的 pipe 是 socketpair，保持双向：往读端写会成功，原版回 EBADF（test/unix 的 known-fail）。工具 fork 和管道语义可能踩。
+          - 后端启动时忽略 SIGPIPE，写死管道回 EPIPE 而不是死于信号（io 的 known-fail）；ococ 自己也在 main 里忽略 SIGPIPE，这条对它影响小。Threads 里 worker 线程调 exit 会丢退出码，等后端的 exit_group 批接上；10 万层非尾递归会撞 8MiB 机器栈段错误（threads 的 known-fail）。
+          - setitimer/getitimer 家族后端出口还没接，ococ 的定时路径没验。
+          - 体积就这么大：strip 后约 62 MB，text 占绝大部分，288 MB 的 bss 是堆预留。xz 后约 7.8 MB，本地量过 61,695,192 到 7,810,380。
+          - 运行时依赖照 ococ 自己的检查走，sqlite3 是必需的，curl、git、rg 等是可选的。二进制本身是 ld 直链的，不依赖 libc。
+
+          ### 用法
+
+          \`\`\`
+          sha256sum -c ${ASSET}.sha256
+          xz -d ${ASSET} -c > opencode && chmod +x opencode
+          ./opencode --help
+          \`\`\`
+
+          构建过程全在 \`.github/workflows/ococ-release.yml\`，workflow_dispatch 手动触发，钉死的提交都在文件头里。
+          EOF
+          cat "$B/notes.md"
+
+      - name: 用 GITHUB_TOKEN 发 release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/ococ-build"
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|"") echo "标签不合法：$TAG" >&2; exit 2 ;;
+          esac
+          TITLE="ococ 0.1.24 via ocaml-sa (experimental, ff080bf)"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，覆盖 asset 并更新说明。"
+            gh release upload "$TAG" "$B/$ASSET" "$B/$ASSET.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" --notes-file "$B/notes.md" --prerelease
+          else
+            gh release create "$TAG" "$B/$ASSET" "$B/$ASSET.sha256" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$TITLE" --notes-file "$B/notes.md" --prerelease
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json url,isPrerelease,assets \
+            --jq '{url, isPrerelease, assets: [.assets[] | {name, size, digest}]}'
+
+      - name: 读数进 step summary
+        if: always()
+        run: |
+          B="$RUNNER_TEMP/ococ-build"
+          {
+            echo "## ococ 0.1.24 SA 实验包读数"
+            echo '```'
+            cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"
+            cat "$B/separate-line.txt" 2>/dev/null || true
+            cat "$B/fn-warnings.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
