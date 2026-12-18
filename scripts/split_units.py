@@ -84,6 +84,13 @@ name that tripped them. The proper fix is an object mode in the
 backend, and docs/SEPLINK.md writes that ask down; until it exists,
 loud and checked beats waiting.
 
+DCE hands this script an index of the items it kept
+(docs/DCE-INCREMENTAL.md), so the usual build slices chunk text out
+of the .sa's bytes instead of re-lexing millions of lines to learn
+where they sit. The text parse remains as the fallback for a .sa
+without an index, and the two paths are tested to cut identical
+chunks.
+
 usage: split_units.py PROG.sa --backend PATH --out PROG
                       [--dir DIR] [--jobs N] [--budget-lines N]
                       [--budget-funcs N] [--stats]
@@ -108,35 +115,116 @@ def die(msg):
     sys.exit(1)
 
 
-# ---------- the SA parse, mirroring bin/dce.ml ----------
+# ---------- the items: DCE's index, or the text itself ----------
 
 class Item:
-    __slots__ = ("kind", "name", "trivia", "head", "body", "order")
+    """One top-level item, as ranges into the .sa where possible.
 
-    def __init__(self, kind, name, trivia, head, order):
-        self.kind, self.name, self.trivia, self.head = kind, name, trivia, head
-        self.body = []
-        self.order = order
+    The text stays bytes end to end. Decoding 150MB to slice it back
+    into chunk files was work with no reader, and the index path
+    never has to look inside a body at all.
+    """
+    __slots__ = ("kind", "name", "order", "nbody", "vt", "calls", "amps",
+                 "_sa", "_span", "_head_span", "_text", "_head")
+
+    def __init__(self, kind, name, order):
+        self.kind, self.name, self.order = kind, name, order
+        self.nbody, self.vt = 0, None
+        self.calls, self.amps = set(), set()
+        self._sa = self._span = self._head_span = None
+        self._text = self._head = None
 
     def text(self):
-        return "\n".join(self.trivia + [self.head] + self.body)
+        if self._text is not None:
+            return self._text
+        return self._sa[self._span[0]:self._span[1]]
+
+    @property
+    def head(self):
+        if self._head is not None:
+            return self._head
+        return self._sa[self._head_span[0]:self._head_span[1]]
 
     def lines(self):
-        return 1 + len(self.body)
+        return 1 + self.nbody
+
+
+def load_index(sa_path, sa, sa_digest):
+    """DCE's split index, when it describes exactly these bytes.
+
+    bin/dce.ml writes it while the offsets are in hand: where every
+    kept item sits, what its body calls, which names it takes by
+    address, and which vtable target a const names. That is the whole
+    of what this script used to re-lex five million lines for, and on
+    a one-line edit the re-lexing was most of the splitter's seven
+    seconds. The header carries the .sa's size and digest, and a
+    mismatch -- a stale index, a hand-edited .sa, a frontend that
+    could not spell one -- falls back to reading the text, loudly
+    enough to notice in the stats and never silently wrong.
+
+    The format is item-shaped rather than chunk-shaped, which is the
+    room bear's batch cache and direct object mode need: chunking is
+    policy, and nothing in the index bakes in a budget, so a backend
+    that takes units directly can read the same items under its own
+    grouping. The version in the header is where that negotiation
+    happens.
+    """
+    path = sa_path + ".idx"
+    if not os.path.exists(path) or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
+        return None
+    try:
+        lines = open(path, "rb").read().decode("ascii").split("\n")
+        head = lines[0].split(" ")
+        if (len(head) != 4 or head[0] != "ocaml-sa-split-index"
+                or head[1] != "1" or int(head[2]) != len(sa)
+                or head[3] != sa_digest):
+            sys.stderr.write("ocaml-sa: separate: the split index does "
+                             "not describe this .sa; reading the text\n")
+            return None
+        preamble_end = int(lines[1].split(" ")[1])
+        preamble = sa[:preamble_end].split(b"\n")
+        if preamble and preamble[-1] == b"":
+            preamble.pop()
+        if preamble_end == 0:
+            preamble = []
+        kinds = {"f": "func", "c": "const", "e": "extern"}
+        items = []
+        for line in lines[2:]:
+            if not line:
+                continue
+            f = line.split(" ")
+            it = Item(kinds[f[0]], f[1], len(items))
+            it._sa = sa
+            it._span = (int(f[2]), int(f[5]))
+            it._head_span = (int(f[3]), int(f[4]))
+            it.nbody = int(f[6])
+            it.vt = None if f[7] == "-" else f[7]
+            it.calls = set() if f[8] == "-" else set(f[8].split(","))
+            it.amps = set() if f[9] == "-" else set(f[9].split(","))
+            items.append(it)
+        return preamble, items
+    except (ValueError, KeyError, IndexError, UnicodeDecodeError) as e:
+        sys.stderr.write("ocaml-sa: separate: unreadable split index "
+                         "(%s); reading the text\n" % e)
+        return None
 
 
 def parse(sa):
     """Items in order, trivia attached to the item it precedes.
 
-    Same rules as the DCE parse, because this script reads DCE's
-    output and two parsers disagreeing about where a comment belongs
-    is a silly way to lose one. Anything that is not an extern, a
-    const or a function definition stops the build: the frontend
-    does not emit it today, and if it starts to, someone has to
-    decide which object it belongs in rather than have this script
-    guess.
+    The fallback for a .sa without an index: --no-dce output, a saved
+    file, a shape the index could not spell. Same rules as the DCE
+    parse, because this script reads DCE's output and two parsers
+    disagreeing about where a comment belongs is a silly way to lose
+    one. Anything that is not an extern, a const or a function
+    definition stops the build: the frontend does not emit it today,
+    and if it starts to, someone has to decide which object it
+    belongs in rather than have this script guess.
     """
+    if isinstance(sa, bytes):
+        sa = sa.decode()
     items, pending, cur, preamble = [], [], None, None
+    trivia_of, body_of = {}, {}
     for line in sa.split("\n"):
         if line == "" or line.startswith("//") or line.strip() == "":
             pending.append(line)
@@ -157,34 +245,38 @@ def parse(sa):
             trivia, pending = pending, []
             if preamble is None:
                 preamble, trivia = trivia, []
-            cur = Item(kind, name, trivia, line, len(items))
+            cur = Item(kind, name, len(items))
+            cur._head = line.encode()
+            trivia_of[cur.order] = trivia
+            body_of[cur.order] = []
+            m = re.search(r"vtable \{ call = @(%s) \}" % IDENT, line) \
+                if kind == "const" else None
+            cur.vt = m.group(1) if m else None
             items.append(cur)
         elif cur is not None:
-            cur.body.extend(pending)
+            body_of[cur.order].extend(pending)
             pending = []
-            cur.body.append(line)
+            body_of[cur.order].append(line)
         else:
             die("line before any item: %r" % line[:120])
-    return preamble or [], items
-
-
-def references(item, const_names):
-    """Direct calls and const addresses, which is all a body can name.
-
-    `&name` also spells the address of a local register in extern
-    calls, so a name counts as a const only when the program defines
-    a const by that name. Calls inside comments would count too, and
-    that direction is safe: it can only add an extern declaration or
-    a const copy that nothing uses.
-    """
-    calls, consts = set(), set()
-    for line in item.body:
-        if "call @" in line:
-            calls.update(CALL_REF.findall(line))
-        if "&" in line:
-            consts.update(n for n in AMP_REF.findall(line)
-                          if n in const_names)
-    return calls, consts
+    for it in items:
+        body = body_of[it.order]
+        it.nbody = len(body)
+        it._text = "\n".join(trivia_of[it.order]
+                             + [it._head.decode()] + body).encode()
+        # Direct calls and const addresses, which is all a body can
+        # name. `&name` also spells the address of a local register
+        # in extern calls, so the partition filters amps against the
+        # consts the program defines. Calls inside comments count
+        # too, and that direction is safe: it can only add an extern
+        # declaration or a const copy that nothing uses. The index
+        # answers the same question with the same rules.
+        for line in body:
+            if "call @" in line:
+                it.calls.update(CALL_REF.findall(line))
+            if "&" in line:
+                it.amps.update(AMP_REF.findall(line))
+    return [l.encode() for l in (preamble or [])], items
 
 
 # ---------- the partition ----------
@@ -200,13 +292,13 @@ def partition(items, budget_lines, budget_funcs):
         die("no @main in the .sa, so there is nothing to link around")
     vt = {}
     for name, it in consts.items():
-        m = re.search(r"vtable \{ call = @(%s) \}" % IDENT, it.head)
-        if m:
-            if m.group(1) not in funcs:
+        if it.vt:
+            if it.vt not in funcs:
                 die("vtable %s names %s, which the program does not define"
-                    % (name, m.group(1)))
-            vt[name] = m.group(1)
-    refs = {n: references(it, consts) for n, it in funcs.items()}
+                    % (name, it.vt))
+            vt[name] = it.vt
+    refs = {n: (it.calls, {c for c in it.amps if c in consts})
+            for n, it in funcs.items()}
     for name, (calls, _) in refs.items():
         for c in calls:
             if c not in funcs and c not in externs:
@@ -233,14 +325,16 @@ def partition(items, budget_lines, budget_funcs):
     # so the unit is everything before it, digits in unit names
     # included.
     units, order, owner, notes = {}, [], {}, []
+    inits_of = {}
     for it in inits:
         unit = re.match(r"ocaml_init_(.+)_\d+$", it.name).group(1)
         if unit not in units:
             units[unit] = []
+            inits_of[unit] = []
             order.append(unit)
+        inits_of[unit].append(it.name)
     for unit in order:
-        stack = [it.name for it in inits
-                 if re.match(r"ocaml_init_(.+)_\d+$", it.name).group(1) == unit]
+        stack = list(inits_of[unit])
         while stack:
             name = stack.pop()
             if name in owner:
@@ -322,25 +416,25 @@ def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs):
         # declared, and this object is where all of them live.
         used_externs = set(externs)
     out = []
-    out.append("// %s, split from the whole-program .sa after DCE by "
-               "scripts/split_units.py" % chunk["name"])
+    out.append(("// %s, split from the whole-program .sa after DCE by "
+                "scripts/split_units.py" % chunk["name"]).encode())
     out.extend(preamble)
     for name in sorted(used_externs, key=lambda n: externs[n].order):
         out.append(externs[name].head)
     for name in sorted(foreign, key=lambda n: funcs[n].order):
         head = funcs[name].head
-        if not head.endswith(":"):
+        if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
         # The definition's own header, so the signature cannot drift
         # from the body in the other object.
-        out.append("@extern " + head[1:-1])
-    out.append("")
+        out.append(b"@extern " + head[1:-1])
+    out.append(b"")
     for name in sorted(wanted_consts, key=lambda n: consts[n].order):
         out.append(consts[name].head)
     for it in chunk["funcs"]:
-        out.append("")
+        out.append(b"")
         out.append(it.text())
-    return "\n".join(out) + "\n", sorted(foreign), sorted(wanted_consts)
+    return b"\n".join(out) + b"\n", sorted(foreign), sorted(wanted_consts)
 
 
 # ---------- the assembly: one prelude, and the glue ----------
@@ -384,39 +478,59 @@ STRING_LIT = re.compile(r'"(?:\\.|[^"\\])*"')
 LOCAL_REF = re.compile(r"(\.L[A-Za-z0-9_.]+)")
 
 
+LABEL_TEXT = re.compile(r"(?m)^(\.?%s):" % IDENT)
+STUB_TEXT = re.compile(
+    r"(?m)^# ocaml-sci stub for extern (%s):[^\n]*\n"
+    r"(?:%s:[^\n]*\n)?(?:    (?!\.)[^\n]*\n)*" % (IDENT, IDENT))
+
+
+def strip_stubs_text(text):
+    """strip_stubs over the whole text, for the same reason the label
+    guard below moved there: the line loop was Python running under
+    the GIL inside the worker threads, twelve million lines of it on
+    a cold build, and the regex engine does the scan in C."""
+    removed = []
+
+    def drop(m):
+        removed.append(m.group(1))
+        return ""
+
+    return STUB_TEXT.sub(drop, text), removed
+
+
 def defined_labels(lines):
-    # A label sits at column zero and carries a colon; most of the
-    # twelve million lines are indented instructions, and asking the
-    # regex about each one was a measurable part of the build.
-    out = set()
-    for l in lines:
-        if l and l[0] not in " \t#" and ":" in l:
-            m = LABEL.match(l)
-            if m:
-                out.add(m.group(1))
-    return out
+    return set(LABEL_TEXT.findall("\n".join(lines)))
 
 
-def check_local_refs(name, lines):
-    defined = defined_labels(lines)
+def check_local_refs_text(name, text):
+    # Two regex scans in C, then care only where care is needed. The
+    # line-by-line version stripped string literals out of every line
+    # that spelled .L, which on ococ was most of the guard's eleven
+    # seconds; but a reference only matters when its label is missing,
+    # and missing labels are rare. String data is still not a
+    # reference -- an exception named Deep.Lost puts ".Lost" inside an
+    # .ascii -- so each candidate is checked against the lines it
+    # actually appears on, strings and comments excluded, exactly as
+    # the slow version judged every line.
+    defined = set(LABEL_TEXT.findall(text))
+    candidates = set(LOCAL_REF.findall(text)) - defined
     missing = set()
-    for l in lines:
-        # Only a line that spells .L can reference a local label.
-        # The first version stripped string literals out of every
-        # line with a regex, which on ococ was 42s of Python running
-        # under the GIL inside the worker threads -- serial work
-        # hiding inside the parallel phase, and most of the gap
-        # between the summed backend+as work and the wall clock.
-        if ".L" not in l or l.lstrip().startswith("#"):
-            continue
-        # String data is not a reference: an exception named
-        # Deep.Lost puts ".Lost" inside an .ascii, and the first
-        # version of this guard refused the program for it.
-        if '"' in l:
-            l = STRING_LIT.sub('""', l)
-        for ref in LOCAL_REF.findall(l):
-            if ref not in defined:
-                missing.add(ref)
+    for ref in candidates:
+        start = 0
+        while True:
+            i = text.find(ref, start)
+            if i < 0:
+                break
+            a = text.rfind("\n", 0, i) + 1
+            b = text.find("\n", i)
+            line = text[a:len(text) if b < 0 else b]
+            if not line.lstrip().startswith("#"):
+                if '"' in line:
+                    line = STRING_LIT.sub('""', line)
+                if ref in LOCAL_REF.findall(line):
+                    missing.add(ref)
+                    break
+            start = i + len(ref)
     if missing:
         die("%s references local labels the prelude strip removed (%s). "
             "Some instruction shape reaches for a backend helper -- SA "
@@ -426,9 +540,12 @@ def check_local_refs(name, lines):
             % (name, ", ".join(sorted(missing)[:8])))
 
 
+def check_local_refs(name, lines):
+    check_local_refs_text(name, "\n".join(lines))
+
+
 def finish_asm(chunk, text, extern_names):
-    lines = text.split("\n")
-    lines, stubs = strip_stubs(lines)
+    text, stubs = strip_stubs_text(text)
     glue = []
     if chunk["runtime"]:
         # The prelude stays whole. Two checks before it does: it must
@@ -437,13 +554,13 @@ def finish_asm(chunk, text, extern_names):
         # unit's functions are not inside those bounds. sa_task_spawn
         # is the backend helper that does that today, and threads are
         # the reason to keep watching it.
-        if any("sa_text_end]" in l or "sa_text_begin]" in l for l in lines):
+        if "sa_text_end]" in text or "sa_text_begin]" in text:
             die("the runtime prelude checks code pointers against "
                 "sa_text_begin/sa_text_end, which cover only the runtime "
                 "object once units link separately. That check needs "
                 "linker-provided bounds or none at all; see "
                 "docs/SEPLINK.md.")
-        defined = defined_labels(lines)
+        defined = set(LABEL_TEXT.findall(text))
         missing = [n for n in extern_names if n not in defined]
         if missing:
             die("the backend defines no builtin for %s, so the single "
@@ -453,32 +570,36 @@ def finish_asm(chunk, text, extern_names):
         glue.append("# builtins the units call by bare name")
         for n in sorted(extern_names):
             glue.append("    .globl %s" % n)
-        kept = lines
+        kept = text
+        joiner = "\n"
     else:
-        start = next((i for i, l in enumerate(lines)
-                      if l.startswith("    .globl sa_f_")), None)
-        data = next((i for i, l in enumerate(lines)
-                     if l.strip() == ".section .data"), None)
-        if start is None or data is None or data < start:
+        m = re.search(r"(?m)^    \.globl sa_f_", text)
+        d = re.search(r"(?m)^[ \t]*\.section \.data[ \t]*$", text)
+        if m is None or d is None or d.start() < m.start():
             die("%s: the backend's .s no longer has the shape this script "
                 "strips (functions under .globl sa_f_, then .rodata, then "
                 ".section .data). Read the new output before trusting a "
                 "guess." % chunk["name"])
-        head = [l for l in lines[:start]
+        head = [l for l in text[:m.start()].split("\n")
                 if l.startswith("# generated") or ".intel_syntax" in l
                 or l.strip() == ".text"]
-        kept = head + lines[start:data]
-        check_local_refs(chunk["name"], kept)
+        body = text[m.start():d.start()]
+        if body.endswith("\n"):
+            body = body[:-1]
+        kept = "\n".join(head + [body]) if body else "\n".join(head)
+        check_local_refs_text(chunk["name"], kept)
+        joiner = "\n"
     # Bare-name aliases: the backend calls an extern as `ocaml_alloc`
     # and defines the function as `sa_f_ocaml_alloc`.
     glue.append("# bare names for the functions this object defines")
     glue.append("    .text")
     for it in chunk["funcs"]:
-        if it.name == "main":
+        name = it if isinstance(it, str) else it.name
+        if name == "main":
             continue
-        glue.append("    .globl %s" % it.name)
-        glue.append("    .set %s, sa_f_%s" % (it.name, it.name))
-    return "\n".join(kept + glue) + "\n", stubs
+        glue.append("    .globl %s" % name)
+        glue.append("    .set %s, sa_f_%s" % (name, name))
+    return kept + joiner + "\n".join(glue) + "\n", stubs
 
 
 # ---------- driving the backend, as, and ld ----------
@@ -492,23 +613,6 @@ def run(cmd, **kw):
     if r.stderr:
         sys.stderr.write(r.stderr)
     return time.time() - t0
-
-
-def chunk_digest(sa_path, stamp):
-    # Content addressing, honestly scoped. The unit cache keeps
-    # names unit-scoped, so a chunk whose units didn't move really
-    # does come out byte-identical, and this catches it for the
-    # price of one hash of a file we just wrote.
-    return hashlib.sha256(open(sa_path, "rb").read()
-                          + stamp.encode()).hexdigest()
-
-
-def chunk_cached(sa_path, digest):
-    o_path = sa_path[:-3] + ".o"
-    stamp_path = sa_path[:-3] + ".stamp"
-    return (not os.environ.get("OCAML_SA_NO_CACHE")
-            and os.path.exists(o_path) and os.path.exists(stamp_path)
-            and open(stamp_path).read().strip() == digest)
 
 
 BATCH_LINE = re.compile(
@@ -593,20 +697,22 @@ def run_backend_batch(backend, paths, jobs, cache_dir):
 
 
 def finish_chunk(job):
-    chunk, sa_path, extern_names, digest = job
+    # The backend already ran, in one batch; this is the Python
+    # half -- the prelude strip, the guards, the glue -- plus as.
+    # The job is plain data so it can cross to a process worker.
+    name, runtime, func_names, sa_path, extern_names, digest = job
+    chunk = {"name": name, "runtime": runtime, "funcs": func_names}
     s_path = sa_path[:-3] + ".s"
     o_path = sa_path[:-3] + ".o"
     stamp_path = sa_path[:-3] + ".stamp"
     t0 = time.time()
     text = open(s_path).read()
     finished, stubs = finish_asm(chunk, text, extern_names)
-    chunk["finish_s"] = time.time() - t0
+    finish_s = time.time() - t0
     open(s_path, "w").write(finished)
-    chunk["stubs_removed"] = stubs
-    chunk["asm_lines"] = finished.count("\n")
     t_as = run(["as", "-o", o_path, s_path])
     open(stamp_path, "w").write(digest + "\n")
-    return chunk["name"], t_as, False
+    return name, t_as, False, finish_s, stubs, finished.count("\n")
 
 
 def main():
@@ -637,7 +743,11 @@ def main():
     # with a known answer. A comment-only edit lands here, because
     # the frontend's output does not move.
     st0 = os.stat(a.backend)
-    sa_digest = hashlib.sha256(open(a.sa, "rb").read()).hexdigest()
+    sa_bytes = open(a.sa, "rb").read()
+    # md5 rather than sha256, because the split index carries the
+    # digest DCE computed with OCaml's Digest and one hash of 150MB
+    # is enough. It is a cache key here, not a security claim.
+    sa_digest = hashlib.md5(sa_bytes).hexdigest()
     build_stamp = "%s %s %d %d %d %d" % (
         sa_digest, a.backend, st0.st_size, int(st0.st_mtime),
         a.budget_lines, a.budget_funcs)
@@ -662,47 +772,69 @@ def main():
                 "ocaml-sa: separate: .sa digest unchanged; %s is "
                 "already this build (%.2fs)\n" % (a.out, time.time() - t0))
         return
-    preamble, items = parse(open(a.sa).read())
+    loaded = load_index(a.sa, sa_bytes, sa_digest)
+    source = "index" if loaded else "text"
+    preamble, items = loaded or parse(sa_bytes)
     chunks, funcs, consts, externs, vt, refs, notes = partition(
         items, a.budget_lines, a.budget_funcs)
     st = os.stat(a.backend)
     stamp = "%s %d %d %s" % (a.backend, st.st_size, int(st.st_mtime),
                              os.path.basename(__file__))
-    manifest, work = [], []
+    manifest, work, results = [], [], {}
     for ch in chunks:
         text, foreign, cs = chunk_sa(ch, preamble, funcs, consts, externs,
                                      vt, refs)
         path = os.path.join(directory, ch["name"] + ".sa")
-        if not os.path.exists(path) or open(path).read() != text:
-            open(path, "w").write(text)
         ch.update(sa=path, foreign=foreign, consts=cs,
-                  sa_lines=text.count("\n"))
-        work.append((ch, path, list(externs), stamp))
+                  sa_lines=text.count(b"\n"))
+        # Content addressing, decided while the text is in hand. The
+        # old shape read every chunk file back to compare it, wrote
+        # the ones that moved, and then hashed the files again inside
+        # the workers -- three passes over 150MB to learn that 326 of
+        # 327 chunks were already built. A chunk whose digest matches
+        # its stamp keeps its object and its .sa is not touched.
+        digest = hashlib.sha256(text + stamp.encode()).hexdigest()
+        stamp_file = path[:-3] + ".stamp"
+        if (not os.environ.get("OCAML_SA_NO_CACHE")
+                and os.path.exists(path[:-3] + ".o")
+                and os.path.exists(stamp_file)
+                and open(stamp_file).read().strip() == digest):
+            results[ch["name"]] = (0.0, True, 0.0, [], None)
+            continue
+        open(path, "wb").write(text)
+        work.append((ch["sa_lines"],
+                     (ch["name"], ch["runtime"],
+                      [it.name for it in ch["funcs"]], path,
+                      list(externs), digest)))
     t_split = time.time() - t0
     # Longest first. Chunk order is unit order, and the biggest
     # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
     # so the old schedule saved its longest jobs for the tail. The
     # backend's fork pool takes its file list in order, so this
-    # sort is still the schedule.
-    work.sort(key=lambda w: -w[0]["sa_lines"])
-    stale, results = [], {}
-    for ch, path, extern_names, stamp in work:
-        digest = chunk_digest(path, stamp)
-        if chunk_cached(path, digest):
-            results[ch["name"]] = (0.0, True)
-        else:
-            stale.append((ch, path, extern_names, digest))
+    # sort is its schedule too. One batch invocation emits every
+    # stale chunk first, then processes rather than threads, because finish_asm is Python:
+    # under the GIL the assembly guard ran serially inside the
+    # parallel phase, which the cold readings showed as backend work
+    # that would not divide by the job count.
+    work.sort(key=lambda w: -w[0])
     backend_batch = run_backend_batch(
-        a.backend, [w[1] for w in stale], jobs,
+        a.backend, [w[1][3] for w in work], jobs,
         a.backend_cache_dir or os.path.join(directory, ".backend-cache"))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        results.update(dict((r[0], r[1:])
-                            for r in pool.map(finish_chunk, stale)))
+    if work:
+        if jobs > 1 and len(work) > 1:
+            with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=jobs) as pool:
+                done = pool.map(finish_chunk, [w[1] for w in work])
+                results.update((r[0], r[1:]) for r in done)
+        else:
+            for _, job in work:
+                r = finish_chunk(job)
+                results[r[0]] = r[1:]
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     t_ld = run(["ld", "-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
     for ch in chunks:
-        ta, cached = results[ch["name"]]
+        ta, cached, finish_s, stubs, asm_lines = results[ch["name"]]
         manifest.append({
             "name": ch["name"], "unit": ch["unit"], "runtime": ch["runtime"],
             "functions": len(ch["funcs"]),
@@ -711,17 +843,17 @@ def main():
                       and not re.match(r"ocaml_init_segment_\d+$", it.name)],
             "segments": [it.name for it in ch["funcs"]
                          if re.match(r"ocaml_init_segment_\d+$", it.name)],
-            "sa_lines": ch["sa_lines"], "asm_lines": ch.get("asm_lines"),
+            "sa_lines": ch["sa_lines"], "asm_lines": asm_lines,
             "consts": len(ch["consts"]), "foreign": ch["foreign"],
             # No per-chunk backend time any more: one batch
             # invocation doesn't attribute its pool's wall to
             # files, and inventing a share would be worse than
             # saying so. The batch totals live at the top level.
             "backend_s": None, "as_s": round(ta, 3),
-            "finish_s": round(ch.get("finish_s", 0.0), 3),
-            "cached": cached, "stubs_removed": ch.get("stubs_removed", []),
+            "finish_s": round(finish_s, 3),
+            "cached": cached, "stubs_removed": stubs,
         })
-    doc = {"source": os.path.basename(a.sa),
+    doc = {"source": os.path.basename(a.sa), "items_from": source,
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
            "jobs": jobs, "notes": notes, "chunks": manifest,
            "split_s": round(t_split, 3), "ld_s": round(t_ld, 3),
@@ -739,7 +871,8 @@ def main():
             "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
             "backend batch %.2fs wall / %.2fs of work (%d files, "
             "%d cache hits, %d misses), finish %.2fs, as %.2fs, "
-            "ld %.2fs, wall %.2fs on %d jobs, %d chunks cached\n"
+            "ld %.2fs, wall %.2fs on %d jobs, %d chunks cached, "
+            "items from %s\n"
             % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
                sum(m["functions"] for m in manifest), biggest["name"],
                biggest["sa_lines"], biggest["functions"], t_split,
@@ -748,7 +881,7 @@ def main():
                backend_batch["misses"],
                sum(m["finish_s"] for m in manifest),
                sum(m["as_s"] for m in manifest), t_ld, doc["total_s"], jobs,
-               sum(1 for m in manifest if m["cached"])))
+               sum(1 for m in manifest if m["cached"]), source))
 
 
 if __name__ == "__main__":

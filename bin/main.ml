@@ -16117,9 +16117,10 @@ let assign_slots ?layout_file fragments =
 (* Replace every symbolic slot reference with its byte offset. One
    scan over the linked text; the references are the only control
    characters in it, by construction of the escaper. *)
-let resolve_slots regions text =
+let slot_resolver regions =
   let bases = Hashtbl.create 64 in
   List.iter (fun (k, (b, _)) -> Hashtbl.add bases k b) regions;
+  fun text ->
   let n = String.length text in
   if not (String.contains text '\x01') then text
   else begin
@@ -16157,6 +16158,8 @@ let resolve_slots regions text =
     done;
     Buffer.contents b
   end
+
+let resolve_slots regions text = slot_resolver regions text
 
 (* The link: main, the runtime with a buffer big enough for every
    region, the fragments' sections in unit order, and the slot
@@ -16384,11 +16387,8 @@ let link ~source_name ?layout_file fragments =
            end
          in
          go 0; Buffer.contents b);
-  let all = fragments @ [ main_fr ] in
-  List.iter (fun fr -> Buffer.add_string out fr.uf_vtables) all;
-  List.iter (fun fr -> Buffer.add_string out fr.uf_consts) all;
-  List.iter (fun fr -> Buffer.add_string out fr.uf_bodies) all;
-  List.iter (fun fr -> Buffer.add_string out fr.uf_init_text) all;
+  let runtime_text = Buffer.contents out in
+  let out = Buffer.create 8192 in
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
@@ -16405,7 +16405,21 @@ let link ~source_name ?layout_file fragments =
   Printf.bprintf out "%d" (max 1 (List.length f.shadow_slots));
   Buffer.add_substring out body (i + String.length needle)
     (String.length body - i - String.length needle);
-  resolve_slots regions (Buffer.contents out)
+  (* The sections stay apart, with the slot references still symbolic.
+     Concatenating them here was a 170MB string the elimination then
+     split back into lines, and numbering the slots first meant a
+     summary of any section died whenever a region moved. The caller
+     that really wants one file (--no-dce) joins them itself; the
+     order below is the order the joined file always had, and DCE
+     checks the boundaries rather than trusting them. *)
+  let all = fragments @ [ main_fr ] in
+  ( runtime_text
+    :: (List.map (fun fr -> fr.uf_vtables) all
+        @ List.map (fun fr -> fr.uf_consts) all
+        @ List.map (fun fr -> fr.uf_bodies) all
+        @ List.map (fun fr -> fr.uf_init_text) all
+        @ [ Buffer.contents out ]),
+    regions )
 
 let capitalize base =
   if base = "" then base
@@ -20108,7 +20122,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.21 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.22 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -20882,7 +20896,7 @@ let () =
         "ocaml-sa: timing: units: %s, %d cache hits, %d compiled, %d \
          jobs\n"
         !bundle_stats !stats_hits !stats_compiled jobs;
-    let sa =
+    let texts, regions =
       time_it "link" (fun () ->
           install_unit_modules
             (List.map (fun fr -> (fr.uf_name, fr.uf_table)) fragments);
@@ -20892,18 +20906,47 @@ let () =
               (Option.map (fun d -> Filename.concat d "slot-layout") cache_dir)
             fragments)
     in
-    let sa =
-      if not !dce then sa
+    (* Elimination summaries live beside the unit cache, because they
+       have the same lifetime: a build directory that remembers its
+       units should remember what their text means. OCAML_SA_NO_CACHE
+       already took the directory away; OCAML_SA_NO_DCE_CACHE is for
+       the test that proves the cached output is the uncached one. *)
+    let dce_cache =
+      match cache_dir with
+      | Some d when not (env_on "OCAML_SA_NO_DCE_CACHE") ->
+          let d = Filename.concat d "dce" in
+          (try Unix.mkdir d 0o755 with Unix.Unix_error _ -> ());
+          if Sys.is_directory d then Some d else None
+      | _ -> None
+    in
+    let sa, split_index =
+      if not !dce then
+        (resolve_slots regions (String.concat "" texts), None)
       else
-        let sa, st = time_it "dce" (fun () -> Dce.eliminate sa) in
+        let sa, st, index =
+          time_it "dce" (fun () ->
+              Dce.eliminate_texts ?cache_dir:dce_cache ~jobs
+                ~resolve:(slot_resolver regions) texts)
+        in
         List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
         if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
-        sa
+        (sa, index)
     in
     time_it "write-sa" (fun () ->
         let oc = open_out_bin output in
         output_string oc sa;
-        close_out oc);
+        close_out oc;
+        (* The split index travels with the .sa it describes, and a
+           build that cannot spell one removes the last build's
+           rather than leaving the splitter a stale map. The splitter
+           checks the digest either way. *)
+        let idx = output ^ ".idx" in
+        match split_index with
+        | Some index ->
+            let oc = open_out_bin idx in
+            output_string oc index;
+            close_out oc
+        | None -> (try Sys.remove idx with _ -> ()));
     timing_report ()
   with
   | Unsupported (loc, msg) ->

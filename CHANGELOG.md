@@ -4,6 +4,33 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.22 — 增量 DCE：摘要缓存和拆分索引
+
+- 单元缓存落地后，增量构建基本就是 DCE，剖面说它大头不在可达性，
+  在反复解析和分类没动过的文本。缓存因此只记 fragment 对自己文本
+  能知道的事——item 在哪、每条指令是什么、提到哪些名字、碰哪个
+  符号槽位、会撞哪些守卫——可达性每次构建都从 main 重算，因为
+  活不活属于链接后的程序，缓存它就会链出一个没人编译过的程序。
+  carry 上下文进键，miss 进 worker，worklist 跑整数。独立线
+  perf/dce-incremental（63aa47e）交回后单独成节合并，冲突只在
+  拆分器驱动段：批量调用在前，进程 worker 的 finish 在后。
+- DCE 同时写一份保留 item 的索引，拆分器从 .sa 字节里切块文本，
+  不再重词法几百万行。索引是 item 形状不是块形状，给 bear 的
+  批量缓存和直出 .o 留了自己分组的余地；索引过期就响亮退回文本。
+  汇编守卫改 regex 扫描加进程 worker，还是那个 GIL 的理由。
+- 读数（ococ 0.1.24 ff080bf，四 job，load 这轮约 1.7-4.3，CPU
+  为准，只编译加 --version/--help）：冷编 141.9s 墙钟 / 183.4s
+  CPU，DCE 本身 16.3 降到 3.8s CPU，split 6.9 降到 2.4s；热
+  1.9s；main 真改 16.1/8.0（v0.1.21 是 34.5/28.1）；json 变长
+  改函数体 16.9/8.4（旧 30.4/28.1，两节前是 90.8/68.0）。冷、
+  main、json 三段 .sa 归一路径后和前两轮逐字节相同，摘要缓存没
+  改一个字节。剩余大头：冷编 as 约 80s 工作量（直出 .o U2 的
+  靶子），增量里前端哈希链接约 11s 墙钟和 ld 2-3s。细节在
+  docs/DCE-INCREMENTAL.md。
+- 门禁：全量 215 过 0 败（19m03s），新语料 dce-cache 18 例在内，
+  compile-perf 35、seplink 26、unit-cache 12 同绿，sweep
+  1344/1344。
+
 ## 0.1.21 — cmi 不记位置了，后端一发批量
 
 - json.ml 的字符串加一个逗号，191 个下游 .cmi 全部重编、ocamlc

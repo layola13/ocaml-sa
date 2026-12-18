@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Incremental DCE and the split index, tested for the ways they can lie.
+
+A summary cache for dead-code elimination has one failure mode that
+matters: remembering an answer that belonged to another program.
+Liveness is a property of the linked program, so the cases here move
+the program around a unit nobody touched. Dropping the last reference
+to a library function has to kill its whole subtree even though the
+library's summary is a cache hit, and putting the reference back has
+to revive it. Growing a unit past its slot region moves the region,
+and summaries written before the move must still print the right
+offsets, because they kept the slots symbolic. Every build is also
+compared byte for byte against the same build directory with the
+summary cache turned off, which is the comparison that cannot be
+argued with: same units, same slot layout, same program, so any
+difference is the cache.
+
+The split index gets the same treatment. The splitter's chunks from
+the index must be the chunks it cuts from the text, byte for byte,
+and an index that no longer describes its .sa must be refused in
+favour of the text rather than trusted.
+
+Speed is not asserted here; docs/DCE-INCREMENTAL.md carries the
+readings and a shared machine makes thresholds flaky.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = os.path.join(HERE, "test", "_work_dce_cache")
+passed, failed = 0, []
+
+
+def check(name, ok, detail=""):
+    global passed
+    if ok:
+        passed += 1
+        print("ok   %s %s" % (name, detail))
+    else:
+        failed.append(name)
+        print("FAIL %s %s" % (name, detail))
+
+
+def run(cmd, env=None):
+    e = dict(os.environ)
+    e.update(env or {})
+    return subprocess.run(cmd, capture_output=True, text=True, env=e)
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+LIB = """\
+let zzz_helper x = x * 3 + 1
+let zzz_f x = zzz_helper x + 1
+let zzz_data = [| %s |]
+let zzz_use () = zzz_data.(3)
+let x = 40
+""" % "; ".join('"entry-%d-%s"' % (i, "x" * 20) for i in range(120))
+
+
+def main():
+    shutil.rmtree(WORK, ignore_errors=True)
+    proj = os.path.join(WORK, "proj")
+    os.makedirs(proj)
+    write(os.path.join(proj, "lib.ml"), LIB)
+    write(os.path.join(proj, "side.ml"), 'let s = "side"\n')
+    out = os.path.join(WORK, "prog")
+
+    def build(extra=None):
+        # The whole-program frontend cache would happily serve a
+        # restored program without running elimination at all, which
+        # is exactly what this file needs to watch. The unit and
+        # summary caches stay.
+        shutil.rmtree(os.path.join(proj, "_ocaml_sa_build",
+                                   ".frontend-cache"), ignore_errors=True)
+        env = {"OCAML_SA_DCE_STATS": "1", "OCAML_SA_SEPARATE_STATS": "1"}
+        env.update(extra or {})
+        return run([os.path.join(HERE, "compile.sh"), "--separate",
+                    "--project", proj, "-o", out], env)
+
+    def same_without_summary_cache(name):
+        cached = open(out + ".sa", "rb").read()
+        r = build({"OCAML_SA_NO_DCE_CACHE": "1", "OCAML_SA_JOBS": "1"})
+        check(name + ": cached .sa == uncached serial .sa",
+              r.returncode == 0 and open(out + ".sa", "rb").read() == cached,
+              r.stderr[-300:] if r.returncode else "")
+
+    write(os.path.join(proj, "main.ml"),
+          'let () =\n'
+          '  print_int (Lib.zzz_f Lib.x); print_string " ";\n'
+          '  print_string (Lib.zzz_use ()); print_string " ";\n'
+          '  print_string Side.s; print_newline ()\n')
+    r = build()
+    check("cold build", r.returncode == 0, r.stderr[-300:] if r.returncode else "")
+    check("cold output",
+          run([out]).stdout.startswith("122 entry-3-")
+          and run([out]).stdout.endswith(" side\n"), repr(run([out]).stdout))
+    check("cold keeps the library", b"zzz_helper" in open(out + ".sa", "rb").read())
+    check("split index written and used",
+          os.path.exists(out + ".sa.idx") and "items from index" in r.stderr,
+          r.stderr.strip().splitlines()[-1] if r.stderr else "")
+    same_without_summary_cache("cold")
+
+    # Drop every reference to Lib. Lib's own text has not moved, so its
+    # summaries hit, and that is the point: the kept set has to shrink
+    # in a unit nobody edited.
+    write(os.path.join(proj, "main.ml"),
+          'let () = print_string Side.s; print_newline ()\n')
+    r = build()
+    sa = open(out + ".sa", "rb").read()
+    check("dropped reference build", r.returncode == 0,
+          r.stderr[-300:] if r.returncode else "")
+    check("dropped reference kills the subtree",
+          b"zzz_helper" not in sa and b"zzz_data" not in sa
+          and b"entry-3-" not in sa)
+    check("dropped reference output", run([out]).stdout == "side\n")
+    check("summaries really hit", " hit / " in r.stderr
+          and not r.stderr.count("summaries 0 hit"), r.stderr[-400:])
+    same_without_summary_cache("dropped")
+
+    # And back again. A cache that remembered the dead answer would
+    # link a program missing the functions main now calls.
+    write(os.path.join(proj, "main.ml"),
+          'let () =\n'
+          '  print_int (Lib.zzz_f (Lib.x + 1)); print_string " ";\n'
+          '  print_string (Lib.zzz_use ()); print_newline ()\n')
+    r = build()
+    check("restored reference revives it",
+          r.returncode == 0 and b"zzz_helper" in open(out + ".sa", "rb").read()
+          and run([out]).stdout.startswith("125 entry-3-"),
+          repr(run([out]).stdout))
+    same_without_summary_cache("restored")
+
+    # Grow Lib far past its slot slack, so its region moves to the end
+    # of the buffer. Every summary that names a Lib slot was written
+    # before the move; symbolic slots are why they still print right.
+    write(os.path.join(proj, "lib.ml"), LIB + "".join(
+        "let grown_%d = %d\n" % (i, i * 11) for i in range(80)))
+    write(os.path.join(proj, "main.ml"),
+          'let () =\n'
+          '  print_int (Lib.zzz_f Lib.x + Lib.grown_79); print_string " ";\n'
+          '  print_string (Lib.zzz_use ()); print_newline ()\n')
+    r = build()
+    check("growth build", r.returncode == 0
+          and run([out]).stdout.startswith("991 entry-3-"),
+          repr(run([out]).stdout))
+    same_without_summary_cache("growth")
+
+    # A single file with many top-level values, so its init splits
+    # into dozens of chunks chained through carry blocks and data hides
+    # behind outlined helpers. The fragment path and the whole-file
+    # path over a --no-dce file have to agree byte for byte; the
+    # second one is the old pass's exact input.
+    many = os.path.join(WORK, "many.ml")
+    write(many, "".join(
+        'let v%d = [%s]\n' % (i, "; ".join(
+            '"w%d-%d"' % (i, j) for j in range(12))) for i in range(160))
+        + 'let () = print_string (List.nth v7 3); print_string " ";\n'
+          '  print_string (List.nth v150 1); print_newline ()\n')
+    exe = os.path.join(HERE, "_build", "default", "bin", "main.exe")
+    env = {}
+    r1 = run([exe, many, "-o", os.path.join(WORK, "many.sa")], env)
+    r2 = run([exe, "--no-dce", many, "-o", os.path.join(WORK, "many.full.sa")], env)
+    r3 = run([exe, "--dce-only", os.path.join(WORK, "many.full.sa"),
+              "-o", os.path.join(WORK, "many.whole.sa")], env)
+    check("carry chains: fragments == whole file",
+          r1.returncode == r2.returncode == r3.returncode == 0
+          and open(os.path.join(WORK, "many.sa"), "rb").read()
+          == open(os.path.join(WORK, "many.whole.sa"), "rb").read(),
+          (r1.stderr + r3.stderr)[-300:])
+
+    # The splitter, both ways over the same .sa.
+    backend = os.environ.get(
+        "OCAML_SCI",
+        os.path.join(HERE, "..", "ocaml-sci-f8a", "_build", "default",
+                     "bin", "main.exe"))
+    split = os.path.join(HERE, "scripts", "split_units.py")
+    # Direct splitter calls bypass compile.sh, which is where the
+    # srem-by-a-power-of-two workaround normally lives.
+    os.environ.setdefault("SA_NO_CONSTPROP", "1")
+
+    def do_split(label, sa, extra=None):
+        d = os.path.join(WORK, label + ".units")
+        r = run(["python3", split, sa, "--backend", backend,
+                 "--out", os.path.join(WORK, label), "--dir", d,
+                 "--stats"], extra)
+        return r, d
+
+    r_idx, d_idx = do_split("byindex", out + ".sa")
+    r_txt, d_txt = do_split("bytext", out + ".sa",
+                            {"OCAML_SA_NO_SPLIT_INDEX": "1"})
+    names_idx = sorted(f for f in os.listdir(d_idx) if f.endswith(".sa"))
+    names_txt = sorted(f for f in os.listdir(d_txt) if f.endswith(".sa"))
+    check("index chunks == text chunks",
+          r_idx.returncode == r_txt.returncode == 0
+          and names_idx == names_txt
+          and all(open(os.path.join(d_idx, n), "rb").read()
+                  == open(os.path.join(d_txt, n), "rb").read()
+                  for n in names_idx),
+          "%d chunks" % len(names_idx))
+    check("index binary runs",
+          run([os.path.join(WORK, "byindex")]).stdout.startswith("991 "))
+
+    # An index that no longer describes its .sa is refused, and the
+    # text path still builds the program.
+    stale = os.path.join(WORK, "stale.sa")
+    shutil.copyfile(out + ".sa", stale)
+    shutil.copyfile(out + ".sa.idx", stale + ".idx")
+    with open(stale, "ab") as f:
+        f.write(b"// touched after the index was written\n")
+    r, d = do_split("stale", stale)
+    man = json.load(open(os.path.join(d, "manifest.json")))
+    check("stale index refused for the text",
+          r.returncode == 0 and "does not describe" in r.stderr
+          and man.get("items_from") == "text"
+          and run([os.path.join(WORK, "stale")]).stdout.startswith("991 "),
+          r.stderr[-300:])
+
+    print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

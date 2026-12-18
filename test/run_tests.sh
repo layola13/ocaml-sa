@@ -327,6 +327,17 @@ else
   echo "FAIL unit-cache"; sed 's/^/  /' "$WORK/unit_cache.log"
   fail=$((fail+1)); failed="$failed unit-cache"
 fi
+# Incremental DCE and the split index: dropping and restoring the
+# last reference to a library moves the kept set in a unit whose
+# summary hit, growth past a slot region prints the right offsets,
+# every cached .sa matches the uncached one byte for byte, and the
+# splitter's index chunks match its text chunks.
+if python3 "$HERE/test/dce_cache.py" > "$WORK/dce_cache.log" 2>&1; then
+  echo "ok   dce-cache: $(tail -n 1 "$WORK/dce_cache.log")"; pass=$((pass+1))
+else
+  echo "FAIL dce-cache"; sed 's/^/  /' "$WORK/dce_cache.log"
+  fail=$((fail+1)); failed="$failed dce-cache"
+fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
 # and raw input on a real pty, and the two honest gaps (no recorded

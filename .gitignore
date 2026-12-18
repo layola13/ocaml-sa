@@ -11,3 +11,4 @@ __pycache__/
 *.cmo
 test/_work_unit_cache/
 test/_work_compile_perf/
+test/_work_dce_cache/

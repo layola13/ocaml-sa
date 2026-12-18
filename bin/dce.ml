@@ -85,15 +85,9 @@
  * worklist over monotone facts, not rounds to a fixpoint: each
  * function activates once, each instruction is kept once, each
  * register becomes needed once, and each edge is followed when its
- * source first becomes true. A function nobody reaches is never even
- * classified -- its lines sit in the parse and cost nothing more --
- * which is the common case for a large program linking a large
- * library. Rounds would have re-scanned every live function once per
- * link in the longest dependency chain, and that is the quadratic
- * this design exists to avoid. What remains linear-but-large is
- * memory: the input arrives as one string and the parse holds its
- * lines. The fragment interface below is where that gets fixed, and
- * RESULT records what per-unit compilation still needs.
+ * source first becomes true. Rounds would have re-scanned every live
+ * function once per link in the longest dependency chain, and that
+ * is the quadratic this design exists to avoid.
  *
  * Two assumptions carry the slot argument, and both are guarded at
  * run time rather than trusted. The shared buffer must only be read
@@ -103,14 +97,59 @@
  * buffer, a Marshal code table scanning globals, anything this pass
  * has not audited -- every slot counts as live, the pass says so on
  * stderr, and the program still gets its unreachable functions
- * removed. Conservative and loud beats clever and silent. *)
+ * removed. Conservative and loud beats clever and silent.
+ *
+ * ---------- what the cache may remember, and what it may not ----
+ *
+ * Once the unit cache landed, this pass was the incremental build:
+ * about 17s of CPU over 5.8M lines to answer a one-line edit, and
+ * profiling put nearly all of it in parsing and classifying text
+ * that had not moved, not in the reachability itself. Liveness is a
+ * property of the linked program, though. An edit that drops the
+ * last reference to a library function makes a whole subtree dead
+ * in units nobody touched, and an edit that adds a reference makes
+ * dead code live again, so a cache that stored what was kept would
+ * link a program nobody compiled. That is the whole invalidation
+ * argument, and it cuts the pass in a specific place:
+ *
+ * - A fragment summary may remember only facts about its own text.
+ *   Where its items and lines sit, what each instruction is, which
+ *   registers it reads, which names it mentions, which slot or carry
+ *   field it touches, and which guards its own lines would trip.
+ *   The summary is keyed by the text itself (and this binary), so
+ *   an edited unit simply has a different summary and its
+ *   neighbours' summaries still describe their own text exactly.
+ * - Anything that depends on the rest of the program stays out of
+ *   the summary and is decided again on every build. Reachability
+ *   is recomputed from main over the summaries. A [&name] is stored
+ *   raw and only becomes a const reference if this program defines
+ *   that const. Whether an outlined helper in another fragment is
+ *   pure is stored as a named question, not an answer. Slot numbers
+ *   stay symbolic ([key:index]) until the output is printed, so a
+ *   region that moves does not invalidate a single summary. The one
+ *   piece of outside context classification really needs -- which
+ *   init chunk carries into which, which main's calls decide -- is
+ *   spelled out in the cache key, so a program that chains its
+ *   chunks differently gets different summaries rather than wrong
+ *   ones.
+ *
+ * The worklist that remains runs over integers: registers are
+ * numbers inside a function, functions and slots are numbers
+ * inside the program, and the stack is an array rather than a list
+ * of variants. Printing copies contiguous kept runs straight out
+ * of the fragment text, because most lines survive and a line at a
+ * time was measurable. Summaries that miss the cache are computed
+ * in forked workers, which is what makes the cold build cheaper
+ * too; a function nobody reaches is classified now, where the old
+ * pass could skip it, and parallelism plus the cache is the trade
+ * that pays for that. docs/DCE-INCREMENTAL.md carries the readings
+ * and the split index this pass hands the splitter, so Python does
+ * not have to re-lex five million lines to learn what this pass
+ * already knows. *)
 
 (* ---------- small string helpers (no Str; the binary does not
    link it, and these shapes are regular enough not to want it) ---- *)
 
-(* The compile-perf pass found this allocating a substring on every
-   call, and classification calls it several times per line over
-   millions of lines. The stdlib version compares in place. *)
 let starts_with s p = String.starts_with ~prefix:p s
 
 let trim s =
@@ -137,57 +176,171 @@ let ident_at s i =
 let tokens s =
   let n = String.length s and acc = ref [] and i = ref 0 in
   while !i < n do
-    match ident_at s !i with
-    | Some (t, j) -> acc := t :: !acc; i := j
-    | None -> incr i
+    if s.[!i] = '\x01' then begin
+      (* A symbolic slot reference, \x01key:index\x02. The key is a
+         unit name, not a register, and resolved text spelled digits
+         here, so the tokeniser steps over the whole span. *)
+      while !i < n && s.[!i] <> '\x02' do incr i done;
+      if !i < n then incr i
+    end
+    else
+      match ident_at s !i with
+      | Some (t, j) -> acc := t :: !acc; i := j
+      | None -> incr i
   done;
   List.rev !acc
 
 (* References spelled @name (functions and externs) and &name
    (consts, but also address-of-local in the hand-written runtime,
-   which is why the caller filters &name against the const table). *)
+   which is why the caller filters &name against the const table).
+   An @name that a [call] introduces is marked, because the splitter
+   needs direct calls and this scan is where the line is already in
+   hand; its rule was the regex \bcall @ident, and the boundary
+   check below is that rule spelled out. Kinds: 0 = @, 1 = call @,
+   2 = &. *)
 let refs_in s =
-  let n = String.length s and at = ref [] and amp = ref [] in
+  let n = String.length s and acc = ref [] in
   for i = 0 to n - 1 do
     if s.[i] = '@' || s.[i] = '&' then
       match ident_at s (i + 1) with
-      | Some (t, _) -> if s.[i] = '@' then at := t :: !at else amp := t :: !amp
+      | Some (t, _) ->
+          let kind =
+            if s.[i] = '&' then 2
+            else if
+              i >= 5
+              && s.[i - 5] = 'c' && s.[i - 4] = 'a' && s.[i - 3] = 'l'
+              && s.[i - 2] = 'l' && s.[i - 1] = ' '
+              && (i = 5 || not (is_ident s.[i - 6]))
+            then 1
+            else 0
+          in
+          acc := (kind, t) :: !acc
       | None -> ()
   done;
-  (!at, !amp)
+  List.rev !acc
 
 let int_of_digits s =
   (* Offsets and small constants only; a number that does not fit an
      OCaml int is a hash constant or a closinfo, never an offset. *)
-  match int_of_string_opt s with Some n -> Some n | None -> None
+  int_of_string_opt s
 
-(* ---------- the parse: items in order, trivia attached ---------- *)
+(* Phase timing inside the pass, OCAML_SA_DCE_TIMING=1. The driver's
+   own timing says DCE as a lump; this says which part of it a build
+   actually paid for, which is the difference between a cache that
+   works and one that only looks like it does. *)
+let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
+let dce_t0 = ref 0.
+let dce_mark label =
+  if dce_timing then begin
+    let t = Sys.time () in
+    Printf.eprintf "ocaml-sa: dce-phase: %-14s %8.3fs cpu\n" label
+      (t -. !dce_t0);
+    dce_t0 := t
+  end
+
+(* ---------- the summary: one fragment's own facts ---------- *)
 
 type kind = Extern | Const | Func | Unknown
 
-type item = {
-  kind : kind;
-  name : string;
-  trivia : string list; (* comments and blanks that preceded it *)
-  head : string;
-  body : string list;
+(* An offset in a load or a store. Generated code reaches a global
+   slot through a symbolic reference the link has not numbered yet,
+   a saved .sa spells the number, and everything else is a number
+   too. Keeping the symbolic spelling is what lets a summary outlive
+   a slot region moving. *)
+type offset = Num of int | Slot of string (* "key:index" *)
+
+(* Instruction classes, as tags in a bytes so a summary stays small
+   on disk and the worklist stays in integers.
+     0 trivia       1 root          2 pure definition (arg: register)
+     3 shadow mirror (arg: register) 4 slot store (arg: fragment slot)
+     5 carry store (arg: field offset) 6 fresh-block store (arg: register)
+     7 outlined apply (arg: index into c_pa; pure exactly when the
+       named helper is, which only the linked program can say) *)
+let cls_trivia = 0 and cls_root = 1 and cls_pure = 2 and cls_shadow = 3
+and cls_slot_store = 4 and cls_carry_store = 5 and cls_fresh = 6
+and cls_apply = 7
+
+type classification = {
+  c_cls : bytes;
+  c_arg : int array;
+  c_op_start : int array; (* body lines + 1 *)
+  c_operands : int array; (* register numbers, flat *)
+  c_load : int array;
+    (* Per line: 0, or a fragment slot + 1, or -(carry index + 1).
+       A load reads the shared buffer or the carry block, never
+       both, because the two are different parameters. *)
+  c_carry_loads : int array;
+  c_pa : (int * string) array; (* register, outlined helper *)
+  c_nregs : int;
+  c_by_reg_start : int array;
+  c_by_reg : int array;
+    (* Edges out of a register: the pure definitions, mirrors and
+       fresh-block stores that wake up when it becomes needed. An
+       outlined apply sits here too; if its helper turns out not to
+       be pure the line is a root as well, and the kept check absorbs
+       the duplicate. *)
+  c_slot_guard : string option;
+  c_carry_guards : (string * string) list;
+    (* Guards this function's own lines would trip, recorded rather
+       than tripped. The old pass classified a function when the
+       program reached it, so a dead function's guard never fired;
+       applying these on activation, and on a purity probe, keeps
+       exactly that meaning now that classification runs early. *)
+  c_pure_base : bool;
+  c_pure_deps : string list;
+    (* For an outlined helper: whether its own lines pass the purity
+       criteria, and the helpers its applies name. Purity itself is
+       a question about the program, so it is not stored. *)
 }
 
-(* A fragment is one stretch of SA that was generated together: the
-   whole program today, one compilation unit plus its share of the
-   runtime once per-unit compilation exists. It is plain data on
-   purpose -- strings and lists, nothing with a closure or a table in
-   it -- so a build cache can Marshal it to disk and hand it back
-   later. The analysis state is rebuilt from fragments every time,
-   because liveness is a property of the linked program, not of a
-   unit. Names inside a fragment must be unique across the program;
-   today the compiler's global counters guarantee that, and making
-   them unit-scoped is part of the per-unit work, recorded in
-   RESULT rather than assumed here. *)
-type fragment = {
-  fr_preamble : string list;
-  fr_items : item list;
-  fr_tail : string list;
+type func_parse = {
+  fp_params : string list;
+  fp_bounce : string option;
+  fp_ref_start : int array; (* body lines + 1 *)
+  fp_refs : string array;
+  fp_ref_kind : bytes;
+  fp_init_calls : (int * string * string * string) list;
+    (* In main and its segments only: line, result, callee, carry. *)
+  fp_return_reg : string option;
+  fp_globals_line : int;
+    (* First body line mentioning where the globals start, for the
+       runtime guard, or -1. *)
+}
+
+type item = {
+  i_kind : kind;
+  i_name : string;
+  i_trivia : int; (* first trivia line *)
+  i_head : int;
+  i_end : int; (* one past the last body line *)
+  i_head_refs : (int * string) list;
+  i_body_refs : (int * string) list; (* unknown items only *)
+  i_vtable : string option; (* consts: the splitter's regex, answered *)
+  i_func : func_parse option;
+}
+
+(* Lines are offsets into the fragment text, which the caller keeps.
+   Items, trivia, the preamble and the tail are contiguous ranges of
+   lines, because the parse partitions the text; that is what lets
+   the printer copy runs instead of lines, and what keeps a summary
+   from carrying a second copy of the program. *)
+type parsed = {
+  p_off : int array;
+  p_ends_nl : bool;
+  p_slot_ref : bytes; (* per line: contains a symbolic slot reference *)
+  p_preamble : int * int;
+  p_items : item array;
+  p_tail : int * int;
+  p_lead_body : bool;
+    (* Lines before the first item that are neither trivia nor an
+       item. In a whole file they join the preamble; in a later
+       fragment they would have been the previous item's body, so
+       the caller falls back to one fragment rather than guess. *)
+}
+
+type classified = {
+  cl_slots : string array; (* "key:index", or "#<byte offset>" *)
+  cl_funcs : classification option array; (* per item *)
 }
 
 let item_head line =
@@ -209,59 +362,38 @@ let item_head line =
     | None -> Some (Unknown, line)
   else None
 
-let parse sa =
-  let preamble = ref None and items = ref [] and pending = ref [] in
-  let cur = ref None in
-  let flush_cur () =
-    match !cur with
-    | Some (kind, name, trivia, head, body) ->
-        items :=
-          { kind; name; trivia; head; body = List.rev body } :: !items;
-        cur := None
-    | None -> ()
-  in
-  List.iter
-    (fun line ->
-      let t = trim line in
-      if t = "" || starts_with line "//" then pending := line :: !pending
-      else
-        match item_head line with
-        | Some (kind, name) ->
-            flush_cur ();
-            let trivia = List.rev !pending in
-            pending := [];
-            (* The comments before the very first item are the file
-               header, not that item's documentation, and they stay
-               even when the item under them does not. *)
-            let trivia =
-              match !preamble with
-              | None -> preamble := Some trivia; []
-              | Some _ -> trivia
-            in
-            cur := Some (kind, name, trivia, line, [])
-        | None -> (
-            match !cur with
-            | Some (kind, name, trivia, head, body) ->
-                (* Trivia between body lines belongs to the body;
-                   only trivia that turns out to precede an item
-                   travels with that item. *)
-                let body = List.fold_left (fun b l -> l :: b) body !pending in
-                pending := [];
-                cur := Some (kind, name, trivia, head, line :: body)
-            | None ->
-                (* A line before any item that is not a comment: the
-                   compiler does not emit one, so keep it verbatim
-                   in the preamble rather than dropping it. *)
-                let pre = Option.value !preamble ~default:[] in
-                preamble := Some (pre @ List.rev !pending @ [ line ]);
-                pending := []))
-    (String.split_on_char '\n' sa);
-  flush_cur ();
-  { fr_preamble = Option.value !preamble ~default:[];
-    fr_items = List.rev !items;
-    fr_tail = List.rev !pending }
+let params_of head =
+  match (String.index_opt head '(', String.index_opt head ')') with
+  | Some i, Some j when j > i + 1 ->
+      String.sub head (i + 1) (j - i - 1)
+      |> String.split_on_char ','
+      |> List.filter_map (fun p ->
+             let p = trim p in
+             let p =
+               if starts_with p "&" then String.sub p 1 (String.length p - 1)
+               else p
+             in
+             Option.map fst (ident_at p 0))
+  | _ -> []
 
-(* ---------- what an instruction is ---------- *)
+(* "r = rhs", when the line has that shape. *)
+let definition line =
+  let s = trim line in
+  match ident_at s 0 with
+  | Some (r, j)
+    when j + 3 <= String.length s && s.[j] = ' ' && s.[j + 1] = '='
+         && s.[j + 2] = ' ' ->
+      Some (r, String.sub s (j + 3) (String.length s - j - 3))
+  | _ -> None
+
+let call_target rhs =
+  let s = if starts_with rhs "call @" then Some rhs else None in
+  Option.bind s (fun s -> Option.map fst (ident_at s 6))
+
+let generated_name n =
+  n = "main" || starts_with n "ocaml_fn_" || starts_with n "ocaml_init_"
+
+let is_segment name = starts_with name "ocaml_init_segment_"
 
 (* Word 2072 of the shared buffer, in bytes: globals_base_off in
    main.ml. The buffer's own layout (bounce, exception channel,
@@ -269,14 +401,285 @@ let parse sa =
    argument area) lives below it and is always a root. *)
 let globals_base = 8 * 2072
 
-type iclass =
-  | Trivia
-  | Root
-  | Pure of string (* defines this register, no other effect *)
-  | Shadow of string (* mirror store rooting this register *)
-  | Slot_store of int
-  | Carry_store of int
-  | Fresh_store of string (* into a block this function allocated *)
+(* Where a line sits in its fragment, and the line itself. *)
+let line_range text p i =
+  let start = p.p_off.(i) in
+  let stop =
+    if i + 1 < Array.length p.p_off then p.p_off.(i + 1) - 1
+    else if p.p_ends_nl then String.length text - 1
+    else String.length text
+  in
+  (start, stop)
+
+let line_string text p i =
+  let a, b = line_range text p i in
+  String.sub text a (b - a)
+
+(* The splitter asks a const head for its vtable target with a regex
+   search, string literals included, so the summary answers that
+   same question rather than a tidier one: the first
+   [vtable { call = @name }] anywhere in the line. *)
+let vtable_target head =
+  let needle = "vtable { call = @" in
+  let n = String.length head and m = String.length needle in
+  let rec go i =
+    if i + m > n then None
+    else if head.[i] = 'v' && String.sub head i m = needle then
+      match ident_at head (i + m) with
+      | Some (name, j)
+        when j + 2 <= n && head.[j] = ' ' && head.[j + 1] = '}' ->
+          Some name
+      | _ -> go (i + 1)
+    else go (i + 1)
+  in
+  go 0
+
+let parse_fragment ~first text =
+  let n = String.length text in
+  let ends_nl = n > 0 && text.[n - 1] = '\n' in
+  (* Line offsets in one scan, with the slot-reference flag beside
+     them. The old parse split the text into a string per line, which
+     on the big target is 5.8M strings before the analysis starts. *)
+  let offs = ref [||] and count = ref 0 in
+  let slot_ref = ref (Bytes.create 0) in
+  if n > 0 then begin
+    let cap = ref 1024 in
+    offs := Array.make !cap 0;
+    slot_ref := Bytes.make !cap '\x00';
+    let push o =
+      if !count = !cap then begin
+        let bigger = Array.make (2 * !cap) 0 in
+        Array.blit !offs 0 bigger 0 !cap;
+        offs := bigger;
+        let b = Bytes.make (2 * !cap) '\x00' in
+        Bytes.blit !slot_ref 0 b 0 !cap;
+        slot_ref := b;
+        cap := 2 * !cap
+      end;
+      !offs.(!count) <- o;
+      incr count
+    in
+    push 0;
+    for i = 0 to n - 1 do
+      let c = text.[i] in
+      if c = '\n' then (if i + 1 < n then push (i + 1))
+      else if c = '\x01' then Bytes.set !slot_ref (!count - 1) '\x01'
+    done
+  end;
+  let p_off = Array.sub !offs 0 !count in
+  let p_slot_ref = Bytes.sub !slot_ref 0 !count in
+  let line i =
+    let start = p_off.(i) in
+    let stop =
+      if i + 1 < !count then p_off.(i + 1) - 1
+      else if ends_nl then n - 1
+      else n
+    in
+    String.sub text start (stop - start)
+  in
+  let is_trivia i =
+    let s = line i in
+    trim s = "" || starts_with s "//"
+  in
+  (* The same walk the whole-file parse did, over line numbers. Only
+     the first fragment may have a preamble; a later fragment's
+     leading trivia belongs to its first item, exactly as it would
+     have in the concatenated file, and trailing trivia is left for
+     the caller to stitch onto whatever comes next. *)
+  let preamble_end = ref 0 and lead_body = ref false in
+  let items = ref [] and pending = ref 0 (* first pending trivia line *) in
+  let cur = ref None in
+  let seen_item = ref false in
+  let preamble_set = ref (not first) in
+  let flush upto =
+    match !cur with
+    | Some (kind, name, trivia, head) ->
+        items := (kind, name, trivia, head, upto) :: !items;
+        cur := None
+    | None -> ()
+  in
+  for i = 0 to !count - 1 do
+    if is_trivia i then ()
+    else begin
+      let s = line i in
+      match item_head s with
+      | Some (kind, name) ->
+          flush !pending;
+          let trivia =
+            if not !preamble_set then begin
+              (* The comments before the very first item are the file
+                 header, not that item's documentation, and they stay
+                 even when the item under them does not. *)
+              preamble_set := true;
+              preamble_end := i;
+              i
+            end
+            else !pending
+          in
+          cur := Some (kind, name, trivia, i);
+          seen_item := true;
+          pending := i + 1
+      | None -> (
+          match !cur with
+          | Some _ -> pending := i + 1
+          | None ->
+              (* A line before any item that is not a comment. The
+                 compiler does not emit one, so a whole file keeps it
+                 verbatim in the preamble; a later fragment reports
+                 it, because there it would have been body. *)
+              if not first then lead_body := true;
+              preamble_set := true;
+              preamble_end := i + 1;
+              pending := i + 1)
+    end
+  done;
+  flush !pending;
+  let tail = (!pending, !count) in
+  ignore seen_item;
+  (* Intern reference names inside the fragment. ocaml_alloc alone
+     appears hundreds of thousands of times, and Marshal shares what
+     is physically one string, so the summary on disk stays a summary. *)
+  let intern_tbl = Hashtbl.create 256 in
+  let intern s =
+    match Hashtbl.find_opt intern_tbl s with
+    | Some s -> s
+    | None -> Hashtbl.add intern_tbl s s; s
+  in
+  let globals_text = string_of_int globals_base in
+  let mentions_globals s =
+    let n = String.length s and m = String.length globals_text in
+    let rec go i =
+      i + m <= n && ((s.[i] = globals_text.[0]
+                      && String.sub s i m = globals_text) || go (i + 1))
+    in
+    go 0
+  in
+  let build_item (kind, name, trivia, head, upto) =
+    let head_text = line head in
+    let head_refs =
+      List.map (fun (k, s) -> (k, intern s)) (refs_in head_text)
+    in
+    let nbody = upto - head - 1 in
+    let func =
+      if kind <> Func then None
+      else begin
+        let params = params_of head_text in
+        (* Where the shared buffer sits in a generated function. A
+           closure body takes (closure, args, bounce), an init chunk
+           takes (bounce, carry), and main is the one that allocates
+           it. A generated function whose head does not match is kept
+           whole, because a changed calling convention is not
+           something to guess at. *)
+        let bounce =
+          if starts_with name "ocaml_fn_" then
+            match params with [ _; _; b ] -> Some b | _ -> None
+          else if starts_with name "ocaml_init_" then
+            match params with [ b; _ ] -> Some b | _ -> None
+          else if name = "main" then begin
+            let found = ref None in
+            for k = 0 to nbody - 1 do
+              if !found = None then
+                match definition (line (head + 1 + k)) with
+                | Some (r, rhs) when rhs = "call @ocaml_make_bounce()" ->
+                    found := Some r
+                | _ -> ()
+            done;
+            !found
+          end
+          else None
+        in
+        let ref_start = Array.make (nbody + 1) 0 in
+        let refs = ref [] and kinds = ref [] and total = ref 0 in
+        let globals_line = ref (-1) in
+        let whole = not (generated_name name && bounce <> None) in
+        for k = 0 to nbody - 1 do
+          let s = line (head + 1 + k) in
+          ref_start.(k) <- !total;
+          List.iter
+            (fun (kind, r) ->
+              refs := intern r :: !refs;
+              kinds := kind :: !kinds;
+              incr total)
+            (refs_in s);
+          if whole && !globals_line < 0 && mentions_globals s then
+            globals_line := k
+        done;
+        ref_start.(nbody) <- !total;
+        let init_calls =
+          if name <> "main" && not (is_segment name) then []
+          else begin
+            let acc = ref [] in
+            for k = 0 to nbody - 1 do
+              match definition (line (head + 1 + k)) with
+              | Some (res, rhs) -> (
+                  match call_target rhs with
+                  | Some callee when starts_with callee "ocaml_init_" -> (
+                      match
+                        (String.index_opt rhs '(', String.index_opt rhs ')')
+                      with
+                      | Some i, Some j ->
+                          let args =
+                            String.sub rhs (i + 1) (j - i - 1)
+                            |> String.split_on_char ',' |> List.map trim
+                          in
+                          (match args with
+                           | [ _; carry ] ->
+                               acc := (k, res, callee, carry) :: !acc
+                           | _ -> ())
+                      | _ -> ())
+                  | _ -> ())
+              | None -> ()
+            done;
+            List.rev !acc
+          end
+        in
+        let return_reg =
+          let found = ref None and k = ref (nbody - 1) in
+          while !found = None && !k >= 0 do
+            let s = trim (line (head + 1 + !k)) in
+            if starts_with s "return " then
+              found := Some (trim (String.sub s 7 (String.length s - 7)));
+            decr k
+          done;
+          !found
+        in
+        Some
+          { fp_params = params; fp_bounce = bounce;
+            fp_ref_start = ref_start;
+            fp_refs = Array.of_list (List.rev !refs);
+            fp_ref_kind =
+              (let b = Bytes.make !total '\x00' in
+               List.iteri
+                 (fun i k -> Bytes.set b i (Char.chr k))
+                 (List.rev !kinds);
+               b);
+            fp_init_calls = init_calls; fp_return_reg = return_reg;
+            fp_globals_line = !globals_line }
+      end
+    in
+    let body_refs =
+      if kind = Func || nbody = 0 then []
+      else begin
+        let acc = ref [] in
+        for k = 0 to nbody - 1 do
+          List.iter
+            (fun (kind, r) -> acc := (kind, intern r) :: !acc)
+            (refs_in (line (head + 1 + k)))
+        done;
+        List.rev !acc
+      end
+    in
+    { i_kind = kind; i_name = name; i_trivia = trivia; i_head = head;
+      i_end = upto; i_head_refs = head_refs; i_body_refs = body_refs;
+      i_vtable = (if kind = Const then vtable_target head_text else None);
+      i_func = func }
+  in
+  { p_off; p_ends_nl = ends_nl; p_slot_ref;
+    p_preamble = (0, !preamble_end);
+    p_items = Array.of_list (List.rev_map build_item !items);
+    p_tail = tail; p_lead_body = !lead_body }
+
+(* ---------- classification: what each instruction is ---------- *)
 
 (* The only calls a generated function may lose. All three allocate
    and do nothing else observable to the program: ocaml_alloc zeroes
@@ -323,32 +726,28 @@ let bounce_receivers =
    observable to the program. *)
 let globals_aware = [ "ocaml_gc_mark_bounce"; "ocaml_make_bounce" ]
 
-let generated_name n =
-  n = "main" || starts_with n "ocaml_fn_" || starts_with n "ocaml_init_"
-
-let params_of head =
-  match (String.index_opt head '(', String.index_opt head ')') with
-  | Some i, Some j when j > i + 1 ->
-      String.sub head (i + 1) (j - i - 1)
-      |> String.split_on_char ','
-      |> List.filter_map (fun p ->
-             let p = trim p in
-             let p =
-               if starts_with p "&" then String.sub p 1 (String.length p - 1)
-               else p
-             in
-             Option.map fst (ident_at p 0))
-  | _ -> []
-
-(* "r = rhs", when the line has that shape. *)
-let definition line =
-  let s = trim line in
-  match ident_at s 0 with
-  | Some (r, j)
-    when j + 3 <= String.length s && s.[j] = ' ' && s.[j + 1] = '='
-         && s.[j + 2] = ' ' ->
-      Some (r, String.sub s (j + 3) (String.length s - j - 3))
-  | _ -> None
+let offset_at s j =
+  (* Just past a + or a -, at j - 1. Answers the offset and where it
+     ends. A symbolic slot only ever appears added; subtracted, it
+     is a shape this pass has not audited and the caller treats the
+     line as unrecognised, which makes it a root and trips the
+     buffer guard if the buffer is involved. *)
+  let n = String.length s in
+  if j < n && s.[j] = '\x01' then
+    match String.index_from_opt s j '\x02' with
+    | Some e when s.[j - 1] = '+' ->
+        Some (Slot (String.sub s (j + 1) (e - j - 1)), e + 1)
+    | _ -> None
+  else begin
+    let sign = if s.[j - 1] = '-' then -1 else 1 in
+    let k = ref j in
+    while !k < n && s.[!k] >= '0' && s.[!k] <= '9' do incr k done;
+    if !k = j then None
+    else
+      Option.map
+        (fun off -> (Num (sign * off), !k))
+        (int_of_digits (String.sub s j (!k - j)))
+  end
 
 (* "store base+off, value as ty" and the negative-offset spelling. *)
 let store_shape line =
@@ -357,16 +756,7 @@ let store_shape line =
   else
     match ident_at s 6 with
     | Some (base, j) when j < String.length s && (s.[j] = '+' || s.[j] = '-') ->
-        let sign = if s.[j] = '-' then -1 else 1 in
-        let k = ref (j + 1) in
-        while !k < String.length s && s.[!k] >= '0' && s.[!k] <= '9' do
-          incr k
-        done;
-        if !k = j + 1 then None
-        else
-          Option.map
-            (fun off -> (base, sign * off))
-            (int_of_digits (String.sub s (j + 1) (!k - j - 1)))
+        Option.map (fun (off, _) -> (base, off)) (offset_at s (j + 1))
     | _ -> None
 
 (* "load base+off as ty" as a right-hand side. *)
@@ -375,29 +765,14 @@ let load_shape rhs =
   else
     match ident_at rhs 5 with
     | Some (base, j)
-      when j < String.length rhs && (rhs.[j] = '+' || rhs.[j] = '-') ->
-        let sign = if rhs.[j] = '-' then -1 else 1 in
-        let k = ref (j + 1) in
-        while !k < String.length rhs && rhs.[!k] >= '0' && rhs.[!k] <= '9' do
-          incr k
-        done;
-        if
-          !k = j + 1
-          || not
-               (!k + 4 <= String.length rhs && rhs.[!k] = ' '
-               && rhs.[!k + 1] = 'a' && rhs.[!k + 2] = 's'
-               && rhs.[!k + 3] = ' ')
-        then None
-        else
-          Option.map
-            (fun off -> (base, sign * off))
-            (int_of_digits (String.sub rhs (j + 1) (!k - j - 1)))
+      when j < String.length rhs && (rhs.[j] = '+' || rhs.[j] = '-') -> (
+        match offset_at rhs (j + 1) with
+        | Some (off, k)
+          when k + 4 <= String.length rhs && rhs.[k] = ' '
+               && rhs.[k + 1] = 'a' && rhs.[k + 2] = 's' && rhs.[k + 3] = ' ' ->
+            Some (base, off)
+        | _ -> None)
     | _ -> None
-
-let call_target rhs =
-  (* "call @name(args)" at the start of a right-hand side or a line *)
-  let s = if starts_with rhs "call @" then Some rhs else None in
-  Option.bind s (fun s -> Option.map fst (ident_at s 6))
 
 let is_integer s =
   let s = trim s in
@@ -413,27 +788,435 @@ let is_integer s =
   done;
   !ok
 
-type instr = {
-  cls : iclass;
-  operands : string list; (* registers this line reads *)
-  fn_refs : string list;
-  const_refs : string list;
-  slot_load : int option;
-  carry_load : int option;
-}
+let slot_name = function
+  | Slot s -> Some s
+  | Num off when off >= globals_base -> Some ("#" ^ string_of_int off)
+  | Num _ -> None
 
-type finfo = {
-  f_item : item;
-  f_params : string list;
-  mutable f_bounce : string option;
-  mutable f_instrs : instr array option; (* None until activated *)
-  mutable f_kept : bool array;
-  f_needed : (string, unit) Hashtbl.t;
-  (* Edges out of a register, built at classification: the pure
-     definitions, mirrors and fresh-block stores that wake up when
-     the register becomes needed. *)
-  f_by_reg : (string, int list) Hashtbl.t;
-}
+(* Classify one generated function. The context is exactly what the
+   function cannot know from its own text and the cache key spells
+   out: which chunk carries into it, if any, and whether its own
+   carry has a reader. Everything else the old classifier asked the
+   program -- is this const defined, is that helper pure -- became
+   data the worklist resolves, for the invalidation reasons at the
+   top of the file. *)
+let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
+  let nbody = it.i_end - it.i_head - 1 in
+  let body = Array.init nbody (fun k -> line_string text p (it.i_head + 1 + k)) in
+  let defs_of = Array.map definition body in
+  let stores_of = Array.map store_shape body in
+  let bounce = Option.value fp.fp_bounce ~default:"\000none" in
+  let reg_tbl = Hashtbl.create 64 in
+  let nregs = ref 0 in
+  let reg_id r =
+    match Hashtbl.find_opt reg_tbl r with
+    | Some i -> i
+    | None ->
+        let i = !nregs in
+        incr nregs;
+        Hashtbl.add reg_tbl r i;
+        i
+  in
+  List.iter (fun r -> ignore (reg_id r)) fp.fp_params;
+  let defs = Hashtbl.create 64 in
+  Array.iteri
+    (fun k _ ->
+      match defs_of.(k) with
+      | Some (r, _) ->
+          ignore (reg_id r);
+          Hashtbl.replace defs r
+            (k :: Option.value (Hashtbl.find_opt defs r) ~default:[])
+      | None -> ())
+    body;
+  (* Registers the function really has. A mirror of an immediate
+     names "as" where a register would sit, and that word gets a
+     number below so the line can wait on it forever, exactly as it
+     waited on the string; it must not join the operand sets, or
+     every store in the function would need it. *)
+  let nregs0 = !nregs in
+  let alloc_reg r =
+    match Hashtbl.find_opt defs r with
+    | Some [ k ] -> (
+        match defs_of.(k) with
+        | Some (_, rhs) -> call_target rhs = Some "ocaml_alloc"
+        | None -> false)
+    | _ -> false
+  in
+  (* The carry block this chunk answers with: the final return, when
+     it returns a block this chunk allocated. Anything else and the
+     chunk simply has no carry stores to reason about. *)
+  let carry_out =
+    if not edge_out then None
+    else
+      let rec last k =
+        if k < 0 then None
+        else
+          let s = trim body.(k) in
+          if s = "" || starts_with body.(k) "//" then last (k - 1)
+          else if starts_with s "return " then
+            let r = trim (String.sub s 7 (String.length s - 7)) in
+            if alloc_reg r then Some r else None
+          else None
+      in
+      last (nbody - 1)
+  in
+  let carry_param =
+    match edge_in with
+    | Some _ -> ( match fp.fp_params with [ _; c ] -> Some c | _ -> None)
+    | None -> None
+  in
+  (* Closures this function builds, by register: the code pointer
+     comes out of a vtable and lands in field 0, so a call through
+     ocaml_apply on that register has a known target after all.
+     Only the outlined-helper question below uses this; an ordinary
+     closure call stays a root whatever its target is. *)
+  let closure_targets = Hashtbl.create 8 in
+  let code_regs = Hashtbl.create 8 in
+  Array.iteri
+    (fun k l ->
+      match defs_of.(k) with
+      | Some (r, rhs) when call_target rhs = Some "ocaml_code_of" ->
+          List.iter
+            (fun (kind, vt) ->
+              if kind = 2 && starts_with vt "VT_" then
+                Hashtbl.replace code_regs r
+                  (String.sub vt 3 (String.length vt - 3)))
+            (refs_in rhs)
+      | _ -> (
+          match stores_of.(k) with
+          | Some (base, Num 0) -> (
+              match tokens (trim l) with
+              | _ :: _ :: code :: _ ->
+                  Option.iter
+                    (Hashtbl.replace closure_targets base)
+                    (Hashtbl.find_opt code_regs code)
+              | _ -> ())
+          | _ -> ()))
+    body;
+  let outlined_apply rhs =
+    (* call @ocaml_apply(clos, v_argbuf, n, bounce) on a closure
+       built here, whose code is an outlined helper. Whether the
+       helper only allocates is the program's question; the summary
+       records which helper to ask about. *)
+    if call_target rhs <> Some "ocaml_apply" then None
+    else
+      match String.index_opt rhs '(' with
+      | Some i -> (
+          match ident_at rhs (i + 1) with
+          | Some (clos, _) -> (
+              match Hashtbl.find_opt closure_targets clos with
+              | Some target
+                when starts_with target "ocaml_fn_part_"
+                     || starts_with target "ocaml_fn_array_fill_" ->
+                  Some target
+              | _ -> None)
+          | None -> None)
+      | None -> None
+  in
+  let slot_guard = ref None and carry_guards = ref [] in
+  let trip_slot why =
+    if !slot_guard = None then slot_guard := Some why
+  in
+  let trip_carry chunk why =
+    if not (List.mem_assoc chunk !carry_guards) then
+      carry_guards := (chunk, why) :: !carry_guards
+  in
+  let cls = Bytes.make nbody '\x01' in
+  let arg = Array.make nbody 0 in
+  let load = Array.make nbody 0 in
+  let carry_loads = ref [] in
+  let pa = ref [] in
+  let op_start = Array.make (nbody + 1) 0 in
+  let operands = ref [] and nop = ref 0 in
+  let by_reg = ref [] in (* (register, line) *)
+  for k = 0 to nbody - 1 do
+    let l = body.(k) in
+    let s = trim l in
+    let def = defs_of.(k) in
+    let text_rhs = match def with Some (_, rhs) -> rhs | None -> s in
+    let text_toks = tokens text_rhs in
+    let toks = match def with Some (r, _) -> r :: text_toks | None -> text_toks in
+    (* Guards first, while the line is in hand. The buffer may be
+       loaded and stored at constant offsets, and it may be handed
+       to an audited helper or an init chunk. Any other appearance
+       -- arithmetic on it, a copy, a store of it into memory, a call
+       this pass has not read -- means someone could reach a slot
+       this analysis cannot see. *)
+    (if fp.fp_bounce <> None && List.mem bounce toks then
+       let allowed =
+         match stores_of.(k) with
+         | Some (b, _) when b = bounce -> true
+         | _ -> (
+             match def with
+             | Some (r, _) when r = bounce -> true (* main's make_bounce *)
+             | Some (_, rhs) -> (
+                 match load_shape rhs with
+                 | Some (b, _) when b = bounce -> true
+                 | _ -> (
+                     match call_target rhs with
+                     | Some c ->
+                         List.mem c bounce_receivers
+                         || starts_with c "ocaml_init_"
+                     | None -> false))
+             | None -> (
+                 match call_target s with
+                 | Some c ->
+                     List.mem c bounce_receivers || starts_with c "ocaml_init_"
+                 | None -> false))
+       in
+       if not allowed then
+         trip_slot
+           (Printf.sprintf
+              "%s uses the shared buffer in a shape the pass has not \
+               audited (%s)"
+              it.i_name s));
+    (* The carry guards are the same idea at a smaller scale: the
+       incoming block is only loaded field by field, and the outgoing
+       one is only filled, mirrored and returned. *)
+    (match (carry_param, edge_in) with
+     | Some cp, Some src when List.mem cp toks ->
+         let ok =
+           match def with
+           | Some (_, rhs) ->
+               rhs = "add " ^ cp ^ ", 0"
+               || (match load_shape rhs with
+                   | Some (b, Num _) -> b = cp
+                   | _ -> false)
+           | None -> false
+         in
+         if not ok then
+           trip_carry src
+             (Printf.sprintf "%s uses its carry block as a whole (%s)"
+                it.i_name s)
+     | _ -> ());
+    (match carry_out with
+     | Some co when List.mem co text_toks ->
+         let ok =
+           match stores_of.(k) with
+           | Some (b, _) -> b = co || b = "v_shadow"
+           | None -> s = "return " ^ co
+         in
+         if not ok then
+           trip_carry it.i_name
+             (Printf.sprintf "its carry block escapes (%s)" s)
+     | _ -> ());
+    let tag, a =
+      if s = "" || starts_with l "//" then (cls_trivia, 0)
+      else if
+        String.length s > 1
+        && s.[String.length s - 1] = ':'
+        && ident_at s 0 |> Option.map snd = Some (String.length s - 1)
+      then (cls_trivia, 0) (* labels always stay *)
+      else
+        match stores_of.(k) with
+        | Some ("v_shadow", _) -> (
+            match toks with
+            | _ :: _ :: r :: _ -> (cls_shadow, reg_id r)
+            | _ -> (cls_root, 0))
+        | Some (base, off) when base = bounce && slot_name off <> None ->
+            (cls_slot_store, slot_id (Option.get (slot_name off)))
+        | Some (base, Num off) when Some base = carry_out ->
+            (cls_carry_store, off)
+        | Some (base, _) when alloc_reg base -> (cls_fresh, reg_id base)
+        | Some _ -> (cls_root, 0)
+        | None -> (
+            match def with
+            | Some (r, rhs) -> (
+                match call_target rhs with
+                | Some c ->
+                    if List.mem c pure_calls then (cls_pure, reg_id r)
+                    else (
+                      match outlined_apply rhs with
+                      | Some target ->
+                          let i = List.length !pa in
+                          pa := (reg_id r, target) :: !pa;
+                          (cls_apply, i)
+                      | None -> (cls_root, 0))
+                | None ->
+                    if load_shape rhs <> None || is_integer rhs then
+                      (cls_pure, reg_id r)
+                    else
+                      let first =
+                        match String.index_opt rhs ' ' with
+                        | Some i -> String.sub rhs 0 i
+                        | None -> rhs
+                      in
+                      (* Division is on the pure list because the
+                         generator guards it: the branch that raises
+                         Division_by_zero is a root and stays, so
+                         dropping an unused quotient cannot drop the
+                         exception. Loads are pure for a related
+                         reason -- generated loads read blocks a test
+                         already validated, and a checked recursive-
+                         module field keeps its null test, which needs
+                         the loaded word. *)
+                      if List.mem first pure_ops then (cls_pure, reg_id r)
+                      else (cls_root, 0))
+            | None -> (cls_root, 0))
+    in
+    Bytes.set cls k (Char.chr tag);
+    arg.(k) <- a;
+    op_start.(k) <- !nop;
+    if tag <> cls_trivia then
+      List.iter
+        (fun t ->
+          match Hashtbl.find_opt reg_tbl t with
+          | Some i when i < nregs0 -> operands := i :: !operands; incr nop
+          | _ -> ())
+        text_toks;
+    (* The load this line makes, if it reads a slot or a carry field.
+       Recorded whatever the class is, as the old pass did, though a
+       load is a pure definition in every shape the generator emits. *)
+    (match def with
+     | Some (_, rhs) -> (
+         match load_shape rhs with
+         | Some (b, off) when b = bounce -> (
+             match slot_name off with
+             | Some name -> load.(k) <- slot_id name + 1
+             | None -> ())
+         | Some (b, Num off) when Some b = carry_param ->
+             let i = List.length !carry_loads in
+             carry_loads := off :: !carry_loads;
+             load.(k) <- -(i + 1)
+         | _ -> ())
+     | None -> ());
+    if tag = cls_pure || tag = cls_shadow || tag = cls_fresh then
+      by_reg := (a, k) :: !by_reg
+    else if tag = cls_apply then by_reg := (fst (List.hd !pa), k) :: !by_reg
+  done;
+  op_start.(nbody) <- !nop;
+  let pa = Array.of_list (List.rev !pa) in
+  (* Whether this helper's own lines only allocate. Outlining is how
+     the generator keeps functions under sci's limit, and it hides
+     pure data behind an ordinary call: a thousand string literals
+     in a list become a tree of helpers, each called through
+     ocaml_apply, so without this question an unused data table
+     survives whole while an unused function does not. The criteria
+     stay literal. Every instruction must be pure, a mirror, a store
+     into its own fresh block, an apply of another helper (whose
+     answer the worklist supplies), or the frame and control plumbing
+     around those, and every jump must go forward -- a backward jump
+     is a loop, and a dead [while true] is a program that does not
+     terminate, not dead code. Anything that can raise fails on its
+     own: raising stores into the exception channel, and that store
+     is a root this list does not allow. An array_fill helper is the
+     same question with one more allowed store: the block it was
+     handed, which the generator only ever passes fresh and threads
+     back through the call's result. *)
+  let pure_base, pure_deps =
+    if
+      not
+        (starts_with it.i_name "ocaml_fn_part_"
+        || starts_with it.i_name "ocaml_fn_array_fill_")
+    then (false, [])
+    else begin
+      let labels = Hashtbl.create 16 in
+      Array.iteri
+        (fun k l ->
+          let s = trim l in
+          if
+            String.length s > 1
+            && s.[String.length s - 1] = ':'
+            && Option.map snd (ident_at s 0) = Some (String.length s - 1)
+          then
+            Hashtbl.replace labels (String.sub s 0 (String.length s - 1)) k)
+        body;
+      let forward k l =
+        List.for_all
+          (fun t ->
+            match Hashtbl.find_opt labels t with Some j -> j > k | None -> true)
+          (tokens l)
+      in
+      let array_regs =
+        if not (starts_with it.i_name "ocaml_fn_array_fill_") then []
+        else
+          let clos =
+            match fp.fp_params with [ c; _; _ ] -> Some c | _ -> None
+          in
+          Array.fold_left
+            (fun acc l ->
+              match definition l with
+              | Some (r, rhs) -> (
+                  match (load_shape rhs, clos) with
+                  | Some (b, Num 24), Some c when b = c -> r :: acc
+                  | _ ->
+                      if call_target rhs = Some "ocaml_apply" then r :: acc
+                      else acc)
+              | None -> acc)
+            [] body
+      in
+      let ok = ref true in
+      for k = 0 to nbody - 1 do
+        let tag = Char.code (Bytes.get cls k) in
+        if tag = cls_slot_store || tag = cls_carry_store then ok := false
+        else if tag = cls_root then begin
+          let s = trim body.(k) in
+          let allowed =
+            starts_with s "return"
+            || ((starts_with s "jmp " || starts_with s "br ") && forward k s)
+            || (match store_shape s with
+                | Some ("v_argbuf", _) -> true
+                | Some (base, _) -> List.mem base array_regs
+                | None -> false)
+            || (match definition s with
+                | Some ("v_shadow", rhs) ->
+                    call_target rhs = Some "ocaml_gc_shadow_push"
+                | Some ("v_argbuf", rhs) -> starts_with rhs "stack_alloc "
+                | _ -> false)
+          in
+          if not allowed then ok := false
+        end
+      done;
+      (!ok, Array.to_list (Array.map snd pa))
+    end
+  in
+  let by_reg_start = Array.make (!nregs + 1) 0 in
+  List.iter (fun (r, _) -> by_reg_start.(r + 1) <- by_reg_start.(r + 1) + 1) !by_reg;
+  for i = 1 to !nregs do
+    by_reg_start.(i) <- by_reg_start.(i) + by_reg_start.(i - 1)
+  done;
+  let by_reg_flat = Array.make by_reg_start.(!nregs) 0 in
+  let cursor = Array.copy by_reg_start in
+  List.iter
+    (fun (r, k) ->
+      by_reg_flat.(cursor.(r)) <- k;
+      cursor.(r) <- cursor.(r) + 1)
+    !by_reg;
+  { c_cls = cls; c_arg = arg; c_op_start = op_start;
+    c_operands = Array.of_list (List.rev !operands); c_load = load;
+    c_carry_loads = Array.of_list (List.rev !carry_loads); c_pa = pa;
+    c_nregs = !nregs; c_by_reg_start = by_reg_start; c_by_reg = by_reg_flat;
+    c_slot_guard = !slot_guard; c_carry_guards = List.rev !carry_guards;
+    c_pure_base = pure_base; c_pure_deps = pure_deps }
+
+let classify_fragment text p ~edges =
+  (* edges: chunk name -> (predecessor option, has successor) *)
+  let slot_tbl = Hashtbl.create 64 and slots = ref [] and nslots = ref 0 in
+  let slot_id name =
+    match Hashtbl.find_opt slot_tbl name with
+    | Some i -> i
+    | None ->
+        let i = !nslots in
+        incr nslots;
+        slots := name :: !slots;
+        Hashtbl.add slot_tbl name i;
+        i
+  in
+  let funcs =
+    Array.map
+      (fun it ->
+        match it.i_func with
+        | Some fp when generated_name it.i_name && fp.fp_bounce <> None ->
+            let edge_in, edge_out =
+              Option.value (List.assoc_opt it.i_name edges) ~default:(None, false)
+            in
+            Some (classify_function text p it fp ~edge_in ~edge_out ~slot_id)
+        | _ -> None)
+      p.p_items
+  in
+  { cl_slots = Array.of_list (List.rev !slots); cl_funcs = funcs }
+
+(* ---------- the summary cache, and workers for its misses ---------- *)
 
 type stats = {
   lines_before : int;
@@ -448,182 +1231,432 @@ type stats = {
   slots_total : int;
   init_removed : string list;
   warnings : string list;
+  summaries_hit : int;
+  summaries_missed : int;
 }
 
 let stats_to_string s =
   Printf.sprintf
     "dce: %d -> %d lines, functions %d -> %d, consts %d -> %d, \
-     externs %d -> %d, global slots %d of %d live, %d init chunks removed%s"
+     externs %d -> %d, global slots %d of %d live, %d init chunks \
+     removed, summaries %d hit / %d computed%s"
     s.lines_before s.lines_after s.funcs_before s.funcs_after
     s.consts_before s.consts_after s.externs_before s.externs_after
     s.slots_live s.slots_total (List.length s.init_removed)
+    s.summaries_hit s.summaries_missed
     (match s.warnings with
      | [] -> ""
      | ws -> "; warnings: " ^ String.concat "; " ws)
 
-(* ---------- the analysis ---------- *)
+(* The binary is in every key, because a classifier that changed must
+   not read summaries the old one wrote. The version beside it is for
+   the summary shape itself. *)
+let summary_version = "dce-summary-1"
+let binary_digest =
+  lazy
+    (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
 
-type action =
-  | AFunc of string
-  | AConst of string
-  | ASlot of int
-  | ACarry of string * int (* source chunk, field offset *)
-  | AInstr of finfo * int
-  | AReg of finfo * string
+let cache_key parts =
+  Digest.to_hex
+    (Digest.string
+       (String.concat "\n" (summary_version :: Lazy.force binary_digest :: parts)))
 
-let eliminate_fragments fragments =
-  let items = List.concat_map (fun f -> f.fr_items) fragments in
-  let funcs = Hashtbl.create 1024 in
-  let consts = Hashtbl.create 1024 in
-  let externs = Hashtbl.create 64 in
-  let unknowns = ref [] in
+let cache_read dir name =
+  let f = Filename.concat dir name in
+  if not (Sys.file_exists f) then None
+  else
+    try
+      let ic = open_in_bin f in
+      let v = Marshal.from_channel ic in
+      close_in ic;
+      Some v
+    with _ -> None
+
+let cache_write dir name v =
+  try
+    let f = Filename.concat dir name in
+    let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+    let oc = open_out_bin tmp in
+    Marshal.to_channel oc v [];
+    close_out oc;
+    Sys.rename tmp f
+  with _ -> ()
+
+let summary_hits = ref 0 and summary_misses = ref 0
+
+(* Fetch one summary per entry: the cache where it can, forked workers
+   for the misses when there is enough text to be worth forking for,
+   and this process otherwise. A worker writes its summaries straight
+   into the cache and the parent reads them back, so there is no
+   second protocol to keep honest; a summary that still is not there
+   afterwards is computed here, because a cache directory that
+   cannot be written is a slow build, not a failed one. *)
+let fetch ~cache_dir ~jobs entries =
+  let n = Array.length entries in
+  let out = Array.make n None in
+  let misses = ref [] in
+  Array.iteri
+    (fun i (key, size, compute) ->
+      match cache_dir with
+      | Some dir -> (
+          match cache_read dir key with
+          | Some v -> out.(i) <- Some v; incr summary_hits
+          | None -> misses := (i, key, size, compute) :: !misses)
+      | None -> misses := (i, key, size, compute) :: !misses)
+    entries;
+  summary_misses := !summary_misses + List.length !misses;
+  let total = List.fold_left (fun a (_, _, s, _) -> a + s) 0 !misses in
+  (match cache_dir with
+   | Some dir when jobs > 1 && List.length !misses > 1 && total >= 1_000_000 ->
+       (* Longest first into the least loaded worker. Fragment sizes
+          run from a vtable section of a few lines to a data module
+          of hundreds of thousands, so round-robin would leave one
+          worker holding the tail. *)
+       let sorted =
+         List.sort (fun (_, _, a, _) (_, _, b, _) -> compare b a) !misses
+       in
+       let groups = Array.make jobs ([], 0) in
+       List.iter
+         (fun ((_, _, size, _) as m) ->
+           let best = ref 0 in
+           for g = 1 to jobs - 1 do
+             if snd groups.(g) < snd groups.(!best) then best := g
+           done;
+           let ms, load = groups.(!best) in
+           groups.(!best) <- (m :: ms, load + size))
+         sorted;
+       flush stderr;
+       let pids =
+         Array.to_list groups
+         |> List.filter_map (fun (ms, _) ->
+                if ms = [] then None
+                else
+                  match Unix.fork () with
+                  | 0 ->
+                      (try
+                         List.iter
+                           (fun (_, key, _, compute) ->
+                             cache_write dir key (compute ()))
+                           ms;
+                         exit 0
+                       with exn ->
+                         Printf.eprintf "ocaml-sa: dce worker: %s\n"
+                           (Printexc.to_string exn);
+                         exit 1)
+                  | pid -> Some pid)
+       in
+       List.iter
+         (fun pid ->
+           let _, status = Unix.waitpid [] pid in
+           match status with
+           | Unix.WEXITED 0 -> ()
+           | _ ->
+               (* The worker said why on stderr. Its summaries are
+                  recomputed below rather than trusted half-written,
+                  and the build does not die for a cache. *)
+               ())
+         pids;
+       List.iter
+         (fun (i, key, _, _) ->
+           match cache_read dir key with
+           | Some v -> out.(i) <- Some v
+           | None -> ())
+         !misses
+   | _ -> ());
+  List.iter
+    (fun (i, key, _, compute) ->
+      if out.(i) = None then begin
+        let v = compute () in
+        Option.iter (fun dir -> cache_write dir key v) cache_dir;
+        out.(i) <- Some v
+      end)
+    !misses;
+  Array.map Option.get out
+
+(* ---------- reachability, recomputed on every build ---------- *)
+
+type gfunc = {
+  g_frag : int;
+  g_item : int;
+  mutable g_live : bool;
+  g_kept : bytes;
+  g_needed : bytes;
+  mutable g_pa_pure : bool array;
+  mutable g_guards : bool;
+}
+
+let rec eliminate_texts ?cache_dir ~jobs ~resolve texts =
+  let texts = List.filter (fun t -> t <> "") texts in
+  let texts = if texts = [] then [ "" ] else texts in
+  (* Fragments meet at line boundaries in everything the link emits.
+     If one ever does not, the concatenated file has a line no
+     fragment has, and the honest move is to analyse that file. *)
+  let rec boundaries_ok = function
+    | [] | [ _ ] -> true
+    | t :: rest -> t.[String.length t - 1] = '\n' && boundaries_ok rest
+  in
+  if not (boundaries_ok texts) then
+    eliminate_texts ?cache_dir ~jobs ~resolve [ String.concat "" texts ]
+  else begin
+    dce_t0 := Sys.time ();
+    summary_hits := 0;
+    summary_misses := 0;
+    let texts = Array.of_list texts in
+    let nfrag = Array.length texts in
+    let digests =
+      Array.map (fun t -> Digest.to_hex (Digest.string t)) texts
+    in
+    dce_mark "digest";
+    let parsed =
+      fetch ~cache_dir ~jobs
+        (Array.mapi
+           (fun i t ->
+             ( "parse-"
+               ^ cache_key [ (if i = 0 then "first" else "later"); digests.(i) ]
+               ^ ".dce",
+               String.length t,
+               fun () -> parse_fragment ~first:(i = 0) t ))
+           texts)
+    in
+    dce_mark "parse summaries";
+    if
+      nfrag > 1
+      && Array.exists (fun p -> p.p_lead_body) parsed
+    then
+      eliminate_texts ?cache_dir ~jobs ~resolve
+        [ String.concat "" (Array.to_list texts) ]
+    else
+      eliminate_parsed ~cache_dir ~jobs ~resolve texts digests parsed
+  end
+
+and eliminate_parsed ~cache_dir ~jobs ~resolve texts digests parsed =
+  let nfrag = Array.length texts in
   let warnings = ref [] in
   let warn w = if not (List.mem w !warnings) then warnings := w :: !warnings in
-  List.iter
-    (fun it ->
-      match it.kind with
-      | Func ->
-          if Hashtbl.mem funcs it.name then
-            warn
-              (Printf.sprintf
-                 "duplicate function %s; the later one is kept whole as \
-                  an unknown item"
-                 it.name);
-          if Hashtbl.mem funcs it.name then unknowns := it :: !unknowns
-          else
-            Hashtbl.add funcs it.name
-              { f_item = it;
-                f_params = params_of it.head;
-                f_bounce = None;
-                f_instrs = None;
-                f_kept = Array.make (List.length it.body) false;
-                f_needed = Hashtbl.create 16;
-                f_by_reg = Hashtbl.create 16 }
-      | Const when it.body = [] -> Hashtbl.replace consts it.name it
-      | Extern when it.body = [] -> Hashtbl.replace externs it.name it
-      | _ -> unknowns := it :: !unknowns)
-    items;
-  (* Where the shared buffer sits in a generated function. A closure
-     body takes (closure, args, bounce), an init chunk takes (bounce,
-     carry), and main is the one that allocates it. A generated
-     function whose head does not match is kept whole, because a
-     changed calling convention is not something to guess at. *)
-  Hashtbl.iter
-    (fun name f ->
-      let b =
-        if starts_with name "ocaml_fn_" then
-          match f.f_params with [ _; _; b ] -> Some b | _ -> None
-        else if starts_with name "ocaml_init_" then
-          match f.f_params with [ b; _ ] -> Some b | _ -> None
-        else if name = "main" then
-          List.find_map
-            (fun l ->
-              match definition l with
-              | Some (r, rhs) when rhs = "call @ocaml_make_bounce()" -> Some r
-              | _ -> None)
-            f.f_item.body
-        else None
-      in
-      f.f_bounce <- b)
-    funcs;
+  (* The program's tables. A duplicate function keeps the first
+     definition in the table and the later one whole as an unknown
+     item; duplicate consts and externs keep the last, which is what
+     the whole-file pass did and therefore what the output must do. *)
+  let func_id = Hashtbl.create 4096 in
+  let func_list = ref [] in
+  let const_id = Hashtbl.create 4096 in
+  let const_list = ref [] in
+  let extern_id = Hashtbl.create 64 in
+  let extern_list = ref [] in
+  let unknowns = ref [] in
+  let nfuncs = ref 0 and nconsts = ref 0 and nexterns = ref 0 in
+  let item_func =
+    Array.map (fun p -> Array.make (Array.length p.p_items) (-1)) parsed
+  in
+  Array.iteri
+    (fun fi p ->
+      Array.iteri
+        (fun ii it ->
+          match it.i_kind with
+          | Func ->
+              if Hashtbl.mem func_id it.i_name then begin
+                warn
+                  (Printf.sprintf
+                     "duplicate function %s; the later one is kept whole \
+                      as an unknown item"
+                     it.i_name);
+                unknowns := (fi, ii) :: !unknowns
+              end
+              else begin
+                let id = !nfuncs in
+                incr nfuncs;
+                Hashtbl.add func_id it.i_name id;
+                item_func.(fi).(ii) <- id;
+                func_list := (fi, ii) :: !func_list
+              end
+          | Const when it.i_end = it.i_head + 1 ->
+              if not (Hashtbl.mem const_id it.i_name) then begin
+                Hashtbl.add const_id it.i_name !nconsts;
+                incr nconsts;
+                const_list := (fi, ii) :: !const_list
+              end
+          | Extern when it.i_end = it.i_head + 1 ->
+              if not (Hashtbl.mem extern_id it.i_name) then begin
+                Hashtbl.add extern_id it.i_name !nexterns;
+                incr nexterns;
+                extern_list := (fi, ii) :: !extern_list
+              end
+          | _ -> unknowns := (fi, ii) :: !unknowns)
+        p.p_items)
+    parsed;
+  let funcs_at = Array.of_list (List.rev !func_list) in
+  let consts_at = Array.of_list (List.rev !const_list) in
+  let externs_at = Array.of_list (List.rev !extern_list) in
+  (* Last duplicate wins for consts and externs. *)
+  Array.iteri
+    (fun fi p ->
+      Array.iteri
+        (fun ii it ->
+          match it.i_kind with
+          | Const when it.i_end = it.i_head + 1 ->
+              consts_at.(Hashtbl.find const_id it.i_name) <- (fi, ii)
+          | Extern when it.i_end = it.i_head + 1 ->
+              externs_at.(Hashtbl.find extern_id it.i_name) <- (fi, ii)
+          | _ -> ())
+        p.p_items)
+    parsed;
+  let item_of (fi, ii) = parsed.(fi).p_items.(ii) in
+  let fp_of id = Option.get (item_of funcs_at.(id)).i_func in
   (* Carry edges come from the initialization calls themselves: a
      chunk whose carry argument is the register an earlier chunk
      answered with is that chunk's successor. Nothing about names or
      unit boundaries is assumed, so a unit that splits differently
-     still links up. A large program's calls sit in segment
-     functions rather than main, and a segment is transparent here:
-     the carry a segment answers with is whatever its last call
-     answered with, and the carry it was handed is whatever its own
-     call site passed, so following a register through those two
-     seams reaches the chunk that actually produced the block. A
-     register that is neither a call result nor a segment's carry
-     is a unit's fresh immediate, which has no producer. *)
-  let edge_in = Hashtbl.create 16 and edge_out = Hashtbl.create 16 in
+     still links up. A large program's calls sit in segment functions
+     rather than main, and a segment is transparent here: the carry a
+     segment answers with is whatever its last call answered with,
+     and the carry it was handed is whatever its own call site
+     passed, so following a register through those two seams reaches
+     the chunk that actually produced the block. A register that is
+     neither a call result nor a segment's carry is a unit's fresh
+     immediate, which has no producer. *)
   let init_calls = ref [] in
-  let is_segment name = starts_with name "ocaml_init_segment_" in
-  Hashtbl.iter
-    (fun caller f ->
-      if caller = "main" || is_segment caller then
-        List.iteri
-          (fun k l ->
-            match definition l with
-            | Some (res, rhs) -> (
-                match call_target rhs with
-                | Some callee when starts_with callee "ocaml_init_" -> (
-                    (* call @ocaml_init_X(bounce, carry) *)
-                    match (String.index_opt rhs '(', String.index_opt rhs ')') with
-                    | Some i, Some j ->
-                        let args =
-                          String.sub rhs (i + 1) (j - i - 1)
-                          |> String.split_on_char ',' |> List.map trim
-                        in
-                        (match args with
-                         | [ _; carry ] ->
-                             init_calls :=
-                               (caller, k, res, callee, carry) :: !init_calls
-                         | _ -> ())
-                    | _ -> ())
-                | _ -> ())
-            | None -> ())
-          f.f_item.body)
-    funcs;
-  let by_result = Hashtbl.create 16 and site_of = Hashtbl.create 16 in
+  Array.iteri
+    (fun id at ->
+      let it = item_of at in
+      List.iter
+        (fun (k, res, callee, carry) ->
+          init_calls := (id, it.i_name, k, res, callee, carry) :: !init_calls)
+        (Option.get it.i_func).fp_init_calls)
+    funcs_at;
+  let init_calls = List.rev !init_calls in
+  let by_result = Hashtbl.create 64 and site_of = Hashtbl.create 64 in
   List.iter
-    (fun (caller, _, res, callee, carry) ->
+    (fun (_, caller, _, res, callee, carry) ->
       Hashtbl.replace by_result (caller, res) callee;
       Hashtbl.replace site_of callee (caller, carry))
-    !init_calls;
-  let return_reg name =
-    match Hashtbl.find_opt funcs name with
-    | None -> None
-    | Some f ->
-        List.find_map
-          (fun l ->
-            let s = trim l in
-            if starts_with s "return " then
-              Some (trim (String.sub s 7 (String.length s - 7)))
-            else None)
-          (List.rev f.f_item.body)
-  in
-  let carry_param name =
-    match Hashtbl.find_opt funcs name with
-    | Some f -> ( match f.f_params with [ _; c ] -> Some c | _ -> None)
-    | None -> None
+    init_calls;
+  let func_item name =
+    Option.map (fun id -> item_of funcs_at.(id)) (Hashtbl.find_opt func_id name)
   in
   let rec carry_source fuel caller reg =
     if fuel <= 0 then None
     else
       match Hashtbl.find_opt by_result (caller, reg) with
       | Some callee when is_segment callee ->
-          Option.bind (return_reg callee) (carry_source (fuel - 1) callee)
+          Option.bind
+            (Option.bind (func_item callee) (fun it ->
+                 (Option.get it.i_func).fp_return_reg))
+            (carry_source (fuel - 1) callee)
       | Some callee -> Some callee
       | None ->
-          if is_segment caller && carry_param caller = Some reg then
+          let carry_param =
+            Option.bind (func_item caller) (fun it ->
+                match (Option.get it.i_func).fp_params with
+                | [ _; c ] -> Some c
+                | _ -> None)
+          in
+          if is_segment caller && carry_param = Some reg then
             Option.bind (Hashtbl.find_opt site_of caller) (fun (c, carry) ->
                 carry_source (fuel - 1) c carry)
           else None
   in
+  let edge_in = Hashtbl.create 64 and edge_out = Hashtbl.create 64 in
   List.iter
-    (fun (caller, _, _, callee, carry) ->
+    (fun (_, caller, _, _, callee, carry) ->
       if not (is_segment callee) then
         match carry_source 10000 caller carry with
         | Some src when src <> callee ->
             Hashtbl.replace edge_in callee src;
             Hashtbl.replace edge_out src callee
         | _ -> ())
-    !init_calls;
-  let live_funcs = Hashtbl.create 1024 in
-  let live_consts = Hashtbl.create 1024 in
-  let live_externs = Hashtbl.create 64 in
-  let live_slots = Hashtbl.create 256 in
-  let slot_stores = Hashtbl.create 256 in (* offset -> (finfo * int) list *)
-  let slots_seen = Hashtbl.create 256 in
+    init_calls;
+  dce_mark "tables+edges";
+  (* Classification, with the fragment's carry context spelled out in
+     the key. A fragment whose chunks chain the same way in another
+     program shares its summary; one whose chain moved does not. *)
+  let classified =
+    fetch ~cache_dir ~jobs
+      (Array.mapi
+         (fun fi t ->
+           let edges =
+             Array.to_list parsed.(fi).p_items
+             |> List.filter_map (fun it ->
+                    let i = Hashtbl.find_opt edge_in it.i_name in
+                    let o = Hashtbl.mem edge_out it.i_name in
+                    if i = None && not o then None
+                    else Some (it.i_name, (i, o)))
+           in
+           let context =
+             String.concat ";"
+               (List.map
+                  (fun (n, (i, o)) ->
+                    Printf.sprintf "%s<%s>%b" n (Option.value i ~default:"-") o)
+                  edges)
+           in
+           ( "cls-" ^ cache_key [ digests.(fi); context ] ^ ".dce",
+             String.length t,
+             fun () -> classify_fragment t parsed.(fi) ~edges ))
+         texts)
+  in
+  dce_mark "classify summaries";
+  (* Slots become program numbers here and nowhere earlier. *)
+  let slot_id = Hashtbl.create 4096 and nslots = ref 0 in
+  let slot_global =
+    Array.map
+      (fun cl ->
+        Array.map
+          (fun name ->
+            match Hashtbl.find_opt slot_id name with
+            | Some i -> i
+            | None ->
+                let i = !nslots in
+                incr nslots;
+                Hashtbl.add slot_id name i;
+                i)
+          cl.cl_slots)
+      classified
+  in
+  let classification_of id =
+    let fi, ii = funcs_at.(id) in
+    classified.(fi).cl_funcs.(ii)
+  in
+  let funcs =
+    Array.mapi
+      (fun id (fi, ii) ->
+        let it = parsed.(fi).p_items.(ii) in
+        { g_frag = fi; g_item = ii; g_live = false;
+          g_kept = Bytes.make (it.i_end - it.i_head - 1) '\x00';
+          g_needed =
+            Bytes.make
+              (match classification_of id with
+               | Some c -> c.c_nregs
+               | None -> 0)
+              '\x00';
+          g_pa_pure = [||]; g_guards = false })
+      funcs_at
+  in
+  let live_consts = Array.make (Array.length consts_at) false in
+  let live_externs = Array.make (Array.length externs_at) false in
+  let live_slots = Array.make !nslots false in
+  let seen_slots = Array.make !nslots false in
+  let slot_stores = Array.make !nslots [] in
   let slots_all = ref false in
-  let carry_live = Hashtbl.create 64 in (* (chunk, offset) *)
+  let carry_live = Hashtbl.create 64 in
   let carry_stores = Hashtbl.create 64 in
-  let carry_all = Hashtbl.create 16 in
-  let work = ref [] in
-  let push a = work := a :: !work in
+  let carry_all = Array.make (Array.length funcs) false in
+  let init_refs = Hashtbl.create 64 in
+  (* The stack is an array of triples rather than a list of variants:
+     millions of instructions push millions of actions, and the old
+     list allocated a variant and a cons for every one.
+     Tags: 0 function, 1 const, 2 slot, 3 carry (chunk, offset),
+     4 instruction (function, line), 5 register (function, register). *)
+  let stack = ref (Array.make (3 * 4096) 0) and sp = ref 0 in
+  let push tag a b =
+    if !sp + 3 > Array.length !stack then begin
+      let bigger = Array.make (2 * Array.length !stack) 0 in
+      Array.blit !stack 0 bigger 0 !sp;
+      stack := bigger
+    end;
+    !stack.(!sp) <- tag;
+    !stack.(!sp + 1) <- a;
+    !stack.(!sp + 2) <- b;
+    sp := !sp + 3
+  in
   let trip_slots why =
     if not !slots_all then begin
       slots_all := true;
@@ -632,691 +1665,542 @@ let eliminate_fragments fragments =
        ^ " (unreachable functions still go; read the helper and add \
           it to the audited list in bin/dce.ml if it only touches the \
           buffer's own layout)");
-      Hashtbl.iter
-        (fun _ stores -> List.iter (fun (f, k) -> push (AInstr (f, k))) stores)
-        slot_stores
+      Array.iter (List.iter (fun (f, k) -> push 4 f k)) slot_stores
     end
   in
-  let trip_carry chunk why =
-    if not (Hashtbl.mem carry_all chunk) then begin
-      Hashtbl.add carry_all chunk ();
-      warn (Printf.sprintf "every carry field of %s counts as live: %s" chunk why);
+  let trip_carry id why =
+    if not carry_all.(id) then begin
+      carry_all.(id) <- true;
+      warn
+        (Printf.sprintf "every carry field of %s counts as live: %s"
+           (item_of funcs_at.(id)).i_name why);
       Hashtbl.iter
         (fun (c, _) stores ->
-          if c = chunk then List.iter (fun (f, k) -> push (AInstr (f, k))) stores)
+          if c = id then List.iter (fun (f, k) -> push 4 f k) stores)
         carry_stores
     end
   in
-  let register tbl key v =
-    Hashtbl.replace tbl key (v :: Option.value (Hashtbl.find_opt tbl key) ~default:[])
+  let apply_guards id =
+    if not funcs.(id).g_guards then begin
+      funcs.(id).g_guards <- true;
+      match classification_of id with
+      | None -> ()
+      | Some c ->
+          Option.iter trip_slots c.c_slot_guard;
+          List.iter
+            (fun (chunk, why) ->
+              Option.iter
+                (fun cid -> trip_carry cid why)
+                (Hashtbl.find_opt func_id chunk))
+            c.c_carry_guards
+    end
   in
-  let pure_memo = Hashtbl.create 256 in
-  (* Classification happens on activation, never up front, with one
-     exception: an outlined helper may be classified early so its
-     caller can ask whether calling it is pure. Classification only
-     reads, so the store registration that makes a function part of
-     the program waits for activation below. *)
-  let rec classify f =
-    match f.f_instrs with
-    | Some instrs -> instrs
+  (* Purity over the summaries. A cycle answers false: outline helpers
+     form a tree, so a cycle means the shape changed under us. Every
+     dependency is probed even when the helper's own lines already
+     failed, because the old pass classified them all and their guards
+     fired either way. *)
+  let pure_state = Array.make (Array.length funcs) 0 in
+  let rec pure_part id =
+    match pure_state.(id) with
+    | 3 -> true
+    | 1 | 2 -> false
+    | _ -> (
+        pure_state.(id) <- 1;
+        apply_guards id;
+        let r =
+          match classification_of id with
+          | None -> false
+          | Some c ->
+              let deps =
+                List.map
+                  (fun name ->
+                    match Hashtbl.find_opt func_id name with
+                    | Some d -> pure_part d
+                    | None -> false)
+                  c.c_pure_deps
+              in
+              c.c_pure_base && List.for_all (fun x -> x) deps
+        in
+        pure_state.(id) <- (if r then 3 else 2);
+        r)
+  in
+  let push_ref name =
+    match Hashtbl.find_opt func_id name with
+    | Some id -> push 0 id 0
     | None ->
-    let instrs = classify_here f in
-    f.f_instrs <- Some instrs;
-    instrs
-  and classify_here f =
-    let body = Array.of_list f.f_item.body in
-    (* One parse of each line's shape, shared by the three walks
-       below. Each walk used to re-trim and re-split every line. *)
-    let defs_of = Array.map definition body in
-    let stores_of = Array.map store_shape body in
-    let bounce = Option.value f.f_bounce ~default:"\000none" in
-    let regs = Hashtbl.create 64 in
-    List.iter (fun p -> Hashtbl.replace regs p ()) f.f_params;
-    let defs = Hashtbl.create 64 in
-    Array.iteri
-      (fun k _ ->
-        match defs_of.(k) with
-        | Some (r, _) ->
-            Hashtbl.replace regs r ();
-            register defs r k
-        | None -> ())
-      body;
-    let alloc_reg r =
-      match Hashtbl.find_opt defs r with
-      | Some [ k ] -> (
-          match defs_of.(k) with
-          | Some (_, rhs) -> call_target rhs = Some "ocaml_alloc"
-          | None -> false)
-      | _ -> false
-    in
-    (* The carry block this chunk answers with: the final return, when
-       it returns a block this chunk allocated. Anything else and the
-       chunk simply has no carry stores to reason about. *)
-    let carry_out =
-      if not (Hashtbl.mem edge_out f.f_item.name) then None
-      else
-        let rec last k =
-          if k < 0 then None
-          else
-            let s = trim body.(k) in
-            if s = "" || starts_with body.(k) "//" then last (k - 1)
-            else if starts_with s "return " then
-              let r = trim (String.sub s 7 (String.length s - 7)) in
-              if alloc_reg r then Some r else None
-            else None
-        in
-        last (Array.length body - 1)
-    in
-    let carry_param =
-      if Hashtbl.mem edge_in f.f_item.name then
-        match f.f_params with [ _; c ] -> Some c | _ -> None
-      else None
-    in
-    (* Closures this function builds, by register: the code pointer
-       comes out of a vtable and lands in field 0, so a call through
-       ocaml_apply on that register has a known target after all.
-       Only the outlined-helper question below uses this; an ordinary
-       closure call stays a root whatever its target is. *)
-    let closure_targets = Hashtbl.create 8 in
-    let code_regs = Hashtbl.create 8 in
-    Array.iteri
-      (fun k l ->
-        match defs_of.(k) with
-        | Some (r, rhs) when call_target rhs = Some "ocaml_code_of" ->
-            let _, amp = refs_in rhs in
-            List.iter
-              (fun vt ->
-                if starts_with vt "VT_" then
-                  Hashtbl.replace code_regs r
-                    (String.sub vt 3 (String.length vt - 3)))
-              amp
-        | _ -> (
-            match stores_of.(k) with
-            | Some (base, 0) -> (
-                match tokens (trim l) with
-                | _ :: _ :: code :: _ ->
-                    Option.iter
-                      (Hashtbl.replace closure_targets base)
-                      (Hashtbl.find_opt code_regs code)
-                | _ -> ())
-            | _ -> ()))
-      body;
-    let pure_apply rhs =
-      (* call @ocaml_apply(clos, v_argbuf, n, bounce) on a closure
-         built here, whose code is an outlined helper that only
-         allocates. *)
-      call_target rhs = Some "ocaml_apply"
-      &&
-      match String.index_opt rhs '(' with
-      | Some i -> (
-          match ident_at rhs (i + 1) with
-          | Some (clos, _) -> (
-              match Hashtbl.find_opt closure_targets clos with
-              | Some target -> pure_part target
-              | None -> false)
-          | None -> false)
-      | None -> false
-    in
-    Array.mapi
-      (fun k l ->
-        let s = trim l in
-        let def = defs_of.(k) in
-        let text = match def with Some (_, rhs) -> rhs | None -> s in
-        let fn_refs, amp = refs_in l in
-        (* A definition's trimmed line is exactly "r = rhs", so its
-           tokens are r in front of the right-hand side's; tokenizing
-           both spellings walked every definition twice. *)
-        let text_toks = tokens text in
-        let toks =
-          match def with Some (r, _) -> r :: text_toks | None -> text_toks
-        in
-        let instr cls =
-          { cls;
-            operands =
-              (match cls with
-               | Trivia -> []
-               | _ -> List.filter (Hashtbl.mem regs) text_toks);
-            fn_refs = (match cls with Trivia -> [] | _ -> fn_refs);
-            const_refs =
-              (match cls with
-               | Trivia -> []
-               | _ -> List.filter (Hashtbl.mem consts) amp);
-            slot_load =
-              (match def with
-               | Some (_, rhs) -> (
-                   match load_shape rhs with
-                   | Some (b, off) when b = bounce && off >= globals_base ->
-                       Some off
-                   | _ -> None)
-               | None -> None);
-            carry_load =
-              (match (def, carry_param) with
-               | Some (_, rhs), Some cp -> (
-                   match load_shape rhs with
-                   | Some (b, off) when b = cp -> Some off
-                   | _ -> None)
-               | _ -> None) }
-        in
-        (* Guards first, while the line is in hand. The buffer may be
-           loaded and stored at constant offsets, and it may be
-           handed to an audited helper or an init chunk. Any other
-           appearance -- arithmetic on it, a copy, a store of it into
-           memory, a call this pass has not read -- means someone
-           could reach a slot this analysis cannot see. *)
-        (if f.f_bounce <> None && List.mem bounce toks then
-           let allowed =
-             match stores_of.(k) with
-             | Some (b, _) when b = bounce -> true
-             | _ -> (
-                 match def with
-                 | Some (r, _) when r = bounce -> true (* main's make_bounce *)
-                 | Some (_, rhs) -> (
-                     match load_shape rhs with
-                     | Some (b, _) when b = bounce -> true
-                     | _ -> (
-                         match call_target rhs with
-                         | Some c ->
-                             List.mem c bounce_receivers
-                             || starts_with c "ocaml_init_"
-                         | None -> false))
-                 | None -> (
-                     match call_target s with
-                     | Some c ->
-                         List.mem c bounce_receivers || starts_with c "ocaml_init_"
-                     | None -> false))
-           in
-           if not allowed then
-             trip_slots
-               (Printf.sprintf "%s uses the shared buffer in a shape the \
-                                pass has not audited (%s)"
-                  f.f_item.name s));
-        (* The carry guards are the same idea at a smaller scale: the
-           incoming block is only loaded field by field, and the
-           outgoing one is only filled, mirrored and returned. *)
-        (match carry_param with
-         | Some cp when List.mem cp toks ->
-             let ok =
-               match def with
-               | Some (_, rhs) -> (
-                   (* The rooting copy counts too: it keeps the block
-                      alive for the collector and reads no field. *)
-                   rhs = "add " ^ cp ^ ", 0"
-                   || (match load_shape rhs with
-                       | Some (b, _) -> b = cp
-                       | None -> false))
-               | None -> false
-             in
-             if not ok then
-               trip_carry (Hashtbl.find edge_in f.f_item.name)
-                 (Printf.sprintf "%s uses its carry block as a whole (%s)"
-                    f.f_item.name s)
-         | _ -> ());
-        (match carry_out with
-         | Some co when List.mem co text_toks ->
-             let ok =
-               match stores_of.(k) with
-               | Some (b, _) -> b = co || b = "v_shadow"
-               | None -> s = "return " ^ co
-             in
-             if not ok then
-               trip_carry f.f_item.name
-                 (Printf.sprintf "its carry block escapes (%s)" s)
-         | _ -> ());
-        let cls =
-          if s = "" || starts_with l "//" then Trivia
-          else if
-            String.length s > 1
-            && s.[String.length s - 1] = ':'
-            && ident_at s 0 |> Option.map snd = Some (String.length s - 1)
-          then Trivia (* labels always stay; SA wants one after a terminator *)
-          else
-            match stores_of.(k) with
-            | Some ("v_shadow", _) -> (
-                (* store v_shadow+off, r as i64 *)
-                match toks with
-                | _ :: _ :: r :: _ -> Shadow r
-                | _ -> Root)
-            | Some (base, off) when base = bounce && off >= globals_base ->
-                Slot_store off
-            | Some (base, off) when Some base = carry_out -> Carry_store off
-            | Some (base, _) when alloc_reg base -> Fresh_store base
-            | Some _ -> Root
-            | None -> (
-                match def with
-                | Some (r, rhs) -> (
-                    match call_target rhs with
-                    | Some c ->
-                        if List.mem c pure_calls || pure_apply rhs then Pure r
-                        else Root
-                    | None ->
-                        if load_shape rhs <> None || is_integer rhs then Pure r
-                        else
-                          let first =
-                            match String.index_opt rhs ' ' with
-                            | Some i -> String.sub rhs 0 i
-                            | None -> rhs
-                          in
-                          (* Division is on the pure list because the
-                             generator guards it: the branch that
-                             raises Division_by_zero is a root and
-                             stays, so dropping an unused quotient
-                             cannot drop the exception. Loads are pure
-                             for a related reason -- generated loads
-                             read blocks a test already validated, and
-                             a checked recursive-module field keeps its
-                             null test, which needs the loaded word. *)
-                          if List.mem first pure_ops then Pure r else Root)
-                | None -> Root)
-        in
-        let ins = instr cls in
-        (match cls with
-         | Pure r | Shadow r | Fresh_store r -> register f.f_by_reg r k
-         | _ -> ());
-        ins)
-      body
-  (* Whether an outlined helper only allocates. Outlining is how the
-     generator keeps functions under sci's limit, and it hides pure
-     data behind an ordinary call: a thousand string literals in a
-     list become a tree of helpers, each called through ocaml_apply,
-     so without this question an unused data table survives whole
-     while an unused function does not. The criteria stay literal.
-     The helper's name must be an outline helper, every instruction
-     must be pure, a mirror, a store into its own fresh block, or
-     the frame and control plumbing around those, and every jump
-     must go forward -- a backward jump is a loop, and a dead
-     [while true] is a program that does not terminate, not dead
-     code. Anything that can raise fails on its own: raising stores
-     into the exception channel, and that store is a root this list
-     does not allow. A call inside the helper is pure only by the
-     same rule that applies everywhere, so a tree of data helpers
-     settles from the leaves, and one real call anywhere in it keeps
-     the whole tree. An array_fill helper is the same question with
-     one more allowed store: the block it was handed, which the
-     generator only ever passes fresh and threads back through the
-     call's result, so a fill nobody reads the result of built a
-     table nobody can reach. *)
-  and pure_part name =
-    if
-      not
-        (starts_with name "ocaml_fn_part_"
-        || starts_with name "ocaml_fn_array_fill_")
-    then false
-    else
-      match Hashtbl.find_opt pure_memo name with
-      | Some b -> b
-      | None ->
-          (* A cycle answers false. Outline helpers form a tree, so a
-             cycle means the shape changed under us. *)
-          Hashtbl.add pure_memo name false;
-          let b =
-            match Hashtbl.find_opt funcs name with
-            | Some f when f.f_bounce <> None ->
-                let instrs = classify f in
-                let body = Array.of_list f.f_item.body in
-                let labels = Hashtbl.create 16 in
-                Array.iteri
-                  (fun k l ->
-                    let s = trim l in
-                    if
-                      String.length s > 1
-                      && s.[String.length s - 1] = ':'
-                      && Option.map snd (ident_at s 0)
-                         = Some (String.length s - 1)
-                    then
-                      Hashtbl.replace labels
-                        (String.sub s 0 (String.length s - 1)) k)
-                  body;
-                let forward k l =
-                  List.for_all
-                    (fun t ->
-                      match Hashtbl.find_opt labels t with
-                      | Some j -> j > k
-                      | None -> true)
-                    (tokens l)
-                in
-                (* The block an array_fill helper may store into: its
-                   first capture, and whatever a nested fill answered
-                   with, since the generator threads the block
-                   through those results. An apply that is not pure
-                   fails the root check below on its own, so naming
-                   its result here cannot launder an effect. *)
-                let array_regs =
-                  if not (starts_with name "ocaml_fn_array_fill_") then []
-                  else
-                    let clos =
-                      match f.f_params with [ c; _; _ ] -> Some c | _ -> None
-                    in
-                    Array.fold_left
-                      (fun acc l ->
-                        match definition l with
-                        | Some (r, rhs) -> (
-                            match (load_shape rhs, clos) with
-                            | Some (b, 24), Some c when b = c -> r :: acc
-                            | _ ->
-                                if call_target rhs = Some "ocaml_apply"
-                                then r :: acc
-                                else acc)
-                        | None -> acc)
-                      [] body
-                in
-                let ok = ref true in
-                Array.iteri
-                  (fun k ins ->
-                    match ins.cls with
-                    | Trivia | Pure _ | Shadow _ | Fresh_store _ -> ()
-                    | Slot_store _ | Carry_store _ -> ok := false
-                    | Root ->
-                        let s = trim body.(k) in
-                        let allowed =
-                          starts_with s "return"
-                          || ((starts_with s "jmp " || starts_with s "br ")
-                              && forward k s)
-                          || (match store_shape s with
-                              | Some ("v_argbuf", _) -> true
-                              | Some (base, _) -> List.mem base array_regs
-                              | None -> false)
-                          || (match definition s with
-                              | Some ("v_shadow", rhs) ->
-                                  call_target rhs
-                                  = Some "ocaml_gc_shadow_push"
-                              | Some ("v_argbuf", rhs) ->
-                                  starts_with rhs "stack_alloc "
-                              | _ -> false)
-                        in
-                        if not allowed then ok := false)
-                  instrs;
-                !ok
-            | _ -> false
-          in
-          Hashtbl.replace pure_memo name b;
-          b
+        Option.iter
+          (fun e -> live_externs.(e) <- true)
+          (Hashtbl.find_opt extern_id name)
   in
-  let activate name =
-    if not (Hashtbl.mem live_funcs name) then
-      match Hashtbl.find_opt funcs name with
-      | None -> if Hashtbl.mem externs name then Hashtbl.replace live_externs name ()
-      | Some f ->
-          Hashtbl.add live_funcs name ();
-          if generated_name name && f.f_bounce <> None then begin
-            let instrs = classify f in
-            Array.iteri
-              (fun k ins ->
-                match ins.cls with
-                | Trivia -> f.f_kept.(k) <- true
-                | Root -> push (AInstr (f, k))
-                | Slot_store off ->
-                    Hashtbl.replace slots_seen off ();
-                    register slot_stores off (f, k);
-                    if !slots_all || Hashtbl.mem live_slots off then
-                      push (AInstr (f, k))
-                | Carry_store off ->
-                    register carry_stores (f.f_item.name, off) (f, k);
-                    if
-                      Hashtbl.mem carry_all f.f_item.name
-                      || Hashtbl.mem carry_live (f.f_item.name, off)
-                    then push (AInstr (f, k))
-                | _ -> ())
-              instrs
-          end
-          else begin
-            (* Hand-written runtime, or a generated function whose
-               shape changed: whole or not at all. A runtime function
-               that knows where the globals start and is not one of
-               the two audited ones trips the slot guard, because it
-               may be reading slots by a computed offset. *)
-            Array.fill f.f_kept 0 (Array.length f.f_kept) true;
-            List.iter
-              (fun l ->
-                if
-                  (not (List.mem name globals_aware))
-                  && (let s = string_of_int globals_base in
-                      let n = String.length l and m = String.length s in
-                      let rec go i =
-                        i + m <= n && (String.sub l i m = s || go (i + 1))
-                      in
-                      go 0)
-                then
-                  trip_slots
-                    (Printf.sprintf
-                       "runtime function %s mentions the global area (%s)"
-                       name (trim l));
-                let fn_refs, amp = refs_in l in
-                List.iter (fun r -> push (AFunc r)) fn_refs;
-                List.iter
-                  (fun c -> if Hashtbl.mem consts c then push (AConst c))
-                  amp)
-              f.f_item.body
-          end
+  let push_amp name =
+    Option.iter (fun c -> push 1 c 0) (Hashtbl.find_opt const_id name)
+  in
+  let activate id =
+    let g = funcs.(id) in
+    if not g.g_live then begin
+      g.g_live <- true;
+      let fi = g.g_frag and it = item_of funcs_at.(id) in
+      match classification_of id with
+      | Some c ->
+          apply_guards id;
+          g.g_pa_pure <-
+            Array.map
+              (fun (_, target) ->
+                match Hashtbl.find_opt func_id target with
+                | Some d -> pure_part d
+                | None -> false)
+              c.c_pa;
+          for k = 0 to Bytes.length c.c_cls - 1 do
+            let tag = Char.code (Bytes.get c.c_cls k) in
+            if tag = cls_trivia then Bytes.set g.g_kept k '\x01'
+            else if tag = cls_root then push 4 id k
+            else if tag = cls_apply && not g.g_pa_pure.(c.c_arg.(k)) then
+              push 4 id k
+            else if tag = cls_slot_store then begin
+              let s = slot_global.(fi).(c.c_arg.(k)) in
+              seen_slots.(s) <- true;
+              slot_stores.(s) <- (id, k) :: slot_stores.(s);
+              if !slots_all || live_slots.(s) then push 4 id k
+            end
+            else if tag = cls_carry_store then begin
+              let key = (id, c.c_arg.(k)) in
+              Hashtbl.replace carry_stores key
+                ((id, k)
+                 :: Option.value (Hashtbl.find_opt carry_stores key)
+                      ~default:[]);
+              if carry_all.(id) || Hashtbl.mem carry_live key then push 4 id k
+            end
+          done
+      | None ->
+          (* Hand-written runtime, or a generated function whose shape
+             changed: whole or not at all. A runtime function that
+             knows where the globals start and is not one of the two
+             audited ones trips the slot guard, because it may be
+             reading slots by a computed offset. *)
+          Bytes.fill g.g_kept 0 (Bytes.length g.g_kept) '\x01';
+          let fp = fp_of id in
+          if fp.fp_globals_line >= 0 && not (List.mem it.i_name globals_aware)
+          then
+            trip_slots
+              (Printf.sprintf "runtime function %s mentions the global area (%s)"
+                 it.i_name
+                 (trim
+                    (line_string texts.(fi) parsed.(fi)
+                       (it.i_head + 1 + fp.fp_globals_line))));
+          Array.iteri
+            (fun i name ->
+              if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
+              else push_ref name)
+            fp.fp_refs
+    end
   in
   (* Unknown items are roots with all their references, so a shape a
      later section adds -- a Marshal code table is the obvious one --
      keeps whatever it names until someone teaches this pass what it
      is. *)
   List.iter
-    (fun it ->
+    (fun at ->
+      let it = item_of at in
       List.iter
-        (fun l ->
-          let fn_refs, amp = refs_in l in
-          List.iter (fun r -> push (AFunc r)) fn_refs;
-          List.iter (fun c -> if Hashtbl.mem consts c then push (AConst c)) amp)
-        (it.head :: it.body))
+        (fun (kind, name) -> if kind = 2 then push_amp name else push_ref name)
+        (it.i_head_refs @ it.i_body_refs);
+      (* A duplicate function is an unknown item with a function body,
+         and its references live in the function summary. *)
+      Option.iter
+        (fun fp ->
+          Array.iteri
+            (fun i name ->
+              if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
+              else push_ref name)
+            fp.fp_refs)
+        it.i_func)
     !unknowns;
-  if Hashtbl.mem funcs "main" then push (AFunc "main")
-  else warn "no main in the generated SA; nothing is removed";
-  let rec run () =
-    match !work with
-    | [] -> ()
-    | a :: rest ->
-        work := rest;
-        (match a with
-         | AFunc n -> activate n
-         | AConst n ->
-             if not (Hashtbl.mem live_consts n) then begin
-               Hashtbl.add live_consts n ();
-               (* A vtable const is the only way code becomes a value,
-                  so this edge is the whole closure story: partial
-                  application copies a closure that already exists,
-                  the trampoline calls through field 0, and a
-                  functor or a first-class package is a block of
-                  words whose closures were built somewhere kept. *)
-               match Hashtbl.find_opt consts n with
-               | Some it ->
-                   let fn_refs, _ = refs_in it.head in
-                   List.iter (fun r -> push (AFunc r)) fn_refs
-               | None -> ()
-             end
-         | ASlot off ->
-             if not (Hashtbl.mem live_slots off) then begin
-               Hashtbl.add live_slots off ();
-               List.iter
-                 (fun (f, k) -> push (AInstr (f, k)))
-                 (Option.value (Hashtbl.find_opt slot_stores off) ~default:[])
-             end
-         | ACarry (chunk, off) ->
-             if not (Hashtbl.mem carry_live (chunk, off)) then begin
-               Hashtbl.add carry_live (chunk, off) ();
-               List.iter
-                 (fun (f, k) -> push (AInstr (f, k)))
-                 (Option.value
-                    (Hashtbl.find_opt carry_stores (chunk, off))
-                    ~default:[])
-             end
-         | AReg (f, r) ->
-             if not (Hashtbl.mem f.f_needed r) then begin
-               Hashtbl.add f.f_needed r ();
-               List.iter
-                 (fun k -> push (AInstr (f, k)))
-                 (Option.value (Hashtbl.find_opt f.f_by_reg r) ~default:[])
-             end
-         | AInstr (f, k) ->
-             if not f.f_kept.(k) then begin
-               f.f_kept.(k) <- true;
-               match f.f_instrs with
-               | None -> ()
-               | Some instrs ->
-                   let ins = instrs.(k) in
-                   List.iter (fun r -> push (AReg (f, r))) ins.operands;
-                   List.iter (fun r -> push (AFunc r)) ins.fn_refs;
-                   List.iter (fun c -> push (AConst c)) ins.const_refs;
-                   Option.iter (fun off -> push (ASlot off)) ins.slot_load;
-                   Option.iter
-                     (fun off ->
-                       match Hashtbl.find_opt edge_in f.f_item.name with
-                       | Some src -> push (ACarry (src, off))
-                       | None -> ())
-                     ins.carry_load
-             end);
-        run ()
+  (match Hashtbl.find_opt func_id "main" with
+   | Some id -> push 0 id 0
+   | None -> warn "no main in the generated SA; nothing is removed");
+  let edge_in_id =
+    Array.map
+      (fun at ->
+        match Hashtbl.find_opt edge_in (item_of at).i_name with
+        | Some src -> Option.value (Hashtbl.find_opt func_id src) ~default:(-1)
+        | None -> -1)
+      funcs_at
   in
-  run ();
-  (* Initialization chunks with nothing left in them. The criteria
-     are deliberately literal: a shadow frame, at most the allocation
-     or immediate it answers with, its mirror, and one return. A chunk
+  while !sp > 0 do
+    sp := !sp - 3;
+    let tag = !stack.(!sp) and a = !stack.(!sp + 1) and b = !stack.(!sp + 2) in
+    if tag = 0 then activate a
+    else if tag = 1 then begin
+      if not live_consts.(a) then begin
+        live_consts.(a) <- true;
+        (* A vtable const is the only way code becomes a value, so
+           this edge is the whole closure story: partial application
+           copies a closure that already exists, the trampoline calls
+           through field 0, and a functor or a first-class package is
+           a block of words whose closures were built somewhere kept. *)
+        List.iter
+          (fun (kind, name) -> if kind <> 2 then push_ref name)
+          (item_of consts_at.(a)).i_head_refs
+      end
+    end
+    else if tag = 2 then begin
+      if not live_slots.(a) then begin
+        live_slots.(a) <- true;
+        List.iter (fun (f, k) -> push 4 f k) slot_stores.(a)
+      end
+    end
+    else if tag = 3 then begin
+      if not (Hashtbl.mem carry_live (a, b)) then begin
+        Hashtbl.add carry_live (a, b) ();
+        List.iter
+          (fun (f, k) -> push 4 f k)
+          (Option.value (Hashtbl.find_opt carry_stores (a, b)) ~default:[])
+      end
+    end
+    else if tag = 5 then begin
+      let g = funcs.(a) in
+      if Bytes.get g.g_needed b = '\x00' then begin
+        Bytes.set g.g_needed b '\x01';
+        let c = Option.get (classification_of a) in
+        for i = c.c_by_reg_start.(b) to c.c_by_reg_start.(b + 1) - 1 do
+          push 4 a c.c_by_reg.(i)
+        done
+      end
+    end
+    else begin
+      let g = funcs.(a) in
+      if Bytes.get g.g_kept b = '\x00' then begin
+        Bytes.set g.g_kept b '\x01';
+        let c = Option.get (classification_of a) in
+        for i = c.c_op_start.(b) to c.c_op_start.(b + 1) - 1 do
+          push 5 a c.c_operands.(i)
+        done;
+        let fp = fp_of a in
+        for i = fp.fp_ref_start.(b) to fp.fp_ref_start.(b + 1) - 1 do
+          let name = fp.fp_refs.(i) in
+          if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
+          else begin
+            (match Hashtbl.find_opt func_id name with
+             | Some d when starts_with name "ocaml_init_" ->
+                 Hashtbl.replace init_refs d
+                   ((a, b)
+                    :: Option.value (Hashtbl.find_opt init_refs d) ~default:[])
+             | _ -> ());
+            push_ref name
+          end
+        done;
+        let load = c.c_load.(b) in
+        if load > 0 then push 2 slot_global.(g.g_frag).(load - 1) 0
+        else if load < 0 && edge_in_id.(a) >= 0 then
+          push 3 edge_in_id.(a) c.c_carry_loads.(-load - 1)
+      end
+    end
+  done;
+  dce_mark "worklist";
+
+  (* Initialization chunks with nothing left in them. The criteria are
+     deliberately literal: a shadow frame, at most the allocation or
+     immediate it answers with, its mirror, and one return. A chunk
      holding an exception declaration does not qualify, because the
      identifier counter is a root -- a dead exception still consumes
      its unique number, so the numbers of the live ones do not move.
      Replacing the call with the immediate is safe because the only
      reader of the result is the next chunk's carry loads, and those
      are dead by the time the chunk is empty. *)
-  let init_refs = Hashtbl.create 16 in
-  Hashtbl.iter
-    (fun name f ->
-      if Hashtbl.mem live_funcs name then
-        match f.f_instrs with
-        | Some instrs ->
-            Array.iteri
-              (fun k ins ->
-                if f.f_kept.(k) then
-                  List.iter
-                    (fun r ->
-                      if starts_with r "ocaml_init_" then
-                        register init_refs r (name, k))
-                    ins.fn_refs)
-              instrs
-        | None -> ())
-    funcs;
   let removed_init = ref [] in
-  let main_rewrites = Hashtbl.create 16 in
+  let rewrites = Hashtbl.create 16 in
   List.iter
-    (fun (caller, k, res, callee, _) ->
-      match Hashtbl.find_opt funcs callee with
-      | Some f when Hashtbl.mem live_funcs callee && f.f_instrs <> None ->
-          let body = Array.of_list f.f_item.body in
-          let kept_lines =
-            Array.to_list (Array.mapi (fun i l -> (i, l)) body)
-            |> List.filter (fun (i, _) -> f.f_kept.(i))
-            |> List.map (fun (_, l) -> trim l)
-            |> List.filter (fun s ->
-                   s <> ""
-                   && not
-                        (String.length s > 1
-                        && s.[String.length s - 1] = ':'
-                        && Option.map snd (ident_at s 0) = Some (String.length s - 1)))
-          in
-          let harmless s =
-            (match definition s with
-             | Some ("v_shadow", rhs) -> call_target rhs = Some "ocaml_gc_shadow_push"
-             | Some (_, rhs) ->
-                 is_integer rhs || call_target rhs = Some "ocaml_alloc"
-             | None -> false)
-            || (match store_shape s with Some ("v_shadow", _) -> true | _ -> false)
-            || starts_with s "return "
-          in
-          let returns = List.filter (fun s -> starts_with s "return") kept_lines in
+    (fun (caller, _, k, res, callee, _) ->
+      match Hashtbl.find_opt func_id callee with
+      | Some id when funcs.(id).g_live && classification_of id <> None ->
+          let fi = funcs.(id).g_frag and it = item_of funcs_at.(id) in
+          let returns = ref 0 and harmless = ref true in
+          let b = ref 0 in
+          while !harmless && !b < Bytes.length funcs.(id).g_kept do
+            if Bytes.get funcs.(id).g_kept !b <> '\x00' then begin
+              let s =
+                trim (line_string texts.(fi) parsed.(fi) (it.i_head + 1 + !b))
+              in
+              let label =
+                String.length s > 1
+                && s.[String.length s - 1] = ':'
+                && Option.map snd (ident_at s 0) = Some (String.length s - 1)
+              in
+              if s <> "" && not label then begin
+                if starts_with s "return" then incr returns;
+                let ok =
+                  (match definition s with
+                   | Some ("v_shadow", rhs) ->
+                       call_target rhs = Some "ocaml_gc_shadow_push"
+                   | Some (_, rhs) ->
+                       is_integer rhs || call_target rhs = Some "ocaml_alloc"
+                   | None -> false)
+                  || (match store_shape s with
+                      | Some ("v_shadow", _) -> true
+                      | _ -> false)
+                  || starts_with s "return "
+                in
+                if not ok then harmless := false
+              end
+            end;
+            incr b
+          done;
           if
-            List.length returns = 1 && List.for_all harmless kept_lines
-            && Option.value (Hashtbl.find_opt init_refs callee) ~default:[]
+            !harmless && !returns = 1
+            && Option.value (Hashtbl.find_opt init_refs id) ~default:[]
                = [ (caller, k) ]
           then begin
             removed_init := callee :: !removed_init;
-            Hashtbl.remove live_funcs callee;
-            Hashtbl.replace main_rewrites (caller, k) res
+            funcs.(id).g_live <- false;
+            Hashtbl.replace rewrites (caller, k) res
           end
       | _ -> ())
-    !init_calls;
+    init_calls;
+  dce_mark "init-removal";
   (* Printing preserves the original order and the original lines.
      The pass deletes; it does not renumber slots, shadow frames,
      registers or consts, because every renumbering is a chance to
      introduce the bug this pass exists to not have, and the backend
-     does not care that the numbers have holes in them. *)
-  let out = Buffer.create 65536 in
+     does not care that the numbers have holes in them. Contiguous
+     kept lines copy straight out of the fragment text in one piece;
+     a line carrying a symbolic slot, and the one rewrite an emptied
+     init chunk leaves behind, are the only lines printed alone. *)
+  let total_text =
+    Array.fold_left (fun a t -> a + String.length t) 0 texts
+  in
+  let out = Buffer.create (max 65536 (total_text / 2)) in
   let lines_after = ref 0 in
-  let emit_line l =
-    Buffer.add_string out l;
+  let emit_line fi i =
+    let p = parsed.(fi) in
+    if Bytes.get p.p_slot_ref i <> '\x00' then
+      Buffer.add_string out (resolve (line_string texts.(fi) p i))
+    else begin
+      let a, b = line_range texts.(fi) p i in
+      Buffer.add_substring out texts.(fi) a (b - a)
+    end;
     Buffer.add_char out '\n';
     incr lines_after
   in
-  (* Lines are counted the way wc -l counts the file the caller
-     writes, so the final empty tail piece is not a line. *)
-  let emit_lines ls = List.iter emit_line ls in
-  List.iteri
-    (fun fi fr ->
-      emit_lines fr.fr_preamble;
-      List.iter
-        (fun it ->
+  let emit_run fi a b =
+    (* Lines [a, b), all kept, none carrying a slot reference. *)
+    if b > a then begin
+      let p = parsed.(fi) in
+      let start = p.p_off.(a) in
+      let stop =
+        if b < Array.length p.p_off then p.p_off.(b)
+        else String.length texts.(fi)
+      in
+      Buffer.add_substring out texts.(fi) start (stop - start);
+      if b = Array.length p.p_off && not p.p_ends_nl then
+        Buffer.add_char out '\n';
+      lines_after := !lines_after + (b - a)
+    end
+  in
+  let emit_range fi (a, b) =
+    let p = parsed.(fi) in
+    let run = ref a in
+    for i = a to b - 1 do
+      if Bytes.get p.p_slot_ref i <> '\x00' then begin
+        emit_run fi !run i;
+        emit_line fi i;
+        run := i + 1
+      end
+    done;
+    emit_run fi !run b
+  in
+  (* The split index, built while the offsets are in hand. The
+     splitter used to re-lex the whole .sa in Python to learn where
+     the items sit and what they call, which was most of its seven
+     seconds on an edit; this pass knows all of it, so it writes it
+     down. The format is versioned and item-shaped rather than
+     chunk-shaped on purpose: chunking is the splitter's policy, and
+     bear's batch cache and direct object mode want the same items
+     under a different policy, so nothing here bakes in a budget.
+     A shape the index cannot spell -- an unknown item, a const with
+     a body -- invalidates the whole index and the splitter falls
+     back to reading the text, which is slow and correct. *)
+  let index = Buffer.create 4096 in
+  let index_ok = ref true in
+  let stamp_tbl = Hashtbl.create 4096 and stamp = ref 0 in
+  let index_item fi ii it start head_start head_end nbody =
+    let kind =
+      match it.i_kind with
+      | Func -> "f"
+      | Const -> "c"
+      | Extern -> "e"
+      | Unknown -> "?"
+    in
+    if
+      it.i_kind = Unknown
+      || (it.i_kind <> Func && it.i_end <> it.i_head + 1)
+      || String.contains it.i_name ' ' || String.contains it.i_name ','
+    then index_ok := false
+    else begin
+      let calls = ref [] and amps = ref [] in
+      (match it.i_func with
+       | Some fp when it.i_kind = Func ->
+           let id = item_func.(fi).(ii) in
+           if id < 0 then index_ok := false
+           else begin
+             stamp := !stamp + 2;
+             let g = funcs.(id) in
+             for b = 0 to Bytes.length g.g_kept - 1 do
+               (* A rewritten line calls nothing any more: the chunk
+                  it named is gone, and an index that still named it
+                  would send the splitter looking for a function the
+                  program does not define. *)
+               if
+                 Bytes.get g.g_kept b <> '\x00'
+                 && not (Hashtbl.mem rewrites (id, b))
+               then
+                 for i = fp.fp_ref_start.(b) to fp.fp_ref_start.(b + 1) - 1 do
+                   let kind = Char.code (Bytes.get fp.fp_ref_kind i) in
+                   if kind = 1 || kind = 2 then begin
+                     let name = fp.fp_refs.(i) in
+                     let mark = !stamp + (if kind = 2 then 1 else 0) in
+                     if Hashtbl.find_opt stamp_tbl name <> Some mark then begin
+                       (* One table for both lists: a name called and
+                          also taken by address needs both marks, so
+                          the second list re-stamps and a third
+                          mention may repeat it. The splitter reads
+                          these into sets, where a repeat costs
+                          nothing and a missing name would cost the
+                          link. *)
+                       Hashtbl.replace stamp_tbl name mark;
+                       if kind = 1 then calls := name :: !calls
+                       else amps := name :: !amps
+                     end
+                   end
+                 done
+             done
+           end
+       | _ -> ());
+      Printf.bprintf index "%s %s %d %d %d %d %d %s %s %s\n" kind it.i_name
+        start head_start head_end (Buffer.length out - 1) nbody
+        (Option.value it.i_vtable ~default:"-")
+        (match !calls with [] -> "-" | xs -> String.concat "," (List.rev xs))
+        (match !amps with [] -> "-" | xs -> String.concat "," (List.rev xs))
+    end
+  in
+  let preamble_end =
+    let a, b = parsed.(0).p_preamble in
+    emit_range 0 (a, b);
+    Buffer.length out
+  in
+  let pending = ref [] in (* trailing trivia ranges, (fragment, a, b) *)
+  for fi = 0 to nfrag - 1 do
+    let p = parsed.(fi) in
+    if Array.length p.p_items = 0 then begin
+      let a, b = p.p_tail in
+      if b > a then pending := !pending @ [ (fi, a, b) ]
+    end
+    else begin
+      Array.iteri
+        (fun ii it ->
           let keep =
-            match it.kind with
+            match it.i_kind with
             | Func ->
-                (match Hashtbl.find_opt funcs it.name with
-                 | Some f when f.f_item == it -> Hashtbl.mem live_funcs it.name
-                 | _ -> true (* duplicate, kept as unknown *))
-            | Const when it.body = [] -> Hashtbl.mem live_consts it.name
-            | Extern when it.body = [] -> Hashtbl.mem live_externs it.name
+                let id = item_func.(fi).(ii) in
+                id < 0 (* duplicate, kept as unknown *) || funcs.(id).g_live
+            | Const when it.i_end = it.i_head + 1 ->
+                live_consts.(Hashtbl.find const_id it.i_name)
+            | Extern when it.i_end = it.i_head + 1 ->
+                live_externs.(Hashtbl.find extern_id it.i_name)
             | _ -> true
           in
+          let trivia_ranges =
+            if ii = 0 then begin
+              let rs = !pending @ [ (fi, it.i_trivia, it.i_head) ] in
+              pending := [];
+              rs
+            end
+            else [ (fi, it.i_trivia, it.i_head) ]
+          in
           if keep then begin
-            emit_lines it.trivia;
-            emit_line it.head;
-            match (it.kind, Hashtbl.find_opt funcs it.name) with
-            | Func, Some f when f.f_item == it ->
-                List.iteri
-                  (fun k l ->
-                    if f.f_kept.(k) then
-                      match
-                        Hashtbl.find_opt main_rewrites (it.name, k)
-                      with
-                      | Some res -> emit_line (Printf.sprintf "    %s = 1" res)
-                      | None -> emit_line l)
-                  it.body
-            | _ -> emit_lines it.body
+            let start = Buffer.length out in
+            List.iter (fun (f, a, b) -> emit_range f (a, b)) trivia_ranges;
+            let head_start = Buffer.length out in
+            emit_line fi it.i_head;
+            let head_end = Buffer.length out - 1 in
+            let id = item_func.(fi).(ii) in
+            let nbody = ref 0 in
+            if it.i_kind = Func && id >= 0 then begin
+              let g = funcs.(id) in
+              let run = ref (-1) in
+              let flush upto =
+                if !run >= 0 then begin
+                  emit_run fi (it.i_head + 1 + !run) (it.i_head + 1 + upto);
+                  run := -1
+                end
+              in
+              for b = 0 to Bytes.length g.g_kept - 1 do
+                if Bytes.get g.g_kept b = '\x00' then flush b
+                else begin
+                  incr nbody;
+                  match Hashtbl.find_opt rewrites (id, b) with
+                  | Some res ->
+                      flush b;
+                      Printf.bprintf out "    %s = 1\n" res;
+                      incr lines_after
+                  | None ->
+                      if Bytes.get p.p_slot_ref (it.i_head + 1 + b) <> '\x00'
+                      then begin
+                        flush b;
+                        emit_line fi (it.i_head + 1 + b)
+                      end
+                      else if !run < 0 then run := b
+                end
+              done;
+              flush (Bytes.length g.g_kept)
+            end
+            else begin
+              nbody := it.i_end - it.i_head - 1;
+              emit_range fi (it.i_head + 1, it.i_end)
+            end;
+            index_item fi ii it start head_start head_end !nbody
           end)
-        fr.fr_items;
-      (* Every fragment but the last contributes its tail as lines;
-         the last tail's final empty piece is the file's last newline,
-         which emit_line has already written. *)
-      let tail =
-        if fi = List.length fragments - 1 then
-          match List.rev fr.fr_tail with "" :: rest -> List.rev rest | _ -> fr.fr_tail
-        else fr.fr_tail
-      in
-      emit_lines tail)
-    fragments;
-  let count_lines ls = List.length ls in
-  let lines_before =
-    List.fold_left
-      (fun a fr ->
-        a + count_lines fr.fr_preamble
-        + List.fold_left
-            (fun a it -> a + count_lines it.trivia + 1 + count_lines it.body)
-            0 fr.fr_items
-        + count_lines fr.fr_tail)
-      0 fragments
-    - (match List.rev fragments with
-       | { fr_tail; _ } :: _ -> (match List.rev fr_tail with "" :: _ -> 1 | _ -> 0)
-       | [] -> 0)
+        p.p_items;
+      let a, b = p.p_tail in
+      if b > a then pending := [ (fi, a, b) ]
+    end
+  done;
+  List.iter (fun (f, a, b) -> emit_range f (a, b)) !pending;
+  dce_mark "emit";
+  let sa = Buffer.contents out in
+  let split_index =
+    if not !index_ok then None
+    else
+      Some
+        (Printf.sprintf "ocaml-sa-split-index 1 %d %s\npreamble %d\n%s"
+           (String.length sa)
+           (Digest.to_hex (Digest.string sa))
+           preamble_end (Buffer.contents index))
   in
-  ( Buffer.contents out,
-    { lines_before;
+  dce_mark "index digest";
+  let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
+  ( sa,
+    { lines_before =
+        Array.fold_left (fun a p -> a + Array.length p.p_off) 0 parsed;
       lines_after = !lines_after;
-      funcs_before = Hashtbl.length funcs;
-      funcs_after = Hashtbl.length live_funcs;
-      consts_before = Hashtbl.length consts;
-      consts_after = Hashtbl.length live_consts;
-      externs_before = Hashtbl.length externs;
-      externs_after = Hashtbl.length live_externs;
-      slots_live = (if !slots_all then Hashtbl.length slots_seen else Hashtbl.length live_slots);
-      slots_total = Hashtbl.length slots_seen;
+      funcs_before = Array.length funcs;
+      funcs_after =
+        Array.fold_left (fun n g -> if g.g_live then n + 1 else n) 0 funcs;
+      consts_before = Array.length consts_at;
+      consts_after = count_true live_consts;
+      externs_before = Array.length externs_at;
+      externs_after = count_true live_externs;
+      slots_live = (if !slots_all then count_true seen_slots else count_true live_slots);
+      slots_total = count_true seen_slots;
       init_removed = List.rev !removed_init;
-      warnings = List.rev !warnings } )
+      warnings = List.rev !warnings;
+      summaries_hit = !summary_hits; summaries_missed = !summary_misses },
+    split_index )
 
-let eliminate sa = eliminate_fragments [ parse sa ]
+(* One saved .sa, no cache and no symbolic slots: the --dce-only path,
+   and the reference the fragment path has to match byte for byte. *)
+let eliminate sa =
+  let sa, st, _ =
+    eliminate_texts ~jobs:1 ~resolve:(fun s -> s) [ sa ]
+  in
+  (sa, st)

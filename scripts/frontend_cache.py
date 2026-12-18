@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 
-ENV_KEYS = ["OCAML_SA_NO_DCE", "OCAML_SA_FN_LIMIT", "OCAML_SA_EXITS",
+ENV_KEYS = ["OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_SA_FN_LIMIT", "OCAML_SA_EXITS",
             "OCAML_SA_STDLIB", "OCAML_SA_LIBRARIES",
             "OCAML_SA_LIBRARY_CMI"]
 
@@ -83,32 +83,43 @@ def main():
     os.makedirs(a.cache_dir, exist_ok=True)
     cached = os.path.join(a.cache_dir, key + ".sa")
     timing = bool(os.environ.get("OCAML_SA_TIMING"))
-    if os.path.exists(cached):
-        # Hard link when the filesystem allows it; the .sa is 150MB
-        # on the big target and copying it is not free either.
-        if os.path.exists(a.out):
-            os.remove(a.out)
+    def place(src, dst):
+        if os.path.exists(dst):
+            os.remove(dst)
         try:
-            os.link(cached, a.out)
+            os.link(src, dst)
         except OSError:
             import shutil
-            shutil.copyfile(cached, a.out)
+            shutil.copyfile(src, dst)
+
+    if os.path.exists(cached):
+        # Hard link when the filesystem allows it; the .sa is 150MB
+        # on the big target and copying it is not free either. The
+        # split index rides along, because it describes exactly these
+        # bytes; a hit that restored one without the other would hand
+        # the splitter last build's map, which its digest check would
+        # refuse at the price of the slow path.
+        place(cached, a.out)
+        if os.path.exists(cached + ".idx"):
+            place(cached + ".idx", a.out + ".idx")
+        elif os.path.exists(a.out + ".idx"):
+            os.remove(a.out + ".idx")
         if timing:
             sys.stderr.write("ocaml-sa: frontend: cache hit (%.2fs to "
                              "hash and link)\n" % (time.time() - t0))
         return 0
     # Unlink first: OUT may be a hard link into the cache from an
     # earlier hit, and the frontend truncating it in place would
-    # rewrite that cache entry with this build's output.
-    if os.path.exists(a.out):
-        os.remove(a.out)
+    # rewrite that cache entry with this build's output. The index
+    # has exactly the same hazard.
+    for p in (a.out, a.out + ".idx"):
+        if os.path.exists(p):
+            os.remove(p)
     rc = subprocess.run(cmd).returncode
     if rc == 0 and os.path.exists(a.out):
-        try:
-            os.link(a.out, cached)
-        except OSError:
-            import shutil
-            shutil.copyfile(a.out, cached)
+        place(a.out, cached)
+        if os.path.exists(a.out + ".idx"):
+            place(a.out + ".idx", cached + ".idx")
         if timing:
             sys.stderr.write("ocaml-sa: frontend: cache miss, stored "
                              "(%.2fs total)\n" % (time.time() - t0))
