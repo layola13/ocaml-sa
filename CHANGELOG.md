@@ -4,6 +4,40 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.19 — TUI 三刀：分配器、浮点解析、Printf 直通
+
+- 剖面说卡顿不在终端，在三处：分配器在堆碎片化后每次小分配从头
+  扫 size bucket，float_of_string 为 "0.05" 跑大整数除法，每个
+  字面量 Printf 走通用 CamlinternalFormat 引擎。这一节三处都砍。
+- 分配器先从记住的 carve 块切小块，再看 bucket；carve 块从最大
+  空闲处补充而不是最小够用的，sweep 的最大空洞留作下一块，bump
+  指针退过死堆尾而不是记账。信号轮询离开分配快路径改 1024 次
+  分配倒计时，阻塞出口仍显式 poll。堆增长不再盲目翻倍：目标四倍
+  活集，远超需要的 committed 页还给内核。Gc.minor 不再跑全量
+  回收，这里没有 minor heap。
+- float_of_string 标准精确快路径：尾数在 2^53 内、十进制指数在
+  22 内，两边都是精确 double，一次乘除以精确的 10 的幂就是正确
+  舍入；尾随零不进尾数，catalog 的 1.2500000000000000000 照样
+  合格。其余长数字、次正规数、十六进制、ties 原样走大整数。
+- 字面量格式加常见转换（%d %i %u %x %X %o %s %b %c、字面量
+  padding）的 Printf 编译成运行时一遍扫描编译器从 typed format
+  tree 编码的规格串，padding 语义是类型检查器的，不重猜。浮点、
+  %S、%a、precision、参数 padding、%#d 分组、部分应用、channel
+  中间 flush 全部退回官方引擎。求值顺序保持 stock。
+- 两处测试原来靠寄存器复用而不是存活语义，Printf 改动把它们叫
+  醒了：85_weak 的中间 ephemeron 再没被提过，signals finaliser
+  的值坐在影子槽里熬过两次回收。两处按 86_finalise 的 helper
+  形状改明说。snapshot 对按新运行时更新。
+- 读数（ococ 0.1.24 pty，同驱动）：catalog 解码 25.1 到约 9.9
+  CPU 秒，RSS 641 到 226 MiB，GC 暂停合计 4.25s/最长 490ms 到
+  0.88s/94ms；打字 97 到 44 CPU ms 一帧，debug-fps 7.6 到 20，
+  单键回显中位 31ms（安静机器），空闲 10s 0.04 CPU 秒零输出。
+  下一层是调用固定税：ocaml_apply、shadow_push、状态指针线性
+  扫表，加上 bear 的寄存器分配和小函数内联，清单已整理。
+- 门禁：全量 213 过 0 败（26m15s），新语料 100_perf_paths 在内。
+  Unix 32，threads 27 过 1 known-fail，IO 115，signals 12，
+  sweep 1344/1344，printf matrix 6,135,506 字节逐字节一致。
+
 ## 0.1.18 — Unix.access 的回归语料：依赖门那条形状钉进门禁
 
 - 用户报的 optional tools not found（zstd、ffmpeg、rg 装了却报

@@ -2531,6 +2531,168 @@ let const_string e = Option.map (String.concat "") (const_string_pieces e)
 let folded_string e =
   match e.exp_desc with Texp_apply _ -> const_string e | _ -> None
 
+
+(* Printf with a literal format, straight through. The generic
+   path is the official CamlinternalFormat, and it earns its keep
+   on %a, %t, %(%) and the float conversions, but a TUI frame
+   asks it for "\027[38;2;%d;%d;%dm" a few hundred times and pays
+   for all of it every time: the format tree itself is rebuilt as
+   heap blocks at each call site, because the Typedtree spells it
+   as constructors, then a closure per conversion walks it, an
+   accumulator list collects the pieces, and a Buffer joins them.
+   The profile put convert_int alone at 15% of a typing frame and
+   one sprintf at 31 microseconds.
+
+   So when the format is a literal tree made only of literal text,
+   %d/%i/%u/%x/%X/%o with literal padding, %s, %b, %c and %!, and
+   the call supplies exactly the arguments it wants, the compiler
+   encodes the tree once into a specification string and the
+   runtime's fmt_fast writes the whole result in one pass over one
+   growing buffer. The encoding comes from the tree rather than
+   the original spelling, because the type checker has already
+   settled what %05s and %-05d mean (right and left padding, not
+   zeros) and re-deriving that in the runtime would be a second
+   place to get it wrong. Everything else -- floats, %S, %a,
+   precision, argument padding, the %#d underscore shape, a format
+   that is not a literal, a partial application -- declines and
+   generates through CamlinternalFormat exactly as before, so the
+   format matrix still referees the hard shapes and this path only
+   has to be right about the plain ones.
+
+   A %! in the middle of a channel format also declines: stock
+   flushes what came before it and buffers what comes after, and
+   one string plus one flush cannot say that. In sprintf and
+   bprintf a flush is a no-op in the official code, so it simply
+   drops out of the specification. *)
+type fast_printf = {
+  fp_kind : string;
+  fp_target : expression option;
+  fp_spec : string;
+  fp_flush : bool;
+  fp_args : expression list;
+}
+
+let fast_format_spec e =
+  let cstr e =
+    match e.exp_desc with
+    | Texp_construct (_, c, args) -> Some (c.Types.cstr_name, args)
+    | _ -> None
+  in
+  let padding e =
+    match cstr e with
+    | Some ("No_padding", []) -> Some ('N', 0)
+    | Some ("Lit_padding", [ ty; w ]) -> (
+        match (cstr ty, w.exp_desc) with
+        | Some (("Left" | "Right" | "Zeros") as t, []),
+          Texp_constant (Const_int n) when n >= 0 ->
+            Some ((if t = "Left" then 'L' else if t = "Right" then 'R' else 'Z'), n)
+        | _ -> None)
+    | _ -> None
+  in
+  let iconv e =
+    match cstr e with
+    | Some (("Int_d" | "Int_i"), []) -> Some "d-0"
+    | Some (("Int_pd" | "Int_pi"), []) -> Some "d+0"
+    | Some (("Int_sd" | "Int_si"), []) -> Some "ds0"
+    | Some ("Int_x", []) -> Some "x-0"
+    | Some ("Int_Cx", []) -> Some "x-1"
+    | Some ("Int_X", []) -> Some "X-0"
+    | Some ("Int_CX", []) -> Some "X-1"
+    | Some ("Int_o", []) -> Some "o-0"
+    | Some ("Int_Co", []) -> Some "o-1"
+    | Some ("Int_u", []) -> Some "u-0"
+    | _ -> None
+  in
+  match cstr e with
+  | Some ("Format", [ fmt; _ ]) ->
+      let buf = Buffer.create 64 in
+      let nargs = ref 0 in
+      let flush = ref false and flush_mid = ref false in
+      let rec walk e =
+        match cstr e with
+        | Some ("End_of_format", []) -> true
+        | Some ("Flush", [ rest ]) ->
+            flush := true;
+            walk rest
+        | Some (name, args) ->
+            (* Anything real after a flush makes that flush a
+               middle one, which the caller may or may not accept. *)
+            if !flush then flush_mid := true;
+            (match (name, args) with
+             | "String_literal", [ s; rest ] -> (
+                 match s.exp_desc with
+                 | Texp_constant (Const_string (text, _, _)) ->
+                     Printf.bprintf buf "L%d;" (String.length text);
+                     Buffer.add_string buf text;
+                     walk rest
+                 | _ -> false)
+             | "Char_literal", [ c; rest ] -> (
+                 match c.exp_desc with
+                 | Texp_constant (Const_char ch) ->
+                     Buffer.add_string buf "L1;";
+                     Buffer.add_char buf ch;
+                     walk rest
+                 | _ -> false)
+             | "Int", [ conv; pad; prec; rest ] -> (
+                 match (iconv conv, padding pad, cstr prec) with
+                 | Some c, Some (ty, w), Some ("No_precision", []) ->
+                     Printf.bprintf buf "I%s%c%d;" c ty w;
+                     incr nargs;
+                     walk rest
+                 | _ -> false)
+             | "String", [ pad; rest ] -> (
+                 match padding pad with
+                 | Some (ty, w) ->
+                     Printf.bprintf buf "S%c%d;" ty w;
+                     incr nargs;
+                     walk rest
+                 | None -> false)
+             | "Bool", [ pad; rest ] -> (
+                 match padding pad with
+                 | Some (ty, w) ->
+                     Printf.bprintf buf "B%c%d;" ty w;
+                     incr nargs;
+                     walk rest
+                 | None -> false)
+             | "Char", [ rest ] ->
+                 Buffer.add_char buf 'C';
+                 incr nargs;
+                 walk rest
+             | _ -> false)
+        | None -> false
+      in
+      if walk fmt then Some (Buffer.contents buf, !nargs, !flush, !flush_mid)
+      else None
+  | _ -> None
+
+let fast_printf_plan fn args =
+  match fn.exp_desc with
+  | Texp_ident (path, _, _) -> (
+      match stdlib_module (canon_path path) with
+      | Some ("Printf", (("sprintf" | "printf" | "eprintf" | "fprintf"
+                          | "bprintf") as kind)) ->
+          let target, rest =
+            match (kind, args) with
+            | ("fprintf" | "bprintf"), t :: rest -> (Some t, rest)
+            | _ -> (None, args)
+          in
+          (match rest with
+           | fmt :: conv -> (
+               match fast_format_spec fmt with
+               | Some (spec, n, flush, mid)
+                 when n = List.length conv
+                      && (not mid
+                          || kind = "sprintf" || kind = "bprintf")
+                      && (kind <> "bprintf"
+                          || List.mem_assoc "Buffer" !unit_modules) ->
+                   Some { fp_kind = kind; fp_target = target;
+                          fp_spec = spec; fp_flush = flush && not mid;
+                          fp_args = conv }
+               | _ -> None)
+           | [] -> None)
+      | _ -> None)
+  | _ -> None
+
 let rec gen f (env : env) e : string =
   match folded_string e with
   | Some s ->
@@ -3916,7 +4078,47 @@ and gen_apply f env loc fn args =
   match List.find_opt (fun a -> a = None) args with
   | None ->
       let args = List.map Option.get args in
-      (match direct_prim fn (List.length args) with
+      (match fast_printf_plan fn args with
+       | Some plan ->
+           (* Arguments right to left and the channel or buffer
+              last, the order the generic application would have
+              used; the format between them had no effect to
+              order. The conversion words travel in one block,
+              which is also what roots the strings while fmt_fast
+              allocates its buffer. *)
+           let regs = gen_right_to_left gen f env plan.fp_args in
+           let target = Option.map (gen f env) plan.fp_target in
+           let spec = gen_string_literal f plan.fp_spec in
+           let argv =
+             if regs = [] then empty_array_reg f else alloc_block f 0 regs
+           in
+           let text =
+             apply_regs f (runtime_value f loc "fmt_fast") [ spec; argv ]
+           in
+           (match (plan.fp_kind, target) with
+            | "sprintf", _ -> text
+            | "bprintf", Some b ->
+                let _ =
+                  apply_regs f (unit_value f loc "Buffer" "add_string")
+                    [ b; text ]
+                in
+                unit_reg f
+            | _, _ ->
+                let oc =
+                  match (plan.fp_kind, target) with
+                  | _, Some c -> c
+                  | "eprintf", None -> runtime_value f loc "stderr"
+                  | _ -> runtime_value f loc "stdout"
+                in
+                let _ =
+                  apply_regs f (runtime_value f loc "output_string")
+                    [ oc; text ]
+                in
+                if plan.fp_flush then
+                  ignore (apply_regs f (runtime_value f loc "flush") [ oc ]);
+                unit_reg f)
+       | None -> (
+      match direct_prim fn (List.length args) with
        | Some entry ->
            entry.prim_gen f env loc (gen_right_to_left gen f env args)
        | None -> (
@@ -3935,7 +4137,7 @@ and gen_apply f env loc fn args =
               wrapper closure and the positions already line up. *)
            let regs = gen_right_to_left gen f env args in
            let clos = gen f env fn in
-           apply_regs f clos regs))
+           apply_regs f clos regs)))
   | Some _ ->
       (* Holes, which is what f ~c:3 leaves when a and b come first.
          Stock does not eta-expand the whole application, and the
@@ -6528,7 +6730,26 @@ and gen_stdlib_module f env loc m name args =
       let x = fresh f in
       emit f "%s = sitofp %s" x b;
       box_float f x
-  | ("Gc", ("minor" | "major" | "full_major" | "compact")) ->
+  | ("Gc", "minor") ->
+      (* There is no minor heap, so a minor collection has nothing
+         to collect, and spelling it as a full mark-sweep was not
+         a harmless approximation: ococ calls Gc.minor after each
+         large provider in its catalog because stock makes that
+         call nearly free, and here every one bought a full pause
+         over the whole heap, up to half a second of it. What
+         stock's minor does not promise is exactly what this
+         leaves undone -- weak arrays keep their dead keys until
+         a major, finalisers wait, alarms wait -- so the one
+         thing left is running calls an earlier collection already
+         queued, which any explicit Gc call does. Reclamation
+         stays exhaustion-driven, where the collector knows the
+         live set and the request together. *)
+      arity 1;
+      let _ = regs () in
+      let _ = call "ocaml_gc_run_pending" [] in
+      check_exn f;
+      unit_reg f
+  | ("Gc", ("major" | "full_major" | "compact")) ->
       arity 1;
       let _ = regs () in
       let _ = call "ocaml_gc_collect_now" [] in
@@ -7471,6 +7692,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
       end
       else if
         direct_prim fn (List.length args) <> None
+        || fast_printf_plan fn args <> None
         || is_exact_stdlib fn (List.length args) || qualified_unknown
       then begin
         let r = gen_here f env e in
@@ -7945,6 +8167,11 @@ L_OVER:
     return 0
 L_OK:
     store st+40, nt as i64
+    // memset even for small frames, unlike ocaml_alloc's zeroing:
+    // a shadow frame mirrors every register a function touches, so
+    // it is usually far wider than a heap block, and a word loop in
+    // SA -- every variable round-tripping a stack slot -- measured
+    // slower than the call it was meant to save.
     m = call @memset(&top, 0, bytes)
     return top
 
@@ -7965,8 +8192,8 @@ L_ENTRY:
 L_ENTRY:
     base = load st+0 as i64
     off = sub p, base
-    word = sdiv off, 8
-    byte = sdiv word, 8
+    word = lshr off, 3
+    byte = lshr word, 3
     bm = load st+56 as i64
     q = add bm, byte
     v = load q+0 as u8
@@ -7979,8 +8206,8 @@ L_ENTRY:
 L_ENTRY:
     base = load st+0 as i64
     off = sub p, base
-    word = sdiv off, 8
-    byte = sdiv word, 8
+    word = lshr off, 3
+    byte = lshr word, 3
     bm = load st+56 as i64
     q = add bm, byte
     v = load q+0 as u8
@@ -8032,10 +8259,42 @@ L_NO:
     return 0
 
 // Mark on push, so the stack holds each live object at most once
-// and its size is bounded by the object count.
+// and its size is bounded by the object count. The object test and
+// the bitmap read are ocaml_gc_is_obj and ocaml_gc_bit written out
+// here, because the marker asks once per field of every live block
+// and two calls per field were a real slice of every pause; the
+// standalone copies stay for the registry and key checks, which
+// ask rarely.
 @ocaml_gc_mark_value(st: i64, v: i64) -> void:
 L_ENTRY:
-    ok = call @ocaml_gc_is_obj(st, v)
+    odd = and v, 1
+    br odd -> L_NO, L_V1
+L_V1:
+    z = eq v, 0
+    br z -> L_NO, L_V2
+L_V2:
+    base = load st+0 as i64
+    voff = sub v, base
+    lo = slt voff, 8
+    br lo -> L_NO, L_V3
+L_V3:
+    committed = load st+8 as i64
+    hi = sge voff, committed
+    br hi -> L_NO, L_V4
+L_V4:
+    a = and voff, 15
+    al = eq a, 8
+    br al -> L_V5, L_NO
+L_V5:
+    hoff = sub voff, 8
+    bword = lshr hoff, 3
+    bbyte = lshr bword, 3
+    bm = load st+56 as i64
+    bq = add bm, bbyte
+    bv = load bq+0 as u8
+    bsh = and bword, 7
+    bone = shl 1, bsh
+    ok = and bv, bone
     br ok -> L_GO, L_NO
 L_NO:
     return
@@ -8194,16 +8453,18 @@ L_DONE:
     return
 
 // Free lists: exact buckets up to 128 words (state+256, one slot
-// per even size), one first-fit list past that. The sweep coalesces
-// adjacent dead space before anything lands here, which is what
-// keeps a non-moving heap usable without a compactor.
+// per even size, running to state+776), one first-fit list past
+// that, and one carve block at state+776 that ocaml_gc_try cuts
+// small allocations from directly. The sweep coalesces adjacent
+// dead space before anything lands here, which is what keeps a
+// non-moving heap usable without a compactor.
 @ocaml_gc_push_free(st: i64, p: i64, total: i64) -> void:
 L_ENTRY:
     store p+0, total as i64
     small = sle total, 128
     br small -> L_B, L_L
 L_B:
-    idx = sdiv total, 2
+    idx = lshr total, 1
     off = mul idx, 8
     slot = add st, 256
     slot = add slot, off
@@ -9573,11 +9834,13 @@ L_SWEEP:
     slots = add st, 256
     m = call @memset(&slots, 0, 520)
     store st+136, 0 as i64
+    store st+776, 0 as i64
     base = load st+0 as i64
     bump = load st+16 as i64
     limit = add base, bump
     flags = load st+128 as i64
     poison = and flags, 2
+    bm = load st+56 as i64
     p = add base, 0
     run = 0
     run_words = 0
@@ -9586,11 +9849,24 @@ L_SWEEP:
     free_w = 0
     free_b = 0
     largest = 0
+    carve = 0
+    carve_w = 0
 L_C:
     more = slt p, limit
     br more -> L_ONE, L_FLUSH_END
 L_ONE:
-    isobj = call @ocaml_gc_bit(st, p)
+    // ocaml_gc_bit, inlined: the sweep asks once per block, and a
+    // call per block was a visible slice of every pause. The byte
+    // and the bit stay in registers so L_KILL can clear the bit
+    // without walking back to the bitmap either.
+    boff = sub p, base
+    bword = lshr boff, 3
+    bbyte = lshr bword, 3
+    bq = add bm, bbyte
+    bv = load bq+0 as u8
+    bsh = and bword, 7
+    bone = shl 1, bsh
+    isobj = and bv, bone
     br isobj -> L_OBJ, L_FREEBLK
 L_FREEBLK:
     total = load p+0 as i64
@@ -9603,7 +9879,9 @@ L_OBJ:
     marked = and hdr, 256
     br marked -> L_LIVE, L_KILL
 L_KILL:
-    call @ocaml_gc_bit_set(st, p, 0)
+    bmask = not bone
+    bv2 = and bv, bmask
+    store bq+0, bv2 as u8
     br poison -> L_POISON, L_DEAD
 L_POISON:
     nb = mul total, 8
@@ -9625,7 +9903,27 @@ L_LIVE:
     z2 = eq run, 0
     br z2 -> L_NORUN, L_FLUSH
 L_FLUSH:
+    // The largest internal run never reaches a free list: it
+    // becomes the carve block the next small allocations cut
+    // from, and a run that beats it pushes the old candidate
+    // onto the lists instead. That one choice is what stops the
+    // allocator scanning buckets for a splittable block on every
+    // allocation after a collection.
+    win = sgt run_words, carve_w
+    br win -> L_WIN, L_LOSE
+L_LOSE:
     call @ocaml_gc_push_free(st, run, run_words)
+    jmp L_F0
+L_WIN:
+    zc = eq carve, 0
+    br zc -> L_W1, L_W0
+L_W0:
+    call @ocaml_gc_push_free(st, carve, carve_w)
+L_W1:
+    carve = add run, 0
+    carve_w = add run_words, 0
+    store carve+0, carve_w as i64
+L_F0:
     free_w = add free_w, run_words
     free_b = add free_b, 1
     big = sgt run_words, largest
@@ -9641,16 +9939,44 @@ L_NORUN:
     p = add p, step
     jmp L_C
 L_FLUSH_END:
+    // A dead run at the very end is not a free block at all, it is
+    // virgin space again: the bump pointer retreats over it, so
+    // the next sweep walks only what the mutator refilled and a
+    // large request finds one contiguous stretch instead of a
+    // coalesced run the free lists have to be searched for. It
+    // does not count as free words, exactly as the virgin space
+    // past the bump never did.
     z3 = eq run, 0
-    br z3 -> L_STATS, L_FE
+    br z3 -> L_CARVE, L_FE
 L_FE:
-    call @ocaml_gc_push_free(st, run, run_words)
-    free_w = add free_w, run_words
-    free_b = add free_b, 1
-    big2 = sgt run_words, largest
-    br big2 -> L_BIG2, L_STATS
-L_BIG2:
-    largest = add run_words, 0
+    nbump = sub run, base
+    store st+16, nbump as i64
+L_CARVE:
+    store st+776, carve as i64
+    // Hand back committed pages the live set cannot justify. The
+    // heap keeps the bump region plus twice the live set and
+    // 16 MiB; anything past another 32 MiB goes back to the
+    // kernel with PROT_NONE, because 641 MiB of RSS for 20 MiB
+    // of live data is not a reading anyone should have to
+    // explain. A refused mprotect simply keeps the pages.
+    bump2 = load st+16 as i64
+    liveb = mul live, 8
+    keep = add bump2, liveb
+    keep = add keep, liveb
+    keep = add keep, 16777216
+    keep = add keep, 4095
+    keep = and keep, -4096
+    committed0 = load st+8 as i64
+    excess = sub committed0, keep
+    much = sgt excess, 33554432
+    br much -> L_SHRINK, L_STATS
+L_SHRINK:
+    sp = add base, keep
+    sr = call @mprotect(sp, excess, 0)
+    sbad = slt sr, 0
+    br sbad -> L_STATS, L_SHRUNK
+L_SHRUNK:
+    store st+8, keep as i64
 L_STATS:
     store st+96, live as i64
     store st+152, live_b as i64
@@ -9686,7 +10012,7 @@ L_V:
     call @ocaml_eprint_i64(live)
     e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
     committed = load st+8 as i64
-    hw = sdiv committed, 8
+    hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
     call @ocaml_eprint_i64(pause)
@@ -9694,68 +10020,71 @@ L_V:
 L_E:
     return
 
-// Try to satisfy total words without collecting: an exact bucket
-// first, then the bump pointer, then first fit over the large list
-// with a split. Answers the header address or 0.
+// Try to satisfy total words without collecting. An exact bucket
+// first, because that pop is as cheap as allocation gets; then the
+// carve block at state+776, one free block small allocations cut
+// pieces from until it is spent; only a spent carve block goes
+// looking for a refill, to the large list, then the largest
+// non-empty bucket, then the bump pointer in 64 KiB chunks. The
+// shape this replaced scanned the buckets from the request size
+// upward on every allocation whose exact bucket was empty and
+// whose bump pointer was at the end, which is the steady state of
+// a long-running TUI: the profile put 31% of a typing frame in
+// that one loop, splitting a block and then searching for the next
+// one from scratch. Refilling from the largest end instead means
+// one search pays for hundreds of allocations, and free space is
+// reused before virgin space, so live data stops spreading into
+// fresh pages the sweep then has to walk. A carve remainder too
+// small for the request goes back on the lists first, and the
+// remainder of a large split becomes the carve block rather than
+// a list entry, for the same reason. Answers the header address
+// or 0.
 @ocaml_gc_try(st: i64, total: i64) -> i64:
 L_ENTRY:
     small = sle total, 128
-    br small -> L_B, L_BUMP
+    br small -> L_B, L_CARVE
 L_B:
-    idx = sdiv total, 2
+    idx = lshr total, 1
     off = mul idx, 8
     slot = add st, 256
     slot = add slot, off
     head = load slot+0 as i64
     z = eq head, 0
-    br z -> L_BUMP, L_POP
+    br z -> L_CARVE, L_POP
 L_POP:
     nxt = load head+8 as i64
     store slot+0, nxt as i64
     return head
-L_BUMP:
-    bump = load st+16 as i64
-    bytes = mul total, 8
-    nt = add bump, bytes
-    committed = load st+8 as i64
-    fits = sle nt, committed
-    br fits -> L_BUMPHIT, L_BIGGER
-L_BUMPHIT:
-    base = load st+0 as i64
-    p = add base, bump
-    store st+16, nt as i64
-    return p
-L_BIGGER:
-    k = sdiv total, 2
-    k = add k, 1
-L_BC:
-    more = sle k, 64
-    br more -> L_BONE, L_LARGE
-L_BONE:
-    off = mul k, 8
-    slot = add st, 256
-    slot = add slot, off
-    head = load slot+0 as i64
-    z5 = eq head, 0
-    br z5 -> L_BNEXT, L_BTAKE
-L_BNEXT:
-    k = add k, 1
-    jmp L_BC
-L_BTAKE:
-    nxt = load head+8 as i64
-    store slot+0, nxt as i64
-    size = mul k, 2
+L_CARVE:
+    c = load st+776 as i64
+    zc = eq c, 0
+    br zc -> L_LARGE, L_CCHK
+L_CCHK:
+    size = load c+0 as i64
+    fits = sge size, total
+    br fits -> L_CTAKE, L_CDROP
+L_CTAKE:
     rem = sub size, total
+    zr = eq rem, 0
+    br zr -> L_CNONE, L_CREM
+L_CREM:
     off2 = mul total, 8
-    q = add head, off2
-    call @ocaml_gc_push_free(st, q, rem)
-    return head
+    q = add c, off2
+    store q+0, rem as i64
+    store st+776, q as i64
+    return c
+L_CNONE:
+    store st+776, 0 as i64
+    return c
+L_CDROP:
+    store st+776, 0 as i64
+    call @ocaml_gc_push_free(st, c, size)
 L_LARGE:
     prev = 0
     cur = load st+136 as i64
 L_C:
     z2 = eq cur, 0
-    br z2 -> L_NONE, L_ONE
+    br z2 -> L_BUCKETS, L_ONE
 L_ONE:
     size = load cur+0 as i64
     ok = sge size, total
@@ -9770,37 +10099,123 @@ L_TAKE:
     br z3 -> L_HEAD, L_MID
 L_HEAD:
     store st+136, nxt as i64
-    jmp L_SPLIT
+    jmp L_REFILL
 L_MID:
     store prev+8, nxt as i64
-L_SPLIT:
-    rem = sub size, total
-    z4 = eq rem, 0
-    br z4 -> L_RET, L_SPLIT2
-L_SPLIT2:
-    off = mul total, 8
-    q = add cur, off
-    call @ocaml_gc_push_free(st, q, rem)
-L_RET:
-    return cur
+L_REFILL:
+    store st+776, cur as i64
+    jmp L_CARVE
+L_BUCKETS:
+    small2 = sle total, 128
+    br small2 -> L_BS, L_BUMP
+L_BS:
+    k = 64
+    lo = lshr total, 1
+    lo = add lo, 1
+L_BC:
+    more = sge k, lo
+    br more -> L_BONE, L_BUMP
+L_BONE:
+    off = mul k, 8
+    slot = add st, 256
+    slot = add slot, off
+    head = load slot+0 as i64
+    z5 = eq head, 0
+    br z5 -> L_BNEXT, L_BTAKE
+L_BNEXT:
+    k = sub k, 1
+    jmp L_BC
+L_BTAKE:
+    nxt = load head+8 as i64
+    store slot+0, nxt as i64
+    size = mul k, 2
+    store head+0, size as i64
+    store st+776, head as i64
+    jmp L_CARVE
+L_BUMP:
+    bump = load st+16 as i64
+    committed = load st+8 as i64
+    avail = sub committed, bump
+    availw = lshr avail, 3
+    fits2 = sge availw, total
+    br fits2 -> L_BUMPHIT, L_NONE
+L_BUMPHIT:
+    base = load st+0 as i64
+    p = add base, bump
+    small3 = sle total, 128
+    br small3 -> L_CHUNK, L_BEXACT
+L_BEXACT:
+    bytes = mul total, 8
+    nt = add bump, bytes
+    store st+16, nt as i64
+    return p
+L_CHUNK:
+    chunk = 8192
+    big = sgt chunk, availw
+    br big -> L_CH1, L_CH2
+L_CH1:
+    chunk = add availw, 0
+L_CH2:
+    chunk = and chunk, -2
+    bytes = mul chunk, 8
+    nt = add bump, bytes
+    store st+16, nt as i64
+    store p+0, chunk as i64
+    store st+776, p as i64
+    jmp L_CARVE
 L_NONE:
     return 0
 
-// Double the committed heap, or take what the request needs if that
-// is more, up to the cap. Physical pages arrive on first touch, so
-// committing is cheap and the pause a big heap really pays is page
-// faults in the mutator, which is where they belong.
+// Grow the committed heap by what the live set justifies. The old
+// rule doubled the committed size, and doubling is exactly wrong
+// when the live set is small: a fragmented heap with 20 MiB live
+// doubled its way to 591 MiB in the catalog profile, because each
+// large request that found no contiguous run bought as much fresh
+// space as the whole heap already had, and every sweep then walked
+// the result. Now a crowded heap grows to four times its
+// live bytes, which is where doubling would have put a genuinely
+// full heap anyway, and a heap that is merely fragmented grows by
+// the request plus a live-sized headroom, at least 16 MiB. The
+// multiplier is four rather than stock's two-and-a-bit because
+// every collection here is a full stop-the-world mark of the live
+// set: room is the only thing that amortizes it, and a tighter
+// heap measured more pauses for less memory than the trade was
+// worth. With the collector off there is no live reading to trust,
+// so that path keeps doubling. Physical pages arrive on first
+// touch, and the sweep hands back what the live set no longer
+// justifies, so the two rules meet in the middle.
 @ocaml_gc_grow(st: i64, need_words: i64) -> i64:
 L_ENTRY:
     committed = load st+8 as i64
     cap = load st+120 as i64
-    want = mul committed, 2
     bump = load st+16 as i64
     nb = mul need_words, 8
     req = add bump, nb
-    more = sgt req, want
-    br more -> L_REQ, L_1
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_DOUBLE, L_LIVE
+L_DOUBLE:
+    want = mul committed, 2
+    jmp L_REQ
+L_LIVE:
+    live = load st+96 as i64
+    liveb = mul live, 8
+    want = mul liveb, 4
+    slack = add liveb, 0
+    small = slt slack, 16777216
+    br small -> L_SL1, L_SL2
+L_SL1:
+    slack = 16777216
+L_SL2:
+    floor = add req, slack
+    bigger = sgt floor, want
+    br bigger -> L_F, L_REQ
+L_F:
+    want = add floor, 0
 L_REQ:
+    more = sgt req, want
+    br more -> L_R1, L_1
+L_R1:
     want = add req, 0
 L_1:
     want = add want, 4095
@@ -9836,7 +10251,7 @@ L_ENTRY:
     call @ocaml_eprint_i64(total)
     c = call @sa_io_write_all(3, &OCAML_GC_OOM2, 13)
     committed = load st+8 as i64
-    hw = sdiv committed, 8
+    hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     d = call @sa_io_write_all(3, &OCAML_GC_OOM3, 30)
     live = load st+96 as i64
@@ -10211,7 +10626,7 @@ L_ENTRY:
     return r
 
 // The one allocation entry for every OCaml heap block, now over the
-// collector's own heap. The fast path is a bucket pop or a bump;
+// collector's own heap. The fast path is a bucket pop or a carve;
 // failure collects, grows when the live set is most of the heap or
 // the request still does not fit, and only then gives up, loudly.
 // Fields arrive zeroed, which the arena never promised and the
@@ -10221,8 +10636,25 @@ L_ENTRY:
 L_ENTRY:
     st = call @ocaml_gc_state()
     wm = load st+1104 as i64
-    br wm -> L_SIG, L_PQ
+    br wm -> L_SIGC, L_PQ
+L_SIGC:
+    // Signals are polled once per 1024 allocations, not once per
+    // allocation. sa_signal_pending is a locked exchange, so the
+    // old shape put an atomic read-modify-write on every block any
+    // program with a handler allocated, and a TUI always has a
+    // handler. 1024 blocks is well under a millisecond of ordinary
+    // allocation, far inside the latency stock itself promises
+    // (its poll rides the minor collection and the allocation
+    // quantum), and every blocking exit in unix.ml still polls
+    // explicitly, so an interrupted read or select hears its
+    // signal at once. The countdown is state+792.
+    sc = load st+792 as i64
+    sc = sub sc, 1
+    store st+792, sc as i64
+    due = sle sc, 0
+    br due -> L_SIG, L_PQ
 L_SIG:
+    store st+792, 1024 as i64
     sr = call @ocaml_signal_poll()
 L_PQ:
     pq = load st+232 as i64
@@ -10236,7 +10668,7 @@ L_1:
     total = add n, 2
     total = and total, -2
     cap = load st+120 as i64
-    cw = sdiv cap, 8
+    cw = lshr cap, 3
     huge = sgt total, cw
     br huge -> L_OOM, L_2
 L_2:
@@ -10257,7 +10689,7 @@ L_COLLECT:
     call @ocaml_gc_collect(st)
     live = load st+96 as i64
     committed = load st+8 as i64
-    hw = sdiv committed, 8
+    hw = lshr committed, 3
     t = mul live, 10
     u = mul hw, 7
     crowded = sgt t, u
@@ -10284,11 +10716,43 @@ L_HAVE:
     sz = shl n, 10
     hdr = or sz, tag
     store p+0, hdr as i64
-    call @ocaml_gc_bit_set(st, p, 1)
+    // ocaml_gc_bit_set with the bit going on, inlined, and the
+    // zeroing written out for blocks up to 64 words: a call each
+    // was most of what was left of the fast path once the bucket
+    // scan went away, and memset of a few words spends its time
+    // deciding how to memset. Large blocks keep memset, whose
+    // wide stores a word loop in SA cannot match.
+    base = load st+0 as i64
+    boff = sub p, base
+    bword = lshr boff, 3
+    bbyte = lshr bword, 3
+    bm = load st+56 as i64
+    bq = add bm, bbyte
+    bv = load bq+0 as u8
+    bsh = and bword, 7
+    bone = shl 1, bsh
+    bv = or bv, bone
+    store bq+0, bv as u8
     fields = add p, 8
+    zsmall = sle total, 64
+    br zsmall -> L_Z, L_ZBIG
+L_ZBIG:
     nb = sub total, 1
     nb = mul nb, 8
     m = call @memset(&fields, 0, nb)
+    jmp L_COUNT
+L_Z:
+    zb = mul total, 8
+    zend = add p, zb
+    zq = add fields, 0
+L_ZC:
+    zmore = slt zq, zend
+    br zmore -> L_ZB, L_COUNT
+L_ZB:
+    store zq+0, 0 as i64
+    zq = add zq, 8
+    jmp L_ZC
+L_COUNT:
     aw = load st+88 as i64
     aw = add aw, total
     store st+88, aw as i64
@@ -10335,18 +10799,11 @@ L_BAD:
     return 0
 L_OK:
     t = add n, 8
-    w = sdiv t, 8
+    w = lshr t, 3
+    // ocaml_alloc hands back zeroed fields, which the marker
+    // depends on, so a second zeroing loop here was pure tax on
+    // every string and bytes block in the program.
     s = call @ocaml_alloc(w, 252)
-    i = 0
-L_ZERO:
-    more = slt i, w
-    br more -> L_ZB, L_PAD
-L_ZB:
-    off = mul i, 8
-    p = add s, off
-    store p+0, 0 as i64
-    i = add i, 1
-    jmp L_ZERO
 L_PAD:
     nb = mul w, 8
     last = sub nb, 1
@@ -17449,6 +17906,145 @@ let format_int32_rt fmt n = format_int_w 32 fmt (Int64.of_int32 n)
 let format_int64_rt fmt n = format_int_w 64 fmt n
 let format_nativeint_rt fmt n = format_int_w 64 fmt (Int64.of_nativeint n)
 
+(* The plain Printf shapes in one pass, for the compiler's
+   fast_printf_plan: literal text, integer conversions with literal
+   padding, %s, %b and %c. The specification is the compiler's
+   encoding of the typed format tree -- L<len>;<bytes> for text,
+   I<conv><sign><hash><padty><width>; for an integer, S and B with
+   a padding type and width, C for a character -- so nothing here
+   re-reads a format spelling or decides what %05s means. Padding
+   is CamlinternalFormat's fix_padding written against the output
+   buffer, sign and 0x prefix included, and the integer digits
+   follow format_int_w's corners: 63-bit masking for the unsigned
+   conversions, %#o forcing a leading zero only when the digits do
+   not already start with one, no prefix on zero. Conversion words
+   arrive in one block; ints, chars and bools read back as the ints
+   they are, and a string is the same word in its own clothing,
+   rooted by the block for as long as the buffer can allocate. *)
+external fmt_as_string : int -> string = "%identity"
+external fmt_arg : int array -> int -> int = "%array_unsafe_get"
+
+let fb_padded b padty width src off len =
+  let blit o n =
+    if n > 0 then begin
+      fb_ensure b n;
+      bytes_blit src o b.fb_bytes b.fb_len n;
+      b.fb_len <- b.fb_len + n
+    end
+  in
+  if width <= len then blit off len
+  else
+    let pad = width - len in
+    match padty with
+    | 'L' -> blit off len; fb_repeat b ' ' pad
+    | 'Z' when len > 0
+               && (bytes_unsafe_get src off = '+'
+                   || bytes_unsafe_get src off = '-'
+                   || bytes_unsafe_get src off = ' ') ->
+        fb_char b (bytes_unsafe_get src off);
+        fb_repeat b '0' pad;
+        blit (off + 1) (len - 1)
+    | 'Z' when len > 1 && bytes_unsafe_get src off = '0'
+               && (bytes_unsafe_get src (off + 1) = 'x'
+                   || bytes_unsafe_get src (off + 1) = 'X') ->
+        blit off 2;
+        fb_repeat b '0' pad;
+        blit (off + 2) (len - 2)
+    | 'Z' -> fb_repeat b '0' pad; blit off len
+    | _ -> fb_repeat b ' ' pad; blit off len
+
+let fmt_fast_int b conv signc hash padty width n =
+  let base =
+    if conv = 'x' || conv = 'X' then 16 else if conv = 'o' then 8 else 10
+  in
+  let upper = conv = 'X' in
+  let dbuf = bytes_create 80 in
+  let di = ref 80 in
+  let digit r =
+    decr di;
+    bytes_unsafe_set dbuf !di
+      (chr (if r < 10 then 48 + r else if upper then 55 + r else 87 + r))
+  in
+  (* Digits from the end. An ordinary int stays an int, kept
+     negative or zero so min_int needs no special case; only a
+     negative value under an unsigned conversion, whose 63-bit
+     reading does not fit an int, pays for boxed Int64 work. *)
+  if conv <> 'd' && n < 0 then begin
+    let m = ref (Int64.logand (Int64.of_int n) 0x7fffffffffffffffL) in
+    while !m <> 0L do
+      digit (Int64.to_int (Int64.unsigned_rem !m (Int64.of_int base)));
+      m := Int64.unsigned_div !m (Int64.of_int base)
+    done
+  end else begin
+    let m = ref (if n > 0 then -n else n) in
+    if !m = 0 then digit 0
+    else
+      while !m <> 0 do
+        digit (-(!m mod base));
+        m := !m / base
+      done
+  end;
+  if hash = '1' && base = 8 && bytes_unsafe_get dbuf !di <> '0' then
+    digit 0;
+  if hash = '1' && base = 16 && n <> 0 then begin
+    decr di; bytes_unsafe_set dbuf !di (if upper then 'X' else 'x');
+    decr di; bytes_unsafe_set dbuf !di '0'
+  end;
+  if conv = 'd' then begin
+    if n < 0 then (decr di; bytes_unsafe_set dbuf !di '-')
+    else if signc = '+' then (decr di; bytes_unsafe_set dbuf !di '+')
+    else if signc = 's' then (decr di; bytes_unsafe_set dbuf !di ' ')
+  end;
+  fb_padded b padty width dbuf !di (80 - !di)
+
+let fmt_fast spec args =
+  let b = fb_create () in
+  let len = string_length spec in
+  let i = ref 0 and ai = ref 0 in
+  let number () =
+    let n = ref 0 in
+    while string_unsafe_get spec !i <> ';' do
+      n := !n * 10 + (code (string_unsafe_get spec !i) - 48);
+      incr i
+    done;
+    incr i;
+    !n
+  in
+  while !i < len do
+    let c = string_unsafe_get spec !i in
+    incr i;
+    if c = 'L' then begin
+      let n = number () in
+      fb_ensure b n;
+      string_blit spec !i b.fb_bytes b.fb_len n;
+      b.fb_len <- b.fb_len + n;
+      i := !i + n
+    end else if c = 'C' then begin
+      fb_char b (chr (fmt_arg args !ai));
+      incr ai
+    end else if c = 'I' then begin
+      let conv = string_unsafe_get spec !i in
+      let signc = string_unsafe_get spec (!i + 1) in
+      let hash = string_unsafe_get spec (!i + 2) in
+      let padty = string_unsafe_get spec (!i + 3) in
+      i := !i + 4;
+      let width = number () in
+      fmt_fast_int b conv signc hash padty width (fmt_arg args !ai);
+      incr ai
+    end else begin
+      let padty = string_unsafe_get spec !i in
+      incr i;
+      let width = number () in
+      let text =
+        if c = 'S' then fmt_as_string (fmt_arg args !ai)
+        else if fmt_arg args !ai <> 0 then "true" else "false"
+      in
+      incr ai;
+      fb_padded b padty width (bytes_of_string text) 0 (string_length text)
+    end
+  done;
+  fb_contents b
+
 (* The exact decimal expansion of a finite nonzero double:
    little-endian base-ten digits in a bytes buffer, the digit count,
    and q with value = digits * 10^q. m*5^1074 is the longest case
@@ -17776,6 +18372,14 @@ external array_make : int -> int -> int array = "caml_make_vect"
 external array_length : int array -> int = "%array_length"
 external ag : int array -> int -> int = "%array_unsafe_get"
 external aset : int array -> int -> int -> unit = "%array_unsafe_set"
+external fp_get : float array -> int -> float = "%array_unsafe_get"
+
+(* 10^0 through 10^22, every one of them exact in a double:
+   10^22 is 2^22 * 5^22 and 5^22 still fits the 53-bit significand,
+   while 5^23 does not, which is where the table has to stop. *)
+let fp_pow10 =
+  [| 1e0; 1e1; 1e2; 1e3; 1e4; 1e5; 1e6; 1e7; 1e8; 1e9; 1e10; 1e11;
+     1e12; 1e13; 1e14; 1e15; 1e16; 1e17; 1e18; 1e19; 1e20; 1e21; 1e22 |]
 
 (* caml_float_of_string, correctly rounded. Stock leans on glibc
    strtod after stripping underscores, and glibc rounds to nearest,
@@ -17949,34 +18553,44 @@ let float_of_bits_scaled sign bits e tail =
 
 let float_of_string_rt orig =
   let fail () = raise (Failure "float_of_string") in
-  (* Stock strips underscores first, wherever they are. *)
+  (* Stock strips underscores first, wherever they are. Almost
+     nothing has one, so the copy only happens when a scan finds
+     one; the old shape copied every string twice and then copied
+     the tail a third time to lowercase it. *)
   let s =
-    let b = bytes_create (string_length orig) and n = ref 0 in
-    for i = 0 to string_length orig - 1 do
-      if (string_unsafe_get orig (i)) <> '_' then (bytes_unsafe_set b !n (string_unsafe_get orig (i)); incr n)
-    done;
-    (let c = bytes_create !n in bytes_blit b 0 c 0 !n; bytes_to_string c)
+    let n = string_length orig in
+    let rec has j =
+      j < n && (string_unsafe_get orig j = '_' || has (j + 1))
+    in
+    if not (has 0) then orig
+    else
+      let b = bytes_create n and m = ref 0 in
+      for j = 0 to n - 1 do
+        if (string_unsafe_get orig (j)) <> '_' then (bytes_unsafe_set b !m (string_unsafe_get orig (j)); incr m)
+      done;
+      (let c = bytes_create !m in bytes_blit b 0 c 0 !m; bytes_to_string c)
   in
   let len = string_length s and i = ref 0 in
   while !i < len && ((string_unsafe_get s (!i)) = ' ' || (string_unsafe_get s (!i)) = '\t' || (string_unsafe_get s (!i)) = '\n' || (string_unsafe_get s (!i)) = '\011' || (string_unsafe_get s (!i)) = '\012' || (string_unsafe_get s (!i)) = '\r') do incr i done;
   let sign = ref false in
   if !i < len && ((string_unsafe_get s (!i)) = '-' || (string_unsafe_get s (!i)) = '+') then (sign := (string_unsafe_get s (!i)) = '-'; incr i);
-  let rest =
-    let b = bytes_create (len - !i) in
-    for j = 0 to len - !i - 1 do
-      let c = (string_unsafe_get s (!i + j)) in
-      bytes_unsafe_set b j
-        (if c >= 'A' && c <= 'Z' then chr (code c + 32) else c)
-    done;
-    bytes_to_string b
+  (* inf, infinity, nan and the hex prefix, matched in place and
+     case-insensitively, the way the lowercased copy matched them. *)
+  let lower c = if c >= 'A' && c <= 'Z' then chr (code c + 32) else c in
+  let at j = lower (string_unsafe_get s (!i + j)) in
+  let rest_is w =
+    let n = string_length w in
+    len - !i = n
+    && (let rec go j = j >= n || (at j = string_unsafe_get w j && go (j + 1)) in
+        go 0)
   in
-  if rest = "inf" || rest = "infinity" then
+  if rest_is "inf" || rest_is "infinity" then
     if !sign then neg_infinity else infinity
-  else if rest = "nan" || (string_length rest > 5 && ((string_unsafe_get rest (0)) = 'n' && (string_unsafe_get rest (1)) = 'a' && (string_unsafe_get rest (2)) = 'n' && (string_unsafe_get rest (3)) = '(')
-                           && (string_unsafe_get rest (string_length rest - 1)) = ')') then
+  else if rest_is "nan" || (len - !i > 5 && ((at (0)) = 'n' && (at (1)) = 'a' && (at (2)) = 'n' && (at (3)) = '(')
+                           && (string_unsafe_get s (len - 1)) = ')') then
     Int64.float_of_bits
       (Int64.logor (if !sign then Int64.min_int else 0L) 0x7ff8000000000000L)
-  else if string_length rest >= 2 && ((string_unsafe_get rest (0)) = '0' && (string_unsafe_get rest (1)) = 'x') then begin
+  else if len - !i >= 2 && ((string_unsafe_get s (!i)) = '0' && (at (1)) = 'x') then begin
     (* Hexadecimal: digits are exact bits, p gives the power of two. *)
     i := !i + 2;
     let digits = bi_make () and ndig = ref 0 and frac = ref 0 in
@@ -18013,9 +18627,26 @@ let float_of_string_rt orig =
     if !i <> len then fail ();
     float_of_bits_scaled !sign digits (!p - 4 * !frac) 0
   end else begin
-    let digits = bi_make () and ndig = ref 0 and frac = ref 0 in
-    let seen_dot = ref false and nsig = ref 0 and sticky = ref 0 in
-    let dropped = ref 0 in
+    (* The decimal fast path, Clinger's: when the mantissa fits a
+       double exactly and the decimal exponent sits in [-22, 22],
+       the power of ten is exact too, so one IEEE multiply or
+       divide is already the correctly rounded answer and no big
+       integer ever exists. The backend lowers fmul and fdiv to
+       mulsd and divsd, which is what makes that sentence true
+       here rather than hopeful. This was half the catalog decode
+       in the TUI profile -- "0.05" used to shift 5 left 84 bits
+       and divide by 100 a bit at a time, allocating a bigint a
+       round -- and prices, rates and timestamps all land on the
+       fast side. Trailing zeros ride in a counter instead of the
+       mantissa, so 128000 and 1.2500000000000000000 stay fast,
+       and the bound is 2^53 inclusive because 2^53 itself is
+       exact. Anything wider falls through to the exact big
+       integer below, which rescans the digit span rather than
+       making the common case build a bigint it will throw away. *)
+    let dig_start = !i in
+    let ndig = ref 0 and frac = ref 0 in
+    let seen_dot = ref false in
+    let fm = ref 0 and fz = ref 0 and fover = ref false in
     while !i < len && (((string_unsafe_get s (!i)) >= '0' && (string_unsafe_get s (!i)) <= '9')
                        || ((string_unsafe_get s (!i)) = '.' && not !seen_dot)) do
       if (string_unsafe_get s (!i)) = '.' then seen_dot := true
@@ -18023,15 +18654,27 @@ let float_of_string_rt orig =
         let d = code (string_unsafe_get s (!i)) - 48 in
         incr ndig;
         if !seen_dot then incr frac;
-        (* Two thousand significant digits decide every double;
-           past that only whether the tail is nonzero matters. *)
-        if digits.bn = 0 && d = 0 then ()
-        else if !nsig < 2000 then (bi_mul_small digits 10; bi_add_small digits d; incr nsig)
-        else (incr dropped; if d <> 0 then sticky := 1)
+        if d = 0 then (if !fm <> 0 then incr fz)
+        else begin
+          if not !fover then begin
+            let z = ref !fz in
+            while !z > 0 && not !fover do
+              fm := !fm * 10;
+              if !fm > 9007199254740992 then fover := true;
+              decr z
+            done;
+            if not !fover then begin
+              fm := !fm * 10 + d;
+              if !fm > 9007199254740992 then fover := true
+            end
+          end;
+          fz := 0
+        end
       end;
       incr i
     done;
     if !ndig = 0 then fail ();
+    let dig_end = !i in
     let e10 = ref 0 in
     if !i < len && ((string_unsafe_get s (!i)) = 'e' || (string_unsafe_get s (!i)) = 'E') then begin
       incr i;
@@ -18047,41 +18690,68 @@ let float_of_string_rt orig =
       e10 := !es * !e10
     end;
     if !i <> len then fail ();
-    if digits.bn = 0 then (if !sign then -0. else 0.)
+    if !fm = 0 then (if !sign then -0. else 0.)
     else
-      let k = !e10 - !frac + !dropped in
-      let approx = !nsig + k in
-      if approx > 400 then (if !sign then neg_infinity else infinity)
-      else if approx < -400 then (if !sign then -0. else 0.)
-      else if k >= 0 then begin
-        let n = bi_copy digits in
-        let p = bi_pow10 k in
-        (* n * p by schoolbook, base 2^30 keeps products in int *)
-        let r = bi_make () in
-        for a = 0 to n.bn + p.bn do bi_push r 0 done;
-        for a = 0 to n.bn - 1 do
-          let carry = ref 0 in
-          for b = 0 to p.bn - 1 do
-            let v = (ag r.bl (a + b)) + (ag n.bl (a)) * (ag p.bl (b)) + !carry in
-            aset r.bl (a + b) (v land 0x3fffffff); carry := v lsr 30
-          done;
-          let j = ref (a + p.bn) in
-          while !carry > 0 do
-            let v = (ag r.bl (!j)) + !carry in
-            aset r.bl (!j) (v land 0x3fffffff); carry := v lsr 30; incr j
-          done
+      let k = !e10 - !frac + !fz in
+      if not !fover && k >= -22 && k <= 22 then
+        let v = float_of_int !fm in
+        let v =
+          if k >= 0 then v *. fp_get fp_pow10 k
+          else v /. fp_get fp_pow10 (-k)
+        in
+        if !sign then -. v else v
+      else begin
+        (* The exact path, unchanged: the digits become a big
+           integer, the power of ten another, and one exact
+           division says whether the tail is zero, a tie, or past
+           it. Two thousand significant digits decide every
+           double; past that only whether the tail is nonzero
+           matters. *)
+        let digits = bi_make () and nsig = ref 0 and sticky = ref 0 in
+        let dropped = ref 0 in
+        for j = dig_start to dig_end - 1 do
+          let c = string_unsafe_get s j in
+          if c <> '.' then begin
+            let d = code c - 48 in
+            if digits.bn = 0 && d = 0 then ()
+            else if !nsig < 2000 then (bi_mul_small digits 10; bi_add_small digits d; incr nsig)
+            else (incr dropped; if d <> 0 then sticky := 1)
+          end
         done;
-        bi_norm r;
-        float_of_bits_scaled !sign r 0 !sticky
-      end else begin
-        let den = bi_pow10 (-k) in
-        (* Scale so the quotient carries well past 55 bits. *)
-        let t = bi_bitlen den - bi_bitlen digits + 80 in
-        let num, e = if t >= 0 then (bi_shl digits t, -t) else (digits, 0) in
-        let den = if t >= 0 then den else bi_shl den (-t) in
-        let e = if t >= 0 then e else -t in
-        let q, r = bi_divmod num den in
-        float_of_bits_scaled !sign q e (if r.bn > 0 || !sticky = 1 then 1 else 0)
+        let k = !e10 - !frac + !dropped in
+        let approx = !nsig + k in
+        if approx > 400 then (if !sign then neg_infinity else infinity)
+        else if approx < -400 then (if !sign then -0. else 0.)
+        else if k >= 0 then begin
+          let n = bi_copy digits in
+          let p = bi_pow10 k in
+          (* n * p by schoolbook, base 2^30 keeps products in int *)
+          let r = bi_make () in
+          for a = 0 to n.bn + p.bn do bi_push r 0 done;
+          for a = 0 to n.bn - 1 do
+            let carry = ref 0 in
+            for b = 0 to p.bn - 1 do
+              let v = (ag r.bl (a + b)) + (ag n.bl (a)) * (ag p.bl (b)) + !carry in
+              aset r.bl (a + b) (v land 0x3fffffff); carry := v lsr 30
+            done;
+            let j = ref (a + p.bn) in
+            while !carry > 0 do
+              let v = (ag r.bl (!j)) + !carry in
+              aset r.bl (!j) (v land 0x3fffffff); carry := v lsr 30; incr j
+            done
+          done;
+          bi_norm r;
+          float_of_bits_scaled !sign r 0 !sticky
+        end else begin
+          let den = bi_pow10 (-k) in
+          (* Scale so the quotient carries well past 55 bits. *)
+          let t = bi_bitlen den - bi_bitlen digits + 80 in
+          let num, e = if t >= 0 then (bi_shl digits t, -t) else (digits, 0) in
+          let den = if t >= 0 then den else bi_shl den (-t) in
+          let e = if t >= 0 then e else -t in
+          let q, r = bi_divmod num den in
+          float_of_bits_scaled !sign q e (if r.bn > 0 || !sticky = 1 then 1 else 0)
+        end
       end
   end
 

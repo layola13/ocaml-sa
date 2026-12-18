@@ -118,10 +118,19 @@ let () =
     in
     (root, middle, leaf)
   in
-  let (root, _middle, leaf) = make_chain () in
+  (* [middle] is named in the reading below on purpose. It used to
+     be [_middle], and the chain stayed live only because a
+     temporary happened to hold it; when Printf got a direct path
+     the chunk boundaries moved, the temporary went away, and the
+     leaf's data died with the middle ephemeron nobody mentioned
+     any more. That is the collector being right about liveness,
+     the same lesson the top of this file records from the other
+     side, so the test now says what it means. *)
+  let (root, middle, leaf) = make_chain () in
   Gc.full_major ();
-  Printf.printf "ephe chain live %b %s %s\n" (Ephemeron.K1.check_data leaf)
-    (match Ephemeron.K1.get_data leaf with Some s -> s | None -> "none") root;
+  Printf.printf "ephe chain live %b %s %s %b\n" (Ephemeron.K1.check_data leaf)
+    (match Ephemeron.K1.get_data leaf with Some s -> s | None -> "none") root
+    (Ephemeron.K1.check_data middle);
   (* The hash sets and tables. *)
   let t = WS.create 16 in
   let a3 = WS.merge t (String.make 3 'a') in

@@ -148,7 +148,14 @@ let () =
      references, collections run, and the signal still finds it
      whole. Finalisers share the queue, so one rides along. *)
   let fin = ref 0 in
-  Gc.finalise (fun _ -> incr fin) (ref 1);
+  (* Made in a helper, for the reason 85_weak says: a shadow frame
+     mirrors every register its function touched, so a value made
+     here could sit in a slot through both collections below and
+     the finaliser would be waiting on register reuse, not on the
+     collector. It did exactly that once Printf stopped reusing
+     the register on the way past. *)
+  let reg_fin () = Gc.finalise (fun _ -> incr fin) (ref 1) in
+  reg_fin ();
   let captured = Array.init 100 (fun i -> "v" ^ string_of_int i) in
   Sys.set_signal 28
     (Sys.Signal_handle
