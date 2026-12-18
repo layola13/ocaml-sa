@@ -4,6 +4,41 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.17 — 子进程 stdio 搬进子进程：gzip 不再漏进 TUI
+
+- 用户实测的两件同根：TUI 里 gzip 的 "compressed data not written
+  to a terminal" 漏进界面，冷启动 serve 的 curl 响应漏进服务器
+  stdout。重定向逻辑本身没坏，坏在它站在父进程里做：with_stdio
+  先把父进程的 0/1/2 换成子进程的再 spawn 再换回，窗口里有
+  find_prog 的 PATH 搜索和环境遍历，阻塞调用放运行时锁、抢占
+  tick 也切换，并发 spawn 重叠是常态，另一线程在窗口里把终端
+  恢复回 1，子进程就看见终端。修法不用锁：spawn 早就是真
+  fork+execve，重定向搬进子进程、fork 之后 exec 之前做，父进程
+  的描述符从此不动。父进程只校验，坏描述符在父进程抛 EBADF 且
+  赢过程序不存在，和原版探过的一致；fork 和 exec 之间什么都
+  不许抛出去，失败统一 127。
+- 第二个病根修完窗口才露出来：close-on-exec 登记表是普通 list
+  ref，先读表、算新表、再存回去，算表要调函数、调度器能在中间
+  切换，另一线程登记的管道被整段抹掉，并发 gzip 五轮挂两轮，
+  子进程攥着自己的管道等只有它能给的 EOF。修法是物理相等测试
+  加重试，测试和存储之间没有调用、循环和阻塞调用，那正是调度
+  器全部的切换点。unix.ml 里同形状的五处表更新走同一个
+  update_table。没用互斥锁，因为这张表要在 fork 和 exec 之间
+  读，别的线程握着的锁在子进程里指向不存在的线程。
+- 合并时和 pin 的新件对齐：dup_to 用真 sa_dup2 不再是 dup 循环，
+  cloexec_set 的重试更新和内核 FD_CLOEXEC 并存，SIGPIPE 的子
+  进程重置删掉——fc548aa 撤了后端启动 ignore 后内核的 exec
+  规则正是原版探过的那条，再重置反而会打破继承 ignore。
+  snapshot 对因运行时 cloexec_set 改动按惯例更新。
+- 新语料：threads 23_concurrent_spawn_stdio（gzip 160/160、
+  open_process_args_full 72/72、system 72/72，只打印汇总，子
+  进程漏进真 stdout 的任何字节都是 diff）和 unix
+  30_spawn_stdio_edges（坏 fd、交换 1/2、同管双用、stdin 当
+  stdout、cloexec 恒等、关闭恒等加父进程恢复）。
+- 门禁：全量 212 过 0 败（28m54s）。threads 27 过 1 known-fail，
+  Unix 31 过 0 known-fail，IO 115 过，signals 12 过，
+  sweep 1344/1344，printf matrix 6,135,506 字节逐字节一致。
+
 ## 0.1.16 — 编译时间：一次类型检查、缓存的 cmi 图、诚实的截断
 
 - 先量后砍（OCAML_SA_TIMING=1）。前端把每个用户单元类型检查两遍，

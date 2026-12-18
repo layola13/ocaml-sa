@@ -79,7 +79,15 @@ external u_set_times : string -> int -> int -> int = "ocaml_sa_u_set_times"
 external u_ftruncate : int -> int -> int = "ocaml_sa_u_ftruncate"
 external u_fsync : int -> int = "ocaml_sa_u_fsync"
 external u_chroot : string -> int = "ocaml_sa_u_chroot"
-external u_dup : int -> int = "ocaml_sa_u_dup"
+external u_dup_raw : int -> int = "ocaml_sa_u_dup"
+
+(* The backend's dup leaves a stale errno behind on failure -- a
+   descriptor that is not open came back ESPIPE, inherited from a
+   channel seek at startup, where stock says EBADF. Dup itself can
+   only fail EBADF or EMFILE, so anything else is the stale one. *)
+let u_dup fd =
+  let d = u_dup_raw fd in
+  if d >= 0 || d = -24 then d else -9
 external u_isatty : int -> int = "ocaml_sa_u_isatty"
 external u_pair : unit -> int array = "ocaml_sa_u_pair"
 external u_nonblock : int -> int -> int = "ocaml_sa_u_nonblock"
@@ -343,6 +351,25 @@ let error_message e =
   | 115 -> "Operation now in progress"
   | n -> strerror_rt n
 
+(* Updating one of this file's tables without losing another
+   thread's update. The scheduler only switches at a call, a loop
+   back edge or a blocking system call, and there is none of those
+   between the physical-equality test and the store, so test and
+   store are one step and a changed table simply gets the function
+   run again on what is actually there. A mutex would be the
+   ordinary answer and it is the wrong one here: these tables are
+   read between fork and execve, and a lock another thread happened
+   to hold at the fork names a thread the child does not have. The
+   plain read-filter-store this replaces lost updates for real --
+   with the stdio window gone, eight threads of gzip captures still
+   hung two runs in five, and the stuck child was holding its own
+   four pipe ends because a concurrent cloexec update had been
+   overwritten by one computed from a list read before it. *)
+let rec update_table table f =
+  let old = !table in
+  let nw = f old in
+  if !table != old then update_table table f else table := nw
+
 let fail errno fn arg = raise (Unix_error (error_of_errno errno, fn, arg))
 let fail_e e fn arg = raise (Unix_error (e, fn, arg))
 
@@ -437,7 +464,7 @@ let close fd =
      half would leave the terminal open after the program closed
      it, and the child would never see the hangup. *)
   let handle = List.assoc_opt fd !pty_masters in
-  pty_masters := List.filter (fun (f, _) -> f <> fd) !pty_masters;
+  update_table pty_masters (List.filter (fun (f, _) -> f <> fd));
   let r = raw_close fd in
   (match handle with Some h -> ignore (pty_op 5 h 0 0) | None -> ());
   if r < 0 then fail (-r) "close" ""
@@ -478,7 +505,7 @@ let set_nonblock fd =
 
 let clear_nonblock fd =
   if u_nonblock fd 0 <> 0 then fail 9 "clear_nonblock" "";
-  nonblock_fds := List.filter (fun f -> f <> fd) !nonblock_fds
+  update_table nonblock_fds (List.filter (fun f -> f <> fd))
 
 (* Close-on-exec is the kernel flag plus a registry. The flag is
    real since sa_fcntl landed, so an exec closes the descriptor
@@ -1050,7 +1077,7 @@ let alarm_deadline = ref 0
 let register_child pid handle = children := (pid, handle) :: !children
 
 let forget_child pid =
-  children := List.filter (fun (p, _) -> p <> pid) !children
+  update_table children (List.filter (fun (p, _) -> p <> pid))
 
 
 let getpid () = (u_ids ()).(0)
@@ -1134,7 +1161,103 @@ let find_prog fn prog env search =
    the bear note. *)
 let spawn_budget = 7000
 
-let rec spawn fn prog args env_opt setsid_flag =
+(* The child's stdio, arranged by the child. This used to happen in
+   the parent around the spawn -- with_stdio swapped 0, 1 and 2,
+   spawned, and swapped back -- because the backend spawn it was
+   written for took no descriptors. Spawn has been a real fork and
+   execve since the execve batch landed, so the window that shape
+   needed was pure cost by the time Threads arrived, and ococ paid
+   it twice in public: a cold serve whose curl response landed in
+   the server's own stdout, and a TUI with "gzip: compressed data
+   not written to a terminal" written across it. The mechanism is
+   plain once the window is measured. It was not the fork alone;
+   find_prog's PATH search and the environment walk sat inside it,
+   every blocking call in there drops the runtime lock, and the
+   preemption tick switches besides, so concurrent spawns did not
+   need bad luck to overlap, they needed good luck not to. One
+   thread restoring the terminal onto 1 while another was between
+   its swap and its fork is the whole gzip story, and a pipe opened
+   in the hole dup_to leaves under 0, 1 or 2 is worse. The
+   single-threaded shapes were never broken, which is why the
+   corpus stayed green: pipe, temp file and fork+dup2+exec all
+   matched stock byte for byte before this change, and eight
+   threads of ococ's own gzip capture lost or crossed nearly every
+   round trip and then hung.
+
+   What the parent still owes is the error stock raises there. A
+   descriptor that is not open answers EBADF named create_process
+   with the program as the argument, and it beats a missing program
+   to the exception, both probed; the dup probe is the check, and
+   it publishes nothing, so another thread cannot observe it beyond
+   a number being briefly taken. An identity descriptor is not
+   checked, because stock does not check it either: a closed
+   stdout requested as stdout stays closed in the child, and a
+   close-on-exec one closes there, which the registry walk after
+   the redirection still delivers because only a descriptor the
+   redirection actually moved leaves the registry.
+
+   The redirection itself runs between fork and execve, where the
+   process has one thread and its own descriptor table, so dup_to's
+   lowest-free argument holds exactly and no lock has to be held
+   across anything. Sources that are themselves 0, 1 or 2 are copied
+   above 2 before anything moves, so swapping stdout and stderr
+   cannot eat its own source and a copy cannot land on a closed
+   standard slot that a later target is about to claim -- the old
+   parent code took its saved copies with a bare dup, and with
+   stdout closed the copy of stdin landed on 1 and the restore then
+   handed the parent stdin for a stdout. A descriptor another
+   thread closes between the parent's check and the fork fails in
+   the child, and the child exits 127 rather than letting an
+   exception print into whatever 2 currently is; that is the same
+   recorded race the missing error pipe already leaves for execve
+   itself, and a real pipe2 with O_CLOEXEC is what would close
+   both. *)
+let check_stdio fn prog (i, o, e) =
+  List.iter
+    (fun (dst, src) ->
+      if src <> dst then begin
+        let d = u_dup src in
+        if d < 0 then fail (-d) fn prog;
+        ignore (raw_close d)
+      end)
+    [ (0, i); (1, o); (2, e) ]
+
+let redirect_stdio fn (i, o, e) =
+  if i <> 0 || o <> 1 || e <> 2 then begin
+    let temps = ref [] in
+    let rec dup_above2 src held =
+      let d = u_dup src in
+      if d < 0 then begin
+        List.iter (fun x -> ignore (raw_close x)) held;
+        fail (-d) fn ""
+      end else if d > 2 then begin
+        List.iter (fun x -> ignore (raw_close x)) held;
+        cloexec_set d false;
+        d
+      end else dup_above2 src (d :: held)
+    in
+    let source dst src =
+      if src = dst || src < 0 || src > 2 then src
+      else
+        match List.assoc_opt src !temps with
+        | Some d -> d
+        | None ->
+            let d = dup_above2 src [] in
+            temps := (src, d) :: !temps;
+            d
+    in
+    let plan =
+      List.map (fun (dst, src) -> (dst, src, source dst src))
+        [ (0, i); (1, o); (2, e) ]
+    in
+    List.iter
+      (fun (dst, src, eff) -> if src <> dst then dup_to fn eff dst)
+      plan;
+    List.iter (fun (_, d) -> ignore (raw_close d)) !temps
+  end
+
+let rec spawn fn prog args env_opt setsid_flag stdio =
+  check_stdio fn prog stdio;
   check_string fn prog;
   Array.iter (check_string fn) args;
   let args = if Array.length args = 0 then [| prog |] else args in
@@ -1150,11 +1273,10 @@ let rec spawn fn prog args env_opt setsid_flag =
      first full run met that wall for real: its server environment
      plus a command came to 8,243 bytes and serve died refusing.
      Execve stages a megabyte and takes the environment as a vector,
-     so the budget and the /usr/bin/env wrapper both leave. An error
-     pipe carries the child's errno back, because stock raises
-     Unix_error in the parent, not a bare 127. Redirection still
-     happens around this call in the parent (with_stdio), which keeps
-     the thread window recorded there. *)
+     so the budget and the /usr/bin/env wrapper both leave. The child
+     arranges its own stdio between the fork and the execve, above,
+     so the parent's descriptors never move and concurrent spawns
+     have nothing shared to cross. *)
   (* No error pipe: the registry's close-on-exec is not the kernel's,
      so the write end would cross the exec and the parent would wait
      for a child that is waiting for input. find_prog already raised
@@ -1163,9 +1285,16 @@ let rec spawn fn prog args env_opt setsid_flag =
   let pid = u_fork () in
   if pid < 0 then fail (-pid) fn prog;
   if pid = 0 then begin
-    if setsid_flag <> 0 then ignore (u_session 0 0 0);
-    List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
-    ignore (u_execve real args env (if env_changed then 1 else 0));
+    (* Nothing in here may raise its way out: an uncaught exception
+       would print through descriptors that are halfway to being
+       the child's, and buffered channels copied by the fork would
+       flush a second copy of the parent's output on the way. *)
+    (try
+       if setsid_flag <> 0 then ignore (u_session 0 0 0);
+       redirect_stdio fn stdio;
+       List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
+       ignore (u_execve real args env (if env_changed then 1 else 0))
+     with _ -> ());
     raw_exit 127
   end;
   register_child pid (-1);
@@ -1221,62 +1350,11 @@ and wrap_argv fn real args env env_changed closings =
              the exit is on the bear note in docs/UNIX-BEAR.md"));
   (argv, arg0)
 
-(* Redirection happens in the parent around the spawn, because the
-   backend's spawn inherits stdio whole and takes no descriptors.
-   The probe ran this shape end to end. Two details matter: the
-   saved copies of 0, 1 and 2 are taken before anything moves, so
-   redirecting stdout onto stderr's file and stderr onto stdout's
-   does not eat its own source, and a source that is itself 0, 1 or
-   2 is read from its saved copy. A descriptor that was closed to
-   begin with stays closed, which stock also preserves. This is
-   single-threaded reasoning again -- another thread writing to
-   stdout during the window would land in the child's file -- and
-   the bear note asks for stdio parameters on spawn for exactly that
-   reason. *)
-let with_stdio i o e f =
-  let want = [ (0, i); (1, o); (2, e) ] in
-  if i = 0 && o = 1 && e = 2 then f ()
-  else begin
-    let saved =
-      List.map
-        (fun (dst, _) ->
-          let d = u_dup dst in
-          if d >= 0 then cloexec_set d true;
-          (dst, if d < 0 then None else Some d))
-        want
-    in
-    let source src =
-      match List.assoc_opt src saved with
-      | Some (Some d) -> d
-      | Some None -> src
-      | None -> src
-    in
-    let restore () =
-      List.iter
-        (fun (dst, s) ->
-          match s with
-          | Some d ->
-              (try dup_to "create_process" d dst with _ -> ());
-              cloexec_set d false;
-              ignore (raw_close d)
-          | None -> ignore (raw_close dst))
-        saved
-    in
-    (try
-       List.iter
-         (fun (dst, src) -> if src <> dst then dup_to "create_process" (source src) dst)
-         want
-     with exn -> restore (); raise exn);
-    match f () with
-    | v -> restore (); v
-    | exception exn -> restore (); raise exn
-  end
-
 let create_process prog args i o e =
-  with_stdio i o e (fun () -> spawn "create_process" prog args None 0)
+  spawn "create_process" prog args None 0 (i, o, e)
 
 let create_process_env prog args env i o e =
-  with_stdio i o e (fun () -> spawn "create_process" prog args (Some env) 0)
+  spawn "create_process" prog args (Some env) 0 (i, o, e)
 
 (* Waiting, by pid, the way the kernel already keeps the books.
    Bear's sa_unix_waitpid is the raw syscall with the negated errno,
@@ -1315,7 +1393,7 @@ let waitpid flags pid =
      | WSTOPPED _ -> ()
      | _ ->
          forget_child r.(0);
-         pty_children := List.filter (fun (p, _) -> p <> r.(0)) !pty_children);
+         update_table pty_children (List.filter (fun (p, _) -> p <> r.(0))));
     (r.(0), st)
   end
 
@@ -1343,7 +1421,7 @@ let kill pid signal =
 let system cmd =
   check_string "system" cmd;
   let pid =
-    spawn "system" "/bin/sh" [| "/bin/sh"; "-c"; cmd |] None 0
+    spawn "system" "/bin/sh" [| "/bin/sh"; "-c"; cmd |] None 0 (0, 1, 2)
   in
   snd (waitpid [] pid)
 
@@ -1724,7 +1802,7 @@ let find_pid fn table c =
 let open_process_args_in prog args =
   let r, w = pipe ~cloexec:true () in
   let pid =
-    try with_stdio 0 w 2 (fun () -> spawn "create_process" prog args None 0)
+    try spawn "create_process" prog args None 0 (0, w, 2)
     with exn -> ignore (raw_close r); ignore (raw_close w); raise exn
   in
   ignore (raw_close w);
@@ -1736,7 +1814,7 @@ let open_process_args_in prog args =
 let open_process_args_out prog args =
   let r, w = pipe ~cloexec:true () in
   let pid =
-    try with_stdio r 1 2 (fun () -> spawn "create_process" prog args None 0)
+    try spawn "create_process" prog args None 0 (r, 1, 2)
     with exn -> ignore (raw_close r); ignore (raw_close w); raise exn
   in
   ignore (raw_close r);
@@ -1750,7 +1828,7 @@ let open_process_args prog args =
   let or_, ow = pipe ~cloexec:true () in
   let pid =
     try
-      with_stdio ir ow 2 (fun () -> spawn "create_process" prog args None 0)
+      spawn "create_process" prog args None 0 (ir, ow, 2)
     with exn ->
       List.iter (fun d -> ignore (raw_close d); cloexec_set d false)
         [ ir; iw; or_; ow ];
@@ -1768,8 +1846,7 @@ let open_process_args_full prog args env =
   let er, ew = pipe ~cloexec:true () in
   let pid =
     try
-      with_stdio ir ow ew
-        (fun () -> spawn "create_process" prog args (Some env) 0)
+      spawn "create_process" prog args (Some env) 0 (ir, ow, ew)
     with exn ->
       List.iter (fun d -> ignore (raw_close d); cloexec_set d false)
         [ ir; iw; or_; ow; er; ew ];
@@ -2761,7 +2838,7 @@ let sockets : (int * sock_state) list ref = ref []
 let sock_of fd = List.assoc_opt fd !sockets
 
 let remember_sock fd st =
-  sockets := (fd, st) :: List.filter (fun (f, _) -> f <> fd) !sockets
+  update_table sockets (fun old -> (fd, st) :: List.filter (fun (f, _) -> f <> fd) old)
 
 let fresh_state domain =
   { sk_domain = domain; sk_bound = None; sk_peer = None;

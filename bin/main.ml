@@ -16992,14 +16992,29 @@ let fd_of_chan c = c.fd
    public Unix functions check their own descriptor first. *)
 let cloexec_fds : int list ref = ref []
 
-let cloexec_set fd on =
+(* The update retries when the list moved under it. Computing the
+   new list calls functions, so another thread can register its
+   pipes in the middle, and storing a list computed from the old
+   one would erase them -- that is not hypothetical, it is how a
+   concurrent gzip child ended up holding its own four pipe ends
+   and waiting forever for an EOF only it could deliver. Between
+   the physical-equality test and the store there is no call, loop
+   or blocking call, which are the scheduler's only switching
+   points, so the two are one step. A mutex cannot do this job:
+   the list is read between fork and execve, where a lock another
+   thread held at the fork would name a thread the child lacks. *)
+let rec cloexec_set fd on =
+  let old = !cloexec_fds in
   let rec drop = function
     | [] -> []
     | f :: r -> if f = fd then drop r else f :: drop r
   in
-  cloexec_fds := drop !cloexec_fds;
-  ignore (raw_fcntl fd 2 (if on then 1 else 0));
-  if on then cloexec_fds := fd :: !cloexec_fds
+  let nw = if on then fd :: drop old else drop old in
+  if !cloexec_fds != old then cloexec_set fd on
+  else begin
+    cloexec_fds := nw;
+    ignore (raw_fcntl fd 2 (if on then 1 else 0))
+  end
 
 let dup_onto src dst =
   if src <> dst then ignore (raw_dup2 src dst 0)
