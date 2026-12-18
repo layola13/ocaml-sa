@@ -23,7 +23,7 @@ let () =
      print_endline "Term.create ok"
    with Failure msg ->
      Printf.printf "Term.create refused: %b\n"
-       (let needle = "no signal handler" in
+       (let needle = "does not deliver handlers" in
         let n = String.length needle and m = String.length msg in
         let rec go i = i + n <= m && (String.sub msg i n = needle || go (i + 1)) in
         go 0))

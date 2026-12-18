@@ -1,0 +1,385 @@
+// probe pty
+@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
+@extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
+@extern sa_fd_close(fd: i32) -> i64
+@extern sa_last_errno() -> i64
+@extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
+@extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
+@extern sa_std_process_wait_raw(handle: u64, &out_raw: ptr) -> i64
+@extern sa_std_process_child_id(handle: u64, &out_pid: ptr) -> i64
+@extern sa_std_process_send_process_group_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_id() -> i64
+@extern sa_time_sleep_ms(ms: u64) -> i64
+@extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i64
+@extern sa_pty_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i64
+@extern sa_pty_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i64
+@extern sa_pty_poll(handle: u64, timeout_ms: i32, &out_events: ptr) -> i64
+@extern sa_pty_resize(handle: u64, cols: u16, rows: u16) -> i64
+@extern sa_pty_winsize(handle: u64, &out_cols: ptr, &out_rows: ptr) -> i64
+@extern sa_pty_pid(handle: u64, &out_pid: ptr) -> i64
+@extern sa_pty_kill(handle: u64, sig: u32) -> i64
+@extern sa_pty_try_wait(handle: u64, &out_done: ptr, &out_status: ptr) -> i64
+@extern sa_pty_close(handle: u64) -> i64
+@extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u32, create_mode: u32, custom_flags: u32, &out_handle: ptr) -> i64
+@extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i64
+@extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i64
+@extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i64
+
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const C_NL = utf8:"\n"
+@const C_MINUS = utf8:"-"
+@const C_HEXD = utf8:"0123456789abcdef"
+@const C_NULL = utf8:"NULL"
+@const C_LEN = utf8:"len="
+@const C_LB = utf8:" ["
+@const C_RB = utf8:"]"
+
+@p_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    call @sa_print_bytes(&C_MINUS, 1)
+    m = sub 0, n
+    call @p_i64(m)
+    return
+L_POS:
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    q = sdiv n, 10
+    call @p_i64(q)
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    call @sa_print_bytes(&buf, 1)
+    !buf
+    return
+
+@p_nl() -> void:
+L_ENTRY:
+    call @sa_print_bytes(&C_NL, 1)
+    return
+
+@p_hex(p: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    v = load a+0 as u8
+    hi = lshr v, 4
+    lo = and v, 15
+    buf = stack_alloc 8
+    h1 = add &C_HEXD, hi
+    c1 = load h1+0 as u8
+    store buf+0, c1 as u8
+    h2 = add &C_HEXD, lo
+    c2 = load h2+0 as u8
+    store buf+1, c2 as u8
+    call @sa_print_bytes(&buf, 2)
+    !buf
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+// descriptor buffer: [b]=len, bytes at b+16 (env/fs/proc families)
+@p_buf(b: i64) -> void:
+L_ENTRY:
+    z = eq b, 0
+    br z -> L_N, L_Y
+L_N:
+    call @sa_print_bytes(&C_NULL, 4)
+    return
+L_Y:
+    call @sa_print_bytes(&C_LEN, 4)
+    n = load b+0 as i64
+    call @p_i64(n)
+    call @sa_print_bytes(&C_LB, 2)
+    d = add b, 16
+    small = slt n, 400
+    br small -> L_P, L_SKIP
+L_P:
+    call @sa_print_bytes(&d, n)
+L_SKIP:
+    call @sa_print_bytes(&C_RB, 1)
+    return
+
+@strlen(p: i64) -> i64:
+L_ENTRY:
+    i = 0
+L_L:
+    a = add p, i
+    v = load a+0 as u8
+    z = eq v, 0
+    br z -> L_E, L_B
+L_B:
+    i = add i, 1
+    jmp L_L
+L_E:
+    return i
+
+@fill(p: i64, n: i64, v: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    store a+0, v as u8
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+@burn(n: i64) -> i64:
+L_ENTRY:
+    i = 0
+    s = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    s = add s, i
+    s = xor s, 2654435769
+    i = add i, 1
+    jmp L_L
+L_E:
+    return s
+
+@const S1 = utf8:"KOMODO_SETVAR"
+@const S2 = utf8:"via-set-var"
+@const S3 = utf8:"plain"
+@const S4 = utf8:"open plain before pty="
+@const S5 = utf8:" "
+@const S6 = utf8:"fd="
+@const S7 = utf8:"/bin/sh"
+@const S8 = utf8:"-c"
+@const S9 = hex:\x65\x63\x68\x6f\x20\x70\x74\x79\x20\x70\x69\x64\x3d\x24\x24\x20\x73\x69\x64\x3d\x24\x28\x70\x73\x20\x2d\x6f\x20\x73\x69\x64\x3d\x20\x2d\x70\x20\x24\x24\x29\x20\x70\x67\x69\x64\x3d\x24\x28\x70\x73\x20\x2d\x6f\x20\x70\x67\x69\x64\x3d\x20\x2d\x70\x20\x24\x24\x29\x20\x74\x74\x79\x3d\x24\x28\x74\x74\x79\x29\x20\x69\x6e\x68\x3d\x24\x4b\x4f\x4d\x4f\x44\x4f\x5f\x49\x4e\x48\x20\x73\x65\x74\x76\x61\x72\x3d\x24\x4b\x4f\x4d\x4f\x44\x4f\x5f\x53\x45\x54\x56\x41\x52\x3b\x20\x73\x74\x74\x79\x20\x73\x69\x7a\x65\x3b\x20\x6c\x73\x20\x2f\x70\x72\x6f\x63\x2f\x24\x24\x2f\x66\x64\x20\x7c\x20\x74\x72\x20\x27\x5c\x6e\x27\x20\x27\x20\x27\x3b\x20\x65\x63\x68\x6f\x3b\x20\x72\x65\x61\x64\x20\x6c\x69\x6e\x65\x3b\x20\x65\x63\x68\x6f\x20\x67\x6f\x74\x3a\x24\x6c\x69\x6e\x65\x3b\x20\x65\x78\x69\x74\x20\x35
+@const S10 = utf8:"/bin/sh"
+@const S11 = utf8:"pty_spawn="
+@const S12 = utf8:" "
+@const S13 = utf8:"handle="
+@const S14 = utf8:"pty_pid ret="
+@const S15 = utf8:" "
+@const S16 = utf8:"pid="
+@const S17 = utf8:"winsize ret="
+@const S18 = utf8:" "
+@const S19 = utf8:"cols="
+@const S20 = utf8:" "
+@const S21 = utf8:"rows="
+@const S22 = utf8:"epoll_ctl(handle) (0=real fd)="
+@const S23 = utf8:" "
+@const S24 = utf8:"errno="
+@const S25 = utf8:" "
+@const S26 = utf8:"dup_raw(handle)="
+@const S27 = utf8:" "
+@const S28 = utf8:"dup fd="
+@const S29 = utf8:"sa_fd_read(handle) (EBADF=handle not fd)="
+@const S30 = utf8:" "
+@const S31 = utf8:"errno="
+@const S32 = utf8:" "
+@const S33 = utf8:"pty_poll="
+@const S34 = utf8:" "
+@const S35 = utf8:"events="
+@const S36 = utf8:"pty_read="
+@const S37 = utf8:" "
+@const S38 = utf8:"nread="
+@const S39 = hex:\x2d\x2d\x2d\x20\x70\x74\x79\x20\x6f\x75\x74\x70\x75\x74\x20\x76\x69\x61\x20\x66\x64\x5f\x72\x65\x61\x64\x3a\x0a
+@const S40 = hex:\x0a\x2d\x2d\x2d\x20\x65\x6e\x64\x0a
+@const S41 = utf8:"resize="
+@const S42 = utf8:"winsize after(u16)="
+@const S43 = utf8:" "
+@const S44 = utf8:"cols="
+@const S45 = utf8:" "
+@const S46 = utf8:"rows="
+@const S47 = hex:\x68\x65\x6c\x6c\x6f\x2d\x70\x74\x79\x0a
+@const S48 = utf8:"pty_write="
+@const S49 = utf8:" "
+@const S50 = utf8:"written="
+@const S51 = utf8:"pty_read 2="
+@const S52 = utf8:" "
+@const S53 = utf8:"nread="
+@const S54 = utf8:"try_wait="
+@const S55 = utf8:" "
+@const S56 = utf8:"done="
+@const S57 = utf8:" "
+@const S58 = utf8:"status="
+@const S59 = utf8:"pty_read after exit (EIO folded to 0?)="
+@const S60 = utf8:" "
+@const S61 = utf8:"nread="
+
+@main() -> i32:
+L_ENTRY:
+    av = stack_alloc 4096
+    buf = stack_alloc 8192
+    o1 = stack_alloc 64
+    o2 = stack_alloc 64
+    o3 = stack_alloc 64
+    r = call @sa_env_set_var(&S1, 13, &S2, 11)
+    r = call @sa_std_fs_open_options(&S3, 5, 1, 0, 0, &o2)
+    c = load o2+0 as i64
+    call @sa_print_bytes(&S4, 22)
+    call @p_i64(r)
+    call @sa_print_bytes(&S5, 1)
+    call @sa_print_bytes(&S6, 3)
+    call @p_i64(c)
+    call @p_nl()
+    q = add av, 0
+    store q+0, &S7 as i64
+    store q+8, 7 as i64
+    q = add av, 16
+    store q+0, &S8 as i64
+    store q+8, 2 as i64
+    q = add av, 32
+    store q+0, &S9 as i64
+    store q+8, 196 as i64
+    r = call @sa_pty_spawn(&S10, 7, &av, 3, 111, 33, &o1)
+    h = load o1+0 as i64
+    call @sa_print_bytes(&S11, 10)
+    call @p_i64(r)
+    call @sa_print_bytes(&S12, 1)
+    call @sa_print_bytes(&S13, 7)
+    call @p_i64(h)
+    call @p_nl()
+    r = call @sa_pty_pid(h, &o2)
+    c = load o2+0 as i64
+    call @sa_print_bytes(&S14, 12)
+    call @p_i64(r)
+    call @sa_print_bytes(&S15, 1)
+    call @sa_print_bytes(&S16, 4)
+    call @p_i64(c)
+    call @p_nl()
+    r = call @sa_pty_winsize(h, &o2, &o3)
+    c = load o2+0 as i64
+    d = load o3+0 as i64
+    call @sa_print_bytes(&S17, 12)
+    call @p_i64(r)
+    call @sa_print_bytes(&S18, 1)
+    call @sa_print_bytes(&S19, 5)
+    call @p_i64(c)
+    call @sa_print_bytes(&S20, 1)
+    call @sa_print_bytes(&S21, 5)
+    call @p_i64(d)
+    call @p_nl()
+    r = call @sa_term_epoll_create(0, &o2)
+    ep = load o2+0 as i64
+    r = call @sa_term_epoll_ctl(ep, 1, h, 1, 42)
+    call @sa_print_bytes(&S22, 30)
+    call @p_i64(r)
+    call @sa_print_bytes(&S23, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S24, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S25, 1)
+    call @p_nl()
+    r = call @sa_std_fd_dup_raw(h, &o2)
+    c = load o2+0 as i64
+    call @sa_print_bytes(&S26, 16)
+    call @p_i64(r)
+    call @sa_print_bytes(&S27, 1)
+    call @sa_print_bytes(&S28, 7)
+    call @p_i64(c)
+    call @p_nl()
+    r = call @sa_time_sleep_ms(300)
+    r = call @sa_fd_read(h, &buf, 4000)
+    call @sa_print_bytes(&S29, 41)
+    call @p_i64(r)
+    call @sa_print_bytes(&S30, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S31, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S32, 1)
+    call @p_nl()
+    r = call @sa_pty_poll(h, 1000, &o2)
+    c = load o2+0 as i64
+    call @sa_print_bytes(&S33, 9)
+    call @p_i64(r)
+    call @sa_print_bytes(&S34, 1)
+    call @sa_print_bytes(&S35, 7)
+    call @p_i64(c)
+    call @p_nl()
+    r = call @sa_pty_read(h, &buf, 4000, &o2)
+    n = load o2+0 as i64
+    call @sa_print_bytes(&S36, 9)
+    call @p_i64(r)
+    call @sa_print_bytes(&S37, 1)
+    call @sa_print_bytes(&S38, 6)
+    call @p_i64(n)
+    call @p_nl()
+    call @sa_print_bytes(&S39, 28)
+    ok = sgt n, 0
+    br ok -> L_PO, L_PN
+L_PO:
+    call @sa_print_bytes(&buf, n)
+L_PN:
+    call @sa_print_bytes(&S40, 9)
+    r = call @sa_pty_resize(h, 90, 20)
+    call @sa_print_bytes(&S41, 7)
+    call @p_i64(r)
+    call @p_nl()
+    r = call @sa_pty_winsize(h, &o2, &o3)
+    c = load o2+0 as u16
+    d = load o3+0 as u16
+    call @sa_print_bytes(&S42, 19)
+    call @p_i64(r)
+    call @sa_print_bytes(&S43, 1)
+    call @sa_print_bytes(&S44, 5)
+    call @p_i64(c)
+    call @sa_print_bytes(&S45, 1)
+    call @sa_print_bytes(&S46, 5)
+    call @p_i64(d)
+    call @p_nl()
+    r = call @sa_pty_write(h, &S47, 10, &o2)
+    c = load o2+0 as i64
+    call @sa_print_bytes(&S48, 10)
+    call @p_i64(r)
+    call @sa_print_bytes(&S49, 1)
+    call @sa_print_bytes(&S50, 8)
+    call @p_i64(c)
+    call @p_nl()
+    r = call @sa_time_sleep_ms(300)
+    r = call @sa_pty_read(h, &buf, 4000, &o2)
+    n = load o2+0 as i64
+    call @sa_print_bytes(&S51, 11)
+    call @p_i64(r)
+    call @sa_print_bytes(&S52, 1)
+    call @sa_print_bytes(&S53, 6)
+    call @p_i64(n)
+    call @p_nl()
+    ok = sgt n, 0
+    br ok -> L_QO, L_QN
+L_QO:
+    call @sa_print_bytes(&buf, n)
+L_QN:
+    r = call @sa_time_sleep_ms(200)
+    r = call @sa_pty_try_wait(h, &o2, &o3)
+    c = load o2+0 as i64
+    d = load o3+0 as i64
+    call @sa_print_bytes(&S54, 9)
+    call @p_i64(r)
+    call @sa_print_bytes(&S55, 1)
+    call @sa_print_bytes(&S56, 5)
+    call @p_i64(c)
+    call @sa_print_bytes(&S57, 1)
+    call @sa_print_bytes(&S58, 7)
+    call @p_i64(d)
+    call @p_nl()
+    r = call @sa_pty_read(h, &buf, 4000, &o2)
+    n = load o2+0 as i64
+    call @sa_print_bytes(&S59, 39)
+    call @p_i64(r)
+    call @sa_print_bytes(&S60, 1)
+    call @sa_print_bytes(&S61, 6)
+    call @p_i64(n)
+    call @p_nl()
+    return 0

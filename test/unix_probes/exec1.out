@@ -1,0 +1,4 @@
+pid before exec=61714
+execed pid=61714 arg0=my-arg0 inh=from-shell setvar=
+sigpipe-ignored-alive
+exit=7

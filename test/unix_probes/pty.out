@@ -1,0 +1,24 @@
+open plain before pty=0 fd=1000003
+pty_spawn=0 handle=1
+pty_pid ret=0 pid=61727
+winsize ret=0 cols=111 rows=33
+epoll_ctl(handle) (0=real fd)=0 errno=0 
+dup_raw(handle)=0 dup fd=1000006
+sa_fd_read(handle) (EBADF=handle not fd)=-1 errno=9 
+pty_poll=0 events=1
+pty_read=0 nread=94
+--- pty output via fd_read:
+pty pid=61727 sid= 61727 pgid= 61727 tty=/dev/pts/1 inh=from-shell setvar=
+33 111
+0 1 2 3 
+
+--- end
+resize=0
+winsize after(u16)=0 cols=90 rows=20
+pty_write=0 written=10
+pty_read 2=0 nread=26
+hello-pty
+got:hello-pty
+try_wait=0 done=1 status=5
+pty_read after exit (EIO folded to 0?)=0 nread=0
+exit=0

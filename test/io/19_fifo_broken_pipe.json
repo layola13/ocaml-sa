@@ -1,0 +1,3 @@
+{
+  "known_fail": "the 904f7d3 backend ignores SIGPIPE at startup, so a flush to a dead fifo answers EPIPE where stock dies by the signal; removing the startup ignore is on bear's queue (relay 63080), and this case turns green on its own when it lands"
+}

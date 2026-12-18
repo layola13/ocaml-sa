@@ -4,6 +4,22 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.9 — fork 家族、lockf、新后端 pin
+
+- fork 是真的：孩子继续跑本程序的代码，after_fork 忘掉父进程
+  的 spawn 句柄和 alarm 期限，缓冲字节照原版复制。waitpid 和
+  kill 换成原始系统调用，组杀够得着 setsid 子进程的孙子，
+  WUNTRACED 只报一次。exec 迁到真 execve，20KB 环境没问题。
+  alarm 和信号 ignore/default 都是内核真处置，handler 等下一节。
+- lockf 补上，ococ 的 OAuth 刷新靠它；双进程用例盖 F_TEST、
+  F_TLOCK 冲突和阻塞等待。
+- 后端 pin 抬到 bear 904f7d3（peephole 修好的头，string_of_int
+  全段复测过）。新后端启动时忽略 SIGPIPE，写死 fifo 从死信号
+  变成 EPIPE，记 known-fail 等 bear 撤启动忽略。
+- 读数：Unix 25 过 1 known-fail，含 sqlite_store 原样 spawn 和
+  cli_wire 双 fork。门禁 207 过、2 红都是这一节的账（SIGPIPE
+  known-fail 和偏差用例的消息串），修后单独重跑绿，CI 全量复验。
+
 ## 0.1.8 — Printexc、Fun、notty
 
 - 官方 printexc.ml 未改一字，Atomic 和 Fun 跟着进来。to_string、

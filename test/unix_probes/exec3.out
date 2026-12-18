@@ -1,0 +1,7 @@
+missing abs ret=127 errno=0 
+missing PATH ret=127 errno=0 
+non-exec file ret=127 errno=0 
+directory ret=127 errno=0 
+script no shebang ret=127 errno=0 
+bad interpreter ret=127 errno=0 
+exit=0

@@ -1,0 +1,180 @@
+// probe exec2
+@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
+@extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
+@extern sa_fd_close(fd: i32) -> i64
+@extern sa_last_errno() -> i64
+@extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
+@extern sa_std_process_exec_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, &groups: ptr, groups_len: u64, has_groups: u32, &chroot: ptr, chroot_len: u64, has_chroot: u32) -> i64
+@extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
+@extern sa_std_process_wait_raw(handle: u64, &out_raw: ptr) -> i64
+@extern sa_std_process_child_id(handle: u64, &out_pid: ptr) -> i64
+@extern sa_std_process_send_process_group_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_id() -> i64
+@extern sa_time_sleep_ms(ms: u64) -> i64
+@extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const C_NL = utf8:"\n"
+@const C_MINUS = utf8:"-"
+@const C_HEXD = utf8:"0123456789abcdef"
+@const C_NULL = utf8:"NULL"
+@const C_LEN = utf8:"len="
+@const C_LB = utf8:" ["
+@const C_RB = utf8:"]"
+
+@p_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    call @sa_print_bytes(&C_MINUS, 1)
+    m = sub 0, n
+    call @p_i64(m)
+    return
+L_POS:
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    q = sdiv n, 10
+    call @p_i64(q)
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    call @sa_print_bytes(&buf, 1)
+    !buf
+    return
+
+@p_nl() -> void:
+L_ENTRY:
+    call @sa_print_bytes(&C_NL, 1)
+    return
+
+@p_hex(p: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    v = load a+0 as u8
+    hi = lshr v, 4
+    lo = and v, 15
+    buf = stack_alloc 8
+    h1 = add &C_HEXD, hi
+    c1 = load h1+0 as u8
+    store buf+0, c1 as u8
+    h2 = add &C_HEXD, lo
+    c2 = load h2+0 as u8
+    store buf+1, c2 as u8
+    call @sa_print_bytes(&buf, 2)
+    !buf
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+// descriptor buffer: [b]=len, bytes at b+16 (env/fs/proc families)
+@p_buf(b: i64) -> void:
+L_ENTRY:
+    z = eq b, 0
+    br z -> L_N, L_Y
+L_N:
+    call @sa_print_bytes(&C_NULL, 4)
+    return
+L_Y:
+    call @sa_print_bytes(&C_LEN, 4)
+    n = load b+0 as i64
+    call @p_i64(n)
+    call @sa_print_bytes(&C_LB, 2)
+    d = add b, 16
+    small = slt n, 400
+    br small -> L_P, L_SKIP
+L_P:
+    call @sa_print_bytes(&d, n)
+L_SKIP:
+    call @sa_print_bytes(&C_RB, 1)
+    return
+
+@strlen(p: i64) -> i64:
+L_ENTRY:
+    i = 0
+L_L:
+    a = add p, i
+    v = load a+0 as u8
+    z = eq v, 0
+    br z -> L_E, L_B
+L_B:
+    i = add i, 1
+    jmp L_L
+L_E:
+    return i
+
+@fill(p: i64, n: i64, v: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    store a+0, v as u8
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+@burn(n: i64) -> i64:
+L_ENTRY:
+    i = 0
+    s = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    s = add s, i
+    s = xor s, 2654435769
+    i = add i, 1
+    jmp L_L
+L_E:
+    return s
+
+@const S1 = utf8:"pid before exec="
+@const S2 = utf8:"/bin/sh"
+@const S3 = utf8:"-c"
+@const S4 = utf8:"echo sid=$(ps -o sid= -p $$) pgid=$(ps -o pgid= -p $$) pid=$$ tty=$(tty)"
+@const S5 = utf8:"exec setsid returned="
+@const S6 = utf8:" "
+@const S7 = utf8:"errno="
+@const S8 = utf8:" "
+
+@main() -> i32:
+L_ENTRY:
+    av = stack_alloc 4096
+    me = call @sa_std_process_id()
+    call @sa_print_bytes(&S1, 16)
+    call @p_i64(me)
+    call @p_nl()
+    q = add av, 0
+    store q+0, &S2 as i64
+    store q+8, 7 as i64
+    q = add av, 16
+    store q+0, &S3 as i64
+    store q+8, 2 as i64
+    q = add av, 32
+    store q+0, &S4 as i64
+    store q+8, 72 as i64
+    r = call @sa_std_process_exec_command_ext(&av, 3, &av, 0, 0, &av, 0, 0, 0, 0, 1, 0, 0, 0, 0, &av, 0, 0, &av, 0, 0)
+    call @sa_print_bytes(&S5, 21)
+    call @p_i64(r)
+    call @sa_print_bytes(&S6, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S7, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S8, 1)
+    call @p_nl()
+    return 0

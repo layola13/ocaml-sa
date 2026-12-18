@@ -1,5 +1,13 @@
 # What Unix needs from the backend
 
+> Superseded in part, 2026-12-18: `docs/UNIX-GAPS.md` remeasured
+> this list against ococ's actual call sites and a fresh probe
+> round. SIGPIPE is closed, exec in place turned out to exist
+> (`sa_std_process_exec_command_ext`) and is real in the frontend
+> now, and forkpty shrank to one missing descriptor exit. Read the
+> gaps note for the current order; this one keeps the original
+> probe detail.
+
 The exit list for bear, sent over the relay with the 0.1.2 merge
 report on 2026-12-18. It comes from the Unix section of
 ocaml-sa, written against backend `4f3e917` and probed on

@@ -22,9 +22,8 @@
    processes first, then the file metadata family, sockets, select,
    time with a real local zone, and termios as far as raw mode goes.
    What the backend cannot do raises by name at run time when ococ
-   mentions it -- fork, execv and friends, setsid, alarm, lockf,
-   mkfifo, umask -- so a whole program still compiles and the
-   failure lands where the missing exit is actually needed, with a
+   mentions it -- lockf, mkfifo, umask, nice -- so a whole program
+   still compiles and the failure lands where the missing exit is actually needed, with a
    sentence saying whose gap it is. Functions ococ never mentions
    and we cannot do (datagrams, itimers, sigprocmask, map_file,
    setuid) are simply absent, and the compiler refuses them with a
@@ -74,7 +73,6 @@ external u_isatty : int -> int = "ocaml_sa_u_isatty"
 external u_pair : unit -> int array = "ocaml_sa_u_pair"
 external u_nonblock : int -> int -> int = "ocaml_sa_u_nonblock"
 external u_shutdown : int -> int -> int = "ocaml_sa_u_shutdown"
-external u_kill_handle : int -> int -> int = "ocaml_sa_u_kill_handle"
 external u_sleep_ns : int -> int = "ocaml_sa_u_sleep_ns"
 external u_now_ns : unit -> int = "ocaml_sa_u_now_ns"
 external u_ids : unit -> int array = "ocaml_sa_u_ids"
@@ -82,7 +80,15 @@ external u_raw_enter : int -> int array = "ocaml_sa_u_raw_enter"
 external u_raw_leave : int -> int = "ocaml_sa_u_raw_leave"
 external u_env_set : string -> string -> int = "ocaml_sa_u_env_set"
 external u_spawn : string array -> string -> int -> int array = "ocaml_sa_u_spawn"
-external u_wait : int -> int -> int array = "ocaml_sa_u_wait"
+external u_execve : string -> string array -> string array -> int -> int
+  = "ocaml_sa_u_execve"
+external u_fork : unit -> int = "ocaml_sa_u_fork"
+external u_waitpid : int -> int -> int array = "ocaml_sa_u_waitpid"
+external u_kill : int -> int -> int = "ocaml_sa_u_kill"
+external u_lockf : int -> int -> int -> int = "ocaml_sa_u_lockf"
+external u_session : int -> int -> int -> int = "ocaml_sa_u_session"
+external u_signal_disp : int -> int -> int = "ocaml_sa_signal_disp"
+external u_alarm_ms : int -> int = "ocaml_sa_u_alarm_ms"
 external u_epoll : int array -> int array -> int -> int array = "ocaml_sa_u_epoll"
 external u_tcp_listen : string -> int -> int array = "ocaml_sa_u_tcp_listen"
 external u_tcp_connect : string -> int -> int array = "ocaml_sa_u_tcp_connect"
@@ -106,7 +112,9 @@ external fd_of_chan_in : in_channel -> int = "ocaml_sa_fd_of_chan"
 external fd_of_chan_out : out_channel -> int = "ocaml_sa_fd_of_chan"
 external cloexec_set : int -> bool -> unit = "ocaml_sa_cloexec_set"
 external cloexec_closings : unit -> string = "ocaml_sa_cloexec_closings"
+external cloexec_list : unit -> int list = "ocaml_sa_cloexec_list"
 external strerror_rt : int -> string = "ocaml_sa_strerror"
+external sigpipe_ignored : unit -> bool = "ocaml_sa_sigpipe_ignored"
 
 (* ---------- errors ---------- *)
 
@@ -998,7 +1006,7 @@ let linux_signals =
 
 let os_signal n =
   if n < 0 then
-    match List.nth_opt linux_signals (-n - 1) with Some s -> s | None -> 0
+    match List.nth_opt linux_signals (-n - 1) with Some s -> s | None -> -1
   else n
 
 let abstract_signal n =
@@ -1014,13 +1022,21 @@ let status_of_raw raw =
   else if low = 0 then WEXITED ((raw lsr 8) land 255)
   else WSIGNALED (abstract_signal low)
 
-(* Children this process started, pid to backend handle. The backend
-   has no waitpid by pid and no kill by pid -- only handles -- so
-   this table is what those two functions stand on. A reaped child
-   leaves the table at once, because the backend caches its wait
-   result and would happily answer a second wait that stock answers
-   with ECHILD, probed. *)
+(* Children this process started through spawn, pid to backend
+   handle. Waitpid and kill do not stand on this table any more --
+   the kernel knows every child by pid, forked or spawned -- but the
+   table stays as the record of which handles are ours, a reaped
+   child leaves it at once, and a forked child forgets it whole,
+   because those handles name the parent's children and a stale one
+   could close a shared descriptor or steal the parent's wait. *)
 let children : (int * int) list ref = ref []
+
+(* When the armed alarm fires, in nanoseconds, or 0 for none.
+   sa_alarm does not answer the previous timer, and Unix.alarm owes
+   its caller the seconds that were left, so the deadline lives
+   here. A forked child clears it: the interval timer is not
+   inherited, whatever the copy of this ref believes. *)
+let alarm_deadline = ref 0
 
 let register_child pid handle = children := (pid, handle) :: !children
 
@@ -1038,7 +1054,7 @@ let getppid () = (u_ids ()).(1)
    the environment the child will actually get, an empty element
    meaning the current directory, and a file that exists but cannot
    execute remembers EACCES in case nothing better turns up. *)
-let find_prog fn prog env =
+let find_prog fn prog env search =
   let usable p =
     match (try Some (stat_raw fn p) with Unix_error _ -> None) with
     | None -> `Missing
@@ -1048,7 +1064,7 @@ let find_prog fn prog env =
           try access p [ X_OK ]; `Ok p with Unix_error _ -> `Denied
         end
   in
-  if String.contains prog '/' then
+  if (not search) || String.contains prog '/' then
     match usable prog with
     | `Ok p -> p
     | `Denied -> fail 13 fn prog
@@ -1108,7 +1124,7 @@ let find_prog fn prog env =
    the bear note. *)
 let spawn_budget = 7000
 
-let spawn fn prog args env_opt setsid =
+let rec spawn fn prog args env_opt setsid =
   check_string fn prog;
   Array.iter (check_string fn) args;
   let args = if Array.length args = 0 then [| prog |] else args in
@@ -1118,12 +1134,29 @@ let spawn fn prog args env_opt setsid =
     | None -> (environment (), !environ_dirty)
   in
   Array.iter (check_string fn) env;
-  let real = find_prog fn prog env in
-  let closings = cloexec_closings () in
+  let real = find_prog fn prog env true in
+  let argv, arg0 = wrap_argv fn real args env env_changed (cloexec_closings ()) in
+  let r = u_spawn argv arg0 setsid in
+  if r.(2) <> 0 || r.(1) < 0 then fail 12 fn prog;
+  register_child r.(1) r.(0);
+  r.(1)
+
+(* The argv spawn still has to build, wrappers and budget included.
+   Exec left this code when the true execve landed, environment and
+   all; spawn keeps it until the backend's spawn takes stdio and an
+   envp of its own. *)
+and wrap_argv fn real args env env_changed closings =
   let argv, arg0 =
     if not env_changed && closings = "" then
       (Array.append [| real |] (Array.sub args 1 (Array.length args - 1)),
        if args.(0) = real then "" else args.(0))
+    else if closings = "" && args.(0) = real then
+      (* /usr/bin/env alone, no shell. This is the ordinary
+         execve/create_process_env shape -- argv0 is the program
+         path -- and keeping bash out of it keeps the environment
+         exact, order included, where bash would add PWD and SHLVL
+         and shuffle the rest through its hash table. *)
+      (Array.concat [ [| "/usr/bin/env"; "-i" |]; env; args ], "")
     else begin
       (* One bash wrapper covers both jobs the backend leaves us:
          closing the close-on-exec descriptors in the child, and
@@ -1156,10 +1189,7 @@ let spawn fn prog args env_opt setsid =
              (about 7.9KB; 9000 bytes silently answer 127 and 20000 \
              segfault the parent). Refusing rather than crashing; \
              the exit is on the bear note in docs/UNIX-BEAR.md"));
-  let r = u_spawn argv arg0 setsid in
-  if r.(2) <> 0 || r.(1) < 0 then fail 12 fn prog;
-  register_child r.(1) r.(0);
-  r.(1)
+  (argv, arg0)
 
 (* Redirection happens in the parent around the spawn, because the
    backend's spawn inherits stdio whole and takes no descriptors.
@@ -1218,67 +1248,54 @@ let create_process prog args i o e =
 let create_process_env prog args env i o e =
   with_stdio i o e (fun () -> spawn "create_process" prog args (Some env) 0)
 
-(* Waiting. A named pid waits on its handle; -1 and 0 poll every
-   known child, sleeping a millisecond between rounds when the call
-   is allowed to block, because the backend has no wait-for-any.
-   Process groups cannot be spelled -- we do not know which children
-   share one -- so a negative pid other than -1 refuses by name.
-   WUNTRACED refuses too: the probe stopped a child with SIGSTOP and
-   try_wait reported nothing, so pretending would hang a caller that
-   expects a WSTOPPED. *)
+(* Waiting, by pid, the way the kernel already keeps the books.
+   Bear's sa_unix_waitpid is the raw syscall with the negated errno,
+   so every shape stock has is the same code here: a named pid
+   whether spawn or fork made it, -1 for any child, 0 and negative
+   pids for process groups, WNOHANG answering (0, WEXITED 0), and
+   WUNTRACED reporting a stop that a second wait will not repeat.
+   The old layer polled backend handles and refused groups and
+   stops by name; none of that reasoning survives a real exit, and
+   the one rule the backend asks for -- do not mix a handle wait
+   with a pid wait on the same child, they ECHILD each other -- is
+   kept by simply never waiting on a handle again. A stopped child
+   stays in the table, because it is still ours to reap. EINTR
+   surfaces as stock surfaces it. The call blocks with the runtime
+   lock dropped, bracketed in SA around the extern. *)
 let waitpid flags pid =
-  if List.mem WUNTRACED flags then no_exit "waitpid with WUNTRACED";
-  let nohang = List.mem WNOHANG flags in
-  let reap pid handle block =
-    let r = u_wait handle (if block then 1 else 0) in
-    if r.(0) <> 0 then begin
-      forget_child pid;
-      Some (pid, status_of_raw r.(1))
-    end else None
+  let opts =
+    (if List.mem WNOHANG flags then 1 else 0)
+    lor (if List.mem WUNTRACED flags then 2 else 0)
   in
-  if pid > 0 then
-    match List.assoc_opt pid !children with
-    | None -> fail 10 "waitpid" ""
-    | Some h -> (
-        match reap pid h (not nohang) with
-        | Some r -> r
-        | None -> (0, WEXITED 0))
-  else if pid = -1 || pid = 0 then begin
-    if !children = [] then fail 10 "waitpid" "";
-    let rec go () =
-      match
-        List.find_map (fun (p, h) -> reap p h false) (List.rev !children)
-      with
-      | Some r -> r
-      | None ->
-          if nohang then (0, WEXITED 0)
-          else if !children = [] then fail 10 "waitpid" ""
-          else begin
-            ignore (u_sleep_ns 1_000_000);
-            go ()
-          end
-    in
-    go ()
-  end else no_exit "waitpid on a process group"
+  let r = u_waitpid pid opts in
+  if r.(0) < 0 then fail (-r.(0)) "waitpid" "";
+  if r.(0) = 0 then (0, WEXITED 0)
+  else begin
+    let st = status_of_raw r.(1) in
+    (match st with WSTOPPED _ -> () | _ -> forget_child r.(0));
+    (r.(0), st)
+  end
 
 let wait () = waitpid [] (-1)
 
-(* kill reaches children this process started, because the backend
-   only sends signals to handles. ococ's forty-five uses are nearly
-   all its own children; the exceptions are a process-group kill in
-   the shell tool and a signal-0 existence probe, and both refuse
-   here by name rather than reporting a success that did not happen.
-   Signal 0 on a known child is answered from the table, which is
-   true as far as it goes. *)
+(* kill reaches whatever the kernel lets this process signal: its
+   own children however they were made, a process group by negative
+   pid, the caller's group by 0, a stranger read out of a service
+   file, and itself. That last list is ococ's cleanup paths almost
+   verbatim -- the shell tool and the pty engine kill groups their
+   setsid children created, and those calls sit inside try-with, so
+   the old refusal did not crash them, it quietly left grandchildren
+   running. Signal 0 is the kernel's own existence probe now, ESRCH
+   and EPERM told apart by the only party that actually knows, which
+   retires the /proc reading this function used to do. An abstract
+   number no signal has is EINVAL here, as stock answers it; a
+   positive number past the table goes to the kernel, which says
+   the same thing in its own voice. *)
 let kill pid signal =
   let sg = os_signal signal in
-  if pid <= 0 then no_exit "kill on a process group or the whole system";
-  match List.assoc_opt pid !children with
-  | Some h ->
-      if sg <> 0 then ignore (u_kill_handle h sg)
-  | None ->
-      if pid = getpid () then no_exit "kill on the calling process"
-      else no_exit "kill on a process this program did not start"
+  if sg < 0 then fail 22 "kill" "";
+  let r = u_kill pid sg in
+  if r < 0 then fail (-r) "kill" ""
 
 let system cmd =
   check_string "system" cmd;
@@ -1289,26 +1306,211 @@ let system cmd =
 
 let _exit code = raw_exit code
 
-(* The missing mountain, named. fork is not something spawn can
-   impersonate: ococ forks eighteen times, most of them to dup2 pipes
-   onto stdio, setsid or chdir and exec, but cli_wire double-forks to
-   run a database migration in OCaml in the grandchild, and no
-   arrangement of spawn runs the caller's own code in a child. The
-   exec family is the same story in the other direction. These raise
-   Failure so the whole program compiles and the crash names the gap
-   where it bites. *)
-let fork () = no_exit "fork"
-let execv _ _ = no_exit "execv"
-let execve _ _ _ = no_exit "execve"
-let execvp _ _ = no_exit "execvp"
-let execvpe _ _ _ = no_exit "execvpe"
-let setsid () = no_exit "setsid"
+(* Fork, at last, and it is the real thing rather than an arrangement
+   of spawn: the child keeps running this program's code, which is
+   what ococ's double-forked migration and its pty daemon need and
+   what no spawn could impersonate. The backend applies its own
+   after-fork reset in the child -- heap lock, thread globals, rand,
+   errno, the main TCB -- and what remains is ours, below. Fork only
+   works from the main thread, the backend's rule, and a failure is
+   the kernel's errno as a Unix_error, because ococ's migration
+   handler catches exactly that and the old Failure took server
+   start down instead of degrading the migration. *)
+(* What the child must forget. The child table goes: those handles
+   are the parent's children, the backend copies its registries as
+   they stand, and a stale handle could close a shared descriptor or
+   steal a wait the parent is owed. The alarm deadline goes too,
+   since the interval timer does not survive a fork. Everything else
+   stays, deliberately. Buffered channels keep their bytes, because
+   stock fork does not flush and the duplicate output is the
+   semantics, checked against 4.14.1; the close-on-exec registry,
+   the environment table, the signal dispositions and the socket
+   state machine all describe things the child genuinely inherited,
+   and exec in the child closing the registered numbers is exactly
+   what keeps a forked sqlite3 from holding its siblings' pipes open.
+   Select builds its epoll per call, so there is no cached one to
+   share. Two hazards are recorded rather than solved here: inherited
+   finalisers can run in the child as well as the parent, which stock
+   also allows, and threads other than the caller do not exist in the
+   child, so the Threads line's after-fork step joins this function
+   when its runtime lands. *)
+let after_fork_child () =
+  children := [];
+  alarm_deadline := 0
+
+let fork () =
+  let r = u_fork () in
+  if r < 0 then fail (-r) "fork" "";
+  if r = 0 then after_fork_child ();
+  r
+
+(* Exec in place, on the true execve now. The family first landed on
+   exec_command_ext, which a probe round had to find because nobody
+   had grepped for it, and that route worked while charging for it:
+   the new image saw the original environ, so a changed environment
+   rode /usr/bin/env on a command line /proc could read, the whole
+   thing counted bytes against an unchecked 7.9KB staging area, and
+   a failure the prechecks could not see coming answered a bare 127.
+   Bear's sa_unix_execve takes argv and envp as vectors, stages a
+   megabyte, and answers the kernel's errno, so the budget, the
+   wrappers and the guessing all leave together. That matters most
+   in the forked children ococ execs from, where the environment is
+   the server's whole environment and sometimes carries injected
+   secrets on purpose.
+
+   The prechecks stay, because they decide things execve alone does
+   not: the PATH search the p forms owe, ENOEXEC and the bad
+   interpreter named before anything closes, and glibc's /bin/sh
+   fallback for a script without a shebang. Close-on-exec numbers
+   still get closed in this process once the prechecks pass, since
+   the registry is ours and the kernel has never heard of it; a
+   failure after that point loses those descriptors, which is a race
+   or ETXTBSY rather than anything ordinary, and it raises the true
+   errno now instead of EUNKNOWNERR 127. Buffered channels are not
+   flushed, because stock does not flush them. An unchanged
+   environment inherits, an empty array is an empty environment, and
+   an empty argv becomes [|prog|], since the exit wants at least one
+   entry where stock passes a truly empty argv and almost nothing
+   can tell.
+
+   SIGPIPE follows stock's probed rule: the execed program gets the
+   default unless this program ignored the pipe on purpose, in which
+   case the ignore crosses. The backend ignores SIGPIPE at startup,
+   so the default half of that rule is a call this layer has to make
+   rather than a fact it can rely on, and an ignore inherited from
+   our own parent is lost in the startup ignore before anyone here
+   can see it. *)
+let exec_format fn prog real search =
+  (* ENOEXEC and the interpreter, decided the way the kernel decides
+     them, because the exit folds both into 127. An execute-only file
+     cannot be read and skips the check, which is the kernel's call
+     to make anyway. *)
+  let fd, e = raw_open real 1 0 0 in
+  if e <> 0 then `Exec
+  else begin
+    let buf = Bytes.create 256 in
+    let n = raw_read fd buf 0 256 in
+    ignore (raw_close fd);
+    if n < 2 then if search then `Shell else fail 8 fn prog
+    else if n >= 4 && Bytes.sub_string buf 0 4 = "\127ELF" then `Exec
+    else if Bytes.sub_string buf 0 2 = "#!" then begin
+      let line =
+        let s = Bytes.sub_string buf 2 (n - 2) in
+        match String.index_opt s '\n' with
+        | Some i -> String.sub s 0 i
+        | None -> s
+      in
+      let words =
+        List.filter (fun w -> w <> "")
+          (String.split_on_char ' ' (String.map (fun c -> if c = '\t' then ' ' else c) line))
+      in
+      (match words with
+       | [] -> if search then `Shell else fail 8 fn prog
+       | interp :: _ ->
+           let fd, e = raw_open interp 0 0 2097152 in
+           if e <> 0 then fail e fn prog;
+           ignore (raw_close fd);
+           `Exec)
+    end
+    else if search then `Shell
+    else fail 8 fn prog
+  end
+
+let exec_common fn prog args env_opt search =
+  check_string fn prog;
+  Array.iter (check_string fn) args;
+  let args = if Array.length args = 0 then [| prog |] else args in
+  let env, env_changed =
+    match env_opt with
+    | Some e -> (e, true)
+    | None -> (environment (), !environ_dirty)
+  in
+  Array.iter (check_string fn) env;
+  let real = find_prog fn prog env search in
+  let real, args =
+    match exec_format fn prog real search with
+    | `Exec -> (real, args)
+    | `Shell ->
+        (* glibc's execvp fallback, checked against stock: /bin/sh
+           takes the script as its first argument and the caller's
+           argv0 is dropped, so $0 is the script path. *)
+        ("/bin/sh",
+         Array.append [| "/bin/sh"; real |]
+           (Array.sub args 1 (Array.length args - 1)))
+  in
+  List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
+  if not (sigpipe_ignored ()) then ignore (u_signal_disp 13 0);
+  let r = u_execve real args env (if env_changed then 1 else 0) in
+  (* Only a failure returns, and now it says which one. *)
+  fail (-r) fn prog
+
+let execv prog args = exec_common "execv" prog args None false
+let execve prog args env = exec_common "execve" prog args (Some env) false
+let execvp prog args = exec_common "execvp" prog args None true
+let execvpe prog args env = exec_common "execvpe" prog args (Some env) true
+(* A new session, with the process group that comes with it. ococ's
+   three sites are all forked children -- the shell registry, the pty
+   daemon and its pipe processes -- and the daemon keeps running
+   OCaml afterwards, which is why the pending-setsid-at-exec trick
+   was never worth building: it would have reported success there and
+   done nothing. A process-group leader gets the kernel's EPERM. *)
+let setsid () =
+  let r = u_session 0 0 0 in
+  if r < 0 then fail (-r) "setsid" "" else r
+
 let nice _ = no_exit "nice"
-let alarm _ = no_exit "alarm (there is no signal delivery to schedule)"
+
+(* The alarm clock is real: setitimer under the hood, disarming at 0,
+   answering the seconds the previous timer had left, rounded up the
+   way glibc rounds them, probed. The previous-timer arithmetic lives
+   here because sa_alarm answers only success. A negative request is
+   not a disarm: stock's unsigned conversion turns -5 into
+   4294967291 seconds, probed, so it meets the same cap as any other
+   long timer.
+   What the clock rings into depends on the disposition, and that
+   half is honest in both directions it can be: the default kills
+   the process with SIGALRM exactly as stock does, Signal_ignore is
+   a real kernel ignore now, and a handler still refuses when it is
+   installed, because delivering a callback at a safe point is its
+   own section. ococ's goal timers want that section; nothing here
+   pretends the alarm alone carries them. The backend caps the timer
+   at a day where setitimer caps nothing, so a longer request refuses
+   by name rather than ringing early, and the cap is on the note to
+   bear. *)
+let alarm n =
+  if n < 0 || n > 86400 then
+    raise
+      (Failure
+         ("Unix.alarm " ^ string_of_int n
+          ^ ": sa_alarm caps the timer at 86400 seconds where              setitimer does not, and ringing early would be a lie;              the cap is on the note to bear in docs/UNIX-GAPS.md"));
+  let now = u_now_ns () in
+  let prev =
+    if !alarm_deadline > now then
+      (!alarm_deadline - now + 999_999_999) / 1_000_000_000
+    else 0
+  in
+  let r = u_alarm_ms (n * 1000) in
+  if r < 0 then fail (-r) "alarm" "";
+  alarm_deadline := (if n = 0 then 0 else now + n * 1_000_000_000);
+  prev
 
 type lock_command = F_ULOCK | F_LOCK | F_TLOCK | F_TEST | F_RLOCK | F_TRLOCK
 
-let lockf _ _ _ = no_exit "lockf"
+(* POSIX record locks through bear's sa_unix_lockf, cmd in this
+   type's own order. The semantics worth knowing are the kernel's:
+   per-process, closing any descriptor for the file releases them,
+   fork does not inherit, and re-locking in one process does not
+   block against itself. ococ's OAuth refresh holds F_LOCK around
+   the credential file, which is exactly this family and not
+   flock. *)
+let lockf fd cmd len =
+  let c =
+    match cmd with
+    | F_ULOCK -> 0 | F_LOCK -> 1 | F_TLOCK -> 2 | F_TEST -> 3
+    | F_RLOCK -> 4 | F_TRLOCK -> 5
+  in
+  let r = u_lockf fd c len in
+  if r < 0 then fail (-r) "lockf" ""
 
 (* ---------- pipes and process channels ---------- *)
 

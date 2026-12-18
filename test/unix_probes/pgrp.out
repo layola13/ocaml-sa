@@ -1,0 +1,6 @@
+spawn pgid=0(has)=0 errno=0 
+child=61738 pgid= 61738
+group TERM=0 errno=0 
+wait_raw=0 raw=15
+exit=0
+grandchild 61739 dead
