@@ -72,8 +72,10 @@ Prints the .ml files in ocamldep order to --mls-out (or stdout).
 import argparse
 import concurrent.futures
 import hashlib
+import heapq
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -226,8 +228,7 @@ def main():
     # Cache stamp: compiler identity plus every library .cmi.
     ver = subprocess.run(["ocamlc", "-version"], capture_output=True,
                          text=True).stdout.strip()
-    ocamlc_path = subprocess.run(["which", "ocamlc"], capture_output=True,
-                                 text=True).stdout.strip()
+    ocamlc_path = shutil.which("ocamlc") or ""
     st = os.stat(ocamlc_path) if ocamlc_path else None
     lib_digest = hashlib.sha256()
     for d in a.include:
@@ -269,14 +270,17 @@ def main():
             h.update(digests[d].encode())
         return h.hexdigest()
 
-    def build_one(f):
-        key = key_for(f)
-        cmi = cmi_of[f]
+    def cache_hit(f, key):
         entry = cache.get(f)
+        cmi = cmi_of[f]
         if (not a.no_cache and entry and entry.get("key") == key
                 and os.path.exists(cmi)
                 and digest_file(cmi) == entry.get("cmi")):
-            return f, entry["cmi"], True, 0.0, key
+            return entry["cmi"]
+        return None
+
+    def build_one(f, key):
+        cmi = cmi_of[f]
         base = os.path.splitext(os.path.basename(f))[0]
         cmd = ["ocamlc", "-c", "-no-keep-locs"] + unix_inc + ["-I", build] + inc_flags
         if f.endswith(".mli"):
@@ -297,39 +301,68 @@ def main():
 
     # Ready-queue scheduling: a file runs as soon as its dependencies
     # have .cmi files, largest source first among those ready, which
-    # is a cheap proxy for longest-processing-time.
+    # is a cheap proxy for longest-processing-time. The queue is an
+    # adjacency walk, not a rescan: the old loop rebuilt the ready
+    # list from every file on every completion, with a set
+    # difference per file, which on the big target was 262 squared
+    # set constructions of serial Python in front of a parallel
+    # phase -- and on a hot build, where every file is a cache hit,
+    # it was most of the phase. A hit is also answered inline now:
+    # it is a key, a stat and a digest of a small file, and sending
+    # 262 of those through a thread pool to learn they hit cost
+    # more than asking.
     sizes = {f: os.path.getsize(os.path.join(directory, f)) for f in sorted_files}
-    remaining = {f: set(deps[f]) for f in sorted_files}
-    done = set()
+    dependents = {f: [] for f in sorted_files}
+    remaining = {}
+    for f in sorted_files:
+        remaining[f] = len(deps[f])
+        for d in deps[f]:
+            dependents[d].append(f)
+    ready = [(-sizes[f], f) for f in sorted_files if remaining[f] == 0]
+    heapq.heapify(ready)
+    done = 0
     new_cache = dict(cache)
+
+    def finish(f, result, cached, key):
+        nonlocal done
+        digests[f] = result
+        new_cache[f] = {"key": key, "cmi": result}
+        stats["cached" if cached else "compiled"] += 1
+        done += 1
+        for g in dependents[f]:
+            remaining[g] -= 1
+            if remaining[g] == 0:
+                heapq.heappush(ready, (-sizes[g], g))
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         inflight = {}
-        while len(done) < len(sorted_files):
-            ready = [f for f in sorted_files
-                     if f not in done and f not in inflight.values()
-                     and not (remaining[f] - done)]
-            ready.sort(key=lambda f: -sizes[f])
-            while ready and len(inflight) < jobs and not errors:
-                f = ready.pop(0)
-                inflight[pool.submit(build_one, f)] = f
+        while done < len(sorted_files):
+            while ready and not errors:
+                _, f = heapq.heappop(ready)
+                key = key_for(f)
+                hit = cache_hit(f, key)
+                if hit is not None:
+                    finish(f, hit, True, key)
+                elif len(inflight) < jobs:
+                    inflight[pool.submit(build_one, f, key)] = f
+                else:
+                    heapq.heappush(ready, (-sizes[f], f))
+                    break
             if not inflight:
-                if errors:
+                if errors or done >= len(sorted_files):
                     break
                 die("dependency graph has no ready file and %d remain; "
                     "ocamldep -sort should have refused the cycle"
-                    % (len(sorted_files) - len(done)))
+                    % (len(sorted_files) - done))
             fut = next(concurrent.futures.as_completed(inflight))
             f = inflight.pop(fut)
             f, result, cached, dt, key = fut.result()
             stats["cpu"] += dt
             if key is None:
                 errors.append((f, result))
-                done.add(f)   # let inflight drain; submit nothing new
+                done += 1   # let inflight drain; submit nothing new
                 continue
-            digests[f] = result
-            new_cache[f] = {"key": key, "cmi": result}
-            stats["cached" if cached else "compiled"] += 1
-            done.add(f)
+            finish(f, result, cached, key)
     if errors:
         for f, msg in errors:
             sys.stderr.write(msg)

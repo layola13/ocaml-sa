@@ -4,6 +4,57 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.25 — 摘要打包，调度不再重扫，热构建 0.3s
+
+- DCE 摘要读是上一节留下的靶子（2392 文件 107MB，Marshal 分配
+  0.87-1.42s CPU），剖面说成本不在读文件，在 int 数组逐元素
+  Marshal、落地每项 8 字节加每数组一个头，摘要在堆里约 400MB。
+  现在摘要的大整数表（行偏移、引用起点、操作数、边）打包成
+  每项 4 字节的 bytes：Marshal 是一次块拷贝，解码是四次字节读
+  加移位、不分配，worklist 逐访问付这个价仍净赚。carry 偏移带
+  符号，三张表按有符号打包；放不进 32 位响亮报错不截断。摘要
+  版本升 dce-summary-3，升级后首编在 worker 里重算一次。摘要读
+  parse+classify 从约 1.30s CPU 降到约 0.37，增量 DCE 从
+  2.74 降到 1.43-1.75。worklist 本身也瘦了：每函数的分类和
+  解析摘要挂在 worklist 已持有的记录上，不再逐指令两次数组
+  索引加 Option.get；activate 扫描让纯/镜像/fresh 行先落穿；
+  emit 的索引行手工拼 buffer，不再每 item 一次 Printf 加两次
+  列表 concat。worklist 约 0.53s，emit 约 0.41。
+- 两个调度器都不再重扫。cmi 阶段旧循环每完成一个文件就从全部
+  262 个文件重建 ready 列表、逐个做集合差，热构建里它就是
+  阶段的大头；现在邻接表加堆，缓存命中内联回答（一个 key、
+  一次 stat、一个小文件 digest，不再送线程池）。热构建 cmi
+  阶段 0.72s 墙钟降到 0.08，热总墙钟 1.26 降到 0.32。前端单元
+  调度同形：邻接表，命中不等 worker 槽位（旧 sweep 让命中排在
+  编译后面），名字和表查找全改哈希表（旧 specs 逐依赖边走
+  262 名列表，命中检查逐 consulted 表走 assoc 列表）。worker
+  直接写单元缓存、父进程读回，冷编不再把每单元文本在父进程
+  里 Marshal 第二遍；缓存写不进去时父进程重算，不为缓存目录
+  挂构建。增量 user-units 父进程 0.78s CPU 降到约 0.30-0.41。
+- 拆分器 load_index：77k item 里 52k 是 const，而 const 只被问
+  head 文本和 vtable 目标，旧解析却逐 const 解五个整数和两张
+  名字表。现在 const/extern 只解 head 跨度和 vtable，字段仍
+  写在索引里（item 形状给 bear 的 object mode 没动），只是不
+  解码。load_index 单测约 0.45s CPU 降到约 0.27，实测
+  0.31-0.39s 墙钟。partition 和 manifest 的逐名 regex 改手工
+  形状判断，chunk_pieces 的排序改 (order, name) 元组免 key
+  回调。新增 OCAML_SA_SPLIT_TIMING 分段计时（load_index /
+  partition / drain-wait / chunks），和 DCE 分段同口径。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试；bear 新头 5748727 未 checkout/构建/测试，pin 保持
+  f8a20a0，SA_NO_CONSTPROP=1 不动）：冷编 136.3s 墙钟 / 185.5s
+  CPU（load 起 0.78 终 2.08；v0.1.24 为 144.4/186.7，as 约
+  84s 工作量仍是 bear 直出 .o U2 的靶子）；热 0.32/0.30（旧
+  1.05/0.40）；main 真改两轮 12.5/5.05 与 10.8/4.29（旧
+  13.5/5.24，load 约 1.1 与 0.6，ld 页缓存 1.91/1.07 占墙钟
+  大头）；json 变长两轮 11.5/5.71 与 10.2/4.94（旧 12.9/6.37）。
+  低 load 剖面轮 json 改 4.05s 墙钟/4.31 CPU。json 编辑后
+  326 个 chunk 与 kept .sa 文件路径切的逐字节相同。细节在
+  docs/COMPILE-PERF.md，证据 komodo-evidence/ococ-compile-0.1.25/。
+- 门禁：全量 215 过 0 败（19m07s），sweep 1344/1344，
+  compile-perf 41、seplink 26、unit-cache 12、dce-cache 18
+  同绿，snapshot 与 snapshot-dce 逐字节未动。
+
 ## 0.1.24 — emit 不再逐行查哈希，索引先到拆分器先剖
 
 - 增量剩余三块先剖后砍。DCE 3.1-3.3s CPU 里 emit 占 1.1-1.5s：

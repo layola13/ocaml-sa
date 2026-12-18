@@ -20153,7 +20153,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.24 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.25 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -20585,10 +20585,10 @@ let () =
     in
     let fragment_valid ~tables fr =
       let digest name =
-        if name = fr.uf_name && not (List.mem_assoc name tables) then
+        if name = fr.uf_name && not (Hashtbl.mem tables name) then
           Some (table_digest name fr.uf_table)
         else
-          Option.map (table_digest name) (List.assoc_opt name tables)
+          Option.map (table_digest name) (Hashtbl.find_opt tables name)
       in
       List.for_all (fun (n, d) -> digest n = d) fr.uf_consulted
       && List.for_all
@@ -20620,41 +20620,51 @@ let () =
           match !deps_file with
           | Some f when Sys.file_exists f ->
               let ic = open_in f in
-              let acc = ref [] in
+              let tbl = Hashtbl.create 512 in
               (try
                  while true do
                    let line = input_line ic in
                    match String.index_opt line ':' with
                    | Some i ->
-                       acc :=
-                         (String.sub line 0 i,
-                          List.filter (fun x -> x <> "")
+                       Hashtbl.replace tbl (String.sub line 0 i)
+                         (List.filter (fun x -> x <> "")
                             (String.split_on_char ' '
                                (String.sub line (i + 1)
                                   (String.length line - i - 1))))
-                         :: !acc
                    | None -> ()
                  done
                with End_of_file -> ());
-              close_in ic; Some !acc
+              close_in ic; Some tbl
           | _ -> None
         in
-        let cmi_by_name =
-          List.map2
-            (fun input name -> (name, fst (List.assoc input cmi_of)))
-            inputs user_names
-        in
+        (* Name lookups are hash tables, not assoc lists: building
+           the specs used to walk the 262-name list once per
+           dependency edge, and checking a cache hit walked the
+           table list once per consulted table, which together were
+           a visible slice of the parent's CPU on an edit build --
+           the serial part every incremental build pays. *)
+        let user_name_set = Hashtbl.create 512 in
+        List.iter (fun n -> Hashtbl.replace user_name_set n ()) user_names;
+        let cmi_of_tbl = Hashtbl.create 512 in
+        List.iter (fun (i, v) -> Hashtbl.replace cmi_of_tbl i v) cmi_of;
+        let cmi_by_name = Hashtbl.create 512 in
+        List.iter2
+          (fun input name ->
+            Hashtbl.replace cmi_by_name name
+              (fst (Hashtbl.find cmi_of_tbl input)))
+          inputs user_names;
+        let user_names_arr = Array.of_list user_names in
         let specs =
           List.mapi
             (fun i input ->
-              let name = List.nth user_names i in
-              let cmi, _imports = List.assoc input cmi_of in
+              let name = user_names_arr.(i) in
+              let cmi, _imports = Hashtbl.find cmi_of_tbl input in
               let deps =
                 match deps_map with
                 | Some m ->
                     List.filter
-                      (fun d -> d <> name && List.mem d user_names)
-                      (Option.value (List.assoc_opt name m) ~default:[])
+                      (fun d -> d <> name && Hashtbl.mem user_name_set d)
+                      (Option.value (Hashtbl.find_opt m name) ~default:[])
                 | None ->
                     List.filteri (fun j _ -> j < i) user_names
               in
@@ -20674,13 +20684,23 @@ let () =
                          (List.map
                             (fun d ->
                               d ^ " "
-                              ^ file_digest (List.assoc d cmi_by_name))
+                              ^ file_digest (Hashtbl.find cmi_by_name d))
                             (List.sort compare deps)) ])
               in
               (input, name, fresh_key taken name, deps, key1))
             inputs
         in
-        let done_tbl = Hashtbl.create 64 in
+        let done_tbl = Hashtbl.create 512 in
+        (* Every table finished so far, bundle first. A cache hit is
+           checked against this rather than a per-unit bundle-plus-
+           deps list: a consulted name that is neither bundle nor a
+           dependency was absent when the fragment was generated, so
+           finding it here now can only refuse a hit the list would
+           have taken, never take one it would have refused. *)
+        let tables_tbl = Hashtbl.create 512 in
+        List.iter
+          (fun (n, t) -> Hashtbl.replace tables_tbl n t)
+          bundle_tables;
         let tables_for deps =
           bundle_tables
           @ List.filter_map
@@ -20706,85 +20726,130 @@ let () =
         in
         let cache_name (_, _, key, _, key1) = key ^ "-" ^ key1 ^ ".unit" in
         let try_cache spec =
-          let _, _, _, deps, _ = spec in
           match (cache_read (cache_name spec)
                  : (unit_fragment * string list) option) with
           | Some (fr, referenced)
-            when fragment_valid ~tables:(tables_for deps) fr ->
+            when fragment_valid ~tables:tables_tbl fr ->
               Some (fr, referenced)
           | _ -> None
         in
-        let pending = ref specs and running = ref [] in
+        (* Adjacency scheduling, as in the .cmi phase: a unit is
+           ready when its last dependency finishes, a cache hit is
+           answered inline however many workers are busy (the old
+           sweep made hits queue behind compiles for a worker slot,
+           then rescanned every pending unit to find the next ready
+           one), and a compile starts when a slot is free. *)
+        let spec_by_name = Hashtbl.create 512 in
+        List.iter
+          (fun ((_, name, _, _, _) as spec) ->
+            Hashtbl.replace spec_by_name name spec)
+          specs;
+        let dependents = Hashtbl.create 512 in
+        let remaining = Hashtbl.create 512 in
+        List.iter
+          (fun (_, name, _, deps, _) ->
+            Hashtbl.replace remaining name (List.length deps);
+            List.iter
+              (fun d ->
+                Hashtbl.replace dependents d
+                  (name
+                   :: Option.value (Hashtbl.find_opt dependents d)
+                        ~default:[]))
+              deps)
+          specs;
+        let ready =
+          ref
+            (List.filter
+               (fun (_, name, _, _, _) -> Hashtbl.find remaining name = 0)
+               specs)
+        in
+        let queued = ref [] in
+        let running = ref [] in
+        let ndone = ref 0 in
         let finish spec result =
           let _, name, _, _, _ = spec in
-          Hashtbl.add done_tbl name result
+          Hashtbl.add done_tbl name result;
+          Hashtbl.replace tables_tbl name (fst result).uf_table;
+          incr ndone;
+          List.iter
+            (fun g ->
+              let r = Hashtbl.find remaining g - 1 in
+              Hashtbl.replace remaining g r;
+              if r = 0 then
+                ready := Hashtbl.find spec_by_name g :: !ready)
+            (Option.value (Hashtbl.find_opt dependents name) ~default:[])
         in
         let failed = ref false in
-        while (!pending <> [] || !running <> []) && not !failed do
-          (* Start everything whose dependencies are done, cache
-             first. A hit can unblock more units, so this loops
-             until a full sweep starts nothing. *)
-          let progressed = ref true in
-          while !progressed && not !failed do
-            progressed := false;
-            let ready, rest =
-              List.partition
-                (fun (_, _, _, deps, _) ->
-                  List.for_all (Hashtbl.mem done_tbl) deps)
-                !pending
-            in
-            pending := rest;
-            List.iter
-              (fun spec ->
-                if List.length !running >= jobs then
-                  pending := spec :: !pending
-                else
-                  match try_cache spec with
-                  | Some result ->
-                      incr stats_hits; progressed := true; finish spec result
-                  | None ->
-                      incr stats_compiled; progressed := true;
-                      if jobs <= 1 then begin
-                        let result = generate spec in
-                        cache_write (cache_name spec) result;
-                        finish spec result
-                      end
-                      else begin
-                        let result_file =
-                          Filename.temp_file "ocaml_sa_unit" ".marshal"
-                        in
-                        flush stderr;
-                        (match Unix.fork () with
-                         | 0 ->
-                             (* The worker. Diagnostics keep the shape
-                                the serial driver prints, because a
-                                type error in a worker is still the
-                                user's type error. *)
-                             (try
-                                let result = generate spec in
-                                let oc = open_out_bin result_file in
-                                Marshal.to_channel oc result [];
-                                close_out oc;
-                                exit 0
-                              with
-                              | Unsupported (loc, msg) ->
-                                  let pos = loc.Location.loc_start in
-                                  Printf.eprintf
-                                    "%s:%d:%d: ocaml-sa: unsupported: %s\n"
-                                    (if pos.Lexing.pos_fname = "" then
-                                       let input, _, _, _, _ = spec in input
-                                     else pos.Lexing.pos_fname)
-                                    pos.Lexing.pos_lnum
-                                    (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
-                                    msg;
-                                  exit 1
-                              | exn ->
-                                  Location.report_exception
-                                    Format.err_formatter exn;
-                                  exit 1)
-                         | pid -> running := (pid, spec, result_file) :: !running)
-                      end)
-              ready
+        let start_worker spec =
+          (* The worker writes the unit cache itself and the parent
+             reads the entry back: the old shape marshalled the
+             fragment to a temp file in the worker, read it in the
+             parent, and marshalled it again into the cache, so a
+             cold build paid two serialisations of every unit's
+             text in the parent. Without a cache directory the temp
+             file is still the way back. *)
+          let result_file =
+            match cache_dir with
+            | Some _ -> None
+            | None -> Some (Filename.temp_file "ocaml_sa_unit" ".marshal")
+          in
+          flush stderr;
+          match Unix.fork () with
+          | 0 ->
+              (* The worker. Diagnostics keep the shape the serial
+                 driver prints, because a type error in a worker is
+                 still the user's type error. *)
+              (try
+                 let result = generate spec in
+                 (match result_file with
+                  | Some f ->
+                      let oc = open_out_bin f in
+                      Marshal.to_channel oc result [];
+                      close_out oc
+                  | None -> cache_write (cache_name spec) result);
+                 exit 0
+               with
+               | Unsupported (loc, msg) ->
+                   let pos = loc.Location.loc_start in
+                   Printf.eprintf "%s:%d:%d: ocaml-sa: unsupported: %s\n"
+                     (if pos.Lexing.pos_fname = "" then
+                        let input, _, _, _, _ = spec in input
+                      else pos.Lexing.pos_fname)
+                     pos.Lexing.pos_lnum
+                     (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
+                     msg;
+                   exit 1
+               | exn ->
+                   Location.report_exception Format.err_formatter exn;
+                   exit 1)
+          | pid -> running := (pid, spec, result_file) :: !running
+        in
+        while (!ndone < List.length specs || !running <> [])
+              && not !failed do
+          let rec drain_ready () =
+            match !ready with
+            | [] -> ()
+            | spec :: rest ->
+                ready := rest;
+                (match try_cache spec with
+                 | Some result -> incr stats_hits; finish spec result
+                 | None ->
+                     incr stats_compiled;
+                     if jobs <= 1 then begin
+                       let result = generate spec in
+                       cache_write (cache_name spec) result;
+                       finish spec result
+                     end
+                     else if List.length !running < jobs then
+                       start_worker spec
+                     else queued := spec :: !queued);
+                drain_ready ()
+          in
+          drain_ready ();
+          while !queued <> [] && List.length !running < jobs do
+            match !queued with
+            | spec :: rest -> queued := rest; start_worker spec
+            | [] -> ()
           done;
           if !running <> [] then begin
             let pid, status = Unix.wait () in
@@ -20795,21 +20860,36 @@ let () =
             List.iter
               (fun (_, spec, result_file) ->
                 match status with
-                | Unix.WEXITED 0 ->
-                    let ic = open_in_bin result_file in
-                    let result : unit_fragment * string list =
-                      Marshal.from_channel ic
+                | Unix.WEXITED 0 -> (
+                    let result =
+                      match result_file with
+                      | Some f ->
+                          let ic = open_in_bin f in
+                          let r : unit_fragment * string list =
+                            Marshal.from_channel ic
+                          in
+                          close_in ic;
+                          (try Sys.remove f with _ -> ());
+                          Some r
+                      | None ->
+                          (cache_read (cache_name spec)
+                           : (unit_fragment * string list) option)
                     in
-                    close_in ic;
-                    (try Sys.remove result_file with _ -> ());
-                    cache_write (cache_name spec) result;
-                    finish spec result
+                    match result with
+                    | Some result -> finish spec result
+                    | None ->
+                        (* The worker computed it and the cache
+                           would not take it; compute it here rather
+                           than fail a build for a cache directory. *)
+                        finish spec (generate spec))
                 | _ ->
-                    (try Sys.remove result_file with _ -> ());
+                    Option.iter
+                      (fun f -> try Sys.remove f with _ -> ())
+                      result_file;
                     failed := true)
               mine
           end
-          else if !pending <> [] && not !failed then begin
+          else if !ndone < List.length specs && not !failed then begin
             (* Nothing running and nothing ready: the .cmi imports
                say there is a cycle ocamldep did not, or a dependency
                is missing from the inputs. Name the units rather
@@ -20819,7 +20899,9 @@ let () =
                imports name each other or a unit that is not an \
                input)\n"
               (String.concat ", "
-                 (List.map (fun (_, n, _, _, _) -> n) !pending));
+                 (List.filter
+                    (fun n -> not (Hashtbl.mem done_tbl n))
+                    user_names));
             failed := true
           end
         done;

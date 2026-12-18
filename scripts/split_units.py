@@ -249,6 +249,7 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 preamble = []
         items = []
         append = items.append
+        order = 0
         for line in lines[2:]:
             if not line:
                 continue
@@ -256,22 +257,40 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
             it = Item.__new__(Item)
             it.kind = f[0]
             it.name = f[1].decode()
-            it.order = len(items)
+            it.order = order
+            order += 1
             it._sa = sa
-            it._span = (int(f[2]), int(f[5]))
             it._head_span = (int(f[3]), int(f[4]))
-            it.nbody = int(f[6])
-            # Version 2's eleventh field; a version 1 index leaves
-            # the line count to be scanned out of the text.
-            it.nlines = int(f[10]) if len(f) > 10 else None
-            it.vt = None if f[7] == b"-" else f[7].decode()
-            # Lists, not sets: DCE already deduplicated them, and
-            # building 77k sets to iterate them once was a visible
-            # slice of this function's time on an edit.
-            it.calls = [] if f[8] == b"-" else f[8].decode().split(",")
-            it.amps = [] if f[9] == b"-" else f[9].decode().split(",")
             it._text = None
             it._head = None
+            if f[0] == b"f":
+                it._span = (int(f[2]), int(f[5]))
+                it.nbody = int(f[6])
+                # Version 2's eleventh field; a version 1 index
+                # leaves the line count to be scanned out of the
+                # text.
+                it.nlines = int(f[10]) if len(f) > 10 else None
+                it.vt = None
+                # Lists, not sets: DCE already deduplicated them,
+                # and building 77k sets to iterate them once was a
+                # visible slice of this function's time on an edit.
+                it.calls = [] if f[8] == b"-" else f[8].decode().split(",")
+                it.amps = [] if f[9] == b"-" else f[9].decode().split(",")
+            else:
+                # A const or an extern is only ever asked for its
+                # head text, and a const for its vtable target:
+                # two thirds of the index is consts, and parsing
+                # five integers and two name lists per const that
+                # no reader opens was most of this function's time
+                # on an edit. The fields stay spelled in the index
+                # -- the format is item-shaped for bear's object
+                # mode -- they are just not decoded here.
+                it._span = None
+                it.nbody = 0
+                it.nlines = None
+                it.vt = None if f[7] == b"-" else f[7].decode()
+                it.calls = []
+                it.amps = []
             append(it)
         return preamble, items
     except (ValueError, KeyError, IndexError, UnicodeDecodeError) as e:
@@ -390,13 +409,27 @@ def partition(items, budget_lines, budget_funcs):
     # name and give main's calls their own object. They ride with
     # the runtime, beside the main that calls them, and name the
     # init chunks they call through externs like main does.
+    # Name shapes by hand rather than regex: this runs over every
+    # function in the program, and three re.match calls per name
+    # were a visible slice of the partition on an edit. The shapes
+    # are the regexes they replace -- ocaml_init_segment_<digits>,
+    # ocaml_init_<unit>_<digits> with a non-empty unit.
+    def init_unit(name):
+        # The unit an init chunk belongs to, or None.
+        if not name.startswith("ocaml_init_"):
+            return None
+        rest = name[len("ocaml_init_"):]
+        unit, sep, digits = rest.rpartition("_")
+        if not sep or not unit or not digits.isdigit():
+            return None
+        return unit
+
     segments = [it for it in items if it.kind == b"f"
                 and it.name.startswith("ocaml_init_segment_")
-                and re.match(r"ocaml_init_segment_\d+$", it.name)]
+                and it.name[len("ocaml_init_segment_"):].isdigit()]
     segment_names = {it.name for it in segments}
     inits = [it for it in items
-             if it.kind == b"f" and it.name.startswith("ocaml_init_")
-             and re.match(r"ocaml_init_.+_\d+$", it.name)
+             if it.kind == b"f" and init_unit(it.name) is not None
              and it.name not in segment_names]
     hand = [it for it in items if it.kind == b"f"
             and not it.name.startswith(("ocaml_fn_", "ocaml_init_"))
@@ -408,7 +441,7 @@ def partition(items, budget_lines, budget_funcs):
     units, order, owner, notes = {}, [], {}, []
     inits_of = {}
     for it in inits:
-        unit = re.match(r"ocaml_init_(.+)_\d+$", it.name).group(1)
+        unit = init_unit(it.name)
         if unit not in units:
             units[unit] = []
             inits_of[unit] = []
@@ -469,7 +502,7 @@ def partition(items, budget_lines, budget_funcs):
             chunks.append({"name": name, "unit": unit, "runtime": False,
                            "funcs": part})
     seen = [it.name for ch in chunks for it in ch["funcs"]]
-    if sorted(seen) != sorted(funcs):
+    if len(seen) != len(funcs) or set(seen) != set(funcs):
         die("the partition lost or duplicated functions (%d placed, %d in "
             "the program); refusing to link a program that is not the one "
             "DCE produced" % (len(seen), len(funcs)))
@@ -511,13 +544,21 @@ def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
         # runtime calls: the backend emits a builtin because it was
         # declared, and this object is where all of them live.
         used_externs = set(externs)
+    # Names in program order, sorted as (order, name) tuples: the
+    # key-function form called orders.get once per name per chunk,
+    # 54k Python calls on an edit to sort lists whose order the
+    # items already know.
+    def in_order(names):
+        return [name for _, name in sorted((orders[name], name)
+                                            for name in names)]
+
     out = []
     out.append(("// %s, split from the whole-program .sa after DCE by "
                 "scripts/split_units.py" % chunk["name"]).encode())
     out.extend(preamble)
-    for name in sorted(used_externs, key=orders.get):
+    for name in in_order(used_externs):
         out.append(externs[name].head_piece(view))
-    for name in sorted(foreign, key=orders.get):
+    for name in in_order(foreign):
         head = bytes(funcs[name].head_piece(view))
         if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
@@ -525,7 +566,7 @@ def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
         # from the body in the other object.
         out.append(b"@extern " + head[1:-1])
     out.append(b"")
-    for name in sorted(wanted_consts, key=orders.get):
+    for name in in_order(wanted_consts):
         out.append(consts[name].head_piece(view))
     sa_lines = len(out)
     for it in chunk["funcs"]:
@@ -870,9 +911,11 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
             "functions": len(ch["funcs"]),
             "inits": [it.name for it in ch["funcs"]
                       if it.name.startswith("ocaml_init_")
-                      and not re.match(r"ocaml_init_segment_\d+$", it.name)],
+                      and not (it.name.startswith("ocaml_init_segment_")
+                               and it.name[19:].isdigit())],
             "segments": [it.name for it in ch["funcs"]
-                         if re.match(r"ocaml_init_segment_\d+$", it.name)],
+                         if it.name.startswith("ocaml_init_segment_")
+                         and it.name[19:].isdigit()],
             "sa_lines": ch["sa_lines"], "asm_lines": asm_lines,
             "consts": len(ch["consts"]), "foreign": ch["foreign"],
             # No per-chunk backend time any more: one batch
@@ -1056,14 +1099,30 @@ def main():
                 "ocaml-sa: separate: .sa digest unchanged; %s is "
                 "already this build (%.2fs)\n" % (a.out, time.time() - t0))
         return
+    # Phase timing inside the split, OCAML_SA_SPLIT_TIMING=1, the
+    # splitter's counterpart to the frontend's OCAML_SA_DCE_TIMING:
+    # the stats line says split as a lump, and on an edit build the
+    # lump is index parse, partition, waiting for the SA to finish
+    # crossing the pipe, and hashing chunks, in proportions a lump
+    # cannot show. Wall, not CPU: the drain wait is the point.
+    split_timing = bool(os.environ.get("OCAML_SA_SPLIT_TIMING"))
+    marks = [("start", time.time())]
+
+    def mark(label):
+        if split_timing:
+            marks.append((label, time.time()))
+
     loaded = load_index(index_bytes, sa_bytes, sa_digest, sa_len)
+    mark("load_index")
     source = "index" if loaded else "text"
     if loaded:
         preamble, items = loaded
         chunks, funcs, consts, externs, vt, notes = partition(
             items, a.budget_lines, a.budget_funcs)
+        mark("partition")
     if drain is not None:
         drain.join()
+        mark("drain-wait")
         if drained[0] != sa_len:
             die("split stream truncated: header promises %d SA "
                 "bytes, stdin gave %d" % (sa_len, drained[0]))
@@ -1124,6 +1183,11 @@ def main():
                      (ch["name"], ch["runtime"],
                       [it.name for it in ch["funcs"]], path,
                       list(externs), digest)))
+    mark("chunks")
+    if split_timing:
+        for (l0, t_a), (l1, t_b) in zip(marks, marks[1:]):
+            sys.stderr.write("ocaml-sa: split-phase: %-12s %8.3fs wall\n"
+                             % (l1, t_b - t_a))
     t_split = time.time() - t0
     if streamed:
         # The build's identity without a whole-program hash: the

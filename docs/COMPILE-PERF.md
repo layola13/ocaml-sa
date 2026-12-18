@@ -415,3 +415,102 @@ section. The 326 chunk files after the json edit are byte-identical
 to the ones cut from a kept .sa through the file path and the
 version 2 index. Evidence is in
 komodo-evidence/ococ-compile-0.1.24-final/.
+
+## Summaries pack, schedulers stop rescanning
+
+The previous section left the summary reads as the target: 2,392
+files, 107MB, of which open-plus-read is 0.06s and the rest was
+Marshal allocating the objects, 0.87-1.42s of CPU on an edit.
+Profiling said the allocation was the shape, not the volume: the
+summaries' big integer tables -- line offsets, reference starts,
+operands, register edges -- were int arrays, which marshal element
+by element and land in the heap at eight bytes an entry plus a
+header per array, about 400MB of heap for the big target's
+summaries alone. Those tables now pack four bytes to an entry in a
+bytes. A bytes marshals as one block copy and reads back at four
+bytes an entry; the decode is four byte loads and shifts with no
+allocation, which the worklist pays per access and still comes out
+ahead. Carry offsets are spelled with their sign, so three of the
+tables pack signed, and a value that does not fit 32 bits stops
+the build by name rather than truncating -- a fragment past two
+gigabytes is a shape this pass has not audited. The summary
+version moved to `dce-summary-3`. Summary reads (parse plus
+classify) fell from about 1.30s of CPU to about 0.37, and DCE on
+an edit from 2.74s to 1.43-1.75. The worklist slimmed with it:
+each function's classification and parse summary ride on the
+record the worklist already holds instead of being re-derived
+through two array indexes and an `Option.get` per instruction,
+the activate scan lets pure, shadow and fresh lines -- most of a
+generated function -- fall through before asking its five
+questions, and emit spells index lines into the buffer by hand
+instead of a Printf and two list concats per item. Worklist reads
+about 0.53s, emit about 0.41.
+
+Both schedulers stopped rescanning. The .cmi phase rebuilt its
+ready list from all 262 files on every completion, with a set
+difference per file -- 262 squared set constructions of serial
+Python in front of a parallel phase, and on a hot build, where
+every file is a cache hit, most of the phase. It is an adjacency
+walk with a heap now, and a hit is answered inline: a key, a
+stat and a digest of a small file, not a thread-pool round trip
+to learn it hit. The hot .cmi phase fell from 0.72s of wall to
+0.08, and the hot build from 1.26s to 0.32. The frontend's unit
+scheduler took the same shape, and two of its habits went with
+it: cache hits no longer queue behind compiles for a worker slot
+(the old sweep checked the slot count before asking the cache),
+and name and table lookups are hash tables where building the
+specs used to walk the 262-name list once per dependency edge
+and checking a hit walked the table list once per consulted
+table. Workers also write the unit cache themselves and the
+parent reads the entry back; the old shape marshalled each
+fragment to a temp file in the worker, read it in the parent,
+and marshalled it again into the cache, so a cold build paid two
+serialisations of every unit's text in the parent. A cache
+directory that will not take the write costs a recompute in the
+parent, not the build. The parent's user-units CPU on an edit
+fell from 0.78s to about 0.30-0.41.
+
+In the splitter, `load_index` was decoding fields nobody reads:
+52k of the index's 77k items are consts, and a const is only ever
+asked for its head text and its vtable target, but the parse
+decoded five integers and two name lists per const anyway. Consts
+and externs now decode only the head span and the vtable; the
+fields stay spelled in the index -- the format is item-shaped for
+bear's object mode and that did not move -- they are just not
+decoded here. `load_index` alone went from about 0.45s of CPU to
+about 0.27, and reads 0.31-0.39s of wall in the build, overlapped
+with the SA transfer as before. The partition's and manifest's
+per-name regexes became hand-checked name shapes, chunk pieces
+sort as (order, name) tuples instead of calling a key function
+per name, and `OCAML_SA_SPLIT_TIMING=1` now splits the split the
+way `OCAML_SA_DCE_TIMING` splits DCE: load_index, partition,
+drain-wait, chunks. The chunks phase, about 0.5s on an edit, is
+chunk pieces plus a sha256 over 150MB; giving the index a
+per-item kept-set digest so chunk identity never hashes the text
+is the obvious next cut and a dangerous one -- an identity that
+misses an input serves a stale object silently -- so it gets its
+own section with its own corpus, not a ride-along here.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+was not checked out, built or tested this round; the pin stays
+f8a20a0 with `SA_NO_CONSTPROP=1`. The main edit is a live line
+(`space_overhead` 80 to 81, then 81 to 82) and the json edit
+lengthens a string in a function body, twice; the edits
+accumulate:
+
+| build | wall | CPU | v0.1.24 wall / CPU |
+|---|---|---|---|
+| cold | 136.3s | 185.5s | 144.4 / 186.7 |
+| hot, nothing moved | 0.32s | 0.30s | 1.05 / 0.40 |
+| main.ml, one real line | 12.5 / 10.8s | 5.05 / 4.29s | 13.5 / 5.24 |
+| json.ml, length-changing body edit | 11.5 / 10.2s | 5.71 / 4.94s | 12.9 / 6.37 |
+
+Load ran about 0.6-1.6 across the incremental rounds and `ld`
+page cache took 1-2s of their wall, so CPU is the comparison; a
+low-load profile round read the json edit at 4.05s wall / 4.31
+CPU with DCE at 1.43. Cold is still bear's segment: `as` at about
+84s of work and assembly finishing at 33.6 behind the backend
+batch's 89.9. The 326 chunk files after the json edit are
+byte-identical to the ones cut from a kept .sa through the file
+path. Evidence is in komodo-evidence/ococ-compile-0.1.25/.
