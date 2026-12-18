@@ -13,4 +13,7 @@
 (*                                                                        *)
 (**************************************************************************)
 
+(* Atomic is CamlinternalAtomic under its public name, exactly as in
+   stock. The runtime lock is what makes its read-modify-write
+   atomic here: no switching point sits inside any of them. *)
 include CamlinternalAtomic

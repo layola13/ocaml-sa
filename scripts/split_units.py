@@ -139,13 +139,18 @@ def parse(sa):
         if line.strip() == "" or line.startswith("//"):
             pending.append(line)
             continue
-        m = re.match(r"@(extern |const )?(%s)" % IDENT, line)
+        m = re.match(r"@(extern |const |ffi_wrapper )?(%s)" % IDENT, line)
         if line.startswith("@"):
             if not m:
                 die("top-level line I cannot place: %r" % line[:120])
             kind = (m.group(1) or "func").strip()
             name = m.group(2)
-            if kind == "func" and not re.match(r"@%s\(" % IDENT, line):
+            if kind == "ffi_wrapper":
+                # Bear's thread entry wrapper: a function with a body,
+                # placed by its name like any other, which puts it in
+                # the runtime object beside the scheduler.
+                kind = "func"
+            if kind == "func" and not re.match(r"@(ffi_wrapper )?%s\(" % IDENT, line):
                 die("top-level form I cannot place: %r" % line[:120])
             trivia, pending = pending, []
             if preamble is None:

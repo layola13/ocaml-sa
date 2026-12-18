@@ -4,6 +4,22 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.11 — Threads
+
+- 一把运行时锁、每线程一份影子栈、计数器抢占，Mutex、
+  Condition、Event、Semaphore、Atomic 都是普通 OCaml 队列。
+  阻塞调用放锁，通道整操作持锁，收集器走线程表扫根。信号由
+  持锁线程投递，和原版只在主线程投递的差别记偏差。
+- 合并揪出真撞车：调度器和信号表共用了收集器状态的两个词，
+  owner 被读成 watched mask。信号词挪走后线程语料 22 例只剩
+  一例 known-fail——十万层非尾递归撞 8MiB 机器栈，一万层没事，
+  记帧大小读数。套接字例约 25 跑一次 connect EBADF，没圈住，
+  门禁里重试一次且响亮打印。
+- 读数：线程 26 过 1 known-fail，含 ococ 形状、socket server、
+  3000 次 churn 和 128 个 parked。门禁 209 过、2 红（根门禁豁免
+  线程入口、分离链接认 ffi_wrapper），修后单独都绿，CI 复验。
+  worker 调 exit 丢退出码等 bear 的 exit_group。
+
 ## 0.1.10 — 信号、精确 termios、pty 主端
 
 - 信号投递跑 bear 的真出口：分配后查 pending、阻塞调用两边

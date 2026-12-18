@@ -327,6 +327,13 @@ else
   echo "FAIL signals"; sed 's/^/  /' "$WORK/signals.log"
   fail=$((fail+1)); failed="$failed signals"
 fi
+# The thread corpus against stock, plus the smoke programs.
+if python3 "$HERE/test/threads/run.py" > "$WORK/threads.log" 2>&1; then
+  echo "ok   threads: $(tail -n 1 "$WORK/threads.log")"; pass=$((pass+1))
+else
+  echo "FAIL threads"; sed 's/^/  /' "$WORK/threads.log"
+  fail=$((fail+1)); failed="$failed threads"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

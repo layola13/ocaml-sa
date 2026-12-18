@@ -55,7 +55,7 @@
  *
  * The three dead stores, and why each is safe:
  *
- * 1. A store to a global slot (shared buffer past word 2071) that no
+ * 1. A store to a global slot (shared buffer past word 2072) that no
  *    kept instruction loads. The buffer starts as immediate 1s and
  *    the collector scans the slots by layout, so an unstored slot is
  *    a legal word the marker skips, not garbage. This is the edge
@@ -193,6 +193,12 @@ let item_head line =
     Option.map (fun (n, _) -> (Extern, n)) (ident_at line 8)
   else if starts_with line "@const " then
     Option.map (fun (n, _) -> (Const, n)) (ident_at line 7)
+  else if starts_with line "@ffi_wrapper " then
+    (* The thread entry's spawn wrapper. It is an ordinary function
+       to liveness, and saying so is what keeps a program without
+       threads from carrying the entry, the trampoline edge and
+       bear's thread exits as an unknown item's roots. *)
+    Option.map (fun (n, _) -> (Func, n)) (ident_at line 13)
   else if starts_with line "@" then
     match ident_at line 1 with
     | Some (n, j) when j < String.length line && line.[j] = '(' ->
@@ -255,11 +261,11 @@ let parse sa =
 
 (* ---------- what an instruction is ---------- *)
 
-(* Word 2071 of the shared buffer, in bytes: globals_base_off in
+(* Word 2072 of the shared buffer, in bytes: globals_base_off in
    main.ml. The buffer's own layout (bounce, exception channel,
    identifier counter, builtin identifiers, shared empty array,
    argument area) lives below it and is always a root. *)
-let globals_base = 8 * 2071
+let globals_base = 8 * 2072
 
 type iclass =
   | Trivia

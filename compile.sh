@@ -83,13 +83,14 @@ if [ "${1:-}" = "--project" ]; then
   FILES=(./*.ml ./*.mli)
   # Unix lives in the standard library's unix subdirectory on some
   # installs, and the stock tools in this pipeline need telling so,
-  # or a project that mentions Unix fails here before our compiler
+  # or a project that mentions Unix or Thread fails here before our compiler
   # ever sees it. Debian's layout is flat (unix.cmi sits in the
   # standard library directory itself) and there -I +unix is a hard
   # error, so the flag goes on only when the directory exists. Our
   # own driver finds the directory itself either way.
   UNIX_INC=()
   if [ -d "$(ocamlc -where)/unix" ]; then UNIX_INC=(-I +unix); fi
+  if [ -d "$(ocamlc -where)/threads" ]; then UNIX_INC+=(-I +threads); fi
   prepare_libraries "${FILES[@]}"
   SORTED=$(ocamldep "${UNIX_INC[@]}" "${LIB_INC[@]}" -sort "${FILES[@]}")
   MLS=()

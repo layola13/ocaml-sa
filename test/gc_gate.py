@@ -29,8 +29,12 @@ for m in re.finditer(r"^@(\w+)\([^)]*\) -> [^:]+:\n(.*?)(?=^@\w+\(|^@const |\Z)"
 
 # raw_desc/open/seek and their callers hold two allocations in
 # mutually exclusive branches, one per path, with scalar arguments.
+# ocaml_thr_entry holds no unrooted value across its apply: the thunk
+# lives in the descriptor the marker scans, the bounce in GC state,
+# and the argument is unit.
 EXEMPT = {"ocaml_make_bounce", "ocaml_raw_desc", "ocaml_raw_open",
-          "ocaml_raw_seek", "ocaml_raw_getcwd", "ocaml_raw_exe"}
+          "ocaml_raw_seek", "ocaml_raw_getcwd", "ocaml_raw_exe",
+          "ocaml_thr_entry"}
 USER_CODE = {"ocaml_apply", "ocaml_lazy_force", "call_indirect"}
 
 def direct(body):

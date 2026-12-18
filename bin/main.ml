@@ -184,6 +184,7 @@ let mirror f line =
             n > 7 && String.sub rhs (n - 7) 7 = " as i64"
             && rhs <> "load " ^ f.bounce ^ "+24 as i64"
             && rhs <> "load " ^ f.bounce ^ "+40 as i64"
+            && rhs <> "load " ^ f.bounce ^ "+16568 as i64"
           else if starts "call @" then
             not (starts "call @ocaml_code_of" || starts "call @sa_math_"
                  || starts "call @ocaml_gc_shadow"
@@ -462,7 +463,19 @@ let vendored_modules =
        "Bytes"; "Char"; "Ephemeron"; "Format"; "Hashtbl"; "List"; "String";
        "Uchar" ]);
     ("Notty_unix",
-     [ "Notty"; "Unix"; "Buffer"; "Bytes"; "Hashtbl" ]) ]
+     [ "Notty"; "Unix"; "Buffer"; "Bytes"; "Hashtbl" ]);
+    (* Threads, in Unix's shape and for the same reason: the files
+       are ours, user code type-checks against the stock threads
+       .cmi files, and a program that never mentions a thread does
+       not carry the units. The records and queues live in the
+       runtime unit, because the channels need the same locks and
+       compile first, so four of these five files are faces. Thread
+       depends on Unix for select and wait_pid, whose blocking
+       sections are already underneath. Atomic rides along because
+       CamlinternalAtomic was already in the tree and the runtime
+       lock is what makes it atomic. *)
+    ("Mutex", []); ("Condition", []); ("Event", []); ("Semaphore", []);
+    ("Thread", [ "Unix" ]) ]
 
 (* Which vendored units live under libraries/ rather than stdlib/,
    and in which subdirectory. The driver type-checks these with the
@@ -614,7 +627,7 @@ let empty_module =
   { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
     mr_self = None; mr_alias = None }
 
-let globals_base_off = 8 * 2071
+let globals_base_off = 8 * 2072
 let global_slots = ref 0
 
 let alloc_slot () =
@@ -1047,6 +1060,29 @@ let raise_value f v =
   leave_for_handler f
 
 
+
+(* The preemption budget, spent at every unbounded place: loop back
+   edges and self tail calls here, the trampoline's own loop in the
+   runtime. Straight-line code is bounded, so allocation points need
+   no tick, and a signal was never an option -- it could stop a
+   thread between a heap value landing in a register and its mirror
+   reaching the shadow stack. The call only happens when the budget
+   runs out, and ocaml_thr_tick decides from the clock and the queue
+   whether a switch is actually owed. *)
+let emit_tick f =
+  let b = fresh f in
+  emit f "%s = load %s+16568 as i64" b f.bounce;
+  emit f "%s = sub %s, 1" b b;
+  emit f "store %s+16568, %s as i64" f.bounce b;
+  let z = fresh f in
+  emit f "%s = sle %s, 0" z b;
+  let lt = fresh_label f "TICK" in
+  let lok = fresh_label f "TICKOK" in
+  emit f "br %s -> %s, %s" z lt lok;
+  label f lt;
+  emit f "call @ocaml_thr_tick()";
+  emit f "jmp %s" lok;
+  label f lok
 
 let raise_if f t make =
   let lraise = fresh_label f "RAISE" in
@@ -2727,6 +2763,7 @@ and gen_here f (env : env) e : string =
       emit f "br %s -> %s, %s" c lb le;
       label f lb;
       let _ = gen f env body in
+      emit_tick f;
       emit f "jmp %s" lc;
       label f le;
       unit_reg f
@@ -2758,6 +2795,7 @@ and gen_here f (env : env) e : string =
       let n = fresh f in
       emit f "%s = %s %s, 2" n (match dir with Upto -> "add" | Downto -> "sub") i;
       emit f "%s = add %s, 0" i n;
+      emit_tick f;
       emit f "jmp %s" lc;
       label f le;
       unit_reg f
@@ -4400,7 +4438,7 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_raw_getcwd", one (fun f _ _ _ -> call f "ocaml_raw_getcwd" []));
     ("ocaml_sa_raw_exe", one (fun f _ _ _ -> call f "ocaml_raw_exe" []));
     ("ocaml_sa_raw_exit", one (fun f _ _ c ->
-         emit f "call @sys_exit(%s)" (untag f c);
+         emit f "call @ocaml_thr_exit_process(%s)" (untag f c);
          unit_reg f));
     ("ocaml_sa_raw_md5", ary 3 (fun f -> function
          | [ b; ofs; n ] ->
@@ -5027,7 +5065,129 @@ and external_prims : (string * prim_entry) list =
        actually need. *)
     ("caml_notty_winsize", one (fun f _ _ fd ->
          tag_int f (call f "ocaml_notty_winsize" [ untag f fd ])));
-    ("caml_notty_winch_number", one (fun f _ _ _ -> imm_reg f 28L)) ]
+    ("caml_notty_winch_number", one (fun f _ _ _ -> imm_reg f 28L));
+    (* The scheduler's SA entries, for the runtime unit's thread
+       core. The fixed names are ocaml_thr_current, ocaml_thr_release,
+       ocaml_thr_acquire, ocaml_thr_tick, ocaml_thr_park and
+       ocaml_thr_wake; the rows here are the OCaml-shaped subset,
+       with ids crossing untagged and the descriptor itself never
+       leaving SA. *)
+    ("ocaml_sa_thr_spawn", one (fun f _ _ th ->
+         tag_int f (call f "ocaml_thr_spawn" [ th ])));
+    ("ocaml_sa_thr_park", one (fun f _ _ _ ->
+         emit f "call @ocaml_thr_park()"; unit_reg f));
+    ("ocaml_sa_thr_wake", one (fun f _ _ id ->
+         emit f "call @ocaml_thr_wake(%s)" (untag f id); unit_reg f));
+    ("ocaml_sa_thr_current_id", one (fun f _ _ _ ->
+         tag_int f (call f "ocaml_thr_current_id" [])));
+    ("ocaml_sa_thr_yield", one (fun f _ _ _ ->
+         let _ = call f "ocaml_thr_yield_now" [] in unit_reg f));
+    ("ocaml_sa_thr_finish", one (fun f _ _ _ ->
+         let _ = call f "ocaml_thr_finish" [] in unit_reg f));
+    ("ocaml_sa_thr_token", one (fun f _ _ _ -> call f "ocaml_thr_token" []));
+    ("ocaml_sa_thr_print_uncaught", ary 3 (fun f -> function
+         | [ id; e; k ] ->
+             let _ = call f "ocaml_thr_print_uncaught"
+                 [ untag f id; e; untag f k ] in
+             unit_reg f
+         | _ -> assert false));
+    (* Bridges from the five Threads surface files into the runtime
+       unit, which owns the records because the channels need the
+       same locks and compile first. One row per face; the records
+       themselves never get a second definition. *)
+    ("ocaml_sa_thr_mutex_create", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_mutex_create") rs) });
+    ("ocaml_sa_thr_mutex_lock", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_mutex_lock") rs) });
+    ("ocaml_sa_thr_mutex_try_lock", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_mutex_try_lock") rs) });
+    ("ocaml_sa_thr_mutex_unlock", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_mutex_unlock") rs) });
+    ("ocaml_sa_thr_condition_create", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_condition_create") rs) });
+    ("ocaml_sa_thr_condition_wait", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_condition_wait") rs) });
+    ("ocaml_sa_thr_condition_signal", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_condition_signal") rs) });
+    ("ocaml_sa_thr_condition_broadcast", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_condition_broadcast") rs) });
+    ("ocaml_sa_thr_thread_create", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_thread_create") rs) });
+    ("ocaml_sa_thr_self", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_self") rs) });
+    ("ocaml_sa_thr_thread_id", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_thread_id") rs) });
+    ("ocaml_sa_thr_join", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_join") rs) });
+    ("ocaml_sa_thr_exit", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_exit") rs) });
+    ("ocaml_sa_thr_delay", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_delay") rs) });
+    ("ocaml_sa_thr_yield_fn", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_yield_fn") rs) });
+    ("ocaml_sa_thr_sem_counting_make", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_counting_make") rs) });
+    ("ocaml_sa_thr_sem_binary_make", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_binary_make") rs) });
+    ("ocaml_sa_thr_sem_release", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_release") rs) });
+    ("ocaml_sa_thr_sem_acquire", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_acquire") rs) });
+    ("ocaml_sa_thr_sem_try_acquire", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_try_acquire") rs) });
+    ("ocaml_sa_thr_sem_get_value", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_sem_get_value") rs) });
+    ("ocaml_sa_thr_event_new_channel", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_new_channel") rs) });
+    ("ocaml_sa_thr_event_send", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_send") rs) });
+    ("ocaml_sa_thr_event_receive", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_receive") rs) });
+    ("ocaml_sa_thr_event_always", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_always") rs) });
+    ("ocaml_sa_thr_event_choose", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_choose") rs) });
+    ("ocaml_sa_thr_event_wrap", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_wrap") rs) });
+    ("ocaml_sa_thr_event_wrap_abort", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_wrap_abort") rs) });
+    ("ocaml_sa_thr_event_guard", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_guard") rs) });
+    ("ocaml_sa_thr_event_sync", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_sync") rs) });
+    ("ocaml_sa_thr_event_poll", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_event_poll") rs) }) ]
 
 and module_prims : ((string * string) * prim_entry) list =
   (* Fun's rows here predate the vendored unit and stay for shapes
@@ -7224,6 +7384,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
                 regs
             in
             List.iter2 (fun p t -> emit f "%s = add %s, 0" p t) params temps;
+            emit_tick f;
             emit f "jmp L_RECUR"
         | _ ->
             emit_bounce f (gen f env fn) regs
@@ -7337,6 +7498,16 @@ let runtime = {|
 @extern sa_ioctl(fd: i64, request: i64, arg: i64) -> i64
 @extern sa_pty_master_fd(handle: i64, &out_fd: ptr) -> i64
 @extern sa_alarm(ms: i64) -> i64
+@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32
+@extern sa_thr_detach(handle: u64) -> i32
+@extern sa_thr_exit(result: u64) -> void
+@extern sa_thr_tls_get() -> u64
+@extern sa_thr_tls_set(v: u64) -> i32
+@extern sa_thr_after_fork_child() -> i32
+@extern sa_thr_mutex_lock(&m: ptr) -> i32
+@extern sa_thr_mutex_unlock(&m: ptr) -> i32
+@extern sa_thr_cond_wait(&c: ptr, &m: ptr, timeout_ms: i64) -> i32
+@extern sa_thr_cond_broadcast(&c: ptr) -> i32
 @extern sa_term_raw_leave(session: u64) -> i64
 @extern sa_term_winsize(handle: u64, &out_size: ptr) -> i64
 @extern sa_unix_fork() -> i32
@@ -7622,7 +7793,7 @@ L_9:
     alarms = call @ocaml_gc_mmap(1048576, 3)
     store st+240, alarms as i64
     sigh = call @ocaml_gc_mmap(4096, 3)
-    store st+1032, sigh as i64
+    store st+1112, sigh as i64
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -7791,7 +7962,9 @@ L_E:
 // argument area unconditionally up to the count (apply clears the
 // bounce flag before it uses the arguments, so scanning by flag
 // would miss roots at the most dangerous moment), and every global
-// slot from 2071 to the end of the block, hidden values included.
+// slot from 2072 to the end of the block, hidden values included.
+// Word 2071 is the preemption budget, a plain integer the marker
+// never touches.
 @ocaml_gc_mark_bounce(st: i64) -> void:
 L_ENTRY:
     b = load st+24 as i64
@@ -7827,8 +8000,8 @@ L_3:
     args = add b, 8376
     call @ocaml_gc_mark_range(st, args, n)
     words = lshr hdr, 10
-    gn = sub words, 2071
-    g = add b, 16568
+    gn = sub words, 2072
+    g = add b, 16576
     call @ocaml_gc_mark_range(st, g, gn)
     return
 
@@ -8188,7 +8361,7 @@ L_SC:
     more = slt i, 64
     br more -> L_S1, L_DONE
 L_S1:
-    base = load st+1032 as i64
+    base = load st+1112 as i64
     off = mul i, 16
     p = add base, off
     clos = load p+0 as i64
@@ -8574,6 +8747,707 @@ L_FREE:
 L_DONE:
     return 1
 
+
+// ---------- threads: one runtime lock, a FIFO queue ----------
+//
+// 4.14.1 runs one thread of OCaml at a time, so this does too. The
+// heap, the collector and every OCaml queue stay single-threaded
+// code; what changes is who holds the lock, and that question is
+// answered here and nowhere else. Mutex, Condition, Event and the
+// channel locks are ordinary OCaml data structures in the runtime
+// unit, because the lock makes their operations atomic for free.
+// This core only knows how to stop a thread, start one, and hand
+// the lock to whoever has waited longest.
+//
+// The fixed entry points, which other lines write against:
+//
+//   ocaml_thr_current() -> i64
+//     The calling thread's descriptor (layout below). The
+//     descriptor travels in bear's one TLS word, so this answers
+//     correctly even for a thread that does not hold the lock.
+//   ocaml_thr_release() -> i64
+//     Before a blocking system call. Answers a token: the
+//     descriptor, or 0 when this process has one live thread and
+//     there was nobody to hand the lock to, in which case nothing
+//     was saved and nothing needs restoring.
+//   ocaml_thr_acquire(token: i64) -> void
+//     After the call, with release's token. Capture errno before
+//     this, not after: the queue may run other threads first.
+//     A 0 token does nothing.
+//   ocaml_thr_tick() -> void
+//     The preemption budget ran out. Switches only when a quantum
+//     has passed and somebody is actually queued; otherwise it
+//     refills the budget in the shared buffer and returns.
+//   ocaml_thr_park() -> void
+//     Stop the calling thread until ocaml_thr_wake names it. The
+//     OCaml side enqueues itself on a mutex or condition first,
+//     with no switching point in between, so a waker cannot slip
+//     into the gap -- it would need the lock, and the parker still
+//     has it.
+//   ocaml_thr_wake(id: i64) -> void
+//     Move a parked thread, named by its Thread.id, to the tail
+//     of the lock queue, and grant the lock if it happens to be
+//     free. Naming a thread that is not parked does nothing.
+//
+// A descriptor is its own mmap, never an OCaml block, because the
+// collector scans what it points at and must not wait for it to be
+// collected itself: id at +0, the OS handle at +8, the state at
+// +16 (0 running, 1 runnable, 2 parked, 3 blocked, 4 done), the
+// shadow stack base/top/end at +24/+32/+40, the startup thunk at
+// +48 (a root until the thread finishes, since collections may
+// run many times before the thread does), the lock queue link at
+// +56, the all-threads link at +64, and from +1024 a copy of the
+// shared buffer's transient area at the buffer's own offsets.
+//
+// That transient copy is the whole switching trick. The buffer
+// itself stays single, because globals live in its back half and a
+// clone would hide later initialization from threads born early;
+// what belongs to a thread is words 0..4 (the bounce, the closure,
+// the count, the exception channel) and the argument headroom and
+// area plus the tick budget, bytes 184 up to where globals start.
+// About 16.4KiB each way per switch, which is the fixed tax this
+// version pays openly. The frontend does not change at all, and a
+// global load is still one instruction.
+//
+// Scheduler state sits in GC state past the free-list buckets:
+// owner +1024, queue head/tail +1032/+1040, all threads +1048,
+// next id +1056, live count +1064, last switch +1072, the main
+// descriptor +1080, the custom-token counter +1088, and bear's
+// futex mutex and condition at +1536 and +1568. One global
+// condition with a broadcast, rather than a semaphore each: the
+// FIFO queue decides who the owner is, waiters just re-check
+// whether it is them, and there is no wakeup to lose. A bare OS
+// mutex as the lock itself was the tempting shortcut and it is
+// wrong here, because yield could hand the lock straight back to
+// the thread that yielded and starve everyone else.
+
+@const VT_OCAML_THR_ENTRY = vtable { call = @ocaml_thr_entry }
+@const OCAML_THR_KILLED = utf8:" killed on uncaught exception "
+@const OCAML_THR_HANDLER = utf8:" uncaught exception handler raised "
+@const OCAML_THR_WORD = utf8:"Thread "
+
+@ocaml_thr_os_lock(st: i64) -> void:
+L_ENTRY:
+    m = add st, 1536
+    r = call @sa_thr_mutex_lock(&m)
+    return
+
+@ocaml_thr_os_unlock(st: i64) -> void:
+L_ENTRY:
+    m = add st, 1536
+    r = call @sa_thr_mutex_unlock(&m)
+    return
+
+// The main thread's descriptor, built when the shared buffer is.
+// Its shadow stack is the one the collector already made; only the
+// top ever moves, and every save writes the current top back.
+@ocaml_thr_ensure() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    d = load st+1080 as i64
+    z = eq d, 0
+    br z -> L_MK, L_OK
+L_MK:
+    d = call @ocaml_gc_mmap(32768, 3)
+    b = load st+32 as i64
+    t = load st+40 as i64
+    e = load st+48 as i64
+    store d+24, b as i64
+    store d+32, t as i64
+    store d+40, e as i64
+    store st+1080, d as i64
+    store st+1024, d as i64
+    store st+1048, d as i64
+    store st+1056, 1 as i64
+    store st+1064, 1 as i64
+    now = call @sa_time_instant_ns()
+    store st+1072, now as i64
+    r = call @sa_thr_tls_set(d)
+L_OK:
+    return d
+
+@ocaml_thr_current() -> i64:
+L_ENTRY:
+    d = call @sa_thr_tls_get()
+    z = eq d, 0
+    br z -> L_MAIN, L_OK
+L_MAIN:
+    d = call @ocaml_thr_ensure()
+L_OK:
+    return d
+
+@ocaml_thr_current_id() -> i64:
+L_ENTRY:
+    d = call @ocaml_thr_current()
+    i = load d+0 as i64
+    return i
+
+@ocaml_thr_live() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    n = load st+1064 as i64
+    return n
+
+// The transient area out to the descriptor, before the lock goes.
+// Words 5..22 stay where they are: the identifier counter, the
+// builtin identifiers and the shared empty array belong to the
+// process, and the lock is what makes the counter atomic.
+@ocaml_thr_save(me: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    top = load st+40 as i64
+    store me+32, top as i64
+    b = load st+24 as i64
+    z = eq b, 0
+    br z -> L_NO, L_GO
+L_GO:
+    dst = add me, 1024
+    r = call @memmove(&dst, &b, 40)
+    src = add b, 184
+    dst2 = add me, 1208
+    r2 = call @memmove(&dst2, &src, 16392)
+L_NO:
+    return
+
+// And back, once the lock is ours and before any OCaml runs. The
+// shadow stack words in GC state become this thread's, which is
+// the entire per-thread root story: mirroring, frame discipline
+// and the trampoline only ever ask about the current top.
+@ocaml_thr_restore(me: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    b0 = load me+24 as i64
+    t = load me+32 as i64
+    e = load me+40 as i64
+    store st+32, b0 as i64
+    store st+40, t as i64
+    store st+48, e as i64
+    b = load st+24 as i64
+    z = eq b, 0
+    br z -> L_NO, L_GO
+L_GO:
+    src = add me, 1024
+    r = call @memmove(&b, &src, 40)
+    dst = add b, 184
+    src2 = add me, 1208
+    r2 = call @memmove(&dst, &src2, 16392)
+    store b+16568, 20000 as i64
+L_NO:
+    now = call @sa_time_instant_ns()
+    store st+1072, now as i64
+    return
+
+@ocaml_thr_enqueue(st: i64, me: i64) -> void:
+L_ENTRY:
+    store me+56, 0 as i64
+    tail = load st+1040 as i64
+    z = eq tail, 0
+    br z -> L_EMPTY, L_TAIL
+L_EMPTY:
+    store st+1032, me as i64
+    store st+1040, me as i64
+    return
+L_TAIL:
+    store tail+56, me as i64
+    store st+1040, me as i64
+    return
+
+// The OS lock is held. The head of the queue becomes the owner
+// and everyone waiting re-checks; only the owner leaves the wait,
+// so the broadcast cannot wake the wrong thread into OCaml.
+@ocaml_thr_grant(st: i64) -> void:
+L_ENTRY:
+    o = load st+1024 as i64
+    nz = ne o, 0
+    br nz -> L_NO, L_GO
+L_GO:
+    h = load st+1032 as i64
+    z = eq h, 0
+    br z -> L_NO, L_HAVE
+L_HAVE:
+    nxt = load h+56 as i64
+    store st+1032, nxt as i64
+    z2 = eq nxt, 0
+    br z2 -> L_T0, L_T1
+L_T0:
+    store st+1040, 0 as i64
+L_T1:
+    store h+56, 0 as i64
+    store h+16, 0 as i64
+    store st+1024, h as i64
+    c = add st, 1568
+    r = call @sa_thr_cond_broadcast(&c)
+L_NO:
+    return
+
+@ocaml_thr_wait_gil(me: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+L_C:
+    o = load st+1024 as i64
+    mine = eq o, me
+    br mine -> L_OK, L_W
+L_W:
+    c = add st, 1568
+    m = add st, 1536
+    r = call @sa_thr_cond_wait(&c, &m, -1)
+    jmp L_C
+L_OK:
+    call @ocaml_thr_os_unlock(st)
+    call @ocaml_thr_restore(me)
+    return
+
+// Save, publish the new state, hand the lock on. Runnable means
+// the caller goes to the tail of the queue first, which is what
+// keeps yield and tick from taking the lock straight back.
+@ocaml_thr_switch_out(me: i64, state: i64) -> void:
+L_ENTRY:
+    call @ocaml_thr_save(me)
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    store me+16, state as i64
+    store st+1024, 0 as i64
+    run = eq state, 1
+    br run -> L_Q, L_G
+L_Q:
+    call @ocaml_thr_enqueue(st, me)
+L_G:
+    call @ocaml_thr_grant(st)
+    call @ocaml_thr_os_unlock(st)
+    return
+
+@ocaml_thr_park() -> void:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    call @ocaml_thr_switch_out(me, 2)
+    call @ocaml_thr_wait_gil(me)
+    return
+
+@ocaml_thr_wake(id: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    d = load st+1048 as i64
+L_C:
+    z = eq d, 0
+    br z -> L_DONE, L_B
+L_B:
+    i = load d+0 as i64
+    mine = eq i, id
+    br mine -> L_FOUND, L_NX
+L_NX:
+    d = load d+64 as i64
+    jmp L_C
+L_FOUND:
+    s = load d+16 as i64
+    parked = eq s, 2
+    br parked -> L_WAKE, L_DONE
+L_WAKE:
+    store d+16, 1 as i64
+    call @ocaml_thr_enqueue(st, d)
+    call @ocaml_thr_grant(st)
+L_DONE:
+    call @ocaml_thr_os_unlock(st)
+    return
+
+// Blocking sections. The single-thread fast path is the only one
+// that is safe to take: with anybody else alive, a thread coming
+// back from its own system call during ours needs the lock to be
+// really free, however empty the queue looked a moment ago.
+@ocaml_thr_release() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    n = load st+1064 as i64
+    one = sle n, 1
+    br one -> L_FAST, L_GO
+L_FAST:
+    return 0
+L_GO:
+    me = call @ocaml_thr_current()
+    call @ocaml_thr_switch_out(me, 3)
+    return me
+
+@ocaml_thr_acquire(token: i64) -> void:
+L_ENTRY:
+    z = eq token, 0
+    br z -> L_NO, L_GO
+L_GO:
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    store token+16, 1 as i64
+    call @ocaml_thr_enqueue(st, token)
+    call @ocaml_thr_grant(st)
+    call @ocaml_thr_os_unlock(st)
+    call @ocaml_thr_wait_gil(token)
+L_NO:
+    return
+
+// Preemption. Loop back edges, self tail calls and the trampoline
+// share one budget word and only land here when it runs out, so a
+// spin that never allocates still gets switched -- stock preempts
+// it, probed, and an allocation-only tick would hang it for good.
+// The quantum is 10ms, which is finer than stock's tens of
+// milliseconds and still far above the switching tax. With one
+// live thread the budget becomes astronomical, and spawning resets
+// it, so a program without threads pays the decrement and nothing
+// else.
+@ocaml_thr_tick() -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    b = load st+24 as i64
+    n = load st+1064 as i64
+    one = sle n, 1
+    br one -> L_ALONE, L_GO
+L_ALONE:
+    store b+16568, 1099511627776 as i64
+    return
+L_GO:
+    now = call @sa_time_instant_ns()
+    last = load st+1072 as i64
+    dt = sub now, last
+    early = slt dt, 10000000
+    br early -> L_REFILL, L_CHECK
+L_CHECK:
+    call @ocaml_thr_os_lock(st)
+    q = load st+1032 as i64
+    call @ocaml_thr_os_unlock(st)
+    z = eq q, 0
+    br z -> L_NOBODY, L_SWITCH
+L_NOBODY:
+    store st+1072, now as i64
+L_REFILL:
+    store b+16568, 20000 as i64
+    return
+L_SWITCH:
+    me = call @ocaml_thr_current()
+    call @ocaml_thr_switch_out(me, 1)
+    call @ocaml_thr_wait_gil(me)
+    return
+
+// Yield is the unconditional tick: no clock, but still nobody to
+// yield to means no switch and no tax.
+@ocaml_thr_yield_now() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    n = load st+1064 as i64
+    one = sle n, 1
+    br one -> L_NO, L_GO
+L_GO:
+    call @ocaml_thr_os_lock(st)
+    q = load st+1032 as i64
+    call @ocaml_thr_os_unlock(st)
+    z = eq q, 0
+    br z -> L_NO, L_SWITCH
+L_SWITCH:
+    me = call @ocaml_thr_current()
+    call @ocaml_thr_switch_out(me, 1)
+    call @ocaml_thr_wait_gil(me)
+L_NO:
+    return 0
+
+// A custom block nobody can marshal or structurally equate: kind
+// 84, which Marshal does not know, and a counter word, so two
+// fresh mutexes never compare equal. Thread, Mutex and Condition
+// records each carry one, the way stock's custom blocks behave.
+@ocaml_thr_token() -> i64:
+L_ENTRY:
+    p = call @ocaml_alloc(2, 255)
+    st = call @ocaml_gc_state()
+    n = load st+1088 as i64
+    n = add n, 1
+    store st+1088, n as i64
+    store p+0, 84 as i64
+    store p+8, n as i64
+    return p
+
+// Birth. A finished descriptor gets reused whole -- shadow stack
+// included -- because thousands of short threads must not leak
+// 32MiB of virtual space each; ids still only ever go up. The
+// thunk lands in the descriptor before the OS thread exists, so
+// it is rooted from the first moment a collection could ask. The
+// machine stack is 64MiB, comfortably past stock's hundred
+// thousand non-tail frames in a thread. Failure answers the
+// negative errno and the OCaml side raises Sys_error with it;
+// nothing here falls back to running the thunk synchronously.
+@ocaml_thr_spawn(thunk: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    me = call @ocaml_thr_current()
+    d = load st+1048 as i64
+L_FIND:
+    z = eq d, 0
+    br z -> L_NEW, L_CHK
+L_CHK:
+    s = load d+16 as i64
+    done = eq s, 4
+    br done -> L_REUSE, L_NX
+L_NX:
+    d = load d+64 as i64
+    jmp L_FIND
+L_NEW:
+    d = call @ocaml_gc_mmap(32768, 3)
+    shadow = call @ocaml_gc_mmap(33554432, 3)
+    store d+24, shadow as i64
+    shend = add shadow, 33554432
+    store d+40, shend as i64
+    all = load st+1048 as i64
+    store d+64, all as i64
+    store st+1048, d as i64
+L_REUSE:
+    base = load d+24 as i64
+    store d+32, base as i64
+    id = load st+1056 as i64
+    nxt = add id, 1
+    store st+1056, nxt as i64
+    store d+0, id as i64
+    store d+16, 1 as i64
+    store d+48, thunk as i64
+    store d+56, 0 as i64
+    tr = add d, 1024
+    trn = add 16392, 184
+    r = call @memset(&tr, 0, trn)
+    store d+17592, 20000 as i64
+    n = load st+1064 as i64
+    n = add n, 1
+    store st+1064, n as i64
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    c = call @ocaml_thr_create_os(&d, &out, 67108864)
+    bad = ne c, 0
+    br bad -> L_FAIL, L_OK
+L_FAIL:
+    store d+16, 4 as i64
+    store d+48, 0 as i64
+    n2 = load st+1064 as i64
+    n2 = sub n2, 1
+    store st+1064, n2 as i64
+    !out
+    return c
+L_OK:
+    h = load out+0 as i64
+    store d+8, h as i64
+    z2 = call @sa_thr_detach(h)
+    b = load st+24 as i64
+    store b+16568, 20000 as i64
+    now = call @sa_time_instant_ns()
+    store st+1072, now as i64
+    !out
+    return id
+
+@ffi_wrapper ocaml_thr_create_os(&blk: ptr, &slot: ptr, stack: u64) -> i32:
+L_E:
+    vt = &VT_OCAML_THR_ENTRY
+    fn = load vt+0 as ptr
+    safe = assume_safe fn
+    c = call @sa_thr_create(*safe, blk, stack, &slot)
+    !safe
+    !fn
+    !vt
+    !blk
+    !slot
+    !stack
+    return c
+
+// The OS thread's first and last steps. It queues for the lock
+// like everybody else -- the creator still holds it, so the record
+// the OCaml side is finishing cannot be seen half-built -- then
+// runs the thunk through the ordinary trampoline on its own shadow
+// stack. Whatever the thunk left pending is dropped here: the
+// OCaml wrapper already turned uncaught exceptions into the
+// handler's business, and a dying thread's channel is its own.
+@ocaml_thr_entry(&blk: ptr) -> u64:
+L_ENTRY:
+    d = add blk, 0
+    r = call @sa_thr_tls_set(d)
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    call @ocaml_thr_enqueue(st, d)
+    call @ocaml_thr_grant(st)
+    call @ocaml_thr_os_unlock(st)
+    call @ocaml_thr_wait_gil(d)
+    thunk = load d+48 as i64
+    b = load st+24 as i64
+    args = stack_alloc 8
+    store args+0, 1 as i64
+    res = call @ocaml_apply(thunk, args, 1, b)
+    !args
+    z = call @ocaml_thr_finish()
+    return 0
+
+// Death, for a worker. The OCaml side has already marked the
+// record done and woken the joiners; this publishes DONE, grants
+// the lock, and leaves through bear's exit, which is also why
+// Thread.exit runs no finally -- there is no return to run it on.
+@ocaml_thr_finish() -> i64:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    store me+16, 4 as i64
+    store me+48, 0 as i64
+    n = load st+1064 as i64
+    n = sub n, 1
+    store st+1064, n as i64
+    store st+1024, 0 as i64
+    call @ocaml_thr_grant(st)
+    call @ocaml_thr_os_unlock(st)
+    call @sa_thr_exit(0)
+    return 0
+
+// Leaving the process, which is not the same as leaving a thread.
+// bear's sys_exit, sa_unix_exit and the _start tail all issue
+// syscall 60, the thread exit, so a main thread that simply
+// returns leaves its workers running and the process alive --
+// measured, not guessed: main returning beside a sleeping worker
+// hung until the timeout. sa_thr_exit from the main thread is
+// exit_group, so main's every way out goes through here. A worker
+// calling exit still has no whole-process exit to call, and that
+// is a backend gap on bear's queue: sys_exit wants 231. Until it
+// lands, exit from a worker ends only that thread, with the lock
+// granted on first so the survivors are not stranded.
+@ocaml_thr_exit_process(code: i64) -> void:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    id = load me+0 as i64
+    main = eq id, 0
+    br main -> L_MAIN, L_WORKER
+L_MAIN:
+    call @sa_thr_exit(code)
+    return
+L_WORKER:
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
+    store me+16, 4 as i64
+    n = load st+1064 as i64
+    n = sub n, 1
+    store st+1064, n as i64
+    store st+1024, 0 as i64
+    call @ocaml_thr_grant(st)
+    call @ocaml_thr_os_unlock(st)
+    call @sys_exit(code)
+    return
+
+// The fork child's fresh start, ready for the fork section: one
+// thread survives a fork, so every other descriptor is done, the
+// queue is empty, and the OS lock and condition go back to zeroed
+// blocks, which is their initialized state. OCaml-level locks held
+// by vanished threads stay locked, exactly as pthread leaves
+// them, and the fork section owns saying so.
+@ocaml_thr_after_fork_child() -> i64:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    r = call @sa_thr_after_fork_child()
+    z = call @sa_thr_tls_set(me)
+    st = call @ocaml_gc_state()
+    store st+1024, me as i64
+    store st+1032, 0 as i64
+    store st+1040, 0 as i64
+    store st+1064, 1 as i64
+    store me+16, 0 as i64
+    d = load st+1048 as i64
+L_C:
+    zz = eq d, 0
+    br zz -> L_DONE, L_B
+L_B:
+    mine = eq d, me
+    br mine -> L_NX, L_KILL
+L_KILL:
+    store d+16, 4 as i64
+    store d+48, 0 as i64
+L_NX:
+    d = load d+64 as i64
+    jmp L_C
+L_DONE:
+    m = add st, 1536
+    q = call @memset(&m, 0, 64)
+    return 0
+
+// Roots of every thread that is not running. The owner's live
+// copies are the buffer and the shadow stack the collector already
+// scanned, so its descriptor holds only last switch's old account
+// and gets skipped. A thread blocked in a read has the kernel
+// writing into its bytes while this runs, and that is safe for one
+// plain reason: bytes are leaves, the marker never reads them, and
+// the block is rooted by that thread's shadow stack so poison
+// never touches it either. Non-moving is what makes the address
+// the kernel holds stay true.
+@ocaml_thr_mark(st: i64) -> void:
+L_ENTRY:
+    owner = load st+1024 as i64
+    d = load st+1048 as i64
+L_C:
+    z = eq d, 0
+    br z -> L_DONE, L_B
+L_B:
+    mine = eq d, owner
+    br mine -> L_NX, L_CHK
+L_CHK:
+    s = load d+16 as i64
+    done = eq s, 4
+    br done -> L_NX, L_GO
+L_GO:
+    base = load d+24 as i64
+    top = load d+32 as i64
+    n = sub top, base
+    n = sdiv n, 8
+    pos = sgt n, 0
+    br pos -> L_SH, L_TR
+L_SH:
+    call @ocaml_gc_mark_range(st, base, n)
+L_TR:
+    tr = add d, 1024
+    clos = load tr+8 as i64
+    call @ocaml_gc_mark_value(st, clos)
+    pend = load tr+24 as i64
+    br pend -> L_EXN, L_1
+L_EXN:
+    e = load tr+32 as i64
+    call @ocaml_gc_mark_value(st, e)
+L_1:
+    cnt = load tr+16 as i64
+    lo = slt cnt, 0
+    br lo -> L_C0, L_2
+L_C0:
+    cnt = 0
+L_2:
+    hi = sgt cnt, 1024
+    br hi -> L_C1, L_3
+L_C1:
+    cnt = 1024
+L_3:
+    args = add tr, 8376
+    call @ocaml_gc_mark_range(st, args, cnt)
+    thunk = load d+48 as i64
+    call @ocaml_gc_mark_value(st, thunk)
+L_NX:
+    d = load d+64 as i64
+    jmp L_C
+L_DONE:
+    return
+
+// Stock's two stderr lines for a thread nobody caught, spelled
+// the way the probes read them. kind 0 is the death itself, kind 1
+// is the handler raising on top of it.
+@ocaml_thr_print_uncaught(id: i64, exn: i64, kind: i64) -> i64:
+L_ENTRY:
+    a = call @sa_io_write_all(3, &OCAML_THR_WORD, 7)
+    call @ocaml_eprint_i64(id)
+    k = ne kind, 0
+    br k -> L_H, L_K
+L_K:
+    b = call @sa_io_write_all(3, &OCAML_THR_KILLED, 30)
+    jmp L_P
+L_H:
+    b2 = call @sa_io_write_all(3, &OCAML_THR_HANDLER, 35)
+L_P:
+    st = call @ocaml_gc_state()
+    bounce = load st+24 as i64
+    call @ocaml_print_exn(exn, bounce)
+    z = call @sa_io_write_all(3, &OCAML_NL, 1)
+    return 0
+
+
 @ocaml_gc_collect(st: i64) -> void:
 L_ENTRY:
     t0 = call @sa_time_instant_ns()
@@ -8586,6 +9460,7 @@ L_ENTRY:
     shn = sub sht, shb
     shn = sdiv shn, 8
     call @ocaml_gc_mark_range(st, shb, shn)
+    call @ocaml_thr_mark(st)
     call @ocaml_gc_mark_registry(st)
     call @ocaml_gc_drain(st)
     call @ocaml_gc_ephe_fixpoint(st)
@@ -8981,13 +9856,16 @@ L_ENTRY:
 // mask, the sigset_t numbering -- and everything with OCaml meaning
 // happens here, at safe points, because an OCaml handler is
 // ordinary code that allocates and raises. The handler table lives
-// in the collector's state (st+1032, 64 entries of closure plus the
+// in the collector's state (st+1112, 64 entries of closure plus the
 // tagged argument the handler will see, which OCaml computed: the
 // negative abstract number when the signal has one, the operating
 // system's otherwise, probed against stock) so the marker can root
 // the closures beside the finalisers. Both words sit past the
 // free-list buckets at state+256, which run to 776 and were the
-// first thing this section collided with. st+1024 is the watched
+// first thing this section collided with, and past the scheduler
+// words at 1024..1096, which the threads merge collided with next:
+// a nonzero owner read as a watched mask, and the queue head read
+// as the handler table. st+1104 is the watched
 // mask,
 // and it is also the fast path: zero means no handler exists, and
 // ocaml_alloc pays one load and one branch for signals in a program
@@ -9020,32 +9898,32 @@ L_ENTRY:
     br bad -> L_OUT, L_GO
 L_GO:
     st = call @ocaml_gc_state()
-    base = load st+1032 as i64
+    base = load st+1112 as i64
     idx = sub sig, 1
     off = mul idx, 16
     p = add base, off
     store p+0, clos as i64
     store p+8, arg as i64
     bit = shl 1, idx
-    w = load st+1024 as i64
+    w = load st+1104 as i64
     w = or w, bit
-    store st+1024, w as i64
+    store st+1104, w as i64
 L_OUT:
     return r
 
 @ocaml_signal_clear(sig: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    base = load st+1032 as i64
+    base = load st+1112 as i64
     idx = sub sig, 1
     off = mul idx, 16
     p = add base, off
     store p+0, 0 as i64
     bit = shl 1, idx
     nb = not bit
-    w = load st+1024 as i64
+    w = load st+1104 as i64
     w = and w, nb
-    store st+1024, w as i64
+    store st+1104, w as i64
     return 0
 
 // how: 0 ignore, 1 default. Answers 0 or the negated errno.
@@ -9067,7 +9945,7 @@ L_DFL:
 @ocaml_signal_poll() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    w = load st+1024 as i64
+    w = load st+1104 as i64
     z = eq w, 0
     br z -> L_NONE, L_GO
 L_NONE:
@@ -9089,7 +9967,7 @@ L_ONE:
     hit = and mask, bit
     br hit -> L_HIT, L_N
 L_HIT:
-    base = load st+1032 as i64
+    base = load st+1112 as i64
     off = mul i, 16
     p = add base, off
     clos = load p+0 as i64
@@ -9217,7 +10095,7 @@ L_ENTRY:
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    wm = load st+1024 as i64
+    wm = load st+1104 as i64
     br wm -> L_SIG, L_PQ
 L_SIG:
     sr = call @ocaml_signal_poll()
@@ -9589,36 +10467,17 @@ L_ENTRY:
     store p+8, t as i64
     return p
 
-// The Threads blocking-section doors. The Threads line owns the
-// real entries -- releasing the runtime lock so another thread can
-// run, taking it back afterwards -- and these are the single-thread
-// no-ops it replaces, written now so every blocking call below is
-// already bracketed and nobody has to retrofit the list later. The
-// brackets sit here in SA, tight around the extern alone, rather
-// than in unix.ml around the wrapper, because the wrappers allocate
-// their result blocks after the syscall and an allocation with the
-// lock dropped would meet another thread's collector. Buffers are
-// safe across the drop: the heap does not move, and the caller's
-// shadow frame keeps them rooted, which the Threads line has to
-// scan per thread for its own reasons anyway.
-@ocaml_thr_release() -> i64:
-L_ENTRY:
-    return 0
-
-@ocaml_thr_acquire() -> i64:
-L_ENTRY:
-    return 0
-
 @ocaml_raw_read(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     d = add buf, ofs
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     r = call @sa_fd_read(fd, &d, n)
-    call @ocaml_thr_acquire()
+    thr_e = call @sa_last_errno()
+    call @ocaml_thr_acquire(thr_tok)
     bad = slt r, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = add thr_e, 0
     r2 = sub 0, e
     return r2
 L_OK:
@@ -9627,13 +10486,14 @@ L_OK:
 @ocaml_raw_write(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     d = add buf, ofs
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     r = call @sa_fd_write(fd, &d, n)
-    call @ocaml_thr_acquire()
+    thr_e = call @sa_last_errno()
+    call @ocaml_thr_acquire(thr_tok)
     bad = slt r, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = add thr_e, 0
     r2 = sub 0, e
     return r2
 L_OK:
@@ -9660,11 +10520,14 @@ L_ENTRY:
     n = call @ocaml_str_len(path)
     out = stack_alloc 8
     store out+0, 0 as i64
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_fs_open_options(&path, n, flags, perm, custom, &out)
+    thr_e = call @sa_last_errno()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = add thr_e, 0
     t = call @ocaml_raw_tag(-1)
     p = call @ocaml_raw_pair(t, e)
     !out
@@ -9845,11 +10708,14 @@ L_ENTRY:
     n = call @ocaml_str_len(path)
     out = stack_alloc 8
     store out+0, 0 as i64
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_fs_read_dir_entries(&path, n, 1000000, &out)
+    thr_e = call @sa_last_errno()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = add thr_e, 0
     fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
     store fr+0, a0 as i64
@@ -9920,9 +10786,9 @@ L_FAIL:
 L_OK:
     h = load out+0 as i64
     slot = add out, 8
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st2 = call @sa_std_process_wait_raw(h, &slot)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     raw = load out+8 as i32
     !out
     !av
@@ -10134,13 +11000,14 @@ L_OK:
 
 @ocaml_u_fsync(fd: i64) -> i64:
 L_ENTRY:
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_fs_file_sync(fd)
-    call @ocaml_thr_acquire()
+    thr_e = call @sa_last_errno()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = add thr_e, 0
     return e
 L_OK:
     return 0
@@ -10233,9 +11100,9 @@ L_ENTRY:
 
 @ocaml_u_sleep_ns(ns: i64) -> i64:
 L_ENTRY:
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_time_sleep_ns(ns)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     return st
 
 @ocaml_u_raw_leave(s: i64) -> i64:
@@ -10412,9 +11279,9 @@ L_ENTRY:
 L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     r = call @sa_unix_waitpid(pid, &out, opts)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     raw = load out+0 as i32
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(r)
@@ -10434,9 +11301,9 @@ L_ENTRY:
 // around it like around a read.
 @ocaml_u_lockf(fd: i64, cmd: i64, len: i64) -> i64:
 L_ENTRY:
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     r = call @sa_unix_lockf(fd, cmd, len)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     return r
 
 @ocaml_u_session(op: i64, x: i64, y: i64) -> i64:
@@ -10626,9 +11493,9 @@ L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
     d = add buf, ofs
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_read(h, &d, n, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     got = load out+0 as i64
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
@@ -10643,9 +11510,9 @@ L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
     d = add buf, ofs
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_write(h, &d, n, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     got = load out+0 as i64
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
@@ -10668,9 +11535,9 @@ L_ENTRY:
     c0 = eq op, 0
     br c0 -> L_POLL, L_N0
 L_POLL:
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_poll(h, x, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     a1 = load out+0 as i64
     jmp L_MK
 L_N0:
@@ -10788,9 +11655,9 @@ L_WAIT:
 L_MN:
     mx = add n, 0
 L_MX:
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_term_epoll_wait(ep, &ev, mx, tms, &o2)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     cnt = load out+8 as i64
     i = 0
 L_W:
@@ -10858,9 +11725,9 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     out = stack_alloc 16
     store out+0, 0 as i64
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_tcp_connect(&host, n, port, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -10906,9 +11773,9 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     out = stack_alloc 16
     store out+0, 0 as i64
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_unix_connect(&host, n, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -10934,7 +11801,7 @@ L_ENTRY:
     o2 = add out, 8
     v = add fd, 1000000
     isu = eq kind, 1
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     br isu -> L_UN, L_TCP
 L_TCP:
     st = call @sa_std_net_tcp_accept_addr(v, &out, &o2)
@@ -10942,7 +11809,7 @@ L_TCP:
 L_UN:
     st = call @sa_std_net_unix_accept(v, &out)
 L_CHK:
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     fr = call @ocaml_gc_shadow_push(2)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -10993,9 +11860,9 @@ L_ENTRY:
     store out+0, 0 as i64
     v = add fd, 1000000
     d = add buf, ofs
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_tcp_stream_peek(v, &d, n, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -11052,9 +11919,9 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     out = stack_alloc 32
     store out+0, 0 as i64
-    call @ocaml_thr_release()
+    thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_to_socket_addr_list(&host, n, port, &out)
-    call @ocaml_thr_acquire()
+    call @ocaml_thr_acquire(thr_tok)
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(64, 0)
     store fr+0, a as i64
@@ -11435,7 +12302,7 @@ L_ENTRY:
 // Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2071, 0)
+    p = call @ocaml_alloc(2072, 0)
     st = call @ocaml_gc_state()
     store st+24, p as i64
     hdr = load p-8 as i64
@@ -11455,6 +12322,8 @@ L_SET:
     store p+16, 0 as i64
     store p+24, 0 as i64
     store p+40, 6 as i64
+    store p+16568, 20000 as i64
+    thr = call @ocaml_thr_ensure()
     e = call @ocaml_alloc(0, 0)
     store p+176, e as i64
     return p
@@ -11512,6 +12381,14 @@ L_ENTRY:
 L_LOOP:
     store fr+0, clos as i64
     store fr+8, args as i64
+    thr_b = load bounce+16568 as i64
+    thr_b = sub thr_b, 1
+    store bounce+16568, thr_b as i64
+    thr_z = sle thr_b, 0
+    br thr_z -> L_TICK, L_NOTICK
+L_TICK:
+    call @ocaml_thr_tick()
+L_NOTICK:
     supplied = load clos+16 as i64
     shdr = load supplied-8 as i64
     s = lshr shdr, 10
@@ -14139,6 +15016,7 @@ let compile ~source_name units =
   let _ =
     apply_regs f (runtime_value f Location.none "do_at_exit") [ unit_reg f ]
   in
+  emit f "call @ocaml_thr_exit_process(0)";
   emit f "return 0";
   label f "L_UNCAUGHT";
   let saved_exn = fresh f in
@@ -14195,6 +15073,7 @@ let compile ~source_name units =
        emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
        emit f "call @ocaml_uncaught(%s)" bounce;
        label f l_done);
+  emit f "call @ocaml_thr_exit_process(2)";
   emit f "return 2";
   (* Main gets the gate every other function already had. Segmented
      initialization should keep it far from the line, so crossing it
@@ -14305,7 +15184,7 @@ let compile ~source_name units =
     source_name;
   Buffer.add_string out
     (let runtime = runtime_for_exits () in
-     let needle = "call @ocaml_alloc(2071, 0)" in
+     let needle = "call @ocaml_alloc(2072, 0)" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -14313,7 +15192,7 @@ let compile ~source_name units =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2071 + !global_slots);
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2072 + !global_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end
@@ -14496,6 +15375,423 @@ let check_path path =
   if has_nul path then sys_error_path path 2;
   if string_length path >= 4096 then sys_error_path path 36
 
+(* ---------- threads: the OCaml half ----------
+
+   The SA core owns the runtime lock, the queue for it, parking and
+   waking; everything with OCaml semantics lives here, for the same
+   reason the channels do. The lock is what makes this code simple:
+   a queue operation with no switching point inside it is atomic, so
+   Mutex gets stock's error messages and a fair FIFO handoff without
+   asking a pthread for either, and a thread that enqueues itself
+   and then parks cannot lose a wakeup, because the waker would
+   need the lock the parker still holds.
+
+   The core sits in the runtime unit rather than in stdlib/thread.ml
+   because the channels below need locks too and they compile first.
+   The five surface files are thin faces over these functions. *)
+
+external thr_spawn_raw : (unit -> unit) -> int = "ocaml_sa_thr_spawn"
+external thr_park_raw : unit -> unit = "ocaml_sa_thr_park"
+external thr_wake_raw : int -> unit = "ocaml_sa_thr_wake"
+external thr_current_id : unit -> int = "ocaml_sa_thr_current_id"
+external thr_yield_raw : unit -> unit = "ocaml_sa_thr_yield"
+external thr_finish_raw : unit -> 'a = "ocaml_sa_thr_finish"
+external thr_token_raw : unit -> int64 = "ocaml_sa_thr_token"
+external thr_sleep_ns : int -> int = "ocaml_sa_u_sleep_ns"
+external thr_print_uncaught : int -> exn -> int -> unit
+  = "ocaml_sa_thr_print_uncaught"
+
+(* A custom block in an int64's clothing: kind 84, so Marshal
+   refuses it the way stock refuses a mutex, and a counter word, so
+   two fresh ones never compare equal. *)
+type thr_token = int64
+
+let rec thr_map f = function [] -> [] | x :: r -> f x :: thr_map f r
+let rec thr_append a b = match a with [] -> b | x :: r -> x :: thr_append r b
+let rec thr_iter f = function [] -> () | x :: r -> f x; thr_iter f r
+let thr_rev l =
+  let rec go acc = function [] -> acc | x :: r -> go (x :: acc) r in
+  go [] l
+
+(* ----- mutexes -----
+
+   Ownership transfers straight to the head of the queue on unlock,
+   so nobody who arrives later can jump in, and the woken thread
+   already holds the mutex when it runs again. [m_depth] exists for
+   the channel locks, which nest (input_line over refill over read);
+   the public Mutex surface never lets it past one, because a
+   recursive lock raises stock's deadlock error first. *)
+
+type thr_mutex = {
+  m_token : thr_token;
+  mutable m_owner : int;
+  mutable m_depth : int;
+  mutable m_queue : int list;
+}
+
+let thr_mutex_create () =
+  { m_token = thr_token_raw (); m_owner = -1; m_depth = 0; m_queue = [] }
+
+let thr_mutex_release m =
+  match m.m_queue with
+  | [] -> m.m_owner <- -1; m.m_depth <- 0
+  | id :: rest ->
+      m.m_queue <- rest; m.m_owner <- id; m.m_depth <- 1; thr_wake_raw id
+
+let thr_mutex_lock m =
+  let me = thr_current_id () in
+  if m.m_owner = me then
+    raise (Sys_error "Mutex.lock: Resource deadlock avoided")
+  else if m.m_owner < 0 then begin m.m_owner <- me; m.m_depth <- 1 end
+  else begin
+    m.m_queue <- thr_append m.m_queue [ me ];
+    thr_park_raw ()
+  end
+
+let thr_mutex_try_lock m =
+  if m.m_owner < 0 then begin
+    m.m_owner <- thr_current_id (); m.m_depth <- 1; true
+  end else false
+
+let thr_mutex_unlock m =
+  if m.m_owner <> thr_current_id () then
+    raise (Sys_error "Mutex.unlock: Operation not permitted")
+  else thr_mutex_release m
+
+(* ----- conditions -----
+
+   A waiter carries the mutex it is waiting with. Signalling moves
+   it into that mutex's queue, or hands it the mutex outright when
+   the mutex is free, so there are no spurious wakeups to invent:
+   a thread that comes back from wait holds the mutex, full stop.
+   Predicate loops still belong in user code, because stock asks
+   for them, not because this core needs them. *)
+
+type thr_condition = {
+  c_token : thr_token;
+  mutable c_queue : (int * thr_mutex) list;
+}
+
+let thr_condition_create () = { c_token = thr_token_raw (); c_queue = [] }
+
+let thr_condition_wait c m =
+  let me = thr_current_id () in
+  if m.m_owner <> me then
+    raise (Sys_error "Condition.wait: Operation not permitted");
+  c.c_queue <- thr_append c.c_queue [ (me, m) ];
+  thr_mutex_release m;
+  thr_park_raw ()
+
+let thr_condition_wake_one (id, m) =
+  if m.m_owner < 0 then begin
+    m.m_owner <- id; m.m_depth <- 1; thr_wake_raw id
+  end else
+    m.m_queue <- thr_append m.m_queue [ id ]
+
+let thr_condition_signal c =
+  match c.c_queue with
+  | [] -> ()
+  | w :: rest -> c.c_queue <- rest; thr_condition_wake_one w
+
+let thr_condition_broadcast c =
+  let ws = c.c_queue in
+  c.c_queue <- [];
+  thr_iter thr_condition_wake_one ws
+
+(* ----- thread records -----
+
+   The registry maps ids to the one physical record per thread, so
+   [Thread.self () == Thread.self ()]. It only grows: a dead
+   thread's record stays reachable through whatever handle user
+   code kept, and join needs the done flag to answer at once the
+   second time. The descriptor under it does get reused, in the SA
+   core, which is where the 32MiB shadow stack lives. *)
+
+type thr_thread = {
+  t_token : thr_token;
+  mutable t_id : int;
+  mutable t_done : bool;
+  mutable t_joiners : int list;
+}
+
+let thr_registry : thr_thread list ref = ref []
+
+let thr_main_record =
+  let r = { t_token = thr_token_raw (); t_id = 0; t_done = false;
+            t_joiners = [] } in
+  thr_registry := [ r ];
+  r
+
+let thr_self () =
+  let me = thr_current_id () in
+  let rec go = function
+    | [] -> thr_main_record
+    | r :: rest -> if r.t_id = me then r else go rest
+  in
+  go !thr_registry
+
+let thr_thread_id r = r.t_id
+
+let thr_mark_done r =
+  r.t_done <- true;
+  let js = r.t_joiners in
+  r.t_joiners <- [];
+  thr_iter thr_wake_raw js
+
+(* The creator still holds the runtime lock when spawn returns, and
+   filling in the id and the registry has no switching point in it,
+   so the new thread cannot observe its record half-built. *)
+let thr_thread_create f =
+  let r = { t_token = thr_token_raw (); t_id = -1; t_done = false;
+            t_joiners = [] } in
+  let id = thr_spawn_raw (fun () -> f (); thr_mark_done r) in
+  if id < 0 then
+    raise (Sys_error ("Thread.create: " ^ strerror (-id)));
+  r.t_id <- id;
+  thr_registry := r :: !thr_registry;
+  r
+
+let thr_join r =
+  if not r.t_done then begin
+    r.t_joiners <- thr_current_id () :: r.t_joiners;
+    thr_park_raw ()
+  end
+
+(* Main's exit waits for everybody and skips at_exit, probed; a
+   worker's just leaves, finally clauses included, because the SA
+   core abandons the stack rather than returning through it. *)
+let thr_exit () =
+  let me = thr_self () in
+  if me.t_id = 0 then begin
+    let rec drain () =
+      let rec find = function
+        | [] -> None
+        | r :: rest ->
+            if r.t_id <> 0 && not r.t_done then Some r else find rest
+      in
+      match find !thr_registry with
+      | None -> ()
+      | Some r -> thr_join r; drain ()
+    in
+    drain ();
+    raw_exit 0
+  end else begin
+    thr_mark_done me;
+    thr_finish_raw ()
+  end
+
+let thr_delay d =
+  if d > 0.0 then ignore (thr_sleep_ns (int_of_float (d *. 1e9)))
+
+let thr_yield_fn () = thr_yield_raw ()
+
+(* ----- semaphores -----
+
+   Counting is unbounded above and Binary saturates, both probed.
+   A release with waiters queued hands the token straight to the
+   head of the queue, so the value never says one thing while a
+   waiter could have run. *)
+
+type thr_sem = {
+  s_token : thr_token;
+  s_binary : bool;
+  mutable s_value : int;
+  mutable s_queue : int list;
+}
+
+let thr_sem_counting_make n =
+  if n < 0 then
+    invalid_arg "Semaphore.Counting.init: wrong initial value";
+  { s_token = thr_token_raw (); s_binary = false; s_value = n; s_queue = [] }
+
+let thr_sem_binary_make b =
+  { s_token = thr_token_raw (); s_binary = true;
+    s_value = (if b then 1 else 0); s_queue = [] }
+
+let thr_sem_release s =
+  match s.s_queue with
+  | id :: rest -> s.s_queue <- rest; thr_wake_raw id
+  | [] ->
+      if s.s_binary then s.s_value <- 1 else s.s_value <- s.s_value + 1
+
+let thr_sem_acquire s =
+  if s.s_value > 0 then s.s_value <- s.s_value - 1
+  else begin
+    s.s_queue <- thr_append s.s_queue [ thr_current_id () ];
+    thr_park_raw ()
+  end
+
+let thr_sem_try_acquire s =
+  if s.s_value > 0 then begin s.s_value <- s.s_value - 1; true end
+  else false
+
+let thr_sem_get_value s = s.s_value
+
+(* ----- events -----
+
+   Rendezvous under one runtime lock is much simpler than the
+   classic algorithm has to be. Whoever syncs second finds the
+   first thread's offer already queued on the channel, so a sync
+   only has to try every branch against the queues and, when none
+   matches, queue its own offers and park. Registration never
+   matches anything, which is also why a send and a receive on one
+   channel in one choose cannot meet themselves.
+
+   An offer carries its sync's state, so an offer whose sync
+   completed through another branch reads as stale and gets skipped
+   where it lies. Committing only stores a thunk: the wrap function
+   belongs to the thread that synced, not to the counterpart who
+   happened to complete the rendezvous, so it runs when the owner
+   wakes up. Abort handlers run the same way, in the owner, for
+   every branch that was not taken. *)
+
+type thr_sync_state = {
+  sy_id : int;
+  mutable sy_done : bool;
+  mutable sy_taken : int;
+}
+
+type 'a thr_ev_channel = {
+  mutable ev_senders : ('a * thr_sync_state * (unit -> unit)) list;
+  mutable ev_receivers : (thr_sync_state * ('a -> unit)) list;
+}
+
+type 'a thr_branch = {
+  br_try : thr_sync_state -> ((unit -> 'a) -> unit) -> bool;
+  br_register : thr_sync_state -> ((unit -> 'a) -> unit) -> unit;
+  br_aborts : (unit -> unit) list;
+}
+
+type 'a thr_event = { ev_make : unit -> 'a thr_branch list }
+
+let thr_event_new_channel () = { ev_senders = []; ev_receivers = [] }
+
+let thr_event_send ch v =
+  { ev_make = (fun () -> [ {
+      br_try = (fun sy set ->
+        let rec find kept = function
+          | [] -> ch.ev_receivers <- thr_rev kept; false
+          | ((osy, commit) as o) :: rest ->
+              if osy.sy_done then find kept rest
+              else if osy == sy then find (o :: kept) rest
+              else begin
+                ch.ev_receivers <- thr_append (thr_rev kept) rest;
+                commit v;
+                set (fun () -> ());
+                true
+              end
+        in
+        find [] ch.ev_receivers);
+      br_register = (fun sy set ->
+        ch.ev_senders <-
+          thr_append ch.ev_senders [ (v, sy, fun () -> set (fun () -> ())) ]);
+      br_aborts = [] } ]) }
+
+
+let thr_event_receive ch =
+  { ev_make = (fun () -> [ {
+      br_try = (fun sy set ->
+        let rec find kept = function
+          | [] -> ch.ev_senders <- thr_rev kept; false
+          | ((v, osy, commit) as o) :: rest ->
+              if osy.sy_done then find kept rest
+              else if osy == sy then find (o :: kept) rest
+              else begin
+                ch.ev_senders <- thr_append (thr_rev kept) rest;
+                commit ();
+                set (fun () -> v);
+                true
+              end
+        in
+        find [] ch.ev_senders);
+      br_register = (fun sy set ->
+        ch.ev_receivers <-
+          thr_append ch.ev_receivers [ (sy, fun v -> set (fun () -> v)) ]);
+      br_aborts = [] } ]) }
+
+let thr_event_always v =
+  { ev_make = (fun () -> [ {
+      br_try = (fun _sy set -> set (fun () -> v); true);
+      br_register = (fun _sy _set -> ());
+      br_aborts = [] } ]) }
+
+let thr_event_choose evs =
+  { ev_make = (fun () ->
+      if evs = [] then invalid_arg "Event.choose";
+      let rec go = function
+        | [] -> []
+        | e :: rest -> thr_append (e.ev_make ()) (go rest)
+      in
+      go evs) }
+
+let thr_event_wrap e f =
+  { ev_make = (fun () ->
+      thr_map
+        (fun b -> {
+           br_try = (fun sy set ->
+             b.br_try sy (fun th -> set (fun () -> f (th ()))));
+           br_register = (fun sy set ->
+             b.br_register sy (fun th -> set (fun () -> f (th ()))));
+           br_aborts = b.br_aborts })
+        (e.ev_make ())) }
+
+let thr_event_wrap_abort e h =
+  { ev_make = (fun () ->
+      thr_map (fun b -> { b with br_aborts = h :: b.br_aborts })
+        (e.ev_make ())) }
+
+let thr_event_guard f = { ev_make = (fun () -> (f ()).ev_make ()) }
+
+(* One sync, blocking or not. The commit closure for a branch knows
+   the branch's index, marks the sync done, stores the result thunk
+   and wakes the owner; when the counterpart runs it, that wake is
+   the rendezvous completing. Poll is the same walk without the
+   registration and the park, and its abort handlers fire for every
+   branch, the way a sync with an always-None branch would. *)
+let thr_event_run e blocking =
+  let branches = e.ev_make () in
+  let sy = { sy_id = thr_current_id (); sy_done = false; sy_taken = -1 } in
+  let result = ref None in
+  let commit_for i th =
+    sy.sy_taken <- i;
+    sy.sy_done <- true;
+    result := Some th;
+    thr_wake_raw sy.sy_id
+  in
+  let rec try_all i = function
+    | [] -> false
+    | b :: rest -> b.br_try sy (commit_for i) || try_all (i + 1) rest
+  in
+  let finish () =
+    let rec aborts i = function
+      | [] -> ()
+      | b :: rest ->
+          if i <> sy.sy_taken then thr_iter (fun h -> h ()) b.br_aborts;
+          aborts (i + 1) rest
+    in
+    aborts 0 branches;
+    match !result with Some th -> Some (th ()) | None -> None
+  in
+  if try_all 0 branches then finish ()
+  else if not blocking then finish ()
+  else begin
+    let rec reg i = function
+      | [] -> ()
+      | b :: rest -> b.br_register sy (commit_for i); reg (i + 1) rest
+    in
+    reg 0 branches;
+    thr_park_raw ();
+    finish ()
+  end
+
+let thr_event_sync e =
+  match thr_event_run e true with
+  | Some v -> v
+  | None -> failwith "Event.sync: no branch committed (runtime bug)"
+
+let thr_event_poll e = thr_event_run e false
+
+
 (* ---------- channels ----------
 
    One record serves both directions, as in stock's struct channel.
@@ -14514,7 +15810,36 @@ type chan = {
   mutable curr : int;
   mutable max : int;
   mutable buffered : bool;
+  ch_lock : thr_mutex;
 }
+
+(* One lock per channel, held across the blocking read or write
+   itself: the runtime lock is released in the system call, so
+   without this a second thread would stir curr and max under a
+   thread parked in input_line. It covers the whole operation,
+   which is safer than stock -- stock locks only the buffer layer
+   and loses lines when threads share an input channel unlocked,
+   probed -- and the difference shows only where stock already
+   races. The lock nests, because input_line reaches refill and
+   close reaches flush, and it comes off on the exception path
+   too. One output_string call stays whole; a fprintf line is
+   several calls and promises no more than stock does. *)
+let with_chan c f =
+  let m = c.ch_lock in
+  let me = thr_current_id () in
+  if m.m_owner = me then m.m_depth <- m.m_depth + 1
+  else if m.m_owner < 0 then begin m.m_owner <- me; m.m_depth <- 1 end
+  else begin
+    m.m_queue <- thr_append m.m_queue [ me ];
+    thr_park_raw ()
+  end;
+  let unlock () =
+    m.m_depth <- m.m_depth - 1;
+    if m.m_depth = 0 then thr_mutex_release m
+  in
+  match f () with
+  | v -> unlock (); v
+  | exception e -> unlock (); raise e
 
 let buffer_size = 65536
 let out_channels : chan list ref = ref []
@@ -14522,7 +15847,7 @@ let out_channels : chan list ref = ref []
 let make_chan fd =
   let pos, _ = raw_seek fd 1 0 in
   { fd; buf = bytes_create buffer_size; base = pos; curr = 0; max = 0;
-    buffered = true }
+    buffered = true; ch_lock = thr_mutex_create () }
 
 let stdin = make_chan 0
 let stdout = make_chan 1
@@ -14554,7 +15879,7 @@ let rec write_once fd buf ofs n =
    stays in the buffer, pos_out does not move, and flushing again
    raises again; a partial write shifts the remainder to the front
    before the error goes up. *)
-let flush oc =
+let flush_locked oc =
   if oc.fd < 0 || oc.curr = 0 then ()
   else begin
     let rec go k =
@@ -14576,6 +15901,8 @@ let flush oc =
     oc.curr <- 0
   end
 
+let flush oc = with_chan oc (fun () -> flush_locked oc)
+
 let write_all oc buf ofs n =
   let rec go k =
     if k < n then begin
@@ -14590,7 +15917,7 @@ let write_all oc buf ofs n =
    bytes lands all of them on disk while 65535 lands none. A large
    string never bypasses the buffer. Unbuffered channels write
    straight through instead. *)
-let putblock oc buf ofs n =
+let putblock_locked oc buf ofs n =
   if n = 0 then ()
   else if oc.fd < 0 then sys_error 9
   else if not oc.buffered then begin
@@ -14610,10 +15937,12 @@ let putblock oc buf ofs n =
     go 0
   end
 
+let putblock oc buf ofs n = with_chan oc (fun () -> putblock_locked oc buf ofs n)
+
 (* output_char differs from putblock at the boundary, probed: a
    buffer that is exactly full stays put, and the next character is
    what pushes the 65536 out. *)
-let output_char oc c =
+let output_char_locked oc c =
   if oc.fd < 0 then sys_error 9
   else if not oc.buffered then begin
     let b = bytes_create 1 in
@@ -14625,6 +15954,8 @@ let output_char oc c =
     bytes_unsafe_set oc.buf oc.curr c;
     oc.curr <- oc.curr + 1
   end
+
+let output_char oc c = with_chan oc (fun () -> output_char_locked oc c)
 
 let output_byte oc n = output_char oc (chr (n land 255))
 
@@ -14666,7 +15997,7 @@ let refill ic =
   ic.max <- r;
   r
 
-let input ic buf ofs len =
+let input_locked ic buf ofs len =
   if ofs < 0 || len < 0 || ofs > bytes_length buf - len
   then invalid_arg "input"
   else if len = 0 then 0
@@ -14679,12 +16010,16 @@ let input ic buf ofs len =
     n
   end
 
-let input_char ic =
+let input ic buf ofs len = with_chan ic (fun () -> input_locked ic buf ofs len)
+
+let input_char_locked ic =
   if ic.curr >= ic.max then
     if refill ic = 0 then raise End_of_file;
   let c = bytes_unsafe_get ic.buf ic.curr in
   ic.curr <- ic.curr + 1;
   c
+
+let input_char ic = with_chan ic (fun () -> input_char_locked ic)
 
 let input_byte ic = code (input_char ic)
 
@@ -14709,7 +16044,7 @@ let really_input_string ic len =
    line without a newline comes back normally; End_of_file is for
    end of input at the very start of a line. The scan works a
    buffer at a time so a long line does not cost a call per byte. *)
-let input_line ic =
+let input_line_locked ic =
   let rec scan chunks total =
     if ic.curr >= ic.max then begin
       if refill ic = 0 then
@@ -14750,6 +16085,8 @@ let input_line ic =
   build total chunks;
   bytes_to_string res
 
+let input_line ic = with_chan ic (fun () -> input_line_locked ic)
+
 let input_binary_int ic =
   let a = input_byte ic in
   let b = input_byte ic in
@@ -14774,7 +16111,7 @@ let seek_fd fd target =
   let pos, errno = raw_seek fd 0 target in
   if pos <> target then sys_error (if errno = 0 then 29 else errno)
 
-let seek_in ic target =
+let seek_in_locked ic target =
   if target >= ic.base && target <= ic.base + ic.max then
     ic.curr <- target - ic.base
   else begin
@@ -14784,12 +16121,16 @@ let seek_in ic target =
     ic.max <- 0
   end
 
-let seek_out oc target =
+let seek_in ic target = with_chan ic (fun () -> seek_in_locked ic target)
+
+let seek_out_locked oc target =
   if oc.fd < 0 then sys_error 9;
   flush oc;
   seek_fd oc.fd target;
   oc.base <- target;
   oc.curr <- 0
+
+let seek_out oc target = with_chan oc (fun () -> seek_out_locked oc target)
 
 (* Length is lseek END and back, not fstat, and it does not flush:
    ten buffered bytes still answer 0. The restore goes to where the
@@ -14801,8 +16142,8 @@ let channel_length c restore =
   seek_fd c.fd restore;
   pos
 
-let in_channel_length ic = channel_length ic (ic.base + ic.max)
-let out_channel_length oc = channel_length oc oc.base
+let in_channel_length ic = with_chan ic (fun () -> channel_length ic (ic.base + ic.max))
+let out_channel_length oc = with_chan oc (fun () -> channel_length oc oc.base)
 
 (* ---------- open and close ---------- *)
 
@@ -14870,7 +16211,7 @@ let open_out_bin name = open_out_gen [ 1; 3; 4; 6 ] 0o666 name
    positions after close are stock's garbage values, kept: pos_out
    answers offset+65536 and pos_in the end of the buffered window.
    A close_out whose flush fails has not closed anything. *)
-let close_in ic =
+let close_in_locked ic =
   if ic.fd >= 0 then begin
     let fd = ic.fd in
     ic.fd <- -1;
@@ -14879,7 +16220,9 @@ let close_in ic =
     if r < 0 then sys_error (-r)
   end
 
-let close_out oc =
+let close_in ic = with_chan ic (fun () -> close_in_locked ic)
+
+let close_out_locked oc =
   if oc.fd >= 0 then begin
     flush oc;
     let fd = oc.fd in
@@ -14888,6 +16231,8 @@ let close_out oc =
     let r = raw_close fd in
     if r < 0 then sys_error (-r)
   end
+
+let close_out oc = with_chan oc (fun () -> close_out_locked oc)
 
 let close_in_noerr ic = try close_in ic with _ -> ()
 
@@ -14904,9 +16249,11 @@ let close_out_noerr oc =
 
 let set_binary_mode _c _b = ()
 
-let set_buffered oc b =
+let set_buffered_locked oc b =
   if not b then flush oc;
   oc.buffered <- b
+
+let set_buffered oc b = with_chan oc (fun () -> set_buffered_locked oc b)
 
 let is_buffered oc = oc.buffered
 
@@ -17082,10 +18429,16 @@ let gc_print_stat oc =
    deliberately does not fill. *)
 let unix_include_dirs () =
   let std = Config.standard_library in
+  (* Debian keeps unix.cmi flat in the standard library and the
+     threads .cmi files in a subdirectory, probed; other installs
+     move both. Every candidate that exists goes on the path. *)
   List.filter Sys.file_exists
     [ Filename.concat std "unix";
       Filename.concat (Filename.dirname std) "unix";
-      Filename.concat std "../ocaml/unix" ]
+      Filename.concat std "../ocaml/unix";
+      Filename.concat std "threads";
+      Filename.concat (Filename.dirname std) "threads";
+      Filename.concat std "../ocaml/threads" ]
 
 let typecheck ?source ?(libraries = true) ~includes ~unit input =
   Env.reset_cache ();
@@ -17173,6 +18526,11 @@ let referenced_vendored structures =
          and the closure brings Notty and uutf behind it, so the
          scan does not need to see the library's own references. *)
       | Some (m :: _) when List.mem_assoc m library_units -> Some m
+      (* The threads units are top-level too, and their .cmi files
+         sit in the threads subdirectory on this install, which the
+         include dirs below now know about. *)
+      | Some (("Thread" | "Mutex" | "Condition" | "Event" | "Semaphore" as m) :: _) ->
+          Some m
       | _ -> None
     in
     match m with
@@ -17347,7 +18705,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.10 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.11 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
