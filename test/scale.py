@@ -192,8 +192,93 @@ if got:
     check("many", bool(segs), "no segment functions")
     check("many", funcs["main"] < 600, f"main is {funcs['main']} lines")
 
+
+# A giant submodule, ococ's Pty.Persistent shape: one structure item
+# far past 2,000 instructions, which a chunker that only cuts between
+# a unit's own items cannot cut at all. The case carries what a
+# boundary inside a submodule could break -- initialization effects
+# in order, registers the remainder still mentions (an early ref, a
+# chain, an exception, an outer value), closures capturing across the
+# cut, a signature constraint hiding part of it, a nested submodule,
+# and include/open of structures big enough to cut inside too. The
+# compiler refuses a chunk past 2,000 lines, so building at the
+# default limit is itself the reading.
+log = ["let log = ref []", "let note i = log := i :: !log",
+       "let outer = [|10; 20; 30|]", "exception Outer of int"]
+inner = ["exception Inner of int", "let base = ref 0",
+         "let x0 = (note 0; outer.(0))"]
+for i in range(1, 500):
+    arr = "; ".join(str(j + i) for j in range(12))
+    inner.append(f"let x{i} = (note {i}; x{i-1} + Array.length [|{arr}|] "
+                 f"+ String.length \"v{i % 7}\" + !base)")
+    if i % 50 == 0:
+        inner.append(f"let () = base := !base + 1")
+        inner.append(f"let f{i} k = x{i} + k + !base + outer.(1)")
+inner.append("module Deep = struct")
+inner.append("  let d0 = x499")
+for i in range(1, 200):
+    inner.append(f"  let d{i} = (note {1000 + i}; d{i-1} + "
+                 f"Array.length [|{i}; {i+1}; {i+2}; {i+3}|])")
+inner.append("  let get () = d199 + !base")
+inner.append("end")
+inner.append("let hidden = 12345")
+inner.append("let last = Deep.d199 + x250")
+sig_items = ["exception Inner of int", "val base : int ref", "val x0 : int",
+             "val x250 : int", "val x499 : int", "val f50 : int -> int",
+             "val f450 : int -> int",
+             "module Deep : sig val d199 : int val get : unit -> int end",
+             "val last : int"]
+incl = ["let i0 = Big.x499"]
+for i in range(1, 300):
+    incl.append(f"let i{i} = (note {2000 + i}; i{i-1} + "
+                f"Array.length [|{i}; {i}; {i}|])")
+opened = ["let o0 = i299"]
+for i in range(1, 300):
+    opened.append(f"let o{i} = (note {3000 + i}; o{i-1} + "
+                  f"String.length \"abc\")")
+src = "\n".join(
+    log
+    + ["module Big : sig"] + ["  " + x for x in sig_items] + ["end = struct"]
+    + ["  " + x for x in inner] + ["end"]
+    + ["include struct"] + ["  " + x for x in incl] + ["end"]
+    + ["open struct"] + ["  " + x for x in opened] + ["end"]
+    + ["""let () =
+  let order = List.rev !log in
+  Printf.printf "effects %d %d %d %d %d\\n" (List.length order)
+    (List.hd order) (List.nth order 499) (List.nth order 700)
+    (List.nth order (List.length order - 1));
+  Printf.printf "%d %d %d %d %d %d\\n" Big.x0 Big.x250 Big.x499
+    Big.Deep.d199 Big.last i299;
+  Printf.printf "%d %d %d %d\\n" (Big.f50 1) (Big.f450 2) (Big.Deep.get ()) o299;
+  Big.base := 1000;
+  Printf.printf "mutated %d %d\\n" (Big.f50 1) (Big.Deep.get ());
+  (try raise (Big.Inner 7) with Big.Inner n -> Printf.printf "inner %d\\n" n);
+  (try raise (Outer 8) with Outer n -> Printf.printf "outer %d\\n" n);
+  Gc.full_major ();
+  Printf.printf "gc %d %d\\n" Big.last o299
+"""]) + "\n"
+got = run_case("submodule", src)
+if got:
+    sa, funcs = got
+    chunks = [n for n in funcs if n.startswith("ocaml_init_Submodule_")]
+    check("submodule", len(chunks) >= 4,
+          f"expected the chunker inside the submodule, got {chunks}")
+
+# An exception raised partway through a giant submodule: the effects
+# before it have run, the ones after have not, and the program dies
+# there, exactly as stock does. A chunk boundary must not reorder,
+# skip or repeat any of that.
+boom = ["let log = ref []", "module M = struct", "  let x0 = 0"]
+for i in range(1, 400):
+    boom.append(f"  let x{i} = (log := {i} :: !log; "
+                f"if {i} = 250 then failwith \"mid\" else x{i-1} + 1)")
+boom += ["end", 'let () = Printf.printf "unreachable %d\\n" M.x399']
+got = run_case("submodule_exn", "\n".join(boom) + "\n")
+
 if failures:
     print("\n".join(failures))
     sys.exit(1)
 print("scale: big tables, a folded snapshot, aliases, 700 chunks in "
-      "one unit and 130 units all match stock, every function under 2000")
+      "one unit, 130 units, a giant constrained submodule with "
+      "include/open structures, and an exception mid-submodule all "
+      "match stock, every function under 2000")

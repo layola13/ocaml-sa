@@ -2369,8 +2369,9 @@ let line_budget = 700
 
 (* sci warns past 2,000 and refuses past 5,000, and 2,000 is the
    rule here. The override exists for measuring a program the
-   splitter cannot yet cut -- ococ's giant submodule is one
-   structure item -- without pretending the reading is a pass. *)
+   splitter cannot yet cut without pretending the reading is a
+   pass; ococ's giant submodules were the case that earned it, and
+   the chunker walks into nested structures now. *)
 let fn_limit =
   match Sys.getenv_opt "OCAML_SA_FN_LIMIT" with
   | Some v -> int_of_string v
@@ -14842,6 +14843,72 @@ let runtime_for_exits () =
   end;
   !s
 
+(* One structure the initialization chunker is partway through: the
+   unit itself, or a submodule, include or open it descended into.
+   A chunk boundary can fall anywhere in the stack, which is the
+   whole point -- ococ's Pty.Persistent is one structure item of
+   2,861 instructions, and a chunker that only cuts between a
+   unit's own items cannot cut it at all. Nothing about the order
+   changes: the stack runs items in exactly the sequence
+   gen_structure would have, effects, exception declarations and
+   module registration included, and a frame's finish is the code
+   gen_structure runs after the nested structure (the constraint,
+   bind_module, registration, or an include's bind_signature),
+   deferred until the frame empties, in whichever chunk that is.
+
+   What makes a boundary inside a submodule cheap is Flatten mode
+   itself. Every value a finished item produced already sits in a
+   global slot, so the module tables on the stack hold slots and
+   never registers -- table_has_reg below refuses loudly if that
+   ever stops being true, rather than emitting a register name from
+   a chunk that no longer exists. The only registers that travel
+   are the environment entries the remaining items still mention
+   by identifier, and free_of_items answers that for the whole
+   stack at once: identifiers are unique across nesting, the
+   innermost remainder runs first, and a parent item reaches a
+   submodule through its slots, never through the submodule's own
+   identifiers. An include's fresh names do not exist until its
+   finish binds them, and the finish loads them from slots, so a
+   boundary inside the included structure owes them nothing. *)
+type init_frame = {
+  mutable fr_items : structure_item list;
+  fr_structure : structure;
+  fr_prefix : string option;
+  mutable fr_m : module_runtime;
+  fr_finish : func -> env -> module_runtime -> env;
+}
+
+let rec table_has_reg m =
+  let reg = function LReg _ -> true | LField _ -> false in
+  List.exists (fun (_, l) -> reg l) m.mr_values
+  || List.exists (fun (_, l) -> reg l) m.mr_exns
+  || List.exists (fun (_, sub) -> table_has_reg sub) m.mr_modules
+  || (match m.mr_functor with Some i -> reg i.fn_clos | None -> false)
+  || (match m.mr_self with Some l -> reg l | None -> false)
+
+(* A module expression the chunker can walk into: a structure, with
+   any signature constraints around it turned into a finish step.
+   Constraining a signature emits no code in Flatten mode -- hidden
+   values keep their slots and only stop being reachable by name --
+   so it is safe in whichever chunk the structure ends. Functors,
+   applications, aliases and unpacks stay single items for
+   gen_structure: a functor body is its own closure with its own
+   budget, and an application is a call. *)
+let rec structure_of_module me =
+  match me.mod_desc with
+  | Tmod_structure s -> Some (s, fun _f env m -> (env, m))
+  | Tmod_constraint (inner, mty, _, _) ->
+      Option.map
+        (fun (s, fin) ->
+          ( s,
+            fun f env m ->
+              let env, m = fin f env m in
+              ( env,
+                constrain_module f env me.mod_loc m
+                  (layout_of me.mod_loc me.mod_env mty) ) ))
+        (structure_of_module inner)
+  | _ -> None
+
 let compile ~source_name units =
   (* Main runs first in the compiler, even though it prints last.
      Top-level groups run in source order there, function closures
@@ -14924,11 +14991,111 @@ let compile ~source_name units =
         then "Stdlib." ^ unit_name
         else unit_name
       in
-      let items = ref structure.str_items in
-      let env = ref [] and m = ref empty_module in
+      let root =
+        { fr_items = structure.str_items; fr_structure = structure;
+          fr_prefix = Some unit_prefix; fr_m = empty_module;
+          fr_finish = (fun _f env _m -> env) }
+      in
+      let stack = ref (if structure.str_items = [] then [] else [ root ]) in
+      let env = ref [] in
       let carry = ref None in
       init_ops := `Reset :: !init_ops;
-      while !items <> [] do
+      (* One step of the stack: finish an emptied frame, descend
+         into a nested structure, or generate one ordinary item
+         through gen_structure exactly as before. Descending emits
+         nothing, so the caller does not count it as progress; a
+         finish can emit an include's whole signature binding, so
+         it counts, and the budget check before it means a large
+         finish starts a fresh chunk rather than overrunning the
+         one the structure ended in. *)
+      let step g =
+        let fr = List.hd !stack in
+        match fr.fr_items with
+        | [] ->
+            stack := List.tl !stack;
+            env := fr.fr_finish g !env fr.fr_m;
+            true
+        | item :: rest ->
+            fr.fr_items <- rest;
+            let descend sub_structure prefix finish =
+              stack :=
+                { fr_items = sub_structure.str_items;
+                  fr_structure = sub_structure; fr_prefix = prefix;
+                  fr_m = empty_module; fr_finish = finish }
+                :: !stack;
+              false
+            in
+            let leaf () =
+              let env', m' =
+                gen_structure ~m0:fr.fr_m g !env ~prefix:fr.fr_prefix
+                  ~mode:Flatten
+                  { fr.fr_structure with str_items = [ item ] }
+              in
+              env := env'; fr.fr_m <- m';
+              true
+            in
+            (match item.str_desc with
+             | Tstr_module mb
+               when stdlib_alias_of_module mb.mb_expr = None -> (
+                 match structure_of_module mb.mb_expr with
+                 | None -> leaf ()
+                 | Some (sub, constrain) ->
+                     let name = mb.mb_name.txt in
+                     let sub_prefix =
+                       match (fr.fr_prefix, name) with
+                       | Some p, Some n -> Some (p ^ "." ^ n)
+                       | None, _ -> None
+                       | Some _, None -> fr.fr_prefix
+                     in
+                     descend sub sub_prefix (fun g env m ->
+                         let env, sub = constrain g env m in
+                         let env, sub =
+                           bind_module g env Flatten mb.mb_loc mb.mb_id
+                             mb.mb_expr.mod_type mb.mb_expr.mod_env sub
+                         in
+                         (match mb.mb_id with
+                          | Some id ->
+                              module_idents := (id, sub) :: !module_idents
+                          | None -> ());
+                         (match name with
+                          | Some n ->
+                              fr.fr_m <-
+                                { fr.fr_m with
+                                  mr_modules = (n, sub) :: fr.fr_m.mr_modules }
+                          | None -> ());
+                         env))
+             | Tstr_include incl -> (
+                 match structure_of_module incl.incl_mod with
+                 | None -> leaf ()
+                 | Some (sub, constrain) ->
+                     descend sub fr.fr_prefix (fun g env m ->
+                         let env, src = constrain g env m in
+                         let env, included =
+                           bind_signature g env Flatten item.str_loc
+                             incl.incl_mod.mod_env src incl.incl_type
+                         in
+                         fr.fr_m <-
+                           { fr.fr_m with
+                             mr_values =
+                               included.mr_values @ fr.fr_m.mr_values;
+                             mr_exns = included.mr_exns @ fr.fr_m.mr_exns;
+                             mr_modules =
+                               included.mr_modules @ fr.fr_m.mr_modules };
+                         env))
+             | Tstr_open od -> (
+                 match structure_of_module od.open_expr with
+                 | None -> leaf ()
+                 | Some (sub, constrain) ->
+                     descend sub None (fun g env m ->
+                         let env, src = constrain g env m in
+                         let env, _ =
+                           bind_signature g env Flatten item.str_loc
+                             od.open_expr.mod_env src od.open_bound_items
+                         in
+                         env))
+             | _ -> leaf ())
+      in
+      while !stack <> [] do
         incr init_counter;
         let name =
           Printf.sprintf "ocaml_init_%s_%d" (sanitize unit_name) !init_counter
@@ -14955,19 +15122,20 @@ let compile ~source_name units =
                    (id, Reg v))
                  ids;
              g.shadow_on <- true);
-        let first = ref true in
-        while !items <> [] && (!first || g.lines <= line_budget - (match !carry with Some ids -> List.length ids | None -> 0)) do
-          first := false;
-          let item = List.hd !items in
-          items := List.tl !items;
-          let env', m' =
-            gen_structure ~m0:!m g !env ~prefix:(Some unit_prefix)
-              ~mode:Flatten { structure with str_items = [ item ] }
-          in
-          env := env'; m := m'
+        let progressed = ref false in
+        while
+          !stack <> []
+          && ((not !progressed)
+              || g.lines
+                 <= line_budget
+                    - (match !carry with
+                       | Some ids -> List.length ids
+                       | None -> 0))
+        do
+          if step g then progressed := true
         done;
         let result =
-          if !items = [] then imm_reg g 0L
+          if !stack = [] then imm_reg g 0L
           else begin
             (* Only the registers the remaining items still mention
                travel. Carrying the whole environment was quadratic
@@ -14983,7 +15151,19 @@ let compile ~source_name units =
                would fail loudly at the lookup, not silently. Values
                the remaining items reach through slots need no
                register at all, which is most of them. *)
-            let wanted = free_of_items !items in
+            (* The tables on the stack cross the boundary as they
+               are, which is only honest while they hold slots. *)
+            if List.exists (fun fr -> table_has_reg fr.fr_m) !stack then
+              unsupported Location.none
+                "initialization of %s needs a chunk boundary, but a \
+                 module table on the stack holds a register rather \
+                 than a slot (Flatten mode slots everything a \
+                 finished item produced, so this is a compiler bug \
+                 or a shape that needs slotting first)"
+                unit_name;
+            let wanted =
+              free_of_items (List.concat_map (fun fr -> fr.fr_items) !stack)
+            in
             let ids =
               List.fold_left
                 (fun a (id, _) ->
@@ -15011,7 +15191,7 @@ let compile ~source_name units =
          project unit names are unique, so first registration
          winning costs nothing there. *)
       if not (List.mem_assoc unit_name !unit_modules) then
-        unit_modules := (unit_name, !m) :: !unit_modules)
+        unit_modules := (unit_name, root.fr_m) :: !unit_modules)
     units;
   (* Run the initialization calls, in main when they fit there and
      through segment functions when they do not. A segment has an
@@ -15283,8 +15463,11 @@ let compile ~source_name units =
       if g.lines > fn_limit then
         unsupported Location.none
           "initialization chunk %s still has %d lines after splitting \
-           (sci warns past 2000 and refuses past 5000; a single \
-           structure item this large needs a finer split than the \
+           (sci warns past 2000 and refuses past 5000; the chunker \
+           cuts inside submodules, includes and opens, so a single \
+           item this large -- a recursive module group, a huge \
+           recursive binding group, a functor application whose \
+           argument is enormous -- needs a finer split than the \
            frontend has yet)"
           name g.lines;
       Printf.bprintf out "\n@%s(%s: i64, %s: i64) -> i64:\nL_ENTRY:\n" name gb
@@ -18773,7 +18956,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.12 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.13 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

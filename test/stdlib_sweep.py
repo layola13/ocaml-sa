@@ -2471,6 +2471,11 @@ CASES.update({
     "Obj.extension_constructor": 'let e = Obj.extension_constructor (Failure "x") in Obj.extension_name e ^ "/" ^ si (Obj.extension_id e)',
     # Gc: readings themselves differ between collectors, so the
     # cases check the shapes and the semantics, not the numbers.
+    # get/set round-trip the record; the minor-heap fields read 0
+    # here where stock reads its real sizes, so the cases print the
+    # fields both agree on plus what a set actually stored.
+    "Gc.get": 'let c = Gc.get () in si c.Gc.major_heap_increment ^ "/" ^ si c.Gc.space_overhead ^ "/" ^ si c.Gc.verbose ^ "/" ^ si c.Gc.max_overhead ^ "/" ^ si c.Gc.stack_limit ^ "/" ^ si c.Gc.window_size ^ "/" ^ si c.Gc.custom_major_ratio ^ "/" ^ si c.Gc.custom_minor_ratio ^ "/" ^ si c.Gc.custom_minor_max_size',
+    "Gc.set": 'let c = Gc.get () in Gc.set { c with Gc.space_overhead = 42 }; let d = (Gc.get ()).Gc.space_overhead in Gc.set c; si d ^ "/" ^ si (Gc.get ()).Gc.space_overhead',
     "Gc.stat": 'let s = Gc.stat () in sb (s.Gc.live_words > 0) ^ sb (s.Gc.heap_words >= s.Gc.live_words) ^ sb (s.Gc.major_collections > 0)',
     "Gc.quick_stat": 'let s = Gc.quick_stat () in sb (s.Gc.heap_words > 0)',
     "Gc.counters": 'let (_, _, c) = Gc.counters () in sb (c > 0.0)',
@@ -2812,8 +2817,6 @@ UNCOVERED = {
     "Sys.backend_type": "deliberate difference: Other \"ocaml-sa\" against the reference's Bytecode",
     "Sys.Immediate64.Make.repr": "a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles",
     "Obj.Closure.info": "the bytecode reference says arity 0, start_env 2 for a two-argument closure; stock native and ocaml-sa both say 2 and 3, so a case could only pass by pretending to be bytecode",
-    "Gc.get": "one non-moving heap has no control record to report honestly; Gc.stat and the OCAML_SA_GC_* variables are the real surface",
-    "Gc.set": "refuses by name, as Gc.get: a set that silently changed nothing would be worse",
     "Gc.get_minor_free": "there is no minor heap",
     "Gc.get_bucket": "there are no major buckets in a non-moving mark-sweep",
     "Gc.get_credit": "the collector is not incremental, so there is no credit",
