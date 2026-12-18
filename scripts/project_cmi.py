@@ -10,7 +10,9 @@ unit itself for the Typedtree -- in an order that is legal but far
 from necessary, since most units do not depend on the one before
 them. Measured serially it was 31.5s of CPU.
 
-Three changes, none of which changes a .cmi byte:
+Four changes. The first three don't change a .cmi byte against a
+serial compile with the same flags; the fourth deliberately does,
+and says why below.
 
 - `-stop-after typing` on implementations. Stock 4.14.1 writes the
   .cmi and stops before lambda and bytecode. Verified byte-identical
@@ -28,6 +30,31 @@ Three changes, none of which changes a .cmi byte:
   -- every downstream key is unchanged and downstream work stops
   there. That is the whole point of keying on dependency digests
   rather than timestamps.
+- `-no-keep-locs`, stock's own switch, because the digest above
+  was still lying about what an interface is. A .cmi records the
+  absolute source offset of every interface item, so a body edit
+  that changes a file's length shifts the offsets after it and
+  the .cmi bytes move even though the interface didn't. Measured
+  on ococ 0.1.24: adding one comma to a string in json.ml, which
+  has no .mli, recompiled 191 downstream .cmi files for about
+  53s of ocamlc work, while the frontend's unit cache and the
+  backend's chunk cache quite rightly hit. Stripping locations
+  out of the cache key alone wouldn't have been enough, and it's
+  worth saying why: a downstream .cmi records the stock CRC of
+  the Json .cmi it was compiled against, so leaving it stale
+  makes any unit that imports both Json and that downstream unit
+  fail with "inconsistent assumptions over interface Json" --
+  we checked, on a three-unit case, before choosing this. With
+  locations never written, the .cmi is byte-identical under a
+  body edit of any length, the CRCs stay true, and a real
+  interface change (a new value, a changed type, an added
+  constructor) still moves the digest and still reaches every
+  downstream unit. What we give up is the line number in a
+  diagnostic that points into another unit's interface -- a
+  signature mismatch names the value and both types, and no
+  longer prints where the actual declaration sits. Errors in
+  being compiled keep their exact positions, because those
+  come from its own source.
 
 What the cache does not pretend: library .cmi files (notty, uutf)
 enter the key as one combined digest, because there are six of
@@ -209,7 +236,11 @@ def main():
                 if f.endswith(".cmi"):
                     lib_digest.update(f.encode())
                     lib_digest.update(digest_file(os.path.join(d, f)).encode())
-    stamp = "%s %s %d %d %s %s" % (
+    # -no-keep-locs sits in the stamp, so a build directory from
+    # before it existed recompiles its .cmi files once instead of
+    # mixing located and unlocated interfaces, whose CRCs would
+    # disagree with each other.
+    stamp = "%s %s %d %d %s %s -no-keep-locs" % (
         ver, ocamlc_path, st.st_size if st else 0,
         int(st.st_mtime) if st else 0, " ".join(unix_inc),
         lib_digest.hexdigest())
@@ -246,7 +277,7 @@ def main():
                 and digest_file(cmi) == entry.get("cmi")):
             return f, entry["cmi"], True, 0.0, key
         base = os.path.splitext(os.path.basename(f))[0]
-        cmd = ["ocamlc", "-c"] + unix_inc + ["-I", build] + inc_flags
+        cmd = ["ocamlc", "-c", "-no-keep-locs"] + unix_inc + ["-I", build] + inc_flags
         if f.endswith(".mli"):
             cmd += ["-o", os.path.join(build, base + ".cmi")]
         else:

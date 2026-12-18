@@ -494,22 +494,109 @@ def run(cmd, **kw):
     return time.time() - t0
 
 
-def build_chunk(job):
-    chunk, sa_path, backend, extern_names, stamp = job
+def chunk_digest(sa_path, stamp):
+    # Content addressing, honestly scoped. The unit cache keeps
+    # names unit-scoped, so a chunk whose units didn't move really
+    # does come out byte-identical, and this catches it for the
+    # price of one hash of a file we just wrote.
+    return hashlib.sha256(open(sa_path, "rb").read()
+                          + stamp.encode()).hexdigest()
+
+
+def chunk_cached(sa_path, digest):
+    o_path = sa_path[:-3] + ".o"
+    stamp_path = sa_path[:-3] + ".stamp"
+    return (not os.environ.get("OCAML_SA_NO_CACHE")
+            and os.path.exists(o_path) and os.path.exists(stamp_path)
+            and open(stamp_path).read().strip() == digest)
+
+
+BATCH_LINE = re.compile(
+    r"build-asm batch files=(\d+) jobs=(\d+) cache_hits=(\d+) "
+    r"misses=(\d+) failures=(\d+) total=([0-9.]+)s")
+FILE_LINE = re.compile(r"^\[timing\] build-asm load_parse=.* total=([0-9.]+)s")
+
+
+def run_backend_batch(backend, paths, jobs, cache_dir):
+    """Every stale chunk through one backend invocation.
+
+    bear's batch mode (9449e68, in the f8a20a0 pin) forks its own
+    pool over the file list and caches each unit's .s on a digest
+    of its dependency manifest -- the source, any import closure
+    or sidecar, the link and mode flags, the fn-size thresholds,
+    the environment that steers emission, and a fingerprint of
+    the backend executable itself, so a rebuilt backend can't
+    serve its predecessor's output. Our own .o cache above still
+    catches the common rebuild before this runs at all, which
+    leaves the backend cache the cases the .o stamp can't see: a
+    chunk that returns to an earlier text after an edit is
+    reverted, a units directory that was deleted while the
+    project build directory kept its cache, and chunks two
+    builds happen to share. Paths arrive longest first and the
+    pool takes them in order, so the scheduling this script used
+    to do itself survives the move.
+
+    --timing is on so the summary can say hits and misses instead
+    of guessing, and the per-file totals sum to the backend work
+    the batch wall hides. Profile and timing lines don't reach
+    the terminal; everything else does, fn-size warnings above
+    all, because those are the backend telling the user something
+    true about their program.
+
+    Direct .o emission is U1 in this pin (25bb4f0): a parser, an
+    instruction ADT and shape classification behind SA_OBJ_STATS,
+    observation only, and only in --object mode. There's nothing
+    to switch on here yet, and this script doesn't pretend
+    otherwise; the batch pool and the cache are the parts bear
+    has shipped that a build can use, and the encoder will land
+    behind the same invocation.
+    """
+    if not paths:
+        return {"wall_s": 0.0, "work_s": 0.0, "hits": 0, "misses": 0,
+                "files": 0}
+    cmd = [backend, "build-asm", "--timing", "--jobs", str(jobs)]
+    if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
+        cmd += ["--cache-dir", cache_dir]
+    cmd += paths
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    wall = time.time() - t0
+    hits = misses = 0
+    work = 0.0
+    seen_batch = False
+    rest = []
+    for line in r.stderr.splitlines():
+        m = BATCH_LINE.search(line)
+        if m:
+            seen_batch = True
+            hits, misses = int(m.group(3)), int(m.group(4))
+            continue
+        m = FILE_LINE.match(line)
+        if m:
+            work += float(m.group(1))
+            continue
+        if line.startswith(("[timing]", "[profile]")):
+            continue
+        rest.append(line)
+    if rest:
+        sys.stderr.write("\n".join(rest) + "\n")
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout)
+        die("backend batch of %d chunks failed with %d; the "
+            "diagnostics above name the units" % (len(paths), r.returncode))
+    if not seen_batch:
+        die("the backend printed no batch summary, so it predates "
+            "bear's batch mode (9449e68). The pin is f8a20a0; point "
+            "OCAML_SCI at a backend at least that new, or at none.")
+    return {"wall_s": wall, "work_s": work, "hits": hits,
+            "misses": misses, "files": len(paths)}
+
+
+def finish_chunk(job):
+    chunk, sa_path, extern_names, digest = job
     s_path = sa_path[:-3] + ".s"
     o_path = sa_path[:-3] + ".o"
     stamp_path = sa_path[:-3] + ".stamp"
-    # Content addressing, honestly scoped. The frontend's counters
-    # are global, so editing one unit renumbers consts and closures
-    # in the units after it and those chunks really do change. What
-    # the cache does catch is the common rebuild where nothing
-    # upstream moved, and it costs one hash of a file we just wrote.
-    digest = hashlib.sha256(open(sa_path, "rb").read()
-                            + stamp.encode()).hexdigest()
-    if (os.path.exists(o_path) and os.path.exists(stamp_path)
-            and open(stamp_path).read().strip() == digest):
-        return chunk["name"], 0.0, 0.0, True
-    t_backend = run([backend, "build-asm", sa_path, "-o", s_path])
     t0 = time.time()
     text = open(s_path).read()
     finished, stubs = finish_asm(chunk, text, extern_names)
@@ -519,7 +606,7 @@ def build_chunk(job):
     chunk["asm_lines"] = finished.count("\n")
     t_as = run(["as", "-o", o_path, s_path])
     open(stamp_path, "w").write(digest + "\n")
-    return chunk["name"], t_backend, t_as, False
+    return chunk["name"], t_as, False
 
 
 def main():
@@ -528,6 +615,9 @@ def main():
     ap.add_argument("--backend", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--dir")
+    ap.add_argument("--backend-cache-dir",
+                    help="bear's batch content cache; defaults to "
+                         "<units>/.backend-cache")
     ap.add_argument("--jobs", type=int,
                     default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
     ap.add_argument("--budget-lines", type=int,
@@ -587,19 +677,32 @@ def main():
             open(path, "w").write(text)
         ch.update(sa=path, foreign=foreign, consts=cs,
                   sa_lines=text.count("\n"))
-        work.append((ch, path, a.backend, list(externs), stamp))
+        work.append((ch, path, list(externs), stamp))
     t_split = time.time() - t0
     # Longest first. Chunk order is unit order, and the biggest
     # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
-    # so the old schedule saved its longest jobs for the tail.
+    # so the old schedule saved its longest jobs for the tail. The
+    # backend's fork pool takes its file list in order, so this
+    # sort is still the schedule.
     work.sort(key=lambda w: -w[0]["sa_lines"])
+    stale, results = [], {}
+    for ch, path, extern_names, stamp in work:
+        digest = chunk_digest(path, stamp)
+        if chunk_cached(path, digest):
+            results[ch["name"]] = (0.0, True)
+        else:
+            stale.append((ch, path, extern_names, digest))
+    backend_batch = run_backend_batch(
+        a.backend, [w[1] for w in stale], jobs,
+        a.backend_cache_dir or os.path.join(directory, ".backend-cache"))
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = dict((r[0], r[1:]) for r in pool.map(build_chunk, work))
+        results.update(dict((r[0], r[1:])
+                            for r in pool.map(finish_chunk, stale)))
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     t_ld = run(["ld", "-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
     for ch in chunks:
-        tb, ta, cached = results[ch["name"]]
+        ta, cached = results[ch["name"]]
         manifest.append({
             "name": ch["name"], "unit": ch["unit"], "runtime": ch["runtime"],
             "functions": len(ch["funcs"]),
@@ -610,7 +713,11 @@ def main():
                          if re.match(r"ocaml_init_segment_\d+$", it.name)],
             "sa_lines": ch["sa_lines"], "asm_lines": ch.get("asm_lines"),
             "consts": len(ch["consts"]), "foreign": ch["foreign"],
-            "backend_s": round(tb, 3), "as_s": round(ta, 3),
+            # No per-chunk backend time any more: one batch
+            # invocation doesn't attribute its pool's wall to
+            # files, and inventing a share would be worse than
+            # saying so. The batch totals live at the top level.
+            "backend_s": None, "as_s": round(ta, 3),
             "finish_s": round(ch.get("finish_s", 0.0), 3),
             "cached": cached, "stubs_removed": ch.get("stubs_removed", []),
         })
@@ -618,6 +725,8 @@ def main():
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
            "jobs": jobs, "notes": notes, "chunks": manifest,
            "split_s": round(t_split, 3), "ld_s": round(t_ld, 3),
+           "backend_batch": {k: (round(v, 3) if isinstance(v, float) else v)
+                             for k, v in backend_batch.items()},
            "total_s": round(time.time() - t0, 3)}
     json.dump(doc, open(os.path.join(directory, "manifest.json"), "w"),
               indent=1)
@@ -628,13 +737,15 @@ def main():
         sys.stderr.write(
             "ocaml-sa: separate: %d objects (%d units), %d functions, "
             "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
-            "backend %.2fs of work, finish %.2fs, as %.2fs, ld %.2fs, "
-            "wall %.2fs on %d "
-            "jobs, %d cached\n"
+            "backend batch %.2fs wall / %.2fs of work (%d files, "
+            "%d cache hits, %d misses), finish %.2fs, as %.2fs, "
+            "ld %.2fs, wall %.2fs on %d jobs, %d chunks cached\n"
             % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
                sum(m["functions"] for m in manifest), biggest["name"],
                biggest["sa_lines"], biggest["functions"], t_split,
-               sum(m["backend_s"] for m in manifest),
+               backend_batch["wall_s"], backend_batch["work_s"],
+               backend_batch["files"], backend_batch["hits"],
+               backend_batch["misses"],
                sum(m["finish_s"] for m in manifest),
                sum(m["as_s"] for m in manifest), t_ld, doc["total_s"], jobs,
                sum(1 for m in manifest if m["cached"])))

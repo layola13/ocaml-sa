@@ -14,6 +14,7 @@ one spelled inside string data.
 """
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -74,7 +75,8 @@ def main():
     for f in ("base.mli", "base.ml", "mid.ml", "main.ml"):
         base = os.path.splitext(f)[0]
         target = base + (".cmi" if f.endswith(".mli") else ".cmo")
-        rr = run(["ocamlc", "-c", "-I", ref, "-o", os.path.join(ref, target),
+        rr = run(["ocamlc", "-c", "-no-keep-locs", "-I", ref,
+                  "-o", os.path.join(ref, target),
                   "./" + f], cwd=proj)
         ok = ok and rr.returncode == 0
     build = os.path.join(proj, "_ocaml_sa_build")
@@ -82,7 +84,7 @@ def main():
         open(os.path.join(ref, n + ".cmi"), "rb").read()
         == open(os.path.join(build, n + ".cmi"), "rb").read()
         for n in ("base", "mid", "main"))
-    check("cmi byte-identical to serial ocamlc -c", same)
+    check("cmi byte-identical to serial ocamlc -no-keep-locs -c", same)
 
     # Warm: nothing moved, so nothing should run.
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
@@ -122,17 +124,124 @@ def main():
     check("restore output (cache not poisoned)",
           run([out]).stdout == "42 43,44\n", run([out]).stdout)
 
+    # Locations in an .mli, shifted by a comment at the top. The
+    # interface didn't move, so only the .mli itself recompiles.
+    write(os.path.join(proj, "base.mli"),
+          "(* a long comment\n   over several lines *)\n\n"
+          "val x : int\nval f : int -> int\n")
+    # Through compile.sh, not project_cmi.py directly: the driver
+    # passes the unix include flags, they're part of the cache
+    # stamp, and a bare call recompiles everything for that reason
+    # alone -- which is how the interface test below used to pass
+    # without proving anything.
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out], env)
+    n = int(re.search(r"cmi: [^\n]*?(\d+) compiled", r.stderr).group(1))
+    check("mli comment shifts no downstream cmi",
+          r.returncode == 0 and n == 1, r.stderr[:200])
+
     # An interface change must reach downstream .cmi files.
     write(os.path.join(proj, "base.mli"),
           "val x : int\nval f : int -> int\nval z : int\n")
     write(os.path.join(proj, "base.ml"),
           "let x = 40\nlet f n = n + x\nlet z = 0\n")
-    r = run(["python3", os.path.join(HERE, "scripts", "project_cmi.py"),
-             proj, "--build", build, "--mls-out",
-             os.path.join(WORK, "mls"), "--stats"])
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out], env)
     # base.mli, base.ml and mid.ml at least; main depends on Mid.
-    n = int(r.stderr.split(" compiled")[0].rsplit(" ", 1)[-1])
-    check("interface change reaches downstream", n >= 3, r.stderr.strip())
+    n = int(re.search(r"cmi: [^\n]*?(\d+) compiled", r.stderr).group(1))
+    check("interface change reaches downstream",
+          r.returncode == 0 and n >= 3, r.stderr[:200])
+
+    # A unit with no .mli, which is json.ml's shape. Main imports
+    # both A and B on purpose: that's the program a stale B .cmi
+    # would break.
+    def cmi_compiled(stderr):
+        m = re.search(r"cmi: [^\n]*?(\d+) compiled", stderr)
+        return int(m.group(1)) if m else -1
+
+    def batch(stderr):
+        m = re.search(r"backend batch [^\n]*?\((\d+) files, "
+                      r"(\d+) cache hits, (\d+) misses\)", stderr)
+        return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1)
+
+    proj2 = os.path.join(WORK, "locs")
+    os.makedirs(proj2)
+    write(os.path.join(proj2, "b.ml"), "let y = A.f 10\nlet z = A.g 2\n")
+    write(os.path.join(proj2, "main.ml"),
+          'let () = Printf.printf "%d %d %d\\n" B.y B.z (A.f 100)\n')
+    out2 = os.path.join(WORK, "locs_prog")
+
+    def build2():
+        return run([os.path.join(HERE, "compile.sh"), "--separate",
+                    "--project", proj2, "-o", out2], env)
+
+    def a_src(body, extra=""):
+        write(os.path.join(proj2, "a.ml"),
+              "let f x = x + %s\nlet g x = x * 3\n%s" % (body, extra))
+
+    a_src("1")
+    r = build2()
+    check("locs cold build", r.returncode == 0, r.stderr[-300:])
+    check("locs cold output", run([out2]).stdout == "11 6 101\n")
+    files, hits, misses = batch(r.stderr)
+    check("backend batch ran cold", files > 0 and misses == files,
+          r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "")
+
+    a_src("2")                      # same length: the old cache coped
+    r = build2()
+    check("equal-length body edit recompiles one cmi",
+          r.returncode == 0 and cmi_compiled(r.stderr) == 1, r.stderr[:200])
+    check("equal-length output", run([out2]).stdout == "12 6 102\n")
+
+    a_src("20000")                  # longer: offsets after f all shift
+    r = build2()
+    check("length-changing body edit recompiles one cmi",
+          r.returncode == 0 and cmi_compiled(r.stderr) == 1, r.stderr[:200])
+    check("length-changing output (no stale downstream, no CRC clash)",
+          run([out2]).stdout == "20010 6 20100\n", run([out2]).stdout)
+
+    # Reverting returns A's chunk to a text the backend has already
+    # emitted, while its .o stamp describes the edited version.
+    # Only bear's content cache can see that.
+    a_src("2")
+    r = build2()
+    files, hits, misses = batch(r.stderr)
+    check("reverted chunk hits the backend cache",
+          r.returncode == 0 and hits >= 1,
+          "files=%d hits=%d misses=%d" % (files, hits, misses))
+    check("reverted output", run([out2]).stdout == "12 6 102\n")
+
+    # Deleting the units directory throws away every .o and stamp,
+    # and the project build directory still has the backend cache.
+    shutil.rmtree(out2 + ".units")
+    r = build2()
+    files, hits, misses = batch(r.stderr)
+    check("deleted units, backend cache serves every chunk",
+          r.returncode == 0 and files > 0 and misses == 0,
+          "files=%d hits=%d misses=%d" % (files, hits, misses))
+    check("rebuilt output", run([out2]).stdout == "12 6 102\n")
+
+    # A real interface change: a new exported value. B and Main
+    # both import A, so all three .cmi files have to move.
+    a_src("2", "let h x = x - 1\n")
+    r = build2()
+    check("new exported value reaches downstream cmi",
+          r.returncode == 0 and cmi_compiled(r.stderr) >= 3, r.stderr[:200])
+    check("new value output", run([out2]).stdout == "12 6 102\n")
+
+    # And a breaking one has to fail loudly rather than link the
+    # program the cache remembers.
+    write(os.path.join(proj2, "a.ml"),
+          "let f x = string_of_int x\nlet g x = x * 3\nlet h x = x - 1\n")
+    r = build2()
+    check("breaking interface change is refused, not cached over",
+          r.returncode != 0 and "string" in (r.stderr + r.stdout),
+          (r.stderr + r.stdout)[-200:])
+    a_src("2", "let h x = x - 1\n")
+    r = build2()
+    check("recovery after a refused build",
+          r.returncode == 0 and run([out2]).stdout == "12 6 102\n",
+          r.stderr[-200:])
 
     # The splitter's label guard, both directions.
     spec = importlib.util.spec_from_file_location(

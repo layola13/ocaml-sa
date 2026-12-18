@@ -160,10 +160,10 @@ def main():
                 print("  ours: ", g)
 
     if only in ("", "real"):
-        # Bear's real exits, no shim, at the cab27bb pin: signals,
+        # Bear's real exits, no shim, at the f8a20a0 pin: signals,
         # the kernel mask, ioctl and the pty master.
         sci = os.path.join(ROOT := os.path.dirname(os.path.dirname(HERE)),
-                           "../ocaml-sci-cab/_build/default/bin/main.exe")
+                           "../ocaml-sci-f8a/_build/default/bin/main.exe")
         if os.path.exists(sci):
             src = os.path.join(HERE, "real.ml")
             stock(src, f"{WORK}/real.stock")

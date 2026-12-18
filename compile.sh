@@ -19,7 +19,29 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-cab/_build/default/bin/main.exe}"
+# The backend pin is bear-ocaml-asm f8a20a0, the head bear and we
+# settled on for the cold re-measure (relay 64726): cab27bb plus
+# the compile-performance chain -- timing, the hash name sets,
+# batch build-asm with its content cache (9449e68), leaf inlining
+# and constant propagation, the template data, direct .o U1
+# (25bb4f0, observation only) and the join counters. Batch mode
+# is load-bearing below, so an older backend fails loudly in the
+# splitter rather than quietly taking a slower path.
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-f8a/_build/default/bin/main.exe}"
+# Constant propagation stays off until bear fixes what it exposes.
+# The strength reduction for a signed remainder by a power of two
+# (6f6596c) is wrong -- srem 3, 2 comes out as shl 63 / sar 63 and
+# answers -1, srem 7, 8 answers -1 too -- and constprop is what
+# turns our register divisors into the immediates that reach it,
+# which is how `x mod 2 = 1` became always false in three corpus
+# cases the first time this pin ran the gate. Our own SA never
+# spells an immediate power-of-two srem (the runtime's are all
+# by 10, and sdiv by a power of two measured correct), so turning
+# constprop off is enough, and the cache key carries the variable
+# so no stale .s survives the switch. The minimal SA case went to
+# bear on the relay; delete this when the fix lands and the corpus
+# says so.
+export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -50,7 +72,10 @@ prepare_libraries() {
     mkdir -p "$LIB_CMI"
     local stamp="$LIB_CMI/.stamp"
     local need=0
-    [ -f "$stamp" ] || need=1
+    # The stamp carries the flags, not just its mtime, so adding
+    # -no-keep-locs rebuilds a warm cache once instead of mixing
+    # located library interfaces with unlocated project ones.
+    [ "$(cat "$stamp" 2>/dev/null)" = "-no-keep-locs" ] || need=1
     if [ "$need" = 0 ]; then
       local f
       for f in "$HERE"/libraries/*/*.mli; do
@@ -63,21 +88,27 @@ prepare_libraries() {
       local m
       for m in uutf/uutf notty/notty_uucp_data notty/notty_uucp \
                notty/notty_grapheme_cluster notty/notty notty/notty_unix; do
-        ocamlc -c "${unix_inc[@]}" -I "$LIB_CMI" \
+        ocamlc -c -no-keep-locs "${unix_inc[@]}" -I "$LIB_CMI" \
           -o "$LIB_CMI/$(basename "$m").cmi" "$HERE/libraries/$m.mli"
       done
-      touch "$stamp"
+      echo "-no-keep-locs" > "$stamp"
     fi
     LIB_INC=(-I "$LIB_CMI")
     export OCAML_SA_LIBRARY_CMI="$LIB_CMI"
   fi
 }
 
+BACKEND_CACHE_ARGS=()
 if [ "${1:-}" = "--project" ]; then
   DIR="$(cd "$2" && pwd)"; shift 2
   OUT="$DIR/main"
   if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
   BUILD="$DIR/_ocaml_sa_build"; mkdir -p "$BUILD"
+  # bear's batch content cache lives with the project's other
+  # caches, so deleting the units directory beside the binary
+  # doesn't throw it away. scripts/split_units.py says what it
+  # catches that the .o stamp can't.
+  BACKEND_CACHE_ARGS=(--backend-cache-dir "$BUILD/.backend-cache")
   cd "$DIR"
   shopt -s nullglob
   FILES=(./*.ml ./*.mli)
@@ -128,9 +159,20 @@ else
   "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
 fi
 if [ -n "$SEPARATE" ]; then
-  python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT"
+  python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT" \
+    "${BACKEND_CACHE_ARGS[@]}"
 else
-  "$SA" build-asm "$OUT.sa" -o "$OUT.s"
+  if [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
+    "$SA" build-asm "$OUT.sa" -o "$OUT.s"
+  else
+    # One file, still through bear's batch cache: the key digests
+    # the .sa and its dependency manifest plus the backend's own
+    # fingerprint, so recompiling an unchanged program (the gate
+    # does this constantly) copies the .s instead of re-emitting
+    # it. Batch mode names the output after the input, which is
+    # $OUT.s by construction, and refuses -o for that reason.
+    "$SA" build-asm --jobs 1 --cache-dir "$HERE/_build/backend-cache" "$OUT.sa"
+  fi
   as -o "$OUT.o" "$OUT.s"
   ld -o "$OUT" "$OUT.o"
 fi
