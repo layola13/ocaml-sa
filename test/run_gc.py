@@ -95,6 +95,36 @@ for n in OLD:
         fails.append(f"old {n} collecting every allocation: exit {got.returncode}, {got.stderr.decode()[-200:]}")
 readings.append(f"{old_ok} old corpus cases collecting on every allocation")
 
+# The fd debt, ours only: stock's bytecode keeps the channels (or
+# their buffers) reachable long enough that the count is not a
+# differential fact, but for us an unclosed input channel must give
+# its fd back once the collector finds it dead.
+fd_src = os.path.join(WORK, "fd_finalise.ml")
+open(fd_src, "w").write("""
+let () =
+  let path = Filename.temp_file "ocaml_sa_fin" ".txt" in
+  let oc = open_out path in output_string oc "data"; close_out oc;
+  let open_many () =
+    for _ = 1 to 60 do
+      let ic = open_in path in ignore (input_line ic)
+    done
+  in
+  open_many ();
+  Gc.full_major ();
+  Printf.printf "%d\\n" (Array.length (Sys.readdir "/proc/self/fd"));
+  Sys.remove path
+""")
+build = run([os.path.join(HERE, "compile.sh"), fd_src, "-o", os.path.join(WORK, "fd_finalise")])
+if build.returncode != 0:
+    fails.append(f"fd build: {build.stderr.decode()[-300:]}")
+else:
+    got = run([os.path.join(WORK, "fd_finalise")])
+    n = int(got.stdout.decode().strip() or 999)
+    if got.returncode == 0 and n < 20:
+        readings.append(f"unclosed channels finalised ({n} fds after 60 opens)")
+    else:
+        fails.append(f"fd finalise: exit {got.returncode}, {n} fds")
+
 if fails:
     print("gc stress FAILED:")
     for f in fails: print(" ", f)

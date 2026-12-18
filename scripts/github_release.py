@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Create a GitHub tag + release through the fine-grained token API.
+
+The token lives in secure storage and only reaches api.github.com as
+a surrogate (same mechanism as api_push.py), so this script carries
+no credential. It creates the release with an explicit target commit,
+which is also what creates the tag, and it refuses to move an
+existing tag: if the tag already points somewhere else, the script
+says so and stops. An API error is printed verbatim, never downgraded
+to a silent local tag.
+
+Usage: github_release.py owner/repo v0.1.1 <commit-sha> <notes-file>
+"""
+import json
+import sys
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+from dynamic_credentials import add_surrogate_to_request
+
+HOST = "api.github.com"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise RuntimeError("redirect refused, verify the endpoint")
+
+
+def api(method, path, body=None):
+    r = urllib.request.Request(f"https://{HOST}{path}", method=method)
+    r.add_header("Accept", "application/vnd.github+json")
+    r.add_header("X-GitHub-Api-Version", "2022-11-28")
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode()
+        r.add_header("Content-Type", "application/json")
+    add_surrogate_to_request(r, "custom.github-fine-grained", allowed_hosts=[HOST])
+    opener = urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(r, data=data, timeout=60) as resp:
+            raw = resp.read()
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        return e.code, {"error_body": raw}
+
+
+def main():
+    repo, tag, sha, notes_path = sys.argv[1:5]
+    notes = open(notes_path, encoding="utf-8").read()
+    # The target commit has to exist on the remote first.
+    status, data = api("GET", f"/repos/{repo}/commits/{sha}")
+    if status != 200:
+        raise SystemExit(f"target commit check: GET commits/{sha} -> {status}: {data}")
+    status, data = api("GET", f"/repos/{repo}/git/ref/tags/{tag}")
+    if status == 200:
+        existing = data.get("object", {}).get("sha")
+        if existing != sha:
+            raise SystemExit(f"tag {tag} already points at {existing}, not {sha}; refusing to move it")
+        print(f"tag {tag} already at {sha}")
+    status, data = api("POST", f"/repos/{repo}/releases", {
+        "tag_name": tag,
+        "target_commitish": sha,
+        "name": f"ocaml-sa {tag}",
+        "body": notes,
+        "draft": False,
+        "prerelease": False,
+    })
+    if status not in (200, 201):
+        raise SystemExit(f"release creation failed: POST releases -> {status}: {json.dumps(data, ensure_ascii=False)}")
+    print(f"release {tag} -> {data.get('html_url')} (id {data.get('id')}, target {sha})")
+
+
+if __name__ == "__main__":
+    main()

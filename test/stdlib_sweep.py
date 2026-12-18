@@ -21,7 +21,8 @@ WORK = os.path.join(HERE, "test", "_work", "sweep")
 MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
            "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
            "Hashtbl", "Random", "Digest", "Sys", "Filename",
-           "In_channel", "Out_channel", "Printf", "Format", "Arg"]
+           "In_channel", "Out_channel", "Printf", "Format", "Arg",
+           "Marshal", "Weak", "Obj", "Gc"]
 # Surfaces the top-level scan cannot see because they live inside a
 # signature in the .mli: Map and Set keep everything in module type
 # S, Hashtbl's two functors return S and SeededS beside its
@@ -38,6 +39,11 @@ SIGNATURES = [
     ("Hashtbl", r"module type S\s*=\s*sig\b", "Hashtbl.Make"),
     ("Hashtbl", r"module type SeededS\s*=\s*sig\b", "Hashtbl.MakeSeeded"),
     ("Random", r"module State\s*:\s*sig\b", "Random.State"),
+    ("Weak", r"module type S\s*=\s*sig\b", "Weak.Make"),
+    ("Ephemeron", r"module type S\s*=\s*sig\b", "Ephemeron.K1.Make"),
+    ("Ephemeron", r"module type SeededS\s*=\s*sig\b", "Ephemeron.K1.MakeSeeded"),
+    ("Obj", r"module Ephemeron:\s*sig\b", "Obj.Ephemeron"),
+    ("Obj", r"module Closure : sig\b", "Obj.Closure"),
 ]
 
 # name -> OCaml expression evaluating to a string. Helpers si/sb/sl/ss
@@ -2391,6 +2397,224 @@ CASES.update({
     "Arg.write_arg": 'sreset (); Arg.write_arg "sandbox/args" [|"x"; "y z"|]; sesc (sread "sandbox/args")',
     "Arg.write_arg0": 'sreset (); Arg.write_arg0 "sandbox/args" [|"x"; "y z"|]; sesc (sread "sandbox/args")',
 })
+# Marshal, Weak, Ephemeron, Obj and Gc. The marshal cases print the
+# bytes where a wrong code would still round-trip, and the collector
+# cases make their dead values in HEADER helpers so the collection
+# is what is being tested, not how long a frame keeps temporaries.
+# Cross-process interop is test/marshal_interop.py; the pressure
+# versions are in test/gc/.
+CASES.update({
+    "Marshal.to_string": 'shex (Marshal.to_string [1;2;3] []) ^ "|" ^ shex (Marshal.to_string ("hi", 1.5, 42L) []) ^ "|" ^ shex (Marshal.to_string max_int [])',
+    "Marshal.to_bytes": 'shex (Bytes.to_string (Marshal.to_bytes (Some [|1.5;2.5|]) []))',
+    "Marshal.from_string": 'let x = [1;2] in let (a, b) : int list * int list = Marshal.from_string (Marshal.to_string (x, x) []) 0 in sb (a == b) ^ sl a ^ si (Marshal.from_string ("XX" ^ Marshal.to_string 42 []) 2 : int)',
+    "Marshal.from_bytes": 'let v : string * int list = Marshal.from_bytes (Marshal.to_bytes ("s", [3;4]) []) 0 in fst v ^ sl (snd v)',
+    "Marshal.to_buffer": 'let buf = Bytes.create 64 in let n = Marshal.to_buffer buf 5 59 [1;2] [] in si n ^ "/" ^ sl (Marshal.from_bytes buf 5 : int list) ^ "/" ^ scaught (fun () -> si (Marshal.to_buffer (Bytes.create 5) 0 5 [1;2;3] []))',
+    "Marshal.to_channel": 'sreset (); let oc = open_out_bin "sandbox/m" in Marshal.to_channel oc [1;2] []; Marshal.to_channel oc "hi" [Marshal.No_sharing]; close_out oc; shex (sread "sandbox/m")',
+    "Marshal.from_channel": 'sreset (); let oc = open_out_bin "sandbox/m" in Marshal.to_channel oc [1;2] []; Marshal.to_channel oc "hi" []; close_out oc; let ic = open_in_bin "sandbox/m" in let a : int list = Marshal.from_channel ic in let b : string = Marshal.from_channel ic in let e = scaught (fun () -> si (Marshal.from_channel ic : int)) in sl a ^ b ^ "/" ^ e ^ "/" ^ si (pos_in ic)',
+    "Marshal.header_size": 'si Marshal.header_size',
+    "Marshal.data_size": 'si (Marshal.data_size (Marshal.to_bytes [1;2;3] []) 0) ^ "/" ^ scaught (fun () -> si (Marshal.data_size (Bytes.make 30 \'x\') 0))',
+    "Marshal.total_size": 'si (Marshal.total_size (Marshal.to_bytes "hello" []) 0)',
+    "Stdlib.output_value": 'sreset (); let oc = open_out_bin "sandbox/m" in output_value oc [1;2]; close_out oc; sb (sread "sandbox/m" = Marshal.to_string [1;2] [])',
+    "Stdlib.input_value": 'sreset (); let oc = open_out_bin "sandbox/m" in output_value oc ("x", 42); close_out oc; let ic = open_in_bin "sandbox/m" in let (s, n) : string * int = input_value ic in s ^ si n',
+    # Weak arrays
+    "Weak.create": 'si (Weak.length (Weak.create 5)) ^ "/" ^ si (Weak.length (Weak.create 0)) ^ "/" ^ scaught (fun () -> si (Weak.length (Weak.create (-1))))',
+    "Weak.length": 'si (Weak.length (Weak.create 7))',
+    "Weak.set": 'let w = Weak.create 2 in let v = String.make 3 \'v\' in Weak.set w 0 (Some v); let a = Weak.check w 0 in Weak.set w 0 None; sb a ^ sb (Weak.check w 0) ^ v ^ scaught (fun () -> Weak.set w 2 None; "")',
+    "Weak.get": 'let w = sweep_weak_dead () in let a = (match Weak.get w 0 with Some s -> s | None -> "none") in Gc.full_major (); a ^ "/" ^ (match Weak.get w 0 with Some _ -> "some" | None -> "none")',
+    "Weak.get_copy": 'let w = Weak.create 2 in let v = ref 9 in Weak.set w 0 (Some v); (match Weak.get_copy w 0 with Some r -> si !r ^ sb (r == v) | None -> "none") ^ "/" ^ (match Weak.get_copy w 1 with Some _ -> "some" | None -> "none")',
+    "Weak.check": 'let w = sweep_weak_dead () in let a = Weak.check w 0 in Gc.full_major (); sb a ^ sb (Weak.check w 0) ^ sb (Weak.check w 2)',
+    "Weak.fill": 'let w = Weak.create 4 in let v = String.make 2 \'v\' in Weak.fill w 1 2 (Some v); sbools [Weak.check w 0; Weak.check w 1; Weak.check w 2; Weak.check w 3] ^ v',
+    "Weak.blit": 'let a = Weak.create 4 and b = Weak.create 4 in let v = String.make 2 \'v\' in Weak.set a 1 (Some v); Weak.blit a 0 b 0 4; Weak.blit b 1 b 2 2; sbools [Weak.check b 0; Weak.check b 1; Weak.check b 2; Weak.check b 3] ^ v',
+    # Weak.Make
+    "Weak.Make.create": 'si (SweepWeakSet.count (SweepWeakSet.create 16))',
+    "Weak.Make.clear": 'let (t, ks) = sweep_ws () in SweepWeakSet.clear t; si (SweepWeakSet.count t) ^ si (List.length ks)',
+    "Weak.Make.merge": 'let t = SweepWeakSet.create 16 in let a = SweepWeakSet.merge t (String.make 3 \'a\') in let b = SweepWeakSet.merge t (String.make 3 \'a\') in a ^ sb (a == b) ^ si (SweepWeakSet.count t)',
+    "Weak.Make.add": 'let (t, ks) = sweep_ws () in si (SweepWeakSet.count t) ^ si (List.length ks)',
+    "Weak.Make.remove": 'let (t, ks) = sweep_ws () in SweepWeakSet.remove t "apple"; SweepWeakSet.remove t "pear"; si (SweepWeakSet.count t) ^ sb (SweepWeakSet.mem t "apple") ^ si (List.length ks)',
+    "Weak.Make.find": 'let (t, ks) = sweep_ws () in SweepWeakSet.find t "banana" ^ si (List.length ks) ^ scaught (fun () -> SweepWeakSet.find t "pear")',
+    "Weak.Make.find_opt": 'let (t, ks) = sweep_ws () in (match SweepWeakSet.find_opt t "date" with Some s -> s | None -> "none") ^ "/" ^ (match SweepWeakSet.find_opt t "pear" with Some _ -> "some" | None -> "none") ^ si (List.length ks)',
+    "Weak.Make.find_all": 'let (t, ks) = sweep_ws () in si (List.length (SweepWeakSet.find_all t "apple")) ^ si (List.length ks)',
+    "Weak.Make.mem": 'let (t, ks) = sweep_ws () in sweep_ws_dead t; let a = SweepWeakSet.mem t "xxx" in Gc.full_major (); sb a ^ sb (SweepWeakSet.mem t "xxx") ^ sb (SweepWeakSet.mem t "apple") ^ si (List.length ks)',
+    "Weak.Make.iter": 'let (t, ks) = sweep_ws () in let r = ref [] in SweepWeakSet.iter (fun s -> r := s :: !r) t; String.concat "," (List.sort compare !r) ^ si (List.length ks)',
+    "Weak.Make.fold": 'let (t, ks) = sweep_ws () in si (SweepWeakSet.fold (fun s a -> a + String.length s) t 0) ^ si (List.length ks)',
+    "Weak.Make.count": 'let (t, ks) = sweep_ws () in sweep_ws_dead t; Gc.full_major (); si (SweepWeakSet.count t) ^ si (List.length ks)',
+    "Weak.Make.stats": 'let (t, ks) = sweep_ws () in let (len, entries, _, _, _, _) = SweepWeakSet.stats t in si len ^ "/" ^ si entries ^ "/" ^ si (List.length ks)',
+    # Obj
+    "Obj.repr": 'si (Obj.tag (Obj.repr [1])) ^ si (Obj.tag (Obj.repr "s"))',
+    "Obj.obj": 'si ((Obj.obj (Obj.field (Obj.repr (7, 8)) 1)) : int)',
+    "Obj.magic": 'si ((Obj.magic 41 : int) + 1)',
+    "Obj.is_int": 'sbools [Obj.is_int (Obj.repr 5); Obj.is_int (Obj.repr [1]); Obj.is_int (Obj.repr "s")]',
+    "Obj.tag": 'sl [Obj.tag (Obj.repr (1,2)); Obj.tag (Obj.repr "s"); Obj.tag (Obj.repr 1.5); Obj.tag (Obj.repr [|1.5|]); Obj.tag (Obj.repr 42L); Obj.tag (Obj.repr 5)]',
+    "Obj.size": 'sl [Obj.size (Obj.repr (1,2,3)); Obj.size (Obj.repr [|1;2|]); Obj.size (Obj.repr "hello")]',
+    "Obj.reachable_words": 'let x = [1;2] in sl [Obj.reachable_words (Obj.repr [1;2;3]); Obj.reachable_words (Obj.repr (x, x)); Obj.reachable_words (Obj.repr 5); Obj.reachable_words (Obj.repr "hello")]',
+    "Obj.field": 'si ((Obj.obj (Obj.field (Obj.repr ("a", 9)) 1)) : int)',
+    "Obj.set_field": 'let a = [|1;2;3|] in Obj.set_field (Obj.repr a) 1 (Obj.repr 99); sa a',
+    "Obj.set_tag": 'let b = Obj.new_block 0 2 in Obj.set_tag b 5; si (Obj.tag b)',
+    "Obj.raw_field": 'Nativeint.to_string (Obj.raw_field (Obj.repr 1.5) 0)',
+    "Obj.set_raw_field": 'let b = Obj.new_block 253 1 in Obj.set_raw_field b 0 (Obj.raw_field (Obj.repr 2.5) 0); string_of_float ((Obj.obj b) : float)',
+    "Obj.new_block": 'let b = Obj.new_block 3 2 in Obj.set_field b 0 (Obj.repr 7); si (Obj.tag b) ^ "/" ^ si (Obj.size b) ^ "/" ^ si ((Obj.obj (Obj.field b 0)) : int) ^ "/" ^ si ((Obj.obj (Obj.field b 1)) : int)',
+    "Obj.dup": 'let a = (1, "s") in let b = Obj.dup (Obj.repr a) in sb (b == Obj.repr a) ^ si (Obj.size b) ^ ((Obj.obj (Obj.field b 1)) : string) ^ sb (Obj.dup (Obj.repr [||]) == Obj.repr [||])',
+    "Obj.truncate": 'let a = [|1;2;3;4|] in Obj.truncate (Obj.repr a) 2; si (Array.length a) ^ sa a',
+    "Obj.add_offset": 'let a = [|10;20;30|] in si ((Obj.obj (Obj.field (Obj.add_offset (Obj.repr a) 8l) 0)) : int)',
+    "Obj.with_tag": 'let a = (1, 2) in let b = Obj.with_tag 5 (Obj.repr a) in si (Obj.tag b) ^ si (Obj.tag (Obj.repr a)) ^ sb (b == Obj.repr a)',
+    "Obj.extension_constructor": 'let e = Obj.extension_constructor (Failure "x") in Obj.extension_name e ^ "/" ^ si (Obj.extension_id e)',
+    # Gc: readings themselves differ between collectors, so the
+    # cases check the shapes and the semantics, not the numbers.
+    "Gc.stat": 'let s = Gc.stat () in sb (s.Gc.live_words > 0) ^ sb (s.Gc.heap_words >= s.Gc.live_words) ^ sb (s.Gc.major_collections > 0)',
+    "Gc.quick_stat": 'let s = Gc.quick_stat () in sb (s.Gc.heap_words > 0)',
+    "Gc.counters": 'let (_, _, c) = Gc.counters () in sb (c > 0.0)',
+    "Gc.minor_words": 'sb (Gc.minor_words () >= 0.0)',
+    "Gc.allocated_bytes": 'sb (Gc.allocated_bytes () > 0.0)',
+    "Gc.minor": 'Gc.minor (); "ok"',
+    "Gc.major": 'Gc.major (); "ok"',
+    "Gc.full_major": 'let w = sweep_weak_dead () in Gc.full_major (); sb (Weak.check w 0)',
+    "Gc.major_slice": 'ignore (Gc.major_slice 100); "ok"',
+    "Gc.compact": 'let w = sweep_weak_dead () in Gc.compact (); sb (Weak.check w 0)',
+    "Gc.print_stat": 'sreset (); let oc = open_out "sandbox/gc" in Gc.print_stat oc; close_out oc; let s = sread "sandbox/gc" in sb (String.length s > 100) ^ String.sub s 0 18',
+    "Gc.finalise": 'let c = ref 0 in sweep_fin c; Gc.full_major (); si !c ^ "/" ^ scaught (fun () -> Gc.finalise (fun _ -> ()) 42; "")',
+    "Gc.finalise_last": 'let c = ref 0 in sweep_fin_last c; Gc.full_major (); si !c',
+    "Gc.finalise_release": 'Gc.finalise_release (); "ok"',
+    "Gc.create_alarm": 'let c = ref 0 in let al = Gc.create_alarm (fun () -> incr c) in Gc.full_major (); let a = !c > 0 in Gc.delete_alarm al; sb a',
+    "Gc.delete_alarm": 'let c = ref 0 in let al = Gc.create_alarm (fun () -> incr c) in Gc.full_major (); Gc.delete_alarm al; let at = !c in Gc.full_major (); sb (!c = at)',
+})
+for _name in ("first_non_constant_constructor_tag", "last_non_constant_constructor_tag",
+              "lazy_tag", "closure_tag", "object_tag", "infix_tag", "forward_tag",
+              "no_scan_tag", "abstract_tag", "string_tag", "double_tag",
+              "double_array_tag", "custom_tag", "final_tag", "int_tag",
+              "out_of_heap_tag", "unaligned_tag"):
+    CASES[f"Obj.{_name}"] = f"si Obj.{_name}"
+CASES
+# Obj.Ephemeron, the low-level block the vendored Weak and
+# Ephemeron both sit on.
+CASES.update({
+    "Obj.Ephemeron.create": 'si (Obj.Ephemeron.length (Obj.Ephemeron.create 3)) ^ scaught (fun () -> si (Obj.Ephemeron.length (Obj.Ephemeron.create (-1))))',
+    "Obj.Ephemeron.length": 'si (Obj.Ephemeron.length (Obj.Ephemeron.create 5))',
+    "Obj.Ephemeron.max_ephe_length": 'sb (Obj.Ephemeron.max_ephe_length > 1000000)',
+    "Obj.Ephemeron.set_key": 'let e = Obj.Ephemeron.create 2 in let k = String.make 2 \'k\' in Obj.Ephemeron.set_key e 0 (Obj.repr k); sb (Obj.Ephemeron.check_key e 0) ^ k',
+    "Obj.Ephemeron.unset_key": 'let e = Obj.Ephemeron.create 1 in let k = String.make 2 \'k\' in Obj.Ephemeron.set_key e 0 (Obj.repr k); Obj.Ephemeron.unset_key e 0; sb (Obj.Ephemeron.check_key e 0) ^ k',
+    "Obj.Ephemeron.get_key": 'let e = Obj.Ephemeron.create 1 in let k = String.make 2 \'k\' in Obj.Ephemeron.set_key e 0 (Obj.repr k); (match Obj.Ephemeron.get_key e 0 with Some d -> ((Obj.obj d) : string) | None -> "none")',
+    "Obj.Ephemeron.get_key_copy": 'let e = Obj.Ephemeron.create 1 in let k = ref 4 in Obj.Ephemeron.set_key e 0 (Obj.repr k); (match Obj.Ephemeron.get_key_copy e 0 with Some d -> si !((Obj.obj d) : int ref) ^ sb (((Obj.obj d) : int ref) == k) | None -> "none")',
+    "Obj.Ephemeron.check_key": 'let e = Obj.Ephemeron.create 2 in sbools [Obj.Ephemeron.check_key e 0; Obj.Ephemeron.check_key e 1]',
+    "Obj.Ephemeron.blit_key": 'let a = Obj.Ephemeron.create 2 and b = Obj.Ephemeron.create 2 in let k = String.make 2 \'k\' in Obj.Ephemeron.set_key a 1 (Obj.repr k); Obj.Ephemeron.blit_key a 0 b 0 2; sbools [Obj.Ephemeron.check_key b 0; Obj.Ephemeron.check_key b 1] ^ k',
+    "Obj.Ephemeron.set_data": 'let e = Obj.Ephemeron.create 1 in Obj.Ephemeron.set_data e (Obj.repr 42); sb (Obj.Ephemeron.check_data e)',
+    "Obj.Ephemeron.unset_data": 'let e = Obj.Ephemeron.create 1 in Obj.Ephemeron.set_data e (Obj.repr 42); Obj.Ephemeron.unset_data e; sb (Obj.Ephemeron.check_data e)',
+    "Obj.Ephemeron.get_data": 'let e = Obj.Ephemeron.create 1 in Obj.Ephemeron.set_data e (Obj.repr "d"); (match Obj.Ephemeron.get_data e with Some d -> ((Obj.obj d) : string) | None -> "none")',
+    "Obj.Ephemeron.get_data_copy": 'let e = Obj.Ephemeron.create 1 in let v = ref 3 in Obj.Ephemeron.set_data e (Obj.repr v); (match Obj.Ephemeron.get_data_copy e with Some d -> si !((Obj.obj d) : int ref) | None -> "none")',
+    "Obj.Ephemeron.check_data": 'sb (Obj.Ephemeron.check_data (Obj.Ephemeron.create 1))',
+    "Obj.Ephemeron.blit_data": 'let a = Obj.Ephemeron.create 1 and b = Obj.Ephemeron.create 1 in Obj.Ephemeron.set_data a (Obj.repr 42); Obj.Ephemeron.blit_data a b; (match Obj.Ephemeron.get_data b with Some d -> si ((Obj.obj d) : int) | None -> "none")',
+})
+
+# The ephemeron hash tables, one generator for S and SeededS. The
+# K2 and Kn functors return the same signatures over the same
+# GenHashTable, so they get exercised inside the K2/Kn cases below
+# rather than enumerated three times over.
+def _ephe_table(mod, fixture, dead, create):
+    return {
+        "create": f"si ({mod}.length ({create}))",
+        "clear": f"let (h, ks) = {fixture} in {mod}.clear h; si ({mod}.length h) ^ si (List.length ks)",
+        "reset": f"let (h, ks) = {fixture} in {mod}.reset h; si ({mod}.length h) ^ si (List.length ks)",
+        "copy": f"let (h, ks) = {fixture} in let c = {mod}.copy h in {mod}.remove c \"apple\"; si ({mod}.length h) ^ \"/\" ^ si ({mod}.length c) ^ si (List.length ks)",
+        "add": f"let (h, ks) = {fixture} in {mod}.add h (List.hd ks) 1000; si ({mod}.length h) ^ sl ({mod}.find_all h \"apple\")",
+        "remove": f"let (h, ks) = {fixture} in {mod}.remove h \"apple\"; si ({mod}.length h) ^ sb ({mod}.mem h \"apple\") ^ si (List.length ks)",
+        "find": f"let (h, ks) = {fixture} in si ({mod}.find h \"fig\") ^ si (List.length ks) ^ scaught (fun () -> si ({mod}.find h \"pear\"))",
+        "find_opt": f"let (h, ks) = {fixture} in so ({mod}.find_opt h \"date\") ^ \"/\" ^ so ({mod}.find_opt h \"pear\") ^ si (List.length ks)",
+        "find_all": f"let (h, ks) = {fixture} in {mod}.add h (List.hd ks) 1000; sl ({mod}.find_all h \"apple\")",
+        "replace": f"let (h, ks) = {fixture} in {mod}.replace h (List.hd ks) 777; si ({mod}.find h \"apple\") ^ si ({mod}.length h)",
+        "mem": f"let (h, ks) = {fixture} in sb ({mod}.mem h \"fig\") ^ sb ({mod}.mem h \"pear\") ^ si (List.length ks)",
+        "iter": f"let (h, ks) = {fixture} in let r = ref 0 in {mod}.iter (fun _ v -> r := !r + v) h; si !r ^ si (List.length ks)",
+        "filter_map_inplace": f"let (h, ks) = {fixture} in {mod}.filter_map_inplace (fun k v -> if String.length k <= 3 then None else Some (v * 2)) h; si ({mod}.length h) ^ si ({mod}.find h \"apple\") ^ si (List.length ks)",
+        "fold": f"let (h, ks) = {fixture} in si ({mod}.fold (fun _ v a -> a + v) h 0) ^ si (List.length ks)",
+        "length": f"let (h, ks) = {fixture} in {dead} h; Gc.full_major (); {mod}.clean h; si ({mod}.length h) ^ si (List.length ks)",
+        "stats": f"let (h, ks) = {fixture} in sstats2 ({mod}.stats h) ^ si (List.length ks)",
+        "stats_alive": f"let (h, ks) = {fixture} in {dead} h; Gc.full_major (); sstats2 ({mod}.stats_alive h) ^ si (List.length ks)",
+        "clean": f"let (h, ks) = {fixture} in {dead} h; Gc.full_major (); {mod}.clean h; si ({mod}.length h) ^ si (List.length ks)",
+        "to_seq": f"let (h, ks) = {fixture} in ssorted (List.of_seq ({mod}.to_seq h)) ^ si (List.length ks)",
+        "to_seq_keys": f"let (h, ks) = {fixture} in String.concat \",\" (List.sort compare (List.of_seq ({mod}.to_seq_keys h))) ^ si (List.length ks)",
+        "to_seq_values": f"let (h, ks) = {fixture} in sl (List.sort compare (List.of_seq ({mod}.to_seq_values h))) ^ si (List.length ks)",
+        "add_seq": f"let (h, ks) = {fixture} in let k = \"pear\" ^ \"\" in {mod}.add_seq h (List.to_seq [(k, 121)]); si ({mod}.find h \"pear\") ^ si (List.length ks) ^ k",
+        "replace_seq": f"let (h, ks) = {fixture} in {mod}.replace_seq h (List.to_seq [(List.hd ks, 555)]); si ({mod}.find h \"apple\")",
+        "of_seq": f"let ks = List.map (fun (k, _) -> k ^ \"\") sweep_words2 in let h = {mod}.of_seq (List.to_seq (List.combine ks [1;11;21;31;41;51])) in si ({mod}.length h) ^ si ({mod}.find h \"fig\") ^ si (List.length ks)",
+    }
+
+for _prefix, _args in (
+        ("Ephemeron.K1.Make", ("SweepK1", "sweep_k1 ()", "sweep_k1_dead", "SweepK1.create 16")),
+        ("Ephemeron.K1.MakeSeeded", ("SweepK1S", "sweep_k1s ()", "sweep_k1s_dead", "SweepK1S.create ~random:false 16"))):
+    CASES.update({f"{_prefix}.{n}": e for n, e in _ephe_table(*_args).items()})
+
+# K1, K2 and Kn themselves, plus their buckets.
+CASES.update({
+    "Ephemeron.K1.create": 'let e = Ephemeron.K1.create () in sbools [Ephemeron.K1.check_key e; Ephemeron.K1.check_data e]',
+    "Ephemeron.K1.make": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k 42 in si (match Ephemeron.K1.query e k with Some n -> n | None -> -1) ^ k',
+    "Ephemeron.K1.query": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k 42 in so (Ephemeron.K1.query e k) ^ "/" ^ so (Ephemeron.K1.query e (String.make 2 \'k\')) ^ k',
+    "Ephemeron.K1.get_key": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k 1 in (match Ephemeron.K1.get_key e with Some s -> s ^ sb (s == k) | None -> "none")',
+    "Ephemeron.K1.get_key_copy": 'let k = ref 4 in let e = Ephemeron.K1.make k 1 in (match Ephemeron.K1.get_key_copy e with Some r -> si !r ^ sb (r == k) | None -> "none")',
+    "Ephemeron.K1.set_key": 'let e = Ephemeron.K1.create () in let k = String.make 2 \'k\' in Ephemeron.K1.set_key e k; sb (Ephemeron.K1.check_key e) ^ k',
+    "Ephemeron.K1.unset_key": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k (String.make 2 \'d\') in Ephemeron.K1.unset_key e; Gc.full_major (); (match Ephemeron.K1.get_data e with Some s -> s | None -> "none") ^ k',
+    "Ephemeron.K1.check_key": 'let e = sweep_ephe_dead () in Gc.full_major (); sb (Ephemeron.K1.check_key e)',
+    "Ephemeron.K1.blit_key": 'let k = String.make 2 \'k\' in let a = Ephemeron.K1.make k 1 and b = Ephemeron.K1.create () in Ephemeron.K1.blit_key a b; sb (Ephemeron.K1.check_key b) ^ k',
+    "Ephemeron.K1.get_data": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k "d" in (match Ephemeron.K1.get_data e with Some s -> s | None -> "none") ^ k',
+    "Ephemeron.K1.get_data_copy": 'let k = String.make 2 \'k\' in let v = ref 3 in let e = Ephemeron.K1.make k v in (match Ephemeron.K1.get_data_copy e with Some r -> si !r ^ sb (r == v) | None -> "none") ^ k',
+    "Ephemeron.K1.set_data": 'let e = Ephemeron.K1.create () in Ephemeron.K1.set_data e 42; so (Ephemeron.K1.get_data e)',
+    "Ephemeron.K1.unset_data": 'let k = String.make 2 \'k\' in let e = Ephemeron.K1.make k 42 in Ephemeron.K1.unset_data e; sb (Ephemeron.K1.check_data e) ^ k',
+    "Ephemeron.K1.check_data": 'let e = sweep_ephe_dead () in Gc.full_major (); sb (Ephemeron.K1.check_data e)',
+    "Ephemeron.K1.blit_data": 'let a = Ephemeron.K1.create () and b = Ephemeron.K1.create () in Ephemeron.K1.set_data a 42; Ephemeron.K1.blit_data a b; so (Ephemeron.K1.get_data b)',
+    "Ephemeron.K1.Bucket.make": 'si (Ephemeron.K1.Bucket.length (Ephemeron.K1.Bucket.make ()))',
+    "Ephemeron.K1.Bucket.add": 'let b = Ephemeron.K1.Bucket.make () in let k = String.make 2 \'k\' in Ephemeron.K1.Bucket.add b k 42; so (Ephemeron.K1.Bucket.find b k) ^ k',
+    "Ephemeron.K1.Bucket.remove": 'let b = Ephemeron.K1.Bucket.make () in let k = String.make 2 \'k\' in Ephemeron.K1.Bucket.add b k 42; Ephemeron.K1.Bucket.remove b k; so (Ephemeron.K1.Bucket.find b k) ^ k',
+    "Ephemeron.K1.Bucket.find": 'let b = Ephemeron.K1.Bucket.make () in so (Ephemeron.K1.Bucket.find b "x")',
+    "Ephemeron.K1.Bucket.length": 'let b = Ephemeron.K1.Bucket.make () in let k = String.make 2 \'k\' in Ephemeron.K1.Bucket.add b k 1; si (Ephemeron.K1.Bucket.length b) ^ k',
+    "Ephemeron.K1.Bucket.clear": 'let b = Ephemeron.K1.Bucket.make () in let k = String.make 2 \'k\' in Ephemeron.K1.Bucket.add b k 1; Ephemeron.K1.Bucket.clear b; si (Ephemeron.K1.Bucket.length b) ^ k',
+    "Ephemeron.K2.create": 'let e = Ephemeron.K2.create () in sbools [Ephemeron.K2.check_key1 e; Ephemeron.K2.check_key2 e; Ephemeron.K2.check_data e]',
+    "Ephemeron.K2.make": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 42 in so (Ephemeron.K2.query e a b) ^ a ^ b',
+    "Ephemeron.K2.query": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 42 in so (Ephemeron.K2.query e b a) ^ a ^ b',
+    "Ephemeron.K2.get_key1": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 in (match Ephemeron.K2.get_key1 e with Some s -> s | None -> "none") ^ b',
+    "Ephemeron.K2.get_key2": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 in (match Ephemeron.K2.get_key2 e with Some s -> s | None -> "none") ^ a',
+    "Ephemeron.K2.get_key1_copy": 'let a = ref 1 and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 in (match Ephemeron.K2.get_key1_copy e with Some r -> si !r ^ sb (r == a) | None -> "none") ^ b',
+    "Ephemeron.K2.get_key2_copy": 'let a = String.make 2 \'a\' and b = ref 2 in let e = Ephemeron.K2.make a b 1 in (match Ephemeron.K2.get_key2_copy e with Some r -> si !r ^ sb (r == b) | None -> "none") ^ a',
+    "Ephemeron.K2.set_key1": 'let e = Ephemeron.K2.create () in let a = String.make 2 \'a\' in Ephemeron.K2.set_key1 e a; sb (Ephemeron.K2.check_key1 e) ^ a',
+    "Ephemeron.K2.set_key2": 'let e = Ephemeron.K2.create () in let b = String.make 2 \'b\' in Ephemeron.K2.set_key2 e b; sb (Ephemeron.K2.check_key2 e) ^ b',
+    "Ephemeron.K2.unset_key1": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 in Ephemeron.K2.unset_key1 e; sbools [Ephemeron.K2.check_key1 e; Ephemeron.K2.check_key2 e] ^ a ^ b',
+    "Ephemeron.K2.unset_key2": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 in Ephemeron.K2.unset_key2 e; sbools [Ephemeron.K2.check_key1 e; Ephemeron.K2.check_key2 e] ^ a ^ b',
+    "Ephemeron.K2.check_key1": 'let a = String.make 2 \'a\' in let e = (let b = String.make 2 \'b\' in Ephemeron.K2.make a b 1) in ignore e; sb (Ephemeron.K2.check_key1 e) ^ a',
+    "Ephemeron.K2.check_key2": 'let e = Ephemeron.K2.create () in sb (Ephemeron.K2.check_key2 e)',
+    "Ephemeron.K2.blit_key1": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 and f = Ephemeron.K2.create () in Ephemeron.K2.blit_key1 e f; sbools [Ephemeron.K2.check_key1 f; Ephemeron.K2.check_key2 f] ^ a ^ b',
+    "Ephemeron.K2.blit_key2": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 and f = Ephemeron.K2.create () in Ephemeron.K2.blit_key2 e f; sbools [Ephemeron.K2.check_key1 f; Ephemeron.K2.check_key2 f] ^ a ^ b',
+    "Ephemeron.K2.blit_key12": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 1 and f = Ephemeron.K2.create () in Ephemeron.K2.blit_key12 e f; sbools [Ephemeron.K2.check_key1 f; Ephemeron.K2.check_key2 f] ^ a ^ b',
+    "Ephemeron.K2.get_data": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let e = Ephemeron.K2.make a b 42 in so (Ephemeron.K2.get_data e) ^ a ^ b',
+    "Ephemeron.K2.get_data_copy": 'let a = String.make 2 \'a\' and b = String.make 2 \'b\' in let v = ref 3 in let e = Ephemeron.K2.make a b v in (match Ephemeron.K2.get_data_copy e with Some r -> si !r | None -> "none") ^ a ^ b',
+    "Ephemeron.K2.set_data": 'let e = Ephemeron.K2.create () in Ephemeron.K2.set_data e 42; so (Ephemeron.K2.get_data e)',
+    "Ephemeron.K2.unset_data": 'let e = Ephemeron.K2.create () in Ephemeron.K2.set_data e 42; Ephemeron.K2.unset_data e; sb (Ephemeron.K2.check_data e)',
+    "Ephemeron.K2.check_data": 'sb (Ephemeron.K2.check_data (Ephemeron.K2.create ()))',
+    "Ephemeron.K2.blit_data": 'let a = Ephemeron.K2.create () and b = Ephemeron.K2.create () in Ephemeron.K2.set_data a 42; Ephemeron.K2.blit_data a b; so (Ephemeron.K2.get_data b)',
+    "Ephemeron.Kn.create": 'let e = Ephemeron.Kn.create 3 in sbools [Ephemeron.Kn.check_key e 0; Ephemeron.Kn.check_data e]',
+    "Ephemeron.Kn.make": 'let ks = [|String.make 2 \'a\'; String.make 2 \'b\'|] in let e = Ephemeron.Kn.make ks 42 in so (Ephemeron.Kn.query e ks) ^ ks.(0)',
+    "Ephemeron.Kn.query": 'let ks = [|String.make 2 \'a\'|] in let e = Ephemeron.Kn.make ks 42 in so (Ephemeron.Kn.query e [|String.make 2 \'a\'|]) ^ ks.(0)',
+    "Ephemeron.Kn.get_key": 'let ks = [|String.make 2 \'a\'; String.make 2 \'b\'|] in let e = Ephemeron.Kn.make ks 1 in (match Ephemeron.Kn.get_key e 1 with Some s -> s | None -> "none") ^ ks.(0)',
+    "Ephemeron.Kn.get_key_copy": 'let ks = [|ref 4|] in let e = Ephemeron.Kn.make ks 1 in (match Ephemeron.Kn.get_key_copy e 0 with Some r -> si !r ^ sb (r == ks.(0)) | None -> "none")',
+    "Ephemeron.Kn.set_key": 'let e = Ephemeron.Kn.create 2 in let k = String.make 2 \'k\' in Ephemeron.Kn.set_key e 1 k; sbools [Ephemeron.Kn.check_key e 0; Ephemeron.Kn.check_key e 1] ^ k',
+    "Ephemeron.Kn.unset_key": 'let ks = [|String.make 2 \'a\'|] in let e = Ephemeron.Kn.make ks 1 in Ephemeron.Kn.unset_key e 0; sb (Ephemeron.Kn.check_key e 0) ^ ks.(0)',
+    "Ephemeron.Kn.check_key": 'sb (Ephemeron.Kn.check_key (Ephemeron.Kn.create 2) 1)',
+    "Ephemeron.Kn.blit_key": 'let ks = [|String.make 2 \'a\'; String.make 2 \'b\'|] in let e = Ephemeron.Kn.make ks 1 and f = Ephemeron.Kn.create 2 in Ephemeron.Kn.blit_key e 0 f 0 2; sbools [Ephemeron.Kn.check_key f 0; Ephemeron.Kn.check_key f 1] ^ ks.(0)',
+    "Ephemeron.Kn.get_data": 'let ks = [|String.make 2 \'a\'|] in let e = Ephemeron.Kn.make ks 42 in so (Ephemeron.Kn.get_data e) ^ ks.(0)',
+    "Ephemeron.Kn.get_data_copy": 'let ks = [|String.make 2 \'a\'|] in let v = ref 3 in let e = Ephemeron.Kn.make ks v in (match Ephemeron.Kn.get_data_copy e with Some r -> si !r | None -> "none") ^ ks.(0)',
+    "Ephemeron.Kn.set_data": 'let e = Ephemeron.Kn.create 1 in Ephemeron.Kn.set_data e 42; so (Ephemeron.Kn.get_data e)',
+    "Ephemeron.Kn.unset_data": 'let e = Ephemeron.Kn.create 1 in Ephemeron.Kn.set_data e 42; Ephemeron.Kn.unset_data e; sb (Ephemeron.Kn.check_data e)',
+    "Ephemeron.Kn.check_data": 'sb (Ephemeron.Kn.check_data (Ephemeron.Kn.create 1))',
+    "Ephemeron.Kn.blit_data": 'let a = Ephemeron.Kn.create 1 and b = Ephemeron.Kn.create 1 in Ephemeron.Kn.set_data a 42; Ephemeron.Kn.blit_data a b; so (Ephemeron.Kn.get_data b)',
+})
+for _k, _mk, _key in (("K2", "let a = String.make 2 'a' and b = String.make 2 'b' in", "a b"),
+                      ("Kn", "let a = [|String.make 2 'a'|] in", "a")):
+    _keep = "a ^ b" if _k == "K2" else "a.(0)"
+    CASES.update({
+        f"Ephemeron.{_k}.Bucket.make": f"si (Ephemeron.{_k}.Bucket.length (Ephemeron.{_k}.Bucket.make ()))",
+        f"Ephemeron.{_k}.Bucket.add": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} Ephemeron.{_k}.Bucket.add bk {_key} 42; so (Ephemeron.{_k}.Bucket.find bk {_key}) ^ {_keep}",
+        f"Ephemeron.{_k}.Bucket.remove": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} Ephemeron.{_k}.Bucket.add bk {_key} 42; Ephemeron.{_k}.Bucket.remove bk {_key}; so (Ephemeron.{_k}.Bucket.find bk {_key}) ^ {_keep}",
+        f"Ephemeron.{_k}.Bucket.find": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} so (Ephemeron.{_k}.Bucket.find bk {_key}) ^ {_keep}",
+        f"Ephemeron.{_k}.Bucket.length": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} Ephemeron.{_k}.Bucket.add bk {_key} 1; si (Ephemeron.{_k}.Bucket.length bk) ^ {_keep}",
+        f"Ephemeron.{_k}.Bucket.clear": f"let bk = Ephemeron.{_k}.Bucket.make () in {_mk} Ephemeron.{_k}.Bucket.add bk {_key} 1; Ephemeron.{_k}.Bucket.clear bk; si (Ephemeron.{_k}.Bucket.length bk) ^ {_keep}",
+    })
+
+
 # Why each uncovered name has no case. The enumeration still counts
 # them, the report prints them with these reasons, and the exit
 # code judges only the lines that ran, so honest coverage does not
@@ -2408,8 +2632,15 @@ UNCOVERED = {
     # uncovered and the deviation stays visible in the reading.
     "Sys.backend_type": "deliberate difference: Other \"ocaml-sa\" against the reference's Bytecode",
     "Sys.Immediate64.Make.repr": "a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles",
-    "Stdlib.output_value": "Marshal is its own section; the channel under it is real and covered",
-    "Stdlib.input_value": "Marshal is its own section, as output_value",
+    "Obj.Closure.info": "the bytecode reference says arity 0, start_env 2 for a two-argument closure; stock native and ocaml-sa both say 2 and 3, so a case could only pass by pretending to be bytecode",
+    "Gc.get": "one non-moving heap has no control record to report honestly; Gc.stat and the OCAML_SA_GC_* variables are the real surface",
+    "Gc.set": "refuses by name, as Gc.get: a set that silently changed nothing would be worse",
+    "Gc.get_minor_free": "there is no minor heap",
+    "Gc.get_bucket": "there are no major buckets in a non-moving mark-sweep",
+    "Gc.get_credit": "the collector is not incremental, so there is no credit",
+    "Gc.huge_fallback_count": "there is no huge-allocation fallback path to count",
+    "Gc.eventlog_pause": "no eventlog; OCAML_SA_GC_VERBOSE is the tracing surface",
+    "Gc.eventlog_resume": "no eventlog, as eventlog_pause",
 }
 
 HEADER = """
@@ -2630,6 +2861,60 @@ let sitems l =
         | Format.Output_spaces n -> "SP" ^ si n
         | Format.Output_indent n -> "IN" ^ si n)
        l)
+(* Marshal, Weak, Ephemeron, Obj and Gc fixtures. Values that have
+   to die are made inside these helpers, so nothing in a case's own
+   frame still names them when the collection runs. *)
+let shex s =
+  let b = Buffer.create 32 in
+  String.iter (fun c -> Printf.bprintf b "%02x" (Char.code c)) s;
+  Buffer.contents b
+let sweep_weak_dead () =
+  let w = Weak.create 3 in
+  Weak.set w 0 (Some (String.make 5 'a'));
+  Weak.set w 1 (Some (String.make 5 'b'));
+  w
+let sweep_ephe_dead () =
+  Ephemeron.K1.make (String.make 3 'k') (String.make 4 'd')
+let sweep_fin c =
+  let x = String.make 10 'x' in Gc.finalise (fun v -> c := String.length v) x
+let sweep_fin_last c =
+  let x = String.make 10 'x' in Gc.finalise_last (fun () -> incr c) x
+module SweepWeakSet = Weak.Make (struct
+    type t = string
+    let equal = String.equal
+    let hash = Hashtbl.hash
+  end)
+let sweep_ws_dead t = SweepWeakSet.add t (String.make 3 'x')
+let sweep_ws () =
+  let t = SweepWeakSet.create 16 in
+  let ks = List.map (fun s -> s ^ "") [ "apple"; "banana"; "cherry"; "date" ] in
+  List.iter (SweepWeakSet.add t) ks;
+  (t, ks)
+module SweepK1 = Ephemeron.K1.Make (struct
+    type t = string
+    let equal = String.equal
+    let hash = Hashtbl.hash
+  end)
+module SweepK1S = Ephemeron.K1.MakeSeeded (struct
+    type t = string
+    let equal = String.equal
+    let hash seed s = Hashtbl.seeded_hash (seed + 12345) s
+  end)
+let sweep_words2 = [ ("apple", 1); ("banana", 11); ("cherry", 21); ("date", 31);
+                     ("elder", 41); ("fig", 51) ]
+let sweep_k1 () =
+  let h = SweepK1.create 16 in
+  let ks = List.map (fun (k, v) -> let k = k ^ "" in SweepK1.add h k v; k) sweep_words2 in
+  (h, ks)
+let sweep_k1s () =
+  let h = SweepK1S.create ~random:false 16 in
+  let ks = List.map (fun (k, v) -> let k = k ^ "" in SweepK1S.add h k v; k) sweep_words2 in
+  (h, ks)
+let sweep_k1_dead h = SweepK1.add h (String.make 3 'x') 7
+let sweep_k1s_dead h = SweepK1S.add h (String.make 3 'x') 7
+let ssorted l = skvs (List.sort compare l)
+let sstats2 s =
+  si s.Hashtbl.num_bindings ^ "/" ^ si s.Hashtbl.num_buckets
 let run name f =
   print_string name; print_char '=';
   (try print_string (f ())
@@ -2706,6 +2991,26 @@ def surface():
     # stops at the first end, which belongs to Non_immediate. It
     # goes in by hand so the denominator does not quietly lose it.
     names.append("Sys.Immediate64.Make.repr")
+    # Ephemeron's K1, K2 and Kn each nest a Bucket sig, so the
+    # SIGNATURES cut (first end wins) would mix the bucket's vals
+    # into the module's and collide on make and length. Cut each
+    # module at its Bucket instead, then scan the bucket on its own.
+    # The K2 and Kn functors return the same S and SeededS over the
+    # same GenHashTable as K1's, which the SIGNATURES entries
+    # already enumerate; GenHashTable itself takes a container
+    # signature from the caller, so it has no values of its own.
+    text = open(os.path.join(stdlib, "ephemeron.mli")).read()
+    text = re.sub(r"\(\*.*?\*\)", "", text, flags=re.S)
+    for mod in ("K1", "K2", "Kn"):
+        sec = re.search(rf"module {mod} : sig(.*?)^end", text,
+                        flags=re.S | re.M)
+        if sec is None:
+            raise SystemExit(f"sweep: no Ephemeron.{mod} in ephemeron.mli")
+        main, _, bucket = sec.group(1).partition("module Bucket")
+        for m in re.finditer(r"^\s*val\s+([a-z][a-zA-Z0-9_']*)", main, re.M):
+            names.append(f"Ephemeron.{mod}.{m.group(1)}")
+        for m in re.finditer(r"^\s*val\s+([a-z][a-zA-Z0-9_']*)", bucket, re.M):
+            names.append(f"Ephemeron.{mod}.Bucket.{m.group(1)}")
     return names
 
 

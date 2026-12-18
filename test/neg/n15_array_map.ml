@@ -1,1 +1,1 @@
-let () = output_value stdout [1;2;3]
+let () = Callback.register "f" (fun x -> x + 1)

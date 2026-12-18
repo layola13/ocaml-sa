@@ -8,6 +8,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 
 ## 用法
 
+    ./_build/default/bin/main.exe --version   # ocaml-sa 0.1.1
     dune build
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
@@ -70,6 +71,8 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | lazy_streams.ml | lazy 无穷流，只算一次的证明，Seq | `./compile.sh examples/lazy_streams.ml -o /tmp/lazy` |
 | maps_sets.ml | Map.Make 和 Set.Make，自己写的函子 | `./compile.sh examples/maps_sets.ml -o /tmp/maps` |
 | word_count.ml | Hashtbl 数词频，add 叠层和 remove | `./compile.sh examples/word_count.ml -o /tmp/words` |
+| marshal.ml | 带环图 Marshal 往返，读回仍是同一批块 | `./compile.sh examples/marshal.ml -o /tmp/marshal` |
+| weak_cache.ml | Weak 缓存，冲刷临时键后只剩保活条目 | `./compile.sh examples/weak_cache.ml -o /tmp/weak` |
 | text_buffer.ml | Buffer 拼乘法表，倍增扩容 | `./compile.sh examples/text_buffer.ml -o /tmp/buffer` |
 | file_io.ml | 真 channel 写读、seek、二进制、Digest，自己清理 | `./compile.sh examples/file_io.ml -o /tmp/file_io` |
 | sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
@@ -107,18 +110,18 @@ OCAML_SA_GC_HEAP_KB / MAX_KB / OFF / POISON / VERBOSE / EVERY 在启动时
 由 ocaml-sa 自己编译：List、Seq、Option、Result、Queue、Stack、Bool、
 Int、Char、Uchar、Bytes、String、Array、Buffer、Map、Set、Random、
 Hashtbl、Filename、In_channel、Out_channel，Printf 和 Format 连同
-CamlinternalFormat，还有 Arg。格式字面量到我们手里已经是构造器树，
+CamlinternalFormat，还有 Arg、Marshal、Weak、Ephemeron、Obj。
+Marshal 的流和原版 4.14.1 双向逐字节互通，环和物理共享都对；
+闭包只能在同一个 ocaml-sa 程序里往返，原版会响亮拒绝。格式字面量到我们手里已经是构造器树，
 所以 GADT 不用特殊照顾；底下几个 C 形状的转换原语是我们的，
 浮点打印和 float_of_string 解析都精确舍入，矩阵扫了二十万个位型。
 可扩展变体也放开了，type Format.stag += ... 跨单元能用。channel 和 Sys 是真的，
 跑在后端 fd 出口上；Digest 的 MD5 映射 sa_std。sweep 枚举官方 .mli
 逐个值对拍，覆盖和通过率都印在读数里，见 docs/RESULT.md。
 
-还没支持的也如实说。对象和类没有；环值（let rec xs = 1 :: xs）
-响亮拒绝，要回填；收集器还不跑终结器，所以没关的输入 channel
-会漏 fd 到进程结束，Gc.finalise 和 Weak 都响亮拒绝而不是假装；
-Marshal、Scanf、
-Printexc、Weak、Unix 库都还没进；acosh 一家没有后端出口；
+还没支持的也如实说。对象和类、环值、Scanf、Printexc、Unix、
+Threads 都还没进（几条线在并行写，合并顺序按真目标 ococ 排：
+Unix 和死代码消除优先）；acosh 一家没有后端出口；
 Sys 的信号 handler 也没有，常量是真的。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差
 用测试锁着，不冒充一致。

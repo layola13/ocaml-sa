@@ -1,1 +1,1 @@
-let () = print_endline (Marshal.to_string 1 [])
+let () = Printexc.record_backtrace true

@@ -344,7 +344,19 @@ let vendored_modules =
      [ "CamlinternalFormat"; "Buffer"; "Bytes"; "String"; "Int"; "List";
        "Queue"; "Stack" ]);
     ("Arg", [ "Printf"; "Buffer"; "String"; "List"; "Array"; "Int" ]);
-    ("Filename", [ "String"; "Buffer"; "List"; "Random"; "Printf" ]) ]
+    ("Filename", [ "String"; "Buffer"; "List"; "Random"; "Printf" ]);
+    (* Marshal, Weak, Ephemeron and Obj are the official sources
+       whole, over primitives that now exist for real: the marshal
+       wire format lives in the OCaml runtime unit, and the
+       ephemeron block operations sit under the collector's
+       fixpoint. Weak.Make and the Ephemeron hash tables therefore
+       come with stock bucket layout and stock cleaning behaviour,
+       not a reimplementation of either. Obj could not be vendored
+       before this section, because half of it is Obj.Ephemeron. *)
+    ("Obj", []);
+    ("Marshal", [ "Bytes" ]);
+    ("Weak", [ "Obj"; "Hashtbl"; "Array"; "Int" ]);
+    ("Ephemeron", [ "Obj"; "Hashtbl"; "Array"; "Int"; "List"; "Random"; "Seq" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -1852,6 +1864,11 @@ let stdlib_arity fn =
         | None, Some ("Fun", "id") -> Some 1
         | None, Some ("Fun", ("const"|"negate")) -> Some 2
         | None, Some ("Fun", "flip") -> Some 3
+        | None, Some ("Gc", ("finalise" | "finalise_last")) -> Some 2
+        (* Gc.get and Gc.set take one argument each; the name-keyed
+           rows below would say two and three, and a one-argument
+           use then looped building wrappers. *)
+        | None, Some ("Gc", _) -> Some 1
         | None, Some (("Float"|"Int32"|"Int64"|"Nativeint"),
                       ("add"|"sub"|"mul"|"div"|"rem"|"logand"|"logor"|"logxor"
                        |"shift_left"|"shift_right"|"shift_right_logical"
@@ -3163,19 +3180,7 @@ and external_prims : (string * prim_entry) list =
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "hexstring_of_float_rt") rs) });
     ("caml_obj_truncate", two (fun f _ _ a n ->
-         (* Shrink a block in place: keep the tag, replace wosize.
-            Stock's List sort used this in a commented-out fast path;
-            the row exists because the shape is one store and other
-            official sources may reach for it. *)
-         let hdr = fresh f in
-         emit f "%s = load %s-8 as i64" hdr a;
-         let tag = fresh f in
-         emit f "%s = and %s, 255" tag hdr;
-         let sz = fresh f in
-         emit f "%s = shl %s, 10" sz (untag f n);
-         let h = fresh f in
-         emit f "%s = or %s, %s" h sz tag;
-         emit f "store %s-8, %s as i64" a h;
+         let _ = call f "ocaml_obj_truncate" [ a; untag f n ] in
          unit_reg f));
     ("caml_obj_tag", one (fun f _ _ x ->
          let r = fresh f in
@@ -3366,6 +3371,283 @@ and external_prims : (string * prim_entry) list =
          | [ b; ofs; n ] ->
              call f "ocaml_md5_string" [ b; untag f ofs; untag f n ]
          | _ -> assert false));
+    (* Raw value access for the marshal code in the OCaml runtime
+       unit. These are the only doors into the representation, and
+       they are deliberately dumb: tag, size, field, raw word, a
+       fresh block, and the address that sharing hashes on. *)
+    ("ocaml_sa_val_is_block", one (fun f _ _ x ->
+         let odd = fresh f in
+         emit f "%s = and %s, 1" odd x;
+         let z = fresh f in
+         emit f "%s = eq %s, 0" z x;
+         let bad = fresh f in
+         emit f "%s = or %s, %s" bad odd z;
+         let r = fresh f in
+         emit f "%s = xor %s, 1" r bad;
+         bool_reg f r));
+    ("ocaml_sa_val_tag", one (fun f _ _ x ->
+         let h = fresh f in
+         emit f "%s = load %s-8 as i64" h x;
+         let r = fresh f in
+         emit f "%s = and %s, 255" r h;
+         tag_int f r));
+    ("ocaml_sa_val_size", one (fun f _ _ x ->
+         let h = fresh f in
+         emit f "%s = load %s-8 as i64" h x;
+         let r = fresh f in
+         emit f "%s = lshr %s, 10" r h;
+         tag_int f r));
+    ("ocaml_sa_val_field", two (fun f _ _ x i ->
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off (untag f i);
+         let p = fresh f in
+         emit f "%s = add %s, %s" p x off;
+         let r = fresh f in
+         emit f "%s = load %s+0 as i64" r p;
+         r));
+    ("ocaml_sa_val_set_field", ary 3 (fun f -> function
+         | [ x; i; v ] ->
+             let off = fresh f in
+             emit f "%s = mul %s, 8" off (untag f i);
+             let p = fresh f in
+             emit f "%s = add %s, %s" p x off;
+             emit f "store %s+0, %s as i64" p v;
+             unit_reg f
+         | _ -> assert false));
+    ("ocaml_sa_val_raw_word", two (fun f _ _ x i ->
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off (untag f i);
+         let p = fresh f in
+         emit f "%s = add %s, %s" p x off;
+         let r = fresh f in
+         emit f "%s = load %s+0 as i64" r p;
+         box_sized f 64 r));
+    ("ocaml_sa_val_set_raw_word", ary 3 (fun f -> function
+         | [ x; i; v ] ->
+             let off = fresh f in
+             emit f "%s = mul %s, 8" off (untag f i);
+             let p = fresh f in
+             emit f "%s = add %s, %s" p x off;
+             emit f "store %s+0, %s as i64" p (unbox_sized f v);
+             unit_reg f
+         | _ -> assert false));
+    ("ocaml_sa_val_new_block", two (fun f _ _ tag n ->
+         call f "ocaml_alloc" [ untag f n; untag f tag ]));
+    ("ocaml_sa_val_addr", one (fun f _ _ x -> tag_int f x));
+    ("ocaml_sa_gc_stat_word", one (fun f _ _ i ->
+         tag_int f (call f "ocaml_gc_stat_word" [ untag f i ])));
+    ("ocaml_sa_gc_finalise", ary 3 (fun f -> function
+         | [ kind; clos; v ] ->
+             tag_int f
+               (call f "ocaml_gc_finalise_register" [ untag f kind; clos; v ])
+         | _ -> assert false));
+    (* Marshal's externals, over the wire format in the runtime
+       unit. The vendored marshal.ml owns the bounds checks and the
+       stock messages around them. *)
+    ("caml_output_value", { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_to_channel") rs) });
+    ("caml_output_value_to_bytes", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_to_bytes") rs) });
+    ("caml_output_value_to_string", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_to_string") rs) });
+    ("caml_output_value_to_buffer", { prim_arity = 5;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_to_buffer") rs) });
+    ("caml_input_value", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_from_channel") rs) });
+    ("caml_input_value_from_bytes", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_from_bytes") rs) });
+    ("caml_marshal_data_size", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "marshal_data_size") rs) });
+    (* Obj, now that Obj.Ephemeron has a collector under it. The
+       loads are the same dumb doors as above; block, dup, with_tag
+       and reachable_words have enough shape to live in the runtime
+       unit instead. *)
+    ("%obj_is_int", one (fun f _ _ x ->
+         let r = fresh f in emit f "%s = and %s, 1" r x; bool_reg f r));
+    ("%obj_size", one (fun f _ _ x ->
+         let h = fresh f in
+         emit f "%s = load %s-8 as i64" h x;
+         let r = fresh f in
+         emit f "%s = lshr %s, 10" r h;
+         tag_int f r));
+    ("%obj_field", two (fun f _ _ x i ->
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off (untag f i);
+         let p = fresh f in
+         emit f "%s = add %s, %s" p x off;
+         let r = fresh f in
+         emit f "%s = load %s+0 as i64" r p;
+         r));
+    ("%obj_set_field", ary 3 (fun f -> function
+         | [ x; i; v ] ->
+             let off = fresh f in
+             emit f "%s = mul %s, 8" off (untag f i);
+             let p = fresh f in
+             emit f "%s = add %s, %s" p x off;
+             emit f "store %s+0, %s as i64" p v;
+             unit_reg f
+         | _ -> assert false));
+    ("caml_obj_set_tag", two (fun f _ _ x tag ->
+         let h = fresh f in
+         emit f "%s = load %s-8 as i64" h x;
+         let h2 = fresh f in
+         emit f "%s = and %s, -256" h2 h;
+         let t = fresh f in
+         emit f "%s = and %s, 255" t (untag f tag);
+         let h3 = fresh f in
+         emit f "%s = or %s, %s" h3 h2 t;
+         emit f "store %s-8, %s as i64" x h3;
+         unit_reg f));
+    ("caml_obj_raw_field", two (fun f _ _ x i ->
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off (untag f i);
+         let p = fresh f in
+         emit f "%s = add %s, %s" p x off;
+         let r = fresh f in
+         emit f "%s = load %s+0 as i64" r p;
+         box_sized f 65 r));
+    ("caml_obj_set_raw_field", ary 3 (fun f -> function
+         | [ x; i; v ] ->
+             let off = fresh f in
+             emit f "%s = mul %s, 8" off (untag f i);
+             let p = fresh f in
+             emit f "%s = add %s, %s" p x off;
+             emit f "store %s+0, %s as i64" p (unbox_sized f v);
+             unit_reg f
+         | _ -> assert false));
+    ("caml_obj_add_offset", two (fun f _ _ x n ->
+         let r = fresh f in
+         emit f "%s = add %s, %s" r x (unbox_sized f n);
+         r));
+    ("caml_floatarray_get", two (fun f _ _ a i -> arr_get f false a i));
+    ("caml_floatarray_set", ary 3 (fun f -> function
+         | [ a; i; v ] -> arr_set f false a i v | _ -> assert false));
+    ("caml_obj_block", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "obj_block_rt") rs) });
+    ("caml_obj_dup", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "obj_dup_rt") rs) });
+    ("caml_obj_with_tag", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "obj_with_tag_rt") rs) });
+    ("caml_obj_reachable_words", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "obj_reachable_rt") rs) });
+    (* The ephemeron block operations. Keys start at field 2 and the
+       data is field 1, as in weak.h, so Weak and Obj.Ephemeron are
+       the same rows with different offsets. Bounds and messages
+       belong to the vendored OCaml layer. *)
+    ("caml_weak_create", one (fun f _ _ n ->
+         call f "ocaml_ephe_create" [ untag f n ]));
+    ("caml_ephe_create", one (fun f _ _ n ->
+         call f "ocaml_ephe_create" [ untag f n ]));
+    ("caml_ephe_set_key", ary 3 (fun f -> function
+         | [ e; i; v ] ->
+             let k = fresh f in
+             emit f "%s = add %s, 2" k (untag f i);
+             let off = fresh f in
+             emit f "%s = mul %s, 8" off k;
+             let p = fresh f in
+             emit f "%s = add %s, %s" p e off;
+             emit f "store %s+0, %s as i64" p v;
+             unit_reg f
+         | _ -> assert false));
+    ("caml_ephe_unset_key", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off k;
+         let p = fresh f in
+         emit f "%s = add %s, %s" p e off;
+         emit f "store %s+0, 0 as i64" p;
+         unit_reg f));
+    ("caml_weak_get", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         call f "ocaml_ephe_get" [ e; k; "0" ]));
+    ("caml_ephe_get_key", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         call f "ocaml_ephe_get" [ e; k; "0" ]));
+    ("caml_weak_get_copy", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         call f "ocaml_ephe_get" [ e; k; "1" ]));
+    ("caml_ephe_get_key_copy", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         call f "ocaml_ephe_get" [ e; k; "1" ]));
+    ("caml_weak_check", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off k;
+         let p = fresh f in
+         emit f "%s = add %s, %s" p e off;
+         let v = fresh f in
+         emit f "%s = load %s+0 as i64" v p;
+         let r = fresh f in
+         emit f "%s = ne %s, 0" r v;
+         bool_reg f r));
+    ("caml_ephe_check_key", two (fun f _ _ e i ->
+         let k = fresh f in
+         emit f "%s = add %s, 2" k (untag f i);
+         let off = fresh f in
+         emit f "%s = mul %s, 8" off k;
+         let p = fresh f in
+         emit f "%s = add %s, %s" p e off;
+         let v = fresh f in
+         emit f "%s = load %s+0 as i64" v p;
+         let r = fresh f in
+         emit f "%s = ne %s, 0" r v;
+         bool_reg f r));
+    ("caml_weak_blit", ary 5 (fun f -> function
+         | [ e1; o1; e2; o2; n ] ->
+             let a = fresh f in
+             emit f "%s = add %s, 2" a (untag f o1);
+             let b = fresh f in
+             emit f "%s = add %s, 2" b (untag f o2);
+             let _ = call f "ocaml_ephe_blit" [ e1; a; e2; b; untag f n ] in
+             unit_reg f
+         | _ -> assert false));
+    ("caml_ephe_blit_key", ary 5 (fun f -> function
+         | [ e1; o1; e2; o2; n ] ->
+             let a = fresh f in
+             emit f "%s = add %s, 2" a (untag f o1);
+             let b = fresh f in
+             emit f "%s = add %s, 2" b (untag f o2);
+             let _ = call f "ocaml_ephe_blit" [ e1; a; e2; b; untag f n ] in
+             unit_reg f
+         | _ -> assert false));
+    ("caml_ephe_get_data", one (fun f _ _ e ->
+         call f "ocaml_ephe_get" [ e; "1"; "0" ]));
+    ("caml_ephe_get_data_copy", one (fun f _ _ e ->
+         call f "ocaml_ephe_get" [ e; "1"; "1" ]));
+    ("caml_ephe_set_data", two (fun f _ _ e v ->
+         emit f "store %s+8, %s as i64" e v;
+         unit_reg f));
+    ("caml_ephe_unset_data", one (fun f _ _ e ->
+         emit f "store %s+8, 0 as i64" e;
+         unit_reg f));
+    ("caml_ephe_check_data", one (fun f _ _ e ->
+         let v = fresh f in
+         emit f "%s = load %s+8 as i64" v e;
+         let r = fresh f in
+         emit f "%s = ne %s, 0" r v;
+         bool_reg f r));
+    ("caml_ephe_blit_data", two (fun f _ _ e1 e2 ->
+         let v = fresh f in
+         emit f "%s = load %s+8 as i64" v e1;
+         emit f "store %s+8, %s as i64" e2 v;
+         unit_reg f));
     ("caml_sys_open", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "open_desc") rs) });
@@ -3384,13 +3666,61 @@ and module_prims : ((string * string) * prim_entry) list =
      printer and raises with backtraces, and Printexc is a later
      section. id and protect already live below; const, flip and
      negate join them here as table rows. *)
-  (* Obj is not vendored whole: its official source drags in
-     ephemerons and the GC, which do not exist here yet. The
-     vendored Hashtbl needs repr and size (it tells a current table
-     from an old one by block size), and tag and is_int are the same
-     one load, so those four plus the identities are rows. The rest
-     of Obj still refuses by name. *)
-  [ (("Obj", "repr"),
+  (* Obj is vendored whole now that Obj.Ephemeron has a collector
+     under it. These rows stay for programs that touch repr or size
+     without pulling the unit in -- the vendored Hashtbl tells a
+     current table from an old one by block size, and that should
+     not cost a whole unit. The Array rows below exist for the same
+     reason in reverse: the runtime unit's marshal tables use array
+     indexing, and a program that only prints a line should not
+     vendor Array for it. *)
+  [ (("Array", "get"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; i ] ->
+             let n = fresh f in
+             emit f "%s = call @ocaml_array_len(%s)" n a;
+             let bad = fresh f in
+             emit f "%s = call @ocaml_check_range(%s, %s, 1)" bad n (untag f i);
+             raise_if f (test_eq f bad 1L)
+               (fun () -> raise_invalid f "index out of bounds");
+             let r = fresh f in
+             emit f "%s = call @ocaml_array_get_word(%s, %s)" r a (untag f i);
+             r
+         | _ -> assert false) });
+    (("Array", "set"),
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; i; v ] ->
+             let n = fresh f in
+             emit f "%s = call @ocaml_array_len(%s)" n a;
+             let bad = fresh f in
+             emit f "%s = call @ocaml_check_range(%s, %s, 1)" bad n (untag f i);
+             raise_if f (test_eq f bad 1L)
+               (fun () -> raise_invalid f "index out of bounds");
+             emit f "call @ocaml_array_set_word(%s, %s, %s)" a (untag f i) v;
+             unit_reg f
+         | _ -> assert false) });
+    (("Array", "unsafe_get"),
+     { prim_arity = 2;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; i ] ->
+             let r = fresh f in
+             emit f "%s = call @ocaml_array_get_word(%s, %s)" r a (untag f i);
+             r
+         | _ -> assert false) });
+    (("Array", "unsafe_set"),
+     { prim_arity = 3;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; i; v ] ->
+             emit f "call @ocaml_array_set_word(%s, %s, %s)" a (untag f i) v;
+             unit_reg f
+         | _ -> assert false) });
+    (("Obj", "repr"),
      { prim_arity = 1;
        prim_gen = (fun _ _ _ rs -> match rs with [ x ] -> x | _ -> assert false) });
     (("Obj", "obj"),
@@ -3965,9 +4295,8 @@ and gen_stdlib f env loc name args =
       apply_regs f (runtime_value f loc runtime_name)
         (gen_right_to_left gen f env args)
   | ("input_value" | "output_value") ->
-      unsupported loc
-        "Stdlib.%s (Marshal is its own section; the channel under it is real)"
-        name
+      apply_regs f (runtime_value f loc name)
+        (gen_right_to_left gen f env args)
   | ("read_float" | "read_float_opt" | "float_of_string_opt") ->
       apply_regs f (runtime_value f loc name)
         (gen_right_to_left gen f env args)
@@ -4521,14 +4850,14 @@ and gen_stdlib_module f env loc m name args =
      current; quick_stat reports the last sweep without paying for
      a new one. compact collects and cannot do more, because a
      non-moving collector has nothing to slide together, and
-     compactions stays zero rather than pretending. Finalisers,
-     alarms and the control record refuse by name: a finaliser that
-     silently never runs, or a Gc.set that silently changes nothing,
-     would be worse than the refusal. *)
+     compactions stays zero rather than pretending. Finalisers and
+     alarms are real now, over the collector's registry; the control
+     record still refuses by name, because a Gc.set that silently
+     changes nothing would be worse than the refusal. *)
   | ("Gc", ("stat" | "quick_stat")) ->
       arity 1;
       let _ = regs () in
-      if name = "stat" then ignore (call "ocaml_gc_collect_now" []);
+      if name = "stat" then (ignore (call "ocaml_gc_collect_now" []); check_exn f);
       let w i = tag_int f (call "ocaml_gc_stat_word" [ string_of_int i ]) in
       let fw i =
         let n = call "ocaml_gc_stat_word" [ string_of_int i ] in
@@ -4565,19 +4894,50 @@ and gen_stdlib_module f env loc m name args =
       arity 1;
       let _ = regs () in
       let _ = call "ocaml_gc_collect_now" [] in
+      check_exn f;
       unit_reg f
   | ("Gc", "major_slice") ->
       arity 1;
       let _ = regs () in
       let _ = call "ocaml_gc_collect_now" [] in
+      check_exn f;
       imm_reg f 0L
-  | ("Gc", ("finalise" | "finalise_last" | "finalise_release")) ->
-      unsupported loc
-        "Stdlib.Gc.%s (the collector runs no finalisers yet, and one \
-         that silently never ran would be worse than this refusal; \
-         channels therefore leak their fd until that section)"
-        name
-  | ("Gc", ("get" | "set" | "create_alarm" | "delete_alarm" | "print_stat"
+  (* Finalisers and alarms over the registry in the collector. A
+     collection queues the calls and an explicit Gc call runs them
+     before it returns, so an exception from a finaliser surfaces
+     here, on the ordinary channel, the way stock has it. *)
+  | ("Gc", ("finalise" | "finalise_last")) ->
+      arity 2;
+      (match regs () with
+       | [ clos; v ] ->
+           let kind = if name = "finalise" then "0" else "1" in
+           let r = call "ocaml_gc_finalise_register" [ kind; clos; v ] in
+           raise_if f (test_eq f r 0L)
+             (fun () -> raise_invalid f "Gc.finalise");
+           unit_reg f
+       | _ -> assert false)
+  | ("Gc", "finalise_release") ->
+      arity 1;
+      let _ = regs () in
+      let _ = call "ocaml_gc_run_pending" [] in
+      check_exn f;
+      unit_reg f
+  | ("Gc", "create_alarm") ->
+      arity 1;
+      (match regs () with
+       | [ clos ] -> tag_int f (call "ocaml_gc_alarm_create" [ clos ])
+       | _ -> assert false)
+  | ("Gc", "delete_alarm") ->
+      arity 1;
+      (match regs () with
+       | [ id ] ->
+           let _ = call "ocaml_gc_alarm_delete" [ untag f id ] in
+           unit_reg f
+       | _ -> assert false)
+  | ("Gc", "print_stat") ->
+      arity 1;
+      apply_regs f (runtime_value f loc "gc_print_stat") (regs ())
+  | ("Gc", ("get" | "set"
             | "get_minor_free" | "get_bucket" | "get_credit"
             | "huge_fallback_count" | "eventlog_pause" | "eventlog_resume")) ->
       unsupported loc
@@ -5523,13 +5883,14 @@ let runtime = {|
 @const OCAML_GC_MMAP = utf8:"mmap failed during GC setup, errno "
 @const OCAML_GC_MPROTECT = utf8:"mprotect failed while growing the heap, errno "
 @const OCAML_GC_SHADOW = utf8:"shadow stack overflow (32 MiB of roots; recursion this deep wants a bigger shadow stack, not a silent truncation)"
-@const OCAML_GC_TAG = utf8:"marker met tag 249/251, which this compiler never emits; the heap is corrupt or a new block shape landed without teaching the marker"
+@const OCAML_GC_TAG = utf8:"marker met tag 249, which this compiler never emits; the heap is corrupt or a new block shape landed without teaching the marker"
 @const OCAML_GC_OOM = utf8:"out of memory: requested words "
 @const OCAML_GC_OOM2 = utf8:", heap words "
 @const OCAML_GC_OOM3 = utf8:", live words after collecting "
 @const OCAML_GC_OOM4 = utf8:", collections "
 @const OCAML_GC_OOM5 = utf8:", cap words "
 @const OCAML_GC_OOM6 = utf8:" (raise OCAML_SA_GC_MAX_KB if the working set is real)"
+@const OCAML_GC_FINQ = utf8:"finaliser queue or registry overflow (half a million live entries; this is a limit, not a silent drop)"
 @const OCAML_GC_V1 = utf8:"collect "
 @const OCAML_GC_V2 = utf8:": live words "
 @const OCAML_GC_V3 = utf8:", heap words "
@@ -5742,6 +6103,14 @@ L_9:
     ms = add ms, 4096
     mstack = call @ocaml_gc_mmap(ms, 3)
     store st+64, mstack as i64
+    ephe = call @ocaml_gc_mmap(ms, 3)
+    store st+192, ephe as i64
+    fin = call @ocaml_gc_mmap(16777216, 3)
+    store st+208, fin as i64
+    pend = call @ocaml_gc_mmap(16777216, 3)
+    store st+224, pend as i64
+    alarms = call @ocaml_gc_mmap(1048576, 3)
+    store st+240, alarms as i64
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -5958,8 +6327,10 @@ L_3:
 // field 1 is an odd closinfo the validator would skip anyway. An
 // exception identifier (248) follows its name. Strings, floats,
 // float arrays and custom blocks (252..255) are leaves; the custom
-// kind word is a bare 32/64/65, not a pointer. Tags 249 and 251 are
-// never emitted, so meeting one means corruption and says so.
+// kind word is a bare 32/64/65, not a pointer. An ephemeron (251)
+// is noted for the fixpoint and never followed here, because its
+// keys must not keep anything alive. Tag 249 is never emitted, so
+// meeting one means corruption and says so.
 @ocaml_gc_scan(st: i64, v: i64) -> void:
 L_ENTRY:
     hdr = load v-8 as i64
@@ -5972,9 +6343,21 @@ L_1:
     br a -> L_BAD, L_2
 L_2:
     b = eq tag, 251
-    br b -> L_BAD, L_3
+    br b -> L_EPHE, L_3
+L_EPHE:
+    small = slt words, 2
+    br small -> L_DONE, L_EPHE1
+L_EPHE1:
+    n2 = load st+200 as i64
+    arr = load st+192 as i64
+    off2 = mul n2, 8
+    q2 = add arr, off2
+    store q2+0, v as i64
+    n2 = add n2, 1
+    store st+200, n2 as i64
+    return
 L_BAD:
-    r = call @ocaml_gc_fatal(&OCAML_GC_TAG, 132)
+    r = call @ocaml_gc_fatal(&OCAML_GC_TAG, 128)
     return
 L_3:
     c = eq tag, 247
@@ -6031,21 +6414,47 @@ L_L:
     store st+136, p as i64
     return
 
-@ocaml_gc_collect(st: i64) -> void:
+// ---------- ephemerons, finalisers, alarms ----------
+//
+// An ephemeron is the stock block, because the vendored weak.ml and
+// ephemeron.ml count its fields: tag 251, field 0 a link word we
+// leave at zero, field 1 the data, fields 2.. the keys, and zero
+// for an empty slot where stock keeps a shared caml_ephe_none block
+// (Obj can see that difference; the Weak and Ephemeron surfaces
+// cannot, and RESULT records it). A weak array is the same block
+// with the data slot always empty, exactly as in weak.h.
+//
+// The marker never follows an ephemeron when it first meets one. It
+// notes the block and moves on, and once the ordinary graph is
+// marked, a fixpoint pass marks the data of every ephemeron whose
+// keys are all alive, then drains and repeats, because one
+// ephemeron's data can be another one's key. That is the whole
+// semantics in one place: keys do not keep anything alive, data
+// does not keep keys alive, and data lives precisely as long as
+// every key does. Cleaning runs after finalisers have had their
+// chance to resurrect a value, which is why a resurrected key is
+// still in its weak array afterwards, as stock has it.
+//
+// Finalisers live in a registry outside the heap (state+208, 32
+// bytes an entry: value, closure, kind, padding). The collector
+// marks the closures but never the values. A Gc.finalise entry
+// whose value came up unmarked keeps the value alive for this
+// cycle and queues the call, so resurrection is real; a
+// finalise_last entry only queues once the value is still unmarked
+// after that, which is what makes it last. Queued calls run at a
+// safe point, not inside the sweep: an explicit Gc call runs them
+// before it returns, and an automatic collection leaves them for
+// the next allocation that is not holding bounce arguments or a
+// pending exception, because running user code on top of the
+// trampoline's argument area would corrupt the call in flight. An
+// exception from a finaliser stops the queue where it is; the rest
+// stay queued for finalise_release or the next cycle.
+
+@ocaml_gc_drain(st: i64) -> void:
 L_ENTRY:
-    t0 = call @sa_time_instant_ns()
-    c0 = call @sa_time_cpu_ns()
-    store st+72, 0 as i64
-    call @ocaml_gc_mark_bounce(st)
-    shb = load st+32 as i64
-    sht = load st+40 as i64
-    shn = sub sht, shb
-    shn = sdiv shn, 8
-    call @ocaml_gc_mark_range(st, shb, shn)
-L_MARK:
     top = load st+72 as i64
     more = sgt top, 0
-    br more -> L_POP, L_SWEEP
+    br more -> L_POP, L_DONE
 L_POP:
     top = sub top, 1
     store st+72, top as i64
@@ -6054,7 +6463,610 @@ L_POP:
     p = add ms, off
     v = load p+0 as i64
     call @ocaml_gc_scan(st, v)
-    jmp L_MARK
+    jmp L_ENTRY
+L_DONE:
+    return
+
+// 0 empty, 1 alive, 2 a heap object nobody marked. An immediate is
+// alive (an int key never dies, probed), and so is an even word
+// that is not one of our objects, because the collector has no
+// business erasing what it did not allocate.
+@ocaml_gc_key_state(st: i64, k: i64) -> i64:
+L_ENTRY:
+    z = eq k, 0
+    br z -> L_EMPTY, L_1
+L_EMPTY:
+    return 0
+L_1:
+    ok = call @ocaml_gc_is_obj(st, k)
+    br ok -> L_OBJ, L_ALIVE
+L_ALIVE:
+    return 1
+L_OBJ:
+    hdr = load k-8 as i64
+    marked = and hdr, 256
+    br marked -> L_ALIVE2, L_DEAD
+L_ALIVE2:
+    return 1
+L_DEAD:
+    return 2
+
+@ocaml_gc_ephe_fixpoint(st: i64) -> void:
+L_ENTRY:
+    changed = 0
+    i = 0
+L_C:
+    n = load st+200 as i64
+    more = slt i, n
+    br more -> L_ONE, L_PASS
+L_ONE:
+    arr = load st+192 as i64
+    off = mul i, 8
+    p = add arr, off
+    e = load p+0 as i64
+    data = load e+8 as i64
+    ds = call @ocaml_gc_key_state(st, data)
+    want = eq ds, 2
+    br want -> L_KEYS, L_NEXT
+L_KEYS:
+    hdr = load e-8 as i64
+    words = lshr hdr, 10
+    j = 2
+    alive = 1
+L_KC:
+    more2 = slt j, words
+    br more2 -> L_K1, L_KD
+L_K1:
+    off2 = mul j, 8
+    q = add e, off2
+    k = load q+0 as i64
+    ks = call @ocaml_gc_key_state(st, k)
+    dead = eq ks, 2
+    br dead -> L_DEAD, L_KN
+L_DEAD:
+    alive = 0
+L_KN:
+    j = add j, 1
+    jmp L_KC
+L_KD:
+    br alive -> L_MARK, L_NEXT
+L_MARK:
+    call @ocaml_gc_mark_value(st, data)
+    changed = 1
+L_NEXT:
+    i = add i, 1
+    jmp L_C
+L_PASS:
+    call @ocaml_gc_drain(st)
+    br changed -> L_ENTRY, L_DONE
+L_DONE:
+    return
+
+@ocaml_gc_ephe_clean(st: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    n = load st+200 as i64
+    more = slt i, n
+    br more -> L_ONE, L_DONE
+L_ONE:
+    arr = load st+192 as i64
+    off = mul i, 8
+    p = add arr, off
+    e = load p+0 as i64
+    hdr = load e-8 as i64
+    words = lshr hdr, 10
+    j = 2
+    release = 0
+L_KC:
+    more2 = slt j, words
+    br more2 -> L_K1, L_KD
+L_K1:
+    off2 = mul j, 8
+    q = add e, off2
+    k = load q+0 as i64
+    ks = call @ocaml_gc_key_state(st, k)
+    dead = eq ks, 2
+    br dead -> L_DEAD, L_KN
+L_DEAD:
+    store q+0, 0 as i64
+    release = 1
+L_KN:
+    j = add j, 1
+    jmp L_KC
+L_KD:
+    br release -> L_REL, L_NEXT
+L_REL:
+    store e+8, 0 as i64
+L_NEXT:
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return
+
+// Queue one call: closure, argument, kind (0 finalise, 1 last,
+// 2 alarm; last and alarm take unit). The queue is a fixed
+// reservation, and filling it is a loud fatal, not a dropped
+// finaliser.
+@ocaml_gc_queue(st: i64, clos: i64, arg: i64, kind: i64) -> void:
+L_ENTRY:
+    n = load st+232 as i64
+    full = sge n, 524280
+    br full -> L_FULL, L_OK
+L_FULL:
+    r = call @ocaml_gc_fatal(&OCAML_GC_FINQ, 102)
+    return
+L_OK:
+    base = load st+224 as i64
+    off = mul n, 32
+    p = add base, 32
+    p = add p, off
+    store p+0, clos as i64
+    store p+8, arg as i64
+    store p+16, kind as i64
+    n = add n, 1
+    store st+232, n as i64
+    return
+
+// The roots the registry owns: every active finaliser closure,
+// every alarm closure, and the queued calls that have not run yet
+// (their values were kept alive on purpose). Registered values
+// themselves are exactly what must not be marked.
+@ocaml_gc_mark_registry(st: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    n = load st+216 as i64
+    more = slt i, n
+    br more -> L_ONE, L_ALARMS
+L_ONE:
+    base = load st+208 as i64
+    off = mul i, 32
+    p = add base, off
+    kind = load p+16 as i64
+    act = sge kind, 0
+    br act -> L_M, L_N
+L_M:
+    clos = load p+8 as i64
+    call @ocaml_gc_mark_value(st, clos)
+L_N:
+    i = add i, 1
+    jmp L_C
+L_ALARMS:
+    i = 0
+L_AC:
+    n = load st+248 as i64
+    more = slt i, n
+    br more -> L_A1, L_PEND
+L_A1:
+    base = load st+240 as i64
+    off = mul i, 16
+    p = add base, 16
+    p = add p, off
+    id = load p+8 as i64
+    act = sgt id, 0
+    br act -> L_AM, L_AN
+L_AM:
+    clos = load p+0 as i64
+    call @ocaml_gc_mark_value(st, clos)
+L_AN:
+    i = add i, 1
+    jmp L_AC
+L_PEND:
+    base = load st+224 as i64
+    i = load base+8 as i64
+L_PC:
+    n = load st+232 as i64
+    more = slt i, n
+    br more -> L_P1, L_DONE
+L_P1:
+    base = load st+224 as i64
+    off = mul i, 32
+    p = add base, 32
+    p = add p, off
+    clos = load p+0 as i64
+    call @ocaml_gc_mark_value(st, clos)
+    arg = load p+8 as i64
+    call @ocaml_gc_mark_value(st, arg)
+    i = add i, 1
+    jmp L_PC
+L_DONE:
+    return
+
+// One pass over the registry, newest first, for entries of one
+// kind whose value nobody marked. Kind 0 marks the value before
+// queueing (resurrection); kind 1 runs after that pass and a fresh
+// fixpoint, so it only fires when the value is really going.
+@ocaml_gc_fin_scan(st: i64, want: i64) -> void:
+L_ENTRY:
+    i = load st+216 as i64
+L_C:
+    more = sgt i, 0
+    br more -> L_ONE, L_DONE
+L_ONE:
+    i = sub i, 1
+    base = load st+208 as i64
+    off = mul i, 32
+    p = add base, off
+    kind = load p+16 as i64
+    mine = eq kind, want
+    br mine -> L_CHK, L_C
+L_CHK:
+    v = load p+0 as i64
+    ok = call @ocaml_gc_is_obj(st, v)
+    br ok -> L_OBJ, L_C
+L_OBJ:
+    hdr = load v-8 as i64
+    marked = and hdr, 256
+    br marked -> L_C, L_FIRE
+L_FIRE:
+    store p+16, -1 as i64
+    clos = load p+8 as i64
+    z = eq want, 0
+    br z -> L_KEEP, L_LAST
+L_KEEP:
+    // Queue only. Marking here would make the value look live to
+    // its other finalisers, and three finalisers on one value
+    // would run one per cycle; the caller marks the queued values
+    // once the scan is done.
+    call @ocaml_gc_queue(st, clos, v, 0)
+    jmp L_C
+L_LAST:
+    call @ocaml_gc_queue(st, clos, 1, 1)
+    jmp L_C
+L_DONE:
+    return
+
+@ocaml_gc_queue_alarms(st: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    n = load st+248 as i64
+    more = slt i, n
+    br more -> L_ONE, L_DONE
+L_ONE:
+    base = load st+240 as i64
+    off = mul i, 16
+    p = add base, 16
+    p = add p, off
+    id = load p+8 as i64
+    act = sgt id, 0
+    br act -> L_Q, L_N
+L_Q:
+    clos = load p+0 as i64
+    call @ocaml_gc_queue(st, clos, 1, 2)
+L_N:
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return
+
+// Run the queued calls, if this is a place user code can run. The
+// bounce buffer says: a pending bounce or argument count means the
+// trampoline is holding a call in its argument area, and a pending
+// exception means nobody has dealt with the last failure yet. The
+// running flag keeps a finaliser that allocates (and collects)
+// from re-entering the queue underneath itself; the outer loop
+// picks up whatever the inner collection added.
+@ocaml_gc_run_pending() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    base = load st+224 as i64
+    z = eq base, 0
+    br z -> L_NO, L_1
+L_1:
+    running = load base+0 as i64
+    br running -> L_NO, L_2
+L_2:
+    idx = load base+8 as i64
+    n = load st+232 as i64
+    any = slt idx, n
+    br any -> L_3, L_NO
+L_3:
+    b = load st+24 as i64
+    z2 = eq b, 0
+    br z2 -> L_NO, L_4
+L_4:
+    flag = load b+0 as i64
+    br flag -> L_NO, L_5
+L_5:
+    cnt = load b+16 as i64
+    br cnt -> L_NO, L_6
+L_6:
+    pend = load b+24 as i64
+    br pend -> L_NO, L_GO
+L_NO:
+    return 1
+L_GO:
+    store base+0, 1 as i64
+    fr = call @ocaml_gc_shadow_push(2)
+    buf = stack_alloc 8
+L_C:
+    idx = load base+8 as i64
+    n = load st+232 as i64
+    more = slt idx, n
+    br more -> L_ONE, L_DONE
+L_ONE:
+    off = mul idx, 32
+    p = add base, 32
+    p = add p, off
+    clos = load p+0 as i64
+    arg = load p+8 as i64
+    idx = add idx, 1
+    store base+8, idx as i64
+    store fr+0, clos as i64
+    store fr+8, arg as i64
+    store buf+0, arg as i64
+    r = call @ocaml_apply(clos, buf, 1, b)
+    pend2 = load b+24 as i64
+    br pend2 -> L_DONE, L_C
+L_DONE:
+    idx = load base+8 as i64
+    n = load st+232 as i64
+    all = sge idx, n
+    br all -> L_CLEAR, L_OUT
+L_CLEAR:
+    store st+232, 0 as i64
+    store base+8, 0 as i64
+L_OUT:
+    store base+0, 0 as i64
+    !buf
+    call @ocaml_gc_shadow_restore(fr)
+    return 1
+
+// Register a finaliser. Answers 0 for a value stock refuses (an
+// immediate or an atom, probed), 1 when the entry is in. The
+// registry compacts its dead entries when it fills, and only a
+// registry full of live entries is a fatal.
+@ocaml_gc_finalise_register(kind: i64, clos: i64, v: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    ok = call @ocaml_gc_is_obj(st, v)
+    br ok -> L_1, L_NO
+L_1:
+    hdr = load v-8 as i64
+    words = lshr hdr, 10
+    z = eq words, 0
+    br z -> L_NO, L_GO
+L_NO:
+    return 0
+L_GO:
+    n = load st+216 as i64
+    full = sge n, 524280
+    br full -> L_COMPACT, L_PUT
+L_COMPACT:
+    base = load st+208 as i64
+    i = 0
+    w = 0
+L_CC:
+    more = slt i, n
+    br more -> L_C1, L_CD
+L_C1:
+    off = mul i, 32
+    p = add base, off
+    k = load p+16 as i64
+    act = sge k, 0
+    br act -> L_KEEP, L_CN
+L_KEEP:
+    off2 = mul w, 32
+    q = add base, off2
+    a = load p+0 as i64
+    store q+0, a as i64
+    a = load p+8 as i64
+    store q+8, a as i64
+    store q+16, k as i64
+    w = add w, 1
+L_CN:
+    i = add i, 1
+    jmp L_CC
+L_CD:
+    store st+216, w as i64
+    n = add w, 0
+    full2 = sge n, 524280
+    br full2 -> L_FULL, L_PUT
+L_FULL:
+    r = call @ocaml_gc_fatal(&OCAML_GC_FINQ, 102)
+    return 0
+L_PUT:
+    base = load st+208 as i64
+    off = mul n, 32
+    p = add base, off
+    store p+0, v as i64
+    store p+8, clos as i64
+    store p+16, kind as i64
+    n = add n, 1
+    store st+216, n as i64
+    return 1
+
+@ocaml_gc_alarm_create(clos: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    base = load st+240 as i64
+    id = load base+0 as i64
+    id = add id, 1
+    store base+0, id as i64
+    n = load st+248 as i64
+    full = sge n, 65530
+    br full -> L_FULL, L_PUT
+L_FULL:
+    r = call @ocaml_gc_fatal(&OCAML_GC_FINQ, 102)
+    return 0
+L_PUT:
+    off = mul n, 16
+    p = add base, 16
+    p = add p, off
+    store p+0, clos as i64
+    store p+8, id as i64
+    n = add n, 1
+    store st+248, n as i64
+    return id
+
+@ocaml_gc_alarm_delete(id: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    i = 0
+L_C:
+    n = load st+248 as i64
+    more = slt i, n
+    br more -> L_ONE, L_DONE
+L_ONE:
+    base = load st+240 as i64
+    off = mul i, 16
+    p = add base, 16
+    p = add p, off
+    got = load p+8 as i64
+    mine = eq got, id
+    br mine -> L_DEL, L_N
+L_DEL:
+    store p+8, 0 as i64
+    store p+0, 1 as i64
+L_N:
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return 1
+
+// The ephemeron block operations under Obj.Ephemeron and Weak.
+// Bounds were already checked by the vendored OCaml layer, which
+// owns the stock messages; these only move words and build options.
+@ocaml_ephe_create(n: i64) -> i64:
+L_ENTRY:
+    total = add n, 2
+    e = call @ocaml_alloc(total, 251)
+    return e
+
+@ocaml_ephe_some(v: i64) -> i64:
+L_ENTRY:
+    z = eq v, 0
+    br z -> L_NONE, L_SOME
+L_NONE:
+    return 1
+L_SOME:
+    b = call @ocaml_alloc(1, 0)
+    store b+0, v as i64
+    return b
+
+// A shallow copy for get_copy: a custom block is not copied (stock
+// says so in the .mli, and the probe agreed), an immediate is
+// itself, and everything else is a fresh block with the same header
+// shape and words. The copy allocates once, so the caller's frame
+// holding the original is enough.
+@ocaml_ephe_copy(v: i64) -> i64:
+L_ENTRY:
+    odd = and v, 1
+    br odd -> L_SAME, L_1
+L_1:
+    z = eq v, 0
+    br z -> L_SAME, L_2
+L_2:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    cust = eq tag, 255
+    br cust -> L_SAME, L_3
+L_3:
+    words = lshr hdr, 10
+    z2 = eq words, 0
+    br z2 -> L_SAME, L_GO
+L_GO:
+    b = call @ocaml_alloc(words, tag)
+    call @ocaml_copy_words(b, v, words)
+    return b
+L_SAME:
+    return v
+
+@ocaml_ephe_get(e: i64, i: i64, copy: i64) -> i64:
+L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
+    off = mul i, 8
+    p = add e, off
+    v = load p+0 as i64
+    store fr+0, v as i64
+    z = eq v, 0
+    br z -> L_NONE, L_1
+L_NONE:
+    call @ocaml_gc_shadow_restore(fr)
+    return 1
+L_1:
+    br copy -> L_COPY, L_SOME
+L_COPY:
+    v = call @ocaml_ephe_copy(v)
+    store fr+0, v as i64
+L_SOME:
+    r = call @ocaml_ephe_some(v)
+    call @ocaml_gc_shadow_restore(fr)
+    return r
+
+@ocaml_ephe_blit(e1: i64, o1: i64, e2: i64, o2: i64, n: i64) -> i64:
+L_ENTRY:
+    // Through memmove, so an overlapping blit inside one array
+    // behaves the way the vendored layer promises.
+    a = mul o1, 8
+    src = add e1, a
+    b = mul o2, 8
+    dst = add e2, b
+    nb = mul n, 8
+    r = call @memmove(&dst, &src, nb)
+    return 1
+
+// Shrink a block in place. The sweep walks by header, so the
+// remainder has to become a real free block (its size in the first
+// word, no object bit) or the walk would read an old field as a
+// size. Growing is not a thing truncate can do, and stock leaves
+// it undefined; here it simply does nothing past the old size.
+@ocaml_obj_truncate(x: i64, n: i64) -> i64:
+L_ENTRY:
+    hdr = load x-8 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    neg = slt n, 0
+    br neg -> L_NO, L_1
+L_1:
+    bigger = sge n, words
+    br bigger -> L_NO, L_GO
+L_NO:
+    return 1
+L_GO:
+    total = add words, 2
+    total = and total, -2
+    ntotal = add n, 2
+    ntotal = and ntotal, -2
+    sz = shl n, 10
+    h = or sz, tag
+    store x-8, h as i64
+    rem = sub total, ntotal
+    z = eq rem, 0
+    br z -> L_DONE, L_FREE
+L_FREE:
+    off = mul ntotal, 8
+    p = sub x, 8
+    p = add p, off
+    store p+0, rem as i64
+    store p+8, 0 as i64
+L_DONE:
+    return 1
+
+@ocaml_gc_collect(st: i64) -> void:
+L_ENTRY:
+    t0 = call @sa_time_instant_ns()
+    c0 = call @sa_time_cpu_ns()
+    store st+72, 0 as i64
+    store st+200, 0 as i64
+    call @ocaml_gc_mark_bounce(st)
+    shb = load st+32 as i64
+    sht = load st+40 as i64
+    shn = sub sht, shb
+    shn = sdiv shn, 8
+    call @ocaml_gc_mark_range(st, shb, shn)
+    call @ocaml_gc_mark_registry(st)
+    call @ocaml_gc_drain(st)
+    call @ocaml_gc_ephe_fixpoint(st)
+    call @ocaml_gc_fin_scan(st, 0)
+    call @ocaml_gc_mark_registry(st)
+    call @ocaml_gc_drain(st)
+    call @ocaml_gc_ephe_fixpoint(st)
+    call @ocaml_gc_fin_scan(st, 1)
+    call @ocaml_gc_ephe_clean(st)
+    call @ocaml_gc_queue_alarms(st)
 L_SWEEP:
     slots = add st, 256
     m = call @memset(&slots, 0, 520)
@@ -6430,6 +7442,7 @@ L_12:
 L_ENTRY:
     st = call @ocaml_gc_state()
     call @ocaml_gc_collect(st)
+    r = call @ocaml_gc_run_pending()
     return 1
 
 // The one allocation entry for every OCaml heap block, now over the
@@ -6442,6 +7455,11 @@ L_ENTRY:
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    pq = load st+232 as i64
+    br pq -> L_PEND, L_0
+L_PEND:
+    pr = call @ocaml_gc_run_pending()
+L_0:
     neg = slt n, 0
     br neg -> L_OOM0, L_1
 L_1:
@@ -10253,6 +11271,8 @@ external raw_getcwd : unit -> string = "ocaml_sa_raw_getcwd"
 external raw_exe : unit -> string = "ocaml_sa_raw_exe"
 external raw_exit : int -> 'a = "ocaml_sa_raw_exit"
 external raw_md5 : bytes -> int -> int -> string = "ocaml_sa_raw_md5"
+external gc_finalise_raw : int -> ('a -> unit) -> 'a -> int
+  = "ocaml_sa_gc_finalise"
 
 (* glibc strerror in the C locale, which is what stock prints
    because the OCaml runtime never calls setlocale. Only the errnos
@@ -10647,7 +11667,24 @@ let close_desc fd =
   let r = raw_close fd in
   if r < 0 then sys_error (-r)
 
-let open_in_gen flags perm name = make_chan (open_desc name flags perm)
+(* An input channel nobody closes gives its fd back when the
+   collector finds it dead, which is the debt the GC section
+   recorded. The closure must not capture the channel -- the
+   registry marks closures, so a capturing one would keep its own
+   channel alive for ever. Output channels stay in out_channels
+   for flush_all, as stock keeps its channel list, so they are
+   not the leak. *)
+let chan_finalise c =
+  if c.fd >= 0 then begin
+    let fd = c.fd in
+    c.fd <- -1;
+    ignore (raw_close fd)
+  end
+
+let open_in_gen flags perm name =
+  let c = make_chan (open_desc name flags perm) in
+  ignore (gc_finalise_raw 0 chan_finalise c);
+  c
 let open_in name = open_in_gen [ 0; 7 ] 0 name
 let open_in_bin name = open_in_gen [ 0; 6 ] 0 name
 
@@ -11800,6 +12837,752 @@ let float_of_string_opt s =
   try Some (float_of_string_rt s) with Failure _ -> None
 let read_float () = float_of_string_rt (read_line ())
 let read_float_opt () = float_of_string_opt (read_line ())
+
+(* ---------- Marshal: the stock 4.14.1 wire format ----------
+
+   The format is the one in caml/intext.h (small model: a 20-byte
+   header, then compact codes), and every boundary below was probed
+   against the installed 4.14.1 before it was written down here:
+   small ints stop at 63, INT32 covers exactly the 31-bit range,
+   small blocks need size < 8 and tag < 16, atoms are not counted
+   as objects, strings switch shape at 32 and 256, double arrays at
+   256, shared offsets are obj_counter - position in one, two or
+   four bytes, and a block header past 32 bits goes out as BLOCK64.
+   That is what makes the bytes interchangeable with stock in both
+   directions for ordinary data, which the interop harness checks
+   by having each side read what the other wrote, not just by
+   round-tripping our own output.
+
+   The traversal is an explicit stack on both sides, because a deep
+   list is ordinary data and recursion over it would eat the machine
+   stack. Sharing uses a hash table keyed by address (the collector
+   does not move anything, so an address is an identity for the
+   whole walk, allocations for the output buffer included). A
+   forward block is shortcut to its value, exactly as stock does, so
+   a forced lazy marshals as what it forced to; an unforced one
+   still holds a closure and fails as a functional value.
+
+   Closures are the one place the bytes cannot cross. With the
+   Closures flag we write a code pointer in stock's shape (code
+   0x10, a four-byte offset, a sixteen-byte digest), but the digest
+   carries our own code address, so the same program can read its
+   closure back while stock refuses it by name as an unknown code
+   module -- which is also what stock does with a closure from a
+   different program. Without the flag a closure raises the stock
+   Invalid_argument. Abstract blocks (weak arrays included) raise
+   the stock message too, and custom blocks are the three sized
+   ints, byte for byte; an unknown custom identifier on the way in
+   is the stock Failure. *)
+
+type rawv
+external raw_of : 'a -> rawv = "%identity"
+external raw_to : rawv -> 'a = "%identity"
+external val_is_block : rawv -> bool = "ocaml_sa_val_is_block"
+external val_tag : rawv -> int = "ocaml_sa_val_tag"
+external val_size : rawv -> int = "ocaml_sa_val_size"
+external val_field : rawv -> int -> rawv = "ocaml_sa_val_field"
+external val_set_field : rawv -> int -> rawv -> unit = "ocaml_sa_val_set_field"
+external val_raw_word : rawv -> int -> int64 = "ocaml_sa_val_raw_word"
+external val_set_raw_word : rawv -> int -> int64 -> unit
+  = "ocaml_sa_val_set_raw_word"
+external val_new_block : int -> int -> rawv = "ocaml_sa_val_new_block"
+external val_addr : rawv -> int = "ocaml_sa_val_addr"
+external val_int : rawv -> int = "%identity"
+external val_of_int : int -> rawv = "%identity"
+external arr_length : 'a array -> int = "%array_length"
+external arr_make : int -> 'a -> 'a array = "caml_make_vect"
+(* Array indexing as externals, not syntax: this unit is built
+   first, before any vendored unit exists to resolve Array.get in,
+   and a program that only prints a line should not vendor Array
+   for the marshal tables. *)
+external aget : 'a array -> int -> 'a = "%array_unsafe_get"
+external aset : 'a array -> int -> 'a -> unit = "%array_unsafe_set"
+
+(* Atoms are singletons in stock, and unmarshalling has to hand back
+   the same physical block every time or [a == [||]] stops being
+   true. Tag 0 is the compiler's shared empty array itself. *)
+let m_atoms : rawv array = arr_make 256 (val_of_int 0)
+let () = aset m_atoms 0 (raw_of [||])
+let m_atom tag =
+  let a = aget m_atoms tag in
+  if val_is_block a then a
+  else begin
+    let a = val_new_block tag 0 in
+    aset m_atoms tag a;
+    a
+  end
+
+type mout = {
+  mutable mo_buf : bytes;
+  mutable mo_len : int;
+  mo_sharing : bool;
+  mo_closures : bool;
+  mo_compat32 : bool;
+  mutable mo_objs : int;
+  mutable mo_size32 : int;
+  mutable mo_size64 : int;
+  mutable mo_table : (int * int) list array;
+  mutable mo_entries : int;
+}
+
+let mo_byte o n =
+  if o.mo_len >= bytes_length o.mo_buf then begin
+    let bigger = bytes_create (2 * bytes_length o.mo_buf) in
+    bytes_blit o.mo_buf 0 bigger 0 o.mo_len;
+    o.mo_buf <- bigger
+  end;
+  bytes_unsafe_set o.mo_buf o.mo_len (chr (n land 255));
+  o.mo_len <- o.mo_len + 1
+
+let mo_bytes o b ofs len =
+  for i = 0 to len - 1 do
+    mo_byte o (code (bytes_unsafe_get b (ofs + i)))
+  done
+
+(* Big-endian, the way every multi-byte number in the format goes
+   out except the doubles themselves. *)
+let mo_be o nbytes (n : int64) =
+  for i = nbytes - 1 downto 0 do
+    mo_byte o
+      (Int64.to_int
+         (Int64.logand (Int64.shift_right_logical n (8 * i)) 255L))
+  done
+
+let mo_int o n =
+  if o.mo_compat32 && (n < -1073741824 || n > 1073741823) then
+    failwith "output_value: integer cannot be read back on 32-bit platform";
+  if 0 <= n && n < 64 then mo_byte o (0x40 lor n)
+  else if -128 <= n && n < 128 then begin
+    mo_byte o 0x00; mo_byte o n
+  end else if -32768 <= n && n < 32768 then begin
+    mo_byte o 0x01; mo_be o 2 (Int64.of_int n)
+  end else if -1073741824 <= n && n < 1073741824 then begin
+    mo_byte o 0x02; mo_be o 4 (Int64.of_int n)
+  end else begin
+    mo_byte o 0x03; mo_be o 8 (Int64.of_int n)
+  end
+
+let mo_lookup o addr =
+  let t = o.mo_table in
+  let i = (addr lsr 4) land (arr_length t - 1) in
+  let rec go = function
+    | [] -> -1
+    | (a, pos) :: _ when a = addr -> pos
+    | _ :: r -> go r
+  in
+  go (aget t i)
+
+let mo_remember o addr pos =
+  o.mo_entries <- o.mo_entries + 1;
+  if o.mo_entries > 2 * arr_length o.mo_table then begin
+    let old = o.mo_table in
+    let t = arr_make (2 * arr_length old) [] in
+    for i = 0 to arr_length old - 1 do
+      let rec put = function
+        | [] -> ()
+        | (a, p) :: r ->
+            let j = (a lsr 4) land (arr_length t - 1) in
+            aset t j ((a, p) :: aget t j);
+            put r
+      in
+      put (aget old i)
+    done;
+    o.mo_table <- t
+  end;
+  let t = o.mo_table in
+  let i = (addr lsr 4) land (arr_length t - 1) in
+  aset t i ((addr, pos) :: aget t i)
+
+let mo_shared o pos =
+  let d = o.mo_objs - pos in
+  if d < 256 then begin mo_byte o 0x04; mo_byte o d end
+  else if d < 65536 then begin mo_byte o 0x05; mo_be o 2 (Int64.of_int d) end
+  else if d <= 0xffffffff then begin
+    mo_byte o 0x06; mo_be o 4 (Int64.of_int d)
+  end else begin mo_byte o 0x14; mo_be o 8 (Int64.of_int d) end
+
+let mo_count o s32 s64 =
+  o.mo_objs <- o.mo_objs + 1;
+  o.mo_size32 <- o.mo_size32 + s32;
+  o.mo_size64 <- o.mo_size64 + s64
+
+let mo_double o (bits : int64) =
+  (* Little-endian, CODE_DOUBLE_LITTLE's payload, which is what
+     stock on x86-64 writes. *)
+  for i = 0 to 7 do
+    mo_byte o
+      (Int64.to_int
+         (Int64.logand (Int64.shift_right_logical bits (8 * i)) 255L))
+  done
+
+let mo_block_header o tag size =
+  if size < 8 && tag < 16 then mo_byte o (0x80 lor (size lsl 4) lor tag)
+  else if size < 4194304 then begin
+    mo_byte o 0x08;
+    mo_be o 4 (Int64.of_int ((size lsl 10) lor tag))
+  end else begin
+    mo_byte o 0x13;
+    mo_be o 8
+      (Int64.logor (Int64.shift_left (Int64.of_int size) 10)
+         (Int64.of_int tag))
+  end
+
+type mwork = MW_val of rawv | MW_code of int64
+
+let marshal_to_bytes v flags =
+  let has n =
+    let rec go = function [] -> false | x :: r -> x = n || go r in
+    go flags
+  in
+  let o =
+    { mo_buf = bytes_create 256; mo_len = 20;
+      mo_sharing = not (has 0); mo_closures = has 1;
+      mo_compat32 = has 2; mo_objs = 0; mo_size32 = 0; mo_size64 = 0;
+      mo_table = arr_make 64 []; mo_entries = 0 }
+  in
+  let stack = ref [ MW_val (raw_of v) ] in
+  let push_fields b size =
+    for i = size - 1 downto 0 do
+      stack := MW_val (val_field b i) :: !stack
+    done
+  in
+  while (match !stack with [] -> false | _ -> true) do
+    let item = match !stack with x :: r -> stack := r; x | [] -> assert false in
+    match item with
+    | MW_code addr ->
+        (* Stock's code-pointer shape with our own digest: the code
+           address in the first eight bytes, a marker after it. *)
+        mo_byte o 0x10;
+        mo_be o 4 0L;
+        mo_be o 8 addr;
+        mo_be o 8 0x6f63616d6c2d7361L (* "ocaml-sa" *)
+    | MW_val v0 ->
+        (* Shortcut forwards before anything else, sharing included:
+           the lazy block itself never goes out. *)
+        let v = ref v0 in
+        while val_is_block !v && val_tag !v = 250 && val_size !v >= 1 do
+          v := val_field !v 0
+        done;
+        let v = !v in
+        if not (val_is_block v) then mo_int o (val_int v)
+        else begin
+          let tag = val_tag v in
+          let size = val_size v in
+          if size = 0 then
+            (* Atoms are not objects and carry no size, whatever
+               their tag. *)
+            mo_block_header o tag 0
+          else begin
+            let addr = val_addr v in
+            let seen = if o.mo_sharing then mo_lookup o addr else -1 in
+            if seen >= 0 then mo_shared o seen
+            else begin
+              if o.mo_sharing then mo_remember o addr o.mo_objs;
+              if tag = 252 then begin
+                let b : bytes = raw_to v in
+                let len = bytes_length b in
+                mo_count o (1 + ((len + 4) / 4)) (1 + ((len + 8) / 8));
+                if len < 32 then mo_byte o (0x20 lor len)
+                else if len < 256 then begin mo_byte o 0x09; mo_byte o len end
+                else begin mo_byte o 0x0a; mo_be o 4 (Int64.of_int len) end;
+                mo_bytes o b 0 len
+              end else if tag = 253 then begin
+                mo_count o 3 2;
+                mo_byte o 0x0c;
+                mo_double o (val_raw_word v 0)
+              end else if tag = 254 then begin
+                mo_count o (1 + (2 * size)) (1 + size);
+                if size < 256 then begin mo_byte o 0x0e; mo_byte o size end
+                else begin mo_byte o 0x07; mo_be o 4 (Int64.of_int size) end;
+                for i = 0 to size - 1 do mo_double o (val_raw_word v i) done
+              end else if tag = 255 then begin
+                (* The sized ints, in stock's custom-fixed shape.
+                   Our kind word (32, 64, 65) is where stock keeps
+                   its operations pointer. *)
+                let kind = Int64.to_int (val_raw_word v 0) in
+                let n = val_raw_word v 1 in
+                mo_byte o 0x19;
+                if kind = 32 then begin
+                  mo_count o 3 3;
+                  mo_byte o (code '_'); mo_byte o (code 'i'); mo_byte o 0;
+                  mo_be o 4 n
+                end else if kind = 64 then begin
+                  mo_count o 4 3;
+                  mo_byte o (code '_'); mo_byte o (code 'j'); mo_byte o 0;
+                  mo_be o 8 n
+                end else if kind = 65 then begin
+                  mo_count o 3 3;
+                  mo_byte o (code '_'); mo_byte o (code 'n'); mo_byte o 0;
+                  if -2147483648L <= n && n <= 2147483647L then begin
+                    mo_byte o 1; mo_be o 4 n
+                  end else begin
+                    mo_byte o 2; mo_be o 8 n
+                  end
+                end else
+                  invalid_arg "output_value: abstract value (Custom)"
+              end else if tag = 251 then
+                invalid_arg "output_value: abstract value (Abstract)"
+              else if tag = 247 || tag = 249 then begin
+                if not o.mo_closures then
+                  invalid_arg "output_value: functional value";
+                mo_count o (1 + size) (1 + size);
+                mo_block_header o tag size;
+                (* Field 0 is a code address, not a value; the rest
+                   (closinfo looks like an immediate, then supplied
+                   arguments and captures) walks normally. *)
+                for i = size - 1 downto 1 do
+                  stack := MW_val (val_field v i) :: !stack
+                done;
+                stack := MW_code (val_raw_word v 0) :: !stack
+              end else begin
+                mo_count o (1 + size) (1 + size);
+                mo_block_header o tag size;
+                push_fields v size
+              end
+            end
+          end
+        end
+  done;
+  (* The small-model header. A value whose data or counts pass 32
+     bits wants the big model; that is past anything this heap can
+     hold today, so it refuses by name instead of truncating. *)
+  let data_len = o.mo_len - 20 in
+  if data_len > 0xffffffff || o.mo_objs > 0xffffffff
+     || o.mo_size32 > 0xffffffff || o.mo_size64 > 0xffffffff
+  then
+    failwith
+      "output_value: value too large for the small marshal model \
+       (ocaml-sa does not write the big model yet)";
+  let put32 ofs n =
+    for i = 0 to 3 do
+      bytes_unsafe_set o.mo_buf (ofs + i)
+        (chr ((n lsr (8 * (3 - i))) land 255))
+    done
+  in
+  put32 0 0x8495a6be;
+  put32 4 data_len;
+  put32 8 (if o.mo_sharing then o.mo_objs else 0);
+  put32 12 o.mo_size32;
+  put32 16 o.mo_size64;
+  let out = bytes_create o.mo_len in
+  bytes_blit o.mo_buf 0 out 0 o.mo_len;
+  out
+
+let marshal_to_string v flags = bytes_to_string (marshal_to_bytes v flags)
+
+let marshal_to_buffer buff ofs len v flags =
+  let b = marshal_to_bytes v flags in
+  let n = bytes_length b in
+  if n > len then failwith "Marshal.to_buffer: buffer overflow";
+  bytes_blit b 0 buff ofs n;
+  n
+
+let marshal_to_channel oc v flags = output_bytes oc (marshal_to_bytes v flags)
+
+(* ---------- reading ---------- *)
+
+let mi_bad () = failwith "input_value: ill-formed message"
+
+type min_ = {
+  mi_buf : bytes;
+  mutable mi_pos : int;
+  mi_end : int;
+  mi_objs : rawv array;
+  mutable mi_nobjs : int;
+}
+
+let mi_byte i =
+  if i.mi_pos >= i.mi_end then mi_bad ();
+  let c = code (bytes_unsafe_get i.mi_buf i.mi_pos) in
+  i.mi_pos <- i.mi_pos + 1;
+  c
+
+let mi_be i nbytes =
+  let n = ref 0L in
+  for _ = 1 to nbytes do
+    n := Int64.logor (Int64.shift_left !n 8) (Int64.of_int (mi_byte i))
+  done;
+  !n
+
+let mi_be_signed i nbytes =
+  let n = mi_be i nbytes in
+  let sh = 64 - (8 * nbytes) in
+  Int64.shift_right (Int64.shift_left n sh) sh
+
+let mi_double i little =
+  let n = ref 0L in
+  if little then
+    for k = 0 to 7 do
+      n := Int64.logor !n
+             (Int64.shift_left (Int64.of_int (mi_byte i)) (8 * k))
+    done
+  else n := mi_be i 8;
+  !n
+
+let mi_register i v =
+  if i.mi_nobjs < arr_length i.mi_objs then begin
+    aset i.mi_objs i.mi_nobjs v;
+    i.mi_nobjs <- i.mi_nobjs + 1
+  end
+
+let mi_shared i d =
+  let pos = i.mi_nobjs - d in
+  if d <= 0 || pos < 0 || pos >= i.mi_nobjs then mi_bad ();
+  aget i.mi_objs pos
+
+let mi_string i len =
+  if len < 0 || len > i.mi_end - i.mi_pos then mi_bad ();
+  let b = bytes_create len in
+  bytes_blit i.mi_buf i.mi_pos b 0 len;
+  i.mi_pos <- i.mi_pos + len;
+  let v = raw_of b in
+  mi_register i v;
+  v
+
+let mi_custom i fixed =
+  (* The identifier, NUL-terminated. *)
+  let id = ref "" in
+  let c = ref (mi_byte i) in
+  while !c <> 0 do
+    id := !id ^ bytes_to_string (let b = bytes_create 1 in
+                                 bytes_unsafe_set b 0 (chr !c); b);
+    if string_length !id > 64 then mi_bad ();
+    c := mi_byte i
+  done;
+  if not fixed then ignore (mi_be i 4);
+  let make kind n =
+    let v = val_new_block 255 2 in
+    val_set_raw_word v 0 (Int64.of_int kind);
+    val_set_raw_word v 1 n;
+    mi_register i v;
+    v
+  in
+  if !id = "_i" then make 32 (mi_be_signed i 4)
+  else if !id = "_j" then make 64 (mi_be i 8)
+  else if !id = "_n" then begin
+    let k = mi_byte i in
+    if k = 1 then make 65 (mi_be_signed i 4)
+    else if k = 2 then make 65 (mi_be i 8)
+    else mi_bad ()
+  end else
+    failwith "input_value: unknown custom block identifier"
+
+(* One value's head: either a finished value (or a raw code word),
+   or a fresh block whose fields still have to arrive. The block is
+   registered and delivered to its parent before its fields are
+   read, which is the whole reason cycles work. *)
+type mhead = MH_val of rawv | MH_raw of int64 | MH_block of rawv * int
+
+let mi_head i =
+  let c = mi_byte i in
+  if c >= 0x80 then begin
+    let tag = c land 15 in
+    let size = (c lsr 4) land 7 in
+    if size = 0 then MH_val (m_atom tag)
+    else begin
+      let v = val_new_block tag size in
+      mi_register i v;
+      MH_block (v, size)
+    end
+  end else if c >= 0x40 then MH_val (val_of_int (c land 63))
+  else if c >= 0x20 then MH_val (mi_string i (c land 31))
+  else if c = 0x00 then
+    MH_val (val_of_int (Int64.to_int (mi_be_signed i 1)))
+  else if c = 0x01 then
+    MH_val (val_of_int (Int64.to_int (mi_be_signed i 2)))
+  else if c = 0x02 then
+    MH_val (val_of_int (Int64.to_int (mi_be_signed i 4)))
+  else if c = 0x03 then begin
+    (* Stock truncates an out-of-range 64-bit integer to the int it
+       can hold, probed: 2^62 and friends come back wrapped, not
+       refused. The shift pair does the same 63-bit truncation. *)
+    let n = mi_be i 8 in
+    MH_val (val_of_int (Int64.to_int (Int64.shift_right (Int64.shift_left n 1) 1)))
+  end
+  else if c = 0x04 then MH_val (mi_shared i (mi_byte i))
+  else if c = 0x05 then MH_val (mi_shared i (Int64.to_int (mi_be i 2)))
+  else if c = 0x06 then MH_val (mi_shared i (Int64.to_int (mi_be i 4)))
+  else if c = 0x14 then MH_val (mi_shared i (Int64.to_int (mi_be i 8)))
+  else if c = 0x08 || c = 0x13 then begin
+    let h = if c = 0x08 then mi_be i 4 else mi_be i 8 in
+    let tag = Int64.to_int (Int64.logand h 255L) in
+    let size = Int64.to_int (Int64.shift_right_logical h 10) in
+    if size < 0 || size > i.mi_end - i.mi_pos then mi_bad ();
+    if size = 0 then MH_val (m_atom tag)
+    else if tag >= 251 then mi_bad ()
+    else begin
+      let v = val_new_block tag size in
+      mi_register i v;
+      MH_block (v, size)
+    end
+  end else if c = 0x09 then MH_val (mi_string i (mi_byte i))
+  else if c = 0x0a then MH_val (mi_string i (Int64.to_int (mi_be i 4)))
+  else if c = 0x15 then MH_val (mi_string i (Int64.to_int (mi_be i 8)))
+  else if c = 0x0b || c = 0x0c then begin
+    let bits = mi_double i (c = 0x0c) in
+    let v = val_new_block 253 1 in
+    val_set_raw_word v 0 bits;
+    mi_register i v;
+    MH_val v
+  end else if c = 0x0d || c = 0x0e || c = 0x0f || c = 0x07
+              || c = 0x16 || c = 0x17 then begin
+    let little = c = 0x0e || c = 0x07 || c = 0x17 in
+    let n =
+      if c = 0x0d || c = 0x0e then mi_byte i
+      else if c = 0x16 || c = 0x17 then Int64.to_int (mi_be i 8)
+      else Int64.to_int (mi_be i 4)
+    in
+    if n < 0 || n > (i.mi_end - i.mi_pos) / 8 then mi_bad ();
+    if n = 0 then MH_val (m_atom 0)
+    else begin
+      let v = val_new_block 254 n in
+      mi_register i v;
+      for k = 0 to n - 1 do val_set_raw_word v k (mi_double i little) done;
+      MH_val v
+    end
+  end else if c = 0x10 then begin
+    ignore (mi_be i 4);
+    let addr = mi_be i 8 in
+    let marker = mi_be i 8 in
+    if marker <> 0x6f63616d6c2d7361L then
+      failwith
+        "input_value: unknown code module (a closure marshalled by \
+         another program, or by stock OCaml, cannot run here)";
+    MH_raw addr
+  end else if c = 0x11 then begin
+    (* An infix pointer points inside a closure we already read.
+       Stock programs produce these for mutual recursion; ours never
+       does, and the closure under it would have been refused above,
+       so this is ill-formed here rather than something to guess. *)
+    mi_bad ()
+  end else if c = 0x19 then MH_val (mi_custom i true)
+  else if c = 0x18 || c = 0x12 then MH_val (mi_custom i false)
+  else mi_bad ()
+
+let mi_parse buf start data_len nobjs =
+  let i =
+    { mi_buf = buf; mi_pos = start; mi_end = start + data_len;
+      mi_objs = arr_make nobjs (val_of_int 0); mi_nobjs = 0 }
+  in
+  let root = ref (val_of_int 0) in
+  let have_root = ref false in
+  (* Frames awaiting fields: block, next index, size. *)
+  let stack : (rawv * int * int) list ref = ref [] in
+  let deliver_val v =
+    match !stack with
+    | [] -> root := v; have_root := true
+    | (b, k, size) :: r ->
+        val_set_field b k v;
+        stack := if k + 1 >= size then r else (b, k + 1, size) :: r
+  in
+  let deliver_raw n =
+    match !stack with
+    | [] -> mi_bad ()
+    | (b, k, size) :: r ->
+        val_set_raw_word b k n;
+        stack := if k + 1 >= size then r else (b, k + 1, size) :: r
+  in
+  while not !have_root || (match !stack with [] -> false | _ -> true) do
+    match mi_head i with
+    | MH_val v -> deliver_val v
+    | MH_raw n -> deliver_raw n
+    | MH_block (v, size) ->
+        deliver_val v;
+        stack := (v, 0, size) :: !stack
+  done;
+  !root
+
+let mi_u32 buf ofs =
+  let n = ref 0 in
+  for k = 0 to 3 do
+    n := (!n lsl 8) lor code (bytes_unsafe_get buf (ofs + k))
+  done;
+  !n
+
+let mi_u64 buf ofs =
+  let n = ref 0L in
+  for k = 0 to 7 do
+    n := Int64.logor (Int64.shift_left !n 8)
+           (Int64.of_int (code (bytes_unsafe_get buf (ofs + k))))
+  done;
+  !n
+
+(* (header bytes, data length, object count), or None for a magic
+   that is not marshal at all. Both models read; we only write the
+   small one. *)
+let mi_header buf ofs =
+  let magic = mi_u32 buf ofs in
+  if magic = 0x8495a6be then
+    Some (20, mi_u32 buf (ofs + 4), mi_u32 buf (ofs + 8))
+  else if magic = 0x8495a6bf then
+    Some (32, Int64.to_int (mi_u64 buf (ofs + 8)),
+          Int64.to_int (mi_u64 buf (ofs + 16)))
+  else None
+
+let marshal_data_size buf ofs =
+  match mi_header buf ofs with
+  | Some (_, len, _) -> len
+  | None -> failwith "Marshal.data_size: bad object"
+
+let marshal_from_bytes buf ofs =
+  match mi_header buf ofs with
+  | None -> failwith "input_value: bad object"
+  | Some (hlen, len, nobjs) ->
+      if len < 0 || nobjs < 0 || nobjs > len + 1
+         || ofs + hlen + len > bytes_length buf
+      then mi_bad ();
+      raw_to (mi_parse buf (ofs + hlen) len nobjs)
+
+let marshal_from_channel ic =
+  (* Stock's three failures, kept apart: nothing at all is
+     End_of_file, a partial header or partial data is a truncated
+     object, and a wrong magic is a bad object. *)
+  let read_exact buf ofs len =
+    let got = ref 0 in
+    let stop = ref false in
+    while !got < len && not !stop do
+      let n = input ic buf (ofs + !got) (len - !got) in
+      if n = 0 then stop := true else got := !got + n
+    done;
+    !got
+  in
+  let head = bytes_create 32 in
+  let n = read_exact head 0 20 in
+  if n = 0 then raise End_of_file;
+  if n < 20 then failwith "input_value: truncated object";
+  let magic = mi_u32 head 0 in
+  let hlen =
+    if magic = 0x8495a6be then 20
+    else if magic = 0x8495a6bf then 32
+    else failwith "input_value: bad object"
+  in
+  if hlen = 32 && read_exact head 20 12 < 12 then
+    failwith "input_value: truncated object";
+  match mi_header head 0 with
+  | None -> failwith "input_value: bad object"
+  | Some (_, len, nobjs) ->
+      if len < 0 || nobjs < 0 || nobjs > len + 1 then mi_bad ();
+      let buf = bytes_create len in
+      if read_exact buf 0 len < len then
+        failwith "input_value: truncated object";
+      raw_to (mi_parse buf 0 len nobjs)
+
+let output_value oc v = marshal_to_channel oc v []
+let input_value ic = marshal_from_channel ic
+
+(* ---------- Obj shapes and Gc.print_stat ---------- *)
+
+let obj_block_rt tag size =
+  if size < 0 then raise Out_of_memory;
+  let v = val_new_block (tag land 255) size in
+  for i = 0 to size - 1 do val_set_field v i (val_of_int 0) done;
+  v
+
+let obj_dup_rt v =
+  if not (val_is_block v) || val_size v = 0 then v
+  else begin
+    let b = val_new_block (val_tag v) (val_size v) in
+    for i = 0 to val_size v - 1 do
+      val_set_raw_word b i (val_raw_word v i)
+    done;
+    b
+  end
+
+let obj_with_tag_rt tag v =
+  if not (val_is_block v) then v
+  else if val_size v = 0 then m_atom (tag land 255)
+  else begin
+    let b = val_new_block (tag land 255) (val_size v) in
+    for i = 0 to val_size v - 1 do
+      val_set_raw_word b i (val_raw_word v i)
+    done;
+    b
+  end
+
+(* Words reachable from a value, headers included, shared blocks
+   counted once. The walk follows the marker's own rules: a
+   closure's code word is not a value, strings and doubles are
+   leaves, and an ephemeron's keys and data are not followed,
+   because they are not kept alive by it either. *)
+let obj_reachable_rt root =
+  let seen : int list array = arr_make 64 [] in
+  let seen_ref = ref seen in
+  let entries = ref 0 in
+  let fresh addr =
+    entries := !entries + 1;
+    if !entries > 2 * arr_length !seen_ref then begin
+      let old = !seen_ref in
+      let t = arr_make (2 * arr_length old) [] in
+      for i = 0 to arr_length old - 1 do
+        let rec put = function
+          | [] -> ()
+          | a :: r ->
+              let j = (a lsr 4) land (arr_length t - 1) in
+              aset t j (a :: aget t j);
+              put r
+        in
+        put (aget old i)
+      done;
+      seen_ref := t
+    end;
+    let t = !seen_ref in
+    let i = (addr lsr 4) land (arr_length t - 1) in
+    let rec go = function [] -> false | a :: r -> a = addr || go r in
+    if go (aget t i) then false
+    else begin aset t i (addr :: aget t i); true end
+  in
+  let total = ref 0 in
+  let stack = ref [ root ] in
+  while (match !stack with [] -> false | _ -> true) do
+    let v = match !stack with x :: r -> stack := r; x | [] -> assert false in
+    if val_is_block v && fresh (val_addr v) then begin
+      let tag = val_tag v in
+      let size = val_size v in
+      total := !total + 1 + size;
+      if tag < 251 then begin
+        let first = if tag = 247 then 2 else 0 in
+        let last = if tag = 246 || tag = 248 || tag = 250 then 0 else size - 1 in
+        for i = first to last do
+          if i < size then stack := val_field v i :: !stack
+        done
+      end
+    end
+  done;
+  !total
+
+external gc_stat_word : int -> int = "ocaml_sa_gc_stat_word"
+
+let gc_print_stat oc =
+  (* Stock's layout, our readings. One heap means the minor and
+     promoted lines are zero and there is one chunk; the numbers
+     that exist come from the last sweep, as Gc.quick_stat's do. *)
+  let line name n =
+    output_string oc name;
+    let pad = 24 - string_length name in
+    for _ = 1 to (if pad < 1 then 1 else pad) do output_char oc ' ' done;
+    output_string oc (string_of_int n);
+    output_char oc '\n'
+  in
+  line "minor_collections:" 0;
+  line "major_collections:" (gc_stat_word 0);
+  line "compactions:" 0;
+  line "forced_major_collections:" 0;
+  output_char oc '\n';
+  line "minor_words:" 0;
+  line "promoted_words:" 0;
+  line "major_words:" (gc_stat_word 1);
+  output_char oc '\n';
+  line "top_heap_words:" (gc_stat_word 2);
+  line "heap_words:" (gc_stat_word 2);
+  line "live_words:" (gc_stat_word 3);
+  line "free_words:" (gc_stat_word 5);
+  line "largest_free:" (gc_stat_word 7);
+  line "fragments:" 0;
+  output_char oc '\n';
+  line "live_blocks:" (gc_stat_word 4);
+  line "free_blocks:" (gc_stat_word 6);
+  line "heap_chunks:" 1;
+  flush oc
 |runtime}
 
 let typecheck ?source ~includes ~unit input =
@@ -11962,6 +13745,12 @@ let () =
     | "-I" :: d :: rest -> includes := !includes @ [ d ]; parse rest
     | ("-h" | "--help") :: _ ->
         print_endline "usage: ocaml-sa [-I dir] <file.ml>... [-o out.sa]";
+        exit 0
+    | ("-version" | "--version") :: _ ->
+        (* Keep in step with VERSION at the repository root: 0.1.0 was
+           the GC baseline, and each feature or improvement since
+           bumps the last digit. *)
+        print_endline "ocaml-sa 0.1.1 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

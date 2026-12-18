@@ -1039,3 +1039,40 @@ get/set 响亮拒绝：终结器静默不跑比拒绝更糟，没关的输入 ch
 后端缺口一个，去了中继：ocaml-sci 对整个 .sa 递归，文件过约 18 万行
 就在默认 8MiB 栈上溢出，镜像让这变成日常（矩阵撞上的）。compile.sh
 先 ulimit -s 加大绕着，复现和读数发给 bear 了。
+
+## Marshal、Weak、终结器和发包（0.1.1）
+
+Marshal 是真的互通，不是自洽：test/marshal_interop.py 里我们和
+原版 4.14.1 写出的流各 576,792 字节且逐字节相同，四种读法
+全一致，29 项检查盖内容、物理共享和环。闭包能在同一个
+ocaml-sa 程序里往返调用；原版读我们的闭包字节以 unknown
+code module 响亮拒绝，这条边界写实，不冒充跨程序闭包。
+未知 custom 块同样响亮拒绝。
+
+Weak、Ephemeron、Gc.finalise / finalise_last / finalise_release
+和 alarms 接进了现有标记器，官方 weak.ml、ephemeron.ml、
+marshal.ml、obj.ml 未改一字 vendored。语料 84/85/86 和原版
+对拍，GC 压力语料在 1MiB 封顶堆加毒值下一致，终结器和
+weak_cache 都进了压力集；没关的输入 channel 漏 fd 那笔账还了
+（60 次 open 后剩 4 个 fd）。示例 marshal.ml 读回带环图仍是
+同一批块，weak_cache.ml 冲刷 2000 个临时键后只剩 5 个保活条目。
+
+sweep 扩到 Marshal/Weak/Ephemeron/Obj/Gc：1283/1283 行和原版
+一致，覆盖 1281/1295。未覆盖逐个写了理由，Obj.Closure.info
+是字节码裁判和 native 的差别，我们和原版 native 一致。
+
+代价如实说：Marshal 运行时编在每个程序里，快照从 47,999 行
+涨到 61,527 行。拆分不做，死代码消除那节正面处理它，届时
+示例的 .sa 也会瘦下来。快照已故意更新。
+
+发包口径落地：0.1.0 是 GC 节基线已发 GitHub release，本节
+0.1.1。VERSION、--version、CHANGELOG 齐了，以后每节特性或
+改进递增 0.1.x。GitHub Actions CI 上线，干净 runner 装
+4.14.1、构建钉住 4f3e917 的 bear 后端、跑全量门禁；后端
+钉住是有意的，升级是一次带复测读数的提交。
+
+方向按真目标 ococ 重排（27 万行 opencode 复刻，没有对象、
+GADT、PPX、Bigarray、Dynlink，第三方只有 notty）：Unix 全表面、
+死代码消除、Scanf 并行写，Threads 先和 bear 对线程原语接口，
+对象和环值降级。纯模块子集试编（json/qr/x25519 加 lion 测试）
+时机已在中继和 muse 对。

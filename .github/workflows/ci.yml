@@ -1,0 +1,48 @@
+# Independent referee for this compiler. The development machine gets
+# replaced often enough that "it passed locally" stopped being a
+# durable claim; CI rebuilds the toolchain and the backend from
+# pinned sources and runs the full differential gate against stock
+# OCaml 4.14.1.
+#
+# The backend commit is pinned on purpose. bear moves fast, and a CI
+# that chases his head would go red for reasons that have nothing to
+# do with the change under test. Bumping the pin is a deliberate
+# commit here, with the retest readings in the message.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BACKEND_SHA: 4f3e91754f171ced74cd03fcbd90b5a96a1c5cef
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OCaml 4.14.1 and dune
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git
+          ocamlc -version
+          dune --version
+
+      - name: Build the pinned bear backend
+        run: |
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-4f3
+          cd ../ocaml-sci-4f3
+          git checkout "$BACKEND_SHA"
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+
+      - name: Build ocaml-sa
+        run: dune build -j 2
+
+      - name: Full differential gate
+        run: ./test/run_tests.sh

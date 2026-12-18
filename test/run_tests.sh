@@ -33,15 +33,15 @@ declare -A WANT=(
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
-  [n15_array_map]="Stdlib.output_value (Marshal is its own section"
-  [n16_array_unsafe]="Stdlib.Marshal.to_string (not vendored"
-  [n11_unsafe]="Stdlib.Gc.finalise (the collector runs no finalisers yet"
+  [n15_array_map]="Stdlib.Callback.register (not vendored"
+  [n16_array_unsafe]="Stdlib.Printexc.record_backtrace (not vendored"
+  [n11_unsafe]="Stdlib.Gc.get (one non-moving heap has no minor heap"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.acosh (not in this slice"
   [n18_int64_of_string]="Stdlib.Int64.of_string"
   [n23_sig_label_order]="is not compatible with the type"
-  [n24_sys]="Stdlib.Weak.length (not vendored"
+  [n24_sys]="Stdlib.Gc.eventlog_pause (one non-moving heap"
   [n25_missing_label]="has type b:int -> int"
   [n19_recmodule]="external primitive caml_f (no row in the primitive table"
   [n20_first_class]="module alias to Unix (its module is not part of this compilation)"
@@ -159,7 +159,7 @@ fi
 # oracle. Update it deliberately with UPDATE_SNAPSHOTS=1 when a
 # section changes the runtime or the lowering on purpose, and say
 # so in RESULT.
-"$HERE/_build/default/bin/main.exe" "$HERE/test/snapshot/prog.ml" -o "$WORK/snapshot.sa" 2> "$WORK/snapshot.diag"
+(cd "$HERE" && ./_build/default/bin/main.exe test/snapshot/prog.ml -o "$WORK/snapshot.sa") 2> "$WORK/snapshot.diag"
 if [ "${UPDATE_SNAPSHOTS:-0}" = 1 ]; then cp "$WORK/snapshot.sa" "$HERE/test/snapshot/prog.sa.expected"; fi
 if cmp -s "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa"; then
   echo "ok   snapshot (.sa byte-identical)"; pass=$((pass+1))
@@ -210,6 +210,13 @@ if python3 "$HERE/test/gc_gate.py" > "$WORK/gc_gate.log" 2>&1; then
   echo "ok   $(cat "$WORK/gc_gate.log")"; pass=$((pass+1))
 else
   echo "FAIL gc-gate"; sed 's/^/  /' "$WORK/gc_gate.log"; fail=$((fail+1)); failed="$failed gc-gate"
+fi
+# Marshal interop: stock and ours each write a stream of values, the
+# files must be byte-identical, and each side reads the other's.
+if python3 "$HERE/test/marshal_interop.py" > "$WORK/marshal.log" 2>&1; then
+  echo "ok   $(cat "$WORK/marshal.log")"; pass=$((pass+1))
+else
+  echo "FAIL marshal-interop"; sed 's/^/  /' "$WORK/marshal.log"; fail=$((fail+1)); failed="$failed marshal-interop"
 fi
 if python3 "$HERE/test/run_gc.py" > "$WORK/gc.log" 2>&1; then
   echo "ok   $(cat "$WORK/gc.log")"; pass=$((pass+1))

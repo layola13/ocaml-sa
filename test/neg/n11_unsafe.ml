@@ -1,1 +1,2 @@
-let () = Gc.finalise (fun _ -> ()) (ref 1)
+let x = Gc.get ()
+let () = ignore x
