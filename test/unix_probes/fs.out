@@ -1,0 +1,112 @@
+== metadata: lstat offsets (fixture: f1 5 bytes 640, adir, lnk->f1, dlnk->adir, broken, fifo1)
+metadata(f1) ret=0 errno=0 
+  dev=90 ino=4184 nlink=1 mode=33184 uid=65534 gid=65534 rdev=0 size=5 atime=1797556938 atime_ns=912329176 mtime=1797556938 mtime_ns=913413942 ctime=1797556939 ctime_ns=26329181 
+metadata(adir) ret=0 errno=0 
+  dev=90 ino=4185 nlink=2 mode=16888 uid=65534 gid=65534 rdev=0 size=60 atime=1797556939 atime_ns=26329181 mtime=1797556938 mtime_ns=916329177 ctime=1797556939 ctime_ns=26329181 
+metadata(lnk) ret=0 errno=0 
+  dev=90 ino=4187 nlink=1 mode=41471 uid=65534 gid=65534 rdev=0 size=2 atime=1797556938 atime_ns=918329177 mtime=1797556938 mtime_ns=918329177 ctime=1797556939 ctime_ns=26329181 
+metadata(dlnk) ret=0 errno=0 
+  dev=90 ino=4188 nlink=1 mode=41471 uid=65534 gid=65534 rdev=0 size=4 atime=1797556938 atime_ns=920329177 mtime=1797556938 mtime_ns=920329177 ctime=1797556939 ctime_ns=26329181 
+metadata(broken) ret=0 errno=0 
+  dev=90 ino=4189 nlink=1 mode=41471 uid=65534 gid=65534 rdev=0 size=6 atime=1797556938 atime_ns=921329177 mtime=1797556938 mtime_ns=921329177 ctime=1797556939 ctime_ns=26329181 
+metadata(fifo1) ret=0 errno=0 
+  dev=90 ino=4191 nlink=1 mode=4512 uid=65534 gid=65534 rdev=0 size=0 atime=1797556939 atime_ns=18329180 mtime=1797556939 mtime_ns=18329180 ctime=1797556939 ctime_ns=26329181 
+metadata(/dev/null) ret=0 errno=0 
+  dev=86 ino=4 nlink=1 mode=8630 uid=0 gid=0 rdev=259 size=0 atime=1797554294 atime_ns=742163969 mtime=1797554294 mtime_ns=742163969 ctime=1797554294 ctime_ns=742163969 
+metadata(nosuch) ret=3 errno=2 
+metadata(f1/sub) ret=6 errno=20 
+== stat route: O_PATH then canonicalize then metadata of that
+open(lnk, O_PATH) ret=0 errno=20 fd=3
+canonicalize(lnk) ret=0 errno=20 len=25 [/tmp/unix-probe-6ER26N/f1]
+canonicalize(broken) ret=0 errno=20 len=6 [broken]
+canonicalize(adir/../f1) ret=0 len=25 [/tmp/unix-probe-6ER26N/f1]
+canonicalize(/dev/null) ret=0 len=9 [/dev/null]
+== fstat route: read_link /proc/self/fd/N (fd is the O_PATH fd above, still open)
+read_link(/proc/self/fd/N) ret=0 errno=20 len=25 [/tmp/unix-probe-6ER26N/f1]
+== read_link
+read_link(lnk) ret=0 errno=20 len=2 [f1]
+read_link(f1) ret=1 errno=22 NULL
+read_link(nosuch) ret=3 errno=2 NULL
+read_link(longlnk) ret=0 errno=2 len_only=512 
+metadata(longlnk) (true target len in size) ret=0 errno=2 
+  dev=90 ino=4190 nlink=1 mode=41471 uid=65534 gid=65534 rdev=0 size=600 atime=1797556939 atime_ns=34329181 mtime=1797556939 mtime_ns=16329180 ctime=1797556939 ctime_ns=26329181 
+== chmod/link/symlink/mkfifo/chown/set_times
+set_permissions(f1, 0o751=489) ret=0 errno=2 
+metadata(f1) after chmod ret=0 errno=2 
+  dev=90 ino=4184 nlink=1 mode=33257 uid=65534 gid=65534 rdev=0 size=5 atime=1797556938 atime_ns=912329176 mtime=1797556938 mtime_ns=913413942 ctime=1797556939 ctime_ns=35329181 
+set_permissions(nosuch) ret=3 errno=2 
+set_permissions(lnk, 0o600) follows? ret=0 errno=2 
+metadata(f1) after chmod via link ret=0 errno=2 
+  dev=90 ino=4184 nlink=1 mode=33152 uid=65534 gid=65534 rdev=0 size=5 atime=1797556938 atime_ns=912329176 mtime=1797556938 mtime_ns=913413942 ctime=1797556939 ctime_ns=36213789 
+hard_link(f1, hard1) ret=0 errno=2 
+metadata(hard1) ret=0 errno=2 
+  dev=90 ino=4184 nlink=2 mode=33152 uid=65534 gid=65534 rdev=0 size=5 atime=1797556939 atime_ns=36329181 mtime=1797556938 mtime_ns=913413942 ctime=1797556939 ctime_ns=36329181 
+hard_link(f1, hard1) again ret=6 errno=17 
+hard_link(nosuch, hard2) ret=3 errno=2 
+hard_link(adir, hard3) ret=4 errno=1 
+symlink(f1, sym1) ret=0 errno=1 
+symlink(f1, sym1) again ret=6 errno=17 
+symlink(broken target, sym2) ret=0 errno=17 
+mkfifo(fifo2, 0o640) -- syscall 80 in the backend is chdir, not mknod ret=3 errno=2 
+metadata(fifo2) ret=3 errno=2 
+uid=65534 gid=65534
+chown(f1, own uid/gid, 1, 1) ret=0 errno=2 
+chown(f1, -1, -1 as has=0,0) ret=0 errno=2 
+chown(f1, uid 0, has_uid=1) as nobody ret=4 errno=1 
+chown(nosuch) ret=3 errno=2 
+set_times_ms(f1, 1000000000123, 1100000000456) ret=0 errno=2 
+metadata(f1) after set_times ret=0 errno=2 
+  dev=90 ino=4184 nlink=2 mode=33152 uid=65534 gid=65534 rdev=0 size=5 atime=1000000000 atime_ns=123000000 mtime=1100000000 mtime_ns=456000000 ctime=1797556939 ctime_ns=37329181 
+set_times_ms(f1, 0, 0) ret=0 errno=2 
+metadata(f1) after set_times 0,0 ret=0 errno=2 
+  dev=90 ino=4184 nlink=2 mode=33152 uid=65534 gid=65534 rdev=0 size=5 atime=0 atime_ns=0 mtime=0 mtime_ns=0 ctime=1797556939 ctime_ns=38403925 
+set_times_ms(nosuch) ret=3 errno=2 
+chroot(adir) as nobody (want EPERM, and not to succeed) ret=4 errno=1 
+== custom open flags: APPEND=1024 CREAT=64 TRUNC=512 EXCL=128 NONBLOCK=2048 NOCTTY=256 DSYNC=4096 SYNC=1052672
+open(f1, sa=1 read, custom=APPEND) ret=0 errno=1 fd=3
+write to it (want EBADF)=-1 errno=9 
+open(new1, sa=2 write, custom=CREAT|EXCL, 0o640) ret=0 errno=9 fd=3
+write=5
+sync=0 errno=9 
+truncate 2=0 errno=9 
+truncate 10=0 errno=9 
+metadata(new1) ret=0 errno=9 
+  dev=90 ino=4195 nlink=1 mode=33184 uid=65534 gid=65534 rdev=0 size=10 atime=1797556939 atime_ns=38403925 mtime=1797556939 mtime_ns=39329181 ctime=1797556939 ctime_ns=39329181 
+open(new1, CREAT|EXCL again) ret=6 errno=17 fd=-1000000
+open(new1, write|TRUNC) ret=0 errno=17 fd=3
+metadata(new1) after trunc ret=0 errno=17 
+  dev=90 ino=4195 nlink=1 mode=33184 uid=65534 gid=65534 rdev=0 size=0 atime=1797556939 atime_ns=38403925 mtime=1797556939 mtime_ns=40356846 ctime=1797556939 ctime_ns=40356846 
+open(f1, RDWR sa=3, NONBLOCK|NOCTTY|DSYNC) ret=0 errno=17 fd=3
+open(f1, RDWR, SYNC) ret=0 errno=17 fd=3
+open(adir, read) ret=0 errno=17 fd=3
+read dir fd=-1 errno=21 
+truncate dir fd=1 errno=22 
+open(fifo1, read|NONBLOCK) ret=0 errno=22 fd=3
+read empty fifo nonblock (want EAGAIN=11 or 0?)=0 errno=22 
+== fchown / truncate bad fd / sync bad fd
+open(f1, read) ret=0 errno=22 fd=3
+fchown own=0 errno=22 
+truncate read-only fd=1 errno=22 
+truncate fd 99=2 errno=9 
+sync fd 99=2 errno=9 
+fchown fd 99=2 errno=9 
+== mkfifo on an existing directory (chdir in disguise?)
+mkfifo(adir, 0o640) ret=0 errno=9 
+metadata(inside) -- only there if cwd moved into adir ret=0 errno=9 
+  dev=90 ino=4186 nlink=1 mode=33200 uid=65534 gid=65534 rdev=0 size=3 atime=1797556938 atime_ns=916329177 mtime=1797556938 mtime_ns=917329177 ctime=1797556939 ctime_ns=26329181 
+exit=0
+total 116
+drwxr-xr-x 3 nobody nogroup    280 Dec 18 01:22 .
+drwxrwxrwt 8 root   root      4420 Dec 18 01:22 ..
+drwxrwx--- 2 nobody nogroup     60 Dec 18 01:22 adir
+lrwxrwxrwx 1 nobody nogroup      6 Dec 18 01:22 broken -> nosuch
+lrwxrwxrwx 1 nobody nogroup      4 Dec 18 01:22 dlnk -> adir
+-rw------- 2 nobody nogroup      5 Dec 18 01:22 f1
+prw-r----- 1 nobody nogroup      0 Dec 18 01:22 fifo1
+-rw------- 2 nobody nogroup      5 Dec 18 01:22 hard1
+lrwxrwxrwx 1 nobody nogroup      2 Dec 18 01:22 lnk -> f1
+lrwxrwxrwx 1 nobody nogroup    600 Dec 18 01:22 longlnk -> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+-rw-r----- 1 nobody nogroup      0 Dec 18 01:22 new1
+-rwxr-xr-x 1 nobody nogroup 103120 Dec 18 01:22 prog
+lrwxrwxrwx 1 nobody nogroup      2 Dec 18 01:22 sym1 -> f1
+lrwxrwxrwx 1 nobody nogroup     15 Dec 18 01:22 sym2 -> /no/such/target

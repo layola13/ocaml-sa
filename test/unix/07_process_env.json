@@ -1,0 +1,5 @@
+{
+  "env": {
+    "KOMODO_INH": "from-shell"
+  }
+}

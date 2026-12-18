@@ -1,0 +1,14 @@
+unix_pair ret=0 errno=0 rfd=3 wfd=4
+writing to a pipe with no readers now
+exit=141
+total 56
+drwxr-xr-x 3 nobody nogroup   200 Dec 18 01:22 .
+drwxrwxrwt 8 root   root     4560 Dec 18 01:22 ..
+drwxrwx--- 2 nobody nogroup    60 Dec 18 01:22 adir
+lrwxrwxrwx 1 nobody nogroup     6 Dec 18 01:22 broken -> nosuch
+lrwxrwxrwx 1 nobody nogroup     4 Dec 18 01:22 dlnk -> adir
+-rw-r----- 1 nobody nogroup     5 Dec 18 01:22 f1
+prw-r----- 1 nobody nogroup     0 Dec 18 01:22 fifo1
+lrwxrwxrwx 1 nobody nogroup     2 Dec 18 01:22 lnk -> f1
+lrwxrwxrwx 1 nobody nogroup   600 Dec 18 01:22 longlnk -> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+-rwxr-xr-x 1 nobody nogroup 47296 Dec 18 01:22 prog

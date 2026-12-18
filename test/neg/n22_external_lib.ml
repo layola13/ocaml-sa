@@ -1,1 +1,1 @@
-let () = print_int (Unix.getpid ())
+let () = ignore (Unix.map_file)

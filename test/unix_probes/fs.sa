@@ -1,0 +1,3131 @@
+// probe fs
+@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
+@extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
+@extern sa_fd_close(fd: i32) -> i64
+@extern sa_last_errno() -> i64
+@extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u32, create_mode: u32, custom_flags: u32, &out_handle: ptr) -> i64
+@extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, &out_pos: ptr) -> i64
+@extern sa_std_fs_metadata(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_read_link(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_canonicalize(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_len(&path: ptr, path_len: u64, &out_len: ptr) -> i64
+@extern sa_fs_set_permissions(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_hard_link(&from_path: ptr, from_len: u64, &to_path: ptr, to_len: u64) -> i64
+@extern sa_fs_symlink(&target_path: ptr, target_len: u64, &link_path: ptr, link_len: u64) -> i64
+@extern sa_fs_mkfifo(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
+@extern sa_fs_set_times_ms(&path: ptr, path_len: u64, accessed_ms: i64, modified_ms: i64) -> i64
+@extern sa_fs_file_truncate(file: u64, new_size: u64) -> i64
+@extern sa_fs_file_sync(file: u64) -> i64
+@extern sa_std_fs_remove(&path: ptr, path_len: u64) -> i64
+@extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
+@extern sa_std_fd_is_terminal(handle: u64, &out_flag: ptr) -> i64
+@extern sa_std_process_user_id() -> i64
+@extern sa_std_process_group_id() -> i64
+
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const C_NL = utf8:"\n"
+@const C_MINUS = utf8:"-"
+@const C_HEXD = utf8:"0123456789abcdef"
+@const C_NULL = utf8:"NULL"
+@const C_LEN = utf8:"len="
+@const C_LB = utf8:" ["
+@const C_RB = utf8:"]"
+
+@p_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    call @sa_print_bytes(&C_MINUS, 1)
+    m = sub 0, n
+    call @p_i64(m)
+    return
+L_POS:
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    q = sdiv n, 10
+    call @p_i64(q)
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    call @sa_print_bytes(&buf, 1)
+    !buf
+    return
+
+@p_nl() -> void:
+L_ENTRY:
+    call @sa_print_bytes(&C_NL, 1)
+    return
+
+@p_hex(p: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    v = load a+0 as u8
+    hi = lshr v, 4
+    lo = and v, 15
+    buf = stack_alloc 8
+    h1 = add &C_HEXD, hi
+    c1 = load h1+0 as u8
+    store buf+0, c1 as u8
+    h2 = add &C_HEXD, lo
+    c2 = load h2+0 as u8
+    store buf+1, c2 as u8
+    call @sa_print_bytes(&buf, 2)
+    !buf
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+// descriptor buffer: [b]=len, bytes at b+16 (env/fs/proc families)
+@p_buf(b: i64) -> void:
+L_ENTRY:
+    z = eq b, 0
+    br z -> L_N, L_Y
+L_N:
+    call @sa_print_bytes(&C_NULL, 4)
+    return
+L_Y:
+    call @sa_print_bytes(&C_LEN, 4)
+    n = load b+0 as i64
+    call @p_i64(n)
+    call @sa_print_bytes(&C_LB, 2)
+    d = add b, 16
+    small = slt n, 400
+    br small -> L_P, L_SKIP
+L_P:
+    call @sa_print_bytes(&d, n)
+L_SKIP:
+    call @sa_print_bytes(&C_RB, 1)
+    return
+
+@strlen(p: i64) -> i64:
+L_ENTRY:
+    i = 0
+L_L:
+    a = add p, i
+    v = load a+0 as u8
+    z = eq v, 0
+    br z -> L_E, L_B
+L_B:
+    i = add i, 1
+    jmp L_L
+L_E:
+    return i
+
+@fill(p: i64, n: i64, v: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    store a+0, v as u8
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+@burn(n: i64) -> i64:
+L_ENTRY:
+    i = 0
+    s = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    s = add s, i
+    s = xor s, 2654435769
+    i = add i, 1
+    jmp L_L
+L_E:
+    return s
+
+@const S1 = utf8:"== metadata: lstat offsets (fixture: f1 5 bytes 640, adir, lnk->f1, dlnk->adir, broken, fifo1)"
+@const S2 = utf8:"f1"
+@const S3 = utf8:"metadata(f1) "
+@const S4 = utf8:"ret="
+@const S5 = utf8:" "
+@const S6 = utf8:"errno="
+@const S7 = utf8:" "
+@const S8 = utf8:"  "
+@const S9 = utf8:"dev="
+@const S10 = utf8:" "
+@const S11 = utf8:"ino="
+@const S12 = utf8:" "
+@const S13 = utf8:"nlink="
+@const S14 = utf8:" "
+@const S15 = utf8:"mode="
+@const S16 = utf8:" "
+@const S17 = utf8:"uid="
+@const S18 = utf8:" "
+@const S19 = utf8:"gid="
+@const S20 = utf8:" "
+@const S21 = utf8:"rdev="
+@const S22 = utf8:" "
+@const S23 = utf8:"size="
+@const S24 = utf8:" "
+@const S25 = utf8:"atime="
+@const S26 = utf8:" "
+@const S27 = utf8:"atime_ns="
+@const S28 = utf8:" "
+@const S29 = utf8:"mtime="
+@const S30 = utf8:" "
+@const S31 = utf8:"mtime_ns="
+@const S32 = utf8:" "
+@const S33 = utf8:"ctime="
+@const S34 = utf8:" "
+@const S35 = utf8:"ctime_ns="
+@const S36 = utf8:" "
+@const S37 = utf8:"adir"
+@const S38 = utf8:"metadata(adir) "
+@const S39 = utf8:"ret="
+@const S40 = utf8:" "
+@const S41 = utf8:"errno="
+@const S42 = utf8:" "
+@const S43 = utf8:"  "
+@const S44 = utf8:"dev="
+@const S45 = utf8:" "
+@const S46 = utf8:"ino="
+@const S47 = utf8:" "
+@const S48 = utf8:"nlink="
+@const S49 = utf8:" "
+@const S50 = utf8:"mode="
+@const S51 = utf8:" "
+@const S52 = utf8:"uid="
+@const S53 = utf8:" "
+@const S54 = utf8:"gid="
+@const S55 = utf8:" "
+@const S56 = utf8:"rdev="
+@const S57 = utf8:" "
+@const S58 = utf8:"size="
+@const S59 = utf8:" "
+@const S60 = utf8:"atime="
+@const S61 = utf8:" "
+@const S62 = utf8:"atime_ns="
+@const S63 = utf8:" "
+@const S64 = utf8:"mtime="
+@const S65 = utf8:" "
+@const S66 = utf8:"mtime_ns="
+@const S67 = utf8:" "
+@const S68 = utf8:"ctime="
+@const S69 = utf8:" "
+@const S70 = utf8:"ctime_ns="
+@const S71 = utf8:" "
+@const S72 = utf8:"lnk"
+@const S73 = utf8:"metadata(lnk) "
+@const S74 = utf8:"ret="
+@const S75 = utf8:" "
+@const S76 = utf8:"errno="
+@const S77 = utf8:" "
+@const S78 = utf8:"  "
+@const S79 = utf8:"dev="
+@const S80 = utf8:" "
+@const S81 = utf8:"ino="
+@const S82 = utf8:" "
+@const S83 = utf8:"nlink="
+@const S84 = utf8:" "
+@const S85 = utf8:"mode="
+@const S86 = utf8:" "
+@const S87 = utf8:"uid="
+@const S88 = utf8:" "
+@const S89 = utf8:"gid="
+@const S90 = utf8:" "
+@const S91 = utf8:"rdev="
+@const S92 = utf8:" "
+@const S93 = utf8:"size="
+@const S94 = utf8:" "
+@const S95 = utf8:"atime="
+@const S96 = utf8:" "
+@const S97 = utf8:"atime_ns="
+@const S98 = utf8:" "
+@const S99 = utf8:"mtime="
+@const S100 = utf8:" "
+@const S101 = utf8:"mtime_ns="
+@const S102 = utf8:" "
+@const S103 = utf8:"ctime="
+@const S104 = utf8:" "
+@const S105 = utf8:"ctime_ns="
+@const S106 = utf8:" "
+@const S107 = utf8:"dlnk"
+@const S108 = utf8:"metadata(dlnk) "
+@const S109 = utf8:"ret="
+@const S110 = utf8:" "
+@const S111 = utf8:"errno="
+@const S112 = utf8:" "
+@const S113 = utf8:"  "
+@const S114 = utf8:"dev="
+@const S115 = utf8:" "
+@const S116 = utf8:"ino="
+@const S117 = utf8:" "
+@const S118 = utf8:"nlink="
+@const S119 = utf8:" "
+@const S120 = utf8:"mode="
+@const S121 = utf8:" "
+@const S122 = utf8:"uid="
+@const S123 = utf8:" "
+@const S124 = utf8:"gid="
+@const S125 = utf8:" "
+@const S126 = utf8:"rdev="
+@const S127 = utf8:" "
+@const S128 = utf8:"size="
+@const S129 = utf8:" "
+@const S130 = utf8:"atime="
+@const S131 = utf8:" "
+@const S132 = utf8:"atime_ns="
+@const S133 = utf8:" "
+@const S134 = utf8:"mtime="
+@const S135 = utf8:" "
+@const S136 = utf8:"mtime_ns="
+@const S137 = utf8:" "
+@const S138 = utf8:"ctime="
+@const S139 = utf8:" "
+@const S140 = utf8:"ctime_ns="
+@const S141 = utf8:" "
+@const S142 = utf8:"broken"
+@const S143 = utf8:"metadata(broken) "
+@const S144 = utf8:"ret="
+@const S145 = utf8:" "
+@const S146 = utf8:"errno="
+@const S147 = utf8:" "
+@const S148 = utf8:"  "
+@const S149 = utf8:"dev="
+@const S150 = utf8:" "
+@const S151 = utf8:"ino="
+@const S152 = utf8:" "
+@const S153 = utf8:"nlink="
+@const S154 = utf8:" "
+@const S155 = utf8:"mode="
+@const S156 = utf8:" "
+@const S157 = utf8:"uid="
+@const S158 = utf8:" "
+@const S159 = utf8:"gid="
+@const S160 = utf8:" "
+@const S161 = utf8:"rdev="
+@const S162 = utf8:" "
+@const S163 = utf8:"size="
+@const S164 = utf8:" "
+@const S165 = utf8:"atime="
+@const S166 = utf8:" "
+@const S167 = utf8:"atime_ns="
+@const S168 = utf8:" "
+@const S169 = utf8:"mtime="
+@const S170 = utf8:" "
+@const S171 = utf8:"mtime_ns="
+@const S172 = utf8:" "
+@const S173 = utf8:"ctime="
+@const S174 = utf8:" "
+@const S175 = utf8:"ctime_ns="
+@const S176 = utf8:" "
+@const S177 = utf8:"fifo1"
+@const S178 = utf8:"metadata(fifo1) "
+@const S179 = utf8:"ret="
+@const S180 = utf8:" "
+@const S181 = utf8:"errno="
+@const S182 = utf8:" "
+@const S183 = utf8:"  "
+@const S184 = utf8:"dev="
+@const S185 = utf8:" "
+@const S186 = utf8:"ino="
+@const S187 = utf8:" "
+@const S188 = utf8:"nlink="
+@const S189 = utf8:" "
+@const S190 = utf8:"mode="
+@const S191 = utf8:" "
+@const S192 = utf8:"uid="
+@const S193 = utf8:" "
+@const S194 = utf8:"gid="
+@const S195 = utf8:" "
+@const S196 = utf8:"rdev="
+@const S197 = utf8:" "
+@const S198 = utf8:"size="
+@const S199 = utf8:" "
+@const S200 = utf8:"atime="
+@const S201 = utf8:" "
+@const S202 = utf8:"atime_ns="
+@const S203 = utf8:" "
+@const S204 = utf8:"mtime="
+@const S205 = utf8:" "
+@const S206 = utf8:"mtime_ns="
+@const S207 = utf8:" "
+@const S208 = utf8:"ctime="
+@const S209 = utf8:" "
+@const S210 = utf8:"ctime_ns="
+@const S211 = utf8:" "
+@const S212 = utf8:"/dev/null"
+@const S213 = utf8:"metadata(/dev/null) "
+@const S214 = utf8:"ret="
+@const S215 = utf8:" "
+@const S216 = utf8:"errno="
+@const S217 = utf8:" "
+@const S218 = utf8:"  "
+@const S219 = utf8:"dev="
+@const S220 = utf8:" "
+@const S221 = utf8:"ino="
+@const S222 = utf8:" "
+@const S223 = utf8:"nlink="
+@const S224 = utf8:" "
+@const S225 = utf8:"mode="
+@const S226 = utf8:" "
+@const S227 = utf8:"uid="
+@const S228 = utf8:" "
+@const S229 = utf8:"gid="
+@const S230 = utf8:" "
+@const S231 = utf8:"rdev="
+@const S232 = utf8:" "
+@const S233 = utf8:"size="
+@const S234 = utf8:" "
+@const S235 = utf8:"atime="
+@const S236 = utf8:" "
+@const S237 = utf8:"atime_ns="
+@const S238 = utf8:" "
+@const S239 = utf8:"mtime="
+@const S240 = utf8:" "
+@const S241 = utf8:"mtime_ns="
+@const S242 = utf8:" "
+@const S243 = utf8:"ctime="
+@const S244 = utf8:" "
+@const S245 = utf8:"ctime_ns="
+@const S246 = utf8:" "
+@const S247 = utf8:"nosuch"
+@const S248 = utf8:"metadata(nosuch) "
+@const S249 = utf8:"ret="
+@const S250 = utf8:" "
+@const S251 = utf8:"errno="
+@const S252 = utf8:" "
+@const S253 = utf8:"  "
+@const S254 = utf8:"dev="
+@const S255 = utf8:" "
+@const S256 = utf8:"ino="
+@const S257 = utf8:" "
+@const S258 = utf8:"nlink="
+@const S259 = utf8:" "
+@const S260 = utf8:"mode="
+@const S261 = utf8:" "
+@const S262 = utf8:"uid="
+@const S263 = utf8:" "
+@const S264 = utf8:"gid="
+@const S265 = utf8:" "
+@const S266 = utf8:"rdev="
+@const S267 = utf8:" "
+@const S268 = utf8:"size="
+@const S269 = utf8:" "
+@const S270 = utf8:"atime="
+@const S271 = utf8:" "
+@const S272 = utf8:"atime_ns="
+@const S273 = utf8:" "
+@const S274 = utf8:"mtime="
+@const S275 = utf8:" "
+@const S276 = utf8:"mtime_ns="
+@const S277 = utf8:" "
+@const S278 = utf8:"ctime="
+@const S279 = utf8:" "
+@const S280 = utf8:"ctime_ns="
+@const S281 = utf8:" "
+@const S282 = utf8:"f1/sub"
+@const S283 = utf8:"metadata(f1/sub) "
+@const S284 = utf8:"ret="
+@const S285 = utf8:" "
+@const S286 = utf8:"errno="
+@const S287 = utf8:" "
+@const S288 = utf8:"  "
+@const S289 = utf8:"dev="
+@const S290 = utf8:" "
+@const S291 = utf8:"ino="
+@const S292 = utf8:" "
+@const S293 = utf8:"nlink="
+@const S294 = utf8:" "
+@const S295 = utf8:"mode="
+@const S296 = utf8:" "
+@const S297 = utf8:"uid="
+@const S298 = utf8:" "
+@const S299 = utf8:"gid="
+@const S300 = utf8:" "
+@const S301 = utf8:"rdev="
+@const S302 = utf8:" "
+@const S303 = utf8:"size="
+@const S304 = utf8:" "
+@const S305 = utf8:"atime="
+@const S306 = utf8:" "
+@const S307 = utf8:"atime_ns="
+@const S308 = utf8:" "
+@const S309 = utf8:"mtime="
+@const S310 = utf8:" "
+@const S311 = utf8:"mtime_ns="
+@const S312 = utf8:" "
+@const S313 = utf8:"ctime="
+@const S314 = utf8:" "
+@const S315 = utf8:"ctime_ns="
+@const S316 = utf8:" "
+@const S317 = utf8:"== stat route: O_PATH then canonicalize then metadata of that"
+@const S318 = utf8:"lnk"
+@const S319 = utf8:"open(lnk, O_PATH) "
+@const S320 = utf8:"ret="
+@const S321 = utf8:" "
+@const S322 = utf8:"errno="
+@const S323 = utf8:" "
+@const S324 = utf8:"fd="
+@const S325 = utf8:"lnk"
+@const S326 = utf8:"canonicalize(lnk) "
+@const S327 = utf8:"ret="
+@const S328 = utf8:" "
+@const S329 = utf8:"errno="
+@const S330 = utf8:" "
+@const S331 = utf8:"broken"
+@const S332 = utf8:"canonicalize(broken) "
+@const S333 = utf8:"ret="
+@const S334 = utf8:" "
+@const S335 = utf8:"errno="
+@const S336 = utf8:" "
+@const S337 = utf8:"adir/../f1"
+@const S338 = utf8:"canonicalize(adir/../f1) "
+@const S339 = utf8:"ret="
+@const S340 = utf8:" "
+@const S341 = utf8:"/dev/null"
+@const S342 = utf8:"canonicalize(/dev/null) "
+@const S343 = utf8:"ret="
+@const S344 = utf8:" "
+@const S345 = utf8:"== fstat route: read_link /proc/self/fd/N (fd is the O_PATH fd above, still open)"
+@const S346 = utf8:"/proc/self/fd/"
+@const S347 = utf8:"read_link(/proc/self/fd/N) "
+@const S348 = utf8:"ret="
+@const S349 = utf8:" "
+@const S350 = utf8:"errno="
+@const S351 = utf8:" "
+@const S352 = utf8:"== read_link"
+@const S353 = utf8:"lnk"
+@const S354 = utf8:"read_link(lnk) "
+@const S355 = utf8:"ret="
+@const S356 = utf8:" "
+@const S357 = utf8:"errno="
+@const S358 = utf8:" "
+@const S359 = utf8:"f1"
+@const S360 = utf8:"read_link(f1) "
+@const S361 = utf8:"ret="
+@const S362 = utf8:" "
+@const S363 = utf8:"errno="
+@const S364 = utf8:" "
+@const S365 = utf8:"nosuch"
+@const S366 = utf8:"read_link(nosuch) "
+@const S367 = utf8:"ret="
+@const S368 = utf8:" "
+@const S369 = utf8:"errno="
+@const S370 = utf8:" "
+@const S371 = utf8:"longlnk"
+@const S372 = utf8:"read_link(longlnk) "
+@const S373 = utf8:"ret="
+@const S374 = utf8:" "
+@const S375 = utf8:"errno="
+@const S376 = utf8:" "
+@const S377 = utf8:"len_only="
+@const S378 = utf8:" "
+@const S379 = utf8:"longlnk"
+@const S380 = utf8:"metadata(longlnk) (true target len in size) "
+@const S381 = utf8:"ret="
+@const S382 = utf8:" "
+@const S383 = utf8:"errno="
+@const S384 = utf8:" "
+@const S385 = utf8:"  "
+@const S386 = utf8:"dev="
+@const S387 = utf8:" "
+@const S388 = utf8:"ino="
+@const S389 = utf8:" "
+@const S390 = utf8:"nlink="
+@const S391 = utf8:" "
+@const S392 = utf8:"mode="
+@const S393 = utf8:" "
+@const S394 = utf8:"uid="
+@const S395 = utf8:" "
+@const S396 = utf8:"gid="
+@const S397 = utf8:" "
+@const S398 = utf8:"rdev="
+@const S399 = utf8:" "
+@const S400 = utf8:"size="
+@const S401 = utf8:" "
+@const S402 = utf8:"atime="
+@const S403 = utf8:" "
+@const S404 = utf8:"atime_ns="
+@const S405 = utf8:" "
+@const S406 = utf8:"mtime="
+@const S407 = utf8:" "
+@const S408 = utf8:"mtime_ns="
+@const S409 = utf8:" "
+@const S410 = utf8:"ctime="
+@const S411 = utf8:" "
+@const S412 = utf8:"ctime_ns="
+@const S413 = utf8:" "
+@const S414 = utf8:"== chmod/link/symlink/mkfifo/chown/set_times"
+@const S415 = utf8:"f1"
+@const S416 = utf8:"set_permissions(f1, 0o751=489) "
+@const S417 = utf8:"ret="
+@const S418 = utf8:" "
+@const S419 = utf8:"errno="
+@const S420 = utf8:" "
+@const S421 = utf8:"f1"
+@const S422 = utf8:"metadata(f1) after chmod "
+@const S423 = utf8:"ret="
+@const S424 = utf8:" "
+@const S425 = utf8:"errno="
+@const S426 = utf8:" "
+@const S427 = utf8:"  "
+@const S428 = utf8:"dev="
+@const S429 = utf8:" "
+@const S430 = utf8:"ino="
+@const S431 = utf8:" "
+@const S432 = utf8:"nlink="
+@const S433 = utf8:" "
+@const S434 = utf8:"mode="
+@const S435 = utf8:" "
+@const S436 = utf8:"uid="
+@const S437 = utf8:" "
+@const S438 = utf8:"gid="
+@const S439 = utf8:" "
+@const S440 = utf8:"rdev="
+@const S441 = utf8:" "
+@const S442 = utf8:"size="
+@const S443 = utf8:" "
+@const S444 = utf8:"atime="
+@const S445 = utf8:" "
+@const S446 = utf8:"atime_ns="
+@const S447 = utf8:" "
+@const S448 = utf8:"mtime="
+@const S449 = utf8:" "
+@const S450 = utf8:"mtime_ns="
+@const S451 = utf8:" "
+@const S452 = utf8:"ctime="
+@const S453 = utf8:" "
+@const S454 = utf8:"ctime_ns="
+@const S455 = utf8:" "
+@const S456 = utf8:"nosuch"
+@const S457 = utf8:"set_permissions(nosuch) "
+@const S458 = utf8:"ret="
+@const S459 = utf8:" "
+@const S460 = utf8:"errno="
+@const S461 = utf8:" "
+@const S462 = utf8:"lnk"
+@const S463 = utf8:"set_permissions(lnk, 0o600) follows? "
+@const S464 = utf8:"ret="
+@const S465 = utf8:" "
+@const S466 = utf8:"errno="
+@const S467 = utf8:" "
+@const S468 = utf8:"f1"
+@const S469 = utf8:"metadata(f1) after chmod via link "
+@const S470 = utf8:"ret="
+@const S471 = utf8:" "
+@const S472 = utf8:"errno="
+@const S473 = utf8:" "
+@const S474 = utf8:"  "
+@const S475 = utf8:"dev="
+@const S476 = utf8:" "
+@const S477 = utf8:"ino="
+@const S478 = utf8:" "
+@const S479 = utf8:"nlink="
+@const S480 = utf8:" "
+@const S481 = utf8:"mode="
+@const S482 = utf8:" "
+@const S483 = utf8:"uid="
+@const S484 = utf8:" "
+@const S485 = utf8:"gid="
+@const S486 = utf8:" "
+@const S487 = utf8:"rdev="
+@const S488 = utf8:" "
+@const S489 = utf8:"size="
+@const S490 = utf8:" "
+@const S491 = utf8:"atime="
+@const S492 = utf8:" "
+@const S493 = utf8:"atime_ns="
+@const S494 = utf8:" "
+@const S495 = utf8:"mtime="
+@const S496 = utf8:" "
+@const S497 = utf8:"mtime_ns="
+@const S498 = utf8:" "
+@const S499 = utf8:"ctime="
+@const S500 = utf8:" "
+@const S501 = utf8:"ctime_ns="
+@const S502 = utf8:" "
+@const S503 = utf8:"f1"
+@const S504 = utf8:"hard1"
+@const S505 = utf8:"hard_link(f1, hard1) "
+@const S506 = utf8:"ret="
+@const S507 = utf8:" "
+@const S508 = utf8:"errno="
+@const S509 = utf8:" "
+@const S510 = utf8:"hard1"
+@const S511 = utf8:"metadata(hard1) "
+@const S512 = utf8:"ret="
+@const S513 = utf8:" "
+@const S514 = utf8:"errno="
+@const S515 = utf8:" "
+@const S516 = utf8:"  "
+@const S517 = utf8:"dev="
+@const S518 = utf8:" "
+@const S519 = utf8:"ino="
+@const S520 = utf8:" "
+@const S521 = utf8:"nlink="
+@const S522 = utf8:" "
+@const S523 = utf8:"mode="
+@const S524 = utf8:" "
+@const S525 = utf8:"uid="
+@const S526 = utf8:" "
+@const S527 = utf8:"gid="
+@const S528 = utf8:" "
+@const S529 = utf8:"rdev="
+@const S530 = utf8:" "
+@const S531 = utf8:"size="
+@const S532 = utf8:" "
+@const S533 = utf8:"atime="
+@const S534 = utf8:" "
+@const S535 = utf8:"atime_ns="
+@const S536 = utf8:" "
+@const S537 = utf8:"mtime="
+@const S538 = utf8:" "
+@const S539 = utf8:"mtime_ns="
+@const S540 = utf8:" "
+@const S541 = utf8:"ctime="
+@const S542 = utf8:" "
+@const S543 = utf8:"ctime_ns="
+@const S544 = utf8:" "
+@const S545 = utf8:"hard_link(f1, hard1) again "
+@const S546 = utf8:"ret="
+@const S547 = utf8:" "
+@const S548 = utf8:"errno="
+@const S549 = utf8:" "
+@const S550 = utf8:"nosuch"
+@const S551 = utf8:"hard2"
+@const S552 = utf8:"hard_link(nosuch, hard2) "
+@const S553 = utf8:"ret="
+@const S554 = utf8:" "
+@const S555 = utf8:"errno="
+@const S556 = utf8:" "
+@const S557 = utf8:"adir"
+@const S558 = utf8:"hard3"
+@const S559 = utf8:"hard_link(adir, hard3) "
+@const S560 = utf8:"ret="
+@const S561 = utf8:" "
+@const S562 = utf8:"errno="
+@const S563 = utf8:" "
+@const S564 = utf8:"f1"
+@const S565 = utf8:"sym1"
+@const S566 = utf8:"symlink(f1, sym1) "
+@const S567 = utf8:"ret="
+@const S568 = utf8:" "
+@const S569 = utf8:"errno="
+@const S570 = utf8:" "
+@const S571 = utf8:"symlink(f1, sym1) again "
+@const S572 = utf8:"ret="
+@const S573 = utf8:" "
+@const S574 = utf8:"errno="
+@const S575 = utf8:" "
+@const S576 = utf8:"/no/such/target"
+@const S577 = utf8:"sym2"
+@const S578 = utf8:"symlink(broken target, sym2) "
+@const S579 = utf8:"ret="
+@const S580 = utf8:" "
+@const S581 = utf8:"errno="
+@const S582 = utf8:" "
+@const S583 = utf8:"fifo2"
+@const S584 = utf8:"mkfifo(fifo2, 0o640) -- syscall 80 in the backend is chdir, not mknod "
+@const S585 = utf8:"ret="
+@const S586 = utf8:" "
+@const S587 = utf8:"errno="
+@const S588 = utf8:" "
+@const S589 = utf8:"fifo2"
+@const S590 = utf8:"metadata(fifo2) "
+@const S591 = utf8:"ret="
+@const S592 = utf8:" "
+@const S593 = utf8:"errno="
+@const S594 = utf8:" "
+@const S595 = utf8:"  "
+@const S596 = utf8:"dev="
+@const S597 = utf8:" "
+@const S598 = utf8:"ino="
+@const S599 = utf8:" "
+@const S600 = utf8:"nlink="
+@const S601 = utf8:" "
+@const S602 = utf8:"mode="
+@const S603 = utf8:" "
+@const S604 = utf8:"uid="
+@const S605 = utf8:" "
+@const S606 = utf8:"gid="
+@const S607 = utf8:" "
+@const S608 = utf8:"rdev="
+@const S609 = utf8:" "
+@const S610 = utf8:"size="
+@const S611 = utf8:" "
+@const S612 = utf8:"atime="
+@const S613 = utf8:" "
+@const S614 = utf8:"atime_ns="
+@const S615 = utf8:" "
+@const S616 = utf8:"mtime="
+@const S617 = utf8:" "
+@const S618 = utf8:"mtime_ns="
+@const S619 = utf8:" "
+@const S620 = utf8:"ctime="
+@const S621 = utf8:" "
+@const S622 = utf8:"ctime_ns="
+@const S623 = utf8:" "
+@const S624 = utf8:"uid="
+@const S625 = utf8:" "
+@const S626 = utf8:"gid="
+@const S627 = utf8:"f1"
+@const S628 = utf8:"chown(f1, own uid/gid, 1, 1) "
+@const S629 = utf8:"ret="
+@const S630 = utf8:" "
+@const S631 = utf8:"errno="
+@const S632 = utf8:" "
+@const S633 = utf8:"chown(f1, -1, -1 as has=0,0) "
+@const S634 = utf8:"ret="
+@const S635 = utf8:" "
+@const S636 = utf8:"errno="
+@const S637 = utf8:" "
+@const S638 = utf8:"chown(f1, uid 0, has_uid=1) as nobody "
+@const S639 = utf8:"ret="
+@const S640 = utf8:" "
+@const S641 = utf8:"errno="
+@const S642 = utf8:" "
+@const S643 = utf8:"nosuch"
+@const S644 = utf8:"chown(nosuch) "
+@const S645 = utf8:"ret="
+@const S646 = utf8:" "
+@const S647 = utf8:"errno="
+@const S648 = utf8:" "
+@const S649 = utf8:"f1"
+@const S650 = utf8:"set_times_ms(f1, 1000000000123, 1100000000456) "
+@const S651 = utf8:"ret="
+@const S652 = utf8:" "
+@const S653 = utf8:"errno="
+@const S654 = utf8:" "
+@const S655 = utf8:"f1"
+@const S656 = utf8:"metadata(f1) after set_times "
+@const S657 = utf8:"ret="
+@const S658 = utf8:" "
+@const S659 = utf8:"errno="
+@const S660 = utf8:" "
+@const S661 = utf8:"  "
+@const S662 = utf8:"dev="
+@const S663 = utf8:" "
+@const S664 = utf8:"ino="
+@const S665 = utf8:" "
+@const S666 = utf8:"nlink="
+@const S667 = utf8:" "
+@const S668 = utf8:"mode="
+@const S669 = utf8:" "
+@const S670 = utf8:"uid="
+@const S671 = utf8:" "
+@const S672 = utf8:"gid="
+@const S673 = utf8:" "
+@const S674 = utf8:"rdev="
+@const S675 = utf8:" "
+@const S676 = utf8:"size="
+@const S677 = utf8:" "
+@const S678 = utf8:"atime="
+@const S679 = utf8:" "
+@const S680 = utf8:"atime_ns="
+@const S681 = utf8:" "
+@const S682 = utf8:"mtime="
+@const S683 = utf8:" "
+@const S684 = utf8:"mtime_ns="
+@const S685 = utf8:" "
+@const S686 = utf8:"ctime="
+@const S687 = utf8:" "
+@const S688 = utf8:"ctime_ns="
+@const S689 = utf8:" "
+@const S690 = utf8:"set_times_ms(f1, 0, 0) "
+@const S691 = utf8:"ret="
+@const S692 = utf8:" "
+@const S693 = utf8:"errno="
+@const S694 = utf8:" "
+@const S695 = utf8:"f1"
+@const S696 = utf8:"metadata(f1) after set_times 0,0 "
+@const S697 = utf8:"ret="
+@const S698 = utf8:" "
+@const S699 = utf8:"errno="
+@const S700 = utf8:" "
+@const S701 = utf8:"  "
+@const S702 = utf8:"dev="
+@const S703 = utf8:" "
+@const S704 = utf8:"ino="
+@const S705 = utf8:" "
+@const S706 = utf8:"nlink="
+@const S707 = utf8:" "
+@const S708 = utf8:"mode="
+@const S709 = utf8:" "
+@const S710 = utf8:"uid="
+@const S711 = utf8:" "
+@const S712 = utf8:"gid="
+@const S713 = utf8:" "
+@const S714 = utf8:"rdev="
+@const S715 = utf8:" "
+@const S716 = utf8:"size="
+@const S717 = utf8:" "
+@const S718 = utf8:"atime="
+@const S719 = utf8:" "
+@const S720 = utf8:"atime_ns="
+@const S721 = utf8:" "
+@const S722 = utf8:"mtime="
+@const S723 = utf8:" "
+@const S724 = utf8:"mtime_ns="
+@const S725 = utf8:" "
+@const S726 = utf8:"ctime="
+@const S727 = utf8:" "
+@const S728 = utf8:"ctime_ns="
+@const S729 = utf8:" "
+@const S730 = utf8:"nosuch"
+@const S731 = utf8:"set_times_ms(nosuch) "
+@const S732 = utf8:"ret="
+@const S733 = utf8:" "
+@const S734 = utf8:"errno="
+@const S735 = utf8:" "
+@const S736 = utf8:"adir"
+@const S737 = utf8:"chroot(adir) as nobody (want EPERM, and not to succeed) "
+@const S738 = utf8:"ret="
+@const S739 = utf8:" "
+@const S740 = utf8:"errno="
+@const S741 = utf8:" "
+@const S742 = utf8:"== custom open flags: APPEND=1024 CREAT=64 TRUNC=512 EXCL=128 NONBLOCK=2048 NOCTTY=256 DSYNC=4096 SYNC=1052672"
+@const S743 = utf8:"f1"
+@const S744 = utf8:"open(f1, sa=1 read, custom=APPEND) "
+@const S745 = utf8:"ret="
+@const S746 = utf8:" "
+@const S747 = utf8:"errno="
+@const S748 = utf8:" "
+@const S749 = utf8:"fd="
+@const S750 = utf8:"write to it (want EBADF)="
+@const S751 = utf8:" "
+@const S752 = utf8:"errno="
+@const S753 = utf8:" "
+@const S754 = utf8:"new1"
+@const S755 = utf8:"open(new1, sa=2 write, custom=CREAT|EXCL, 0o640) "
+@const S756 = utf8:"ret="
+@const S757 = utf8:" "
+@const S758 = utf8:"errno="
+@const S759 = utf8:" "
+@const S760 = utf8:"fd="
+@const S761 = utf8:"hello"
+@const S762 = utf8:"write="
+@const S763 = utf8:"sync="
+@const S764 = utf8:" "
+@const S765 = utf8:"errno="
+@const S766 = utf8:" "
+@const S767 = utf8:"truncate 2="
+@const S768 = utf8:" "
+@const S769 = utf8:"errno="
+@const S770 = utf8:" "
+@const S771 = utf8:"truncate 10="
+@const S772 = utf8:" "
+@const S773 = utf8:"errno="
+@const S774 = utf8:" "
+@const S775 = utf8:"new1"
+@const S776 = utf8:"metadata(new1) "
+@const S777 = utf8:"ret="
+@const S778 = utf8:" "
+@const S779 = utf8:"errno="
+@const S780 = utf8:" "
+@const S781 = utf8:"  "
+@const S782 = utf8:"dev="
+@const S783 = utf8:" "
+@const S784 = utf8:"ino="
+@const S785 = utf8:" "
+@const S786 = utf8:"nlink="
+@const S787 = utf8:" "
+@const S788 = utf8:"mode="
+@const S789 = utf8:" "
+@const S790 = utf8:"uid="
+@const S791 = utf8:" "
+@const S792 = utf8:"gid="
+@const S793 = utf8:" "
+@const S794 = utf8:"rdev="
+@const S795 = utf8:" "
+@const S796 = utf8:"size="
+@const S797 = utf8:" "
+@const S798 = utf8:"atime="
+@const S799 = utf8:" "
+@const S800 = utf8:"atime_ns="
+@const S801 = utf8:" "
+@const S802 = utf8:"mtime="
+@const S803 = utf8:" "
+@const S804 = utf8:"mtime_ns="
+@const S805 = utf8:" "
+@const S806 = utf8:"ctime="
+@const S807 = utf8:" "
+@const S808 = utf8:"ctime_ns="
+@const S809 = utf8:" "
+@const S810 = utf8:"new1"
+@const S811 = utf8:"open(new1, CREAT|EXCL again) "
+@const S812 = utf8:"ret="
+@const S813 = utf8:" "
+@const S814 = utf8:"errno="
+@const S815 = utf8:" "
+@const S816 = utf8:"fd="
+@const S817 = utf8:"new1"
+@const S818 = utf8:"open(new1, write|TRUNC) "
+@const S819 = utf8:"ret="
+@const S820 = utf8:" "
+@const S821 = utf8:"errno="
+@const S822 = utf8:" "
+@const S823 = utf8:"fd="
+@const S824 = utf8:"new1"
+@const S825 = utf8:"metadata(new1) after trunc "
+@const S826 = utf8:"ret="
+@const S827 = utf8:" "
+@const S828 = utf8:"errno="
+@const S829 = utf8:" "
+@const S830 = utf8:"  "
+@const S831 = utf8:"dev="
+@const S832 = utf8:" "
+@const S833 = utf8:"ino="
+@const S834 = utf8:" "
+@const S835 = utf8:"nlink="
+@const S836 = utf8:" "
+@const S837 = utf8:"mode="
+@const S838 = utf8:" "
+@const S839 = utf8:"uid="
+@const S840 = utf8:" "
+@const S841 = utf8:"gid="
+@const S842 = utf8:" "
+@const S843 = utf8:"rdev="
+@const S844 = utf8:" "
+@const S845 = utf8:"size="
+@const S846 = utf8:" "
+@const S847 = utf8:"atime="
+@const S848 = utf8:" "
+@const S849 = utf8:"atime_ns="
+@const S850 = utf8:" "
+@const S851 = utf8:"mtime="
+@const S852 = utf8:" "
+@const S853 = utf8:"mtime_ns="
+@const S854 = utf8:" "
+@const S855 = utf8:"ctime="
+@const S856 = utf8:" "
+@const S857 = utf8:"ctime_ns="
+@const S858 = utf8:" "
+@const S859 = utf8:"f1"
+@const S860 = utf8:"open(f1, RDWR sa=3, NONBLOCK|NOCTTY|DSYNC) "
+@const S861 = utf8:"ret="
+@const S862 = utf8:" "
+@const S863 = utf8:"errno="
+@const S864 = utf8:" "
+@const S865 = utf8:"fd="
+@const S866 = utf8:"f1"
+@const S867 = utf8:"open(f1, RDWR, SYNC) "
+@const S868 = utf8:"ret="
+@const S869 = utf8:" "
+@const S870 = utf8:"errno="
+@const S871 = utf8:" "
+@const S872 = utf8:"fd="
+@const S873 = utf8:"adir"
+@const S874 = utf8:"open(adir, read) "
+@const S875 = utf8:"ret="
+@const S876 = utf8:" "
+@const S877 = utf8:"errno="
+@const S878 = utf8:" "
+@const S879 = utf8:"fd="
+@const S880 = utf8:"read dir fd="
+@const S881 = utf8:" "
+@const S882 = utf8:"errno="
+@const S883 = utf8:" "
+@const S884 = utf8:"truncate dir fd="
+@const S885 = utf8:" "
+@const S886 = utf8:"errno="
+@const S887 = utf8:" "
+@const S888 = utf8:"fifo1"
+@const S889 = utf8:"open(fifo1, read|NONBLOCK) "
+@const S890 = utf8:"ret="
+@const S891 = utf8:" "
+@const S892 = utf8:"errno="
+@const S893 = utf8:" "
+@const S894 = utf8:"fd="
+@const S895 = utf8:"read empty fifo nonblock (want EAGAIN=11 or 0?)="
+@const S896 = utf8:" "
+@const S897 = utf8:"errno="
+@const S898 = utf8:" "
+@const S899 = utf8:"== fchown / truncate bad fd / sync bad fd"
+@const S900 = utf8:"f1"
+@const S901 = utf8:"open(f1, read) "
+@const S902 = utf8:"ret="
+@const S903 = utf8:" "
+@const S904 = utf8:"errno="
+@const S905 = utf8:" "
+@const S906 = utf8:"fd="
+@const S907 = utf8:"fchown own="
+@const S908 = utf8:" "
+@const S909 = utf8:"errno="
+@const S910 = utf8:" "
+@const S911 = utf8:"truncate read-only fd="
+@const S912 = utf8:" "
+@const S913 = utf8:"errno="
+@const S914 = utf8:" "
+@const S915 = utf8:"truncate fd 99="
+@const S916 = utf8:" "
+@const S917 = utf8:"errno="
+@const S918 = utf8:" "
+@const S919 = utf8:"sync fd 99="
+@const S920 = utf8:" "
+@const S921 = utf8:"errno="
+@const S922 = utf8:" "
+@const S923 = utf8:"fchown fd 99="
+@const S924 = utf8:" "
+@const S925 = utf8:"errno="
+@const S926 = utf8:" "
+@const S927 = utf8:"== mkfifo on an existing directory (chdir in disguise?)"
+@const S928 = utf8:"adir"
+@const S929 = utf8:"mkfifo(adir, 0o640) "
+@const S930 = utf8:"ret="
+@const S931 = utf8:" "
+@const S932 = utf8:"errno="
+@const S933 = utf8:" "
+@const S934 = utf8:"inside"
+@const S935 = utf8:"metadata(inside) -- only there if cwd moved into adir "
+@const S936 = utf8:"ret="
+@const S937 = utf8:" "
+@const S938 = utf8:"errno="
+@const S939 = utf8:" "
+@const S940 = utf8:"  "
+@const S941 = utf8:"dev="
+@const S942 = utf8:" "
+@const S943 = utf8:"ino="
+@const S944 = utf8:" "
+@const S945 = utf8:"nlink="
+@const S946 = utf8:" "
+@const S947 = utf8:"mode="
+@const S948 = utf8:" "
+@const S949 = utf8:"uid="
+@const S950 = utf8:" "
+@const S951 = utf8:"gid="
+@const S952 = utf8:" "
+@const S953 = utf8:"rdev="
+@const S954 = utf8:" "
+@const S955 = utf8:"size="
+@const S956 = utf8:" "
+@const S957 = utf8:"atime="
+@const S958 = utf8:" "
+@const S959 = utf8:"atime_ns="
+@const S960 = utf8:" "
+@const S961 = utf8:"mtime="
+@const S962 = utf8:" "
+@const S963 = utf8:"mtime_ns="
+@const S964 = utf8:" "
+@const S965 = utf8:"ctime="
+@const S966 = utf8:" "
+@const S967 = utf8:"ctime_ns="
+@const S968 = utf8:" "
+
+@main() -> i32:
+L_ENTRY:
+    slots = stack_alloc 256
+    buf = stack_alloc 8192
+    av = stack_alloc 512
+    o1 = add slots, 0
+    o2 = add slots, 8
+    o3 = add slots, 16
+    o4 = add slots, 24
+    o5 = add slots, 32
+    o6 = add slots, 40
+    o7 = add slots, 48
+    o8 = add slots, 56
+    call @sa_print_bytes(&S1, 94)
+    call @p_nl()
+    call @sa_print_bytes(&S3, 13)
+    r = call @sa_std_fs_metadata(&S2, 2, &o1)
+    call @sa_print_bytes(&S4, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S5, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S6, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S7, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M1E, L_M1B
+L_M1B:
+    call @sa_print_bytes(&S8, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S9, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S10, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S11, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S12, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S13, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S14, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S15, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S16, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S17, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S18, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S19, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S20, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S21, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S22, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S23, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S24, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S25, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S26, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S27, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S28, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S29, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S30, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S31, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S32, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S33, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S34, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S35, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S36, 1)
+    call @p_nl()
+L_M1E:
+    call @sa_print_bytes(&S38, 15)
+    r = call @sa_std_fs_metadata(&S37, 4, &o1)
+    call @sa_print_bytes(&S39, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S40, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S41, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S42, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M2E, L_M2B
+L_M2B:
+    call @sa_print_bytes(&S43, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S44, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S45, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S46, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S47, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S48, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S49, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S50, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S51, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S52, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S53, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S54, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S55, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S56, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S57, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S58, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S59, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S60, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S61, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S62, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S63, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S64, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S65, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S66, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S67, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S68, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S69, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S70, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S71, 1)
+    call @p_nl()
+L_M2E:
+    call @sa_print_bytes(&S73, 14)
+    r = call @sa_std_fs_metadata(&S72, 3, &o1)
+    call @sa_print_bytes(&S74, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S75, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S76, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S77, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M3E, L_M3B
+L_M3B:
+    call @sa_print_bytes(&S78, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S79, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S80, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S81, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S82, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S83, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S84, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S85, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S86, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S87, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S88, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S89, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S90, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S91, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S92, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S93, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S94, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S95, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S96, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S97, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S98, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S99, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S100, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S101, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S102, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S103, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S104, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S105, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S106, 1)
+    call @p_nl()
+L_M3E:
+    call @sa_print_bytes(&S108, 15)
+    r = call @sa_std_fs_metadata(&S107, 4, &o1)
+    call @sa_print_bytes(&S109, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S110, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S111, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S112, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M4E, L_M4B
+L_M4B:
+    call @sa_print_bytes(&S113, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S114, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S115, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S116, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S117, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S118, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S119, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S120, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S121, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S122, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S123, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S124, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S125, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S126, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S127, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S128, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S129, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S130, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S131, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S132, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S133, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S134, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S135, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S136, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S137, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S138, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S139, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S140, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S141, 1)
+    call @p_nl()
+L_M4E:
+    call @sa_print_bytes(&S143, 17)
+    r = call @sa_std_fs_metadata(&S142, 6, &o1)
+    call @sa_print_bytes(&S144, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S145, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S146, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S147, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M5E, L_M5B
+L_M5B:
+    call @sa_print_bytes(&S148, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S149, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S150, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S151, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S152, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S153, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S154, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S155, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S156, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S157, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S158, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S159, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S160, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S161, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S162, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S163, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S164, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S165, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S166, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S167, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S168, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S169, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S170, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S171, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S172, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S173, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S174, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S175, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S176, 1)
+    call @p_nl()
+L_M5E:
+    call @sa_print_bytes(&S178, 16)
+    r = call @sa_std_fs_metadata(&S177, 5, &o1)
+    call @sa_print_bytes(&S179, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S180, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S181, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S182, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M6E, L_M6B
+L_M6B:
+    call @sa_print_bytes(&S183, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S184, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S185, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S186, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S187, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S188, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S189, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S190, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S191, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S192, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S193, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S194, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S195, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S196, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S197, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S198, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S199, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S200, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S201, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S202, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S203, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S204, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S205, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S206, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S207, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S208, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S209, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S210, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S211, 1)
+    call @p_nl()
+L_M6E:
+    call @sa_print_bytes(&S213, 20)
+    r = call @sa_std_fs_metadata(&S212, 9, &o1)
+    call @sa_print_bytes(&S214, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S215, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S216, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S217, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M7E, L_M7B
+L_M7B:
+    call @sa_print_bytes(&S218, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S219, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S220, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S221, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S222, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S223, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S224, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S225, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S226, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S227, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S228, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S229, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S230, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S231, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S232, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S233, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S234, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S235, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S236, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S237, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S238, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S239, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S240, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S241, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S242, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S243, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S244, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S245, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S246, 1)
+    call @p_nl()
+L_M7E:
+    call @sa_print_bytes(&S248, 17)
+    r = call @sa_std_fs_metadata(&S247, 6, &o1)
+    call @sa_print_bytes(&S249, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S250, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S251, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S252, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M8E, L_M8B
+L_M8B:
+    call @sa_print_bytes(&S253, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S254, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S255, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S256, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S257, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S258, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S259, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S260, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S261, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S262, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S263, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S264, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S265, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S266, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S267, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S268, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S269, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S270, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S271, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S272, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S273, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S274, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S275, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S276, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S277, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S278, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S279, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S280, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S281, 1)
+    call @p_nl()
+L_M8E:
+    call @sa_print_bytes(&S283, 17)
+    r = call @sa_std_fs_metadata(&S282, 6, &o1)
+    call @sa_print_bytes(&S284, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S285, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S286, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S287, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M9E, L_M9B
+L_M9B:
+    call @sa_print_bytes(&S288, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S289, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S290, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S291, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S292, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S293, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S294, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S295, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S296, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S297, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S298, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S299, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S300, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S301, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S302, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S303, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S304, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S305, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S306, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S307, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S308, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S309, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S310, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S311, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S312, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S313, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S314, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S315, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S316, 1)
+    call @p_nl()
+L_M9E:
+    call @sa_print_bytes(&S317, 61)
+    call @p_nl()
+    call @sa_print_bytes(&S319, 18)
+    r = call @sa_std_fs_open_options(&S318, 3, 0, 0, 2097152, &o1)
+    call @sa_print_bytes(&S320, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S321, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S322, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S323, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S324, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    call @sa_print_bytes(&S326, 18)
+    r = call @sa_std_fs_canonicalize(&S325, 3, &o2)
+    call @sa_print_bytes(&S327, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S328, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S329, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S330, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S332, 21)
+    r = call @sa_std_fs_canonicalize(&S331, 6, &o2)
+    call @sa_print_bytes(&S333, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S334, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S335, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S336, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S338, 25)
+    r = call @sa_std_fs_canonicalize(&S337, 10, &o2)
+    call @sa_print_bytes(&S339, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S340, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S342, 24)
+    r = call @sa_std_fs_canonicalize(&S341, 9, &o2)
+    call @sa_print_bytes(&S343, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S344, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S345, 81)
+    call @p_nl()
+    call @fill(buf, 64, 0)
+    i = 0
+L_CP:
+    more = slt i, 14
+    br more -> L_CPB, L_CPE
+L_CPB:
+    q = add &S346, i
+    c = load q+0 as u8
+    q2 = add buf, i
+    store q2+0, c as u8
+    i = add i, 1
+    jmp L_CP
+L_CPE:
+    c = add fd, 48
+    q2 = add buf, 14
+    store q2+0, c as u8
+    call @sa_print_bytes(&S347, 27)
+    r = call @sa_std_fs_read_link(&buf, 15, &o2)
+    call @sa_print_bytes(&S348, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S349, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S350, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S351, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S352, 12)
+    call @p_nl()
+    call @sa_print_bytes(&S354, 15)
+    r = call @sa_std_fs_read_link(&S353, 3, &o2)
+    call @sa_print_bytes(&S355, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S356, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S357, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S358, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S360, 14)
+    r = call @sa_std_fs_read_link(&S359, 2, &o2)
+    call @sa_print_bytes(&S361, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S362, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S363, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S364, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S366, 18)
+    r = call @sa_std_fs_read_link(&S365, 6, &o2)
+    call @sa_print_bytes(&S367, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S368, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S369, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S370, 1)
+    d = load o2+0 as i64
+    call @p_buf(d)
+    call @p_nl()
+    call @sa_print_bytes(&S372, 19)
+    r = call @sa_std_fs_read_link(&S371, 7, &o2)
+    call @sa_print_bytes(&S373, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S374, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S375, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S376, 1)
+    d = load o2+0 as i64
+    v = load d+0 as i64
+    call @sa_print_bytes(&S377, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S378, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S380, 44)
+    r = call @sa_std_fs_metadata(&S379, 7, &o1)
+    call @sa_print_bytes(&S381, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S382, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S383, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S384, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M10E, L_M10B
+L_M10B:
+    call @sa_print_bytes(&S385, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S386, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S387, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S388, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S389, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S390, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S391, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S392, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S393, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S394, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S395, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S396, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S397, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S398, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S399, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S400, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S401, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S402, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S403, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S404, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S405, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S406, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S407, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S408, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S409, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S410, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S411, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S412, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S413, 1)
+    call @p_nl()
+L_M10E:
+    call @sa_print_bytes(&S414, 44)
+    call @p_nl()
+    call @sa_print_bytes(&S416, 31)
+    r = call @sa_fs_set_permissions(&S415, 2, 489)
+    call @sa_print_bytes(&S417, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S418, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S419, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S420, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S422, 25)
+    r = call @sa_std_fs_metadata(&S421, 2, &o1)
+    call @sa_print_bytes(&S423, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S424, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S425, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S426, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M11E, L_M11B
+L_M11B:
+    call @sa_print_bytes(&S427, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S428, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S429, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S430, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S431, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S432, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S433, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S434, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S435, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S436, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S437, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S438, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S439, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S440, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S441, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S442, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S443, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S444, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S445, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S446, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S447, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S448, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S449, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S450, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S451, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S452, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S453, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S454, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S455, 1)
+    call @p_nl()
+L_M11E:
+    call @sa_print_bytes(&S457, 24)
+    r = call @sa_fs_set_permissions(&S456, 6, 420)
+    call @sa_print_bytes(&S458, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S459, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S460, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S461, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S463, 37)
+    r = call @sa_fs_set_permissions(&S462, 3, 384)
+    call @sa_print_bytes(&S464, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S465, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S466, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S467, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S469, 34)
+    r = call @sa_std_fs_metadata(&S468, 2, &o1)
+    call @sa_print_bytes(&S470, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S471, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S472, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S473, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M12E, L_M12B
+L_M12B:
+    call @sa_print_bytes(&S474, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S475, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S476, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S477, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S478, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S479, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S480, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S481, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S482, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S483, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S484, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S485, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S486, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S487, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S488, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S489, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S490, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S491, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S492, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S493, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S494, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S495, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S496, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S497, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S498, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S499, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S500, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S501, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S502, 1)
+    call @p_nl()
+L_M12E:
+    call @sa_print_bytes(&S505, 21)
+    r = call @sa_fs_hard_link(&S503, 2, &S504, 5)
+    call @sa_print_bytes(&S506, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S507, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S508, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S509, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S511, 16)
+    r = call @sa_std_fs_metadata(&S510, 5, &o1)
+    call @sa_print_bytes(&S512, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S513, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S514, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S515, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M13E, L_M13B
+L_M13B:
+    call @sa_print_bytes(&S516, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S517, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S518, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S519, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S520, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S521, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S522, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S523, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S524, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S525, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S526, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S527, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S528, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S529, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S530, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S531, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S532, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S533, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S534, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S535, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S536, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S537, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S538, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S539, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S540, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S541, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S542, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S543, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S544, 1)
+    call @p_nl()
+L_M13E:
+    call @sa_print_bytes(&S545, 27)
+    r = call @sa_fs_hard_link(&S503, 2, &S504, 5)
+    call @sa_print_bytes(&S546, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S547, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S548, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S549, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S552, 25)
+    r = call @sa_fs_hard_link(&S550, 6, &S551, 5)
+    call @sa_print_bytes(&S553, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S554, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S555, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S556, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S559, 23)
+    r = call @sa_fs_hard_link(&S557, 4, &S558, 5)
+    call @sa_print_bytes(&S560, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S561, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S562, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S563, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S566, 18)
+    r = call @sa_fs_symlink(&S564, 2, &S565, 4)
+    call @sa_print_bytes(&S567, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S568, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S569, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S570, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S571, 24)
+    r = call @sa_fs_symlink(&S564, 2, &S565, 4)
+    call @sa_print_bytes(&S572, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S573, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S574, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S575, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S578, 29)
+    r = call @sa_fs_symlink(&S576, 15, &S577, 4)
+    call @sa_print_bytes(&S579, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S580, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S581, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S582, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S584, 70)
+    r = call @sa_fs_mkfifo(&S583, 5, 416)
+    call @sa_print_bytes(&S585, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S586, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S587, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S588, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S590, 16)
+    r = call @sa_std_fs_metadata(&S589, 5, &o1)
+    call @sa_print_bytes(&S591, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S592, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S593, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S594, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M14E, L_M14B
+L_M14B:
+    call @sa_print_bytes(&S595, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S596, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S597, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S598, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S599, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S600, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S601, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S602, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S603, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S604, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S605, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S606, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S607, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S608, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S609, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S610, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S611, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S612, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S613, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S614, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S615, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S616, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S617, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S618, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S619, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S620, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S621, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S622, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S623, 1)
+    call @p_nl()
+L_M14E:
+    u = call @sa_std_process_user_id()
+    g = call @sa_std_process_group_id()
+    call @sa_print_bytes(&S624, 4)
+    call @p_i64(u)
+    call @sa_print_bytes(&S625, 1)
+    call @sa_print_bytes(&S626, 4)
+    call @p_i64(g)
+    call @p_nl()
+    call @sa_print_bytes(&S628, 29)
+    r = call @sa_fs_chown(&S627, 2, u, g, 1, 1)
+    call @sa_print_bytes(&S629, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S630, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S631, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S632, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S633, 29)
+    r = call @sa_fs_chown(&S627, 2, 0, 0, 0, 0)
+    call @sa_print_bytes(&S634, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S635, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S636, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S637, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S638, 38)
+    r = call @sa_fs_chown(&S627, 2, 0, 0, 1, 0)
+    call @sa_print_bytes(&S639, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S640, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S641, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S642, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S644, 14)
+    r = call @sa_fs_chown(&S643, 6, u, g, 1, 1)
+    call @sa_print_bytes(&S645, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S646, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S647, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S648, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S650, 47)
+    r = call @sa_fs_set_times_ms(&S649, 2, 1000000000123, 1100000000456)
+    call @sa_print_bytes(&S651, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S652, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S653, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S654, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S656, 29)
+    r = call @sa_std_fs_metadata(&S655, 2, &o1)
+    call @sa_print_bytes(&S657, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S658, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S659, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S660, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M15E, L_M15B
+L_M15B:
+    call @sa_print_bytes(&S661, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S662, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S663, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S664, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S665, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S666, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S667, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S668, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S669, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S670, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S671, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S672, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S673, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S674, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S675, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S676, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S677, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S678, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S679, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S680, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S681, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S682, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S683, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S684, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S685, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S686, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S687, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S688, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S689, 1)
+    call @p_nl()
+L_M15E:
+    call @sa_print_bytes(&S690, 23)
+    r = call @sa_fs_set_times_ms(&S649, 2, 0, 0)
+    call @sa_print_bytes(&S691, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S692, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S693, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S694, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S696, 33)
+    r = call @sa_std_fs_metadata(&S695, 2, &o1)
+    call @sa_print_bytes(&S697, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S698, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S699, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S700, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M16E, L_M16B
+L_M16B:
+    call @sa_print_bytes(&S701, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S702, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S703, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S704, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S705, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S706, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S707, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S708, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S709, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S710, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S711, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S712, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S713, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S714, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S715, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S716, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S717, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S718, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S719, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S720, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S721, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S722, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S723, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S724, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S725, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S726, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S727, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S728, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S729, 1)
+    call @p_nl()
+L_M16E:
+    call @sa_print_bytes(&S731, 21)
+    r = call @sa_fs_set_times_ms(&S730, 6, 1, 1)
+    call @sa_print_bytes(&S732, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S733, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S734, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S735, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S737, 56)
+    r = call @sa_fs_chroot(&S736, 4)
+    call @sa_print_bytes(&S738, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S739, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S740, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S741, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S742, 110)
+    call @p_nl()
+    call @sa_print_bytes(&S744, 35)
+    r = call @sa_std_fs_open_options(&S743, 2, 1, 0, 1024, &o1)
+    call @sa_print_bytes(&S745, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S746, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S747, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S748, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S749, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_write(fd, &buf, 3)
+    call @sa_print_bytes(&S750, 25)
+    call @p_i64(r)
+    call @sa_print_bytes(&S751, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S752, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S753, 1)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S755, 49)
+    r = call @sa_std_fs_open_options(&S754, 4, 2, 416, 192, &o1)
+    call @sa_print_bytes(&S756, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S757, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S758, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S759, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S760, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_write(fd, &S761, 5)
+    call @sa_print_bytes(&S762, 6)
+    call @p_i64(r)
+    call @p_nl()
+    r = call @sa_fs_file_sync(fd)
+    call @sa_print_bytes(&S763, 5)
+    call @p_i64(r)
+    call @sa_print_bytes(&S764, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S765, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S766, 1)
+    call @p_nl()
+    r = call @sa_fs_file_truncate(fd, 2)
+    call @sa_print_bytes(&S767, 11)
+    call @p_i64(r)
+    call @sa_print_bytes(&S768, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S769, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S770, 1)
+    call @p_nl()
+    r = call @sa_fs_file_truncate(fd, 10)
+    call @sa_print_bytes(&S771, 12)
+    call @p_i64(r)
+    call @sa_print_bytes(&S772, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S773, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S774, 1)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S776, 15)
+    r = call @sa_std_fs_metadata(&S775, 4, &o1)
+    call @sa_print_bytes(&S777, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S778, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S779, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S780, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M17E, L_M17B
+L_M17B:
+    call @sa_print_bytes(&S781, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S782, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S783, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S784, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S785, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S786, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S787, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S788, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S789, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S790, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S791, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S792, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S793, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S794, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S795, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S796, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S797, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S798, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S799, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S800, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S801, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S802, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S803, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S804, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S805, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S806, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S807, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S808, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S809, 1)
+    call @p_nl()
+L_M17E:
+    call @sa_print_bytes(&S811, 29)
+    r = call @sa_std_fs_open_options(&S810, 4, 2, 416, 192, &o1)
+    call @sa_print_bytes(&S812, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S813, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S814, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S815, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S816, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    call @sa_print_bytes(&S818, 24)
+    r = call @sa_std_fs_open_options(&S817, 4, 2, 0, 512, &o1)
+    call @sa_print_bytes(&S819, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S820, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S821, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S822, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S823, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S825, 27)
+    r = call @sa_std_fs_metadata(&S824, 4, &o1)
+    call @sa_print_bytes(&S826, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S827, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S828, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S829, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M18E, L_M18B
+L_M18B:
+    call @sa_print_bytes(&S830, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S831, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S832, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S833, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S834, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S835, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S836, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S837, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S838, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S839, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S840, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S841, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S842, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S843, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S844, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S845, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S846, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S847, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S848, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S849, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S850, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S851, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S852, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S853, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S854, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S855, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S856, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S857, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S858, 1)
+    call @p_nl()
+L_M18E:
+    call @sa_print_bytes(&S860, 43)
+    r = call @sa_std_fs_open_options(&S859, 2, 3, 0, 6400, &o1)
+    call @sa_print_bytes(&S861, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S862, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S863, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S864, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S865, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S867, 21)
+    r = call @sa_std_fs_open_options(&S866, 2, 3, 0, 1052672, &o1)
+    call @sa_print_bytes(&S868, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S869, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S870, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S871, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S872, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fs_file_truncate(fd, 5)
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S874, 17)
+    r = call @sa_std_fs_open_options(&S873, 4, 1, 0, 0, &o1)
+    call @sa_print_bytes(&S875, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S876, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S877, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S878, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S879, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_read(fd, &buf, 10)
+    call @sa_print_bytes(&S880, 12)
+    call @p_i64(r)
+    call @sa_print_bytes(&S881, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S882, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S883, 1)
+    call @p_nl()
+    r = call @sa_fs_file_truncate(fd, 0)
+    call @sa_print_bytes(&S884, 16)
+    call @p_i64(r)
+    call @sa_print_bytes(&S885, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S886, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S887, 1)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S889, 27)
+    r = call @sa_std_fs_open_options(&S888, 5, 1, 0, 2048, &o1)
+    call @sa_print_bytes(&S890, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S891, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S892, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S893, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S894, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fd_read(fd, &buf, 10)
+    call @sa_print_bytes(&S895, 48)
+    call @p_i64(r)
+    call @sa_print_bytes(&S896, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S897, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S898, 1)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    call @sa_print_bytes(&S899, 41)
+    call @p_nl()
+    call @sa_print_bytes(&S901, 15)
+    r = call @sa_std_fs_open_options(&S900, 2, 1, 0, 0, &o1)
+    call @sa_print_bytes(&S902, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S903, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S904, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S905, 1)
+    h = load o1+0 as i64
+    fd = sub h, 1000000
+    call @sa_print_bytes(&S906, 3)
+    call @p_i64(fd)
+    call @p_nl()
+    r = call @sa_fs_fchown(fd, u, g, 1, 1)
+    call @sa_print_bytes(&S907, 11)
+    call @p_i64(r)
+    call @sa_print_bytes(&S908, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S909, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S910, 1)
+    call @p_nl()
+    r = call @sa_fs_file_truncate(fd, 1)
+    call @sa_print_bytes(&S911, 22)
+    call @p_i64(r)
+    call @sa_print_bytes(&S912, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S913, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S914, 1)
+    call @p_nl()
+    r = call @sa_fd_close(fd)
+    r = call @sa_fs_file_truncate(99, 1)
+    call @sa_print_bytes(&S915, 15)
+    call @p_i64(r)
+    call @sa_print_bytes(&S916, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S917, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S918, 1)
+    call @p_nl()
+    r = call @sa_fs_file_sync(99)
+    call @sa_print_bytes(&S919, 11)
+    call @p_i64(r)
+    call @sa_print_bytes(&S920, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S921, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S922, 1)
+    call @p_nl()
+    r = call @sa_fs_fchown(99, u, g, 1, 1)
+    call @sa_print_bytes(&S923, 13)
+    call @p_i64(r)
+    call @sa_print_bytes(&S924, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S925, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S926, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S927, 55)
+    call @p_nl()
+    call @sa_print_bytes(&S929, 20)
+    r = call @sa_fs_mkfifo(&S928, 4, 416)
+    call @sa_print_bytes(&S930, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S931, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S932, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S933, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S935, 54)
+    r = call @sa_std_fs_metadata(&S934, 6, &o1)
+    call @sa_print_bytes(&S936, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S937, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S938, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S939, 1)
+    call @p_nl()
+    m = load o1+0 as i64
+    z = eq m, 0
+    br z -> L_M19E, L_M19B
+L_M19B:
+    call @sa_print_bytes(&S940, 2)
+    v = load m+16 as i64
+    call @sa_print_bytes(&S941, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S942, 1)
+    v = load m+24 as i64
+    call @sa_print_bytes(&S943, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S944, 1)
+    v = load m+32 as i64
+    call @sa_print_bytes(&S945, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S946, 1)
+    v = load m+40 as i32
+    call @sa_print_bytes(&S947, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S948, 1)
+    v = load m+44 as i32
+    call @sa_print_bytes(&S949, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S950, 1)
+    v = load m+48 as i32
+    call @sa_print_bytes(&S951, 4)
+    call @p_i64(v)
+    call @sa_print_bytes(&S952, 1)
+    v = load m+56 as i64
+    call @sa_print_bytes(&S953, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S954, 1)
+    v = load m+64 as i64
+    call @sa_print_bytes(&S955, 5)
+    call @p_i64(v)
+    call @sa_print_bytes(&S956, 1)
+    v = load m+88 as i64
+    call @sa_print_bytes(&S957, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S958, 1)
+    v = load m+96 as i64
+    call @sa_print_bytes(&S959, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S960, 1)
+    v = load m+104 as i64
+    call @sa_print_bytes(&S961, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S962, 1)
+    v = load m+112 as i64
+    call @sa_print_bytes(&S963, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S964, 1)
+    v = load m+120 as i64
+    call @sa_print_bytes(&S965, 6)
+    call @p_i64(v)
+    call @sa_print_bytes(&S966, 1)
+    v = load m+128 as i64
+    call @sa_print_bytes(&S967, 9)
+    call @p_i64(v)
+    call @sa_print_bytes(&S968, 1)
+    call @p_nl()
+L_M19E:
+    return 0

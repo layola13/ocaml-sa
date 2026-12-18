@@ -1,0 +1,62 @@
+== tcp_listen 127.0.0.1:0, connect, accept, peek, sockopt (ococ http server shape)
+listen ret=0 errno=0 fd=3 bound port=43249
+listen same port again (EADDRINUSE=98?)=6 errno=0 
+connect ret=0 errno=0 fd=4
+accept(listener+1000000)=0 errno=0 fd=5
+client write=14
+peek 4 ret=0 errno=0 out_read=4  [GET ]
+read after peek (full?)=14  [GET / HTTP/1.0]
+-- sockopt: SO_REUSEADDR=2 SO_ERROR=4 SO_TYPE=3 RCVBUF=8, timeval RCVTIMEO=20
+getsockopt_int SO_ERROR=0 value=0
+listener SO_REUSEADDR (set by tcp_listen?)=1 SO_TYPE=1
+setsockopt_int TCP_NODELAY=0 errno=0 
+setsockopt SO_RCVTIMEO timeval{5,0}=0 errno=0 
+setsockopt bad fd=2 errno=0 
+-- connect refused / bad host
+connect refused (ECONNREFUSED=111?)=6 errno=0 
+read after client close (EOF)=0
+== unix stream: listen path, connect, accept
+unix_listen(sock1)=0 errno=0 fd=3
+unix_listen again (EADDRINUSE?)=6 errno=0 
+metadata(sock1) ret=0 errno=0 
+  dev=90 ino=4252 nlink=1 mode=49656 uid=65534 gid=65534 rdev=0 size=0 atime=1797556940 atime_ns=327329231 mtime=1797556940 mtime_ns=327329231 ctime=1797556940 ctime_ns=327329231 
+unix_connect=0 errno=0 fd=4
+unix_accept=0 fd=6
+read=11  [ndjson line]
+unix_connect nosuch (ENOENT?)=3 errno=0 
+== DNS: to_socket_addr_list localhost / 127.0.0.1 / nosuch.invalid
+resolve localhost ret=0 errno=0 list_nonzero=4252848
+  next0 ret=0 ok=1 family=2 port=8080 fmt_len=14 [127.0.0.1:8080]
+  next1 ret=0 ok=0 
+  next2 ret=0 ok=0 
+resolve 127.0.0.1 ret=0 errno=0 list_nonzero=4253424
+  next0 ret=0 ok=1 family=2 port=8080 fmt_len=14 [127.0.0.1:8080]
+  next1 ret=0 ok=0 
+  next2 ret=0 ok=0 
+resolve ::1 ret=0 errno=0 list_nonzero=4254000
+  next0 ret=0 ok=1 family=10 port=8080 fmt_len=22 [[0:0:0:0:0:0:0:1]:8080]
+  next1 ret=0 ok=0 
+  next2 ret=0 ok=0 
+resolve nosuch.invalid.example ret=0 errno=0 list_nonzero=4254576
+  next0 ret=0 ok=1 family=2 port=8080 fmt_len=18 [198.18.58.253:8080]
+  next1 ret=0 ok=0 
+  next2 ret=0 ok=0 
+== raw_socket limits and term raw on a pipe
+raw_socket(INET, STREAM)=1 errno=0 
+raw_socket(UNIX, STREAM)=1 errno=0 
+raw_socket(INET, DGRAM)=0 fd=7
+unix_pair ret=0 errno=0 rfd=8 wfd=9
+raw_enter(socketpair, not a tty)=8 errno=0 
+exit=0
+total 88
+drwxr-xr-x 3 nobody nogroup   220 Dec 18 01:22 .
+drwxrwxrwt 8 root   root     4560 Dec 18 01:22 ..
+drwxrwx--- 2 nobody nogroup    60 Dec 18 01:22 adir
+lrwxrwxrwx 1 nobody nogroup     6 Dec 18 01:22 broken -> nosuch
+lrwxrwxrwx 1 nobody nogroup     4 Dec 18 01:22 dlnk -> adir
+-rw-r----- 1 nobody nogroup     5 Dec 18 01:22 f1
+prw-r----- 1 nobody nogroup     0 Dec 18 01:22 fifo1
+lrwxrwxrwx 1 nobody nogroup     2 Dec 18 01:22 lnk -> f1
+lrwxrwxrwx 1 nobody nogroup   600 Dec 18 01:22 longlnk -> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+-rwxr-xr-x 1 nobody nogroup 78528 Dec 18 01:22 prog
+srwxrwx--- 1 nobody nogroup     0 Dec 18 01:22 sock1

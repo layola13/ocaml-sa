@@ -356,7 +356,18 @@ let vendored_modules =
     ("Obj", []);
     ("Marshal", [ "Bytes" ]);
     ("Weak", [ "Obj"; "Hashtbl"; "Array"; "Int" ]);
-    ("Ephemeron", [ "Obj"; "Hashtbl"; "Array"; "Int"; "List"; "Random"; "Seq" ]) ]
+    ("Ephemeron", [ "Obj"; "Hashtbl"; "Array"; "Int"; "List"; "Random"; "Seq" ]);
+    (* Unix rides the same machinery without being vendored source:
+       stdlib/unix.ml is ours, because the official unit declares two
+       hundred caml_unix_* externals and would refuse at its own
+       declarations. User code still type-checks against the stock
+       unix.cmi, and the unit is a plain top-level module, so
+       Unix.stat, open Unix, aliases and first-class modules all go
+       through the ordinary unit table with no special case at all.
+       It is included only when a program mentions it, which matters
+       more here than anywhere else: the unit is large, and a program
+       that prints a line should not carry a time zone parser. *)
+    ("Unix", [ "List"; "String"; "Array"; "Bytes"; "Buffer"; "Char"; "Option" ]) ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -480,7 +491,17 @@ let is_runtime_module id =
 
 let rec resolve_module = function
   | Path.Pident id ->
-      if Ident.persistent id then List.assoc_opt (Ident.name id) !unit_modules
+      if Ident.persistent id then begin
+        (* UnixLabels is Unix with labels in stock, and the labels
+           have become positions by the time a path reaches here, the
+           same argument that lets ListLabels share the List unit.
+           The parameter orders agree between the two signatures;
+           that still wants confirming against the stock .cmi, and
+           the corpus has a labeled case waiting for the toolchain. *)
+        let name = Ident.name id in
+        let name = if name = "UnixLabels" then "Unix" else name in
+        List.assoc_opt name !unit_modules
+      end
       else
         List.find_map
           (fun (i, m) -> if Ident.same i id then Some m else None)
@@ -2236,11 +2257,29 @@ and gen_here f (env : env) e : string =
               | None -> (
                   match locn_of (fun m -> m.mr_values) path with
                   | Some l -> load_locn f env loc l
-                  | None ->
-                      unsupported loc
-                        "qualified name %s (its module is not part of this \
-                         compilation; external libraries are not linked yet)"
-                        (Path.name path)))))
+                  | None -> (
+                      match qualified path with
+                      | Some (("Unix" | "UnixLabels") :: rest)
+                        when List.mem "Unix" !vendored_included ->
+                          (* Saying the module is not in the compilation
+                             would be a lie here: the unit is in, the
+                             value is not, and the reason is a backend
+                             exit that does not exist. *)
+                          unsupported loc
+                            "Unix.%s (the Unix unit is in this \
+                             compilation, but this value is not: the \
+                             ocaml-sci backend has no exit for it yet. \
+                             Datagrams, interval timers, signal masks, \
+                             memory mapping and uid changes are the \
+                             families still missing, and each one is \
+                             named in docs/UNIX-BEAR.md)"
+                            (String.concat "." rest)
+                      | _ ->
+                          unsupported loc
+                            "qualified name %s (its module is not part \
+                             of this compilation; external libraries \
+                             are not linked yet)"
+                            (Path.name path))))))
   | Texp_let (rec_flag, bindings, body) ->
       gen f (gen_bindings f env rec_flag bindings) body
   | Texp_ifthenelse (cond, then_e, else_e) ->
@@ -3648,6 +3687,126 @@ and external_prims : (string * prim_entry) list =
          emit f "%s = load %s+8 as i64" v e1;
          emit f "store %s+8, %s as i64" e2 v;
          unit_reg f));
+    (* Unix's raw layer, same conventions as the channel rows above:
+       ints cross untagged, and records come back as real OCaml blocks
+       the SA wrappers built. *)
+    ("ocaml_sa_u_stat", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_stat" [ a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_path_str", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_path_str" [ untag f a; b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_link2", ary 3 (fun f -> function
+         | [ a; b; c ] -> tag_int f (call f "ocaml_u_link2" [ untag f a; b; c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_chmod", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_chmod" [ a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_chown", ary 3 (fun f -> function
+         | [ a; b; c ] -> tag_int f (call f "ocaml_u_chown" [ a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_fchown", ary 3 (fun f -> function
+         | [ a; b; c ] -> tag_int f (call f "ocaml_u_fchown" [ untag f a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_set_times", ary 3 (fun f -> function
+         | [ a; b; c ] -> tag_int f (call f "ocaml_u_set_times" [ a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_ftruncate", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_ftruncate" [ untag f a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_fsync", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_fsync" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_chroot", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_chroot" [ a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_dup", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_dup" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_isatty", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_isatty" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_pair", one (fun f _ _ _ -> call f "ocaml_u_pair" []));
+    ("ocaml_sa_u_nonblock", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_nonblock" [ untag f a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_shutdown", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_shutdown" [ untag f a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_kill_handle", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_kill_handle" [ untag f a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_sleep_ns", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_sleep_ns" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_now_ns", one (fun f _ _ _ -> tag_int f (call f "ocaml_u_now_ns" [])));
+    ("ocaml_sa_u_ids", one (fun f _ _ _ -> call f "ocaml_u_ids" []));
+    ("ocaml_sa_u_raw_enter", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_raw_enter" [ untag f a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_raw_leave", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_raw_leave" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_env_set", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_env_set" [ a; b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_spawn", ary 3 (fun f -> function
+         | [ a; b; c ] -> call f "ocaml_u_spawn" [ a; b; untag f c ]
+         | _ -> assert false));
+    ("ocaml_sa_u_wait", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_wait" [ untag f a; untag f b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_epoll", ary 3 (fun f -> function
+         | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
+         | _ -> assert false));
+    ("ocaml_sa_u_tcp_listen", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_tcp_listen" [ a; untag f b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_tcp_connect", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_tcp_connect" [ a; untag f b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_unix_listen", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_unix_listen" [ a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_unix_connect", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_unix_connect" [ a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_accept", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_accept" [ untag f a; untag f b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_peek", ary 4 (fun f -> function
+         | [ a; b; c; d ] -> tag_int f (call f "ocaml_u_peek" [ untag f a; b; untag f c; untag f d ])
+         | _ -> assert false));
+    ("ocaml_sa_u_sockopt_int", ary 5 (fun f -> function
+         | [ a; b; c; d; e ] -> call f "ocaml_u_sockopt_int" [ untag f a; untag f b; untag f c; untag f d; untag f e ]
+         | _ -> assert false));
+    ("ocaml_sa_u_sockopt_time", ary 4 (fun f -> function
+         | [ a; b; c; d ] -> tag_int f (call f "ocaml_u_sockopt_time" [ untag f a; untag f b; untag f c; untag f d ])
+         | _ -> assert false));
+    ("ocaml_sa_u_resolve", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_resolve" [ a; untag f b ]
+         | _ -> assert false));
+    (* The channel and close-on-exec bridges into the runtime unit,
+       which owns both because Sys.command needs the registry and
+       this unit cannot see the runtime's types. *)
+    ("ocaml_sa_chan_in", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "chan_of_fd_in") rs) });
+    ("ocaml_sa_chan_out", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "chan_of_fd_out") rs) });
+    ("ocaml_sa_fd_of_chan", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "fd_of_chan") rs) });
+    ("ocaml_sa_cloexec_set", { prim_arity = 2;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "cloexec_set") rs) });
+    ("ocaml_sa_cloexec_closings", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "cloexec_closings") rs) });
+    ("ocaml_sa_strerror", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "strerror") rs) });
     ("caml_sys_open", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "open_desc") rs) });
@@ -4824,11 +4983,28 @@ and gen_stdlib_module f env loc m name args =
         "a=2,b=0,H=0,i=15,l=0,o=120,O=500,p=0,s=262144,t=0,v=0,w=1,W=0"
   | ("Sys", "opaque_identity") ->
       arity 1; (match regs () with [ x ] -> x | _ -> assert false)
-  | ("Sys", ("signal" | "set_signal" | "catch_break")) ->
+  | ("Sys", ("signal" | "set_signal")) ->
+      (* Signal dispositions are recorded, and that is all the
+         backend can honestly support today: there is no handler
+         exit, no way to ignore a signal, and SIGPIPE still kills a
+         program that writes to a closed pipe, probed at exit 141.
+         The old compile-time refusal had to go, because ococ sets
+         Signal_ignore on SIGPIPE in five places and refusing there
+         makes the whole program uncompilable over a call that is
+         asking for exactly the behaviour we want bear to give us.
+         A handler still refuses, at run time and by name, because
+         recording one that never runs would hang the alarm timeout
+         in cli_wire instead of failing it. *)
+      arity 2;
+      apply_regs f
+        (runtime_value f loc
+           (if name = "signal" then "sys_signal" else "sys_set_signal"))
+        (regs ())
+  | ("Sys", "catch_break") ->
       unsupported loc
-        "Stdlib.Sys.%s (the backend has no signal handler exit yet; \
-         the gap is with bear, and the constants themselves work)"
-        name
+        "Stdlib.Sys.catch_break (the backend has no signal handler \
+         exit yet; the gap is with bear, and the constants themselves \
+         work)"
   | ("LargeFile", ("seek_in" | "seek_out")) ->
       arity 2;
       (match regs () with
@@ -5839,6 +6015,51 @@ let runtime = {|
 @extern sys_argv(i: i64) -> i64
 @extern sys_exit(code: i32) -> void
 @extern sa_std_process_id() -> i64
+@extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+@extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
+@extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_file_sync(file: u64) -> i64
+@extern sa_fs_file_truncate(file: u64, new_size: u64) -> i64
+@extern sa_fs_hard_link(&from_path: ptr, from_len: u64, &to_path: ptr, to_len: u64) -> i64
+@extern sa_fs_set_permissions(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_set_times_ms(&path: ptr, path_len: u64, accessed_ms: i64, modified_ms: i64) -> i64
+@extern sa_fs_symlink(&target_path: ptr, target_len: u64, &link_path: ptr, link_len: u64) -> i64
+@extern sa_net_tcp_stream_shutdown(stream: u64, how: u32) -> i64
+@extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
+@extern sa_std_fd_is_terminal(handle: u64, &out_flag: ptr) -> i64
+@extern sa_std_fs_canonicalize(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_metadata(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_read_link(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_net_addr_format(addr: u64, &out: ptr, out_cap: u64, &out_len: ptr) -> i64
+@extern sa_std_net_addr_list_next(list: u64, &out_ok: ptr, &out_addr: ptr) -> i64
+@extern sa_std_net_socket_getsockopt_int(handle: u64, level: i32, optname: u32, &out_value: ptr) -> i64
+@extern sa_std_net_socket_setsockopt(handle: u64, level: i32, optname: u32, &value: ptr, value_len: u64) -> i64
+@extern sa_std_net_socket_setsockopt_int(handle: u64, level: i32, optname: u32, value: i32) -> i64
+@extern sa_std_net_tcp_connect(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i64
+@extern sa_std_net_tcp_listen(&host: ptr, host_len: u64, port: u32, &out_handle: ptr, &out_bound_port: ptr) -> i64
+@extern sa_std_net_tcp_stream_peek(stream: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i64
+@extern sa_std_net_tcp_stream_set_nonblocking(stream: u64, enabled: i32) -> i64
+@extern sa_std_net_to_socket_addr_list(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i64
+@extern sa_std_net_unix_accept(listener: u64, &out_handle: ptr) -> i64
+@extern sa_std_net_unix_connect(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_net_unix_listen(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_net_unix_pair(&out_left: ptr, &out_right: ptr) -> i64
+@extern sa_std_process_child_id(handle: u64, &out_pid: ptr) -> i64
+@extern sa_std_process_group_id() -> i64
+@extern sa_std_process_parent_id() -> i64
+@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
+@extern sa_std_process_try_wait_raw(handle: u64, &out_ready: ptr, &out_raw: ptr) -> i64
+@extern sa_std_process_user_id() -> i64
+@extern sa_term_epoll_close(epoll: u64) -> i64
+@extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i64
+@extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i64
+@extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i64
+@extern sa_term_raw_enter(handle: u64, &out_session: ptr) -> i64
+@extern sa_time_sleep_ns(ns: u64) -> i64
+@extern sa_term_raw_leave(session: u64) -> i64
+@extern sa_std_net_tcp_accept_addr(listener: u64, &out_stream: ptr, &out_addr: ptr) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
 @extern sa_math_log(x: f64) -> f64
@@ -8134,6 +8355,835 @@ L_OK:
     !out
     !av
     return raw
+
+
+
+// Unix, the raw layer. Same division as channels: every OCaml
+// decision -- Unix_error shape, the cloexec registry, process
+// bookkeeping, time zones, the socket state machine -- lives in
+// stdlib/unix.ml, and what sits here only touches sa_std shapes
+// that OCaml cannot spell: out slots, handle blocks whose first
+// word is a bare fd, argv pair vectors, epoll event records, the
+// raw struct stat at metadata handle+16. Every exit below was
+// probed against backend 4f3e917 before it was trusted
+// (test/unix_probes/, readings in the .out files), because three
+// of the neighbours lie quietly: sa_fs_mkfifo issues chdir,
+// read_link truncates at 512 bytes without saying so, and
+// canonicalize hands a broken link back unchanged with status 0.
+// The fs family writes sa_last_errno, so those wrappers return the
+// real errno; the net and process families only compress to small
+// status codes, so those wrappers return the status and the OCaml
+// side maps it in context, openly, until bear's raw exits land.
+
+@ocaml_u_stat(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_std_fs_metadata(&path, n, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    fr = call @ocaml_gc_shadow_push(1)
+    a0 = call @ocaml_alloc(0, 0)
+    store fr+0, a0 as i64
+    p0 = call @ocaml_raw_pair(a0, e)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p0
+L_OK:
+    m = load out+0 as i64
+    fr = call @ocaml_gc_shadow_push(1)
+    a = call @ocaml_alloc(14, 0)
+    store fr+0, a as i64
+    v = load m+16 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+0, t as i64
+    v = load m+24 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+8, t as i64
+    v = load m+32 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+16, t as i64
+    v = load m+40 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+24, t as i64
+    v = load m+44 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+32, t as i64
+    v = load m+48 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+40, t as i64
+    v = load m+56 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+48, t as i64
+    v = load m+64 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+56, t as i64
+    v = load m+88 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+64, t as i64
+    v = load m+96 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+72, t as i64
+    v = load m+104 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+80, t as i64
+    v = load m+112 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+88, t as i64
+    v = load m+120 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+96, t as i64
+    v = load m+128 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+104, t as i64
+    p = call @ocaml_raw_pair(a, 0)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p
+
+@ocaml_u_path_str(kind: i64, path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    isc = eq kind, 1
+    br isc -> L_CAN, L_LNK
+L_LNK:
+    st = call @sa_std_fs_read_link(&path, n, &out)
+    jmp L_CHK
+L_CAN:
+    st = call @sa_std_fs_canonicalize(&path, n, &out)
+L_CHK:
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    fr = call @ocaml_gc_shadow_push(1)
+    s0 = call @ocaml_bytes_alloc(0)
+    store fr+0, s0 as i64
+    p0 = call @ocaml_raw_pair(s0, e)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p0
+L_OK:
+    d = load out+0 as i64
+    fr = call @ocaml_gc_shadow_push(1)
+    s = call @ocaml_raw_desc(d)
+    store fr+0, s as i64
+    p = call @ocaml_raw_pair(s, 0)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p
+
+@ocaml_u_link2(kind: i64, a: i64, b: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(a)
+    m = call @ocaml_str_len(b)
+    iss = eq kind, 1
+    br iss -> L_SYM, L_HARD
+L_HARD:
+    st = call @sa_fs_hard_link(&a, n, &b, m)
+    jmp L_CHK
+L_SYM:
+    st = call @sa_fs_symlink(&a, n, &b, m)
+L_CHK:
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_chmod(path: i64, mode: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_set_permissions(&path, n, mode)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_chown(path: i64, uid: i64, gid: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    hu = sge uid, 0
+    hg = sge gid, 0
+    st = call @sa_fs_chown(&path, n, uid, gid, hu, hg)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_fchown(fd: i64, uid: i64, gid: i64) -> i64:
+L_ENTRY:
+    hu = sge uid, 0
+    hg = sge gid, 0
+    st = call @sa_fs_fchown(fd, uid, gid, hu, hg)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_set_times(path: i64, ams: i64, mms: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_set_times_ms(&path, n, ams, mms)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_ftruncate(fd: i64, size: i64) -> i64:
+L_ENTRY:
+    st = call @sa_fs_file_truncate(fd, size)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_fsync(fd: i64) -> i64:
+L_ENTRY:
+    st = call @sa_fs_file_sync(fd)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_chroot(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_chroot(&path, n)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    return e
+L_OK:
+    return 0
+
+@ocaml_u_dup(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    st = call @sa_std_fd_dup_raw(fd, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    z = eq e, 0
+    br z -> L_E9, L_E
+L_E9:
+    e = 9
+L_E:
+    r = sub 0, e
+    !out
+    return r
+L_OK:
+    h = load out+0 as i64
+    d = sub h, 1000000
+    !out
+    return d
+
+@ocaml_u_isatty(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    st = call @sa_std_fd_is_terminal(v, &out)
+    t = load out+0 as i64
+    !out
+    return t
+
+@ocaml_u_pair() -> i64:
+L_ENTRY:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    o2 = add out, 8
+    st = call @sa_std_net_unix_pair(&out, &o2)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    r = -1
+    q = -1
+    jmp L_MK
+L_OK:
+    b1 = load out+0 as i64
+    r = load b1+0 as i64
+    b2 = load out+8 as i64
+    q = load b2+0 as i64
+L_MK:
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(r)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(q)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(st)
+    store a+16, t2 as i64
+    !out
+    return a
+
+@ocaml_u_nonblock(fd: i64, on: i64) -> i64:
+L_ENTRY:
+    v = add fd, 1000000
+    st = call @sa_std_net_tcp_stream_set_nonblocking(v, on)
+    return st
+
+@ocaml_u_shutdown(fd: i64, how: i64) -> i64:
+L_ENTRY:
+    v = add fd, 1000000
+    st = call @sa_net_tcp_stream_shutdown(v, how)
+    return st
+
+@ocaml_u_kill_handle(h: i64, sg: i64) -> i64:
+L_ENTRY:
+    st = call @sa_std_process_send_signal(h, sg)
+    return st
+
+@ocaml_u_sleep_ns(ns: i64) -> i64:
+L_ENTRY:
+    st = call @sa_time_sleep_ns(ns)
+    return st
+
+@ocaml_u_raw_leave(s: i64) -> i64:
+L_ENTRY:
+    st = call @sa_term_raw_leave(s)
+    return st
+
+@ocaml_u_now_ns() -> i64:
+L_ENTRY:
+    v = call @sa_time_unix_ns()
+    return v
+
+@ocaml_u_ids() -> i64:
+L_ENTRY:
+    a1 = call @sa_std_process_id()
+    a2 = call @sa_std_process_parent_id()
+    a3 = call @sa_std_process_user_id()
+    a4 = call @sa_std_process_group_id()
+    a = call @ocaml_alloc(4, 0)
+    t0 = call @ocaml_raw_tag(a1)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(a2)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(a3)
+    store a+16, t2 as i64
+    t3 = call @ocaml_raw_tag(a4)
+    store a+24, t3 as i64
+    return a
+
+@ocaml_u_raw_enter(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    st = call @sa_term_raw_enter(v, &out)
+    s = load out+0 as i64
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(s)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1 as i64
+    !out
+    return a
+
+@ocaml_u_env_set(name: i64, val: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(name)
+    m = call @ocaml_str_len(val)
+    st = call @sa_env_set_var(&name, n, &val, m)
+    return st
+
+// spawn_command_ext is the process exit worth building on: the
+// program is argv[0], the child sees arg0 when one is given, and
+// cwd, process group and setsid are real (spawn2 probe). What it
+// does not have is an environment or stdio parameters, so unix.ml
+// redirects in the parent around the call and routes a changed
+// environment through /usr/bin/env. The staging area for argv is
+// about 7.9KB and unchecked, so unix.ml counts bytes and refuses
+// before anything reaches here. The cap here is on the pair vector
+// itself; a longer argv than the byte count allows cannot occur,
+// but the guard keeps the stack slot honest if that ever changes.
+@ocaml_u_spawn(argv: i64, arg0: i64, setsid: i64) -> i64:
+L_ENTRY:
+    hdr = sub argv, 8
+    h = load hdr+0 as i64
+    n = lshr h, 10
+    big = sgt n, 512
+    br big -> L_BIG, L_GO
+L_BIG:
+    z = 0
+    zp = -1
+    st = 7
+    jmp L_MK
+L_GO:
+    av = stack_alloc 8192
+    i = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    q = add argv, off
+    s = load q+0 as i64
+    ln = call @ocaml_str_len(s)
+    po = mul i, 16
+    d = add av, po
+    store d+0, s as i64
+    store d+8, ln as i64
+    i = add i, 1
+    jmp L_C
+L_E:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    an = call @ocaml_str_len(arg0)
+    has = sgt an, 0
+    st = call @sa_std_process_spawn_command_ext(&av, n, &av, 0, 0, &arg0, an, has, 0, 0, setsid, &out)
+    bad = ne st, 0
+    br bad -> L_FAIL, L_OK
+L_FAIL:
+    z = 0
+    zp = -1
+    !out
+    !av
+    jmp L_MK
+L_OK:
+    z = load out+0 as i64
+    o2 = add out, 8
+    st2 = call @sa_std_process_child_id(z, &o2)
+    zp = load out+8 as i32
+    !out
+    !av
+L_MK:
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(z)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(zp)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(st)
+    store a+16, t2 as i64
+    return a
+
+@ocaml_u_wait(h: i64, block: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    o2 = add out, 8
+    b = ne block, 0
+    br b -> L_BLK, L_TRY
+L_BLK:
+    st = call @sa_std_process_wait_raw(h, &o2)
+    ready = 1
+    jmp L_RAW
+L_TRY:
+    st = call @sa_std_process_try_wait_raw(h, &out, &o2)
+    ready = load out+0 as i32
+L_RAW:
+    raw = load out+8 as i32
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(ready)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(raw)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(st)
+    store a+16, t2 as i64
+    !out
+    return a
+
+// select through epoll, which the probe showed is the honest
+// route: the timeout is accurate, a bad fd answers status 2, and
+// the files epoll refuses (regular, directory, /dev/null) answer
+// 6, which is exactly the set stock select calls ready at once.
+// unix.ml owns that reading; here each fd gets its event mask, or
+// the negated ctl status, in the order it arrived. EINTR never
+// surfaces because the backend folds it into zero events.
+@ocaml_u_epoll(fds: i64, wants: i64, tms: i64) -> i64:
+L_ENTRY:
+    hdr = sub fds, 8
+    h = load hdr+0 as i64
+    n = lshr h, 10
+    fr = call @ocaml_gc_shadow_push(1)
+    a = call @ocaml_alloc(n, 0)
+    store fr+0, a as i64
+    i = 0
+L_Z:
+    more = slt i, n
+    br more -> L_ZB, L_ZE
+L_ZB:
+    off = mul i, 8
+    q = add a, off
+    store q+0, 1 as i64
+    i = add i, 1
+    jmp L_Z
+L_ZE:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    st = call @sa_term_epoll_create(524288, &out)
+    bad = ne st, 0
+    br bad -> L_RET, L_EP
+L_EP:
+    ep = load out+0 as i64
+    i = 0
+    live = 0
+L_C:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    off = mul i, 8
+    q = add fds, off
+    tv = load q+0 as i64
+    fd = ashr tv, 1
+    q2 = add wants, off
+    tw = load q2+0 as i64
+    want = ashr tw, 1
+    v = add fd, 1000000
+    st = call @sa_term_epoll_ctl(ep, 1, v, want, i)
+    z = eq st, 0
+    br z -> L_LIVE, L_DEAD
+L_LIVE:
+    live = add live, 1
+    jmp L_NX
+L_DEAD:
+    neg = sub 0, st
+    t = call @ocaml_raw_tag(neg)
+    q3 = add a, off
+    store q3+0, t as i64
+L_NX:
+    i = add i, 1
+    jmp L_C
+L_E:
+    any = sgt live, 0
+    br any -> L_WAIT, L_CLOSE
+L_WAIT:
+    ev = stack_alloc 8192
+    o2 = add out, 8
+    mx = 512
+    lt = slt n, 512
+    br lt -> L_MN, L_MX
+L_MN:
+    mx = add n, 0
+L_MX:
+    st = call @sa_term_epoll_wait(ep, &ev, mx, tms, &o2)
+    cnt = load out+8 as i64
+    i = 0
+L_W:
+    more = slt i, cnt
+    br more -> L_WB, L_WE
+L_WB:
+    off = mul i, 16
+    q = add ev, off
+    mask = load q+0 as i32
+    idx = load q+8 as i64
+    t = call @ocaml_raw_tag(mask)
+    o3 = mul idx, 8
+    d = add a, o3
+    store d+0, t as i64
+    i = add i, 1
+    jmp L_W
+L_WE:
+    !ev
+L_CLOSE:
+    st = call @sa_term_epoll_close(ep)
+L_RET:
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return a
+
+// The socket exits are high-level and combined -- tcp_listen is
+// socket, SO_REUSEADDR, bind and listen in one breath, and
+// raw_socket refuses SOCK_STREAM outright -- so unix.ml keeps a
+// small state machine and materializes the real fd at bind or
+// connect time. Errors here are compressed statuses with no
+// errno: EADDRINUSE and ECONNREFUSED both arrive as 6, probed.
+// That loss is the strongest argument in the bear note for raw
+// socket/bind/listen/accept/connect exits with sa_last_errno.
+@ocaml_u_tcp_listen(host: i64, port: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(host)
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    o2 = add out, 8
+    st = call @sa_std_net_tcp_listen(&host, n, port, &out, &o2)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    fd = -1
+    bp = 0
+    jmp L_MK
+L_OK:
+    b = load out+0 as i64
+    fd = load b+0 as i64
+    bp = load out+8 as i32
+L_MK:
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(fd)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(bp)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(st)
+    store a+16, t2 as i64
+    !out
+    return a
+
+@ocaml_u_tcp_connect(host: i64, port: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(host)
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    st = call @sa_std_net_tcp_connect(&host, n, port, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    fd = -1
+    jmp L_MK
+L_OK:
+    b = load out+0 as i64
+    fd = load b+0 as i64
+L_MK:
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(fd)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1 as i64
+    !out
+    return a
+
+@ocaml_u_unix_listen(host: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(host)
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    st = call @sa_std_net_unix_listen(&host, n, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    fd = -1
+    jmp L_MK
+L_OK:
+    b = load out+0 as i64
+    fd = load b+0 as i64
+L_MK:
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(fd)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1 as i64
+    !out
+    return a
+
+@ocaml_u_unix_connect(host: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(host)
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    st = call @sa_std_net_unix_connect(&host, n, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    fd = -1
+    jmp L_MK
+L_OK:
+    b = load out+0 as i64
+    fd = load b+0 as i64
+L_MK:
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(fd)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1 as i64
+    !out
+    return a
+
+@ocaml_u_accept(kind: i64, fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 16
+    store out+0, 0 as i64
+    store out+8, 0 as i64
+    o2 = add out, 8
+    v = add fd, 1000000
+    isu = eq kind, 1
+    br isu -> L_UN, L_TCP
+L_TCP:
+    st = call @sa_std_net_tcp_accept_addr(v, &out, &o2)
+    jmp L_CHK
+L_UN:
+    st = call @sa_std_net_unix_accept(v, &out)
+L_CHK:
+    fr = call @ocaml_gc_shadow_push(2)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    cfd = -1
+    peer = call @ocaml_bytes_alloc(0)
+    store fr+8, peer as i64
+    jmp L_MK
+L_OK:
+    b = load out+0 as i64
+    cfd = load b+0 as i64
+    ad = load out+8 as i64
+    z = eq ad, 0
+    br z -> L_NP, L_FP
+L_NP:
+    peer = call @ocaml_bytes_alloc(0)
+    store fr+8, peer as i64
+    jmp L_MK
+L_FP:
+    buf = stack_alloc 128
+    sl = stack_alloc 8
+    store sl+0, 0 as i64
+    st2 = call @sa_std_net_addr_format(ad, &buf, 128, &sl)
+    ln = load sl+0 as i64
+    peer = call @ocaml_bytes_alloc(ln)
+    store fr+8, peer as i64
+    call @ocaml_copy_bytes(peer, 0, buf, 0, ln)
+    !sl
+    !buf
+L_MK:
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(cfd)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1 as i64
+    store fr+0, a as i64
+    p = call @ocaml_alloc(2, 0)
+    store p+0, a as i64
+    peer2 = load fr+8 as i64
+    store p+8, peer2 as i64
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p
+
+@ocaml_u_peek(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    d = add buf, ofs
+    st = call @sa_std_net_tcp_stream_peek(v, &d, n, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    r = add 1000, st
+    r2 = sub 0, r
+    !out
+    return r2
+L_OK:
+    r = load out+0 as i64
+    !out
+    return r
+
+@ocaml_u_sockopt_int(set: i64, fd: i64, level: i64, opt: i64, val: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    iss = ne set, 0
+    br iss -> L_SET, L_GET
+L_SET:
+    st = call @sa_std_net_socket_setsockopt_int(v, level, opt, val)
+    got = val
+    jmp L_MK
+L_GET:
+    st = call @sa_std_net_socket_getsockopt_int(v, level, opt, &out)
+    got = load out+0 as i32
+L_MK:
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(st)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(got)
+    store a+8, t1 as i64
+    !out
+    return a
+
+@ocaml_u_sockopt_time(fd: i64, opt: i64, sec: i64, usec: i64) -> i64:
+L_ENTRY:
+    tv = stack_alloc 16
+    store tv+0, sec as i64
+    store tv+8, usec as i64
+    v = add fd, 1000000
+    st = call @sa_std_net_socket_setsockopt(v, 1, opt, &tv, 16)
+    !tv
+    return st
+
+// DNS through the backend resolver, which reads /etc/hosts and
+// speaks to the nameserver itself. The probe's wildcard resolver
+// answered even nosuch.invalid.example, so failure shape still
+// wants a differential run; what is pinned here is only that each
+// address formats as "a.b.c.d:port" or "[v6]:port", and unix.ml
+// parses that back rather than trusting handle offsets.
+@ocaml_u_resolve(host: i64, port: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(host)
+    out = stack_alloc 32
+    store out+0, 0 as i64
+    st = call @sa_std_net_to_socket_addr_list(&host, n, port, &out)
+    fr = call @ocaml_gc_shadow_push(1)
+    a = call @ocaml_alloc(64, 0)
+    store fr+0, a as i64
+    cnt = 0
+    bad = ne st, 0
+    br bad -> L_DONE, L_GO
+L_GO:
+    lst = load out+0 as i64
+    buf = stack_alloc 128
+L_C:
+    more = slt cnt, 64
+    br more -> L_B, L_E
+L_B:
+    o2 = add out, 8
+    o3 = add out, 16
+    store out+8, 0 as i64
+    store out+16, 0 as i64
+    st2 = call @sa_std_net_addr_list_next(lst, &o2, &o3)
+    ok = load out+8 as i64
+    z = eq ok, 0
+    br z -> L_E, L_HAVE
+L_HAVE:
+    ad = load out+16 as i64
+    o4 = add out, 24
+    store out+24, 0 as i64
+    st3 = call @sa_std_net_addr_format(ad, &buf, 128, &o4)
+    ln = load out+24 as i64
+    s = call @ocaml_bytes_alloc(ln)
+    call @ocaml_copy_bytes(s, 0, buf, 0, ln)
+    off = mul cnt, 8
+    q = add a, off
+    store q+0, s as i64
+    cnt = add cnt, 1
+    jmp L_C
+L_E:
+    !buf
+L_DONE:
+    p = call @ocaml_raw_pair(a, cnt)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p
 
 
 // Lexicographic over unsigned bytes, then length, which is what
@@ -11273,6 +12323,7 @@ external raw_exit : int -> 'a = "ocaml_sa_raw_exit"
 external raw_md5 : bytes -> int -> int -> string = "ocaml_sa_raw_md5"
 external gc_finalise_raw : int -> ('a -> unit) -> 'a -> int
   = "ocaml_sa_gc_finalise"
+external raw_dup : int -> int = "ocaml_sa_u_dup"
 
 (* glibc strerror in the C locale, which is what stock prints
    because the OCaml runtime never calls setlocale. Only the errnos
@@ -11910,6 +12961,110 @@ let digest_file name =
 
 let digest_input ic = really_input_string ic 16
 
+
+(* ---------- channels for Unix, close-on-exec, signals ----------
+
+   Unix.in_channel_of_descr and friends land here because the
+   channel record is this unit's. An output channel made from a
+   descriptor joins out_channels, so exit flushes it the way stock
+   does; forgetting that would lose the tail of anything written to
+   a socket or a pipe. *)
+
+let chan_of_fd_in fd = make_chan fd
+
+let chan_of_fd_out fd =
+  let oc = make_chan fd in
+  out_channels := oc :: !out_channels;
+  oc
+
+let fd_of_chan c = c.fd
+
+(* The close-on-exec registry. The backend has no fcntl FD_CLOEXEC
+   and its spawn inherits every descriptor, so a shell closes the
+   registered numbers in the child before execing the real program.
+   This lives in the
+   runtime rather than in Unix because Sys.command spawns too, and a
+   registry only Unix consulted would leak descriptors through the
+   shell. Closing a number that is already closed is harmless in
+   the shell, so stale bookkeeping cannot fail a spawn. *)
+let cloexec_fds : int list ref = ref []
+
+let cloexec_set fd on =
+  let rec drop = function
+    | [] -> []
+    | f :: r -> if f = fd then drop r else f :: drop r
+  in
+  cloexec_fds := drop !cloexec_fds;
+  if on then cloexec_fds := fd :: !cloexec_fds
+
+let dup_onto src dst =
+  if src <> dst then begin
+    ignore (raw_close dst);
+    let rec close_all = function
+      | [] -> ()
+      | x :: r -> ignore (raw_close x); close_all r
+    in
+    let rec go extra =
+      let d = raw_dup src in
+      if d < 0 || d = dst then close_all extra else go (d :: extra)
+    in
+    go []
+  end
+
+(* The closings a shell performs before it execs the real program:
+   "exec 3>&- 5>&-; ". Closing them in the parent around the spawn
+   was the first design and the corpus killed it in an instructive
+   way -- the copies duped aside to restore from are themselves open
+   descriptors, so the child inherited every secret under a
+   different number, and a cat whose stdin pipe's write end came
+   along never saw EOF. A shell that closes the numbers and then
+   execs leaves nothing behind, and the pid stays the program's. *)
+let cloexec_closings () =
+  match !cloexec_fds with
+  | [] -> ""
+  | fds ->
+      let rec go acc = function
+        | [] -> acc
+        | fd :: r -> go (acc ^ " " ^ string_of_int fd ^ ">&-") r
+      in
+      "exec" ^ go "" fds ^ "; "
+
+(* Signal dispositions, recorded and no more. The backend cannot
+   ignore a signal or deliver one to a handler, and SIGPIPE still
+   kills a program that writes to a closed pipe. Recording ignore
+   and default at least lets Sys.signal answer the previous
+   disposition truthfully and lets a program that asks for
+   Signal_ignore compile and run; a handler refuses by name, because
+   one that never runs turns a timeout into a hang. *)
+type signal_handler =
+  | Signal_default
+  | Signal_ignore
+  | Signal_handle of (int -> unit)
+
+let signal_dispositions : (int * signal_handler) list ref = ref []
+
+let sys_signal n h =
+  (match h with
+   | Signal_handle _ ->
+       raise
+         (Failure
+            "Sys.signal: the ocaml-sci backend has no signal handler              exit yet (docs/UNIX-BEAR.md); refusing rather than              recording a handler that would never run")
+   | Signal_default | Signal_ignore -> ());
+  let rec find = function
+    | [] -> Signal_default
+    | (x, p) :: r -> if x = n then p else find r
+  in
+  let rec drop = function
+    | [] -> []
+    | (x, _) :: r when x = n -> drop r
+    | e :: r -> e :: drop r
+  in
+  let prev = find !signal_dispositions in
+  signal_dispositions := (n, h) :: drop !signal_dispositions;
+  prev
+
+let sys_set_signal n h = ignore (sys_signal n h)
+
 (* ---------- Sys ---------- *)
 
 let sys_argv = raw_argv ()
@@ -11995,7 +13150,20 @@ let sys_command cmd =
          "Sys.command: command longer than the backend spawn staging \
           area (about 7.9KB, unchecked in ocaml-sci; refusing rather \
           than answering 127 or crashing)");
-  let raw = raw_command cmd in
+  (* /bin/sh here is dash, which cannot spell a two-digit descriptor
+     in a redirection, so Sys.command closes only the single-digit
+     ones. Unix's spawn routes go through bash and close them all. *)
+  let raw =
+    let rec go acc = function
+      | [] -> acc
+      | fd :: r ->
+          go (if fd < 10 then acc ^ " " ^ string_of_int fd ^ ">&-" else acc) r
+    in
+    let closings =
+      match go "" !cloexec_fds with "" -> "" | c -> "exec" ^ c ^ "; "
+    in
+    raw_command (closings ^ cmd)
+  in
   if raw land 127 = 0 then (raw lsr 8) land 255 else 255
 
 let sys_enable_runtime_warnings b = runtime_warnings := b
@@ -13585,9 +14753,35 @@ let gc_print_stat oc =
   flush oc
 |runtime}
 
-let typecheck ?source ~includes ~unit input =
+(* Unix is not a Stdlib unit, and stock keeps its .cmi in a unix
+   subdirectory of the standard library that a program reaches with
+   -I +unix or through ocamlfind. Our driver has no package flags,
+   so it adds the directory itself when it exists, which is what
+   makes a bare [open Unix] or [Unix.stat] resolve against the stock
+   signature. The deviation is deliberate and one-directional: a
+   program stock would reject for a missing -I compiles here, and no
+   program that compiles under stock changes meaning, because the
+   .cmi found is the same file. Distributions disagree about the
+   exact layout, so the candidates are tried in order and only
+   existing directories go on the path.
+
+   Our own units type-check without it. stdlib/unix.ml is the unit
+   being built, and putting the stock unix.cmi on its load path
+   would invite the type checker to check it against a signature it
+   deliberately does not fill. *)
+let unix_include_dirs () =
+  let std = Config.standard_library in
+  List.filter Sys.file_exists
+    [ Filename.concat std "unix";
+      Filename.concat (Filename.dirname std) "unix";
+      Filename.concat std "../ocaml/unix" ]
+
+let typecheck ?source ?(libraries = true) ~includes ~unit input =
   Env.reset_cache ();
-  Load_path.init (includes @ [ Config.standard_library ]);
+  Load_path.init
+    (includes
+     @ (if libraries then unix_include_dirs () else [])
+     @ [ Config.standard_library ]);
   let lexbuf =
     match source with
     | Some text -> Lexing.from_string text
@@ -13657,6 +14851,12 @@ let referenced_vendored structures =
       | Some ("CamlinternalFormatBasics" :: _) ->
           Some "CamlinternalFormatBasics"
       | Some ("CamlinternalFormat" :: _) -> Some "CamlinternalFormat"
+      (* Unix and UnixLabels are top-level units of their own, so
+         their paths arrive spelled that way. Both names pull in the
+         one Unix unit; resolve_module maps the labeled name onto
+         it, and Unix_error therefore has a single identity, which
+         stock also promises. *)
+      | Some (("Unix" | "UnixLabels") :: _) -> Some "Unix"
       | _ -> None
     in
     match m with
@@ -13754,7 +14954,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.1 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.2 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -13819,7 +15019,7 @@ let () =
                     Filename.concat dir
                       (String.uncapitalize_ascii m ^ ".ml")
                   in
-                  (m, typecheck ~includes:[] ~unit:m file))
+                  (m, typecheck ~libraries:false ~includes:[] ~unit:m file))
                 needed)
     in
     (* Type-checking a vendored unit after the user units disturbs
@@ -13834,7 +15034,7 @@ let () =
        it and the vendored units, for the stamp reason above. *)
     let runtime_unit =
       (runtime_unit_name,
-       typecheck ~source:io_runtime_source ~includes:[]
+       typecheck ~source:io_runtime_source ~libraries:false ~includes:[]
          ~unit:runtime_unit_name "ocaml_sa_runtime.ml")
     in
     let units = runtime_unit :: stdlib_units @ typecheck_units () in

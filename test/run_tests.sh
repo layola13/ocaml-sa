@@ -9,7 +9,10 @@ WORK="$HERE/test/_work"; mkdir -p "$WORK"
 pass=0; fail=0; failed=""
 for src in "$HERE"/test/corpus/*.ml; do
   n="$(basename "$src" .ml)"
-  ocaml "$src" > "$WORK/$n.ref" 2>"$WORK/$n.ref.err"; ref_code=$?
+  # A corpus case that mentions Unix needs unix.cma on the stock
+  # side; ours finds the unit itself, no package flag anywhere.
+  if grep -q "Unix" "$src"; then REF=(ocaml unix.cma); else REF=(ocaml); fi
+  "${REF[@]}" "$src" > "$WORK/$n.ref" 2>"$WORK/$n.ref.err"; ref_code=$?
   if ! "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
     echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
   fi
@@ -29,7 +32,7 @@ done
 declare -A WANT=(
   [n1_cyclic]="recursive value xs"
   [n3_stdlib_string]="Stdlib.Scanf.scanf (not vendored"
-  [n5_map]="Stdlib.Sys.set_signal (the backend has no signal handler"
+  [n5_map]="Stdlib.Sys.catch_break (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
   [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
@@ -44,10 +47,10 @@ declare -A WANT=(
   [n24_sys]="Stdlib.Gc.eventlog_pause (one non-moving heap"
   [n25_missing_label]="has type b:int -> int"
   [n19_recmodule]="external primitive caml_f (no row in the primitive table"
-  [n20_first_class]="module alias to Unix (its module is not part of this compilation)"
+  [n20_first_class]="invalid package type: only module type identifier"
   [n21_let_module]="classes"
   [n26_lazy]="Unbound value Lazy.from_exception"
-  [n22_external_lib]="Unix.getpid (its module is not part of this compilation"
+  [n22_external_lib]="Unix.map_file (the Unix unit is in this compilation, but this value is not"
 )
 for src in "$HERE"/test/neg/*.ml; do
   n="$(basename "$src" .ml)"
@@ -126,11 +129,18 @@ for src in "$HERE"/examples/*.ml; do
   n="example_$(basename "$src" .ml)"
   rm -rf "$WORK/$n.refdir" "$WORK/$n.rundir"
   mkdir -p "$WORK/$n.refdir" "$WORK/$n.rundir"
-  (cd "$WORK/$n.refdir" && ocaml "$src" a b > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"); ref_code=$?
+  if grep -q "Unix" "$src"; then REF=(ocaml unix.cma); else REF=(ocaml); fi
+  (cd "$WORK/$n.refdir" && "${REF[@]}" "$src" a b > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"); ref_code=$?
   if ! "$HERE/compile.sh" "$src" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
     echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
   fi
   (cd "$WORK/$n.rundir" && timeout 10 "$WORK/$n" a b > "$WORK/$n.out" 2> "$WORK/$n.err"); code=$?
+  # unix_server prints its ephemeral port and the local time, which
+  # differ by construction; normalise those two shapes on both
+  # sides and compare everything else byte for byte.
+  if [ "$n" = example_unix_server ]; then
+    sed -i -E 's/127\.0\.0\.1:[0-9]+/127.0.0.1:PORT/; s/done at [0-9]{2}:[0-9]{2}/done at HH:MM/' "$WORK/$n.ref" "$WORK/$n.out"
+  fi
   if cmp -s "$WORK/$n.ref" "$WORK/$n.out" && [ "$code" = "$ref_code" ] \
      && diff -r -q "$WORK/$n.refdir" "$WORK/$n.rundir" > /dev/null; then
     echo "ok   $n ($(wc -c < "$WORK/$n.out") bytes, matches stock)"; pass=$((pass+1))
@@ -222,6 +232,16 @@ if python3 "$HERE/test/run_gc.py" > "$WORK/gc.log" 2>&1; then
   echo "ok   $(cat "$WORK/gc.log")"; pass=$((pass+1))
 else
   echo "FAIL gc"; sed 's/^/  /' "$WORK/gc.log"; fail=$((fail+1)); failed="$failed gc"
+fi
+# Unix differential harness: 20 cases in test/unix/ against stock
+# with unix.cma, trees and permission bits included. One declared
+# known failure (the bidirectional socketpair pipe) is counted as
+# known, never as passed, and an unexpected pass fails the gate.
+if python3 "$HERE/test/run_unix.py" > "$WORK/unix.log" 2>&1; then
+  echo "ok   unix: $(tail -n 1 "$WORK/unix.log")"; pass=$((pass+1))
+else
+  echo "FAIL unix"; sed 's/^/  /' "$WORK/unix.log"
+  fail=$((fail+1)); failed="$failed unix"
 fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend

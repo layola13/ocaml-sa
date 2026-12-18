@@ -75,3 +75,20 @@ which live in the compiler's OCaml runtime unit and round exactly.
 Format extends its own `stag` type, which is what opened extensible
 variants up beyond `exn`. Arg came along because the CLI programs
 needed it, and it only wanted Printf.
+
+The Unix section added `unix.ml`, and it is the one file here that is
+not vendored official source. It is ours, written for this compiler,
+and it should not be mistaken for a copy of anything. The official
+unit declares some two hundred `caml_unix_*` externals before it does
+anything else, and an external with no row in the primitive table
+refuses at its declaration, so vendoring it whole would make the unit
+uncompilable even for a program that only calls `getpid`. What stays
+official is the signature: user code type-checks against the stock
+4.14.1 `unix.cmi`, so types, abstractness and diagnostics are the
+stock ones, and every type in our unit keeps the stock declaration
+order because constructor tags and field indices come from that
+`.cmi`. The driver includes the unit only when a program mentions
+`Unix` or `UnixLabels`, which matters more here than anywhere else in
+this directory, since the unit is large and a program that prints a
+line should not carry a time zone parser. `docs/UNIX-RESULT.md` has
+the coverage, the deviations and the readings.

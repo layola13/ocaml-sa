@@ -1,0 +1,74 @@
+== pipe through unix_pair (mkfifo is chdir in the backend, see fs probe)
+unix_pair ret=0 errno=0 rfd=3 wfd=4
+write wfd=16
+read rfd=16  [through the pipe]
+write to the read end (socket: succeeds?)=4 errno=0 
+read from write end=4  [thro]
+-- no shutdown: writing a shut-down end dies of SIGPIPE (exit 141, first run), so the pair stays bidirectional
+write wfd again=11
+read rest=11  [still works]
+read after writer closed (want 0 EOF)=0 errno=0 
+-- nonblocking through the net fcntl, on a fresh pair
+unix_pair 2 ret=0 errno=0 rfd=4 wfd=5
+set_nonblocking(rfd+1000000, 1)=0 errno=0 
+read empty nonblock (want -1/11)=-1 errno=11 
+set_nonblocking(0)=0 errno=11 
+set_nonblocking(bad fd)=2 errno=11 
+== dup_raw and dup2 by close+dup (dup must give lowest free fd)
+open(f1, read) ret=0 errno=11 fd=6
+dup_raw ret=0 errno=11 new fd=7
+dup_raw(99)=6 errno=11 
+dup_raw(-1)=2 errno=11 
+rfd was=4 dup after closing rfd gives=4
+read 2 from fd=2  [ab]
+read 2 from dup (shared offset?)=2  [cd]
+is_terminal(file+1000000)=0 is_terminal(stdout as 1000001)=0 is_terminal(bad)=0
+== ids and sleep
+pid=9887 ppid=9886 uid=65534 gid=65534
+sleep_ms(120) ret=0 elapsed ms=120
+sleep_ns(50ms) ret=0 elapsed ms=78
+sleep_ns(0)=0
+== spawn_command_ext: separate arg0 (prog is argv[0], child argv0 is arg0?)
+spawn_ext(arg0=my-arg0) ret=0 errno=11 
+child_id ret=0 pid(i32)=9889
+argv0=my-arg0
+wait_raw=0 raw=1024
+== try_wait_raw on a sleeper, then send_signal TERM=15
+spawn sleeper=0
+try_wait ret=0 ready(i32)=0 raw=0
+send_signal(15)=0 errno=11 
+wait_raw=0 raw (want 15)=15
+send_signal after reap=6 errno=11 
+try_wait after reap (cached?)=0 ready=1 raw=15
+== stopped child: SIGSTOP=19 then try_wait (WUNTRACED absent?)
+send STOP=0
+try_wait stopped=0 ready=0 raw=0
+kill(handle)=0
+wait after kill=0 raw=9
+== redirection by dup2-in-parent around spawn (create_process route)
+open(redir.txt, write|creat|trunc, 0o644) ret=0 errno=11 ofd=8
+saved stdout fd=9
+stdout restored as=1
+child raw (want 6<<8)=1536
+== exec failure still 127? and PATH search with arg0
+spawn nosuch=0 errno=11 
+raw=32512
+path-search-ok argv0=arg0name
+path search raw=0
+== child environment: set_var visible? (IO probe said no; recheck at 4f3)
+exit=0
+total 76
+drwxr-xr-x 3 nobody nogroup   220 Dec 18 01:22 .
+drwxrwxrwt 8 root   root     4500 Dec 18 01:22 ..
+drwxrwx--- 2 nobody nogroup    60 Dec 18 01:22 adir
+lrwxrwxrwx 1 nobody nogroup     6 Dec 18 01:22 broken -> nosuch
+lrwxrwxrwx 1 nobody nogroup     4 Dec 18 01:22 dlnk -> adir
+-rw-r----- 1 nobody nogroup     5 Dec 18 01:22 f1
+prw-r----- 1 nobody nogroup     0 Dec 18 01:22 fifo1
+lrwxrwxrwx 1 nobody nogroup     2 Dec 18 01:22 lnk -> f1
+lrwxrwxrwx 1 nobody nogroup   600 Dec 18 01:22 longlnk -> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+-rwxr-xr-x 1 nobody nogroup 64352 Dec 18 01:22 prog
+-rw-r----- 1 nobody nogroup    77 Dec 18 01:22 redir.txt
+--- redir.txt
+dup(ofd) after close(1) gives (want 1, printed to file)=1
+child-went-to-file

@@ -28,13 +28,22 @@ if [ "${1:-}" = "--project" ]; then
   cd "$DIR"
   shopt -s nullglob
   FILES=(./*.ml ./*.mli)
-  SORTED=$(ocamldep -sort "${FILES[@]}")
+  # Unix lives in the standard library's unix subdirectory on some
+  # installs, and the stock tools in this pipeline need telling so,
+  # or a project that mentions Unix fails here before our compiler
+  # ever sees it. Debian's layout is flat (unix.cmi sits in the
+  # standard library directory itself) and there -I +unix is a hard
+  # error, so the flag goes on only when the directory exists. Our
+  # own driver finds the directory itself either way.
+  UNIX_INC=()
+  if [ -d "$(ocamlc -where)/unix" ]; then UNIX_INC=(-I +unix); fi
+  SORTED=$(ocamldep "${UNIX_INC[@]}" -sort "${FILES[@]}")
   MLS=()
   for f in $SORTED; do
     base="$(basename "${f%.*}")"
     case "$f" in
-      *.mli) ocamlc -c -I "$BUILD" -o "$BUILD/$base.cmi" "$f" ;;
-      *.ml) ocamlc -c -I "$BUILD" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
+      *.mli) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" -o "$BUILD/$base.cmi" "$f" ;;
+      *.ml) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
     esac
   done
   "$HERE/_build/default/bin/main.exe" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"

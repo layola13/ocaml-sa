@@ -4,6 +4,27 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.2 — Unix
+
+- Unix 单元进来，覆盖 ococ 主代码用到的每个小写 Unix 名字。
+  stdlib/unix.ml 是我们自己写的（官方单元两百个 caml_unix_*
+  external 会在声明处拒绝），签名仍是原版 4.14.1 unix.cmi，
+  类型和诊断都是官方的。只在程序提到 Unix/UnixLabels 时编入。
+- 真的：文件/描述符全表面和真 errno、stat 纳秒、spawn 进程面
+  加子进程表、真环境和 close-on-exec、TCP/Unix 套接字、select、
+  DNS、本地时间（TZif 解析，DST 两边和原版逐字段一致）。
+  长命 sqlite3 子进程端到端跑通，示例 unix_sqlite.ml。
+- 响亮拒绝不假装：fork、exec 家族、setsid、信号 handler、alarm、
+  lockf、mkfifo、umask 等调用时 Failure 点名缺的出口；
+  map_file、信号掩码、pause、itimers、setuid 一家、recvfrom/
+  sendto 等二十个值编译期拒绝并指向 docs/UNIX-BEAR.md。
+- 已知偏差写实：管道是 socketpair 仍双向（语料 known-fail 一例）、
+  套接字错误名按上下文猜、SIGPIPE 还杀进程、termios 只有
+  cooked/raw 两态。给 bear 的出口单按 SIGPIPE、fork/exec、
+  spawn、原始套接字排序，见 docs/UNIX-BEAR.md。
+- 门禁加 test/run_unix.py 二十例差分（19 过、1 known-fail），
+  语料加 87_unix，示例加 unix_sqlite/unix_server。
+
 ## 0.1.1 — Marshal、Weak、终结器、CI
 
 - Marshal 和原版 4.14.1 双向互通：两边写出的流逐字节相同，

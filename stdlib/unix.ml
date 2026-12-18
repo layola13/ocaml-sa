@@ -1,0 +1,2740 @@
+(* Unix, the subset the backend can carry honestly, shaped by what
+   ococ actually uses rather than by a guess at "daily" Unix.
+
+   This file is ours, not vendored official source, and the README
+   says so plainly. User code still type-checks against the stock
+   4.14.1 unix.cmi, so the signature, the abstract types and the
+   diagnostics are the official ones; this unit type-checks on its
+   own and its values resolve by name at the use site, exactly like
+   the vendored units. That split has one sharp edge, and it governs
+   the whole file: constructor tags and record field indices in the
+   user's Typedtree come from the stock .cmi, so every type below
+   keeps the stock declaration order to the letter, including the
+   parts we would rather leave out. The official unix.ml could not
+   be vendored whole because it declares some two hundred
+   caml_unix_* externals at the top, and an external with no row in
+   the primitive table refuses at its declaration -- the unit would
+   not compile even for a program that only calls getpid.
+
+   The surface follows a count of ococ's main code (2647 Unix uses,
+   about a hundred distinct functions, 2026-12-18), because ococ is
+   the real target and SQLite and curl are subprocesses there:
+   processes first, then the file metadata family, sockets, select,
+   time with a real local zone, and termios as far as raw mode goes.
+   What the backend cannot do raises by name at run time when ococ
+   mentions it -- fork, execv and friends, setsid, alarm, lockf,
+   mkfifo, umask -- so a whole program still compiles and the
+   failure lands where the missing exit is actually needed, with a
+   sentence saying whose gap it is. Functions ococ never mentions
+   and we cannot do (datagrams, itimers, sigprocmask, map_file,
+   setuid) are simply absent, and the compiler refuses them with a
+   Unix-specific diagnostic instead of a misleading one about
+   libraries. Nothing here fakes a result quietly: where an
+   adaptation loses something -- socket errors arrive compressed,
+   a pipe is a socketpair and stays bidirectional, fstat cannot see
+   an anonymous descriptor -- the comment at the site says what is
+   lost, and docs/UNIX-RESULT.md collects the list.
+
+   Every sa_std exit under this file was probed first
+   (test/unix_probes/, backend 4f3e917, run as nobody so permission
+   readings mean something). Three neighbours lie quietly and the
+   code below is written around them: sa_fs_mkfifo issues chdir,
+   read_link truncates at 512 bytes without saying so, and
+   canonicalize hands a broken link back unchanged with status 0. *)
+
+(* The raw layer, SA wrappers in bin/main.ml. The fs family returns
+   a real errno; the net and process families only compress to
+   small status codes, and the mapping back happens here, in
+   context, where it can be read. *)
+external raw_read : int -> bytes -> int -> int -> int = "ocaml_sa_raw_read"
+external raw_write : int -> bytes -> int -> int -> int = "ocaml_sa_raw_write"
+external raw_close : int -> int = "ocaml_sa_raw_close"
+external raw_open : string -> int -> int -> int -> int * int = "ocaml_sa_raw_open"
+external raw_seek : int -> int -> int -> int * int = "ocaml_sa_raw_seek"
+external raw_unlink : string -> int = "ocaml_sa_raw_unlink"
+external raw_rmdir : string -> int = "ocaml_sa_raw_rmdir"
+external raw_mkdir : string -> int -> int = "ocaml_sa_raw_mkdir"
+external raw_rename : string -> string -> int = "ocaml_sa_raw_rename"
+external raw_chdir : string -> int = "ocaml_sa_raw_chdir"
+external raw_readdir : string -> string array * int = "ocaml_sa_raw_readdir"
+external raw_getcwd : unit -> string = "ocaml_sa_raw_getcwd"
+external raw_exit : int -> 'a = "ocaml_sa_raw_exit"
+external u_stat : string -> int array * int = "ocaml_sa_u_stat"
+external u_path_str : int -> string -> string * int = "ocaml_sa_u_path_str"
+external u_link2 : int -> string -> string -> int = "ocaml_sa_u_link2"
+external u_chmod : string -> int -> int = "ocaml_sa_u_chmod"
+external u_chown : string -> int -> int -> int = "ocaml_sa_u_chown"
+external u_fchown : int -> int -> int -> int = "ocaml_sa_u_fchown"
+external u_set_times : string -> int -> int -> int = "ocaml_sa_u_set_times"
+external u_ftruncate : int -> int -> int = "ocaml_sa_u_ftruncate"
+external u_fsync : int -> int = "ocaml_sa_u_fsync"
+external u_chroot : string -> int = "ocaml_sa_u_chroot"
+external u_dup : int -> int = "ocaml_sa_u_dup"
+external u_isatty : int -> int = "ocaml_sa_u_isatty"
+external u_pair : unit -> int array = "ocaml_sa_u_pair"
+external u_nonblock : int -> int -> int = "ocaml_sa_u_nonblock"
+external u_shutdown : int -> int -> int = "ocaml_sa_u_shutdown"
+external u_kill_handle : int -> int -> int = "ocaml_sa_u_kill_handle"
+external u_sleep_ns : int -> int = "ocaml_sa_u_sleep_ns"
+external u_now_ns : unit -> int = "ocaml_sa_u_now_ns"
+external u_ids : unit -> int array = "ocaml_sa_u_ids"
+external u_raw_enter : int -> int array = "ocaml_sa_u_raw_enter"
+external u_raw_leave : int -> int = "ocaml_sa_u_raw_leave"
+external u_env_set : string -> string -> int = "ocaml_sa_u_env_set"
+external u_spawn : string array -> string -> int -> int array = "ocaml_sa_u_spawn"
+external u_wait : int -> int -> int array = "ocaml_sa_u_wait"
+external u_epoll : int array -> int array -> int -> int array = "ocaml_sa_u_epoll"
+external u_tcp_listen : string -> int -> int array = "ocaml_sa_u_tcp_listen"
+external u_tcp_connect : string -> int -> int array = "ocaml_sa_u_tcp_connect"
+external u_unix_listen : string -> int array = "ocaml_sa_u_unix_listen"
+external u_unix_connect : string -> int array = "ocaml_sa_u_unix_connect"
+external u_accept : int -> int -> int array * string = "ocaml_sa_u_accept"
+external u_peek : int -> bytes -> int -> int -> int = "ocaml_sa_u_peek"
+external u_sockopt_int : int -> int -> int -> int -> int -> int array
+  = "ocaml_sa_u_sockopt_int"
+external u_sockopt_time : int -> int -> int -> int -> int
+  = "ocaml_sa_u_sockopt_time"
+external u_resolve : string -> int -> string array * int = "ocaml_sa_u_resolve"
+
+(* Channels and the close-on-exec registry live in the runtime unit,
+   because Sys.command needs the registry too and this unit cannot
+   see the runtime's types. The primitive table bridges the three
+   channel functions and the registry operations by name. *)
+external chan_in : int -> in_channel = "ocaml_sa_chan_in"
+external chan_out : int -> out_channel = "ocaml_sa_chan_out"
+external fd_of_chan_in : in_channel -> int = "ocaml_sa_fd_of_chan"
+external fd_of_chan_out : out_channel -> int = "ocaml_sa_fd_of_chan"
+external cloexec_set : int -> bool -> unit = "ocaml_sa_cloexec_set"
+external cloexec_closings : unit -> string = "ocaml_sa_cloexec_closings"
+external strerror_rt : int -> string = "ocaml_sa_strerror"
+
+(* ---------- errors ---------- *)
+
+type error =
+  | E2BIG | EACCES | EAGAIN | EBADF | EBUSY | ECHILD | EDEADLK | EDOM
+  | EEXIST | EFAULT | EFBIG | EINTR | EINVAL | EIO | EISDIR | EMFILE
+  | EMLINK | ENAMETOOLONG | ENFILE | ENODEV | ENOENT | ENOEXEC | ENOLCK
+  | ENOMEM | ENOSPC | ENOSYS | ENOTDIR | ENOTEMPTY | ENOTTY | ENXIO
+  | EPERM | EPIPE | ERANGE | EROFS | ESPIPE | ESRCH | EXDEV
+  | EWOULDBLOCK | EINPROGRESS | EALREADY | ENOTSOCK | EDESTADDRREQ
+  | EMSGSIZE | EPROTOTYPE | ENOPROTOOPT | EPROTONOSUPPORT
+  | ESOCKTNOSUPPORT | EOPNOTSUPP | EPFNOSUPPORT | EAFNOSUPPORT
+  | EADDRINUSE | EADDRNOTAVAIL | ENETDOWN | ENETUNREACH | ENETRESET
+  | ECONNABORTED | ECONNRESET | ENOBUFS | EISCONN | ENOTCONN
+  | ESHUTDOWN | ETOOMANYREFS | ETIMEDOUT | ECONNREFUSED | EHOSTDOWN
+  | EHOSTUNREACH | ELOOP | EOVERFLOW | EUNKNOWNERR of int
+
+exception Unix_error of error * string * string
+
+(* Linux errno numbers, the whole table stock maps. EAGAIN and
+   EWOULDBLOCK are both 11 on Linux and stock answers EAGAIN, which
+   is why ococ matching EWOULDBLOCK also matches EAGAIN everywhere
+   it matters. Anything unlisted keeps its number in EUNKNOWNERR,
+   as stock does. *)
+let error_of_errno = function
+  | 1 -> EPERM | 2 -> ENOENT | 3 -> ESRCH | 4 -> EINTR | 5 -> EIO
+  | 6 -> ENXIO | 7 -> E2BIG | 8 -> ENOEXEC | 9 -> EBADF | 10 -> ECHILD | 11 -> EAGAIN
+  | 12 -> ENOMEM | 13 -> EACCES | 14 -> EFAULT | 16 -> EBUSY
+  | 17 -> EEXIST | 18 -> EXDEV | 19 -> ENODEV | 20 -> ENOTDIR
+  | 21 -> EISDIR | 22 -> EINVAL | 23 -> ENFILE | 24 -> EMFILE
+  | 25 -> ENOTTY | 27 -> EFBIG | 28 -> ENOSPC | 29 -> ESPIPE
+  | 30 -> EROFS | 31 -> EMLINK | 32 -> EPIPE | 33 -> EDOM
+  | 34 -> ERANGE | 35 -> EDEADLK | 36 -> ENAMETOOLONG | 37 -> ENOLCK
+  | 38 -> ENOSYS | 39 -> ENOTEMPTY | 40 -> ELOOP
+  | 75 -> EOVERFLOW | 88 -> ENOTSOCK | 89 -> EDESTADDRREQ
+  | 90 -> EMSGSIZE | 91 -> EPROTOTYPE | 92 -> ENOPROTOOPT
+  | 93 -> EPROTONOSUPPORT | 94 -> ESOCKTNOSUPPORT | 95 -> EOPNOTSUPP
+  | 96 -> EPFNOSUPPORT | 97 -> EAFNOSUPPORT | 98 -> EADDRINUSE
+  | 99 -> EADDRNOTAVAIL | 100 -> ENETDOWN | 101 -> ENETUNREACH
+  | 102 -> ENETRESET | 103 -> ECONNABORTED | 104 -> ECONNRESET
+  | 105 -> ENOBUFS | 106 -> EISCONN | 107 -> ENOTCONN
+  | 108 -> ESHUTDOWN | 109 -> ETOOMANYREFS | 110 -> ETIMEDOUT
+  | 111 -> ECONNREFUSED | 112 -> EHOSTDOWN | 113 -> EHOSTUNREACH
+  | 114 -> EALREADY | 115 -> EINPROGRESS
+  | n -> EUNKNOWNERR n
+
+let errno_of_error = function
+  | EPERM -> 1 | ENOENT -> 2 | ESRCH -> 3 | EINTR -> 4 | EIO -> 5
+  | ENXIO -> 6 | E2BIG -> 7 | ENOEXEC -> 8 | EBADF -> 9 | ECHILD -> 10
+  | EAGAIN | EWOULDBLOCK -> 11 | ENOMEM -> 12 | EACCES -> 13
+  | EFAULT -> 14 | EBUSY -> 16 | EEXIST -> 17 | EXDEV -> 18
+  | ENODEV -> 19 | ENOTDIR -> 20 | EISDIR -> 21 | EINVAL -> 22
+  | ENFILE -> 23 | EMFILE -> 24 | ENOTTY -> 25 | EFBIG -> 27
+  | ENOSPC -> 28 | ESPIPE -> 29 | EROFS -> 30 | EMLINK -> 31
+  | EPIPE -> 32 | EDOM -> 33 | ERANGE -> 34 | EDEADLK -> 35
+  | ENAMETOOLONG -> 36 | ENOLCK -> 37 | ENOSYS -> 38 | ENOTEMPTY -> 39
+  | ELOOP -> 40 | EOVERFLOW -> 75 | ENOTSOCK -> 88 | EDESTADDRREQ -> 89
+  | EMSGSIZE -> 90 | EPROTOTYPE -> 91 | ENOPROTOOPT -> 92
+  | EPROTONOSUPPORT -> 93 | ESOCKTNOSUPPORT -> 94 | EOPNOTSUPP -> 95
+  | EPFNOSUPPORT -> 96 | EAFNOSUPPORT -> 97 | EADDRINUSE -> 98
+  | EADDRNOTAVAIL -> 99 | ENETDOWN -> 100 | ENETUNREACH -> 101
+  | ENETRESET -> 102 | ECONNABORTED -> 103 | ECONNRESET -> 104
+  | ENOBUFS -> 105 | EISCONN -> 106 | ENOTCONN -> 107 | ESHUTDOWN -> 108
+  | ETOOMANYREFS -> 109 | ETIMEDOUT -> 110 | ECONNREFUSED -> 111
+  | EHOSTDOWN -> 112 | EHOSTUNREACH -> 113 | EALREADY -> 114
+  | EINPROGRESS -> 115 | EUNKNOWNERR n -> n
+
+(* glibc strerror in the C locale. The runtime unit carries the
+   errnos channels can produce; the socket and process ones join
+   here rather than bloating every program that prints a line. *)
+let error_message e =
+  match errno_of_error e with
+  | 10 -> "No child processes"
+  | 25 -> "Inappropriate ioctl for device"
+  | 33 -> "Numerical argument out of domain"
+  | 34 -> "Numerical result out of range"
+  | 35 -> "Resource deadlock avoided"
+  | 37 -> "No locks available"
+  | 38 -> "Function not implemented"
+  | 75 -> "Value too large for defined data type"
+  | 88 -> "Socket operation on non-socket"
+  | 89 -> "Destination address required"
+  | 90 -> "Message too long"
+  | 91 -> "Protocol wrong type for socket"
+  | 92 -> "Protocol not available"
+  | 93 -> "Protocol not supported"
+  | 94 -> "Socket type not supported"
+  | 95 -> "Operation not supported"
+  | 96 -> "Protocol family not supported"
+  | 97 -> "Address family not supported by protocol"
+  | 98 -> "Address already in use"
+  | 99 -> "Cannot assign requested address"
+  | 100 -> "Network is down"
+  | 101 -> "Network is unreachable"
+  | 102 -> "Network dropped connection on reset"
+  | 103 -> "Software caused connection abort"
+  | 104 -> "Connection reset by peer"
+  | 105 -> "No buffer space available"
+  | 106 -> "Transport endpoint is already connected"
+  | 107 -> "Transport endpoint is not connected"
+  | 108 -> "Cannot send after transport endpoint shutdown"
+  | 109 -> "Too many references: cannot splice"
+  | 110 -> "Connection timed out"
+  | 111 -> "Connection refused"
+  | 112 -> "Host is down"
+  | 113 -> "No route to host"
+  | 114 -> "Operation already in progress"
+  | 115 -> "Operation now in progress"
+  | n -> strerror_rt n
+
+let fail errno fn arg = raise (Unix_error (error_of_errno errno, fn, arg))
+let fail_e e fn arg = raise (Unix_error (e, fn, arg))
+
+(* A missing backend exit, said out loud where it is needed. This
+   is Failure rather than Unix_error on purpose: ococ catches
+   Unix_error around half its process code and degrades, and a
+   silently degraded sqlite store is worse than a crash that names
+   the gap. *)
+let no_exit what =
+  raise
+    (Failure
+       ("Unix." ^ what
+        ^ ": the ocaml-sci backend has no exit for this yet (it is on \
+           the note to bear in docs/UNIX-BEAR.md); refusing rather \
+           than faking the semantics"))
+
+let handle_unix_error f x =
+  try f x
+  with Unix_error (e, fn, arg) ->
+    prerr_string fn;
+    prerr_string ": ";
+    if arg <> "" then begin prerr_string arg; prerr_string ": " end;
+    prerr_string (error_message e);
+    prerr_newline ();
+    exit 2
+
+(* Paths get the same treatment the runtime gives Sys paths, for the
+   same probed reasons: sa_std truncates at a NUL without saying so,
+   and its path buffer refuses at 4095 bytes without writing an
+   errno. Stock synthesizes ENOENT for a NUL and ENAMETOOLONG past
+   PATH_MAX. *)
+let check_path fn path =
+  if String.contains path '\000' then fail 2 fn path;
+  if String.length path >= 4096 then fail 36 fn path
+
+let check_string fn s =
+  if String.contains s '\000' then fail 22 fn s
+
+(* ---------- descriptors ---------- *)
+
+type file_descr = int
+
+let stdin = 0
+let stdout = 1
+let stderr = 2
+
+(* dup2 out of dup alone. The probe pinned the fact that makes this
+   exact rather than hopeful: dup gives the lowest free descriptor,
+   so closing the target and duping in a loop lands on the target
+   deterministically in a single thread, and the intermediates close
+   again. Threads will want bear's real dup2, because another thread
+   opening a file inside the loop breaks the argument. *)
+let dup_to fn src dst =
+  if src <> dst then begin
+    let probe = u_dup src in
+    if probe < 0 then fail (-probe) fn "";
+    ignore (raw_close probe);
+    ignore (raw_close dst);
+    cloexec_set dst false;
+    let rec go extra =
+      let d = u_dup src in
+      if d < 0 then begin
+        List.iter (fun x -> ignore (raw_close x)) extra;
+        fail (-d) fn ""
+      end else if d = dst then
+        List.iter (fun x -> ignore (raw_close x)) extra
+      else go (d :: extra)
+    in
+    go []
+  end
+
+let close fd =
+  cloexec_set fd false;
+  let r = raw_close fd in
+  if r < 0 then fail (-r) "close" ""
+
+let dup ?cloexec fd =
+  let d = u_dup fd in
+  if d < 0 then fail (-d) "dup" "";
+  (match cloexec with Some b -> cloexec_set d b | None -> ());
+  d
+
+let dup2 ?cloexec src dst =
+  dup_to "dup2" src dst;
+  match cloexec with Some b -> cloexec_set dst b | None -> ()
+
+(* The net family's fcntl is generic underneath -- F_GETFL, flip
+   O_NONBLOCK, F_SETFL -- so it works on any descriptor, probed on a
+   socketpair and a regular file. A bad descriptor answers status 2
+   with no errno, which is EBADF in this context and nothing else it
+   could be. *)
+(* Remembered as well as applied, because a socket that has not
+   been bound yet is still a placeholder and the real socket has to
+   inherit the flag when it materializes. *)
+let nonblock_fds : int list ref = ref []
+
+let set_nonblock fd =
+  if u_nonblock fd 1 <> 0 then fail 9 "set_nonblock" "";
+  if not (List.mem fd !nonblock_fds) then nonblock_fds := fd :: !nonblock_fds
+
+let clear_nonblock fd =
+  if u_nonblock fd 0 <> 0 then fail 9 "clear_nonblock" "";
+  nonblock_fds := List.filter (fun f -> f <> fd) !nonblock_fds
+
+(* Close-on-exec is a registry, not a kernel flag, because the
+   backend has no fcntl FD_CLOEXEC exit. Every spawn route in this
+   file and Sys.command hide the registered descriptors in the
+   parent around the spawn -- dup them aside, close the originals,
+   spawn, dup them back onto their numbers -- so a child genuinely
+   does not inherit them, which is the part ococ depends on when it
+   marks pipes and sockets before starting sqlite3. What the
+   registry cannot do is follow a descriptor the program closes
+   behind our back through a channel; the hiding step skips numbers
+   that no longer dup, and says nothing, because the alternative is
+   failing a spawn over bookkeeping. *)
+let set_close_on_exec fd = cloexec_set fd true
+let clear_close_on_exec fd = cloexec_set fd false
+
+let in_channel_of_descr fd = chan_in fd
+let out_channel_of_descr fd = chan_out fd
+let descr_of_in_channel ic = fd_of_chan_in ic
+let descr_of_out_channel oc = fd_of_chan_out oc
+
+(* ---------- basic file IO ---------- *)
+
+type open_flag =
+  | O_RDONLY | O_WRONLY | O_RDWR | O_NONBLOCK | O_APPEND | O_CREAT
+  | O_TRUNC | O_EXCL | O_NOCTTY | O_DSYNC | O_SYNC | O_RSYNC
+  | O_SHARE_DELETE | O_CLOEXEC | O_KEEPEXEC
+
+type file_perm = int
+
+(* sa_std's own flag bits only spell the access mode here, because
+   they cannot say O_RDONLY|O_APPEND: read|append in sa bits comes
+   out RDWR, probed. Everything else rides in custom_flags as real
+   Linux bits, and each one was probed to take effect. O_CLOEXEC
+   goes both ways at once -- the kernel flag for truth, the registry
+   for our spawn routes, which hide by number. *)
+let openfile path flags perm =
+  check_path "open" path;
+  let access = ref 0 and custom = ref 0 and clo = ref false in
+  List.iter
+    (function
+      | O_RDONLY -> access := !access lor 1
+      | O_WRONLY -> access := !access lor 2
+      | O_RDWR -> access := 3
+      | O_NONBLOCK -> custom := !custom lor 2048
+      | O_APPEND -> custom := !custom lor 1024
+      | O_CREAT -> custom := !custom lor 64
+      | O_TRUNC -> custom := !custom lor 512
+      | O_EXCL -> custom := !custom lor 128
+      | O_NOCTTY -> custom := !custom lor 256
+      | O_DSYNC -> custom := !custom lor 4096
+      | O_SYNC | O_RSYNC -> custom := !custom lor 1052672
+      | O_SHARE_DELETE -> ()
+      | O_CLOEXEC -> custom := !custom lor 524288; clo := true
+      | O_KEEPEXEC -> custom := !custom land lnot 524288; clo := false)
+    flags;
+  let sa = if !access = 0 then 1 else !access in
+  let fd, errno = raw_open path sa perm !custom in
+  if errno <> 0 then fail errno "open" path;
+  cloexec_set fd !clo;
+  fd
+
+let fsync fd =
+  let e = u_fsync fd in
+  if e <> 0 then fail e "fsync" ""
+
+let check_range fn total ofs len =
+  if ofs < 0 || len < 0 || ofs > total - len then
+    invalid_arg ("Unix." ^ fn)
+
+(* One read, whatever the kernel gives. EINTR surfaces as stock
+   surfaces it -- ococ matches EINTR in eleven places and retries
+   itself, so swallowing it here would change its behaviour. *)
+let read fd buf ofs len =
+  check_range "read" (Bytes.length buf) ofs len;
+  if len = 0 then 0
+  else begin
+    let r = raw_read fd buf ofs len in
+    if r < 0 then fail (-r) "read" "" else r
+  end
+
+(* write loops until everything is out or an error stops it, and an
+   error after a partial write still raises, as stock does: the
+   caller cannot learn how much landed, which is exactly why
+   single_write exists. A closed pipe never reaches the EPIPE branch
+   today, because the backend does not ignore SIGPIPE and the
+   process dies with 141 first. That is the single most urgent exit
+   on the bear note; ococ sets Signal_ignore on SIGPIPE in five
+   places and expects EPIPE. *)
+let single_write fd buf ofs len =
+  check_range "single_write" (Bytes.length buf) ofs len;
+  if len = 0 then 0
+  else begin
+    let r = raw_write fd buf ofs len in
+    if r < 0 then fail (-r) "write" "" else r
+  end
+
+let write fd buf ofs len =
+  check_range "write" (Bytes.length buf) ofs len;
+  let rec go k =
+    if k >= len then len
+    else begin
+      let r = raw_write fd buf (ofs + k) (len - k) in
+      if r < 0 then fail (-r) "write" ""
+      else if r = 0 then k
+      else go (k + r)
+    end
+  in
+  go 0
+
+let write_substring fd s ofs len =
+  check_range "write_substring" (String.length s) ofs len;
+  write fd (Bytes.unsafe_of_string s) ofs len
+
+let single_write_substring fd s ofs len =
+  check_range "single_write_substring" (String.length s) ofs len;
+  single_write fd (Bytes.unsafe_of_string s) ofs len
+
+type seek_command = SEEK_SET | SEEK_CUR | SEEK_END
+
+let whence = function SEEK_SET -> 0 | SEEK_CUR -> 1 | SEEK_END -> 2
+
+let lseek fd off cmd =
+  let pos, errno = raw_seek fd (whence cmd) off in
+  if errno <> 0 then fail errno "lseek" "";
+  pos
+
+let ftruncate fd len =
+  let e = u_ftruncate fd len in
+  if e <> 0 then fail e "ftruncate" ""
+
+(* truncate by name opens the file write-only and truncates the
+   descriptor, which is what glibc does underneath anyway; the
+   errno for a directory or a missing file comes from the open and
+   matches. *)
+let truncate path len =
+  check_path "truncate" path;
+  let fd, errno = raw_open path 2 0 0 in
+  if errno <> 0 then fail errno "truncate" path;
+  let e = u_ftruncate fd len in
+  ignore (raw_close fd);
+  if e <> 0 then fail e "truncate" path
+(* A small whole-file read for /proc and /etc, where the true values
+   live for things the backend has no exit for: effective ids,
+   groups, hostname, process times, passwd and group entries, the
+   initial environment and the local time zone. *)
+let read_whole path =
+  let fd, e = raw_open path 1 0 0 in
+  if e <> 0 then raise (Unix_error (error_of_errno e, "open", path));
+  let buf = Buffer.create 4096 in
+  let chunk = Bytes.create 8192 in
+  let rec go () =
+    let r = raw_read fd chunk 0 8192 in
+    if r > 0 then begin Buffer.add_subbytes buf chunk 0 r; go () end
+  in
+  go ();
+  ignore (raw_close fd);
+  Buffer.contents buf
+
+let read_whole_opt path = try Some (read_whole path) with _ -> None
+
+(* ---------- file status ---------- *)
+
+type file_kind = S_REG | S_DIR | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK
+
+type stats = {
+  st_dev : int; st_ino : int; st_kind : file_kind; st_perm : file_perm;
+  st_nlink : int; st_uid : int; st_gid : int; st_rdev : int;
+  st_size : int; st_atime : float; st_mtime : float; st_ctime : float;
+}
+
+(* The raw array is the x86-64 struct stat the probe read out of the
+   metadata handle, because the backend's own accessors mask the
+   type bits off the mode and answer rdev 0 forever. Times keep
+   their nanoseconds, so st_mtime comparisons in ococ's cache code
+   see what stock sees. *)
+let kind_of_mode m =
+  match m land 0o170000 with
+  | 0o100000 -> S_REG
+  | 0o040000 -> S_DIR
+  | 0o020000 -> S_CHR
+  | 0o060000 -> S_BLK
+  | 0o120000 -> S_LNK
+  | 0o010000 -> S_FIFO
+  | 0o140000 -> S_SOCK
+  | _ -> S_REG
+
+let time_of sec ns = float_of_int sec +. (float_of_int ns /. 1e9)
+
+let stats_of a =
+  { st_dev = a.(0); st_ino = a.(1); st_kind = kind_of_mode a.(3);
+    st_perm = a.(3) land 0o7777; st_nlink = a.(2); st_uid = a.(4);
+    st_gid = a.(5); st_rdev = a.(6); st_size = a.(7);
+    st_atime = time_of a.(8) a.(9); st_mtime = time_of a.(10) a.(11);
+    st_ctime = time_of a.(12) a.(13) }
+
+let lstat_raw fn path =
+  let a, e = u_stat path in
+  if e <> 0 then fail e fn path;
+  a
+
+let lstat path =
+  check_path "lstat" path;
+  stats_of (lstat_raw "lstat" path)
+
+(* The backend has lstat and nothing else, so stat takes the route
+   the probe verified: O_PATH first, whose errno is the true one for
+   a missing file, a broken link or a loop, then canonicalize, then
+   metadata on the resolved name. The O_PATH step cannot go, because
+   canonicalize hands a broken link back unchanged and calls it
+   success. There is a race window between the three calls that a
+   real stat would not have; the bear note asks for the real thing
+   and this collapses to one call when it lands. *)
+let stat_raw fn path =
+  let fd, errno = raw_open path 0 0 2097152 in
+  if errno <> 0 then fail errno fn path;
+  ignore (raw_close fd);
+  let real, e = u_path_str 1 path in
+  if e <> 0 || real = "" then lstat_raw fn path
+  else begin
+    let a, e = u_stat real in
+    if e <> 0 then fail e fn path;
+    a
+  end
+
+let stat path =
+  check_path "stat" path;
+  stats_of (stat_raw "stat" path)
+
+let realpath path =
+  check_path "realpath" path;
+  let fd, errno = raw_open path 0 0 2097152 in
+  if errno <> 0 then fail errno "realpath" path;
+  ignore (raw_close fd);
+  let real, e = u_path_str 1 path in
+  if e <> 0 then fail e "realpath" path;
+  real
+
+(* fstat can only be built for descriptors that have a name.
+   /proc/self/fd/N resolves to the true path for an ordinary file,
+   probed, and metadata on that path is the true record. A pipe, a
+   socket, an anonymous or a deleted file has no such path, and the
+   honest answer there is a loud Failure rather than a fabricated
+   record with a plausible kind. ococ calls fstat once, on a file it
+   just opened, so the named case is the case that matters; the real
+   exit is high on the bear note all the same. *)
+let fd_path fd =
+  let p = "/proc/self/fd/" ^ string_of_int fd in
+  let s, e = u_path_str 0 p in
+  if e <> 0 then None
+  else if s = "" || s.[0] <> '/' then None
+  else if String.length s >= 10
+          && String.sub s (String.length s - 10) 10 = " (deleted)"
+  then None
+  else Some s
+
+let fstat fd =
+  match fd_path fd with
+  | Some p -> stats_of (lstat_raw "fstat" p)
+  | None ->
+      (* A closed descriptor deserves EBADF, not a lecture. *)
+      let d = u_dup fd in
+      if d < 0 then fail 9 "fstat" "";
+      ignore (raw_close d);
+      no_exit "fstat on an anonymous descriptor (pipe, socket or \
+               deleted file)"
+
+let isatty fd = u_isatty fd <> 0
+
+module LargeFile = struct
+  type stats = {
+    st_dev : int; st_ino : int; st_kind : file_kind; st_perm : file_perm;
+    st_nlink : int; st_uid : int; st_gid : int; st_rdev : int;
+    st_size : int64; st_atime : float; st_mtime : float; st_ctime : float;
+  }
+
+  let of_raw a =
+    let s = stats_of a in
+    { st_dev = s.st_dev; st_ino = s.st_ino; st_kind = s.st_kind;
+      st_perm = s.st_perm; st_nlink = s.st_nlink; st_uid = s.st_uid;
+      st_gid = s.st_gid; st_rdev = s.st_rdev;
+      st_size = Int64.of_int s.st_size; st_atime = s.st_atime;
+      st_mtime = s.st_mtime; st_ctime = s.st_ctime }
+
+  (* Positions and sizes past 2^62 do not exist on a real file, and
+     the raw layer speaks i64, so the int64 face is the same calls
+     with a wider label. A value that cannot be an int refuses
+     rather than wrapping. *)
+  let to_int fn n =
+    if n > Int64.of_int max_int || n < Int64.of_int min_int then
+      fail 22 fn "";
+    Int64.to_int n
+
+  let lseek fd off cmd = Int64.of_int (lseek fd (to_int "lseek" off) cmd)
+  let truncate p n = truncate p (to_int "truncate" n)
+  let ftruncate fd n = ftruncate fd (to_int "ftruncate" n)
+
+  let stat p =
+    check_path "stat" p;
+    of_raw (stat_raw "stat" p)
+
+  let lstat p =
+    check_path "lstat" p;
+    of_raw (lstat_raw "lstat" p)
+
+  let fstat fd =
+    match fd_path fd with
+    | Some p -> of_raw (lstat_raw "fstat" p)
+    | None ->
+        let d = u_dup fd in
+        if d < 0 then fail 9 "fstat" "";
+        ignore (raw_close d);
+        no_exit "LargeFile.fstat on an anonymous descriptor"
+end
+
+(* ---------- names, permissions, ownership ---------- *)
+
+let unlink path =
+  check_path "unlink" path;
+  let e = raw_unlink path in
+  if e <> 0 then fail e "unlink" path
+
+let rename src dst =
+  check_path "rename" src;
+  check_path "rename" dst;
+  let e = raw_rename src dst in
+  if e <> 0 then fail e "rename" src
+
+(* link's ?follow defaults to true in stock, which dereferences a
+   symbolic source. The backend's hard_link is link(2) and does not
+   follow, so the following case resolves the name first -- with the
+   same small race stat has, and for the same reason. *)
+let link ?(follow = true) src dst =
+  check_path "link" src;
+  check_path "link" dst;
+  let src = if follow then (try realpath src with Unix_error _ -> src) else src in
+  let e = u_link2 0 src dst in
+  if e <> 0 then fail e "link" src
+
+let symlink ?to_dir:_ src dst =
+  check_string "symlink" src;
+  check_path "symlink" dst;
+  let e = u_link2 1 src dst in
+  if e <> 0 then fail e "symlink" src
+
+let has_symlink () = true
+
+(* read_link truncates at 512 bytes and calls it success, probed
+   with a 600-byte target. The link's own size is the true length,
+   so an over-long target refuses loudly here instead of handing
+   back a plausible prefix. *)
+let readlink path =
+  check_path "readlink" path;
+  let a = lstat_raw "readlink" path in
+  if a.(7) > 512 then
+    raise
+      (Failure
+         ("Unix.readlink: target is " ^ string_of_int a.(7)
+          ^ " bytes and the backend's read_link buffer is 512, \
+             truncating quietly; refusing (docs/UNIX-BEAR.md)"));
+  let s, e = u_path_str 0 path in
+  if e <> 0 then fail e "readlink" path;
+  s
+
+let chmod path perm =
+  check_path "chmod" path;
+  let e = u_chmod path perm in
+  if e <> 0 then fail e "chmod" path
+
+(* fchmod through /proc/self/fd/N, which chmod follows to the file
+   itself. Named descriptors only, same boundary as fstat; ococ's
+   four uses are all on files it just created. *)
+let fchmod fd perm =
+  match fd_path fd with
+  | Some p ->
+      let e = u_chmod p perm in
+      if e <> 0 then fail e "fchmod" ""
+  | None ->
+      let d = u_dup fd in
+      if d < 0 then fail 9 "fchmod" "";
+      ignore (raw_close d);
+      no_exit "fchmod on an anonymous descriptor"
+
+let chown path uid gid =
+  check_path "chown" path;
+  let e = u_chown path uid gid in
+  if e <> 0 then fail e "chown" path
+
+let fchown fd uid gid =
+  let e = u_fchown fd uid gid in
+  if e <> 0 then fail e "fchown" ""
+
+let umask _ = no_exit "umask"
+
+type access_permission = R_OK | W_OK | X_OK | F_OK
+
+(* The backend's exists is F_OK with no mode, so R/W/X are judged
+   from the true stat record and the process's real ids and groups,
+   What this cannot see
+   is an ACL or a capability, and the result says so in the report
+   rather than pretending. ococ asks X_OK about executables it is
+   about to spawn, which permission bits answer correctly. *)
+let access path perms =
+  check_path "access" path;
+  let a = stat_raw "access" path in
+  let ids = u_ids () in
+  let uid = ids.(2) and gid = ids.(3) in
+  let mode = a.(3) land 0o7777 in
+  let groups = ref [ gid ] in
+  (try
+     let s = read_whole "/proc/self/status" in
+     List.iter
+       (fun line ->
+         if String.length line > 7 && String.sub line 0 7 = "Groups:" then
+           List.iter
+             (fun w ->
+               match int_of_string_opt w with
+               | Some g -> groups := g :: !groups
+               | None -> ())
+             (String.split_on_char ' '
+                (String.map (fun c -> if c = '\t' then ' ' else c)
+                   (String.sub line 7 (String.length line - 7)))))
+       (String.split_on_char '\n' s)
+   with _ -> ());
+  (* No root shortcut: this machine's root is a mapped one without
+     DAC override over the workspace, and the corpus caught the
+     shortcut answering ok where the kernel says denied. A real
+     privileged root would be under-reported instead, which is the
+     safer direction and one more reason for bear's faccessat. *)
+  let bits =
+    if uid = a.(4) then (mode lsr 6) land 7
+    else if List.mem a.(5) !groups then (mode lsr 3) land 7
+    else mode land 7
+  in
+  List.iter
+    (function
+      | F_OK -> ()
+      | R_OK -> if bits land 4 = 0 then fail 13 "access" path
+      | W_OK -> if bits land 2 = 0 then fail 13 "access" path
+      | X_OK ->
+          let ok = bits land 1 <> 0 in
+          if not ok then fail 13 "access" path)
+    perms
+
+let utimes path atime mtime =
+  check_path "utimes" path;
+  let now = float_of_int (u_now_ns ()) /. 1e9 in
+  let a, m = if atime = 0.0 && mtime = 0.0 then (now, now) else (atime, mtime) in
+  (* set_times_ms is millisecond precision and 0,0 really means the
+     epoch there, probed, which is why "both zero means now" lives
+     in this layer. Sub-millisecond times round, where stock keeps
+     microseconds. *)
+  let ms t = int_of_float (t *. 1000.0) in
+  let e = u_set_times path (ms a) (ms m) in
+  if e <> 0 then fail e "utimes" path
+
+(* ---------- directories ---------- *)
+
+let mkdir path perm =
+  check_path "mkdir" path;
+  let e = raw_mkdir path perm in
+  if e <> 0 then fail e "mkdir" path
+
+let rmdir path =
+  check_path "rmdir" path;
+  let e = raw_rmdir path in
+  if e <> 0 then fail e "rmdir" path
+
+(* The backend's chdir writes no errno, so the O_PATH|O_DIRECTORY
+   probe goes first and its errno is the one raised, the same route
+   Sys.chdir takes. *)
+let chdir path =
+  check_path "chdir" path;
+  let fd, errno = raw_open path 0 0 (2097152 lor 65536) in
+  if errno <> 0 then fail errno "chdir" path;
+  ignore (raw_close fd);
+  if raw_chdir path <> 0 then fail 13 "chdir" path
+
+let getcwd () =
+  let s = raw_getcwd () in
+  if s = "" then fail 2 "getcwd" "" else s
+
+let chroot path =
+  check_path "chroot" path;
+  let e = u_chroot path in
+  if e <> 0 then fail e "chroot" path
+
+(* A directory handle is the listing plus a cursor. The backend
+   reads getdents64 in the directory's own order and skips dot and
+   dotdot, while stock readdir hands both back, so they go back in
+   at the front where the kernel puts them. Two deviations stay:
+   the listing is taken at opendir, so entries created afterwards
+   are invisible, and rewinddir re-reads rather than rewinding a
+   kernel stream. ococ does not use opendir at all -- Sys.readdir
+   covers it there -- so this is for the corpus and for honesty. *)
+type dir_handle = { dir_path : string; mutable dir_entries : string array;
+                    mutable dir_pos : int; mutable dir_open : bool }
+
+let read_dir fn path =
+  let a, e = raw_readdir path in
+  if e <> 0 then fail e fn path;
+  Array.append [| "."; ".." |] a
+
+let opendir path =
+  check_path "opendir" path;
+  { dir_path = path; dir_entries = read_dir "opendir" path; dir_pos = 0;
+    dir_open = true }
+
+let readdir d =
+  if not d.dir_open then fail 9 "readdir" d.dir_path;
+  if d.dir_pos >= Array.length d.dir_entries then raise End_of_file;
+  let s = d.dir_entries.(d.dir_pos) in
+  d.dir_pos <- d.dir_pos + 1;
+  s
+
+let rewinddir d =
+  if not d.dir_open then fail 9 "rewinddir" d.dir_path;
+  d.dir_entries <- read_dir "rewinddir" d.dir_path;
+  d.dir_pos <- 0
+
+let closedir d = d.dir_open <- false
+
+(* mkfifo cannot be mapped at all: the backend's sa_fs_mkfifo issues
+   system call 80, which is chdir, and the probe watched it move the
+   process into an existing directory. Calling it would be actively
+   harmful, so this refuses by name. *)
+let mkfifo _ _ = no_exit "mkfifo (the backend's sa_fs_mkfifo is chdir)"
+
+(* ---------- environment ---------- *)
+
+(* The initial environment comes from /proc/self/environ, read once.
+   The backend's own vars_json eats about 128KB of arena per call
+   without checking bounds, and its set_var writes a table that
+   spawned children never see, probed twice. So this layer keeps the
+   truth itself: an ordered list, putenv updating it in place the
+   way glibc does, and the spawn routes below handing children the
+   merged result. set_var still gets called, because Sys.getenv
+   reads the backend's table and the two must not disagree. *)
+let environ : (string * string) list ref =
+  let initial =
+    match read_whole_opt "/proc/self/environ" with
+    | None -> []
+    | Some s ->
+        List.filter_map
+          (fun e ->
+            match String.index_opt e '=' with
+            | Some i when i > 0 ->
+                Some (String.sub e 0 i,
+                      String.sub e (i + 1) (String.length e - i - 1))
+            | _ -> None)
+          (String.split_on_char '\000' s)
+  in
+  ref initial
+
+let environ_dirty = ref false
+
+let environment () =
+  Array.of_list (List.map (fun (k, v) -> k ^ "=" ^ v) !environ)
+
+let unsafe_environment = environment
+
+let getenv name =
+  match List.assoc_opt name !environ with
+  | Some v -> v
+  | None -> raise Not_found
+
+let unsafe_getenv = getenv
+
+let putenv name value =
+  if name = "" || String.contains name '=' || String.contains name '\000'
+     || String.contains value '\000'
+  then fail 22 "putenv" name;
+  environ_dirty := true;
+  if List.mem_assoc name !environ then
+    environ :=
+      List.map (fun (k, v) -> if k = name then (k, value) else (k, v)) !environ
+  else environ := !environ @ [ (name, value) ];
+  ignore (u_env_set name value)
+
+(* ---------- processes ---------- *)
+
+type process_status = WEXITED of int | WSIGNALED of int | WSTOPPED of int
+type wait_flag = WNOHANG | WUNTRACED
+
+(* OCaml's Sys.sig* are negative abstract numbers in a fixed order,
+   and the kernel wants Linux numbers. Positive numbers pass through
+   as OS numbers, which is what stock does with a number it does not
+   recognize, and a signal death comes back abstract when there is
+   an abstract name for it. *)
+let linux_signals =
+  [ 6; 14; 8; 1; 4; 2; 9; 13; 3; 11; 15; 10; 12; 17; 18; 19; 20; 21;
+    22; 26; 27; 7; 29; 31; 5; 23; 24; 25 ]
+
+let os_signal n =
+  if n < 0 then
+    match List.nth_opt linux_signals (-n - 1) with Some s -> s | None -> 0
+  else n
+
+let abstract_signal n =
+  let rec go i = function
+    | [] -> n
+    | x :: r -> if x = n then -(i + 1) else go (i + 1) r
+  in
+  go 0 linux_signals
+
+let status_of_raw raw =
+  let low = raw land 127 in
+  if raw land 255 = 127 then WSTOPPED (abstract_signal ((raw lsr 8) land 255))
+  else if low = 0 then WEXITED ((raw lsr 8) land 255)
+  else WSIGNALED (abstract_signal low)
+
+(* Children this process started, pid to backend handle. The backend
+   has no waitpid by pid and no kill by pid -- only handles -- so
+   this table is what those two functions stand on. A reaped child
+   leaves the table at once, because the backend caches its wait
+   result and would happily answer a second wait that stock answers
+   with ECHILD, probed. *)
+let children : (int * int) list ref = ref []
+
+let register_child pid handle = children := (pid, handle) :: !children
+
+let forget_child pid =
+  children := List.filter (fun (p, _) -> p <> pid) !children
+
+let getpid () = (u_ids ()).(0)
+let getppid () = (u_ids ()).(1)
+
+(* Finding the program before spawning it. The backend's spawn
+   answers 127 for a program that does not exist, indistinguishable
+   from a program that exits 127, so the check here is what turns
+   ENOENT and EACCES into true Unix_errors. The search follows
+   execvp: a name with a slash is used as given, otherwise PATH from
+   the environment the child will actually get, an empty element
+   meaning the current directory, and a file that exists but cannot
+   execute remembers EACCES in case nothing better turns up. *)
+let find_prog fn prog env =
+  let usable p =
+    match (try Some (stat_raw fn p) with Unix_error _ -> None) with
+    | None -> `Missing
+    | Some a ->
+        if a.(3) land 0o170000 = 0o040000 then `Denied
+        else begin
+          try access p [ X_OK ]; `Ok p with Unix_error _ -> `Denied
+        end
+  in
+  if String.contains prog '/' then
+    match usable prog with
+    | `Ok p -> p
+    | `Denied -> fail 13 fn prog
+    | `Missing ->
+        let fd, e = raw_open prog 0 0 2097152 in
+        if e <> 0 then fail e fn prog;
+        ignore (raw_close fd);
+        fail 13 fn prog
+  else begin
+    let path =
+      match
+        List.find_map
+          (fun e ->
+            if String.length e >= 5 && String.sub e 0 5 = "PATH=" then
+              Some (String.sub e 5 (String.length e - 5))
+            else None)
+          (Array.to_list env)
+      with
+      | Some p -> p
+      | None -> "/bin:/usr/bin"
+    in
+    let denied = ref false in
+    let rec go = function
+      | [] -> if !denied then fail 13 fn prog else fail 2 fn prog
+      | d :: r ->
+          let d = if d = "" then "." else d in
+          (match usable (d ^ "/" ^ prog) with
+           | `Ok p -> p
+           | `Denied -> denied := true; go r
+           | `Missing -> go r)
+    in
+    go (String.split_on_char ':' path)
+  end
+
+(* Spawning, with everything the backend leaves to us done here.
+
+   The environment is the interesting part. spawn_command_ext has no
+   envp and children inherit the original environ, so putenv is
+   invisible to them and create_process_env has nowhere to put its
+   argument. The route that works is /usr/bin/env -i with the whole
+   environment as arguments, and /bin/bash -c 'exec -a ...' inside
+   it when args.(0) differs from the program, because this coreutils
+   env has no -a. Both programs exec rather than fork, so the pid,
+   the exit status and the signal death are the real program's, and
+   the probe of the shell shape confirmed argv0, the environment and
+   the exit code all arrive intact. It costs two execs and it spends
+   the backend's argv staging area on the environment, which brings
+   up the limit below. An unchanged environment skips all of it and
+   spawns directly.
+
+   That staging area is about 7.9KB and unchecked: 9000 bytes of
+   arguments silently answer 127 and 20000 segfault the parent,
+   measured in the IO section. Every spawn route here counts bytes
+   and refuses loudly past a safe budget, naming the numbers,
+   because ococ's shell tool passes a full environment plus a
+   command and will meet this wall for real. It is near the top of
+   the bear note. *)
+let spawn_budget = 7000
+
+let spawn fn prog args env_opt setsid =
+  check_string fn prog;
+  Array.iter (check_string fn) args;
+  let args = if Array.length args = 0 then [| prog |] else args in
+  let env, env_changed =
+    match env_opt with
+    | Some e -> (e, true)
+    | None -> (environment (), !environ_dirty)
+  in
+  Array.iter (check_string fn) env;
+  let real = find_prog fn prog env in
+  let closings = cloexec_closings () in
+  let argv, arg0 =
+    if not env_changed && closings = "" then
+      (Array.append [| real |] (Array.sub args 1 (Array.length args - 1)),
+       if args.(0) = real then "" else args.(0))
+    else begin
+      (* One bash wrapper covers both jobs the backend leaves us:
+         closing the close-on-exec descriptors in the child, and
+         execing with the caller's argv0 when it differs from the
+         program. /usr/bin/env goes outside it when the environment
+         changed, because the program search already happened here
+         and [real] is a path. *)
+      let wrapped =
+        Array.append
+          [| "/bin/bash"; "-c";
+             closings ^ "exec -a \"$1\" \"$2\" \"${@:3}\""; "bash";
+             args.(0); real |]
+          (Array.sub args 1 (Array.length args - 1))
+      in
+      if env_changed then
+        (Array.concat [ [| "/usr/bin/env"; "-i" |]; env; wrapped ], "")
+      else (wrapped, "")
+    end
+  in
+  let bytes =
+    Array.fold_left (fun n s -> n + String.length s + 1) 0 argv
+    + String.length arg0 + 1
+  in
+  if bytes > spawn_budget then
+    raise
+      (Failure
+         ("Unix." ^ fn ^ ": arguments and environment come to "
+          ^ string_of_int bytes
+          ^ " bytes, past the backend's unchecked spawn staging area \
+             (about 7.9KB; 9000 bytes silently answer 127 and 20000 \
+             segfault the parent). Refusing rather than crashing; \
+             the exit is on the bear note in docs/UNIX-BEAR.md"));
+  let r = u_spawn argv arg0 setsid in
+  if r.(2) <> 0 || r.(1) < 0 then fail 12 fn prog;
+  register_child r.(1) r.(0);
+  r.(1)
+
+(* Redirection happens in the parent around the spawn, because the
+   backend's spawn inherits stdio whole and takes no descriptors.
+   The probe ran this shape end to end. Two details matter: the
+   saved copies of 0, 1 and 2 are taken before anything moves, so
+   redirecting stdout onto stderr's file and stderr onto stdout's
+   does not eat its own source, and a source that is itself 0, 1 or
+   2 is read from its saved copy. A descriptor that was closed to
+   begin with stays closed, which stock also preserves. This is
+   single-threaded reasoning again -- another thread writing to
+   stdout during the window would land in the child's file -- and
+   the bear note asks for stdio parameters on spawn for exactly that
+   reason. *)
+let with_stdio i o e f =
+  let want = [ (0, i); (1, o); (2, e) ] in
+  if i = 0 && o = 1 && e = 2 then f ()
+  else begin
+    let saved =
+      List.map
+        (fun (dst, _) ->
+          let d = u_dup dst in
+          if d >= 0 then cloexec_set d true;
+          (dst, if d < 0 then None else Some d))
+        want
+    in
+    let source src =
+      match List.assoc_opt src saved with
+      | Some (Some d) -> d
+      | Some None -> src
+      | None -> src
+    in
+    let restore () =
+      List.iter
+        (fun (dst, s) ->
+          match s with
+          | Some d ->
+              (try dup_to "create_process" d dst with _ -> ());
+              cloexec_set d false;
+              ignore (raw_close d)
+          | None -> ignore (raw_close dst))
+        saved
+    in
+    (try
+       List.iter
+         (fun (dst, src) -> if src <> dst then dup_to "create_process" (source src) dst)
+         want
+     with exn -> restore (); raise exn);
+    match f () with
+    | v -> restore (); v
+    | exception exn -> restore (); raise exn
+  end
+
+let create_process prog args i o e =
+  with_stdio i o e (fun () -> spawn "create_process" prog args None 0)
+
+let create_process_env prog args env i o e =
+  with_stdio i o e (fun () -> spawn "create_process" prog args (Some env) 0)
+
+(* Waiting. A named pid waits on its handle; -1 and 0 poll every
+   known child, sleeping a millisecond between rounds when the call
+   is allowed to block, because the backend has no wait-for-any.
+   Process groups cannot be spelled -- we do not know which children
+   share one -- so a negative pid other than -1 refuses by name.
+   WUNTRACED refuses too: the probe stopped a child with SIGSTOP and
+   try_wait reported nothing, so pretending would hang a caller that
+   expects a WSTOPPED. *)
+let waitpid flags pid =
+  if List.mem WUNTRACED flags then no_exit "waitpid with WUNTRACED";
+  let nohang = List.mem WNOHANG flags in
+  let reap pid handle block =
+    let r = u_wait handle (if block then 1 else 0) in
+    if r.(0) <> 0 then begin
+      forget_child pid;
+      Some (pid, status_of_raw r.(1))
+    end else None
+  in
+  if pid > 0 then
+    match List.assoc_opt pid !children with
+    | None -> fail 10 "waitpid" ""
+    | Some h -> (
+        match reap pid h (not nohang) with
+        | Some r -> r
+        | None -> (0, WEXITED 0))
+  else if pid = -1 || pid = 0 then begin
+    if !children = [] then fail 10 "waitpid" "";
+    let rec go () =
+      match
+        List.find_map (fun (p, h) -> reap p h false) (List.rev !children)
+      with
+      | Some r -> r
+      | None ->
+          if nohang then (0, WEXITED 0)
+          else if !children = [] then fail 10 "waitpid" ""
+          else begin
+            ignore (u_sleep_ns 1_000_000);
+            go ()
+          end
+    in
+    go ()
+  end else no_exit "waitpid on a process group"
+
+let wait () = waitpid [] (-1)
+
+(* kill reaches children this process started, because the backend
+   only sends signals to handles. ococ's forty-five uses are nearly
+   all its own children; the exceptions are a process-group kill in
+   the shell tool and a signal-0 existence probe, and both refuse
+   here by name rather than reporting a success that did not happen.
+   Signal 0 on a known child is answered from the table, which is
+   true as far as it goes. *)
+let kill pid signal =
+  let sg = os_signal signal in
+  if pid <= 0 then no_exit "kill on a process group or the whole system";
+  match List.assoc_opt pid !children with
+  | Some h ->
+      if sg <> 0 then ignore (u_kill_handle h sg)
+  | None ->
+      if pid = getpid () then no_exit "kill on the calling process"
+      else no_exit "kill on a process this program did not start"
+
+let system cmd =
+  check_string "system" cmd;
+  let pid =
+    spawn "system" "/bin/sh" [| "/bin/sh"; "-c"; cmd |] None 0
+  in
+  snd (waitpid [] pid)
+
+let _exit code = raw_exit code
+
+(* The missing mountain, named. fork is not something spawn can
+   impersonate: ococ forks eighteen times, most of them to dup2 pipes
+   onto stdio, setsid or chdir and exec, but cli_wire double-forks to
+   run a database migration in OCaml in the grandchild, and no
+   arrangement of spawn runs the caller's own code in a child. The
+   exec family is the same story in the other direction. These raise
+   Failure so the whole program compiles and the crash names the gap
+   where it bites. *)
+let fork () = no_exit "fork"
+let execv _ _ = no_exit "execv"
+let execve _ _ _ = no_exit "execve"
+let execvp _ _ = no_exit "execvp"
+let execvpe _ _ _ = no_exit "execvpe"
+let setsid () = no_exit "setsid"
+let nice _ = no_exit "nice"
+let alarm _ = no_exit "alarm (there is no signal delivery to schedule)"
+
+type lock_command = F_ULOCK | F_LOCK | F_TLOCK | F_TEST | F_RLOCK | F_TRLOCK
+
+let lockf _ _ _ = no_exit "lockf"
+
+(* ---------- pipes and process channels ---------- *)
+
+(* A pipe is a socketpair, because the backend has no pipe and its
+   mkfifo is chdir. Reads, writes and EOF are all true -- closing
+   the write end lets the read end drain and then answer 0, probed --
+   and so are nonblocking and select, which is what ococ's sqlite and
+   shell plumbing actually needs. Three differences stay, and they
+   are worth knowing: the pair is bidirectional, so writing to the
+   read end succeeds where a pipe answers EBADF (shutting the wrong
+   directions down was tried and the process died of SIGPIPE on the
+   next write); fstat would call it a socket if fstat could see it at
+   all; and the buffer is a socket buffer, not 64KB of pipe. *)
+let pipe ?cloexec () =
+  let r = u_pair () in
+  if r.(2) <> 0 then fail 24 "pipe" "";
+  (match cloexec with
+   | Some b -> cloexec_set r.(0) b; cloexec_set r.(1) b
+   | None -> ());
+  (r.(0), r.(1))
+
+(* Channels opened on a process remember their pid in tables keyed by
+   the channel itself, the way stock's unix.ml does it. *)
+let process_in : (in_channel * int) list ref = ref []
+let process_out : (out_channel * int) list ref = ref []
+
+let find_pid fn table c =
+  let rec go = function
+    | [] -> invalid_arg ("Unix." ^ fn ^ ": not a process channel")
+    | (x, p) :: r -> if x == c then p else go r
+  in
+  go !table
+
+let open_process_args_in prog args =
+  let r, w = pipe ~cloexec:true () in
+  let pid =
+    try with_stdio 0 w 2 (fun () -> spawn "create_process" prog args None 0)
+    with exn -> ignore (raw_close r); ignore (raw_close w); raise exn
+  in
+  ignore (raw_close w);
+  cloexec_set w false;
+  let ic = chan_in r in
+  process_in := (ic, pid) :: !process_in;
+  ic
+
+let open_process_args_out prog args =
+  let r, w = pipe ~cloexec:true () in
+  let pid =
+    try with_stdio r 1 2 (fun () -> spawn "create_process" prog args None 0)
+    with exn -> ignore (raw_close r); ignore (raw_close w); raise exn
+  in
+  ignore (raw_close r);
+  cloexec_set r false;
+  let oc = chan_out w in
+  process_out := (oc, pid) :: !process_out;
+  oc
+
+let open_process_args prog args =
+  let ir, iw = pipe ~cloexec:true () in
+  let or_, ow = pipe ~cloexec:true () in
+  let pid =
+    try
+      with_stdio ir ow 2 (fun () -> spawn "create_process" prog args None 0)
+    with exn ->
+      List.iter (fun d -> ignore (raw_close d); cloexec_set d false)
+        [ ir; iw; or_; ow ];
+      raise exn
+  in
+  List.iter (fun d -> ignore (raw_close d); cloexec_set d false) [ ir; ow ];
+  let ic = chan_in or_ and oc = chan_out iw in
+  process_in := (ic, pid) :: !process_in;
+  process_out := (oc, pid) :: !process_out;
+  (ic, oc)
+
+let open_process_args_full prog args env =
+  let ir, iw = pipe ~cloexec:true () in
+  let or_, ow = pipe ~cloexec:true () in
+  let er, ew = pipe ~cloexec:true () in
+  let pid =
+    try
+      with_stdio ir ow ew
+        (fun () -> spawn "create_process" prog args (Some env) 0)
+    with exn ->
+      List.iter (fun d -> ignore (raw_close d); cloexec_set d false)
+        [ ir; iw; or_; ow; er; ew ];
+      raise exn
+  in
+  List.iter (fun d -> ignore (raw_close d); cloexec_set d false) [ ir; ow; ew ];
+  let ic = chan_in or_ and oc = chan_out iw and ec = chan_in er in
+  process_in := (ic, pid) :: (ec, pid) :: !process_in;
+  process_out := (oc, pid) :: !process_out;
+  (ic, oc, ec)
+
+let shell cmd = ("/bin/sh", [| "/bin/sh"; "-c"; cmd |])
+
+let open_process_in cmd =
+  let p, a = shell cmd in
+  open_process_args_in p a
+
+let open_process_out cmd =
+  let p, a = shell cmd in
+  open_process_args_out p a
+
+let open_process cmd =
+  let p, a = shell cmd in
+  open_process_args p a
+
+let open_process_full cmd env =
+  let p, a = shell cmd in
+  open_process_args_full p a env
+
+let process_in_pid ic = find_pid "process_in_pid" process_in ic
+let process_out_pid oc = find_pid "process_out_pid" process_out oc
+let process_pid (ic, _) = find_pid "process_pid" process_in ic
+let process_full_pid (ic, _, _) = find_pid "process_full_pid" process_in ic
+
+let close_process_in ic =
+  let pid = process_in_pid ic in
+  close_in ic;
+  snd (waitpid [] pid)
+
+let close_process_out oc =
+  let pid = process_out_pid oc in
+  close_out oc;
+  snd (waitpid [] pid)
+
+let close_process (ic, oc) =
+  let pid = process_in_pid ic in
+  close_out oc;
+  close_in ic;
+  snd (waitpid [] pid)
+
+let close_process_full (ic, oc, ec) =
+  let pid = process_in_pid ic in
+  close_out oc;
+  close_in ic;
+  close_in ec;
+  snd (waitpid [] pid)
+
+(* ---------- select ---------- *)
+
+(* select over epoll. The probe is what makes this honest rather
+   than hopeful: the timeout lands within a few milliseconds, a bad
+   descriptor answers status 2, and the descriptors epoll refuses --
+   regular files, directories, /dev/null -- answer 6, which is
+   exactly the set stock select calls ready at once. So a refused
+   descriptor counts as ready in every set it was asked about, and
+   if any are present the wait does not sleep at all. Hangup and
+   error events count as readable and writable, as select reports
+   them, and exceptional conditions get EPOLLPRI plus errors. EINTR
+   never surfaces, because the backend folds it into zero events;
+   a caller that would have retried on EINTR sees a timeout-shaped
+   answer instead, which is on the bear note. *)
+let select reads writes excepts timeout =
+  let all =
+    let add acc fd bit =
+      if List.mem_assoc fd acc then
+        List.map (fun (f, m) -> if f = fd then (f, m lor bit) else (f, m)) acc
+      else acc @ [ (fd, bit) ]
+    in
+    let acc = List.fold_left (fun a fd -> add a fd 1) [] reads in
+    let acc = List.fold_left (fun a fd -> add a fd 4) acc writes in
+    List.fold_left (fun a fd -> add a fd 2) acc excepts
+  in
+  if all = [] then begin
+    if timeout > 0.0 then
+      ignore (u_sleep_ns (int_of_float (timeout *. 1e9)));
+    ([], [], [])
+  end else begin
+    let fds = Array.of_list (List.map fst all) in
+    let wants = Array.of_list (List.map snd all) in
+    let tms =
+      if timeout < 0.0 then -1
+      else int_of_float (timeout *. 1000.0 +. 0.5)
+    in
+    (* A first zero-timeout round finds the descriptors epoll
+       refuses, so their readiness does not wait out the timeout. *)
+    let first = u_epoll fds wants 0 in
+    let any_refused = Array.exists (fun m -> m < 0) first in
+    let masks =
+      if any_refused || tms = 0 || Array.exists (fun m -> m > 0) first
+      then first
+      else u_epoll fds wants tms
+    in
+    (* A bad descriptor counts as ready, which is what stock does:
+       its select is poll underneath and POLLNVAL comes back as
+       readiness rather than EBADF, checked against 4.14.1. The
+       caller's next read is what raises. *)
+    let mask_of fd =
+      let rec go i =
+        if i >= Array.length fds then 0
+        else if fds.(i) = fd then masks.(i)
+        else go (i + 1)
+      in
+      go 0
+    in
+    let ready bit extra =
+      List.filter
+        (fun fd ->
+          let m = mask_of fd in
+          m < 0 || m land (bit lor extra) <> 0)
+    in
+    (* EPOLLHUP 16 and EPOLLERR 8 read as both readable and
+       writable; EPOLLRDHUP is not requested. *)
+    (ready 1 24 reads, ready 4 24 writes, ready 2 8 excepts)
+  end
+
+(* ---------- time ---------- *)
+
+type process_times = {
+  tms_utime : float; tms_stime : float; tms_cutime : float;
+  tms_cstime : float;
+}
+
+type tm = {
+  tm_sec : int; tm_min : int; tm_hour : int; tm_mday : int; tm_mon : int;
+  tm_year : int; tm_wday : int; tm_yday : int; tm_isdst : bool;
+}
+
+let gettimeofday () = float_of_int (u_now_ns ()) /. 1e9
+let time () = floor (gettimeofday ())
+
+let sleepf t =
+  if t > 0.0 then ignore (u_sleep_ns (int_of_float (t *. 1e9)))
+
+let sleep n = if n > 0 then ignore (u_sleep_ns (n * 1_000_000_000))
+
+(* CPU times from /proc/self/stat, fields 14 to 17, in clock ticks.
+   USER_HZ is 100 on every Linux this backend targets. The comm
+   field can hold spaces and parentheses, so the parse starts after
+   the last close paren, the way every correct reader of this file
+   does it. *)
+let times () =
+  match read_whole_opt "/proc/self/stat" with
+  | None -> { tms_utime = 0.0; tms_stime = 0.0; tms_cutime = 0.0;
+              tms_cstime = 0.0 }
+  | Some s ->
+      let i = try String.rindex s ')' with Not_found -> 0 in
+      let rest = String.sub s (i + 1) (String.length s - i - 1) in
+      let f =
+        Array.of_list
+          (List.filter (fun w -> w <> "") (String.split_on_char ' ' rest))
+      in
+      (* f.(0) is field 3, the state, so utime is f.(11). *)
+      let t k =
+        if k < Array.length f then
+          float_of_int (int_of_string_opt f.(k) |> Option.value ~default:0)
+          /. 100.0
+        else 0.0
+      in
+      { tms_utime = t 11; tms_stime = t 12; tms_cutime = t 13;
+        tms_cstime = t 14 }
+
+(* The calendar, Howard Hinnant's civil algorithms, which are exact
+   for every year an int can hold and need no tables. Days count
+   from 1970-01-01, a Thursday. *)
+let floor_div a b =
+  let q = a / b in
+  if a mod b <> 0 && (a < 0) <> (b < 0) then q - 1 else q
+
+let days_from_civil y m d =
+  let y = if m <= 2 then y - 1 else y in
+  let era = floor_div y 400 in
+  let yoe = y - era * 400 in
+  let mp = if m > 2 then m - 3 else m + 9 in
+  let doy = (153 * mp + 2) / 5 + d - 1 in
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy in
+  era * 146097 + doe - 719468
+
+let civil_from_days z =
+  let z = z + 719468 in
+  let era = floor_div z 146097 in
+  let doe = z - era * 146097 in
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+  let y = yoe + era * 400 in
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+  let mp = (5 * doy + 2) / 153 in
+  let d = doy - (153 * mp + 2) / 5 + 1 in
+  let m = if mp < 10 then mp + 3 else mp - 9 in
+  ((if m <= 2 then y + 1 else y), m, d)
+
+let tm_of_seconds secs isdst =
+  let days = floor_div secs 86400 in
+  let rem = secs - days * 86400 in
+  let y, m, d = civil_from_days days in
+  { tm_sec = rem mod 60; tm_min = rem / 60 mod 60; tm_hour = rem / 3600;
+    tm_mday = d; tm_mon = m - 1; tm_year = y - 1900;
+    tm_wday = ((days + 4) mod 7 + 7) mod 7;
+    tm_yday = days - days_from_civil y 1 1; tm_isdst = isdst }
+
+let seconds_of_tm t =
+  (* Months and days normalize the way mktime promises: month 12 is
+     next January, day 40 of October is 9 November, and seconds
+     past 59 simply carry. *)
+  let y = t.tm_year + 1900 + floor_div t.tm_mon 12 in
+  let m = t.tm_mon - floor_div t.tm_mon 12 * 12 + 1 in
+  days_from_civil y m 1 * 86400 + (t.tm_mday - 1) * 86400
+  + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec
+
+let gmtime t = tm_of_seconds (int_of_float (floor t)) false
+
+(* Local time, for real. sa_std has no time zone at all, and ococ
+   calls localtime in fourteen files and sets TZ around mktime to
+   convert in a named zone, so a UTC shrug would be wrong in ways
+   its tests would catch at once. This reads the same data glibc
+   reads: TZif files from /usr/share/zoneinfo and /etc/localtime,
+   versions 1 to 3, plus POSIX TZ strings for the shapes people
+   actually set. What it does not do is the TZif footer rule for
+   years past the last transition -- the last type simply holds,
+   which is wrong for 2040 in a zone with daylight time and right
+   for everything ococ asks about -- and a TZ it cannot parse falls
+   back to UTC, which is glibc's own habit for garbage. The cache
+   keys on the TZ string, so ococ's putenv TZ, convert, restore
+   dance works and does not re-read the file each time. *)
+
+type zone =
+  | Zone_fixed of int * bool
+  | Zone_tzif of (int * int * bool) array * (int * bool)
+    (* transitions as (utc second, offset, isdst), and the type
+       that holds before the first one *)
+  | Zone_posix of posix_zone
+
+and posix_zone = {
+  pz_std : int; pz_dst : int option;
+  pz_start : (int * int * int * int) option;
+  pz_end : (int * int * int * int) option;
+  (* a rule is (kind, a, b, seconds of day): kind 0 is Mm.w.d with
+     a = month*100 + week*10 + weekday, kind 1 is Jn, kind 2 is the
+     zero-based day of year *)
+}
+
+let be32 s i =
+  let b k = Char.code s.[i + k] in
+  let v = (b 0 lsl 24) lor (b 1 lsl 16) lor (b 2 lsl 8) lor b 3 in
+  if v >= 0x80000000 then v - 0x100000000 else v
+
+let be64 s i =
+  let hi = be32 s i and lo = be32 s (i + 4) in
+  hi * 4294967296 + (if lo < 0 then lo + 4294967296 else lo)
+
+let parse_tzif s =
+  let n = String.length s in
+  if n < 44 || String.sub s 0 4 <> "TZif" then None
+  else begin
+    let counts off =
+      (be32 s (off + 20), be32 s (off + 24), be32 s (off + 28),
+       be32 s (off + 32), be32 s (off + 36), be32 s (off + 40))
+    in
+    let block_size wide (isut, isstd, leap, timec, typec, charc) =
+      timec * (if wide then 8 else 4) + timec + typec * 6 + charc
+      + leap * (if wide then 12 else 8) + isstd + isut
+    in
+    let version = s.[4] in
+    let off, wide =
+      if version = '\000' then (0, false)
+      else (44 + block_size false (counts 0), true)
+    in
+    if off + 44 > n then None
+    else begin
+      let _, _, _, timec, typec, _ = counts off in
+      let p = off + 44 in
+      let trans =
+        Array.init timec (fun i ->
+            if wide then be64 s (p + i * 8) else be32 s (p + i * 4))
+      in
+      let p = p + timec * (if wide then 8 else 4) in
+      let idx = Array.init timec (fun i -> Char.code s.[p + i]) in
+      let p = p + timec in
+      let types =
+        Array.init typec (fun i ->
+            (be32 s (p + i * 6), Char.code s.[p + i * 6 + 4] <> 0))
+      in
+      if typec = 0 then Some (Zone_fixed (0, false))
+      else if timec = 0 then Some (Zone_fixed (fst types.(0), snd types.(0)))
+      else begin
+        (* Before the first transition glibc uses the first standard
+           type that is not a daylight one, or the first type. *)
+        let before =
+          match Array.find_opt (fun (_, d) -> not d) types with
+          | Some t -> t
+          | None -> types.(0)
+        in
+        Some
+          (Zone_tzif
+             (Array.init timec (fun i ->
+                  let o, d = types.(idx.(i)) in
+                  (trans.(i), o, d)),
+              before))
+      end
+    end
+  end
+
+(* POSIX TZ: STDoffset[DST[offset][,start[/time],end[/time]]]. The
+   offset is what you add to local time to get UTC, so its sign is
+   backwards from intuition and from TZif, which is the classic trap
+   in this format. *)
+let parse_posix_tz s =
+  let n = String.length s in
+  let pos = ref 0 in
+  let peek () = if !pos < n then Some s.[!pos] else None in
+  let name () =
+    match peek () with
+    | Some '<' ->
+        incr pos;
+        let st = !pos in
+        while !pos < n && s.[!pos] <> '>' do incr pos done;
+        let r = String.sub s st (!pos - st) in
+        if !pos < n then incr pos;
+        if r = "" then None else Some r
+    | _ ->
+        let st = !pos in
+        while
+          !pos < n
+          && (let c = s.[!pos] in
+              (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+        do incr pos done;
+        if !pos - st >= 3 then Some (String.sub s st (!pos - st)) else None
+  in
+  let number () =
+    let st = !pos in
+    while !pos < n && s.[!pos] >= '0' && s.[!pos] <= '9' do incr pos done;
+    if !pos = st then None
+    else int_of_string_opt (String.sub s st (!pos - st))
+  in
+  let hms () =
+    let sign =
+      match peek () with
+      | Some '-' -> incr pos; -1
+      | Some '+' -> incr pos; 1
+      | _ -> 1
+    in
+    match number () with
+    | None -> None
+    | Some h ->
+        let part () =
+          if peek () = Some ':' then begin
+            incr pos;
+            Option.value ~default:0 (number ())
+          end else 0
+        in
+        let m = part () in
+        let sec = part () in
+        Some (sign * (h * 3600 + m * 60 + sec))
+  in
+  let rule () =
+    let base =
+      match peek () with
+      | Some 'M' ->
+          incr pos;
+          (match number () with
+           | Some m ->
+               if peek () = Some '.' then incr pos;
+               let w = Option.value ~default:1 (number ()) in
+               if peek () = Some '.' then incr pos;
+               let d = Option.value ~default:0 (number ()) in
+               Some (0, m * 100 + w * 10 + d, 0)
+           | None -> None)
+      | Some 'J' ->
+          incr pos;
+          Option.map (fun d -> (1, d, 0)) (number ())
+      | _ -> Option.map (fun d -> (2, d, 0)) (number ())
+    in
+    match base with
+    | None -> None
+    | Some (k, a, b) ->
+        let t =
+          if peek () = Some '/' then begin
+            incr pos;
+            Option.value ~default:7200 (hms ())
+          end else 7200
+        in
+        Some (k, a, b, t)
+  in
+  match name () with
+  | None -> None
+  | Some _ -> (
+      match hms () with
+      | None -> None
+      | Some off ->
+          let std = -off in
+          if !pos >= n then Some (Zone_fixed (std, false))
+          else
+            match name () with
+            | None -> Some (Zone_fixed (std, false))
+            | Some _ ->
+                let dst =
+                  match (if !pos < n && s.[!pos] <> ',' then hms () else None) with
+                  | Some o -> -o
+                  | None -> std + 3600
+                in
+                let start, end_ =
+                  if peek () = Some ',' then begin
+                    incr pos;
+                    let a = rule () in
+                    if peek () = Some ',' then incr pos;
+                    (a, rule ())
+                  end else
+                    (* No rules given: glibc falls back to its default
+                       daylight dates, which are the current US ones
+                       in practice. *)
+                    (Some (0, 320, 0, 7200), Some (0, 1110, 0, 7200))
+                in
+                Some
+                  (Zone_posix
+                     { pz_std = std; pz_dst = Some dst; pz_start = start;
+                       pz_end = end_ }))
+
+let zone_cache : (string * zone) list ref = ref []
+
+let load_zone tz =
+  match List.assoc_opt tz !zone_cache with
+  | Some z -> z
+  | None ->
+      let z =
+        if tz = "\000unset" then
+          match Option.bind (read_whole_opt "/etc/localtime") parse_tzif with
+          | Some z -> z
+          | None -> Zone_fixed (0, false)
+        else if tz = "" then Zone_fixed (0, false)
+        else begin
+          let t =
+            if String.length tz > 0 && tz.[0] = ':' then
+              String.sub tz 1 (String.length tz - 1)
+            else tz
+          in
+          let files =
+            if String.length t > 0 && t.[0] = '/' then [ t ]
+            else [ "/usr/share/zoneinfo/" ^ t; "/usr/share/zoneinfo/posix/" ^ t ]
+          in
+          match
+            List.find_map
+              (fun f -> Option.bind (read_whole_opt f) parse_tzif)
+              files
+          with
+          | Some z -> z
+          | None -> (
+              match parse_posix_tz t with
+              | Some z -> z
+              | None -> Zone_fixed (0, false))
+        end
+      in
+      zone_cache := (tz, z) :: !zone_cache;
+      z
+
+let current_zone () =
+  load_zone (match List.assoc_opt "TZ" !environ with
+             | Some t -> t
+             | None -> "\000unset")
+
+(* The UTC second a POSIX rule fires in a given year, given the
+   offset in force just before it. *)
+let rule_second year (kind, a, _, tod) offset_before =
+  let leap = year mod 4 = 0 && (year mod 100 <> 0 || year mod 400 = 0) in
+  let day =
+    if kind = 0 then begin
+      let m = a / 100 and w = a / 10 mod 10 and wd = a mod 10 in
+      let first = days_from_civil year m 1 in
+      let first_wd = ((first + 4) mod 7 + 7) mod 7 in
+      let d = first + ((wd - first_wd + 7) mod 7) + (w - 1) * 7 in
+      let _, m2, _ = civil_from_days d in
+      if m2 <> m then d - 7 else d
+    end else if kind = 1 then
+      days_from_civil year 1 1 + a - 1 + (if leap && a > 59 then 1 else 0)
+    else days_from_civil year 1 1 + a
+  in
+  day * 86400 + tod - offset_before
+
+let fst3 (a, _, _) = a
+
+let zone_offset z secs =
+  match z with
+  | Zone_fixed (o, d) -> (o, d)
+  | Zone_tzif (trans, before) ->
+      let rec go lo hi =
+        if lo >= hi then lo
+        else begin
+          let mid = (lo + hi + 1) / 2 in
+          let t, _, _ = trans.(mid - 1) in
+          if t <= secs then go mid hi else go lo (mid - 1)
+        end
+      in
+      let i = go 0 (Array.length trans) in
+      if i = 0 then before
+      else begin
+        let _, o, d = trans.(i - 1) in
+        (o, d)
+      end
+  | Zone_posix p -> (
+      match (p.pz_dst, p.pz_start, p.pz_end) with
+      | Some dst, Some start, Some end_ ->
+          let y, _, _ =
+            civil_from_days (floor_div (secs + p.pz_std) 86400)
+          in
+          (* Southern zones start daylight time late in the year and
+             end it early, so both neighbouring years get a say and
+             the latest transition at or before the moment wins. *)
+          let events =
+            List.concat_map
+              (fun yy ->
+                [ (rule_second yy start p.pz_std, dst, true);
+                  (rule_second yy end_ dst, p.pz_std, false) ])
+              [ y - 1; y; y + 1 ]
+          in
+          let past = List.filter (fun (t, _, _) -> t <= secs) events in
+          (match
+             List.fold_left
+               (fun acc e ->
+                 match acc with
+                 | None -> Some e
+                 | Some (t, _, _) -> if fst3 e >= t then Some e else acc)
+               None past
+           with
+           | Some (_, o, d) -> (o, d)
+           | None -> (p.pz_std, false))
+      | _ -> (p.pz_std, false))
+
+let localtime t =
+  let secs = int_of_float (floor t) in
+  let o, d = zone_offset (current_zone ()) secs in
+  tm_of_seconds (secs + o) d
+
+(* mktime with tm_isdst ignored, as stock does it. The gap and the
+   repeated hour were checked against glibc directly: a time in the
+   spring gap comes back an hour later in daylight time, and a
+   repeated autumn time resolves to the standard-time reading. Both
+   fall out of preferring the standard offset when it is consistent,
+   and keeping it when neither is. *)
+let mktime t =
+  let naive = seconds_of_tm t in
+  let z = current_zone () in
+  let cands =
+    List.sort_uniq compare
+      (List.map
+         (fun d -> zone_offset z (naive + d))
+         [ -172800; -86400; 0; 86400; 172800 ])
+  in
+  let consistent (o, d) =
+    let o2, d2 = zone_offset z (naive - o) in
+    o2 = o && d2 = d
+  in
+  let chosen =
+    match List.find_opt (fun c -> (not (snd c)) && consistent c) cands with
+    | Some c -> c
+    | None -> (
+        match List.find_opt consistent cands with
+        | Some c -> c
+        | None -> (
+            match List.find_opt (fun c -> not (snd c)) cands with
+            | Some c -> c
+            | None -> (0, false)))
+  in
+  let secs = naive - fst chosen in
+  (float_of_int secs, localtime (float_of_int secs))
+
+(* ---------- user and group ---------- *)
+
+let getuid () = (u_ids ()).(2)
+let getgid () = (u_ids ()).(3)
+
+(* Effective ids and supplementary groups come from /proc/self/status,
+   which carries real, effective, saved and filesystem ids in that
+   order. *)
+let status_fields key =
+  match read_whole_opt "/proc/self/status" with
+  | None -> []
+  | Some s ->
+      let lines = String.split_on_char '\n' s in
+      (match
+         List.find_opt
+           (fun l ->
+             String.length l > String.length key
+             && String.sub l 0 (String.length key) = key)
+           lines
+       with
+       | None -> []
+       | Some l ->
+           List.filter_map int_of_string_opt
+             (String.split_on_char ' '
+                (String.map (fun c -> if c = '\t' then ' ' else c) l)))
+
+let geteuid () =
+  match status_fields "Uid:" with _ :: e :: _ -> e | _ -> getuid ()
+
+let getegid () =
+  match status_fields "Gid:" with _ :: e :: _ -> e | _ -> getgid ()
+
+let getgroups () = Array.of_list (status_fields "Groups:")
+
+type passwd_entry = {
+  pw_name : string; pw_passwd : string; pw_uid : int; pw_gid : int;
+  pw_gecos : string; pw_dir : string; pw_shell : string;
+}
+
+type group_entry = {
+  gr_name : string; gr_passwd : string; gr_gid : int;
+  gr_mem : string array;
+}
+
+(* /etc/passwd and /etc/group, parsed directly. The deviation is
+   plain: an account that only exists in LDAP or SSSD is invisible
+   here, because there is no NSS in a program that does not link
+   libc. A missing entry raises Not_found, as stock does. *)
+let passwd_entries () =
+  match read_whole_opt "/etc/passwd" with
+  | None -> []
+  | Some s ->
+      List.filter_map
+        (fun l ->
+          match String.split_on_char ':' l with
+          | [ name; pw; uid; gid; gecos; dir; shell ] ->
+              (match (int_of_string_opt uid, int_of_string_opt gid) with
+               | Some u, Some g ->
+                   Some { pw_name = name; pw_passwd = pw; pw_uid = u;
+                          pw_gid = g; pw_gecos = gecos; pw_dir = dir;
+                          pw_shell = shell }
+               | _ -> None)
+          | _ -> None)
+        (String.split_on_char '\n' s)
+
+let group_entries () =
+  match read_whole_opt "/etc/group" with
+  | None -> []
+  | Some s ->
+      List.filter_map
+        (fun l ->
+          match String.split_on_char ':' l with
+          | [ name; pw; gid; mem ] ->
+              Option.map
+                (fun g ->
+                  { gr_name = name; gr_passwd = pw; gr_gid = g;
+                    gr_mem =
+                      (if mem = "" then [||]
+                       else Array.of_list (String.split_on_char ',' mem)) })
+                (int_of_string_opt gid)
+          | _ -> None)
+        (String.split_on_char '\n' s)
+
+let getpwnam name =
+  match List.find_opt (fun e -> e.pw_name = name) (passwd_entries ()) with
+  | Some e -> e
+  | None -> raise Not_found
+
+let getpwuid uid =
+  match List.find_opt (fun e -> e.pw_uid = uid) (passwd_entries ()) with
+  | Some e -> e
+  | None -> raise Not_found
+
+let getgrnam name =
+  match List.find_opt (fun e -> e.gr_name = name) (group_entries ()) with
+  | Some e -> e
+  | None -> raise Not_found
+
+let getgrgid gid =
+  match List.find_opt (fun e -> e.gr_gid = gid) (group_entries ()) with
+  | Some e -> e
+  | None -> raise Not_found
+
+let getlogin () =
+  (* getlogin_r, in outcome: the kernel's login uid names the user,
+     and a process with no login session -- a container, a cron job,
+     this harness -- gets ENOENT rather than a guess from the
+     environment, which is what stock raised here. *)
+  match read_whole_opt "/proc/self/loginuid" with
+  | Some s -> (
+      match int_of_string_opt (String.trim s) with
+      | Some u when u >= 0 && u < 4294967295 -> (getpwuid u).pw_name
+      | _ -> fail 2 "getlogin" "")
+  | None -> fail 2 "getlogin" ""
+
+(* The backend's hostname exit segfaults -- utsname is 390 bytes and
+   its frame is 256, read out of the code after the probe died -- so
+   the kernel's own file answers instead. *)
+let gethostname () =
+  match read_whole_opt "/proc/sys/kernel/hostname" with
+  | Some s -> String.trim s
+  | None -> fail 2 "gethostname" ""
+
+(* ---------- internet addresses ---------- *)
+
+(* An address is its bytes plus a family flag: four bytes for IPv4,
+   sixteen for IPv6. Stock's inet_addr is abstract and compared
+   structurally in practice, so a plain record keeps equality
+   working the way callers expect. *)
+type inet_addr = { ia_v6 : bool; ia_bytes : string }
+
+let inet_addr_any = { ia_v6 = false; ia_bytes = "\000\000\000\000" }
+let inet_addr_loopback = { ia_v6 = false; ia_bytes = "\127\000\000\001" }
+let inet6_addr_any = { ia_v6 = true; ia_bytes = String.make 16 '\000' }
+let inet6_addr_loopback =
+  { ia_v6 = true; ia_bytes = String.make 15 '\000' ^ "\001" }
+
+let is_inet6_addr a = a.ia_v6
+
+let parse_ipv4 s =
+  match String.split_on_char '.' s with
+  | [ a; b; c; d ] ->
+      let p x =
+        match int_of_string_opt x with
+        | Some n when n >= 0 && n <= 255 && x <> "" -> Some n
+        | _ -> None
+      in
+      (match (p a, p b, p c, p d) with
+       | Some a, Some b, Some c, Some d ->
+           Some (String.init 4 (fun i -> Char.chr [| a; b; c; d |].(i)))
+       | _ -> None)
+  | _ -> None
+
+let parse_ipv6 s =
+  let hex w =
+    if w = "" || String.length w > 4 then None
+    else
+      let v = ref 0 and ok = ref true in
+      String.iter
+        (fun c ->
+          let d =
+            if c >= '0' && c <= '9' then Char.code c - 48
+            else if c >= 'a' && c <= 'f' then Char.code c - 87
+            else if c >= 'A' && c <= 'F' then Char.code c - 55
+            else -1
+          in
+          if d < 0 then ok := false else v := !v * 16 + d)
+        w;
+      if !ok then Some !v else None
+  in
+  (* An embedded IPv4 tail counts as two groups. *)
+  let groups part =
+    if part = "" then Some []
+    else begin
+      let ws = String.split_on_char ':' part in
+      let rec go = function
+        | [] -> Some []
+        | [ w ] when String.contains w '.' -> (
+            match parse_ipv4 w with
+            | None -> None
+            | Some b ->
+                Some [ (Char.code b.[0] lsl 8) lor Char.code b.[1];
+                       (Char.code b.[2] lsl 8) lor Char.code b.[3] ])
+        | w :: r -> (
+            match (hex w, go r) with
+            | Some g, Some rest -> Some (g :: rest)
+            | _ -> None)
+      in
+      go ws
+    end
+  in
+  let rec find_double i =
+    if i + 1 >= String.length s then None
+    else if s.[i] = ':' && s.[i + 1] = ':' then Some i
+    else find_double (i + 1)
+  in
+  let gs =
+    match find_double 0 with
+    | None -> groups s
+    | Some i -> (
+        match
+          (groups (String.sub s 0 i),
+           groups (String.sub s (i + 2) (String.length s - i - 2)))
+        with
+        | Some a, Some b when List.length a + List.length b <= 7 ->
+            Some (a @ List.init (8 - List.length a - List.length b) (fun _ -> 0) @ b)
+        | _ -> None)
+  in
+  match gs with
+  | Some g when List.length g = 8 ->
+      let a = Array.of_list g in
+      Some
+        (String.init 16 (fun i ->
+             Char.chr
+               (if i mod 2 = 0 then a.(i / 2) lsr 8 else a.(i / 2) land 255)))
+  | _ -> None
+
+let inet_addr_of_string s =
+  if String.contains s ':' then
+    match parse_ipv6 s with
+    | Some b -> { ia_v6 = true; ia_bytes = b }
+    | None -> raise (Failure "inet_addr_of_string")
+  else
+    match parse_ipv4 s with
+    | Some b -> { ia_v6 = false; ia_bytes = b }
+    | None -> raise (Failure "inet_addr_of_string")
+
+(* Printing follows inet_ntop: dotted quad for IPv4, and for IPv6
+   the longest run of zero groups (two or more, first one on a tie)
+   collapses to ::. ococ compares these strings, so the details are
+   not decoration. *)
+let string_of_inet_addr a =
+  if a.ia_v6 && String.sub a.ia_bytes 0 12 = "\000\000\000\000\000\000\000\000\000\000\255\255"
+  then
+    (* inet_ntop prints the IPv4-mapped range in dotted form. *)
+    "::ffff:"
+    ^ String.concat "."
+        (List.init 4 (fun i -> string_of_int (Char.code a.ia_bytes.[12 + i])))
+  else if not a.ia_v6 then
+    String.concat "."
+      (List.init 4 (fun i -> string_of_int (Char.code a.ia_bytes.[i])))
+  else begin
+    let g =
+      Array.init 8 (fun i ->
+          (Char.code a.ia_bytes.[2 * i] lsl 8)
+          lor Char.code a.ia_bytes.[2 * i + 1])
+    in
+    let best = ref (-1) and best_len = ref 0 in
+    let i = ref 0 in
+    while !i < 8 do
+      if g.(!i) = 0 then begin
+        let j = ref !i in
+        while !j < 8 && g.(!j) = 0 do incr j done;
+        if !j - !i > !best_len then begin
+          best := !i;
+          best_len := !j - !i
+        end;
+        i := !j
+      end else incr i
+    done;
+    let hex n =
+      if n = 0 then "0"
+      else begin
+        let digits = "0123456789abcdef" in
+        let rec go n acc =
+          if n = 0 then acc else go (n / 16) (String.make 1 digits.[n mod 16] ^ acc)
+        in
+        go n ""
+      end
+    in
+    let buf = Buffer.create 40 in
+    let i = ref 0 in
+    while !i < 8 do
+      if !i = !best && !best_len >= 2 then begin
+        Buffer.add_string buf "::";
+        i := !i + !best_len;
+        if !i >= 8 then i := 8
+      end else begin
+        if Buffer.length buf > 0
+           && Buffer.nth buf (Buffer.length buf - 1) <> ':'
+        then Buffer.add_char buf ':';
+        Buffer.add_string buf (hex g.(!i));
+        incr i
+      end
+    done;
+    let s = Buffer.contents buf in
+    if s = "" then "::" else s
+  end
+
+(* ---------- sockets ---------- *)
+
+type socket_domain = PF_UNIX | PF_INET | PF_INET6
+type socket_type = SOCK_STREAM | SOCK_DGRAM | SOCK_RAW | SOCK_SEQPACKET
+type sockaddr = ADDR_UNIX of string | ADDR_INET of inet_addr * int
+type shutdown_command = SHUTDOWN_RECEIVE | SHUTDOWN_SEND | SHUTDOWN_ALL
+type msg_flag = MSG_OOB | MSG_DONTROUTE | MSG_PEEK
+
+let domain_of_sockaddr = function
+  | ADDR_UNIX _ -> PF_UNIX
+  | ADDR_INET (a, _) -> if a.ia_v6 then PF_INET6 else PF_INET
+
+(* The state machine the backend forces. There is no raw stream
+   socket exit -- raw_socket refuses SOCK_STREAM outright, probed --
+   and tcp_listen is socket, SO_REUSEADDR, bind and listen in one
+   breath. So socket() hands back a real descriptor (one end of a
+   socketpair, so the number is genuinely the caller's and select
+   and close behave), options set before bind are remembered, and
+   bind or connect materializes the true socket and dups it onto
+   that same number. From then on the descriptor is the kernel's
+   socket and everything -- read, write, select, peek, sockopts --
+   is direct.
+
+   What this loses, plainly: errors from the combined exits arrive
+   as compressed statuses with no errno, so EADDRINUSE and
+   ECONNREFUSED both come back 6 and this layer names the likely one
+   in context; listen's backlog is the backend's 128 whatever was
+   asked; SO_REUSEADDR is always on for a TCP listener; and a
+   nonblocking connect completes synchronously instead of answering
+   EINPROGRESS, which ococ's one such caller tolerates but which
+   turns its connect deadline into the kernel's. Raw socket, bind,
+   listen, accept and connect exits with sa_last_errno would delete
+   this whole section, and they are asked for that way. *)
+type sock_state = {
+  sk_domain : socket_domain;
+  mutable sk_bound : sockaddr option;
+  mutable sk_peer : sockaddr option;
+  mutable sk_listening : bool;
+  mutable sk_real : bool;
+  mutable sk_opts : (int * int * int) list;   (* level, opt, value *)
+  mutable sk_times : (int * float) list;
+  mutable sk_nonblock : bool;
+}
+
+let sockets : (int * sock_state) list ref = ref []
+
+let sock_of fd = List.assoc_opt fd !sockets
+
+let remember_sock fd st =
+  sockets := (fd, st) :: List.filter (fun (f, _) -> f <> fd) !sockets
+
+let fresh_state domain =
+  { sk_domain = domain; sk_bound = None; sk_peer = None;
+    sk_listening = false; sk_real = false; sk_opts = []; sk_times = [];
+    sk_nonblock = false }
+
+let socket ?cloexec domain kind _protocol =
+  if kind <> SOCK_STREAM then
+    no_exit "socket with a kind other than SOCK_STREAM";
+  let r = u_pair () in
+  if r.(2) <> 0 then fail 24 "socket" "";
+  ignore (raw_close r.(1));
+  remember_sock r.(0) (fresh_state domain);
+  (match cloexec with Some b -> cloexec_set r.(0) b | None -> ());
+  r.(0)
+
+let socketpair ?cloexec domain kind _protocol =
+  if domain <> PF_UNIX || kind <> SOCK_STREAM then
+    no_exit "socketpair outside PF_UNIX stream";
+  let r = u_pair () in
+  if r.(2) <> 0 then fail 24 "socketpair" "";
+  List.iter
+    (fun fd ->
+      let st = fresh_state PF_UNIX in
+      st.sk_real <- true;
+      remember_sock fd st)
+    [ r.(0); r.(1) ];
+  (match cloexec with
+   | Some b -> cloexec_set r.(0) b; cloexec_set r.(1) b
+   | None -> ());
+  (r.(0), r.(1))
+
+(* Compressed net statuses, read in context. The backend's mapper
+   knows a handful of errnos -- 2 bad handle, 3 not found, 4
+   permission, 8 not a terminal -- and folds everything else into 6,
+   which is where EADDRINUSE and ECONNREFUSED both land. *)
+let net_fail fn arg status likely =
+  match status with
+  | 2 -> fail 9 fn arg
+  | 3 -> fail 2 fn arg
+  | 4 -> fail 13 fn arg
+  | 1 -> fail 22 fn arg
+  | _ -> fail likely fn arg
+
+let apply_pending fd st =
+  List.iter
+    (fun (level, opt, v) -> ignore (u_sockopt_int 1 fd level opt v))
+    st.sk_opts;
+  List.iter
+    (fun (opt, t) ->
+      let sec = int_of_float t in
+      let usec = int_of_float ((t -. float_of_int sec) *. 1e6) in
+      ignore (u_sockopt_time fd opt sec usec))
+    st.sk_times;
+  if st.sk_nonblock || List.mem fd !nonblock_fds then ignore (u_nonblock fd 1)
+
+let materialize fn fd st real_fd =
+  if real_fd <> fd then begin
+    dup_to fn real_fd fd;
+    ignore (raw_close real_fd)
+  end;
+  st.sk_real <- true;
+  apply_pending fd st
+
+let bind fd addr =
+  match sock_of fd with
+  | None -> fail 88 "bind" ""
+  | Some st ->
+      if st.sk_real then fail 22 "bind" "";
+      (match addr with
+       | ADDR_UNIX path ->
+           check_path "bind" path;
+           if String.length path >= 108 then fail 36 "bind" path;
+           let r = u_unix_listen path in
+           if r.(1) <> 0 then net_fail "bind" path r.(1) 98;
+           st.sk_bound <- Some addr;
+           st.sk_listening <- true;
+           materialize "bind" fd st r.(0)
+       | ADDR_INET (a, port) ->
+           let host = string_of_inet_addr a in
+           let r = u_tcp_listen host port in
+           if r.(2) <> 0 then net_fail "bind" "" r.(2) 98;
+           st.sk_bound <- Some (ADDR_INET (a, r.(1)));
+           st.sk_listening <- true;
+           materialize "bind" fd st r.(0))
+
+(* listen has already happened inside bind, because the combined
+   exit does not offer the two apart. The backlog asked for is not
+   the backlog in force -- the backend passes 128 -- and a socket
+   that was never bound still deserves EINVAL. *)
+let listen fd _backlog =
+  match sock_of fd with
+  | Some st when st.sk_listening -> ()
+  | Some _ -> fail 22 "listen" ""
+  | None -> fail 88 "listen" ""
+
+let connect fd addr =
+  match sock_of fd with
+  | None -> fail 88 "connect" ""
+  | Some st ->
+      if st.sk_real then fail 106 "connect" "";
+      (match addr with
+       | ADDR_UNIX path ->
+           check_path "connect" path;
+           let r = u_unix_connect path in
+           if r.(1) <> 0 then net_fail "connect" path r.(1) 111;
+           st.sk_peer <- Some addr;
+           materialize "connect" fd st r.(0)
+       | ADDR_INET (a, port) ->
+           let r = u_tcp_connect (string_of_inet_addr a) port in
+           if r.(1) <> 0 then net_fail "connect" "" r.(1) 111;
+           st.sk_peer <- Some addr;
+           materialize "connect" fd st r.(0))
+
+let parse_peer s =
+  (* "a.b.c.d:port" or "[v6]:port", the backend's own formatting. *)
+  try
+    if String.length s > 0 && s.[0] = '[' then begin
+      let i = String.index s ']' in
+      let host = String.sub s 1 (i - 1) in
+      let port =
+        int_of_string (String.sub s (i + 2) (String.length s - i - 2))
+      in
+      Some (ADDR_INET (inet_addr_of_string host, port))
+    end else begin
+      let i = String.rindex s ':' in
+      let host = String.sub s 0 i in
+      let port =
+        int_of_string (String.sub s (i + 1) (String.length s - i - 1))
+      in
+      Some (ADDR_INET (inet_addr_of_string host, port))
+    end
+  with _ -> None
+
+let accept ?cloexec fd =
+  match sock_of fd with
+  | None -> fail 88 "accept" ""
+  | Some st ->
+      if not st.sk_listening then fail 22 "accept" "";
+      let kind = if st.sk_domain = PF_UNIX then 1 else 0 in
+      let r, peer = u_accept kind fd in
+      if r.(1) <> 0 then net_fail "accept" "" r.(1) 11;
+      let cst = fresh_state st.sk_domain in
+      cst.sk_real <- true;
+      let addr =
+        match st.sk_domain with
+        | PF_UNIX -> ADDR_UNIX ""
+        | _ -> (
+            match parse_peer peer with
+            | Some a -> a
+            | None -> ADDR_INET (inet_addr_any, 0))
+      in
+      cst.sk_peer <- Some addr;
+      cst.sk_bound <- st.sk_bound;
+      remember_sock r.(0) cst;
+      (match cloexec with Some b -> cloexec_set r.(0) b | None -> ());
+      (r.(0), addr)
+
+let shutdown fd cmd =
+  let how = match cmd with SHUTDOWN_RECEIVE -> 0 | SHUTDOWN_SEND -> 1
+                         | SHUTDOWN_ALL -> 2 in
+  let st = u_shutdown fd how in
+  if st <> 0 then net_fail "shutdown" "" st 107
+
+let getsockname fd =
+  match sock_of fd with
+  | Some { sk_bound = Some a; _ } -> a
+  | Some st ->
+      if st.sk_domain = PF_UNIX then ADDR_UNIX ""
+      else ADDR_INET (inet_addr_any, 0)
+  | None -> fail 88 "getsockname" ""
+
+let getpeername fd =
+  match sock_of fd with
+  | Some { sk_peer = Some a; _ } -> a
+  | Some _ -> fail 107 "getpeername" ""
+  | None -> fail 88 "getpeername" ""
+
+(* recv and send on a connected stream. MSG_PEEK is a real recvfrom
+   with the flag, probed; out-of-band and dontroute have no exit and
+   refuse rather than quietly becoming plain reads. *)
+let recv fd buf ofs len flags =
+  check_range "recv" (Bytes.length buf) ofs len;
+  if List.mem MSG_OOB flags || List.mem MSG_DONTROUTE flags then
+    no_exit "recv with MSG_OOB or MSG_DONTROUTE";
+  if List.mem MSG_PEEK flags then begin
+    if len = 0 then 0
+    else begin
+      let r = u_peek fd buf ofs len in
+      if r < 0 then net_fail "recv" "" (-r - 1000) 11 else r
+    end
+  end else read fd buf ofs len
+
+let send fd buf ofs len flags =
+  if flags <> [] then no_exit "send with message flags";
+  single_write fd buf ofs len
+
+let send_substring fd s ofs len flags =
+  if flags <> [] then no_exit "send_substring with message flags";
+  single_write_substring fd s ofs len
+
+type socket_bool_option =
+  | SO_DEBUG | SO_BROADCAST | SO_REUSEADDR | SO_KEEPALIVE | SO_DONTROUTE
+  | SO_OOBINLINE | SO_ACCEPTCONN | TCP_NODELAY | IPV6_ONLY | SO_REUSEPORT
+
+type socket_int_option =
+  | SO_SNDBUF | SO_RCVBUF | SO_ERROR | SO_TYPE | SO_RCVLOWAT | SO_SNDLOWAT
+
+type socket_optint_option = SO_LINGER
+type socket_float_option = SO_RCVTIMEO | SO_SNDTIMEO
+
+(* Linux option numbers, and the generic setsockopt and
+   getsockopt_int exits under them are real syscalls, probed. An
+   option set before bind or connect is remembered and applied to
+   the true socket when it materializes; reading one back before
+   that answers what was set, or the kernel's default shape. The
+   generic getsockopt exit is broken in the backend -- it passes the
+   capacity where the kernel wants a pointer to the length -- so
+   float options cannot be read back and this layer answers what it
+   set, which is on the bear note. *)
+let bool_opt = function
+  | SO_DEBUG -> (1, 1) | SO_BROADCAST -> (1, 6) | SO_REUSEADDR -> (1, 2)
+  | SO_KEEPALIVE -> (1, 9) | SO_DONTROUTE -> (1, 5) | SO_OOBINLINE -> (1, 10)
+  | SO_ACCEPTCONN -> (1, 30) | TCP_NODELAY -> (6, 1) | IPV6_ONLY -> (41, 26)
+  | SO_REUSEPORT -> (1, 15)
+
+let int_opt = function
+  | SO_SNDBUF -> (1, 7) | SO_RCVBUF -> (1, 8) | SO_ERROR -> (1, 4)
+  | SO_TYPE -> (1, 3) | SO_RCVLOWAT -> (1, 18) | SO_SNDLOWAT -> (1, 19)
+
+let set_opt fn fd (level, opt) v =
+  match sock_of fd with
+  | Some st when not st.sk_real ->
+      st.sk_opts <-
+        (level, opt, v)
+        :: List.filter (fun (l, o, _) -> not (l = level && o = opt)) st.sk_opts
+  | _ ->
+      let r = u_sockopt_int 1 fd level opt v in
+      if r.(0) <> 0 then net_fail fn "" r.(0) 92
+
+let get_opt fn fd (level, opt) =
+  match sock_of fd with
+  | Some st when not st.sk_real -> (
+      match
+        List.find_opt (fun (l, o, _) -> l = level && o = opt) st.sk_opts
+      with
+      | Some (_, _, v) -> v
+      | None -> if opt = 3 then 1 else 0)
+  | _ ->
+      let r = u_sockopt_int 0 fd level opt 0 in
+      if r.(0) <> 0 then net_fail fn "" r.(0) 92;
+      r.(1)
+
+let setsockopt fd o b = set_opt "setsockopt" fd (bool_opt o) (if b then 1 else 0)
+let getsockopt fd o = get_opt "getsockopt" fd (bool_opt o) <> 0
+let setsockopt_int fd o v = set_opt "setsockopt_int" fd (int_opt o) v
+let getsockopt_int fd o = get_opt "getsockopt_int" fd (int_opt o)
+
+let getsockopt_error fd =
+  let e = get_opt "getsockopt_error" fd (1, 4) in
+  if e = 0 then None else Some (error_of_errno e)
+
+let float_opt = function SO_RCVTIMEO -> 20 | SO_SNDTIMEO -> 21
+
+let setsockopt_float fd o t =
+  let opt = float_opt o in
+  match sock_of fd with
+  | Some st ->
+      st.sk_times <-
+        (opt, t) :: List.filter (fun (x, _) -> x <> opt) st.sk_times;
+      if st.sk_real then begin
+        let sec = int_of_float t in
+        let usec = int_of_float ((t -. float_of_int sec) *. 1e6) in
+        let s = u_sockopt_time fd opt sec usec in
+        if s <> 0 then net_fail "setsockopt_float" "" s 92
+      end
+  | None ->
+      let sec = int_of_float t in
+      let usec = int_of_float ((t -. float_of_int sec) *. 1e6) in
+      let s = u_sockopt_time fd opt sec usec in
+      if s <> 0 then net_fail "setsockopt_float" "" s 92
+
+let getsockopt_float fd o =
+  match sock_of fd with
+  | Some st -> (
+      match List.assoc_opt (float_opt o) st.sk_times with
+      | Some t -> t
+      | None -> 0.0)
+  | None -> 0.0
+
+(* SO_LINGER wants a struct the int exit cannot spell and the
+   generic get is broken, so it refuses rather than setting half of
+   it. ococ does not use it. *)
+let setsockopt_optint _ _ _ = no_exit "setsockopt_optint (SO_LINGER)"
+let getsockopt_optint _ _ = no_exit "getsockopt_optint (SO_LINGER)"
+
+let open_connection addr =
+  let fd = socket (domain_of_sockaddr addr) SOCK_STREAM 0 in
+  (try connect fd addr
+   with exn -> ignore (raw_close fd); raise exn);
+  (chan_in fd, chan_out fd)
+
+let shutdown_connection ic =
+  shutdown (fd_of_chan_in ic) SHUTDOWN_SEND
+
+(* ---------- name resolution ---------- *)
+
+type host_entry = {
+  h_name : string; h_aliases : string array; h_addrtype : socket_domain;
+  h_addr_list : inet_addr array;
+}
+
+type protocol_entry = {
+  p_name : string; p_aliases : string array; p_proto : int;
+}
+
+type service_entry = {
+  s_name : string; s_aliases : string array; s_port : int; s_proto : string;
+}
+
+type addr_info = {
+  ai_family : socket_domain; ai_socktype : socket_type; ai_protocol : int;
+  ai_addr : sockaddr; ai_canonname : string;
+}
+
+type getaddrinfo_option =
+  | AI_FAMILY of socket_domain | AI_SOCKTYPE of socket_type
+  | AI_PROTOCOL of int | AI_NUMERICHOST | AI_CANONNAME | AI_PASSIVE
+
+(* The backend resolver reads /etc/hosts and speaks DNS itself. It
+   hands back formatted addresses, which this layer parses rather
+   than trusting handle offsets it did not probe. The probe ran
+   behind a wildcard resolver that answered even
+   nosuch.invalid.example, so the failure shape still wants a
+   differential run on an honest network; an empty list is what
+   stock promises for an unknown host, and that is what a failed
+   resolve becomes here. *)
+let resolve host port =
+  let a, n = u_resolve host port in
+  List.filter_map (fun i -> parse_peer a.(i)) (List.init n (fun i -> i))
+
+let service_port service =
+  if service = "" then Some 0
+  else
+    match int_of_string_opt service with
+    | Some p -> Some p
+    | None -> (
+        match read_whole_opt "/etc/services" with
+        | None -> None
+        | Some s ->
+            List.find_map
+              (fun l ->
+                let l =
+                  match String.index_opt l '#' with
+                  | Some i -> String.sub l 0 i
+                  | None -> l
+                in
+                let ws =
+                  List.filter (fun w -> w <> "")
+                    (String.split_on_char ' '
+                       (String.map (fun c -> if c = '\t' then ' ' else c) l))
+                in
+                match ws with
+                | name :: pp :: _
+                  when name = service
+                       && (match String.split_on_char '/' pp with
+                           | [ _; "tcp" ] -> true
+                           | _ -> false) ->
+                    int_of_string_opt (List.hd (String.split_on_char '/' pp))
+                | _ -> None)
+              (String.split_on_char '\n' s))
+
+let getaddrinfo host service opts =
+  match service_port service with
+  | None -> []
+  | Some port ->
+      let family =
+        List.find_map (function AI_FAMILY f -> Some f | _ -> None) opts
+      in
+      let socktype =
+        Option.value ~default:SOCK_STREAM
+          (List.find_map (function AI_SOCKTYPE t -> Some t | _ -> None) opts)
+      in
+      let passive = List.mem AI_PASSIVE opts in
+      let addrs =
+        if host = "" then
+          [ ADDR_INET
+              ((if passive then inet_addr_any else inet_addr_loopback), port) ]
+        else if List.mem AI_NUMERICHOST opts then
+          (try [ ADDR_INET (inet_addr_of_string host, port) ]
+           with _ -> [])
+        else resolve host port
+      in
+      List.filter_map
+        (fun a ->
+          let f = domain_of_sockaddr a in
+          if family <> None && family <> Some f then None
+          else
+            Some { ai_family = f; ai_socktype = socktype;
+                   ai_protocol = (if socktype = SOCK_DGRAM then 17 else 6);
+                   ai_addr = a;
+                   ai_canonname =
+                     (if List.mem AI_CANONNAME opts then host else "") })
+        addrs
+
+let gethostbyname name =
+  match resolve name 0 with
+  | [] -> raise Not_found
+  | addrs ->
+      let inets =
+        List.filter_map
+          (function ADDR_INET (a, _) -> Some a | ADDR_UNIX _ -> None)
+          addrs
+      in
+      if inets = [] then raise Not_found;
+      { h_name = name; h_aliases = [||];
+        h_addrtype = (if (List.hd inets).ia_v6 then PF_INET6 else PF_INET);
+        h_addr_list = Array.of_list inets }
+
+type name_info = { ni_hostname : string; ni_service : string }
+
+type getnameinfo_option =
+  | NI_NOFQDN | NI_NUMERICHOST | NI_NAMEREQD | NI_NUMERICSERV | NI_DGRAM
+
+(* Numeric answers only: there is no reverse resolver exit worth
+   trusting yet, and NI_NAMEREQD deserves a refusal rather than a
+   number dressed as a name. *)
+let getnameinfo addr opts =
+  match addr with
+  | ADDR_UNIX p -> { ni_hostname = p; ni_service = "" }
+  | ADDR_INET (a, port) ->
+      if List.mem NI_NAMEREQD opts then
+        no_exit "getnameinfo with NI_NAMEREQD (no reverse resolver)";
+      { ni_hostname = string_of_inet_addr a; ni_service = string_of_int port }
+
+(* ---------- terminal ---------- *)
+
+type terminal_io = {
+  mutable c_ignbrk : bool; mutable c_brkint : bool; mutable c_ignpar : bool;
+  mutable c_parmrk : bool; mutable c_inpck : bool; mutable c_istrip : bool;
+  mutable c_inlcr : bool; mutable c_igncr : bool; mutable c_icrnl : bool;
+  mutable c_ixon : bool; mutable c_ixoff : bool; mutable c_opost : bool;
+  mutable c_obaud : int; mutable c_ibaud : int; mutable c_csize : int;
+  mutable c_cstopb : int; mutable c_cread : bool; mutable c_parenb : bool;
+  mutable c_parodd : bool; mutable c_hupcl : bool; mutable c_clocal : bool;
+  mutable c_isig : bool; mutable c_icanon : bool; mutable c_noflsh : bool;
+  mutable c_echo : bool; mutable c_echoe : bool; mutable c_echok : bool;
+  mutable c_echonl : bool; mutable c_vintr : char; mutable c_vquit : char;
+  mutable c_verase : char; mutable c_vkill : char; mutable c_veof : char;
+  mutable c_veol : char; mutable c_vmin : int; mutable c_vtime : int;
+  mutable c_vstart : char; mutable c_vstop : char;
+}
+
+type setattr_when = TCSANOW | TCSADRAIN | TCSAFLUSH
+type flush_queue = TCIFLUSH | TCOFLUSH | TCIOFLUSH
+type flow_action = TCOOFF | TCOON | TCIOFF | TCION
+
+(* Termios as far as the backend honestly goes, and no further. Its
+   only exits are raw_enter and raw_leave: save the kernel's termios,
+   apply cfmakeraw, put the saved one back. So tcgetattr answers a
+   conventional cooked record, tcsetattr recognizes the two states
+   ococ actually moves between -- a record with c_icanon cleared
+   enters raw mode, the original record leaves it -- and anything in
+   between, like tui_notty clearing only the CR translation, is
+   accepted and recorded but does not reach the kernel until raw
+   mode does it all at once.
+
+   That is a real deviation and it is written here rather than
+   hidden, because the alternative was refusing tcgetattr outright
+   and leaving ococ's whole TUI uncompilable over four call sites
+   that want raw mode and restore. A generic ioctl exit would make
+   this section exact in an afternoon, TCGETS and TCSETS on the raw
+   36-byte kernel struct, and the bear note asks for it in that
+   shape. notty.unix will need the real thing. *)
+let cooked_termios () =
+  { c_ignbrk = false; c_brkint = true; c_ignpar = false; c_parmrk = false;
+    c_inpck = false; c_istrip = false; c_inlcr = false; c_igncr = false;
+    c_icrnl = true; c_ixon = true; c_ixoff = false; c_opost = true;
+    c_obaud = 38400; c_ibaud = 38400; c_csize = 8; c_cstopb = 1;
+    c_cread = true; c_parenb = false; c_parodd = false; c_hupcl = true;
+    c_clocal = false; c_isig = true; c_icanon = true; c_noflsh = false;
+    c_echo = true; c_echoe = true; c_echok = true; c_echonl = false;
+    c_vintr = '\003'; c_vquit = '\028'; c_verase = '\127'; c_vkill = '\021';
+    c_veof = '\004'; c_veol = '\000'; c_vmin = 1; c_vtime = 0;
+    c_vstart = '\017'; c_vstop = '\019' }
+
+let term_sessions : (int * int * terminal_io) list ref = ref []
+
+let tcgetattr fd =
+  if u_isatty fd = 0 then fail 25 "tcgetattr" "";
+  match List.find_opt (fun (f, _, _) -> f = fd) !term_sessions with
+  | Some (_, _, t) -> { t with c_vmin = t.c_vmin }
+  | None -> cooked_termios ()
+
+let tcsetattr fd _when t =
+  if u_isatty fd = 0 then fail 25 "tcsetattr" "";
+  let existing = List.find_opt (fun (f, _, _) -> f = fd) !term_sessions in
+  if not t.c_icanon then begin
+    match existing with
+    | Some (f, s, _) when s <> 0 ->
+        term_sessions :=
+          (f, s, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+    | _ ->
+        let r = u_raw_enter fd in
+        if r.(1) <> 0 then fail 25 "tcsetattr" "";
+        term_sessions :=
+          (fd, r.(0), t)
+          :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+  end else begin
+    (match existing with
+     | Some (_, s, _) when s <> 0 -> ignore (u_raw_leave s)
+     | _ -> ());
+    term_sessions :=
+      (fd, 0, t) :: List.filter (fun (x, _, _) -> x <> fd) !term_sessions
+  end
+
+let tcdrain fd = if u_isatty fd = 0 then fail 25 "tcdrain" ""
+let tcflush _ _ = no_exit "tcflush"
+let tcflow _ _ = no_exit "tcflow"
+let tcsendbreak _ _ = no_exit "tcsendbreak"

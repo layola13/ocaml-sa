@@ -8,7 +8,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 
 ## 用法
 
-    ./_build/default/bin/main.exe --version   # ocaml-sa 0.1.1
+    ./_build/default/bin/main.exe --version   # ocaml-sa 0.1.2
     dune build
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
@@ -73,6 +73,8 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 | word_count.ml | Hashtbl 数词频，add 叠层和 remove | `./compile.sh examples/word_count.ml -o /tmp/words` |
 | marshal.ml | 带环图 Marshal 往返，读回仍是同一批块 | `./compile.sh examples/marshal.ml -o /tmp/marshal` |
 | weak_cache.ml | Weak 缓存，冲刷临时键后只剩保活条目 | `./compile.sh examples/weak_cache.ml -o /tmp/weak` |
+| unix_sqlite.ml | 长命 sqlite3 子进程，两条 cloexec 管道加哨兵行 | `./compile.sh examples/unix_sqlite.ml -o /tmp/unix_sqlite` |
+| unix_server.ml | TCP server 加 client 同程序，accept 前 peek 请求 | `./compile.sh examples/unix_server.ml -o /tmp/unix_server` |
 | text_buffer.ml | Buffer 拼乘法表，倍增扩容 | `./compile.sh examples/text_buffer.ml -o /tmp/buffer` |
 | file_io.ml | 真 channel 写读、seek、二进制、Digest，自己清理 | `./compile.sh examples/file_io.ml -o /tmp/file_io` |
 | sys_info.ml | argv、环境变量、Sys.command，带几个参数跑试试 | `./compile.sh examples/sys_info.ml -o /tmp/sys && /tmp/sys a b` |
@@ -119,9 +121,14 @@ Marshal 的流和原版 4.14.1 双向逐字节互通，环和物理共享都对�
 跑在后端 fd 出口上；Digest 的 MD5 映射 sa_std。sweep 枚举官方 .mli
 逐个值对拍，覆盖和通过率都印在读数里，见 docs/RESULT.md。
 
-还没支持的也如实说。对象和类、环值、Scanf、Printexc、Unix、
-Threads 都还没进（几条线在并行写，合并顺序按真目标 ococ 排：
-Unix 和死代码消除优先）；acosh 一家没有后端出口；
-Sys 的信号 handler 也没有，常量是真的。
+Unix 进来了（0.1.2）：文件和描述符、spawn 进程面、套接字、
+select、本地时间都和原版差分对拍，sqlite3 长命子进程是真形状；
+但 fork、exec 原地、信号 handler、termios 全状态还没有后端
+出口，调用时响亮拒绝或如实记录，清单和偏差见 docs/UNIX-RESULT.md，
+给 bear 的出口单在 docs/UNIX-BEAR.md。还没支持的也如实说：
+对象和类、环值、Scanf、Printexc、Threads 都还没进（几条线在
+并行写，合并顺序死代码消除、Scanf）；acosh 一家没有后端出口；
+Sys 的信号 handler 也没有，Signal_ignore 只记录处置，
+SIGPIPE 还会带走进程，这是当前最要紧的后端缺口。
 子集外的一切响亮报错并指出位置，不静默兜底；和原版的已知偏差
 用测试锁着，不冒充一致。

@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
-            libstdlib-ocaml-dev ocaml-dune binutils python3 git
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3
           ocamlc -version
           dune --version
 

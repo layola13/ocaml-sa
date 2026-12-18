@@ -1076,3 +1076,35 @@ GADT、PPX、Bigarray、Dynlink，第三方只有 notty）：Unix 全表面、
 死代码消除、Scanf 并行写，Threads 先和 bear 对线程原语接口，
 对象和环值降级。纯模块子集试编（json/qr/x25519 加 lion 测试）
 时机已在中继和 muse 对。
+
+
+## Unix（0.1.2）
+
+Unix 线基于 8bcb4b9 写成，合并到 Marshal 基线 82e1f23 发
+0.1.2。bin/main.ml 三方合并三处冲突，都是两边各加一段列表
+（单元表、原语表、运行时 external），全保留只修终结符。
+覆盖面和偏差见 docs/UNIX-RESULT.md，给 bear 的出口单见
+docs/UNIX-BEAR.md：SIGPIPE 启动忽略第一，fork/exec/waitpid/kill
+第二，spawn stdio/环境/查界第三，原始套接字加 errno 第四。
+bear 的 SIGPIPE 单元合并时还没提交推送（中继 62565），fork、
+信号 handler、termios 出口都没落地，所以这节全是响亮拒绝或
+如实记录，没有假装。接线补了 Unix 线没做的部分：run_unix
+二十例进全量门禁，语料 87_unix，负例 n5/n20/n22 换成仍拒绝
+的形状（catch_break、第一类模块内联签名、Unix.map_file），
+examples 的 stock 参照带 unix.cma，unix_server 的临时端口和
+本地时间归一化后逐字节比，CI 装 sqlite3。合并撞出一个真 bug：
+compile.sh --project 无条件 -I +unix，Debian 扁平布局下
+ocamldep 直接拒绝，六个 project 例全挂；改成目录存在才加，
+第一轮门禁 167 过 7 挂（另加一例编辑竞态）就是它。
+
+读数：全量门禁 174 passed、0 failed，21 分 11 秒，证据
+test/last-run.txt。内含 unix 19 过 1 known-fail（双向管道）、
+io 107 过 1 known-fail、sweep 1283/1283、Printf 矩阵逐字节
+一致、Marshal 双向 576,792 字节一致、GC 根门禁 193 个运行时
+函数、fn-size 151,467 个函数最大 1589 行。84_marshal 本轮在
+10 秒门禁限内过，输出逐字节一致。快照故意重生成 61,527 到
+63,678 行，函数集只加 44 个 Unix 运行时函数、零消失，其余
+是编号漂移。性能归因按用户令拆分发 bear（中继 62666，
+证据 62677-62679）：数组 apply 是前端份约 94%，apply 本体
+235ns、整数基线 13 倍、分配快速路径是后端份，bear 已接
+1/2/3 审核修复，窥孔单元排在 sa_thr 之后。

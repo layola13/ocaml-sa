@@ -81,45 +81,10 @@ ok   80_printf (429 bytes, exit 0)
 ok   81_format (847 bytes, exit 0)
 ok   82_float_parse (1528 bytes, exit 0)
 ok   83_gc (143 bytes, exit 0)
-FAIL 84_marshal (exit ref=0 got=124)
-  1,35d0
-  < int63 8495a6be000000010000000000000000000000007f
-  < int64 8495a6be000000020000000000000000000000000040
-  < intm129 8495a6be0000000300000000000000000000000001ff7f
-  < int2_30 8495a6be00000009000000000000000000000000030000000040000000
-  < maxint 8495a6be00000009000000000000000000000000033fffffffffffffff
-  < pair 8495a6be00000003000000010000000300000003a04142
-  < str 8495a6be00000003000000010000000200000002226869
-  < float 8495a6be000000090000000100000003000000020c000000000000f83f
-  < floatarr 8495a6be000000120000000100000005000000030e02000000000000f83f0000000000000440
-  < i32 8495a6be00000008000000010000000300000003195f69000000002a
-  < i64 8495a6be0000000c000000010000000400000003195f6a00ffffffffffffffff
-  < native 8495a6be0000000d000000010000000300000003195f6e0002000000012a05f200
-  < atom 8495a6be0000000100000000000000000000000080
-  < some 8495a6be000000020000000100000002000000029045
-  < header 20 data 5 total 25
-  < ofs 42
-  < to_buffer 27 3
-  < to_bytes true
-  < cycle 1 2 true
-  < sharing true no_sharing false
-  < closure 42 140
-  < recursive closure 3628800
-  < exn Failure x
-  < closure-no-flag Invalid_argument "output_value: functional value"
-  < weak Invalid_argument "output_value: abstract value (Abstract)"
-  < compat32 Failure "output_value: integer cannot be read back on 32-bit platform"
-  < compat32-ok ok
-  < bad-magic Failure "Marshal.data_size: bad object"
-  < short Invalid_argument "Marshal.from_bytes"
-  < buffer-overflow Failure "Marshal.to_buffer: buffer overflow"
-  < buffer-bounds Invalid_argument "Marshal.to_buffer: substring out of bounds"
-  < ill-formed Failure "input_value: ill-formed message"
-  < unknown-custom Failure "input_value: unknown custom block identifier"
-  < deep 200000 1458528
-  < wide 100000 0 99999
+ok   84_marshal (1625 bytes, exit 0)
 ok   85_weak (733 bytes, exit 0)
 ok   86_finalise (274 bytes, exit 0)
+ok   87_unix (128 bytes, exit 0)
 ok   n11_unsafe refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n11_unsafe.ml:1:9: ocaml-sa: unsupported: Stdlib.Gc.get (one non-moving heap has no minor heap, buckets or control record to report honestly; Gc.stat and the OCAML_SA_GC_* variables are the real surface) 
 ok   n12_global_in_func refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n12_global_in_func.ml", line 2, characters 11-35: Error: Modules do not match: sig val y : int end is not included in        sig val x : int end 
 ok   n13_hash_collision refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n13_hash_collision.ml", line 5, characters 34-43: Error: Variant tags `Ntntoxtb and `Yakksjos have the same hash value.        Change one of them. 
@@ -129,15 +94,15 @@ ok   n17_float_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/n
 ok   n18_int64_of_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n18_int64_of_string.ml:1:41: ocaml-sa: unsupported: Stdlib.Int64.of_string (the standard library comes after basic syntax; sized-int primitives in this slice are arithmetic, shifts, conversions and compare) 
 ok   n19_recmodule refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n19_recmodule.ml:1:33: ocaml-sa: unsupported: external primitive caml_f (no row in the primitive table; backend or sa_std gaps go to bear, not into a silent stub) 
 ok   n1_cyclic refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n1_cyclic.ml:1:1: ocaml-sa: unsupported: recursive value xs (cyclic values need backpatching; recursive functions and lazy bindings work) 
-ok   n20_first_class refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n20_first_class.ml:1:12: ocaml-sa: unsupported: module alias to Unix (its module is not part of this compilation) 
+ok   n20_first_class refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n20_first_class.ml", line 1, characters 23-59: Error: invalid package type: only module type identifier and 'with type' constraints are supported 
 ok   n21_let_module refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n21_let_module.ml:1:1: ocaml-sa: unsupported: classes 
-ok   n22_external_lib refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n22_external_lib.ml:1:21: ocaml-sa: unsupported: qualified name Unix.getpid (its module is not part of this compilation; external libraries are not linked yet) 
+ok   n22_external_lib refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n22_external_lib.ml:1:17: ocaml-sa: unsupported: Unix.map_file (the Unix unit is in this compilation, but this value is not: the ocaml-sci backend has no exit for it yet. Datagrams, interval timers, signal masks, memory mapping and uid changes are the families still missing, and each one is named in docs/UNIX-BEAR.md) 
 ok   n23_sig_label_order refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n23_sig_label_order.ml", line 1, characters 51-81: Error: Signature mismatch:        Modules do not match: 
 ok   n24_sys refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n24_sys.ml:1:10: ocaml-sa: unsupported: Stdlib.Gc.eventlog_pause (one non-moving heap has no minor heap, buckets or control record to report honestly; Gc.stat and the OCAML_SA_GC_* variables are the real surface) 
 ok   n25_missing_label refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n25_missing_label.ml", line 2, characters 19-30: Warning 5 [ignored-partial-application]: this function application is partial, maybe some arguments are missing. 
 ok   n26_lazy refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n26_lazy.ml", line 3, characters 8-27: Error: Unbound value Lazy.from_exception 
 ok   n3_stdlib_string refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n3_stdlib_string.ml:1:10: ocaml-sa: unsupported: Stdlib.Scanf.scanf (not vendored and no row in the primitive table; later standard-library sections bring it in) 
-ok   n5_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_map.ml:1:10: ocaml-sa: unsupported: Stdlib.Sys.set_signal (the backend has no signal handler exit yet; the gap is with bear, and the constants themselves work) 
+ok   n5_map refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n5_map.ml:1:10: ocaml-sa: unsupported: Stdlib.Sys.catch_break (the backend has no signal handler exit yet; the gap is with bear, and the constants themselves work) 
 ok   n6_type_error refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n6_type_error.ml", line 1, characters 24-28: Error: This expression has type bool but an expression was expected of type          int 
 ok   n7_unbound refused: File "/home/hatch/workspace/projects/ocaml-sa/test/neg/n7_unbound.ml", line 1, characters 19-30: Error: Unbound value nosuch_name 
 ok   n8_string_closure refused: /home/hatch/workspace/projects/ocaml-sa/test/neg/n8_string_closure.ml:1:24: ocaml-sa: unsupported: Stdlib.Printexc.to_string (not vendored and no row in the primitive table; later standard-library sections bring it in) 
@@ -191,6 +156,8 @@ ok   example_refs_and_loops (128 bytes, matches stock)
 ok   example_strings (230 bytes, matches stock)
 ok   example_sys_info (265 bytes, matches stock)
 ok   example_text_buffer (201 bytes, matches stock)
+ok   example_unix_server (200 bytes, matches stock)
+ok   example_unix_sqlite (62 bytes, matches stock)
 ok   example_variants (125 bytes, matches stock)
 ok   example_weak_cache (178 bytes, matches stock)
 ok   example_word_count (209 bytes, matches stock)
@@ -214,14 +181,10 @@ ok   sweep: 1283/1283 lines match stock 4.14.1 (1281 cases); coverage 1281/1295 
   uncovered: Obj.Closure.info -- the bytecode reference says arity 0, start_env 2 for a two-argument closure; stock native and ocaml-sa both say 2 and 3, so a case could only pass by pretending to be bytecode
   uncovered: Sys.Immediate64.Make.repr -- a GADT repr from a functor over two signature arguments; nothing to sample until that shape compiles
 ok   io: 107 passed; 1 known-fail; 0 failed
-ok   gc root gate: 159 runtime functions, frame discipline holds
+ok   gc root gate: 193 runtime functions, frame discipline holds
 ok   marshal interop: 576792 bytes identical to stock 4.14.1, all four reads agree (29 checks, sharing and cycles physical), closure round-trips at home and stock refuses it by name
-ok   gc stress: churn 1328 collections; closures 5 collections; cycles 27 collections; exceptions 51 collections; finalisers 45 collections; growth 11 collections; lazy_gc 789 collections; recursion 60 collections; tables 104 collections; weak_cache 74 collections; gc-off churn identical, no collections; bad env refused by name; capped growth dies with readings, not 235; 15 old corpus cases collecting on every allocation; unclosed channels finalised (4 fds after 60 opens)
-ok   fn-size: 137872 functions in 161 files, largest ocaml_init_Format_27 at 1589 lines (test/_work/81_format.sa), limit 2000
+ok   gc stress: churn 1330 collections; closures 5 collections; cycles 27 collections; exceptions 51 collections; finalisers 45 collections; growth 11 collections; lazy_gc 790 collections; recursion 60 collections; tables 105 collections; weak_cache 74 collections; gc-off churn identical, no collections; bad env refused by name; capped growth dies with readings, not 235; 15 old corpus cases collecting on every allocation; unclosed channels finalised (4 fds after 60 opens)
+ok   unix: 19 passed; 1 known-fail; 0 failed
+ok   fn-size: 151467 functions in 164 files, largest ocaml_init_Format_27 at 1589 lines (test/_work/81_format.sa), limit 2000
 
-169 passed; 1 failed; failed: 84_marshal
-
-Note: 84_marshal timed out at the gate's 10s limit under CPU
-throttling on this machine; rerun alone it exits 0 and its output
-is byte-identical to stock. 169 passed in the gate plus that
-rerun is the full 170.
+174 passed; 0 failed

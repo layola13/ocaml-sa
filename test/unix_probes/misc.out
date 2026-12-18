@@ -1,0 +1,92 @@
+== env set/get/remove and child visibility
+set_var(KOMODO_UNIX_X) ret=0 errno=0 
+get: len=11 [from-parent]
+child-sees=[] inherited=[from-shell]
+set_var(BAD=NAME) ret=1 errno=0 
+set_var(empty name) ret=1 errno=0 
+remove_var(KOMODO_UNIX_X) ret=0 errno=0 
+get after remove: NULL
+== /proc/self/environ and status are readable raw?
+open(/proc/self/environ, read) ret=0 errno=0 fd=3
+read bytes=4000
+open(/proc/self/status, read) ret=0 errno=0 fd=3
+read bytes=1495
+Name:	prog
+Umask:	0007
+State:	R (running)
+Tgid:	9921
+Ngid:	0
+Pid:	9921
+PPid:	9920
+TracerPid:	0
+Uid:	65534	65534	65534	65534
+Gid:	65534	65534	65534	65534
+FDSize:	64
+Groups:	 
+NStgid:	9921
+NSpid:	9921
+NSpgid:	9920
+NSsid:	0
+Kthread:	0
+VmPeak:	  265156 kB
+VmSize:	  265156 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	      88 kB
+VmRSS:	      88 kB
+RssAnon:	      48 kB
+RssFile:	       0 kB
+RssShmem:	      40 kB
+VmData:	  264944 kB
+VmStk:	     136 kB
+VmExe:	      36 kB
+VmLib:	       8 kB
+VmPTE:	      32 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xff
+open(/proc/self/stat, read) ret=0 errno=0 fd=3
+stat: 9921 (prog) R 9920 9920 0 0 -1 4194304 34 69 0 0 0 0 0 0 20 0 1 0 266265 271519744 0 18446744073709551615 4198400 4232869 140734235426272 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 4241011 4241491 1000574976 140734235431107 140734235431135 140734235431135 140734235439068 0
+
+== hostname: sa_std_net_hostname segfaults (utsname is 390 bytes, frame is 256); /proc instead
+open(/proc/sys/kernel/hostname, read) ret=0 errno=0 fd=3
+hostname=[htch-runtime
+]
+== epoll for select: socketpair readable/writable, regular file, timeout
+unix_pair ret=0 errno=0 rfd=3 wfd=4
+epoll_create(0) ret=0 errno=0 handle=2000001
+ctl ADD rfd+1000000 EPOLLIN data=111=0 errno=0 
+wait 150ms empty pipe ret=0 count=0 elapsed ms=163
+wait after write ret=0 count=1
+event bytes: 01000000000000006f0000000000000000000000000000000000000000000000
+ctl ADD wfd EPOLLOUT=0 errno=0 
+open(f1 read) ret=0 errno=0 ffd=6
+ctl ADD regular file (kernel EPERM)=6 errno=0 
+wait 0 ret=0 count=2
+event bytes: 01000000000000006f000000000000000400000000000000de000000000000000000000000000000000000000000000000000000000000000000000000000000
+wait after writer close (EPOLLHUP=16?) ret=0 count=1
+event bytes: 11000000000000006f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ctl ADD bad fd 99=2 errno=0 
+open(adir read) ret=0 errno=0 dfd=4
+ctl ADD directory=6 errno=0 
+open(/dev/null read) ret=0 errno=0 nfd=7
+ctl ADD /dev/null=6 errno=0 
+ctl ADD stdin as 1000000=0 errno=0 
+epoll_close=0
+epoll_create(CLOEXEC=524288)=0 handle=2000002
+== SIGPIPE: write to pipe with no reader (separate program would die; last thing here)
+(not attempted in this probe; see sigpipe.sa)
+exit=0
+total 72
+drwxr-xr-x 3 nobody nogroup   200 Dec 18 01:22 .
+drwxrwxrwt 8 root   root     4560 Dec 18 01:22 ..
+drwxrwx--- 2 nobody nogroup    60 Dec 18 01:22 adir
+lrwxrwxrwx 1 nobody nogroup     6 Dec 18 01:22 broken -> nosuch
+lrwxrwxrwx 1 nobody nogroup     4 Dec 18 01:22 dlnk -> adir
+-rw-r----- 1 nobody nogroup     5 Dec 18 01:22 f1
+prw-r----- 1 nobody nogroup     0 Dec 18 01:22 fifo1
+lrwxrwxrwx 1 nobody nogroup     2 Dec 18 01:22 lnk -> f1
+lrwxrwxrwx 1 nobody nogroup   600 Dec 18 01:22 longlnk -> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+-rwxr-xr-x 1 nobody nogroup 63568 Dec 18 01:22 prog

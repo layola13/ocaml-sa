@@ -1,1 +1,1 @@
-let () = Sys.set_signal Sys.sigint Sys.Signal_ignore
+let () = Sys.catch_break true

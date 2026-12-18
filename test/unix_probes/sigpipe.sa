@@ -1,0 +1,234 @@
+// probe sigpipe
+@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64
+@extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64
+@extern sa_fd_close(fd: i32) -> i64
+@extern sa_last_errno() -> i64
+@extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u32, create_mode: u32, custom_flags: u32, &out_handle: ptr) -> i64
+@extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, &out_pos: ptr) -> i64
+@extern sa_std_fs_metadata(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_read_link(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_canonicalize(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_fs_len(&path: ptr, path_len: u64, &out_len: ptr) -> i64
+@extern sa_fs_set_permissions(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_hard_link(&from_path: ptr, from_len: u64, &to_path: ptr, to_len: u64) -> i64
+@extern sa_fs_symlink(&target_path: ptr, target_len: u64, &link_path: ptr, link_len: u64) -> i64
+@extern sa_fs_mkfifo(&path: ptr, path_len: u64, mode: u32) -> i64
+@extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
+@extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
+@extern sa_fs_set_times_ms(&path: ptr, path_len: u64, accessed_ms: i64, modified_ms: i64) -> i64
+@extern sa_fs_file_truncate(file: u64, new_size: u64) -> i64
+@extern sa_fs_file_sync(file: u64) -> i64
+@extern sa_std_fs_remove(&path: ptr, path_len: u64) -> i64
+@extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
+@extern sa_std_fd_is_terminal(handle: u64, &out_flag: ptr) -> i64
+@extern sa_std_process_spawn(&argv: ptr, argv_len: u64, &out_handle: ptr) -> i64
+@extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
+@extern sa_std_process_wait_raw(handle: u64, &out_raw: ptr) -> i64
+@extern sa_std_process_try_wait_raw(handle: u64, &out_ready: ptr, &out_raw: ptr) -> i64
+@extern sa_std_process_child_id(handle: u64, &out_pid: ptr) -> i64
+@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i64
+@extern sa_std_process_kill(handle: u64) -> i64
+@extern sa_std_process_id() -> i64
+@extern sa_std_process_parent_id() -> i64
+@extern sa_std_process_user_id() -> i64
+@extern sa_std_process_group_id() -> i64
+@extern sa_time_sleep_ms(ms: u64) -> i64
+@extern sa_time_sleep_ns(ns: u64) -> i64
+@extern sa_time_unix_ns() -> i64
+@extern sa_std_net_unix_pair(&out_left: ptr, &out_right: ptr) -> i64
+@extern sa_std_net_tcp_stream_set_nonblocking(stream: u64, enabled: i32) -> i64
+@extern sa_net_tcp_stream_shutdown(stream: u64, how: u32) -> i64
+
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const C_NL = utf8:"\n"
+@const C_MINUS = utf8:"-"
+@const C_HEXD = utf8:"0123456789abcdef"
+@const C_NULL = utf8:"NULL"
+@const C_LEN = utf8:"len="
+@const C_LB = utf8:" ["
+@const C_RB = utf8:"]"
+
+@p_i64(n: i64) -> void:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    call @sa_print_bytes(&C_MINUS, 1)
+    m = sub 0, n
+    call @p_i64(m)
+    return
+L_POS:
+    big = sge n, 10
+    br big -> L_REC, L_DIG
+L_REC:
+    q = sdiv n, 10
+    call @p_i64(q)
+    jmp L_DIG
+L_DIG:
+    r = srem n, 10
+    c = add r, 48
+    buf = stack_alloc 8
+    store buf+0, c as u8
+    call @sa_print_bytes(&buf, 1)
+    !buf
+    return
+
+@p_nl() -> void:
+L_ENTRY:
+    call @sa_print_bytes(&C_NL, 1)
+    return
+
+@p_hex(p: i64, n: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    v = load a+0 as u8
+    hi = lshr v, 4
+    lo = and v, 15
+    buf = stack_alloc 8
+    h1 = add &C_HEXD, hi
+    c1 = load h1+0 as u8
+    store buf+0, c1 as u8
+    h2 = add &C_HEXD, lo
+    c2 = load h2+0 as u8
+    store buf+1, c2 as u8
+    call @sa_print_bytes(&buf, 2)
+    !buf
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+// descriptor buffer: [b]=len, bytes at b+16 (env/fs/proc families)
+@p_buf(b: i64) -> void:
+L_ENTRY:
+    z = eq b, 0
+    br z -> L_N, L_Y
+L_N:
+    call @sa_print_bytes(&C_NULL, 4)
+    return
+L_Y:
+    call @sa_print_bytes(&C_LEN, 4)
+    n = load b+0 as i64
+    call @p_i64(n)
+    call @sa_print_bytes(&C_LB, 2)
+    d = add b, 16
+    small = slt n, 400
+    br small -> L_P, L_SKIP
+L_P:
+    call @sa_print_bytes(&d, n)
+L_SKIP:
+    call @sa_print_bytes(&C_RB, 1)
+    return
+
+@strlen(p: i64) -> i64:
+L_ENTRY:
+    i = 0
+L_L:
+    a = add p, i
+    v = load a+0 as u8
+    z = eq v, 0
+    br z -> L_E, L_B
+L_B:
+    i = add i, 1
+    jmp L_L
+L_E:
+    return i
+
+@fill(p: i64, n: i64, v: i64) -> void:
+L_ENTRY:
+    i = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    a = add p, i
+    store a+0, v as u8
+    i = add i, 1
+    jmp L_L
+L_E:
+    return
+
+@burn(n: i64) -> i64:
+L_ENTRY:
+    i = 0
+    s = 0
+L_L:
+    more = slt i, n
+    br more -> L_B, L_E
+L_B:
+    s = add s, i
+    s = xor s, 2654435769
+    i = add i, 1
+    jmp L_L
+L_E:
+    return s
+
+@const S1 = utf8:"unix_pair "
+@const S2 = utf8:"ret="
+@const S3 = utf8:" "
+@const S4 = utf8:"errno="
+@const S5 = utf8:" "
+@const S6 = utf8:"rfd="
+@const S7 = utf8:" "
+@const S8 = utf8:"wfd="
+@const S9 = utf8:"boom"
+@const S10 = utf8:"writing to a pipe with no readers now"
+@const S11 = utf8:"write ret="
+@const S12 = utf8:" "
+@const S13 = utf8:"errno="
+@const S14 = utf8:" "
+@const S15 = utf8:"survived"
+
+@main() -> i32:
+L_ENTRY:
+    slots = stack_alloc 256
+    buf = stack_alloc 8192
+    av = stack_alloc 512
+    o1 = add slots, 0
+    o2 = add slots, 8
+    o3 = add slots, 16
+    o4 = add slots, 24
+    o5 = add slots, 32
+    o6 = add slots, 40
+    o7 = add slots, 48
+    o8 = add slots, 56
+    call @sa_print_bytes(&S1, 10)
+    r = call @sa_std_net_unix_pair(&o1, &o2)
+    call @sa_print_bytes(&S2, 4)
+    call @p_i64(r)
+    call @sa_print_bytes(&S3, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S4, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S5, 1)
+    b1 = load o1+0 as i64
+    rfd = load b1+0 as i64
+    b2 = load o2+0 as i64
+    wfd = load b2+0 as i64
+    call @sa_print_bytes(&S6, 4)
+    call @p_i64(rfd)
+    call @sa_print_bytes(&S7, 1)
+    call @sa_print_bytes(&S8, 4)
+    call @p_i64(wfd)
+    call @p_nl()
+    r = call @sa_fd_close(rfd)
+    call @sa_print_bytes(&S10, 37)
+    call @p_nl()
+    r = call @sa_fd_write(wfd, &S9, 4)
+    call @sa_print_bytes(&S11, 10)
+    call @p_i64(r)
+    call @sa_print_bytes(&S12, 1)
+    en = call @sa_last_errno()
+    call @sa_print_bytes(&S13, 6)
+    call @p_i64(en)
+    call @sa_print_bytes(&S14, 1)
+    call @p_nl()
+    call @sa_print_bytes(&S15, 8)
+    call @p_nl()
+    return 0
