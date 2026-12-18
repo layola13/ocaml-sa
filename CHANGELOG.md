@@ -4,6 +4,44 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.23 — 整份 .sa 不落盘了，索引直交拆分器
+
+- separate 项目构建里拆分器是 .sa 的唯一读者，那份 150MB 却要写、
+  读回、被 DCE 哈希填索引头、被拆分器再哈希验索引，最后才轮到
+  缓存真正需要的 chunk 哈希。现在前端把 DCE 索引和 SA 直流给
+  拆分器（--split-stream，长度头加索引在前），整份 .sa 不写，
+  两遍整程序哈希一起删；构建身份是 link 顺序的 chunk digest，
+  注释改动流出同样的 chunk 就跳后端和 ld。热截止是前端键加
+  拆分器 stamp（后端、预算、constprop），在前端运行前判。
+  OCAML_SA_KEEP_SA=1 保留旧形状，整份 .sa 和索引在二进制旁，
+  给二分和给 bear 交文件用；单文件和非 separate 路径不变。
+- 前端链接哈希瘦身：unit fragment 把四段 digest 带出单元缓存
+  （生成它的 worker 里算的），DCE 不再重哈希没动过的文本；
+  cmi 阶段把已算的源码和 .cmi digest 交给前端键，不再在
+  Python 里重哈希 15MB；driver 的文件 digest 和被查表 digest
+  按运行记忆化；拆分器索引解析改 bytes 直读加字段级 decode，
+  split 从约 2s 到约 1.3s。chunk stamp 带上 SA_NO_CONSTPROP：
+  bear 修完 srem、compile.sh 删掉变量那天 stamp 必须 miss，
+  不能让关 constprop 的对象悄悄活过 workaround；代价是升级时
+  finish 加 as 重跑一遍，.s 由 bear 批量缓存供。
+- 给 bear 的接口没动要害：索引还是 item 形状带版本，chunking
+  还是拆分器的策略，chunk 缓存键还是它自己的文本；变的只是
+  索引和字节怎么到达。直出 .o U2 和 as 约 85s 工作量是他的。
+- 读数（ococ 0.1.24 ff080bf，四 job，load 这轮约 1.6-3.6，CPU
+  为准，只编译加 --version/--help）：冷编 151.2s 墙钟 / 189.3s
+  CPU（load 更高，后端段求和随邻居膨胀，前端和 split 是降的）；
+  热 1.46/0.41（旧 1.9/1.0）；main 真改 19.4/7.19（旧
+  16.1/8.0，前端 TOTAL 4.66 降到 3.76s CPU）；json 变长
+  16.6/7.36（旧 16.9/8.4）。索引解析瘦身后再测增量（load 约
+  3.4）：热 1.35/0.38，main 14.0/7.81，json 6.62/6.87。
+  json 编辑后的 326 个 chunk 与 v0.1.22 归一证据路径后逐字节
+  相同。剩余增量大头是 DCE 本身约 3.1-3.3s CPU（摘要读取加
+  emit 150MB 进管道）。细节在 docs/COMPILE-PERF.md。
+- 门禁：全量 215 过 0 败（19m15s），compile-perf 扩到 39 例
+  （无整份 .sa、流式 chunk 与 kept .sa 切的逐字节相同、注释改
+  跳 ld、热跳前端加拆分器），seplink 26、unit-cache 12、
+  dce-cache 18 同绿，sweep 1344/1344。
+
 ## 0.1.22 — 增量 DCE：摘要缓存和拆分索引
 
 - 单元缓存落地后，增量构建基本就是 DCE，剖面说它大头不在可达性，

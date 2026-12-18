@@ -7,10 +7,12 @@ asserted is that the fast paths produce the slow paths' answers:
 the .cmi files are byte-identical to a serial full ocamlc run, a
 comment-only edit recompiles one unit and nothing downstream, an
 interface change does reach downstream, a warm rebuild is served
-from cache and still runs, an edit after a cache hit does not
-rewrite the cached .sa through the hard link, and the local-label
-guard in the splitter still refuses a missing label while ignoring
-one spelled inside string data.
+from cache and still runs, a separate project build writes no
+whole .sa and its streamed chunks are byte-identical to the ones
+cut from a kept .sa, an edit after a cache hit does not rewrite
+the cached .sa through the hard link, and the local-label guard
+in the splitter still refuses a missing label while ignoring one
+spelled inside string data.
 """
 import importlib.util
 import os
@@ -61,12 +63,20 @@ def main():
     out = os.path.join(WORK, "prog")
     env = {"OCAML_SA_TIMING": "1", "OCAML_SA_SEPARATE_STATS": "1"}
 
+    def chunks():
+        d = out + ".units"
+        return {f: open(os.path.join(d, f), "rb").read()
+                for f in sorted(os.listdir(d)) if f.endswith(".sa")}
+
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
     check("cold build", r.returncode == 0, r.stderr[-300:] if r.returncode else "")
     r2 = run([out])
     check("cold output", r2.stdout == "42 43,44\n", repr(r2.stdout))
-    sa_cold = open(out + ".sa", "rb").read()
+    # The splitter was the .sa's only reader, so no whole .sa was
+    # written; the chunks are the artifact now.
+    check("cold writes no whole .sa", not os.path.exists(out + ".sa"))
+    chunks_cold = chunks()
 
     # The .cmi bytes against the old serial full compile.
     ref = os.path.join(WORK, "ref")
@@ -92,24 +102,41 @@ def main():
     check("warm build", r.returncode == 0)
     check("warm cmi all cached", "0 compiled" in r.stderr, r.stderr[:200])
     check("warm frontend hit", "cache hit" in r.stderr)
-    check("warm backend cutoff", "digest unchanged" in r.stderr)
+    check("warm skips frontend and splitter",
+          "frontend and splitter skipped" in r.stderr, r.stderr[-200:])
     check("warm output", run([out]).stdout == "42 43,44\n")
 
     # A comment in Base: its .cmi cannot move, so Mid and Main must
-    # not recompile, and the .sa must come out identical, which is
-    # what lets the backend cut off too.
+    # not recompile, and the chunks must come out identical, which
+    # is what lets the backend and ld cut off too.
     with open(os.path.join(proj, "base.ml"), "a") as f:
         f.write("\n(* a comment *)\n")
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
     check("comment build", r.returncode == 0)
     check("comment recompiles one cmi", "1 compiled" in r.stderr, r.stderr[:200])
-    check("comment sa identical", open(out + ".sa", "rb").read() == sa_cold)
-    check("comment backend cutoff", "digest unchanged" in r.stderr)
+    check("comment chunks identical", chunks() == chunks_cold)
+    check("comment backend and ld cutoff",
+          "chunks unchanged" in r.stderr and "ld skipped" in r.stderr,
+          r.stderr[-300:])
 
-    # A real change after cache hits. This is also the hard-link
-    # test: if the frontend truncated the linked cache entry, the
-    # restore below would serve the edited program.
+    # The kept-.sa path cuts the same chunks the stream did, and a
+    # streamed build after it does not leave the stale .sa behind.
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out],
+            dict(env, OCAML_SA_KEEP_SA="1"))
+    check("keep-sa build", r.returncode == 0 and os.path.exists(out + ".sa"),
+          r.stderr[-300:] if r.returncode else "")
+    check("keep-sa chunks == streamed chunks", chunks() == chunks_cold)
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out], env)
+    check("streamed build removes stale .sa",
+          r.returncode == 0 and not os.path.exists(out + ".sa")
+          and run([out]).stdout == "42 43,44\n")
+
+    # A real change after cache hits, then back. The restore has
+    # to serve the restored program, not whichever cache layer
+    # remembered the edited one.
     write(os.path.join(proj, "base.ml"),
           "let x = 1\nlet f n = n + x\n")
     r = run([os.path.join(HERE, "compile.sh"), "--separate",

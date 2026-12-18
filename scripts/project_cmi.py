@@ -107,6 +107,7 @@ def main():
                     default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
     ap.add_argument("--mls-out")
     ap.add_argument("--deps-out")
+    ap.add_argument("--digests-out")
     ap.add_argument("--stats", action="store_true",
                     default=bool(os.environ.get("OCAML_SA_TIMING")))
     ap.add_argument("--no-cache", action="store_true",
@@ -334,6 +335,18 @@ def main():
             sys.stderr.write(msg)
         sys.exit(1)
     json.dump(new_cache, open(cache_path, "w"), indent=0, sort_keys=True)
+    if a.digests_out:
+        # Every digest this phase already computed, for the frontend
+        # cache key downstream. It used to re-hash all 262 sources
+        # and .cmi files to build that key -- a second pass over
+        # 15MB in Python, on every build including the hot one,
+        # for answers this script was holding. Keys are basenames
+        # for sources and the sorted-file spelling for .cmi
+        # producers; the consumer falls back to hashing anything
+        # missing rather than trusting a gap.
+        json.dump({"src": src_digest, "cmi": digests, "stamp": stamp,
+                   "lib": lib_digest.hexdigest()},
+                  open(a.digests_out, "w"), sort_keys=True)
 
     mls = [os.path.join(directory, f[2:] if f.startswith("./") else f)
            for f in sorted_files if f.endswith(".ml")]

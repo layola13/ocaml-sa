@@ -246,3 +246,81 @@ gives bear the join counters on real chunks: 92,235 joins,
 62,833 fast, 1,495,798 merge rows, 27,883 changed, join itself
 0.4s of a 25.0s verify-body. Evidence is in
 komodo-evidence/ococ-compile-0.1.21/.
+
+## No whole .sa when the splitter is its only reader
+
+Incremental DCE left an edit build at about 16s of wall, and the
+breakdown was no longer elimination: the frontend and its hashing
+were about 11s of that wall, `ld` another two to three. Profiling
+the hashes found the same 150MB being paid for four times. DCE
+hashed the whole output to fill the split index's header, the
+frontend wrote the file, the splitter read it back and hashed it
+again to check the index, and only then did the chunk hashes --
+the ones a cache actually needs -- run. Behind those, the frontend
+cache key re-hashed all 262 sources and 262 .cmi files that the
+.cmi phase had just hashed, DCE re-hashed every unchanged unit's
+text to key its summaries, and the driver re-read a popular .cmi
+once per dependent.
+
+Separate project builds now stream. The frontend writes DCE's
+index and the SA to stdout (`--split-stream`, one length header,
+index first), compile.sh pipes it into the splitter, and no whole
+.sa is written at all. The index header's digest field is `-`
+streamed, because there is no file to be stale against; the size
+is the check that remains, and a truncated stream stops the build.
+The build's identity for the ld cutoff is the chunk digests in
+link order, so a comment-only edit streams the same chunks and
+skips the backend and `ld` with the same confidence the .sa digest
+gave. The hot cutoff is the frontend key plus the splitter's stamp
+-- backend, budgets, constprop -- checked before the frontend
+runs, which is what replaces the whole-program cache file on this
+path. `OCAML_SA_KEEP_SA=1` keeps the old shape, whole .sa and index
+beside the binary, for bisection and for handing bear a file; the
+single-file and non-separate paths never changed.
+
+The link's hashes slimmed with it. A unit fragment carries its
+four sections' digests out of the unit cache, computed in the
+worker that generated it, so DCE keys summaries without re-hashing
+unchanged text. The .cmi phase hands its source and .cmi digests
+to the frontend key instead of the key re-hashing 15MB in Python.
+The driver's file digests and consulted-table digests are
+memoised for the run. The splitter parses the index as bytes with
+field-level decoding, which took its split phase from about 2s to
+about 1.3s on an edit. One correctness rider: chunk stamps now
+carry `SA_NO_CONSTPROP`, so the day bear's srem fix lands and
+compile.sh drops the variable, stamps miss and objects rebuild
+instead of the constprop-off ones quietly outliving the workaround.
+The price is one finish+`as` rebuild on upgrade, with bear's batch
+cache serving the .s.
+
+The interface bear's object mode consumes is unchanged where it
+matters: the index is still item-shaped and versioned, chunking is
+still the splitter's policy, and a chunk's cache key is still its
+own text. What changed is only how the index and the bytes arrive.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, load about
+1.6-3.6 on the shared cell, compile plus --version/--help only:
+
+| build | wall | CPU | v0.1.22 wall / CPU |
+|---|---|---|---|
+| cold | 151.2s | 189.3s | 141.9 / 183.4 |
+| hot, nothing moved | 1.46s | 0.41s | 1.9 / 1.0 |
+| main.ml, one real line | 19.4s | 7.19s | 16.1 / 8.0 |
+| json.ml, length-changing body edit | 16.6s | 7.36s | 16.9 / 8.4 |
+
+Cold wall and CPU both read higher this round, and so did the
+load; the backend segment's summed work inflates with neighbours,
+while the frontend (DCE 3.10s CPU on the main edit, from 3.72;
+frontend total 3.76, from 4.66) and the split both fell.
+Incremental CPU fell on all three. A second incremental round
+after the index-parse slimming, load about 3.4, read hot
+1.35/0.38, main 14.0/7.81, json 6.62/6.87, with split at about
+1.3s; `ld` reading 0.36s there against 2.3-4.2s in the first
+round is page cache, not a cut, and is not claimed as one. The
+326 chunk files after the json edit are byte-identical to
+v0.1.22's once the evidence path is normalised out. What is left
+in an edit is DCE itself at about 3.1-3.3s of CPU -- summary
+reads plus emitting 150MB into the pipe -- then the split, then
+`ld`. Cold is still bear's segment: `as` at about 85s of work is
+direct .o U2's target, assembly finishing behind it. Evidence is
+in komodo-evidence/ococ-compile-0.1.23/.

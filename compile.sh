@@ -129,15 +129,16 @@ if [ "${1:-}" = "--project" ]; then
   # dependency graph, stops implementations after typing (the .cmo
   # had no consumer), and caches each unit on its source plus its
   # dependencies' .cmi digests, which is what makes a comment-only
-  # edit stop at the edited file. scripts/frontend_cache.py caches
-  # the whole-program frontend on everything it reads; an edit still
-  # reruns it, because global counters renumber downstream units,
-  # and split_units.py supplies the cutoff when the .sa does not
-  # move. OCAML_SA_TIMING=1 prints every phase, OCAML_SA_NO_CACHE=1
-  # turns both caches off, OCAML_SA_JOBS sets the width.
-  # docs/COMPILE-PERF.md has the readings.
+  # edit stop at the edited file. scripts/frontend_cache.py keys
+  # the whole-program frontend on everything it reads, from the
+  # digests the .cmi phase already computed; an edit still reruns
+  # it, and split_units.py supplies the cutoff when the chunks do
+  # not move. OCAML_SA_TIMING=1 prints every phase,
+  # OCAML_SA_NO_CACHE=1 turns both caches off, OCAML_SA_JOBS sets
+  # the width. docs/COMPILE-PERF.md has the readings.
   CMI_ARGS=(python3 "$HERE/scripts/project_cmi.py" "$DIR" --build "$BUILD"
-            --unix-inc "${UNIX_INC[*]:-}" --mls-out "$BUILD/.mls" --deps-out "$BUILD/.deps")
+            --unix-inc "${UNIX_INC[*]:-}" --mls-out "$BUILD/.mls" --deps-out "$BUILD/.deps"
+            --digests-out "$BUILD/.digests.json")
   INC_ARGS=(--include "$BUILD")
   if [ "${#LIB_INC[@]}" -gt 0 ]; then
     CMI_ARGS+=(--include "${LIB_INC[1]}")
@@ -147,8 +148,49 @@ if [ "${1:-}" = "--project" ]; then
   mapfile -t MLS < "$BUILD/.mls"
   INPUT_ARGS=()
   for f in "${MLS[@]}"; do INPUT_ARGS+=(--input "$f"); done
+  if [ -n "$SEPARATE" ] && [ -z "${OCAML_SA_KEEP_SA:-}" ]; then
+    # Separate linking is the one path where the splitter is the
+    # .sa's only reader, so the whole file is never written: the
+    # frontend streams DCE's index and the SA straight into the
+    # splitter, which chunks from the index without a whole-program
+    # hash on either side. On the big target that file was 150MB
+    # written, read back and hashed twice before the chunk hashes.
+    # The hot cutoff is the frontend key plus the splitter's stamp
+    # (scripts/frontend_cache.py --check); a comment-only edit
+    # misses the key, streams the same chunks, and the splitter
+    # skips the backend and ld. OCAML_SA_KEEP_SA=1 keeps the old
+    # shape, whole .sa and index beside the binary, for bisection
+    # and for handing bear a file.
+    # A stale .sa from a KEEP_SA build would sit beside the binary
+    # describing an older program; this build does not write one,
+    # so it does not leave one either, hot hit included.
+    rm -f "$OUT.sa" "$OUT.sa.idx"
+    FRONTEND_CMD=("$HERE/_build/default/bin/main.exe"
+                  --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps"
+                  -I "$BUILD" "${MLS[@]}" --split-stream)
+    set +e
+    python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
+      --out "$OUT" --check "$BUILD/.frontend-key" \
+      --stamp "$OUT.units/.build-stamp" --backend "$SA" \
+      --digests "$BUILD/.digests.json" \
+      "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- "${FRONTEND_CMD[@]}"
+    CHECK_RC=$?
+    set -e
+    if [ "$CHECK_RC" = 0 ]; then
+      echo "$OUT"
+      exit 0
+    elif [ "$CHECK_RC" != 3 ]; then
+      exit "$CHECK_RC"
+    fi
+    "${FRONTEND_CMD[@]}" | python3 "$HERE/scripts/split_units.py" - \
+      --backend "$SA" --out "$OUT" "${BACKEND_CACHE_ARGS[@]}"
+    mv "$BUILD/.frontend-key.pending" "$BUILD/.frontend-key"
+    echo "$OUT"
+    exit 0
+  fi
   python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
     --out "$OUT.sa" --cache-dir "$BUILD/.frontend-cache" \
+    --digests "$BUILD/.digests.json" \
     "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- \
     "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
 else

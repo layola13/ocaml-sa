@@ -15665,6 +15665,12 @@ type unit_fragment = {
   uf_consts : string;
   uf_bodies : string;
   uf_init_text : string;
+  (* The four sections' digests, in that order, computed where the
+     fragment is finished -- in a worker, in parallel, on the build
+     that generates the unit -- and carried through the unit cache.
+     DCE keys its summaries on section digests; without these an edit
+     build re-hashed every unchanged unit's text to learn that. *)
+  uf_digests : string * string * string * string;
   uf_table : module_runtime;
   uf_consulted : (string * string option) list;
   uf_vqueries : (string * bool) list;
@@ -16044,10 +16050,15 @@ let finish_fragment ctx unit_name init_names init_funcs bodies table =
       Printf.bprintf cs "@const %s = utf8:\"%s\"\n" n (escape_sa s))
     (List.rev ctx.uc_consts_rev);
   List.iter (print_init_func it) init_funcs;
+  let vtables = Buffer.contents vt and consts = Buffer.contents cs in
+  let init_text = Buffer.contents it in
+  let digest s = Digest.to_hex (Digest.string s) in
   { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
     uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
-    uf_vtables = Buffer.contents vt; uf_consts = Buffer.contents cs;
-    uf_bodies = bodies; uf_init_text = Buffer.contents it; uf_table = table;
+    uf_vtables = vtables; uf_consts = consts;
+    uf_bodies = bodies; uf_init_text = init_text;
+    uf_digests = (digest vtables, digest consts, digest bodies, digest init_text);
+    uf_table = table;
     uf_consulted = ctx.uc_consulted; uf_vqueries = ctx.uc_vqueries }
 
 (* Slot regions, assigned at link time. Each unit gets a region with
@@ -16413,12 +16424,23 @@ let link ~source_name ?layout_file fragments =
      order below is the order the joined file always had, and DCE
      checks the boundaries rather than trusting them. *)
   let all = fragments @ [ main_fr ] in
+  let section pick = List.map pick all in
   ( runtime_text
-    :: (List.map (fun fr -> fr.uf_vtables) all
-        @ List.map (fun fr -> fr.uf_consts) all
-        @ List.map (fun fr -> fr.uf_bodies) all
-        @ List.map (fun fr -> fr.uf_init_text) all
+    :: (section (fun fr -> fr.uf_vtables)
+        @ section (fun fr -> fr.uf_consts)
+        @ section (fun fr -> fr.uf_bodies)
+        @ section (fun fr -> fr.uf_init_text)
         @ [ Buffer.contents out ]),
+    (* Section digests in the same order, for DCE's summary keys.
+       The runtime depends on the slot total and main is generated
+       here, so those two are [None] and DCE hashes them itself;
+       they are the small end of the program. *)
+    None
+    :: (section (fun fr -> Some (let d, _, _, _ = fr.uf_digests in d))
+        @ section (fun fr -> Some (let _, d, _, _ = fr.uf_digests in d))
+        @ section (fun fr -> Some (let _, _, d, _ = fr.uf_digests in d))
+        @ section (fun fr -> Some (let _, _, _, d = fr.uf_digests in d))
+        @ [ None ]),
     regions )
 
 let capitalize base =
@@ -20080,6 +20102,14 @@ let () =
   let dce = ref (not (env_on "OCAML_SA_NO_DCE")) in
   let dce_stats = ref (env_on "OCAML_SA_DCE_STATS") in
   let dce_only = ref false in
+  (* Stream the split index and the SA to stdout for the splitter,
+     instead of writing the whole .sa beside the binary. On the big
+     target that file is 150MB whose only reader was the splitter,
+     which then hashed it to check the index and hashed it again
+     chunk by chunk; streamed, the index goes straight to chunking
+     and the only hashes left are the chunks'. Diagnostics stay on
+     stderr, so stdout carries exactly the stream. *)
+  let split_stream = ref false in
     let unit_cache = ref None in
     let deps_file = ref None in
   let args = Array.to_list Sys.argv |> List.tl in
@@ -20091,6 +20121,7 @@ let () =
     | "--dce" :: rest -> dce := true; parse rest
     | "--dce-stats" :: rest -> dce_stats := true; parse rest
     | "--dce-only" :: rest -> dce_only := true; parse rest
+    | "--split-stream" :: rest -> split_stream := true; parse rest
     | "--unit-cache" :: d :: rest -> unit_cache := Some d; parse rest
     | "--deps" :: d :: rest -> deps_file := Some d; parse rest
     | "--exits" :: v :: rest ->
@@ -20116,13 +20147,13 @@ let () =
         parse rest
     | ("-h" | "--help") :: _ ->
         print_endline
-          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
+          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--split-stream] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
         exit 0
     | ("-version" | "--version") :: _ ->
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.22 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.23 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -20398,8 +20429,20 @@ let () =
       | None -> 4
     in
     let digest_of_string s = Digest.to_hex (Digest.string s) in
+    (* Memoised for the run: a unit's key digests its dependencies'
+       .cmi files, so a popular interface was read and hashed once
+       per dependent -- on the big target, thousands of times for
+       the same few hundred files. Nothing the driver digests moves
+       under it: the .cmi phase finished before it started, and the
+       vendored sources are read-only inputs. *)
+    let file_digests = Hashtbl.create 512 in
     let file_digest f =
-      try Digest.to_hex (Digest.file f) with _ -> "missing"
+      match Hashtbl.find_opt file_digests f with
+      | Some d -> d
+      | None ->
+          let d = try Digest.to_hex (Digest.file f) with _ -> "missing" in
+          Hashtbl.add file_digests f d;
+          d
     in
     (* Everything that changes generation without changing a source:
        this binary, the backend exits, the function-size gate, and
@@ -20523,14 +20566,29 @@ let () =
        edit) therefore costs its dependents nothing, while a table
        that really moved, a slot renumbered inside the neighbour
        included, refuses the hit. *)
+    (* Table digests memoised on the table itself, by physical
+       identity: every fragment that consulted List was marshalling
+       and hashing List's table again to check its cache entry.
+       The same table object reaches every consulter -- bundle and
+       finished units hand out the one they hold -- and a different
+       object under the same name misses and recomputes, so an
+       attempt against a different vendored set cannot read the
+       previous attempt's answer. *)
+    let table_digest_memo = Hashtbl.create 256 in
+    let table_digest name t =
+      match Hashtbl.find_opt table_digest_memo name with
+      | Some (t', d) when t' == t -> d
+      | _ ->
+          let d = digest_of_string (Marshal.to_string t []) in
+          Hashtbl.replace table_digest_memo name (t, d);
+          d
+    in
     let fragment_valid ~tables fr =
       let digest name =
         if name = fr.uf_name && not (List.mem_assoc name tables) then
-          Some (digest_of_string (Marshal.to_string fr.uf_table []))
+          Some (table_digest name fr.uf_table)
         else
-          Option.map
-            (fun t -> digest_of_string (Marshal.to_string t []))
-            (List.assoc_opt name tables)
+          Option.map (table_digest name) (List.assoc_opt name tables)
       in
       List.for_all (fun (n, d) -> digest n = d) fr.uf_consulted
       && List.for_all
@@ -20896,7 +20954,7 @@ let () =
         "ocaml-sa: timing: units: %s, %d cache hits, %d compiled, %d \
          jobs\n"
         !bundle_stats !stats_hits !stats_compiled jobs;
-    let texts, regions =
+    let texts, text_digests, regions =
       time_it "link" (fun () ->
           install_unit_modules
             (List.map (fun fr -> (fr.uf_name, fr.uf_table)) fragments);
@@ -20925,28 +20983,43 @@ let () =
       else
         let sa, st, index =
           time_it "dce" (fun () ->
-              Dce.eliminate_texts ?cache_dir:dce_cache ~jobs
+              Dce.eliminate_texts ?cache_dir:dce_cache ~digests:text_digests
+                ~sa_digest:(not !split_stream) ~jobs
                 ~resolve:(slot_resolver regions) texts)
         in
         List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
         if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
         (sa, index)
     in
-    time_it "write-sa" (fun () ->
-        let oc = open_out_bin output in
-        output_string oc sa;
-        close_out oc;
-        (* The split index travels with the .sa it describes, and a
-           build that cannot spell one removes the last build's
-           rather than leaving the splitter a stale map. The splitter
-           checks the digest either way. *)
-        let idx = output ^ ".idx" in
-        match split_index with
-        | Some index ->
-            let oc = open_out_bin idx in
-            output_string oc index;
-            close_out oc
-        | None -> (try Sys.remove idx with _ -> ()));
+    if !split_stream then
+      time_it "write-stream" (fun () ->
+          (* One header line, then the index, then the SA, lengths
+             first so the splitter slices rather than scans. An
+             index DCE could not spell travels as length zero and
+             the splitter reads the text, slow and correct, exactly
+             as a missing .idx did. *)
+          let index = Option.value split_index ~default:"" in
+          Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
+            (String.length index) (String.length sa);
+          output_string stdout index;
+          output_string stdout sa;
+          flush stdout)
+    else
+      time_it "write-sa" (fun () ->
+          let oc = open_out_bin output in
+          output_string oc sa;
+          close_out oc;
+          (* The split index travels with the .sa it describes, and a
+             build that cannot spell one removes the last build's
+             rather than leaving the splitter a stale map. The splitter
+             checks the digest either way. *)
+          let idx = output ^ ".idx" in
+          match split_index with
+          | Some index ->
+              let oc = open_out_bin idx in
+              output_string oc index;
+              close_out oc
+          | None -> (try Sys.remove idx with _ -> ()));
     timing_report ()
   with
   | Unsupported (loc, msg) ->

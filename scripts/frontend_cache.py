@@ -7,26 +7,50 @@ frontend (docs/UNIT-CACHE.md) keeps the rerun down to the edited
 unit plus elimination. What this cache catches is the rebuild
 where nothing the frontend reads has moved: relinking after a
 backend change, rerunning a build to see whether it still passes,
-the second half of a bisect. On ococ that is the difference between
-about a minute and the time it takes to hash the sources.
+the second half of a bisect.
 
 The key carries the frontend binary's size and mtime, the flags and
 the environment switches that change output, every input source,
 every .cmi on the include path, and the vendored stdlib and library
 sources, because the frontend reads those off disk at run time.
 Anything it reads that is not in the key would be a stale hit, so
-the list errs on the side of hashing a directory whole.
+the list errs on the side of hashing a directory whole. It does not
+re-hash what the .cmi phase just hashed: project_cmi.py hands its
+source and .cmi digests over (--digests), and this key is built
+from those. Re-hashing 262 sources and 262 .cmi files in Python
+cost about a second of CPU on every build, the hot one included,
+to recompute answers the previous phase was holding. Anything the
+digests file does not cover is hashed here as before, so a gap is
+slow, never stale. The .cmi phase's stamp (ocamlc identity, flags,
+library .cmi) rides in the key too, because a stock compiler swap
+moves .cmi bytes without moving a source.
+
+Two modes. The default wraps a command that writes a .sa and caches
+the file, for the single-file and non-separate paths and for
+OCAML_SA_KEEP_SA=1. --check is the separate project's hot cutoff:
+the frontend streams straight to the splitter and there is no .sa
+to cache, so the cache is the key itself, stored beside the build
+once a build succeeds. A hit also requires the binary to exist and
+the splitter's build stamp to name this backend, these budgets and
+this constprop setting, because the key alone cannot see a backend
+swap. Exit 0 is a hit, 3 is a miss with the key left in
+KEYFILE.pending for the caller to promote after the build lands,
+anything else is an error.
 
 A comment-only edit misses here, correctly: the source moved. It
-gets its cutoff one layer down, where split_units.py sees an
-unchanged .sa digest and does not touch the backend.
+gets its cutoff one layer down, where split_units.py sees unchanged
+chunk digests and skips the backend and ld.
 
 usage: frontend_cache.py --here DIR --out OUT.sa --cache-dir DIR
-                         --include DIR... -- CMD...
-CMD runs as given on a miss and must write OUT.sa.
+                         [--digests FILE] --include DIR...
+                         --input FILE... -- CMD...
+       frontend_cache.py --here DIR --out PROG --check KEYFILE
+                         --stamp STAMP --backend PATH [--digests FILE]
+                         --include DIR... --input FILE... -- CMD...
 """
 import argparse
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -44,11 +68,114 @@ def digest_file(h, path):
             h.update(chunk)
 
 
+def compute_key(a, cmd):
+    h = hashlib.sha256()
+    st = os.stat(cmd[0])
+    h.update(("%s %d %d %s" % (cmd[0], st.st_size, int(st.st_mtime),
+                               " ".join(cmd[1:]))).encode())
+    for k in ENV_KEYS:
+        h.update(("%s=%s" % (k, os.environ.get(k, ""))).encode())
+    digests = {}
+    if a.digests and os.path.exists(a.digests):
+        try:
+            digests = json.load(open(a.digests))
+        except (ValueError, OSError):
+            digests = {}
+    if digests.get("stamp"):
+        h.update(("cmi-stamp " + digests["stamp"]).encode())
+    src = digests.get("src", {})
+    for f in a.input:
+        d = src.get(os.path.basename(f))
+        if d:
+            h.update((f + " " + d).encode())
+        else:
+            digest_file(h, f)
+    # .cmi digests by module base. An .ml entry overwrites its .mli
+    # sibling: the implementation is built after the interface and
+    # its recorded digest is the one the final .cmi carries.
+    cmi_by_base = {}
+    for suffix in (".mli", ".ml"):
+        for name, d in digests.get("cmi", {}).items():
+            if name.endswith(suffix):
+                cmi_by_base[os.path.splitext(os.path.basename(name))[0]] = d
+    for d in a.include:
+        if os.path.isdir(d):
+            for f in sorted(os.listdir(d)):
+                if f.endswith(".cmi"):
+                    known = cmi_by_base.get(f[:-4])
+                    if known:
+                        h.update((os.path.join(d, f) + " " + known).encode())
+                    else:
+                        digest_file(h, os.path.join(d, f))
+    for sub in ("stdlib", "libraries"):
+        root = os.path.join(a.here, sub)
+        for dirpath, _, names in os.walk(root):
+            for f in sorted(names):
+                if f.endswith((".ml", ".mli")):
+                    digest_file(h, os.path.join(dirpath, f))
+    return h.hexdigest()
+
+
+def check(a, cmd, t0):
+    key = compute_key(a, cmd)
+    with open(a.check + ".pending", "w") as f:
+        f.write(key + "\n")
+    timing = bool(os.environ.get("OCAML_SA_TIMING"))
+    if os.environ.get("OCAML_SA_NO_CACHE"):
+        return 3
+    stored = ""
+    if os.path.exists(a.check):
+        stored = open(a.check).read().strip()
+    if stored != key or not os.path.exists(a.out):
+        return 3
+    # The splitter's stamp tail: backend, its size and mtime, the
+    # chunk budgets, constprop. The frontend key cannot see any of
+    # those move, and a hot hit that skipped a backend swap would
+    # serve the old backend's binary as the new one's.
+    try:
+        st = os.stat(a.backend)
+        tail = "%s %d %d %s %s constprop=%s" % (
+            a.backend, st.st_size, int(st.st_mtime),
+            os.environ.get("OCAML_SA_UNIT_LINES", "60000"),
+            os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
+            os.environ.get("SA_NO_CONSTPROP", ""))
+        stamp = open(a.stamp).read().strip()
+    except OSError:
+        return 3
+    if not stamp.endswith(" " + tail):
+        return 3
+    # The manifest describes the last build, so it says cached
+    # rather than keeping the cold run's timings as if they just
+    # happened again -- the same courtesy the splitter's old .sa
+    # cutoff paid, now that the cutoff lives here.
+    manifest_path = os.path.join(os.path.dirname(a.stamp), "manifest.json")
+    if os.path.exists(manifest_path):
+        try:
+            doc = json.load(open(manifest_path))
+            for ch in doc.get("chunks", []):
+                ch["cached"] = True
+            doc["split_s"] = 0.0
+            doc["ld_s"] = 0.0
+            doc["total_s"] = round(time.time() - t0, 3)
+            json.dump(doc, open(manifest_path, "w"), indent=1)
+        except (ValueError, OSError):
+            pass
+    if timing:
+        sys.stderr.write("ocaml-sa: frontend: cache hit (%.2fs to "
+                         "key the build; frontend and splitter "
+                         "skipped)\n" % (time.time() - t0))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--here", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--cache-dir", required=True)
+    ap.add_argument("--cache-dir")
+    ap.add_argument("--check")
+    ap.add_argument("--stamp")
+    ap.add_argument("--backend")
+    ap.add_argument("--digests")
     ap.add_argument("--include", action="append", default=[])
     ap.add_argument("--input", action="append", default=[])
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
@@ -57,29 +184,12 @@ def main():
     if not cmd:
         sys.stderr.write("ocaml-sa: frontend cache: no command\n")
         return 2
+    t0 = time.time()
+    if a.check:
+        return check(a, cmd, t0)
     if os.environ.get("OCAML_SA_NO_CACHE"):
         return subprocess.run(cmd).returncode
-    t0 = time.time()
-    h = hashlib.sha256()
-    st = os.stat(cmd[0])
-    h.update(("%s %d %d %s" % (cmd[0], st.st_size, int(st.st_mtime),
-                               " ".join(cmd[1:]))).encode())
-    for k in ENV_KEYS:
-        h.update(("%s=%s" % (k, os.environ.get(k, ""))).encode())
-    for f in a.input:
-        digest_file(h, f)
-    for d in a.include:
-        if os.path.isdir(d):
-            for f in sorted(os.listdir(d)):
-                if f.endswith(".cmi"):
-                    digest_file(h, os.path.join(d, f))
-    for sub in ("stdlib", "libraries"):
-        root = os.path.join(a.here, sub)
-        for dirpath, _, names in os.walk(root):
-            for f in sorted(names):
-                if f.endswith((".ml", ".mli")):
-                    digest_file(h, os.path.join(dirpath, f))
-    key = h.hexdigest()
+    key = compute_key(a, cmd)
     os.makedirs(a.cache_dir, exist_ok=True)
     cached = os.path.join(a.cache_dir, key + ".sa")
     timing = bool(os.environ.get("OCAML_SA_TIMING"))

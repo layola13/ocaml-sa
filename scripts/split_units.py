@@ -91,7 +91,17 @@ where they sit. The text parse remains as the fallback for a .sa
 without an index, and the two paths are tested to cut identical
 chunks.
 
-usage: split_units.py PROG.sa --backend PATH --out PROG
+When the splitter is the .sa's only reader, the frontend streams
+the index and the bytes straight here (`-` for stdin, from
+--split-stream) and no whole .sa is written at all: on the big
+target that was 150MB written, read back, hashed by DCE for the
+index header and hashed again here to check it, before the chunk
+hashes that are the ones a cache actually needs. Streamed, the
+index goes straight to chunking, the build's identity is the chunk
+digests in link order, and unchanged chunks skip ld. The file path
+stays for a saved .sa, a single file, and OCAML_SA_KEEP_SA=1.
+
+usage: split_units.py (PROG.sa | -) --backend PATH --out PROG
                       [--dir DIR] [--jobs N] [--budget-lines N]
                       [--budget-funcs N] [--stats]
 """
@@ -149,7 +159,7 @@ class Item:
         return 1 + self.nbody
 
 
-def load_index(sa_path, sa, sa_digest):
+def load_index(index_bytes, sa, sa_digest):
     """DCE's split index, when it describes exactly these bytes.
 
     bin/dce.ml writes it while the offsets are in hand: where every
@@ -162,6 +172,12 @@ def load_index(sa_path, sa, sa_digest):
     could not spell one -- falls back to reading the text, loudly
     enough to notice in the stats and never silently wrong.
 
+    Streamed from the frontend there is no file to be stale against:
+    the index and the bytes arrived in one pipe from one run, the
+    header's digest field is "-" because nobody hashed the whole
+    program to fill it, and the size is the check that remains.
+    [sa_digest] is None exactly then.
+
     The format is item-shaped rather than chunk-shaped, which is the
     room bear's batch cache and direct object mode need: chunking is
     policy, and nothing in the index bakes in a budget, so a backend
@@ -169,39 +185,50 @@ def load_index(sa_path, sa, sa_digest):
     grouping. The version in the header is where that negotiation
     happens.
     """
-    path = sa_path + ".idx"
-    if not os.path.exists(path) or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
+    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
         return None
     try:
-        lines = open(path, "rb").read().decode("ascii").split("\n")
-        head = lines[0].split(" ")
-        if (len(head) != 4 or head[0] != "ocaml-sa-split-index"
-                or head[1] != "1" or int(head[2]) != len(sa)
-                or head[3] != sa_digest):
+        # Bytes end to end, names decoded field by field: 77k items
+        # on the big target, and decoding the whole index to split
+        # it back into fields was a third of this function's second.
+        lines = index_bytes.split(b"\n")
+        head = lines[0].split(b" ")
+        want = sa_digest.encode() if sa_digest is not None else b"-"
+        if (len(head) != 4 or head[0] != b"ocaml-sa-split-index"
+                or head[1] != b"1" or int(head[2]) != len(sa)
+                or head[3] != want):
             sys.stderr.write("ocaml-sa: separate: the split index does "
                              "not describe this .sa; reading the text\n")
             return None
-        preamble_end = int(lines[1].split(" ")[1])
+        preamble_end = int(lines[1].split(b" ")[1])
         preamble = sa[:preamble_end].split(b"\n")
         if preamble and preamble[-1] == b"":
             preamble.pop()
         if preamble_end == 0:
             preamble = []
-        kinds = {"f": "func", "c": "const", "e": "extern"}
+        kinds = {b"f": "func", b"c": "const", b"e": "extern"}
         items = []
+        append = items.append
         for line in lines[2:]:
             if not line:
                 continue
-            f = line.split(" ")
-            it = Item(kinds[f[0]], f[1], len(items))
+            f = line.split(b" ")
+            it = Item.__new__(Item)
+            it.kind = kinds[f[0]]
+            it.name = f[1].decode()
+            it.order = len(items)
             it._sa = sa
             it._span = (int(f[2]), int(f[5]))
             it._head_span = (int(f[3]), int(f[4]))
             it.nbody = int(f[6])
-            it.vt = None if f[7] == "-" else f[7]
-            it.calls = set() if f[8] == "-" else set(f[8].split(","))
-            it.amps = set() if f[9] == "-" else set(f[9].split(","))
-            items.append(it)
+            it.vt = None if f[7] == b"-" else f[7].decode()
+            it.calls = set() if f[8] == b"-" \
+                else set(f[8].decode().split(","))
+            it.amps = set() if f[9] == b"-" \
+                else set(f[9].decode().split(","))
+            it._text = None
+            it._head = None
+            append(it)
         return preamble, items
     except (ValueError, KeyError, IndexError, UnicodeDecodeError) as e:
         sys.stderr.write("ocaml-sa: separate: unreadable split index "
@@ -395,7 +422,7 @@ def partition(items, budget_lines, budget_funcs):
     return chunks, funcs, consts, externs, vt, refs, notes
 
 
-def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs):
+def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs, orders):
     local = {it.name for it in chunk["funcs"]}
     wanted_consts, foreign, used_externs = set(), set(), set()
     for it in chunk["funcs"]:
@@ -419,9 +446,9 @@ def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs):
     out.append(("// %s, split from the whole-program .sa after DCE by "
                 "scripts/split_units.py" % chunk["name"]).encode())
     out.extend(preamble)
-    for name in sorted(used_externs, key=lambda n: externs[n].order):
+    for name in sorted(used_externs, key=orders.get):
         out.append(externs[name].head)
-    for name in sorted(foreign, key=lambda n: funcs[n].order):
+    for name in sorted(foreign, key=orders.get):
         head = funcs[name].head
         if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
@@ -429,7 +456,7 @@ def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs):
         # from the body in the other object.
         out.append(b"@extern " + head[1:-1])
     out.append(b"")
-    for name in sorted(wanted_consts, key=lambda n: consts[n].order):
+    for name in sorted(wanted_consts, key=orders.get):
         out.append(consts[name].head)
     for it in chunk["funcs"]:
         out.append(b"")
@@ -715,98 +742,8 @@ def finish_chunk(job):
     return name, t_as, False, finish_s, stubs, finished.count("\n")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("sa")
-    ap.add_argument("--backend", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--dir")
-    ap.add_argument("--backend-cache-dir",
-                    help="bear's batch content cache; defaults to "
-                         "<units>/.backend-cache")
-    ap.add_argument("--jobs", type=int,
-                    default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
-    ap.add_argument("--budget-lines", type=int,
-                    default=int(os.environ.get("OCAML_SA_UNIT_LINES", "60000")))
-    ap.add_argument("--budget-funcs", type=int,
-                    default=int(os.environ.get("OCAML_SA_UNIT_FUNCS", "800")))
-    ap.add_argument("--stats", action="store_true",
-                    default=bool(os.environ.get("OCAML_SA_SEPARATE_STATS")))
-    a = ap.parse_args()
-    jobs = a.jobs or min(4, os.cpu_count() or 1)
-    directory = a.dir or (a.out + ".units")
-    os.makedirs(directory, exist_ok=True)
-    t0 = time.time()
-    # Early cutoff at the .sa: the same SA, the same backend and the
-    # same budgets already produced this binary, so re-splitting
-    # five million lines to discover every chunk is cached is work
-    # with a known answer. A comment-only edit lands here, because
-    # the frontend's output does not move.
-    st0 = os.stat(a.backend)
-    sa_bytes = open(a.sa, "rb").read()
-    # md5 rather than sha256, because the split index carries the
-    # digest DCE computed with OCaml's Digest and one hash of 150MB
-    # is enough. It is a cache key here, not a security claim.
-    sa_digest = hashlib.md5(sa_bytes).hexdigest()
-    build_stamp = "%s %s %d %d %d %d" % (
-        sa_digest, a.backend, st0.st_size, int(st0.st_mtime),
-        a.budget_lines, a.budget_funcs)
-    stamp_path = os.path.join(directory, ".build-stamp")
-    if (os.path.exists(a.out) and os.path.exists(stamp_path)
-            and open(stamp_path).read().strip() == build_stamp
-            and not os.environ.get("OCAML_SA_NO_CACHE")):
-        # The manifest describes the last build, so it says cached
-        # rather than keeping the cold run's timings as if they just
-        # happened again.
-        manifest_path = os.path.join(directory, "manifest.json")
-        if os.path.exists(manifest_path):
-            doc = json.load(open(manifest_path))
-            for ch in doc.get("chunks", []):
-                ch["cached"] = True
-            doc["split_s"] = 0.0
-            doc["ld_s"] = 0.0
-            doc["total_s"] = round(time.time() - t0, 3)
-            json.dump(doc, open(manifest_path, "w"), indent=1)
-        if a.stats:
-            sys.stderr.write(
-                "ocaml-sa: separate: .sa digest unchanged; %s is "
-                "already this build (%.2fs)\n" % (a.out, time.time() - t0))
-        return
-    loaded = load_index(a.sa, sa_bytes, sa_digest)
-    source = "index" if loaded else "text"
-    preamble, items = loaded or parse(sa_bytes)
-    chunks, funcs, consts, externs, vt, refs, notes = partition(
-        items, a.budget_lines, a.budget_funcs)
-    st = os.stat(a.backend)
-    stamp = "%s %d %d %s" % (a.backend, st.st_size, int(st.st_mtime),
-                             os.path.basename(__file__))
-    manifest, work, results = [], [], {}
-    for ch in chunks:
-        text, foreign, cs = chunk_sa(ch, preamble, funcs, consts, externs,
-                                     vt, refs)
-        path = os.path.join(directory, ch["name"] + ".sa")
-        ch.update(sa=path, foreign=foreign, consts=cs,
-                  sa_lines=text.count(b"\n"))
-        # Content addressing, decided while the text is in hand. The
-        # old shape read every chunk file back to compare it, wrote
-        # the ones that moved, and then hashed the files again inside
-        # the workers -- three passes over 150MB to learn that 326 of
-        # 327 chunks were already built. A chunk whose digest matches
-        # its stamp keeps its object and its .sa is not touched.
-        digest = hashlib.sha256(text + stamp.encode()).hexdigest()
-        stamp_file = path[:-3] + ".stamp"
-        if (not os.environ.get("OCAML_SA_NO_CACHE")
-                and os.path.exists(path[:-3] + ".o")
-                and os.path.exists(stamp_file)
-                and open(stamp_file).read().strip() == digest):
-            results[ch["name"]] = (0.0, True, 0.0, [], None)
-            continue
-        open(path, "wb").write(text)
-        work.append((ch["sa_lines"],
-                     (ch["name"], ch["runtime"],
-                      [it.name for it in ch["funcs"]], path,
-                      list(externs), digest)))
-    t_split = time.time() - t0
+def build_chunks(a, chunks, work, jobs, directory, build_stamp,
+                 stamp_path, results):
     # Longest first. Chunk order is unit order, and the biggest
     # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
     # so the old schedule saved its longest jobs for the tail. The
@@ -833,6 +770,12 @@ def main():
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     t_ld = run(["ld", "-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
+    return backend_batch, t_ld
+
+
+def write_manifest(a, chunks, results, notes, source, jobs, t_split,
+                   t_ld, backend_batch, directory, t0):
+    manifest = []
     for ch in chunks:
         ta, cached, finish_s, stubs, asm_lines = results[ch["name"]]
         manifest.append({
@@ -853,7 +796,7 @@ def main():
             "finish_s": round(finish_s, 3),
             "cached": cached, "stubs_removed": stubs,
         })
-    doc = {"source": os.path.basename(a.sa), "items_from": source,
+    doc = {"source": "<stream>" if a.sa == "-" else os.path.basename(a.sa), "items_from": source,
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
            "jobs": jobs, "notes": notes, "chunks": manifest,
            "split_s": round(t_split, 3), "ld_s": round(t_ld, 3),
@@ -882,6 +825,182 @@ def main():
                sum(m["finish_s"] for m in manifest),
                sum(m["as_s"] for m in manifest), t_ld, doc["total_s"], jobs,
                sum(1 for m in manifest if m["cached"]), source))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("sa")
+    ap.add_argument("--backend", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--dir")
+    ap.add_argument("--backend-cache-dir",
+                    help="bear's batch content cache; defaults to "
+                         "<units>/.backend-cache")
+    ap.add_argument("--jobs", type=int,
+                    default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
+    ap.add_argument("--budget-lines", type=int,
+                    default=int(os.environ.get("OCAML_SA_UNIT_LINES", "60000")))
+    ap.add_argument("--budget-funcs", type=int,
+                    default=int(os.environ.get("OCAML_SA_UNIT_FUNCS", "800")))
+    ap.add_argument("--stats", action="store_true",
+                    default=bool(os.environ.get("OCAML_SA_SEPARATE_STATS")))
+    a = ap.parse_args()
+    jobs = a.jobs or min(4, os.cpu_count() or 1)
+    directory = a.dir or (a.out + ".units")
+    os.makedirs(directory, exist_ok=True)
+    t0 = time.time()
+    # The backend identity every stamp carries. SA_NO_CONSTPROP is
+    # in it because it steers emission and compile.sh sets it: the
+    # day bear's srem fix lands and the variable goes away, chunk
+    # stamps must miss or the constprop-off objects would quietly
+    # outlive the workaround -- and a user who toggled it by hand
+    # would keep whichever objects the first setting built. The
+    # price is one rebuild of finish+as on upgrade, with bear's
+    # batch cache serving the .s.
+    constprop = os.environ.get("SA_NO_CONSTPROP", "")
+    st0 = os.stat(a.backend)
+    stamp_tail = "%s %d %d %d %d constprop=%s" % (
+        a.backend, st0.st_size, int(st0.st_mtime),
+        a.budget_lines, a.budget_funcs, constprop)
+    stamp_path = os.path.join(directory, ".build-stamp")
+    streamed = a.sa == "-"
+    if streamed:
+        # The frontend streamed the index and the SA in one pipe
+        # (--split-stream): no whole .sa was written, so there is
+        # nothing to read back and no whole-program hash to check
+        # the index against. The header's lengths are the framing;
+        # anything else is a frontend that died mid-stream, and
+        # that stops the build rather than chunking half a program.
+        data = sys.stdin.buffer.read()
+        nl = data.find(b"\n")
+        head = data[:nl].split(b" ") if nl >= 0 else []
+        if len(head) != 4 or head[0] != b"ocaml-sa-split-stream" \
+                or head[1] != b"1":
+            die("stdin is not an ocaml-sa split stream (header %r); "
+                "the frontend writes it with --split-stream"
+                % data[:80])
+        index_len, sa_len = int(head[2]), int(head[3])
+        if len(data) != nl + 1 + index_len + sa_len:
+            die("split stream truncated: header promises %d index + "
+                "%d SA bytes, stdin gave %d"
+                % (index_len, sa_len, len(data) - nl - 1))
+        index_bytes = data[nl + 1:nl + 1 + index_len]
+        sa_bytes = data[nl + 1 + index_len:]
+        # The clock starts when the stream lands: reading stdin
+        # waits on the frontend, and counting its wall as split
+        # time would make the stats lie in exactly the builds this
+        # path exists to speed up. The compile's wall is the
+        # driver's to report.
+        t0 = time.time()
+        sa_digest = None
+        build_stamp = None  # decided by the chunk digests below
+    else:
+        sa_bytes = open(a.sa, "rb").read()
+        # md5 rather than sha256, because the split index carries the
+        # digest DCE computed with OCaml's Digest and one hash of 150MB
+        # is enough. It is a cache key here, not a security claim.
+        sa_digest = hashlib.md5(sa_bytes).hexdigest()
+        index_path = a.sa + ".idx"
+        index_bytes = open(index_path, "rb").read() \
+            if os.path.exists(index_path) else b""
+        build_stamp = "%s %s" % (sa_digest, stamp_tail)
+    # Early cutoff at the .sa, file input only: the same SA, the same
+    # backend and the same budgets already produced this binary, so
+    # re-splitting five million lines to discover every chunk is
+    # cached is work with a known answer. A comment-only edit lands
+    # here, because the frontend's output does not move. Streamed
+    # input has no whole-program digest to cut off on -- that hash
+    # is what streaming removed -- and cuts off one layer down,
+    # where unchanged chunk digests skip ld.
+    if (not streamed and os.path.exists(a.out)
+            and os.path.exists(stamp_path)
+            and open(stamp_path).read().strip() == build_stamp
+            and not os.environ.get("OCAML_SA_NO_CACHE")):
+        # The manifest describes the last build, so it says cached
+        # rather than keeping the cold run's timings as if they just
+        # happened again.
+        manifest_path = os.path.join(directory, "manifest.json")
+        if os.path.exists(manifest_path):
+            doc = json.load(open(manifest_path))
+            for ch in doc.get("chunks", []):
+                ch["cached"] = True
+            doc["split_s"] = 0.0
+            doc["ld_s"] = 0.0
+            doc["total_s"] = round(time.time() - t0, 3)
+            json.dump(doc, open(manifest_path, "w"), indent=1)
+        if a.stats:
+            sys.stderr.write(
+                "ocaml-sa: separate: .sa digest unchanged; %s is "
+                "already this build (%.2fs)\n" % (a.out, time.time() - t0))
+        return
+    loaded = load_index(index_bytes, sa_bytes, sa_digest)
+    source = "index" if loaded else "text"
+    preamble, items = loaded or parse(sa_bytes)
+    chunks, funcs, consts, externs, vt, refs, notes = partition(
+        items, a.budget_lines, a.budget_funcs)
+    stamp = "%s %d %d %s constprop=%s" % (
+        a.backend, st0.st_size, int(st0.st_mtime),
+        os.path.basename(__file__), constprop)
+    orders = {it.name: it.order for it in items}
+    manifest, work, results = [], [], {}
+    chunk_digests = []
+    for ch in chunks:
+        text, foreign, cs = chunk_sa(ch, preamble, funcs, consts, externs,
+                                     vt, refs, orders)
+        path = os.path.join(directory, ch["name"] + ".sa")
+        ch.update(sa=path, foreign=foreign, consts=cs,
+                  sa_lines=text.count(b"\n"))
+        # Content addressing, decided while the text is in hand. The
+        # old shape read every chunk file back to compare it, wrote
+        # the ones that moved, and then hashed the files again inside
+        # the workers -- three passes over 150MB to learn that 326 of
+        # 327 chunks were already built. A chunk whose digest matches
+        # its stamp keeps its object and its .sa is not touched.
+        digest = hashlib.sha256(text + stamp.encode()).hexdigest()
+        chunk_digests.append((ch["name"], digest))
+        stamp_file = path[:-3] + ".stamp"
+        if (not os.environ.get("OCAML_SA_NO_CACHE")
+                and os.path.exists(path[:-3] + ".o")
+                and os.path.exists(stamp_file)
+                and open(stamp_file).read().strip() == digest):
+            results[ch["name"]] = (0.0, True, 0.0, [], None)
+            continue
+        open(path, "wb").write(text)
+        work.append((ch["sa_lines"],
+                     (ch["name"], ch["runtime"],
+                      [it.name for it in ch["funcs"]], path,
+                      list(externs), digest)))
+    t_split = time.time() - t0
+    if streamed:
+        # The build's identity without a whole-program hash: the
+        # chunk digests in link order. A comment-only edit streams
+        # the same chunks, every stamp hits, and this digest is
+        # what lets ld -- two to three seconds on the big target --
+        # be skipped with the same confidence the .sa digest gave
+        # the file path. A chunk that moved changes its digest and
+        # the manifest with it, so the skip cannot link a program
+        # nobody compiled.
+        mh = hashlib.sha256()
+        for name, digest in chunk_digests:
+            mh.update(("%s %s\n" % (name, digest)).encode())
+        build_stamp = "%s %s" % (mh.hexdigest(), stamp_tail)
+    if (not work and os.path.exists(a.out)
+            and os.path.exists(stamp_path)
+            and open(stamp_path).read().strip() == build_stamp
+            and not os.environ.get("OCAML_SA_NO_CACHE")):
+        backend_batch = {"wall_s": 0.0, "work_s": 0.0, "hits": 0,
+                         "misses": 0, "files": 0}
+        t_ld = 0.0
+        if a.stats:
+            sys.stderr.write(
+                "ocaml-sa: separate: chunks unchanged; %s is already "
+                "this build, ld skipped\n" % a.out)
+    else:
+        backend_batch, t_ld = build_chunks(
+            a, chunks, work, jobs, directory, build_stamp, stamp_path,
+            results)
+    write_manifest(a, chunks, results, notes, source, jobs, t_split,
+                   t_ld, backend_batch, directory, t0)
 
 
 if __name__ == "__main__":

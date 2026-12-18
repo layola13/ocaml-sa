@@ -1385,9 +1385,28 @@ type gfunc = {
   mutable g_guards : bool;
 }
 
-let rec eliminate_texts ?cache_dir ~jobs ~resolve texts =
-  let texts = List.filter (fun t -> t <> "") texts in
-  let texts = if texts = [] then [ "" ] else texts in
+(* [digests] runs parallel to [texts]: the digest of each section,
+   when the caller already knows it. The link's sections are unit
+   fragments, and a fragment that came out of the unit cache carries
+   its sections' digests with it, so an edit build does not re-hash
+   170MB of text that has not moved just to learn which summaries to
+   read. [None] for a section (the runtime, main) hashes it here.
+   [sa_digest] is false when the output streams straight to the
+   splitter: the index header then carries "-" instead of the whole
+   file's md5, because nobody downstream is going to check a file
+   that was never written, and hashing 150MB to fill a field with no
+   reader was one of the two whole-program hashes an edit paid. *)
+let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true) ~jobs ~resolve
+    texts =
+  let pairs =
+    match digests with
+    | Some ds when List.length ds = List.length texts ->
+        List.combine texts ds
+    | _ -> List.map (fun t -> (t, None)) texts
+  in
+  let pairs = List.filter (fun (t, _) -> t <> "") pairs in
+  let pairs = if pairs = [] then [ ("", None) ] else pairs in
+  let texts = List.map fst pairs in
   (* Fragments meet at line boundaries in everything the link emits.
      If one ever does not, the concatenated file has a line no
      fragment has, and the honest move is to analyse that file. *)
@@ -1396,7 +1415,8 @@ let rec eliminate_texts ?cache_dir ~jobs ~resolve texts =
     | t :: rest -> t.[String.length t - 1] = '\n' && boundaries_ok rest
   in
   if not (boundaries_ok texts) then
-    eliminate_texts ?cache_dir ~jobs ~resolve [ String.concat "" texts ]
+    eliminate_texts ?cache_dir ~sa_digest ~jobs ~resolve
+      [ String.concat "" texts ]
   else begin
     dce_t0 := Sys.time ();
     summary_hits := 0;
@@ -1404,7 +1424,13 @@ let rec eliminate_texts ?cache_dir ~jobs ~resolve texts =
     let texts = Array.of_list texts in
     let nfrag = Array.length texts in
     let digests =
-      Array.map (fun t -> Digest.to_hex (Digest.string t)) texts
+      Array.of_list
+        (List.map
+           (fun (t, d) ->
+             match d with
+             | Some d -> d
+             | None -> Digest.to_hex (Digest.string t))
+           pairs)
     in
     dce_mark "digest";
     let parsed =
@@ -1423,13 +1449,14 @@ let rec eliminate_texts ?cache_dir ~jobs ~resolve texts =
       nfrag > 1
       && Array.exists (fun p -> p.p_lead_body) parsed
     then
-      eliminate_texts ?cache_dir ~jobs ~resolve
+      eliminate_texts ?cache_dir ~sa_digest ~jobs ~resolve
         [ String.concat "" (Array.to_list texts) ]
     else
-      eliminate_parsed ~cache_dir ~jobs ~resolve texts digests parsed
+      eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests
+        parsed
   end
 
-and eliminate_parsed ~cache_dir ~jobs ~resolve texts digests parsed =
+and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let nfrag = Array.length texts in
   let warnings = ref [] in
   let warn w = if not (List.mem w !warnings) then warnings := w :: !warnings in
@@ -2174,7 +2201,7 @@ and eliminate_parsed ~cache_dir ~jobs ~resolve texts digests parsed =
       Some
         (Printf.sprintf "ocaml-sa-split-index 1 %d %s\npreamble %d\n%s"
            (String.length sa)
-           (Digest.to_hex (Digest.string sa))
+           (if sa_digest then Digest.to_hex (Digest.string sa) else "-")
            preamble_end (Buffer.contents index))
   in
   dce_mark "index digest";

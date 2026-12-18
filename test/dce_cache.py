@@ -79,7 +79,12 @@ def main():
         # summary caches stay.
         shutil.rmtree(os.path.join(proj, "_ocaml_sa_build",
                                    ".frontend-cache"), ignore_errors=True)
-        env = {"OCAML_SA_DCE_STATS": "1", "OCAML_SA_SEPARATE_STATS": "1"}
+        # KEEP_SA because this file's comparisons are over the whole
+        # .sa bytes; the streamed default writes none, and
+        # compile_perf.py is where streamed chunks are compared
+        # against the ones cut from a kept file.
+        env = {"OCAML_SA_DCE_STATS": "1", "OCAML_SA_SEPARATE_STATS": "1",
+               "OCAML_SA_KEEP_SA": "1"}
         env.update(extra or {})
         return run([os.path.join(HERE, "compile.sh"), "--separate",
                     "--project", proj, "-o", out], env)
