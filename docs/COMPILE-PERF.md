@@ -324,3 +324,94 @@ reads plus emitting 150MB into the pipe -- then the split, then
 `ld`. Cold is still bear's segment: `as` at about 85s of work is
 direct .o U2's target, assembly finishing behind it. Evidence is
 in komodo-evidence/ococ-compile-0.1.23/.
+
+## Emit was a hash lookup per line, and the index arrived first
+
+The streamed build left three incremental costs standing: DCE at
+about 3.1-3.3s of CPU, the split at about 1.3s, and `ld`. Profiling
+each before cutting any of them paid off in the first one.
+`OCAML_SA_DCE_TIMING=1` on a one-line edit split DCE into summary
+reads (0.9-1.3s), the worklist (about 0.6s), emit (1.1-1.5s) and
+the index tail (0.2-0.4s). Emit was the surprise: the loop asked a
+hash table, with a fresh tuple key, whether each of five million
+kept lines was the one rewrite an emptied init chunk leaves behind,
+and then the index builder walked every kept line a second time to
+collect its calls and amps, hashing each name into a stamp table.
+The summary reads were the honest cost they looked like: 2,392
+files, 107MB, of which open-plus-read is 0.06s and the rest is
+Marshal allocating the objects. The split's 1.3s was load_index
+(0.65-0.82s building 77k items with a set per function), partition
+(0.22s), and joining, hashing and newline-counting 150MB of chunk
+text (0.33s) to learn that 325 of 326 chunks were already built.
+
+The cuts, in the order the profile ranked them:
+
+**Emit asks once per function, and collects the index as it goes.**
+Which functions contain a rewrite -- main and its segments -- is a
+boolean array now, and the per-line question is an array read. The
+calls and amps the index needs are collected in the emit loop
+itself, deduplicated by stamps indexed on the fragment's reference
+ids. Those ids are the other half: a summary now carries each
+fragment's distinct @/& names once (`p_ref_names`) and occurrences
+as indexes into it, resolved against the program's tables once per
+build, where the worklist and the index used to hash a string per
+occurrence. The output buffer is sized for the program instead of
+half of it, and it leaves as a buffer: copying 150MB into a string
+so a pipe could read it was the index tail. Emit fell from
+1.1-1.5s to 0.41-0.61s of CPU, the index tail to 0.03-0.07s, and
+DCE on an edit to 1.95-2.77s. Summary shape changed, so the summary
+version moved to `dce-summary-2` and the first build after upgrade
+recomputes summaries in the workers, once.
+
+**The splitter reads the index while the SA is still in the pipe.**
+The stream already sent the index first; the splitter read all
+160MB before looking at it. It now reads the header and index,
+starts a drain thread copying the SA into a preallocated buffer,
+and parses and partitions during the transfer -- neither needs the
+SA's bytes, only its promised length, which the drain checks
+before a byte is trusted. Inside that, calls and amps are lists
+(DCE already deduplicated them; 77k sets were built to be iterated
+once), the partition filters amps onto the item instead of a
+parallel refs table, and a chunk's text is hashed and, when stale,
+written piece by piece from slices of the SA, so an unchanged chunk
+costs a hash and no join. Index version 2 adds each item's emitted
+line count as an eleventh field, which makes a chunk's .sa lines
+arithmetic instead of a newline scan; version 1 indexes still read,
+with the scan as fallback. The format stays item-shaped and
+versioned for bear's object mode; the only new field is the count.
+
+**`ld.lld` when it is there.** It links the 326 objects in about
+0.15s against GNU ld's 0.4s warm, for about a megabyte of binary
+(67,444,072 against 66,559,776 bytes on the big target).
+`OCAML_SA_LD` overrides, including back to plain `ld`, and the
+build stamp carries the linker -- in the splitter and in
+`frontend_cache.py`'s hot cutoff, spelled the same way -- so
+switching relinks instead of serving the other linker's binary.
+One cold-cache link in the readings below took 2.08s under lld;
+that is page cache, not the linker, and is not claimed either way.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, load about
+1.4-1.8 on the shared cell, compile plus --version/--help only.
+The main edit is a live line (`space_overhead` 80 to 81) and the
+json edit lengthens a string in a function body; the two accumulate:
+
+| build | wall | CPU | v0.1.23 wall / CPU |
+|---|---|---|---|
+| cold | 144.4s | 186.7s | 151.2 / 189.3 |
+| hot, nothing moved | 1.05s | 0.40s | 1.35 / 0.38 |
+| main.ml, one real line | 13.5s | 5.24s | 14.0 / 7.81 |
+| json.ml, length-changing body edit | 12.9s | 6.37s | 6.62 / 6.87 |
+
+The v0.1.23 incremental round ran at load about 3.4, so CPU is the
+comparison: main 7.81 to 5.24, json 6.87 to 6.37, with DCE at
+1.95s and 2.77s against about 3.1-3.3 before. Cold is still bear's
+segment: `as` at about 90s of work is direct .o U2's target,
+assembly finishing (33.3s) behind it, and the backend batch at
+96.0s of work. What is left in an edit is the summary reads
+(0.87-1.42s of CPU for 107MB of Marshal), the worklist, and the
+split's index parse -- the next cuts there are slimmer summaries
+or a partition the frontend hands over, both bigger than this
+section. The 326 chunk files after the json edit are byte-identical
+to the ones cut from a kept .sa through the file path and the
+version 2 index. Evidence is in
+komodo-evidence/ococ-compile-0.1.24-final/.

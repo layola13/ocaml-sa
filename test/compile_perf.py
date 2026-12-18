@@ -134,6 +134,26 @@ def main():
           r.returncode == 0 and not os.path.exists(out + ".sa")
           and run([out]).stdout == "42 43,44\n")
 
+    # The linker is part of the build stamp: switching it relinks
+    # with the named linker instead of serving the other linker's
+    # binary from the hot cutoff, and switching back does too.
+    import json as _json
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out],
+            dict(env, OCAML_SA_LD="ld"))
+    man = _json.load(open(out + ".units/manifest.json"))
+    check("linker switch relinks with ld",
+          r.returncode == 0 and man.get("linker") == "ld"
+          and "ld skipped" not in r.stderr
+          and run([out]).stdout == "42 43,44\n", r.stderr[-300:])
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", out], env)
+    man = _json.load(open(out + ".units/manifest.json"))
+    check("linker switch back relinks",
+          r.returncode == 0
+          and man.get("linker") == (shutil.which("ld.lld") or "ld")
+          and run([out]).stdout == "42 43,44\n", r.stderr[-300:])
+
     # A real change after cache hits, then back. The restore has
     # to serve the restored program, not whichever cache layer
     # remembered the edited one.

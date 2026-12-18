@@ -52,6 +52,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -129,16 +130,20 @@ def check(a, cmd, t0):
     if stored != key or not os.path.exists(a.out):
         return 3
     # The splitter's stamp tail: backend, its size and mtime, the
-    # chunk budgets, constprop. The frontend key cannot see any of
-    # those move, and a hot hit that skipped a backend swap would
-    # serve the old backend's binary as the new one's.
+    # chunk budgets, constprop, the linker. The frontend key cannot
+    # see any of those move, and a hot hit that skipped a backend
+    # swap would serve the old backend's binary as the new one's.
+    # The linker choice spells split_units.py's choose_linker; keep
+    # them in step.
     try:
         st = os.stat(a.backend)
-        tail = "%s %d %d %s %s constprop=%s" % (
+        linker = (os.environ.get("OCAML_SA_LD")
+                  or shutil.which("ld.lld") or "ld")
+        tail = "%s %d %d %s %s constprop=%s ld=%s" % (
             a.backend, st.st_size, int(st.st_mtime),
             os.environ.get("OCAML_SA_UNIT_LINES", "60000"),
             os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
-            os.environ.get("SA_NO_CONSTPROP", ""))
+            os.environ.get("SA_NO_CONSTPROP", ""), linker)
         stamp = open(a.stamp).read().strip()
     except OSError:
         return 3

@@ -4,6 +4,49 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.24 — emit 不再逐行查哈希，索引先到拆分器先剖
+
+- 增量剩余三块先剖后砍。DCE 3.1-3.3s CPU 里 emit 占 1.1-1.5s：
+  每条保留行都拿新元组键查一次 rewrites 哈希表，问它是不是空 init
+  chunk 留下的那一行改写，索引构建再把保留行走第二遍收集 calls/amps
+  并逐名哈希去重。现在含改写的函数（main 与 segment）是一张布尔表，
+  逐行问题是数组读；calls/amps 在 emit 循环里顺手收集，去重戳按
+  fragment 的引用编号索引。摘要也改成每 fragment 的不同 @/& 名只存
+  一份（p_ref_names），出现处存编号，每构建对程序表解析一次，
+  worklist 和索引不再逐出现哈希字符串。输出 Buffer 按程序大小
+  预分配并以 Buffer 形态离开，不再为管道拷贝 150MB 成 string。
+  emit 降到 0.41-0.61s CPU，索引尾巴 0.2-0.4 降到 0.03-0.07s，
+  增量 DCE 1.95-2.77s。摘要形状变了，版本升 dce-summary-2，
+  升级后首编在 worker 里重算一次摘要。摘要读本身没动：2392 文件
+  107MB，open 加 read 只 0.06s，成本在 Marshal 分配，0.87-1.42s
+  是下一刀的靶子。
+- 拆分器先读索引、边排空管道边解析分区：流本来就索引在前，旧形状
+  却读满 160MB 才看。索引解析（77k item）加 partition 与 SA 传输
+  重叠，drain 线程把 SA 拷进预分配 buffer，长度对不上响亮停。
+  calls/amps 改 list（DCE 已去重，77k 个 set 建了只迭代一次），
+  partition 把 amps 过滤回 item 本身不再建平行 refs 表，chunk 文本
+  按 SA 切片逐片哈希、过期才逐片写，未变 chunk 不再 join 150MB。
+  索引升 v2：第 11 字段是 item 的 emit 行数，chunk 的 .sa 行数改
+  算术不再扫换行；v1 索引照读，扫描作回退。格式仍是 item 形状带
+  版本，给 bear 的 object mode 留的面没动，只多了行数字段。
+- 链接优先 ld.lld（PATH 上有就用，OCAML_SA_LD 可覆盖回 ld）：
+  326 个对象热链约 0.15s 对 GNU ld 约 0.4s，代价二进制大约 0.9MB。
+  构建 stamp 带 linker，拆分器与 frontend_cache 热截止同口径，
+  切换 linker 必须重链而不是拿另一个 linker 的二进制冒充。
+- 读数（ococ 0.1.24 ff080bf，四 job，load 约 1.4-1.8，CPU 为准，
+  只编译加 --version/--help，未联网测试）：冷编 144.4s 墙钟 /
+  186.7s CPU（旧 151.2/189.3，load 不同；as 约 90s 工作量仍是
+  bear 直出 .o U2 的靶子）；热 1.05/0.40；main 真改 13.5/5.24
+  （旧第二轮 14.0/7.81，load 约 3.4）；json 变长 12.9/6.37
+  （旧 6.62/6.87）。增量 CPU 两项都降，墙钟受 load 与 ld 页缓存
+  影响不直接比。json 编辑后 326 个 chunk 与 kept .sa 文件路径
+  （索引 v2）切的逐字节相同。细节在 docs/COMPILE-PERF.md，
+  证据 komodo-evidence/ococ-compile-0.1.24-final/。
+- 门禁：全量 214 过 1 败（19m42s），唯一败是 signals 段 pty.real
+  30s 超时，单项复跑 signals 全绿（12 PASS，FAILURES: none），
+  按负载波动记，不冒充全绿。compile-perf 扩到 41 例（linker
+  切换重链两例），seplink 26、dce-cache 18、sweep 同绿。
+
 ## 0.1.23 — 整份 .sa 不落盘了，索引直交拆分器
 
 - separate 项目构建里拆分器是 .sa 的唯一读者，那份 150MB 却要写、

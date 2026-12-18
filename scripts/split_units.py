@@ -101,12 +101,29 @@ index goes straight to chunking, the build's identity is the chunk
 digests in link order, and unchanged chunks skip ld. The file path
 stays for a saved .sa, a single file, and OCAML_SA_KEEP_SA=1.
 
+The stream is read in two parts so the index parse and the
+partition overlap the SA's trip through the pipe: the header and
+index are read first, a drain thread copies the SA while this
+process parses 77k items and partitions them, and the chunk phase
+waits for the drain. Index version 2 adds each item's emitted line
+count, which is what lets a chunk's .sa lines be arithmetic instead
+of a newline scan over 150MB; version 1 indexes still read, with
+the scan as their fallback. Chunk text is hashed and, when stale,
+written piece by piece from slices of the SA, so an unchanged chunk
+costs a hash and no 150MB join. Linking prefers ld.lld when it is
+on PATH (OCAML_SA_LD overrides): on the big target it links the
+326 objects in about 0.15s against GNU ld's 0.4s warm, at about a
+megabyte of binary size, and the build stamp carries the linker so
+switching relinks instead of reusing the other linker's output.
+
 usage: split_units.py (PROG.sa | -) --backend PATH --out PROG
                       [--dir DIR] [--jobs N] [--budget-lines N]
                       [--budget-funcs N] [--stats]
 """
 import argparse
 import concurrent.futures
+import shutil
+import threading
 import hashlib
 import json
 import os
@@ -134,12 +151,13 @@ class Item:
     into chunk files was work with no reader, and the index path
     never has to look inside a body at all.
     """
-    __slots__ = ("kind", "name", "order", "nbody", "vt", "calls", "amps",
+    __slots__ = ("kind", "name", "order", "nbody", "nlines", "vt",
+                 "calls", "amps",
                  "_sa", "_span", "_head_span", "_text", "_head")
 
     def __init__(self, kind, name, order):
         self.kind, self.name, self.order = kind, name, order
-        self.nbody, self.vt = 0, None
+        self.nbody, self.nlines, self.vt = 0, None, None
         self.calls, self.amps = set(), set()
         self._sa = self._span = self._head_span = None
         self._text = self._head = None
@@ -158,8 +176,21 @@ class Item:
     def lines(self):
         return 1 + self.nbody
 
+    def text_piece(self, view):
+        # A slice of the SA without copying it: hashing and writing
+        # a chunk piece by piece is what lets an unchanged chunk
+        # skip the join entirely.
+        if self._text is not None:
+            return self._text
+        return view[self._span[0]:self._span[1]]
 
-def load_index(index_bytes, sa, sa_digest):
+    def head_piece(self, view):
+        if self._head is not None:
+            return self._head
+        return view[self._head_span[0]:self._head_span[1]]
+
+
+def load_index(index_bytes, sa, sa_digest, sa_len=None):
     """DCE's split index, when it describes exactly these bytes.
 
     bin/dce.ml writes it while the offsets are in hand: where every
@@ -176,7 +207,12 @@ def load_index(index_bytes, sa, sa_digest):
     the index and the bytes arrived in one pipe from one run, the
     header's digest field is "-" because nobody hashed the whole
     program to fill it, and the size is the check that remains.
-    [sa_digest] is None exactly then.
+    [sa_digest] is None exactly then. Streamed, [sa] may also be
+    None while a drain thread is still copying it out of the pipe:
+    the parse and the partition need only the index, so they run
+    during the transfer, and the caller fills in each item's [_sa]
+    and the preamble once the bytes land. [sa_len] is the header's
+    promised size either way.
 
     The format is item-shaped rather than chunk-shaped, which is the
     room bear's batch cache and direct object mode need: chunking is
@@ -194,19 +230,23 @@ def load_index(index_bytes, sa, sa_digest):
         lines = index_bytes.split(b"\n")
         head = lines[0].split(b" ")
         want = sa_digest.encode() if sa_digest is not None else b"-"
+        if sa_len is None:
+            sa_len = len(sa)
         if (len(head) != 4 or head[0] != b"ocaml-sa-split-index"
-                or head[1] != b"1" or int(head[2]) != len(sa)
+                or head[1] not in (b"1", b"2") or int(head[2]) != sa_len
                 or head[3] != want):
             sys.stderr.write("ocaml-sa: separate: the split index does "
                              "not describe this .sa; reading the text\n")
             return None
         preamble_end = int(lines[1].split(b" ")[1])
-        preamble = sa[:preamble_end].split(b"\n")
-        if preamble and preamble[-1] == b"":
-            preamble.pop()
-        if preamble_end == 0:
-            preamble = []
-        kinds = {b"f": "func", b"c": "const", b"e": "extern"}
+        if sa is None:
+            preamble = preamble_end  # resolved by the caller
+        else:
+            preamble = sa[:preamble_end].split(b"\n")
+            if preamble and preamble[-1] == b"":
+                preamble.pop()
+            if preamble_end == 0:
+                preamble = []
         items = []
         append = items.append
         for line in lines[2:]:
@@ -214,18 +254,22 @@ def load_index(index_bytes, sa, sa_digest):
                 continue
             f = line.split(b" ")
             it = Item.__new__(Item)
-            it.kind = kinds[f[0]]
+            it.kind = f[0]
             it.name = f[1].decode()
             it.order = len(items)
             it._sa = sa
             it._span = (int(f[2]), int(f[5]))
             it._head_span = (int(f[3]), int(f[4]))
             it.nbody = int(f[6])
+            # Version 2's eleventh field; a version 1 index leaves
+            # the line count to be scanned out of the text.
+            it.nlines = int(f[10]) if len(f) > 10 else None
             it.vt = None if f[7] == b"-" else f[7].decode()
-            it.calls = set() if f[8] == b"-" \
-                else set(f[8].decode().split(","))
-            it.amps = set() if f[9] == b"-" \
-                else set(f[9].decode().split(","))
+            # Lists, not sets: DCE already deduplicated them, and
+            # building 77k sets to iterate them once was a visible
+            # slice of this function's time on an edit.
+            it.calls = [] if f[8] == b"-" else f[8].decode().split(",")
+            it.amps = [] if f[9] == b"-" else f[9].decode().split(",")
             it._text = None
             it._head = None
             append(it)
@@ -248,7 +292,7 @@ def parse(sa):
     and if it starts to, someone has to decide which object it
     belongs in rather than have this script guess.
     """
-    if isinstance(sa, bytes):
+    if isinstance(sa, (bytes, bytearray)):
         sa = sa.decode()
     items, pending, cur, preamble = [], [], None, None
     trivia_of, body_of = {}, {}
@@ -272,7 +316,8 @@ def parse(sa):
             trivia, pending = pending, []
             if preamble is None:
                 preamble, trivia = trivia, []
-            cur = Item(kind, name, len(items))
+            cur = Item({"func": b"f", "const": b"c",
+                        "extern": b"e"}[kind], name, len(items))
             cur._head = line.encode()
             trivia_of[cur.order] = trivia
             body_of[cur.order] = []
@@ -289,6 +334,7 @@ def parse(sa):
     for it in items:
         body = body_of[it.order]
         it.nbody = len(body)
+        it.nlines = len(trivia_of[it.order]) + 1 + len(body)
         it._text = "\n".join(trivia_of[it.order]
                              + [it._head.decode()] + body).encode()
         # Direct calls and const addresses, which is all a body can
@@ -303,15 +349,17 @@ def parse(sa):
                 it.calls.update(CALL_REF.findall(line))
             if "&" in line:
                 it.amps.update(AMP_REF.findall(line))
+        it.calls = list(it.calls)
+        it.amps = list(it.amps)
     return [l.encode() for l in (preamble or [])], items
 
 
 # ---------- the partition ----------
 
 def partition(items, budget_lines, budget_funcs):
-    funcs = {it.name: it for it in items if it.kind == "func"}
-    consts = {it.name: it for it in items if it.kind == "const"}
-    externs = {it.name: it for it in items if it.kind == "extern"}
+    funcs = {it.name: it for it in items if it.kind == b"f"}
+    consts = {it.name: it for it in items if it.kind == b"c"}
+    externs = {it.name: it for it in items if it.kind == b"e"}
     if len(funcs) + len(consts) + len(externs) != len(items):
         die("duplicate top-level names in the .sa; the frontend's counters "
             "should make that impossible")
@@ -324,10 +372,13 @@ def partition(items, budget_lines, budget_funcs):
                 die("vtable %s names %s, which the program does not define"
                     % (name, it.vt))
             vt[name] = it.vt
-    refs = {n: (it.calls, {c for c in it.amps if c in consts})
-            for n, it in funcs.items()}
-    for name, (calls, _) in refs.items():
-        for c in calls:
+    # An &name is a const reference only if this program defines
+    # that const; the rest is address-of-local in the runtime. The
+    # filter lands on the item itself rather than in a parallel
+    # refs table the chunk phase then has to look up per function.
+    for name, it in funcs.items():
+        it.amps = [c for c in it.amps if c in consts]
+        for c in it.calls:
             if c not in funcs and c not in externs:
                 die("%s calls @%s, which is neither defined nor declared"
                     % (name, c))
@@ -339,12 +390,15 @@ def partition(items, budget_lines, budget_funcs):
     # name and give main's calls their own object. They ride with
     # the runtime, beside the main that calls them, and name the
     # init chunks they call through externs like main does.
-    segments = [it for it in items if it.kind == "func"
+    segments = [it for it in items if it.kind == b"f"
+                and it.name.startswith("ocaml_init_segment_")
                 and re.match(r"ocaml_init_segment_\d+$", it.name)]
+    segment_names = {it.name for it in segments}
     inits = [it for it in items
-             if it.kind == "func" and re.match(r"ocaml_init_.+_\d+$", it.name)
-             and it not in segments]
-    hand = [it for it in items if it.kind == "func"
+             if it.kind == b"f" and it.name.startswith("ocaml_init_")
+             and re.match(r"ocaml_init_.+_\d+$", it.name)
+             and it.name not in segment_names]
+    hand = [it for it in items if it.kind == b"f"
             and not it.name.startswith(("ocaml_fn_", "ocaml_init_"))
             and it.name != "main"] + segments
     # A unit owns its init chunks and everything they reach through
@@ -372,7 +426,7 @@ def partition(items, budget_lines, budget_funcs):
                                                        owner[name]))
                 continue
             owner[name] = unit
-            for c in refs[name][1]:
+            for c in funcs[name].amps:
                 target = vt.get(c)
                 if target and target.startswith("ocaml_fn_"):
                     stack.append(target)
@@ -419,16 +473,31 @@ def partition(items, budget_lines, budget_funcs):
         die("the partition lost or duplicated functions (%d placed, %d in "
             "the program); refusing to link a program that is not the one "
             "DCE produced" % (len(seen), len(funcs)))
-    return chunks, funcs, consts, externs, vt, refs, notes
+    return chunks, funcs, consts, externs, vt, notes
 
 
-def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs, orders):
+def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
+                 view):
+    """One chunk's .sa as pieces, in the order the joined file had.
+
+    The pieces are slices of the SA (memoryviews, no copy) and the
+    small synthesized heads. Hashing them with a newline after each
+    is hashing the joined text, and writing them the same way is
+    writing it, so an unchanged chunk -- 325 of 326 on an edit --
+    never pays for a join of its text, and the changed one never
+    pays for a second copy. The line count is arithmetic on the
+    same pieces: one newline per piece from the join, plus each
+    function item's internal newlines, which the index's line count
+    knows (trivia, head and kept body, minus the last line's own
+    newline, which the span excludes and the join puts back). A
+    version 1 index does not carry the count, and there the scan
+    over the piece is the fallback.
+    """
     local = {it.name for it in chunk["funcs"]}
     wanted_consts, foreign, used_externs = set(), set(), set()
     for it in chunk["funcs"]:
-        calls, cs = refs[it.name]
-        wanted_consts |= cs
-        for c in calls:
+        wanted_consts.update(it.amps)
+        for c in it.calls:
             if c in externs:
                 used_externs.add(c)
             elif c not in local:
@@ -447,9 +516,9 @@ def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs, orders):
                 "scripts/split_units.py" % chunk["name"]).encode())
     out.extend(preamble)
     for name in sorted(used_externs, key=orders.get):
-        out.append(externs[name].head)
+        out.append(externs[name].head_piece(view))
     for name in sorted(foreign, key=orders.get):
-        head = funcs[name].head
+        head = bytes(funcs[name].head_piece(view))
         if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
         # The definition's own header, so the signature cannot drift
@@ -457,12 +526,18 @@ def chunk_sa(chunk, preamble, funcs, consts, externs, vt, refs, orders):
         out.append(b"@extern " + head[1:-1])
     out.append(b"")
     for name in sorted(wanted_consts, key=orders.get):
-        out.append(consts[name].head)
+        out.append(consts[name].head_piece(view))
+    sa_lines = len(out)
     for it in chunk["funcs"]:
         out.append(b"")
-        out.append(it.text())
-    return b"\n".join(out) + b"\n", sorted(foreign), sorted(wanted_consts)
-
+        piece = it.text_piece(view)
+        out.append(piece)
+        sa_lines += 2
+        if it.nlines is not None:
+            sa_lines += it.nlines - 1
+        else:
+            sa_lines += bytes(piece).count(b"\n")
+    return out, sorted(foreign), sorted(wanted_consts), sa_lines
 
 # ---------- the assembly: one prelude, and the glue ----------
 
@@ -742,8 +817,20 @@ def finish_chunk(job):
     return name, t_as, False, finish_s, stubs, finished.count("\n")
 
 
+def choose_linker():
+    # ld.lld links the big target's 326 objects in about 0.15s
+    # against GNU ld's 0.4s warm, for about a megabyte of binary.
+    # OCAML_SA_LD overrides, including back to plain ld; the build
+    # stamp carries the choice, and scripts/frontend_cache.py
+    # spells the same choice for its hot cutoff -- keep them in
+    # step, or the hot path misses and only the chunk cutoff saves
+    # the build.
+    return (os.environ.get("OCAML_SA_LD")
+            or shutil.which("ld.lld") or "ld")
+
+
 def build_chunks(a, chunks, work, jobs, directory, build_stamp,
-                 stamp_path, results):
+                 stamp_path, results, linker):
     # Longest first. Chunk order is unit order, and the biggest
     # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
     # so the old schedule saved its longest jobs for the tail. The
@@ -768,13 +855,13 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
                 r = finish_chunk(job)
                 results[r[0]] = r[1:]
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
-    t_ld = run(["ld", "-o", a.out] + objects)
+    t_ld = run([linker, "-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
     return backend_batch, t_ld
 
 
 def write_manifest(a, chunks, results, notes, source, jobs, t_split,
-                   t_ld, backend_batch, directory, t0):
+                   t_ld, backend_batch, directory, t0, linker):
     manifest = []
     for ch in chunks:
         ta, cached, finish_s, stubs, asm_lines = results[ch["name"]]
@@ -798,7 +885,8 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
         })
     doc = {"source": "<stream>" if a.sa == "-" else os.path.basename(a.sa), "items_from": source,
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
-           "jobs": jobs, "notes": notes, "chunks": manifest,
+           "jobs": jobs, "linker": linker,
+           "notes": notes, "chunks": manifest,
            "split_s": round(t_split, 3), "ld_s": round(t_ld, 3),
            "backend_batch": {k: (round(v, 3) if isinstance(v, float) else v)
                              for k, v in backend_batch.items()},
@@ -814,7 +902,7 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
             "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
             "backend batch %.2fs wall / %.2fs of work (%d files, "
             "%d cache hits, %d misses), finish %.2fs, as %.2fs, "
-            "ld %.2fs, wall %.2fs on %d jobs, %d chunks cached, "
+            "ld %.2fs (%s), wall %.2fs on %d jobs, %d chunks cached, "
             "items from %s\n"
             % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
                sum(m["functions"] for m in manifest), biggest["name"],
@@ -823,7 +911,8 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
                backend_batch["files"], backend_batch["hits"],
                backend_batch["misses"],
                sum(m["finish_s"] for m in manifest),
-               sum(m["as_s"] for m in manifest), t_ld, doc["total_s"], jobs,
+               sum(m["as_s"] for m in manifest), t_ld,
+               os.path.basename(linker), doc["total_s"], jobs,
                sum(1 for m in manifest if m["cached"]), source))
 
 
@@ -858,12 +947,17 @@ def main():
     # price is one rebuild of finish+as on upgrade, with bear's
     # batch cache serving the .s.
     constprop = os.environ.get("SA_NO_CONSTPROP", "")
+    linker = choose_linker()
     st0 = os.stat(a.backend)
-    stamp_tail = "%s %d %d %d %d constprop=%s" % (
+    # The linker is in the tail for the same reason constprop is:
+    # switching it must relink, not reuse the other linker's binary
+    # under a stamp that cannot tell them apart.
+    stamp_tail = "%s %d %d %d %d constprop=%s ld=%s" % (
         a.backend, st0.st_size, int(st0.st_mtime),
-        a.budget_lines, a.budget_funcs, constprop)
+        a.budget_lines, a.budget_funcs, constprop, linker)
     stamp_path = os.path.join(directory, ".build-stamp")
     streamed = a.sa == "-"
+    drain = None
     if streamed:
         # The frontend streamed the index and the SA in one pipe
         # (--split-stream): no whole .sa was written, so there is
@@ -871,31 +965,60 @@ def main():
         # the index against. The header's lengths are the framing;
         # anything else is a frontend that died mid-stream, and
         # that stops the build rather than chunking half a program.
-        data = sys.stdin.buffer.read()
-        nl = data.find(b"\n")
-        head = data[:nl].split(b" ") if nl >= 0 else []
+        #
+        # The index is read first and the SA drained by a thread
+        # while this process parses and partitions: the index parse
+        # alone was most of a second on the big target, serial after
+        # a 150MB pipe transfer it does not depend on. The drain
+        # copies into a preallocated buffer; the chunk phase joins
+        # it and checks the promised length before trusting a byte.
+        stream = sys.stdin.buffer
+        header = stream.readline()
+        head = header.split()
         if len(head) != 4 or head[0] != b"ocaml-sa-split-stream" \
                 or head[1] != b"1":
             die("stdin is not an ocaml-sa split stream (header %r); "
                 "the frontend writes it with --split-stream"
-                % data[:80])
+                % header[:80])
         index_len, sa_len = int(head[2]), int(head[3])
-        if len(data) != nl + 1 + index_len + sa_len:
+        index_bytes = b""
+        while len(index_bytes) < index_len:
+            part = stream.read(index_len - len(index_bytes))
+            if not part:
+                break
+            index_bytes += part
+        if len(index_bytes) != index_len:
             die("split stream truncated: header promises %d index + "
-                "%d SA bytes, stdin gave %d"
-                % (index_len, sa_len, len(data) - nl - 1))
-        index_bytes = data[nl + 1:nl + 1 + index_len]
-        sa_bytes = data[nl + 1 + index_len:]
-        # The clock starts when the stream lands: reading stdin
-        # waits on the frontend, and counting its wall as split
-        # time would make the stats lie in exactly the builds this
-        # path exists to speed up. The compile's wall is the
-        # driver's to report.
+                "%d SA bytes, stdin gave %d index bytes"
+                % (index_len, sa_len, len(index_bytes)))
+        # The clock starts when the index lands: reading stdin
+        # before that waits on the frontend, and counting its wall
+        # as split time would make the stats lie in exactly the
+        # builds this path exists to speed up. What follows --
+        # parse, partition, and whatever of the SA transfer they
+        # did not cover -- is this process's wall to report.
         t0 = time.time()
+        sa_buf = bytearray(sa_len)
+        drained = [0]
+
+        def drain_sa():
+            view = memoryview(sa_buf)
+            off = 0
+            while off < sa_len:
+                n = stream.readinto(view[off:])
+                if not n:
+                    break
+                off += n
+            drained[0] = off
+
+        drain = threading.Thread(target=drain_sa, daemon=True)
+        drain.start()
+        sa_bytes = None
         sa_digest = None
         build_stamp = None  # decided by the chunk digests below
     else:
         sa_bytes = open(a.sa, "rb").read()
+        sa_len = len(sa_bytes)
         # md5 rather than sha256, because the split index carries the
         # digest DCE computed with OCaml's Digest and one hash of 150MB
         # is enough. It is a cache key here, not a security claim.
@@ -933,30 +1056,58 @@ def main():
                 "ocaml-sa: separate: .sa digest unchanged; %s is "
                 "already this build (%.2fs)\n" % (a.out, time.time() - t0))
         return
-    loaded = load_index(index_bytes, sa_bytes, sa_digest)
+    loaded = load_index(index_bytes, sa_bytes, sa_digest, sa_len)
     source = "index" if loaded else "text"
-    preamble, items = loaded or parse(sa_bytes)
-    chunks, funcs, consts, externs, vt, refs, notes = partition(
-        items, a.budget_lines, a.budget_funcs)
+    if loaded:
+        preamble, items = loaded
+        chunks, funcs, consts, externs, vt, notes = partition(
+            items, a.budget_lines, a.budget_funcs)
+    if drain is not None:
+        drain.join()
+        if drained[0] != sa_len:
+            die("split stream truncated: header promises %d SA "
+                "bytes, stdin gave %d" % (sa_len, drained[0]))
+        sa_bytes = sa_buf
+    if not loaded:
+        preamble, items = parse(sa_bytes)
+        chunks, funcs, consts, externs, vt, notes = partition(
+            items, a.budget_lines, a.budget_funcs)
+    elif streamed:
+        # The items were parsed against a promise; now the bytes
+        # are here, so the preamble resolves and each item learns
+        # where its text lives.
+        preamble = sa_bytes[:preamble].split(b"\n")
+        if preamble and preamble[-1] == b"":
+            preamble.pop()
+        for it in items:
+            it._sa = sa_bytes
     stamp = "%s %d %d %s constprop=%s" % (
         a.backend, st0.st_size, int(st0.st_mtime),
         os.path.basename(__file__), constprop)
     orders = {it.name: it.order for it in items}
+    view = memoryview(sa_bytes)
     manifest, work, results = [], [], {}
     chunk_digests = []
     for ch in chunks:
-        text, foreign, cs = chunk_sa(ch, preamble, funcs, consts, externs,
-                                     vt, refs, orders)
+        pieces, foreign, cs, sa_lines = chunk_pieces(
+            ch, preamble, funcs, consts, externs, vt, orders, view)
         path = os.path.join(directory, ch["name"] + ".sa")
         ch.update(sa=path, foreign=foreign, consts=cs,
-                  sa_lines=text.count(b"\n"))
-        # Content addressing, decided while the text is in hand. The
-        # old shape read every chunk file back to compare it, wrote
-        # the ones that moved, and then hashed the files again inside
-        # the workers -- three passes over 150MB to learn that 326 of
-        # 327 chunks were already built. A chunk whose digest matches
-        # its stamp keeps its object and its .sa is not touched.
-        digest = hashlib.sha256(text + stamp.encode()).hexdigest()
+                  sa_lines=sa_lines)
+        # Content addressing, decided while the pieces are in hand.
+        # The old shape read every chunk file back to compare it,
+        # wrote the ones that moved, and then hashed the files again
+        # inside the workers -- three passes over 150MB to learn
+        # that 326 of 327 chunks were already built. A chunk whose
+        # digest matches its stamp keeps its object and its .sa is
+        # not touched, and now its text is not even joined: the
+        # hash runs over slices of the SA.
+        h = hashlib.sha256()
+        for piece in pieces:
+            h.update(piece)
+            h.update(b"\n")
+        h.update(stamp.encode())
+        digest = h.hexdigest()
         chunk_digests.append((ch["name"], digest))
         stamp_file = path[:-3] + ".stamp"
         if (not os.environ.get("OCAML_SA_NO_CACHE")
@@ -965,7 +1116,10 @@ def main():
                 and open(stamp_file).read().strip() == digest):
             results[ch["name"]] = (0.0, True, 0.0, [], None)
             continue
-        open(path, "wb").write(text)
+        with open(path, "wb") as f:
+            for piece in pieces:
+                f.write(piece)
+                f.write(b"\n")
         work.append((ch["sa_lines"],
                      (ch["name"], ch["runtime"],
                       [it.name for it in ch["funcs"]], path,
@@ -998,9 +1152,9 @@ def main():
     else:
         backend_batch, t_ld = build_chunks(
             a, chunks, work, jobs, directory, build_stamp, stamp_path,
-            results)
+            results, linker)
     write_manifest(a, chunks, results, notes, source, jobs, t_split,
-                   t_ld, backend_batch, directory, t0)
+                   t_ld, backend_batch, directory, t0, linker)
 
 
 if __name__ == "__main__":

@@ -20153,7 +20153,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.23 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.24 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -20979,7 +20979,10 @@ let () =
     in
     let sa, split_index =
       if not !dce then
-        (resolve_slots regions (String.concat "" texts), None)
+        (let text = resolve_slots regions (String.concat "" texts) in
+         let b = Buffer.create (String.length text) in
+         Buffer.add_string b text;
+         (b, None))
       else
         let sa, st, index =
           time_it "dce" (fun () ->
@@ -21000,14 +21003,14 @@ let () =
              as a missing .idx did. *)
           let index = Option.value split_index ~default:"" in
           Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
-            (String.length index) (String.length sa);
+            (String.length index) (Buffer.length sa);
           output_string stdout index;
-          output_string stdout sa;
+          Buffer.output_buffer stdout sa;
           flush stdout)
     else
       time_it "write-sa" (fun () ->
           let oc = open_out_bin output in
-          output_string oc sa;
+          Buffer.output_buffer oc sa;
           close_out oc;
           (* The split index travels with the .sa it describes, and a
              build that cannot spell one removes the last build's

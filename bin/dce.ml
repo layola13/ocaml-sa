@@ -297,7 +297,13 @@ type func_parse = {
   fp_params : string list;
   fp_bounce : string option;
   fp_ref_start : int array; (* body lines + 1 *)
-  fp_refs : string array;
+  fp_refs : int array;
+    (* Indexes into the fragment's [p_ref_names]. A name like
+       ocaml_alloc occurs hundreds of thousands of times and the
+       worklist used to hash the string at every occurrence to learn
+       which function, extern or const it meant; the fragment's
+       distinct names are resolved once per build instead, and an
+       occurrence is an array read. *)
   fp_ref_kind : bytes;
   fp_init_calls : (int * string * string * string) list;
     (* In main and its segments only: line, result, callee, carry. *)
@@ -330,6 +336,7 @@ type parsed = {
   p_slot_ref : bytes; (* per line: contains a symbolic slot reference *)
   p_preamble : int * int;
   p_items : item array;
+  p_ref_names : string array; (* the fragment's distinct @/& names *)
   p_tail : int * int;
   p_lead_body : bool;
     (* Lines before the first item that are neither trivia nor an
@@ -536,14 +543,25 @@ let parse_fragment ~first text =
   flush !pending;
   let tail = (!pending, !count) in
   ignore seen_item;
-  (* Intern reference names inside the fragment. ocaml_alloc alone
-     appears hundreds of thousands of times, and Marshal shares what
-     is physically one string, so the summary on disk stays a summary. *)
+  (* Intern reference names inside the fragment, as small integers.
+     ocaml_alloc alone appears hundreds of thousands of times; the
+     summary carries each distinct name once, in [p_ref_names], and
+     occurrences are indexes into it. *)
   let intern_tbl = Hashtbl.create 256 in
-  let intern s =
+  let intern_names = ref [] and intern_count = ref 0 in
+  let intern_id s =
     match Hashtbl.find_opt intern_tbl s with
-    | Some s -> s
-    | None -> Hashtbl.add intern_tbl s s; s
+    | Some i -> i
+    | None ->
+        let i = !intern_count in
+        incr intern_count;
+        Hashtbl.add intern_tbl s i;
+        intern_names := s :: !intern_names;
+        i
+  in
+  let intern s =
+    ignore (intern_id s);
+    s
   in
   let globals_text = string_of_int globals_base in
   let mentions_globals s =
@@ -597,7 +615,7 @@ let parse_fragment ~first text =
           ref_start.(k) <- !total;
           List.iter
             (fun (kind, r) ->
-              refs := intern r :: !refs;
+              refs := intern_id r :: !refs;
               kinds := kind :: !kinds;
               incr total)
             (refs_in s);
@@ -674,9 +692,10 @@ let parse_fragment ~first text =
       i_vtable = (if kind = Const then vtable_target head_text else None);
       i_func = func }
   in
+  let p_items = Array.of_list (List.rev_map build_item !items) in
   { p_off; p_ends_nl = ends_nl; p_slot_ref;
-    p_preamble = (0, !preamble_end);
-    p_items = Array.of_list (List.rev_map build_item !items);
+    p_preamble = (0, !preamble_end); p_items;
+    p_ref_names = Array.of_list (List.rev !intern_names);
     p_tail = tail; p_lead_body = !lead_body }
 
 (* ---------- classification: what each instruction is ---------- *)
@@ -1251,7 +1270,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-1"
+let summary_version = "dce-summary-2"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -1262,15 +1281,15 @@ let cache_key parts =
        (String.concat "\n" (summary_version :: Lazy.force binary_digest :: parts)))
 
 let cache_read dir name =
-  let f = Filename.concat dir name in
-  if not (Sys.file_exists f) then None
-  else
-    try
-      let ic = open_in_bin f in
-      let v = Marshal.from_channel ic in
-      close_in ic;
-      Some v
-    with _ -> None
+  (* No existence check first: an edit build reads a few thousand
+     summaries, and a stat per file to learn what the open would
+     have said is a syscall spent on nothing. *)
+  try
+    let ic = open_in_bin (Filename.concat dir name) in
+    let v = Marshal.from_channel ic in
+    close_in ic;
+    Some v
+  with _ -> None
 
 let cache_write dir name v =
   try
@@ -1600,21 +1619,29 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
     fetch ~cache_dir ~jobs
       (Array.mapi
          (fun fi t ->
-           let edges =
-             Array.to_list parsed.(fi).p_items
-             |> List.filter_map (fun it ->
-                    let i = Hashtbl.find_opt edge_in it.i_name in
-                    let o = Hashtbl.mem edge_out it.i_name in
-                    if i = None && not o then None
-                    else Some (it.i_name, (i, o)))
-           in
-           let context =
-             String.concat ";"
-               (List.map
-                  (fun (n, (i, o)) ->
-                    Printf.sprintf "%s<%s>%b" n (Option.value i ~default:"-") o)
-                  edges)
-           in
+           (* Only init chunks carry edges, and most fragments have
+              none; building a list of every item to discover that,
+              a few thousand fragments at a time, was measurable in
+              this phase. The context string is the same bytes the
+              list version spelled, so summaries survive. *)
+           let edges = ref [] in
+           let context = Buffer.create 64 in
+           Array.iter
+             (fun it ->
+               if starts_with it.i_name "ocaml_init_" then begin
+                 let i = Hashtbl.find_opt edge_in it.i_name in
+                 let o = Hashtbl.mem edge_out it.i_name in
+                 if i <> None || o then begin
+                   edges := (it.i_name, (i, o)) :: !edges;
+                   if Buffer.length context > 0 then
+                     Buffer.add_char context ';';
+                   Printf.bprintf context "%s<%s>%b" it.i_name
+                     (Option.value i ~default:"-") o
+                 end
+               end)
+             parsed.(fi).p_items;
+           let edges = List.rev !edges in
+           let context = Buffer.contents context in
            ( "cls-" ^ cache_key [ digests.(fi); context ] ^ ".dce",
              String.length t,
              fun () -> classify_fragment t parsed.(fi) ~edges ))
@@ -1641,6 +1668,40 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let classification_of id =
     let fi, ii = funcs_at.(id) in
     classified.(fi).cl_funcs.(ii)
+  in
+  (* Each fragment's distinct reference names, resolved against this
+     program's tables once. [ref_at] answers an @name: a function id,
+     or an extern id encoded as [-id-2], or [-1] for neither.
+     [ref_amp] answers an &name: a const id or [-1]. The worklist
+     and the index then read integers where they used to hash a
+     string per occurrence. *)
+  let ref_at =
+    Array.map
+      (fun p ->
+        Array.map
+          (fun name ->
+            match Hashtbl.find_opt func_id name with
+            | Some id -> id
+            | None -> (
+                match Hashtbl.find_opt extern_id name with
+                | Some e -> -e - 2
+                | None -> -1))
+          p.p_ref_names)
+      parsed
+  in
+  let ref_amp =
+    Array.map
+      (fun p ->
+        Array.map
+          (fun name ->
+            Option.value (Hashtbl.find_opt const_id name) ~default:(-1))
+          p.p_ref_names)
+      parsed
+  in
+  let is_init_func =
+    Array.map
+      (fun at -> starts_with (item_of at).i_name "ocaml_init_")
+      funcs_at
   in
   let funcs =
     Array.mapi
@@ -1763,6 +1824,22 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let push_amp name =
     Option.iter (fun c -> push 1 c 0) (Hashtbl.find_opt const_id name)
   in
+  let push_ref_id fi rid =
+    let v = ref_at.(fi).(rid) in
+    if v >= 0 then push 0 v 0
+    else if v <= -2 then live_externs.(-v - 2) <- true
+  in
+  let push_amp_id fi rid =
+    let c = ref_amp.(fi).(rid) in
+    if c >= 0 then push 1 c 0
+  in
+  let push_func_refs fi fp =
+    Array.iteri
+      (fun i rid ->
+        if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp_id fi rid
+        else push_ref_id fi rid)
+      fp.fp_refs
+  in
   let activate id =
     let g = funcs.(id) in
     if not g.g_live then begin
@@ -1815,11 +1892,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                  (trim
                     (line_string texts.(fi) parsed.(fi)
                        (it.i_head + 1 + fp.fp_globals_line))));
-          Array.iteri
-            (fun i name ->
-              if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
-              else push_ref name)
-            fp.fp_refs
+          push_func_refs fi fp
     end
   in
   (* Unknown items are roots with all their references, so a shape a
@@ -1827,21 +1900,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      keeps whatever it names until someone teaches this pass what it
      is. *)
   List.iter
-    (fun at ->
+    (fun ((fi, _) as at) ->
       let it = item_of at in
       List.iter
         (fun (kind, name) -> if kind = 2 then push_amp name else push_ref name)
         (it.i_head_refs @ it.i_body_refs);
       (* A duplicate function is an unknown item with a function body,
          and its references live in the function summary. *)
-      Option.iter
-        (fun fp ->
-          Array.iteri
-            (fun i name ->
-              if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
-              else push_ref name)
-            fp.fp_refs)
-        it.i_func)
+      Option.iter (push_func_refs fi) it.i_func)
     !unknowns;
   (match Hashtbl.find_opt func_id "main" with
    | Some id -> push 0 id 0
@@ -1905,16 +1971,19 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
         done;
         let fp = fp_of a in
         for i = fp.fp_ref_start.(b) to fp.fp_ref_start.(b + 1) - 1 do
-          let name = fp.fp_refs.(i) in
-          if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then push_amp name
+          let rid = fp.fp_refs.(i) in
+          if Char.code (Bytes.get fp.fp_ref_kind i) = 2 then
+            push_amp_id g.g_frag rid
           else begin
-            (match Hashtbl.find_opt func_id name with
-             | Some d when starts_with name "ocaml_init_" ->
-                 Hashtbl.replace init_refs d
-                   ((a, b)
-                    :: Option.value (Hashtbl.find_opt init_refs d) ~default:[])
-             | _ -> ());
-            push_ref name
+            let v = ref_at.(g.g_frag).(rid) in
+            if v >= 0 then begin
+              if is_init_func.(v) then
+                Hashtbl.replace init_refs v
+                  ((a, b)
+                   :: Option.value (Hashtbl.find_opt init_refs v) ~default:[]);
+              push 0 v 0
+            end
+            else if v <= -2 then live_externs.(-v - 2) <- true
           end
         done;
         let load = c.c_load.(b) in
@@ -1937,6 +2006,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      are dead by the time the chunk is empty. *)
   let removed_init = ref [] in
   let rewrites = Hashtbl.create 16 in
+  (* Which functions contain a rewrite at all -- main and its
+     segments, a handful. The emit loop asks per kept line, and a
+     hash lookup with a fresh tuple key for each of five million
+     lines to learn "no" was a visible slice of emit. *)
+  let has_rewrite = Array.make (Array.length funcs) false in
   List.iter
     (fun (caller, _, k, res, callee, _) ->
       match Hashtbl.find_opt func_id callee with
@@ -1980,6 +2054,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
           then begin
             removed_init := callee :: !removed_init;
             funcs.(id).g_live <- false;
+            has_rewrite.(caller) <- true;
             Hashtbl.replace rewrites (caller, k) res
           end
       | _ -> ())
@@ -1996,7 +2071,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let total_text =
     Array.fold_left (fun a t -> a + String.length t) 0 texts
   in
-  let out = Buffer.create (max 65536 (total_text / 2)) in
+  (* Sized for the output, not half of it: the kept program is most
+     of the input, and a buffer that doubles into 150MB copies the
+     program an extra time on the way. *)
+  let out = Buffer.create (max 65536 (total_text - (total_text / 16))) in
   let lines_after = ref 0 in
   let emit_line fi i =
     let p = parsed.(fi) in
@@ -2049,8 +2127,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      back to reading the text, which is slow and correct. *)
   let index = Buffer.create 4096 in
   let index_ok = ref true in
-  let stamp_tbl = Hashtbl.create 4096 and stamp = ref 0 in
-  let index_item fi ii it start head_start head_end nbody =
+  (* Calls and amps are collected by the emit loop below, in the
+     same pass over kept lines that copies them; a second loop over
+     every kept line just to read its references was the index's
+     share of emit. Deduplication stamps are per fragment, indexed
+     by the reference id, two marks per item (call, amp) -- a name
+     both called and taken by address needs both lists, and a repeat
+     in a list would cost the splitter nothing, but a missing name
+     would cost the link. *)
+  let stamp = ref 0 in
+  let index_item it start head_start head_end nbody item_lines calls amps =
     let kind =
       match it.i_kind with
       | Func -> "f"
@@ -2063,52 +2149,17 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
       || (it.i_kind <> Func && it.i_end <> it.i_head + 1)
       || String.contains it.i_name ' ' || String.contains it.i_name ','
     then index_ok := false
-    else begin
-      let calls = ref [] and amps = ref [] in
-      (match it.i_func with
-       | Some fp when it.i_kind = Func ->
-           let id = item_func.(fi).(ii) in
-           if id < 0 then index_ok := false
-           else begin
-             stamp := !stamp + 2;
-             let g = funcs.(id) in
-             for b = 0 to Bytes.length g.g_kept - 1 do
-               (* A rewritten line calls nothing any more: the chunk
-                  it named is gone, and an index that still named it
-                  would send the splitter looking for a function the
-                  program does not define. *)
-               if
-                 Bytes.get g.g_kept b <> '\x00'
-                 && not (Hashtbl.mem rewrites (id, b))
-               then
-                 for i = fp.fp_ref_start.(b) to fp.fp_ref_start.(b + 1) - 1 do
-                   let kind = Char.code (Bytes.get fp.fp_ref_kind i) in
-                   if kind = 1 || kind = 2 then begin
-                     let name = fp.fp_refs.(i) in
-                     let mark = !stamp + (if kind = 2 then 1 else 0) in
-                     if Hashtbl.find_opt stamp_tbl name <> Some mark then begin
-                       (* One table for both lists: a name called and
-                          also taken by address needs both marks, so
-                          the second list re-stamps and a third
-                          mention may repeat it. The splitter reads
-                          these into sets, where a repeat costs
-                          nothing and a missing name would cost the
-                          link. *)
-                       Hashtbl.replace stamp_tbl name mark;
-                       if kind = 1 then calls := name :: !calls
-                       else amps := name :: !amps
-                     end
-                   end
-                 done
-             done
-           end
-       | _ -> ());
-      Printf.bprintf index "%s %s %d %d %d %d %d %s %s %s\n" kind it.i_name
-        start head_start head_end (Buffer.length out - 1) nbody
+    else
+      (* Version 2 adds the item's emitted line count (trivia, head
+         and kept body) as an eleventh field, so the splitter can
+         report a chunk's .sa lines without scanning 150MB for
+         newlines. Everything else is version 1's shape. *)
+      Printf.bprintf index "%s %s %d %d %d %d %d %s %s %s %d\n" kind
+        it.i_name start head_start head_end (Buffer.length out - 1) nbody
         (Option.value it.i_vtable ~default:"-")
-        (match !calls with [] -> "-" | xs -> String.concat "," (List.rev xs))
-        (match !amps with [] -> "-" | xs -> String.concat "," (List.rev xs))
-    end
+        (match calls with [] -> "-" | xs -> String.concat "," (List.rev xs))
+        (match amps with [] -> "-" | xs -> String.concat "," (List.rev xs))
+        item_lines
   in
   let preamble_end =
     let a, b = parsed.(0).p_preamble in
@@ -2118,6 +2169,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let pending = ref [] in (* trailing trivia ranges, (fragment, a, b) *)
   for fi = 0 to nfrag - 1 do
     let p = parsed.(fi) in
+    let ref_stamp = Array.make (Array.length p.p_ref_names) 0 in
     if Array.length p.p_items = 0 then begin
       let a, b = p.p_tail in
       if b > a then pending := !pending @ [ (fi, a, b) ]
@@ -2152,8 +2204,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
             let head_end = Buffer.length out - 1 in
             let id = item_func.(fi).(ii) in
             let nbody = ref 0 in
+            let calls = ref [] and amps = ref [] in
             if it.i_kind = Func && id >= 0 then begin
               let g = funcs.(id) in
+              let fp = Option.get it.i_func in
+              stamp := !stamp + 2;
               let run = ref (-1) in
               let flush upto =
                 if !run >= 0 then begin
@@ -2165,12 +2220,38 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                 if Bytes.get g.g_kept b = '\x00' then flush b
                 else begin
                   incr nbody;
-                  match Hashtbl.find_opt rewrites (id, b) with
+                  let rewrite =
+                    if has_rewrite.(id) then
+                      Hashtbl.find_opt rewrites (id, b)
+                    else None
+                  in
+                  match rewrite with
                   | Some res ->
+                      (* A rewritten line calls nothing any more: the
+                         chunk it named is gone, and an index that
+                         still named it would send the splitter
+                         looking for a function the program does not
+                         define. So no references are collected. *)
                       flush b;
                       Printf.bprintf out "    %s = 1\n" res;
                       incr lines_after
                   | None ->
+                      for i = fp.fp_ref_start.(b)
+                              to fp.fp_ref_start.(b + 1) - 1 do
+                        let kind =
+                          Char.code (Bytes.get fp.fp_ref_kind i)
+                        in
+                        if kind = 1 || kind = 2 then begin
+                          let rid = fp.fp_refs.(i) in
+                          let mark = !stamp + (if kind = 2 then 1 else 0) in
+                          if ref_stamp.(rid) <> mark then begin
+                            ref_stamp.(rid) <- mark;
+                            if kind = 1 then
+                              calls := p.p_ref_names.(rid) :: !calls
+                            else amps := p.p_ref_names.(rid) :: !amps
+                          end
+                        end
+                      done;
                       if Bytes.get p.p_slot_ref (it.i_head + 1 + b) <> '\x00'
                       then begin
                         flush b;
@@ -2182,10 +2263,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
               flush (Bytes.length g.g_kept)
             end
             else begin
+              if it.i_kind = Func then index_ok := false;
               nbody := it.i_end - it.i_head - 1;
               emit_range fi (it.i_head + 1, it.i_end)
             end;
-            index_item fi ii it start head_start head_end !nbody
+            let trivia_lines =
+              List.fold_left (fun a (_, x, y) -> a + (y - x)) 0 trivia_ranges
+            in
+            index_item it start head_start head_end !nbody
+              (trivia_lines + 1 + !nbody) !calls !amps
           end)
         p.p_items;
       let a, b = p.p_tail in
@@ -2194,19 +2280,26 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   done;
   List.iter (fun (f, a, b) -> emit_range f (a, b)) !pending;
   dce_mark "emit";
-  let sa = Buffer.contents out in
+  (* The program leaves as the buffer it was emitted into. Copying
+     it into a string first was another 150MB pass on an edit build,
+     and the streamed path's only reader is a pipe; the file path
+     writes the buffer out the same way. Only the index digest,
+     which a saved .sa still carries, needs the bytes as a string,
+     and only that path pays for the copy. *)
   let split_index =
     if not !index_ok then None
     else
       Some
-        (Printf.sprintf "ocaml-sa-split-index 1 %d %s\npreamble %d\n%s"
-           (String.length sa)
-           (if sa_digest then Digest.to_hex (Digest.string sa) else "-")
+        (Printf.sprintf "ocaml-sa-split-index 2 %d %s\npreamble %d\n%s"
+           (Buffer.length out)
+           (if sa_digest then
+              Digest.to_hex (Digest.string (Buffer.contents out))
+            else "-")
            preamble_end (Buffer.contents index))
   in
   dce_mark "index digest";
   let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
-  ( sa,
+  ( out,
     { lines_before =
         Array.fold_left (fun a p -> a + Array.length p.p_off) 0 parsed;
       lines_after = !lines_after;
@@ -2227,7 +2320,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
 (* One saved .sa, no cache and no symbolic slots: the --dce-only path,
    and the reference the fragment path has to match byte for byte. *)
 let eliminate sa =
-  let sa, st, _ =
+  let out, st, _ =
     eliminate_texts ~jobs:1 ~resolve:(fun s -> s) [ sa ]
   in
-  (sa, st)
+  (Buffer.contents out, st)
