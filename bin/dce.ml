@@ -108,15 +108,17 @@
 (* ---------- small string helpers (no Str; the binary does not
    link it, and these shapes are regular enough not to want it) ---- *)
 
-let starts_with s p =
-  String.length s >= String.length p && String.sub s 0 (String.length p) = p
+(* The compile-perf pass found this allocating a substring on every
+   call, and classification calls it several times per line over
+   millions of lines. The stdlib version compares in place. *)
+let starts_with s p = String.starts_with ~prefix:p s
 
 let trim s =
   let n = String.length s in
   let i = ref 0 and j = ref n in
   while !i < n && (s.[!i] = ' ' || s.[!i] = '\t') do incr i done;
   while !j > !i && (s.[!j - 1] = ' ' || s.[!j - 1] = '\t') do decr j done;
-  String.sub s !i (!j - !i)
+  if !i = 0 && !j = n then s else String.sub s !i (!j - !i)
 
 let is_ident_start c =
   (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
@@ -343,7 +345,8 @@ let definition line =
   let s = trim line in
   match ident_at s 0 with
   | Some (r, j)
-    when j + 3 <= String.length s && String.sub s j 3 = " = " ->
+    when j + 3 <= String.length s && s.[j] = ' ' && s.[j + 1] = '='
+         && s.[j + 2] = ' ' ->
       Some (r, String.sub s (j + 3) (String.length s - j - 3))
   | _ -> None
 
@@ -378,7 +381,12 @@ let load_shape rhs =
         while !k < String.length rhs && rhs.[!k] >= '0' && rhs.[!k] <= '9' do
           incr k
         done;
-        if !k = j + 1 || not (starts_with (String.sub rhs !k (String.length rhs - !k)) " as ")
+        if
+          !k = j + 1
+          || not
+               (!k + 4 <= String.length rhs && rhs.[!k] = ' '
+               && rhs.[!k + 1] = 'a' && rhs.[!k + 2] = 's'
+               && rhs.[!k + 3] = ' ')
         then None
         else
           Option.map
@@ -657,13 +665,17 @@ let eliminate_fragments fragments =
     instrs
   and classify_here f =
     let body = Array.of_list f.f_item.body in
+    (* One parse of each line's shape, shared by the three walks
+       below. Each walk used to re-trim and re-split every line. *)
+    let defs_of = Array.map definition body in
+    let stores_of = Array.map store_shape body in
     let bounce = Option.value f.f_bounce ~default:"\000none" in
     let regs = Hashtbl.create 64 in
     List.iter (fun p -> Hashtbl.replace regs p ()) f.f_params;
     let defs = Hashtbl.create 64 in
     Array.iteri
-      (fun k l ->
-        match definition l with
+      (fun k _ ->
+        match defs_of.(k) with
         | Some (r, _) ->
             Hashtbl.replace regs r ();
             register defs r k
@@ -672,7 +684,7 @@ let eliminate_fragments fragments =
     let alloc_reg r =
       match Hashtbl.find_opt defs r with
       | Some [ k ] -> (
-          match definition body.(k) with
+          match defs_of.(k) with
           | Some (_, rhs) -> call_target rhs = Some "ocaml_alloc"
           | None -> false)
       | _ -> false
@@ -707,9 +719,9 @@ let eliminate_fragments fragments =
        closure call stays a root whatever its target is. *)
     let closure_targets = Hashtbl.create 8 in
     let code_regs = Hashtbl.create 8 in
-    Array.iter
-      (fun l ->
-        match definition l with
+    Array.iteri
+      (fun k l ->
+        match defs_of.(k) with
         | Some (r, rhs) when call_target rhs = Some "ocaml_code_of" ->
             let _, amp = refs_in rhs in
             List.iter
@@ -719,7 +731,7 @@ let eliminate_fragments fragments =
                     (String.sub vt 3 (String.length vt - 3)))
               amp
         | _ -> (
-            match store_shape l with
+            match stores_of.(k) with
             | Some (base, 0) -> (
                 match tokens (trim l) with
                 | _ :: _ :: code :: _ ->
@@ -748,10 +760,16 @@ let eliminate_fragments fragments =
     Array.mapi
       (fun k l ->
         let s = trim l in
-        let def = definition l in
+        let def = defs_of.(k) in
         let text = match def with Some (_, rhs) -> rhs | None -> s in
         let fn_refs, amp = refs_in l in
-        let toks = tokens s and text_toks = tokens text in
+        (* A definition's trimmed line is exactly "r = rhs", so its
+           tokens are r in front of the right-hand side's; tokenizing
+           both spellings walked every definition twice. *)
+        let text_toks = tokens text in
+        let toks =
+          match def with Some (r, _) -> r :: text_toks | None -> text_toks
+        in
         let instr cls =
           { cls;
             operands =
@@ -787,7 +805,7 @@ let eliminate_fragments fragments =
            could reach a slot this analysis cannot see. *)
         (if f.f_bounce <> None && List.mem bounce toks then
            let allowed =
-             match store_shape l with
+             match stores_of.(k) with
              | Some (b, _) when b = bounce -> true
              | _ -> (
                  match def with
@@ -836,7 +854,7 @@ let eliminate_fragments fragments =
         (match carry_out with
          | Some co when List.mem co text_toks ->
              let ok =
-               match store_shape l with
+               match stores_of.(k) with
                | Some (b, _) -> b = co || b = "v_shadow"
                | None -> s = "return " ^ co
              in
@@ -852,7 +870,7 @@ let eliminate_fragments fragments =
             && ident_at s 0 |> Option.map snd = Some (String.length s - 1)
           then Trivia (* labels always stay; SA wants one after a terminator *)
           else
-            match store_shape l with
+            match stores_of.(k) with
             | Some ("v_shadow", _) -> (
                 (* store v_shadow+off, r as i64 *)
                 match toks with

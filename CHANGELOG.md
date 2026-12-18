@@ -4,6 +4,29 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.16 — 编译时间：一次类型检查、缓存的 cmi 图、诚实的截断
+
+- 先量后砍（OCAML_SA_TIMING=1）。前端把每个用户单元类型检查两遍，
+  第一遍只为扫引用；原版 .cmi 的 imports 是那个扫描的超集，所以
+  驱动先查候选闭包、用户单元只查一遍，然后照样跑精确扫描兜底。
+  全量 ococ 的 .sa 逐字节不变。.cmi 阶段按依赖图调度、实现文件查
+  完类型就停、每个单元按源码加依赖 digest 缓存，Json 只改注释
+  只重编一个文件。DCE 和拆分器不再逐行分配和正则，前端按它读的
+  一切整程序缓存，拆分器按 .sa digest 截断。读数在
+  docs/COMPILE-PERF.md，包括模块级并行到底卡在哪：标识符 stamp
+  是进程全局的，代码生成的全局槽位和函数名走共享计数器，单元级
+  命名和链接期槽位分配是它自己的那一节，不拿缓存假装重编号不存在。
+- 读数（共享 cell，墙钟悲观、CPU 为准）：冷编 CPU 约 279s，前端加
+  .cmi 从约 125s CPU 降到约 91s；无改动热重编 1.9s 墙钟，Json 只改
+  注释 97s 墙钟 / 67s CPU，main.ml 改一行 130s / 76s，后端 326/327
+  对象命中缓存。冷编的 bulk 现在是后端，约 189s CPU / 327 块，
+  那份和每块的 prelude 是 bear 的 object-mode 线。
+- 门禁：全量 211 过 1 败（29m18s），败的还是 threads 的
+  02_mutex_counter 超时，和 0.1.15 同一形状；单独重跑 threads
+  26 过 1 known-fail 0 败，是负载抖动。compile-perf 新语料 19 过，
+  snapshot 对没动，Unix 30 过，IO 115 过，signals 12 过，
+  sweep 1344/1344，printf matrix 6,135,506 字节逐字节一致。
+
 ## 0.1.15 — 后端 pin 抬到 cab27bb：pty 子进程 cwd
 
 - bear 的 cab27bb 进来了，一抬四件，分开归因。pty_spawn_cwd

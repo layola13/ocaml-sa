@@ -18,6 +18,49 @@ open Asttypes
 
 exception Unsupported of Location.t * string
 
+(* Phase timing, OCAML_SA_TIMING=1. Sys.time is CPU time, which is
+   the honest number for a serial frontend on a shared machine:
+   wall clock here mostly measures whoever else is compiling.
+   Labels accumulate, so per-unit work sums into its phase, and the
+   report prints in first-seen order with a call count. *)
+let timing_on =
+  match Sys.getenv_opt "OCAML_SA_TIMING" with
+  | Some ("" | "0") | None -> false
+  | Some _ -> true
+let timing_tbl : (string, float ref * int ref) Hashtbl.t = Hashtbl.create 16
+let timing_order = ref []
+let time_it label f =
+  if not timing_on then f ()
+  else begin
+    let t0 = Sys.time () in
+    let r = f () in
+    let dt = Sys.time () -. t0 in
+    let cell =
+      match Hashtbl.find_opt timing_tbl label with
+      | Some c -> c
+      | None ->
+          let c = (ref 0., ref 0) in
+          Hashtbl.add timing_tbl label c;
+          timing_order := label :: !timing_order;
+          c
+    in
+    (fst cell) := !(fst cell) +. dt;
+    incr (snd cell);
+    r
+  end
+let timing_report () =
+  if timing_on then begin
+    let total = ref 0. in
+    List.iter
+      (fun label ->
+        let t, n = Hashtbl.find timing_tbl label in
+        total := !total +. !t;
+        Printf.eprintf "ocaml-sa: timing: %-28s %8.3fs cpu  (%d calls)\n"
+          label !t !n)
+      (List.rev !timing_order);
+    Printf.eprintf "ocaml-sa: timing: %-28s %8.3fs cpu\n" "TOTAL(instrumented)" !total
+  end
+
 let unsupported loc fmt =
   Printf.ksprintf (fun s -> raise (Unsupported (loc, s))) fmt
 
@@ -18808,12 +18851,13 @@ let unix_include_dirs () =
       Filename.concat (Filename.dirname std) "threads";
       Filename.concat std "../ocaml/threads" ]
 
-let typecheck ?source ?(libraries = true) ~includes ~unit input =
-  Env.reset_cache ();
-  Load_path.init
-    (includes
-     @ (if libraries then unix_include_dirs () else [])
-     @ [ Config.standard_library ]);
+let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ~includes ~unit input =
+  time_it (phase ^ ":setup") (fun () ->
+      Env.reset_cache ();
+      Load_path.init
+        (includes
+         @ (if libraries then unix_include_dirs () else [])
+         @ [ Config.standard_library ]));
   let lexbuf =
     match source with
     | Some text -> Lexing.from_string text
@@ -18826,10 +18870,11 @@ let typecheck ?source ?(libraries = true) ~includes ~unit input =
         ignore ic; b
   in
   Location.init lexbuf input;
-  let ast = Parse.implementation lexbuf in
+  let ast = time_it (phase ^ ":parse") (fun () -> Parse.implementation lexbuf) in
   let env =
-    Typemod.initial_env ~loc:Location.none ~safe_string:true
-      ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
+    time_it (phase ^ ":initial-env") (fun () ->
+        Typemod.initial_env ~loc:Location.none ~safe_string:true
+          ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[])
   in
   (* A unit with an interface type-checks against the stock .cmi
      in the build directory. A unit without one must not write its
@@ -18843,7 +18888,7 @@ let typecheck ?source ?(libraries = true) ~includes ~unit input =
         Filename.concat d (String.uncapitalize_ascii unit)
     | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit
   in
-  let impl = Typemod.type_implementation input prefix unit env ast in
+  let impl = time_it (phase ^ ":type") (fun () -> Typemod.type_implementation input prefix unit env ast) in
   impl.structure
 
 (* Which vendored standard library units a program mentions. The
@@ -19119,7 +19164,7 @@ let () =
       !includes
       @ (match library_cmi with Some d -> [ d ] | None -> [])
     in
-    let typecheck_units () =
+    let typecheck_units ?(phase = "user") () =
       List.map
         (fun input ->
           let base = Filename.remove_extension (Filename.basename input) in
@@ -19128,23 +19173,86 @@ let () =
              a legal module name. Project files are real modules. *)
           let unit = if project then capitalize base else "Ocaml_sa_input" in
           let display = if project then unit else capitalize base in
-          (display, typecheck ~includes:user_includes ~unit input))
+          (display, typecheck ~phase ~includes:user_includes ~unit input))
         inputs
     in
-    let units = typecheck_units () in
-    (* Vendored standard library units the program mentions,
-       initialized before every user unit, in dependency order. A
-       user unit with the same name shadows the vendored one. *)
-    (* Only a project unit can shadow: a lone file keeps its base
-       name for exception display, and buffer.ml using Buffer is an
-       ordinary program, not a redefinition of the library. *)
-    let shadowed = if project then List.map fst units else [] in
-    let needed =
-      vendored_closure ~shadowed
-        (referenced_vendored (List.map snd units))
+    (* Which vendored units to type-check before the user units.
+       The driver used to type-check every user unit twice: once
+       only to scan the Typedtrees for references, then again after
+       the vendored units, because type-checking a vendored unit
+       after the user units disturbs identifier stamps the user
+       Typedtrees already hold (a functor parameter stopped
+       resolving when Char joined a project). On ococ that first
+       pass was 20.7s of CPU thrown away.
+
+       A project already has stock .cmi files, and each one records
+       every interface its typing loaded, which is a superset of
+       what the value-level scan can find -- it also carries
+       type-only mentions. So the driver reads the imports, checks
+       that candidate closure first, checks the user units once,
+       and then runs the exact scan anyway. Units the scan does not
+       need are dropped before code generation and the rest are put
+       back in the scan's order, so the .sa is the one the two-pass
+       driver produced; the compile-perf evidence compares them
+       byte for byte. If the scan ever finds something the imports
+       missed -- a (^^) that imports nothing, say -- the driver
+       says so under OCAML_SA_TIMING and falls back to checking the
+       exact set and the user units again. The candidate is a hint
+       about order, never the authority on what the program uses.
+       A lone file has no .cmi, so it keeps the two passes. *)
+    let user_names =
+      List.map
+        (fun input ->
+          capitalize (Filename.remove_extension (Filename.basename input)))
+        inputs
     in
-    vendored_included := needed;
-    let stdlib_units =
+    let shadowed = if project then user_names else [] in
+    let cmi_candidate () =
+      if not project then None
+      else
+        let found = ref [] and ok = ref true in
+        List.iter
+          (fun input ->
+            let base = Filename.remove_extension (Filename.basename input) in
+            let cmi =
+              List.find_map
+                (fun d ->
+                  let f = Filename.concat d (base ^ ".cmi") in
+                  if Sys.file_exists f then Some f else None)
+                !includes
+            in
+            match cmi with
+            | None -> ok := false
+            | Some f -> (
+                try
+                  let info = Cmi_format.read_cmi f in
+                  List.iter
+                    (fun (name, _) ->
+                      let name =
+                        if String.starts_with ~prefix:"Stdlib__" name then
+                          String.sub name 8 (String.length name - 8)
+                        else name
+                      in
+                      let name =
+                        match name with
+                        | "ListLabels" -> "List"
+                        | "StringLabels" -> "String"
+                        | "BytesLabels" -> "Bytes"
+                        | "ArrayLabels" -> "Array"
+                        | "UnixLabels" -> "Unix"
+                        | n -> n
+                      in
+                      if
+                        List.mem_assoc name vendored_modules
+                        && not (List.mem name !found)
+                      then found := name :: !found)
+                    info.Cmi_format.cmi_crcs
+                with _ -> ok := false))
+          inputs;
+        if !ok then Some (vendored_closure ~shadowed (List.rev !found))
+        else None
+    in
+    let typecheck_vendored needed =
       match needed with
       | [] -> []
       | _ ->
@@ -19168,7 +19276,7 @@ let () =
                           (Filename.concat dir sub)
                           (String.uncapitalize_ascii m ^ ".ml")
                       in
-                      (m, typecheck ~includes:[ cmi ] ~unit:m file)
+                      (m, typecheck ~phase:"library" ~includes:[ cmi ] ~unit:m file)
                   | None, _ ->
                       Printf.eprintf
                         "ocaml-sa: program uses the vendored library \
@@ -19199,41 +19307,75 @@ let () =
                         Filename.concat dir
                           (String.uncapitalize_ascii m ^ ".ml")
                       in
-                      (m, typecheck ~libraries:false ~includes:[] ~unit:m file)))
+                      (m, typecheck ~phase:"stdlib" ~libraries:false ~includes:[] ~unit:m file)))
             needed
     in
-    (* Type-checking a vendored unit after the user units disturbs
-       identifier stamps the user Typedtrees already hold (a functor
-       parameter stopped resolving when Char joined a project), so
-       when vendored units are in play the user units type-check
-       again after them, in the order stock linking would use. The
-       first pass exists only to scan for references. *)
-    (* The IO and Sys runtime goes first, always: print_string is
-       buffered channel output now, so even a program that only
-       prints needs its channels. User units type-check again after
-       it and the vendored units, for the stamp reason above. *)
-    let runtime_unit =
+    let typecheck_runtime () =
       (runtime_unit_name,
-       typecheck ~source:io_runtime_source ~libraries:false ~includes:[]
-         ~unit:runtime_unit_name "ocaml_sa_runtime.ml")
+       typecheck ~phase:"runtime" ~source:io_runtime_source ~libraries:false
+         ~includes:[] ~unit:runtime_unit_name "ocaml_sa_runtime.ml")
     in
-    let units = runtime_unit :: stdlib_units @ typecheck_units () in
+    let exact_needed units =
+      vendored_closure ~shadowed
+        (time_it "scan-references" (fun () ->
+             referenced_vendored (List.map snd units)))
+    in
+    let units =
+      match time_it "cmi-candidate" cmi_candidate with
+      | Some candidate ->
+          let candidate_units = typecheck_vendored candidate in
+          let runtime_unit = typecheck_runtime () in
+          let user = typecheck_units ~phase:"user" () in
+          let needed = exact_needed user in
+          if List.for_all (fun m -> List.mem m candidate) needed then begin
+            vendored_included := needed;
+            (* Back into the scan's order: code generation initializes
+               units in list order, and a hint must not move an init. *)
+            let stdlib_units =
+              List.map (fun m -> (m, List.assoc m candidate_units)) needed
+            in
+            runtime_unit :: stdlib_units @ user
+          end
+          else begin
+            if timing_on then
+              Printf.eprintf
+                "ocaml-sa: timing: .cmi imports missed %s; falling back \
+                 to the exact set and a second user pass\n"
+                (String.concat ", "
+                   (List.filter (fun m -> not (List.mem m candidate)) needed));
+            vendored_included := needed;
+            let stdlib_units = typecheck_vendored needed in
+            let runtime_unit = typecheck_runtime () in
+            runtime_unit :: stdlib_units
+            @ typecheck_units ~phase:"user-pass2" ()
+          end
+      | None ->
+          let scanned = typecheck_units ~phase:"user-pass1-scan" () in
+          let needed = exact_needed scanned in
+          vendored_included := needed;
+          let stdlib_units = typecheck_vendored needed in
+          let runtime_unit = typecheck_runtime () in
+          runtime_unit :: stdlib_units @ typecheck_units ~phase:"user-pass2" ()
+    in
     let sa =
-      compile
-        ~source_name:(String.concat " " (List.map Filename.basename inputs))
-        units
+      time_it "codegen" (fun () ->
+          compile
+            ~source_name:(String.concat " " (List.map Filename.basename inputs))
+            units)
     in
     let sa =
       if not !dce then sa
       else
-        let sa, st = Dce.eliminate sa in
+        let sa, st = time_it "dce" (fun () -> Dce.eliminate sa) in
         List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
         if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
         sa
     in
-    let oc = open_out_bin output in
-    output_string oc sa;
-    close_out oc
+    time_it "write-sa" (fun () ->
+        let oc = open_out_bin output in
+        output_string oc sa;
+        close_out oc);
+    timing_report ()
   with
   | Unsupported (loc, msg) ->
       let pos = loc.Location.loc_start in

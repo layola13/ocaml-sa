@@ -307,6 +307,16 @@ else
   echo "FAIL seplink"; sed 's/^/  /' "$WORK/seplink.log"
   fail=$((fail+1)); failed="$failed seplink"
 fi
+# The compile-time cuts, for the ways a cache can lie: .cmi bytes
+# against the serial compile, early cutoff in both directions, a
+# warm rebuild, an edit after a hit not poisoning the cached .sa,
+# and the splitter's label guard still refusing what it must.
+if python3 "$HERE/test/compile_perf.py" > "$WORK/compile_perf.log" 2>&1; then
+  echo "ok   compile-perf: $(tail -n 1 "$WORK/compile_perf.log")"; pass=$((pass+1))
+else
+  echo "FAIL compile-perf"; sed 's/^/  /' "$WORK/compile_perf.log"
+  fail=$((fail+1)); failed="$failed compile-perf"
+fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
 # and raw input on a real pty, and the two honest gaps (no recorded

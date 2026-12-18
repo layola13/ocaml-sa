@@ -9,3 +9,4 @@ test/signals/_smoke/
 __pycache__/
 *.cmi
 *.cmo
+test/_work_compile_perf/

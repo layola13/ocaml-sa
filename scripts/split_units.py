@@ -99,6 +99,8 @@ import sys
 import time
 
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+CALL_REF = re.compile(r"\bcall @(%s)" % IDENT)
+AMP_REF = re.compile(r"&(%s)" % IDENT)
 
 
 def die(msg):
@@ -136,11 +138,11 @@ def parse(sa):
     """
     items, pending, cur, preamble = [], [], None, None
     for line in sa.split("\n"):
-        if line.strip() == "" or line.startswith("//"):
+        if line == "" or line.startswith("//") or line.strip() == "":
             pending.append(line)
             continue
-        m = re.match(r"@(extern |const |ffi_wrapper )?(%s)" % IDENT, line)
         if line.startswith("@"):
+            m = re.match(r"@(extern |const |ffi_wrapper )?(%s)" % IDENT, line)
             if not m:
                 die("top-level line I cannot place: %r" % line[:120])
             kind = (m.group(1) or "func").strip()
@@ -175,9 +177,13 @@ def references(item, const_names):
     that direction is safe: it can only add an extern declaration or
     a const copy that nothing uses.
     """
-    text = "\n".join(item.body)
-    calls = set(re.findall(r"\bcall @(%s)" % IDENT, text))
-    consts = {n for n in re.findall(r"&(%s)" % IDENT, text) if n in const_names}
+    calls, consts = set(), set()
+    for line in item.body:
+        if "call @" in line:
+            calls.update(CALL_REF.findall(line))
+        if "&" in line:
+            consts.update(n for n in AMP_REF.findall(line)
+                          if n in const_names)
     return calls, consts
 
 
@@ -354,7 +360,7 @@ def strip_stubs(lines):
     """
     out, removed, i = [], [], 0
     while i < len(lines):
-        m = STUB.match(lines[i])
+        m = STUB.match(lines[i]) if lines[i].startswith("#") else None
         if not m:
             out.append(lines[i])
             i += 1
@@ -373,22 +379,42 @@ def strip_stubs(lines):
     return out, removed
 
 
+LABEL = re.compile(r"^(\.?%s):" % IDENT)
+STRING_LIT = re.compile(r'"(?:\\.|[^"\\])*"')
+LOCAL_REF = re.compile(r"(\.L[A-Za-z0-9_.]+)")
+
+
 def defined_labels(lines):
-    return {m.group(1) for l in lines
-            for m in [re.match(r"^(\.?%s):" % IDENT, l)] if m}
+    # A label sits at column zero and carries a colon; most of the
+    # twelve million lines are indented instructions, and asking the
+    # regex about each one was a measurable part of the build.
+    out = set()
+    for l in lines:
+        if l and l[0] not in " \t#" and ":" in l:
+            m = LABEL.match(l)
+            if m:
+                out.add(m.group(1))
+    return out
 
 
 def check_local_refs(name, lines):
     defined = defined_labels(lines)
     missing = set()
     for l in lines:
-        if l.lstrip().startswith("#"):
+        # Only a line that spells .L can reference a local label.
+        # The first version stripped string literals out of every
+        # line with a regex, which on ococ was 42s of Python running
+        # under the GIL inside the worker threads -- serial work
+        # hiding inside the parallel phase, and most of the gap
+        # between the summed backend+as work and the wall clock.
+        if ".L" not in l or l.lstrip().startswith("#"):
             continue
         # String data is not a reference: an exception named
         # Deep.Lost puts ".Lost" inside an .ascii, and the first
         # version of this guard refused the program for it.
-        l = re.sub(r'"(?:\\.|[^"\\])*"', '""', l)
-        for ref in re.findall(r"(\.L[A-Za-z0-9_.]+)", l):
+        if '"' in l:
+            l = STRING_LIT.sub('""', l)
+        for ref in LOCAL_REF.findall(l):
             if ref not in defined:
                 missing.add(ref)
     if missing:
@@ -484,8 +510,10 @@ def build_chunk(job):
             and open(stamp_path).read().strip() == digest):
         return chunk["name"], 0.0, 0.0, True
     t_backend = run([backend, "build-asm", sa_path, "-o", s_path])
+    t0 = time.time()
     text = open(s_path).read()
     finished, stubs = finish_asm(chunk, text, extern_names)
+    chunk["finish_s"] = time.time() - t0
     open(s_path, "w").write(finished)
     chunk["stubs_removed"] = stubs
     chunk["asm_lines"] = finished.count("\n")
@@ -513,6 +541,37 @@ def main():
     directory = a.dir or (a.out + ".units")
     os.makedirs(directory, exist_ok=True)
     t0 = time.time()
+    # Early cutoff at the .sa: the same SA, the same backend and the
+    # same budgets already produced this binary, so re-splitting
+    # five million lines to discover every chunk is cached is work
+    # with a known answer. A comment-only edit lands here, because
+    # the frontend's output does not move.
+    st0 = os.stat(a.backend)
+    sa_digest = hashlib.sha256(open(a.sa, "rb").read()).hexdigest()
+    build_stamp = "%s %s %d %d %d %d" % (
+        sa_digest, a.backend, st0.st_size, int(st0.st_mtime),
+        a.budget_lines, a.budget_funcs)
+    stamp_path = os.path.join(directory, ".build-stamp")
+    if (os.path.exists(a.out) and os.path.exists(stamp_path)
+            and open(stamp_path).read().strip() == build_stamp
+            and not os.environ.get("OCAML_SA_NO_CACHE")):
+        # The manifest describes the last build, so it says cached
+        # rather than keeping the cold run's timings as if they just
+        # happened again.
+        manifest_path = os.path.join(directory, "manifest.json")
+        if os.path.exists(manifest_path):
+            doc = json.load(open(manifest_path))
+            for ch in doc.get("chunks", []):
+                ch["cached"] = True
+            doc["split_s"] = 0.0
+            doc["ld_s"] = 0.0
+            doc["total_s"] = round(time.time() - t0, 3)
+            json.dump(doc, open(manifest_path, "w"), indent=1)
+        if a.stats:
+            sys.stderr.write(
+                "ocaml-sa: separate: .sa digest unchanged; %s is "
+                "already this build (%.2fs)\n" % (a.out, time.time() - t0))
+        return
     preamble, items = parse(open(a.sa).read())
     chunks, funcs, consts, externs, vt, refs, notes = partition(
         items, a.budget_lines, a.budget_funcs)
@@ -530,10 +589,15 @@ def main():
                   sa_lines=text.count("\n"))
         work.append((ch, path, a.backend, list(externs), stamp))
     t_split = time.time() - t0
+    # Longest first. Chunk order is unit order, and the biggest
+    # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
+    # so the old schedule saved its longest jobs for the tail.
+    work.sort(key=lambda w: -w[0]["sa_lines"])
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         results = dict((r[0], r[1:]) for r in pool.map(build_chunk, work))
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     t_ld = run(["ld", "-o", a.out] + objects)
+    open(stamp_path, "w").write(build_stamp + "\n")
     for ch in chunks:
         tb, ta, cached = results[ch["name"]]
         manifest.append({
@@ -547,6 +611,7 @@ def main():
             "sa_lines": ch["sa_lines"], "asm_lines": ch.get("asm_lines"),
             "consts": len(ch["consts"]), "foreign": ch["foreign"],
             "backend_s": round(tb, 3), "as_s": round(ta, 3),
+            "finish_s": round(ch.get("finish_s", 0.0), 3),
             "cached": cached, "stubs_removed": ch.get("stubs_removed", []),
         })
     doc = {"source": os.path.basename(a.sa),
@@ -563,12 +628,14 @@ def main():
         sys.stderr.write(
             "ocaml-sa: separate: %d objects (%d units), %d functions, "
             "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
-            "backend %.2fs of work, as %.2fs, ld %.2fs, wall %.2fs on %d "
+            "backend %.2fs of work, finish %.2fs, as %.2fs, ld %.2fs, "
+            "wall %.2fs on %d "
             "jobs, %d cached\n"
             % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
                sum(m["functions"] for m in manifest), biggest["name"],
                biggest["sa_lines"], biggest["functions"], t_split,
                sum(m["backend_s"] for m in manifest),
+               sum(m["finish_s"] for m in manifest),
                sum(m["as_s"] for m in manifest), t_ld, doc["total_s"], jobs,
                sum(1 for m in manifest if m["cached"])))
 

@@ -92,16 +92,34 @@ if [ "${1:-}" = "--project" ]; then
   if [ -d "$(ocamlc -where)/unix" ]; then UNIX_INC=(-I +unix); fi
   if [ -d "$(ocamlc -where)/threads" ]; then UNIX_INC+=(-I +threads); fi
   prepare_libraries "${FILES[@]}"
-  SORTED=$(ocamldep "${UNIX_INC[@]}" "${LIB_INC[@]}" -sort "${FILES[@]}")
-  MLS=()
-  for f in $SORTED; do
-    base="$(basename "${f%.*}")"
-    case "$f" in
-      *.mli) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" "${LIB_INC[@]}" -o "$BUILD/$base.cmi" "$f" ;;
-      *.ml) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" "${LIB_INC[@]}" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
-    esac
-  done
-  "$HERE/_build/default/bin/main.exe" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
+  # The .cmi phase and the frontend both go through their drivers
+  # now. scripts/project_cmi.py keeps ocamldep -sort as the authority
+  # on order and cycles, then schedules stock ocamlc by the real
+  # dependency graph, stops implementations after typing (the .cmo
+  # had no consumer), and caches each unit on its source plus its
+  # dependencies' .cmi digests, which is what makes a comment-only
+  # edit stop at the edited file. scripts/frontend_cache.py caches
+  # the whole-program frontend on everything it reads; an edit still
+  # reruns it, because global counters renumber downstream units,
+  # and split_units.py supplies the cutoff when the .sa does not
+  # move. OCAML_SA_TIMING=1 prints every phase, OCAML_SA_NO_CACHE=1
+  # turns both caches off, OCAML_SA_JOBS sets the width.
+  # docs/COMPILE-PERF.md has the readings.
+  CMI_ARGS=(python3 "$HERE/scripts/project_cmi.py" "$DIR" --build "$BUILD"
+            --unix-inc "${UNIX_INC[*]:-}" --mls-out "$BUILD/.mls")
+  INC_ARGS=(--include "$BUILD")
+  if [ "${#LIB_INC[@]}" -gt 0 ]; then
+    CMI_ARGS+=(--include "${LIB_INC[1]}")
+    INC_ARGS+=(--include "${LIB_INC[1]}")
+  fi
+  "${CMI_ARGS[@]}"
+  mapfile -t MLS < "$BUILD/.mls"
+  INPUT_ARGS=()
+  for f in "${MLS[@]}"; do INPUT_ARGS+=(--input "$f"); done
+  python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
+    --out "$OUT.sa" --cache-dir "$BUILD/.frontend-cache" \
+    "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- \
+    "$HERE/_build/default/bin/main.exe" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
 else
   IN="$1"; shift || true
   OUT="${IN%.ml}"
