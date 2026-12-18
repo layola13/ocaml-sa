@@ -13726,10 +13726,14 @@ let vendored_dir () =
     (match Sys.getenv_opt "OCAML_SA_STDLIB" with
      | Some d -> [ d ]
      | None -> [])
-    @ [ Filename.concat
+    (* The relative candidate comes first on purpose: vendored file
+       paths land in Match_failure locations in the generated SA,
+       and an absolute path would make the output depend on which
+       machine compiled it (CI caught exactly that). *)
+    @ [ "stdlib";
+        Filename.concat
           (Filename.dirname Sys.executable_name)
           "../../../stdlib";
-        "stdlib";
         Filename.concat (Filename.dirname Sys.executable_name) "stdlib" ]
   in
   List.find_opt
