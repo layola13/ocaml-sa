@@ -40,6 +40,7 @@ let drain_until fd needle =
 
 let () =
   let work = Sys.argv.(1) in
+  let home_cwd = Sys.getcwd () in
   let env =
     [| "TERM=xterm-256color"; "OPENCODE_TERMINAL=1"; "KOMODO_PTY=alive";
        "PATH=/usr/bin:/bin" |]
@@ -62,6 +63,9 @@ let () =
   check "environment exact" (contains out "term=xterm-256color"
                               && contains out "mark=alive");
   check "cwd" (contains out ("cwd=" ^ work));
+  (* The cwd is the child's business now (sa_pty_spawn_cwd): the
+     parent must not have moved, on success or on failure. *)
+  check "parent cwd unmoved" (Sys.getcwd () = home_cwd);
   check "winsize 33 111" (contains out "33 111");
   resize_native master 90 20;
   let msg = Bytes.of_string "hello-pty\n" in
@@ -87,6 +91,7 @@ let () =
   in
   let _, st = Unix.waitpid [] pid3 in
   check "missing cwd exits 127" (st = Unix.WEXITED 127);
+  check "parent cwd unmoved after bad cwd" (Sys.getcwd () = home_cwd);
   (* Kill a terminal's child by pid, then reap it. *)
   let pid4, m4 =
     spawn_native [| "/bin/sh"; "-c"; "echo up; sleep 30" |] env "" 80 24

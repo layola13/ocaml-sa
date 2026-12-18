@@ -4,6 +4,32 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.15 — 后端 pin 抬到 cab27bb：pty 子进程 cwd
+
+- bear 的 cab27bb 进来了，一抬四件，分开归因。pty_spawn_cwd
+  （3ead3ad）是功能件：前端接上新符号（空 cwd 传长度 0、返回 i32），
+  子进程自己 chdir，坏 cwd 在子进程里退 127，父进程绕 spawn 改
+  cwd 的窗口退役了——以前那扇窗里别的线程能看见进程搬了家。
+  pty 验收新增两条：spawn 成功和坏 cwd 之后父进程 cwd 都没动。
+- render coalescing（73d54cb）和 alloc 快径（dc64543）复测了，
+  对 ococ 无可测收益，如实记：渲染合并在后端 sa-tui，ococ 走
+  notty 自有渲染不经过它；alloc 快径在后端堆，前端 ocaml_alloc
+  不走它。TUI keys30 CPU/键 109 对 115ms、fps15 85 帧/9.95 CPU s
+  对 88 帧/10.07 CPU s、catalog 解码 settled CPU 两轮第二轮持平
+  34.3s、alloc 微基准中位差在 ±3% 噪声内（fc5 对 cab，证据
+  komodo-evidence/tui-perf/pin-3ea/）。chan select/yield
+  （cab27bb）是后端语义卫生，不记 TUI 修复，读数同样无可测变化。
+- 这一抬顺带带进 itimer 真出口（ba8dd15）：signals 的垫片按它
+  自己的设计退役，smoke 改测真出口且和原版逐字节一致；前端
+  itimer 能力位仍关着，等单独接线验证，不借 pin 偷开。
+- 读数：全量门禁 210 过 1 败（45m49s，负载高），败的是 threads
+  的 02_mutex_counter 超时；单独重跑 threads 27 过 0 known-fail
+  0 败，mutex 一例正常，是负载抖动不是这一节的回归，如实记两边。
+  Unix 30 过 0 known-fail，IO 115 过只剩 1 条故意的，signals
+  12 过（含 pty cwd 和真 itimer），sweep 1344/1344，printf
+  matrix 6,135,506 字节逐字节一致。ococ 0.1.24 (ff080bf) 在
+  cab 后端重编成功并完成上面的帧/解码复测。
+
 ## 0.1.14 — 后端 pin 抬到 fc548aa：真管道、SIGPIPE、exit_group
 
 - bear 的 fc548aa 进来了，连带它下面的描述符批（704fd2c、68abf13）。

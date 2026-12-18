@@ -13,8 +13,9 @@ only, since stock would need ococ's C stub linked. refusals.ml builds without th
 capabilities and pins down that nothing regressed and everything
 missing still says so by name.
 
-The exits come from exits_shim.c until bear's batch lands; see the
-comment there for what that does and does not prove.
+The exits all come from bear's backend since the cab27bb pin
+(itimer included, ba8dd15); exits_shim.c stays for the next exit
+that needs a shim before it lands.
 """
 import os
 import pty
@@ -159,11 +160,10 @@ def main():
                 print("  ours: ", g)
 
     if only in ("", "real"):
-        # Bear's real exits, no shim, at the fc548aa pin: signals,
-        # the kernel mask, ioctl and the pty master. Only the
-        # itimers still ride the shim in the signals case above.
+        # Bear's real exits, no shim, at the cab27bb pin: signals,
+        # the kernel mask, ioctl and the pty master.
         sci = os.path.join(ROOT := os.path.dirname(os.path.dirname(HERE)),
-                           "../ocaml-sci-fc5/_build/default/bin/main.exe")
+                           "../ocaml-sci-cab/_build/default/bin/main.exe")
         if os.path.exists(sci):
             src = os.path.join(HERE, "real.ml")
             stock(src, f"{WORK}/real.stock")

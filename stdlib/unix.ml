@@ -143,7 +143,8 @@ external u_sigpending : unit -> int array = "ocaml_sa_sigpending"
 external u_itimer : int -> int -> int -> int -> int array = "ocaml_sa_itimer"
 external u_ioctl_buf : int -> int -> bytes -> int = "ocaml_sa_ioctl_buf"
 external u_ioctl_arg : int -> int -> int -> int = "ocaml_sa_ioctl_arg"
-external pty_spawn_h : string -> string array -> int -> int -> int array
+external pty_spawn_h :
+  string -> string array -> int -> int -> string -> int array
   = "ocaml_sa_pty_spawn"
 external pty_op : int -> int -> int -> int -> int array = "ocaml_sa_pty_op"
 external pty_master_fd : int -> int = "ocaml_sa_pty_master_fd"
@@ -3468,9 +3469,11 @@ let tcsendbreak fd duration =
 
    lib/pty_stubs.c in its exact shape: spawn takes argv, env, cwd,
    cols and rows and answers (pid, master_fd), resize takes the
-   descriptor. The backend's sa_pty_spawn is already a real forkpty
-   -- controlling terminal, own session, the winsize it was asked
-   for, all probed -- so what this layer adds is everything the C
+   descriptor. The backend's sa_pty_spawn_cwd (bear 3ead3ad) is
+   already a real forkpty -- controlling terminal, own session,
+   the winsize it was asked for, and the child chdirs to the
+   requested cwd before exec, all probed -- so what this layer
+   adds is everything the C
    stub did around it, plus the one thing only bear can give us:
    the master descriptor itself, which sits at +8 in his handle
    entry while the handle we get is a registry number that
@@ -3487,12 +3490,14 @@ let tcsendbreak fd duration =
    Unix_error here would take a different path through its engine.
    So the prechecks that make create_process honest turn into a
    127 child here instead. The environment and the close-on-exec
-   closings ride the same wrapper spawn uses, the cwd moves in the
-   parent around the call the way stdio redirection does -- the
-   same single-threaded reasoning, with the same Threads clock on
-   it -- and the master joins the close-on-exec registry before it
-   goes back, because the C stub sets FD_CLOEXEC before returning
-   and a concurrent spawn must not inherit the terminal. *)
+   closings ride the same wrapper spawn uses. The cwd goes to the
+   backend as-is -- empty means inherit, which is length 0 on the
+   wire, and a cwd the child cannot enter is the backend's own
+   127 -- so the parent never chdirs around the call the way it
+   used to, and no other thread can observe a moved process. The
+   master joins the close-on-exec registry before it goes back,
+   because the C stub sets FD_CLOEXEC before returning and a
+   concurrent spawn must not inherit the terminal. *)
 
 let pty_spawn_stub argv env cwd cols rows =
   if not (have_pty_fd ()) then
@@ -3505,43 +3510,32 @@ let pty_spawn_stub argv env cwd cols rows =
           fake one");
   if Array.length argv = 0 then invalid_arg "pty_spawn: empty argv";
   let exit127 = [| "/bin/sh"; "-c"; "exit 127" |] in
-  let wrapped, enter_cwd =
-    match
-      (try Some (find_prog "pty_spawn" argv.(0) env true)
-       with Unix_error _ -> None)
-    with
-    | None -> (exit127, false)
-    | Some real ->
-        let argv, _arg0 =
-          wrap_argv "pty_spawn" real argv env true (cloexec_closings ())
-        in
-        (argv, cwd <> "")
+  (* A cwd past the backend's staging cap would come back as a
+     spawn status, not the 127 child the stub promises, so it
+     takes the same exit127 path a missing program does. *)
+  let wrapped, cwd =
+    if String.length cwd > 7936 then (exit127, "")
+    else
+      match
+        (try Some (find_prog "pty_spawn" argv.(0) env true)
+         with Unix_error _ -> None)
+      with
+      | None -> (exit127, "")
+      | Some real ->
+          let argv, _arg0 =
+            wrap_argv "pty_spawn" real argv env true (cloexec_closings ())
+          in
+          (argv, cwd)
   in
-  let spawn_it wrapped =
-    let r = pty_spawn_h wrapped.(0) wrapped cols rows in
-    if r.(0) <> 0 || r.(1) < 0 then fail 5 "pty_spawn" "";
-    (r.(1), r.(2))
-  in
-  let handle, pid =
-    if enter_cwd then begin
-      let saved = raw_getcwd () in
-      if raw_chdir cwd <> 0 then spawn_it exit127
-      else begin
-        let v =
-          try spawn_it wrapped
-          with exn -> ignore (raw_chdir saved); raise exn
-        in
-        ignore (raw_chdir saved);
-        v
-      end
-    end else spawn_it wrapped
-  in
+  let r = pty_spawn_h wrapped.(0) wrapped cols rows cwd in
+  if r.(0) <> 0 || r.(1) < 0 then fail 5 "pty_spawn" "";
+  let handle, pid = (r.(1), r.(2)) in
   let borrowed = pty_master_fd handle in
   if borrowed < 0 then
     raise
       (Failure
-         ("pty spawn: sa_pty_master_fd refused a handle sa_pty_spawn \
-           just returned, errno "
+         ("pty spawn: sa_pty_master_fd refused a handle \
+           sa_pty_spawn_cwd just returned, errno "
           ^ string_of_int (-borrowed)
           ^ "; that is a backend inconsistency, not a program error"));
   (* The descriptor is borrowed, owned by the session, so the

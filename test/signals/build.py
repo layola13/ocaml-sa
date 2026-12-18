@@ -17,12 +17,16 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SCI = os.environ.get(
-    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-fc5/_build/default/bin/main.exe"))
+    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-cab/_build/default/bin/main.exe"))
 EXITS = "signals,sigmask,itimer,ioctl,pty_fd"
-SHIM_SYMBOLS = ["sa_setitimer", "sa_getitimer"]
+# Empty since the cab27bb pin: bear's ba8dd15 landed the itimer
+# exits, so the smoke tests the real ones. The strip machinery
+# stays for the next exit that needs a shim before it lands.
+SHIM_SYMBOLS = []
 
 
 def build(src, out, exits=EXITS, shim=True, sci=None):
+    shim = shim and bool(SHIM_SYMBOLS)
     subprocess.run(
         [os.path.join(ROOT, "_build/default/bin/main.exe")]
         + (["--exits", exits] if exits is not None else [])

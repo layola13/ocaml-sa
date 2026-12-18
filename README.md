@@ -13,7 +13,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
 
-后端默认找 ../ocaml-sci-fc5 的 main.exe（bear-ocaml-asm fc548aa，含 fork 家族、信号与内核掩码、描述符基础件、exit_group 和 peephole 修复），
+后端默认找 ../ocaml-sci-cab 的 main.exe（bear-ocaml-asm cab27bb，含 fork 家族、信号与内核掩码、描述符基础件、exit_group、pty 子进程 cwd、alloc 快径、TUI 渲染合并和 chan select/yield 语义），
 可用 OCAML_SCI 环境变量指别处。需要 OCaml 4.14.1、dune 3.14.0，
 以及 as 和 ld；scripts/setup-toolchain.sh 是这台机器上的安装步骤，
 包括 apt 只用 Azure 源那件小事（cogentco 镜像会卡住，看着像装死了）。

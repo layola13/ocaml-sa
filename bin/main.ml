@@ -515,10 +515,11 @@ let exits_enabled : string list ref =
   ref
     (match Sys.getenv_opt "OCAML_SA_EXITS" with
      | None ->
-         (* Bear's fc548aa carries signals, the pty master, ioctl and
+         (* Bear's cab27bb carries signals, the pty master, ioctl and
             the kernel mask (sa_sigprocmask/sa_sigpending), so those
-            four are simply on. The itimers still have no exits and
-            keep refusing by name. *)
+            four are simply on. The itimer exits arrived under this
+            pin (ba8dd15) but are not wired or verified yet, so that
+            capability stays off and keeps refusing by name. *)
          [ "signals"; "sigmask"; "ioctl"; "pty_fd" ]
      | Some v ->
          List.filter (fun x -> x <> "") (String.split_on_char ',' v))
@@ -4855,8 +4856,9 @@ and external_prims : (string * prim_entry) list =
          let _ = call f "ocaml_thr_release" [] in unit_reg f));
     ("ocaml_thr_acquire", one (fun f _ _ _ ->
          let _ = call f "ocaml_thr_acquire" [] in unit_reg f));
-    ("ocaml_sa_pty_spawn", ary 4 (fun f -> function
-         | [ a; b; c; d ] -> call f "ocaml_pty_spawn" [ a; b; untag f c; untag f d ]
+    ("ocaml_sa_pty_spawn", ary 5 (fun f -> function
+         | [ a; b; c; d; e ] ->
+             call f "ocaml_pty_spawn" [ a; b; untag f c; untag f d; e ]
          | _ -> assert false));
     ("ocaml_sa_pty_read", ary 4 (fun f -> function
          | [ a; b; c; d ] -> call f "ocaml_pty_read" [ untag f a; b; untag f c; untag f d ]
@@ -7533,7 +7535,7 @@ let runtime = {|
 @extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
 @extern sa_std_process_try_wait_raw(handle: u64, &out_ready: ptr, &out_raw: ptr) -> i64
 @extern sa_std_process_user_id() -> i64
-@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i64
+@extern sa_pty_spawn_cwd(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &cwd: ptr, cwd_len: u64, &out_handle: ptr) -> i32
 @extern sa_pty_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i64
 @extern sa_pty_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i64
 @extern sa_pty_poll(handle: u64, timeout_ms: i32, &out_events: ptr) -> i64
@@ -11612,9 +11614,12 @@ L_CALL:
     r = call @sa_unix_execve(&path, pn, &av, n, &ev, m)
     return r
 
-// PTY, as far as the backend lets it go today. sa_pty_spawn is a real
-// forkpty shape -- controlling terminal, the child in its own
-// session with the winsize it was asked for, echo and exit status
+// PTY, as far as the backend lets it go today. sa_pty_spawn_cwd
+// (bear 3ead3ad) is a real forkpty shape -- controlling terminal,
+// the child in its own session, chdiring to the requested cwd
+// before exec (an empty cwd, length 0, inherits; a bad one exits
+// 127 in the child, so the parent never moves), with the winsize
+// it was asked for, echo and exit status
 // all probed in test/unix_probes/pty.out -- but the handle it returns
 // is a registry number, not the master descriptor, and that one fact
 // is what keeps ococ's pty engine out of reach: lib/pty.ml sets the
@@ -11626,7 +11631,7 @@ L_CALL:
 // readings to keep: the child inherits the original environ and
 // every open descriptor, pty_read folds EIO and EINTR into a zero
 // read, and winsize writes u16s into slots it does not clear first.
-@ocaml_pty_spawn(file: i64, argv: i64, cols: i64, rows: i64) -> i64:
+@ocaml_pty_spawn(file: i64, argv: i64, cols: i64, rows: i64, cwd: i64) -> i64:
 L_ENTRY:
     hdr = sub argv, 8
     h = load hdr+0 as i64
@@ -11652,7 +11657,8 @@ L_E:
     store out+0, 0 as i64
     store out+8, 0 as i64
     fn = call @ocaml_str_len(file)
-    st = call @sa_pty_spawn(&file, fn, &av, n, cols, rows, &out)
+    cn = call @ocaml_str_len(cwd)
+    st = call @sa_pty_spawn_cwd(&file, fn, &av, n, cols, rows, &cwd, cn, &out)
     hd = load out+0 as i64
     o2 = add out, 8
     st2 = call @sa_pty_pid(hd, &o2)
@@ -19067,7 +19073,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.14 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.15 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
