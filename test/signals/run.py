@@ -159,16 +159,15 @@ def main():
                 print("  ours: ", g)
 
     if only in ("", "real"):
-        # Bear's real exits, no shim: signals and the pty master at
-        # fa972af, which is the newest backend on this machine.
-        # ioctl landed in cab813b and isn't pulled here yet, so
-        # resize goes through the handle map in this run.
+        # Bear's real exits, no shim, at the fc548aa pin: signals,
+        # the kernel mask, ioctl and the pty master. Only the
+        # itimers still ride the shim in the signals case above.
         sci = os.path.join(ROOT := os.path.dirname(os.path.dirname(HERE)),
-                           "../ocaml-sci-904/_build/default/bin/main.exe")
+                           "../ocaml-sci-fc5/_build/default/bin/main.exe")
         if os.path.exists(sci):
             src = os.path.join(HERE, "real.ml")
             stock(src, f"{WORK}/real.stock")
-            build(src, f"{WORK}/real.ours", exits="signals,ioctl,pty_fd",
+            build(src, f"{WORK}/real.ours", exits="signals,sigmask,ioctl,pty_fd",
                   shim=False, sci=sci)
             want, rc1 = drive_signals(f"{WORK}/real.stock")
             got, rc2 = drive_signals(f"{WORK}/real.ours")
@@ -181,7 +180,7 @@ def main():
                     if a != b:
                         print(f"  stock: {a}\n  ours:  {b}")
             src = os.path.join(HERE, "pty.ml")
-            build(src, f"{WORK}/pty.real", exits="signals,ioctl,pty_fd",
+            build(src, f"{WORK}/pty.real", exits="signals,sigmask,ioctl,pty_fd",
                   shim=False, sci=sci)
             p = subprocess.run([f"{WORK}/pty.real", WORK], capture_output=True,
                                text=True, timeout=30)
@@ -192,7 +191,7 @@ def main():
             check("real backend pty", p.returncode == 0 and "PTY OK" in p.stdout,
                   f"rc={p.returncode}")
         else:
-            print("skip real: no 904 backend on this machine")
+            print("skip real: no fc548aa backend on this machine")
 
     if only in ("", "refusals"):
         src = os.path.join(HERE, "refusals.ml")

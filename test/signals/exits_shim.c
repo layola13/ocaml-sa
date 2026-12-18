@@ -11,13 +11,11 @@
    the pending mask -- the frontend needs no changes, because this
    is the shape the tests passed against.
 
-   Signals and the pty master landed in the real backend while this
-   line was being written, so the smoke runs those against bear's
-   exits and this shim now only covers what hasn't: the kernel
-   mask, the itimers, and ioctl, which landed in cab813b but wasn't
-   pulled on this machine yet. The pty scan below is left for the
-   ioctl-resize spelling and shouldn't be trusted past one
-   terminal -- a dup looks exactly like a master in /proc. */
+   Signals, the pty master, ioctl and the kernel mask have all
+   landed in the real backend since (the mask in fc548aa, with
+   sa_sigpending taking an out pointer rather than answering the
+   mask directly), so the smoke runs those against bear's exits and
+   this shim now only covers what hasn't: the itimers. */
 
 typedef long i64;
 typedef unsigned long u64;
@@ -65,16 +63,6 @@ static i64 install(i64 sig, void *handler) {
   return sys4(13, sig, (i64)&act, 0, 8); /* rt_sigaction */
 }
 
-
-i64 sa_sigprocmask(i64 how, i64 mask, i64 *old) {
-  return sys4(14, how, (i64)&mask, (i64)old, 8); /* rt_sigprocmask */
-}
-
-i64 sa_sigpending(void) {
-  u64 m = 0;
-  sys3(127, (i64)&m, 8, 0); /* rt_sigpending */
-  return (i64)m;
-}
 
 struct k_timeval { i64 sec; i64 usec; };
 struct k_itimerval { struct k_timeval interval; struct k_timeval value; };

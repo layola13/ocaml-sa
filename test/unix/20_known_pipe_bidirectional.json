@@ -1,3 +1,0 @@
-{
-  "known_fail": "a pipe is a socketpair in this backend and stays bidirectional, so writing to the read end succeeds where stock answers EBADF; a real pipe exit is on the bear note"
-}

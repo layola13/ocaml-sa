@@ -17,10 +17,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SCI = os.environ.get(
-    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-904/_build/default/bin/main.exe"))
+    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-fc5/_build/default/bin/main.exe"))
 EXITS = "signals,sigmask,itimer,ioctl,pty_fd"
-SHIM_SYMBOLS = ["sa_sigprocmask", "sa_sigpending",
-                "sa_setitimer", "sa_getitimer"]
+SHIM_SYMBOLS = ["sa_setitimer", "sa_getitimer"]
 
 
 def build(src, out, exits=EXITS, shim=True, sci=None):

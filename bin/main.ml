@@ -515,11 +515,11 @@ let exits_enabled : string list ref =
   ref
     (match Sys.getenv_opt "OCAML_SA_EXITS" with
      | None ->
-         (* Bear's 904f7d3 carries signals (dbd7e1a), the pty master
-            (fcfeaee) and ioctl (cab813b), so those three are simply
-            on. The kernel mask and the itimers still have no exits
-            and keep refusing by name. *)
-         [ "signals"; "ioctl"; "pty_fd" ]
+         (* Bear's fc548aa carries signals, the pty master, ioctl and
+            the kernel mask (sa_sigprocmask/sa_sigpending), so those
+            four are simply on. The itimers still have no exits and
+            keep refusing by name. *)
+         [ "signals"; "sigmask"; "ioctl"; "pty_fd" ]
      | Some v ->
          List.filter (fun x -> x <> "") (String.split_on_char ',' v))
 
@@ -4734,8 +4734,34 @@ and external_prims : (string * prim_entry) list =
     (* Unix's raw layer, same conventions as the channel rows above:
        ints cross untagged, and records come back as real OCaml blocks
        the SA wrappers built. *)
-    ("ocaml_sa_u_stat", ary 1 (fun f -> function
-         | [ a ] -> call f "ocaml_u_stat" [ a ]
+    ("ocaml_sa_u_stat", ary 2 (fun f -> function
+         | [ a; b ] -> call f "ocaml_u_stat" [ untag f a; b ]
+         | _ -> assert false));
+    ("ocaml_sa_u_fstat", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_fstat" [ untag f a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_pipe", ary 1 (fun f -> function
+         | [ a ] -> call f "ocaml_u_pipe" [ untag f a ]
+         | _ -> assert false));
+    ("ocaml_sa_u_dup2", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             tag_int f (call f "ocaml_u_dup2" [ untag f a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_fcntl", ary 3 (fun f -> function
+         | [ a; b; c ] ->
+             tag_int f (call f "ocaml_u_fcntl" [ untag f a; untag f b; untag f c ])
+         | _ -> assert false));
+    ("ocaml_sa_u_umask", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_umask" [ untag f a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_access", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_access" [ a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_fchmod", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_fchmod" [ untag f a; untag f b ])
+         | _ -> assert false));
+    ("ocaml_sa_u_mkfifo", ary 2 (fun f -> function
+         | [ a; b ] -> tag_int f (call f "ocaml_u_mkfifo" [ a; untag f b ])
          | _ -> assert false));
     ("ocaml_sa_u_path_str", ary 2 (fun f -> function
          | [ a; b ] -> call f "ocaml_u_path_str" [ untag f a; b ]
@@ -4971,9 +4997,6 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_cloexec_list", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "cloexec_list") rs) });
-    ("ocaml_sa_sigpipe_ignored", { prim_arity = 1;
-       prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "sigpipe_ignored") rs) });
     ("ocaml_sa_strerror", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "strerror") rs) });
@@ -7530,8 +7553,8 @@ let runtime = {|
 @extern sa_signal_pending() -> i64
 @extern sa_signal_ignore(signum: i64) -> i64
 @extern sa_signal_default(signum: i64) -> i64
-@extern sa_sigprocmask(how: i64, mask: i64, &old: ptr) -> i64
-@extern sa_sigpending() -> i64
+@extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32
+@extern sa_sigpending(&out: ptr) -> i32
 @extern sa_setitimer(which: i64, interval_ns: i64, value_ns: i64, &old_interval: ptr, &old_value: ptr) -> i64
 @extern sa_getitimer(which: i64, &interval: ptr, &value: ptr) -> i64
 @extern sa_ioctl(fd: i64, request: i64, arg: i64) -> i64
@@ -7558,6 +7581,17 @@ let runtime = {|
 @extern sa_unix_getpgid(pid: i32) -> i32
 @extern sa_unix_getsid(pid: i32) -> i32
 @extern sa_unix_lockf(fd: i32, cmd: i32, len: i64) -> i32
+@extern sa_pipe(&out: ptr, flags: i32) -> i32
+@extern sa_dup2(oldfd: i32, newfd: i32, flags: i32) -> i32
+@extern sa_fcntl(fd: i32, cmd: i32, arg: i64) -> i32
+@extern sa_umask(mask: i32) -> i32
+@extern sa_stat(&path: ptr, path_len: u64, &out: ptr) -> i32
+@extern sa_lstat(&path: ptr, path_len: u64, &out: ptr) -> i32
+@extern sa_fstat(fd: i32, &out: ptr) -> i32
+@extern sa_access(&path: ptr, path_len: u64, mode: i32) -> i32
+@extern sa_chmod(&path: ptr, path_len: u64, mode: i32) -> i32
+@extern sa_fchmod(fd: i32, mode: i32) -> i32
+@extern sa_fs_mkfifo(&path: ptr, path_len: u64, mode: u32) -> i32
 @extern sa_std_net_tcp_accept_addr(listener: u64, &out_stream: ptr, &out_addr: ptr) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
@@ -9335,35 +9369,15 @@ L_ENTRY:
     return 0
 
 // Leaving the process, which is not the same as leaving a thread.
-// bear's sys_exit, sa_unix_exit and the _start tail all issue
-// syscall 60, the thread exit, so a main thread that simply
-// returns leaves its workers running and the process alive --
-// measured, not guessed: main returning beside a sleeping worker
-// hung until the timeout. sa_thr_exit from the main thread is
-// exit_group, so main's every way out goes through here. A worker
-// calling exit still has no whole-process exit to call, and that
-// is a backend gap on bear's queue: sys_exit wants 231. Until it
-// lands, exit from a worker ends only that thread, with the lock
-// granted on first so the survivors are not stranded.
+// This used to need two routes, because the backend's exits issued
+// syscall 60 and a worker calling exit ended only itself, losing
+// the code. Bear's fc548aa made every process exit exit_group (231),
+// so one call now ends the whole process from any thread, and the
+// worker half that granted the lock first is gone with it: granting
+// it would let a survivor run between at_exit and the exit, which
+// stock never allows.
 @ocaml_thr_exit_process(code: i64) -> void:
 L_ENTRY:
-    me = call @ocaml_thr_current()
-    id = load me+0 as i64
-    main = eq id, 0
-    br main -> L_MAIN, L_WORKER
-L_MAIN:
-    call @sa_thr_exit(code)
-    return
-L_WORKER:
-    st = call @ocaml_gc_state()
-    call @ocaml_thr_os_lock(st)
-    store me+16, 4 as i64
-    n = load st+1064 as i64
-    n = sub n, 1
-    store st+1064, n as i64
-    store st+1024, 0 as i64
-    call @ocaml_thr_grant(st)
-    call @ocaml_thr_os_unlock(st)
     call @sys_exit(code)
     return
 
@@ -10073,14 +10087,20 @@ L_ENTRY:
 
 @ocaml_sigpending() -> i64:
 L_ENTRY:
-    m = call @sa_sigpending()
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    r = call @sa_sigpending(&out)
+    m = load out+0 as i64
     lo = and m, 4294967295
     hi = lshr m, 32
-    a = call @ocaml_alloc(2, 0)
-    t0 = call @ocaml_raw_tag(lo)
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(r)
     store a+0, t0 as i64
-    t1 = call @ocaml_raw_tag(hi)
+    t1 = call @ocaml_raw_tag(lo)
     store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(hi)
+    store a+16, t2 as i64
+    !out
     return a
 
 // op: 0 set, 1 get. Times are nanoseconds, which is finer than the
@@ -10873,16 +10893,79 @@ L_OK:
 // status codes, so those wrappers return the status and the OCaml
 // side maps it in context, openly, until bear's raw exits land.
 
-@ocaml_u_stat(path: i64) -> i64:
+// The stat family on bear's real exits (fc548aa): sa_stat follows
+// links, sa_lstat does not, sa_fstat sees any descriptor at all, and
+// all three fill the raw 144-byte kernel struct stat. The routes
+// this replaces were honest but narrow -- stat went O_PATH,
+// canonicalize, metadata, with a race between the calls, and fstat
+// could only name a descriptor through /proc, so a pipe or a deleted
+// file got a loud Failure instead of a record. kind: 0 lstat, 1 stat.
+@ocaml_u_stat_block(m: i64) -> i64:
+L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
+    a = call @ocaml_alloc(14, 0)
+    store fr+0, a as i64
+    v = load m+0 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+0, t as i64
+    v = load m+8 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+8, t as i64
+    v = load m+16 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+16, t as i64
+    v = load m+24 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+24, t as i64
+    v = load m+28 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+32, t as i64
+    v = load m+32 as i32
+    t = call @ocaml_raw_tag(v)
+    store a+40, t as i64
+    v = load m+40 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+48, t as i64
+    v = load m+48 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+56, t as i64
+    v = load m+72 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+64, t as i64
+    v = load m+80 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+72, t as i64
+    v = load m+88 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+80, t as i64
+    v = load m+96 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+88, t as i64
+    v = load m+104 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+96, t as i64
+    v = load m+112 as i64
+    t = call @ocaml_raw_tag(v)
+    store a+104, t as i64
+    call @ocaml_gc_shadow_restore(fr)
+    return a
+
+@ocaml_u_stat(kind: i64, path: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(path)
-    out = stack_alloc 8
-    store out+0, 0 as i64
-    st = call @sa_std_fs_metadata(&path, n, &out)
-    bad = ne st, 0
+    out = stack_alloc 144
+    isf = eq kind, 1
+    br isf -> L_ST, L_LS
+L_LS:
+    r = call @sa_lstat(&path, n, &out)
+    jmp L_CHK
+L_ST:
+    r = call @sa_stat(&path, n, &out)
+L_CHK:
+    bad = slt r, 0
     br bad -> L_ERR, L_OK
 L_ERR:
-    e = call @sa_last_errno()
+    e = sub 0, r
     fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
     store fr+0, a0 as i64
@@ -10891,56 +10974,105 @@ L_ERR:
     !out
     return p0
 L_OK:
-    m = load out+0 as i64
     fr = call @ocaml_gc_shadow_push(1)
-    a = call @ocaml_alloc(14, 0)
+    a = call @ocaml_u_stat_block(out)
     store fr+0, a as i64
-    v = load m+16 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+0, t as i64
-    v = load m+24 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+8, t as i64
-    v = load m+32 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+16, t as i64
-    v = load m+40 as i32
-    t = call @ocaml_raw_tag(v)
-    store a+24, t as i64
-    v = load m+44 as i32
-    t = call @ocaml_raw_tag(v)
-    store a+32, t as i64
-    v = load m+48 as i32
-    t = call @ocaml_raw_tag(v)
-    store a+40, t as i64
-    v = load m+56 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+48, t as i64
-    v = load m+64 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+56, t as i64
-    v = load m+88 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+64, t as i64
-    v = load m+96 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+72, t as i64
-    v = load m+104 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+80, t as i64
-    v = load m+112 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+88, t as i64
-    v = load m+120 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+96, t as i64
-    v = load m+128 as i64
-    t = call @ocaml_raw_tag(v)
-    store a+104, t as i64
     p = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !out
     return p
+
+@ocaml_u_fstat(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 144
+    r = call @sa_fstat(fd, &out)
+    bad = slt r, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = sub 0, r
+    fr = call @ocaml_gc_shadow_push(1)
+    a0 = call @ocaml_alloc(0, 0)
+    store fr+0, a0 as i64
+    p0 = call @ocaml_raw_pair(a0, e)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p0
+L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
+    a = call @ocaml_u_stat_block(out)
+    store fr+0, a as i64
+    p = call @ocaml_raw_pair(a, 0)
+    call @ocaml_gc_shadow_restore(fr)
+    !out
+    return p
+
+// Descriptor basics and permissions, bear's fc548aa batch. The exits
+// answer 0 or the negated errno and these wrappers keep that shape,
+// because unix.ml raises Unix_error in context and a compressed
+// status code would only make it guess. mkfifo is the odd one: it
+// lives in the fs family, which answers a status and writes
+// sa_last_errno, so its wrapper translates to the same shape.
+@ocaml_u_pipe(flags: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, -1 as i32
+    store out+4, -1 as i32
+    r = call @sa_pipe(&out, flags)
+    a1 = load out+0 as i32
+    a2 = load out+4 as i32
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(a1)
+    store a+0, t0 as i64
+    t1 = call @ocaml_raw_tag(a2)
+    store a+8, t1 as i64
+    t2 = call @ocaml_raw_tag(r)
+    store a+16, t2 as i64
+    !out
+    return a
+
+@ocaml_u_dup2(src: i64, dst: i64, flags: i64) -> i64:
+L_ENTRY:
+    r = call @sa_dup2(src, dst, flags)
+    return r
+
+@ocaml_u_fcntl(fd: i64, cmd: i64, arg: i64) -> i64:
+L_ENTRY:
+    r = call @sa_fcntl(fd, cmd, arg)
+    return r
+
+@ocaml_u_umask(mask: i64) -> i64:
+L_ENTRY:
+    r = call @sa_umask(mask)
+    return r
+
+@ocaml_u_access(path: i64, mode: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    r = call @sa_access(&path, n, mode)
+    return r
+
+@ocaml_u_fchmod(fd: i64, mode: i64) -> i64:
+L_ENTRY:
+    r = call @sa_fchmod(fd, mode)
+    return r
+
+@ocaml_u_mkfifo(path: i64, mode: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    st = call @sa_fs_mkfifo(&path, n, mode)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    e = call @sa_last_errno()
+    z = eq e, 0
+    br z -> L_E5, L_E
+L_E5:
+    e = 5
+L_E:
+    r = sub 0, e
+    return r
+L_OK:
+    return 0
 
 @ocaml_u_path_str(kind: i64, path: i64) -> i64:
 L_ENTRY:
@@ -10999,14 +11131,8 @@ L_OK:
 @ocaml_u_chmod(path: i64, mode: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(path)
-    st = call @sa_fs_set_permissions(&path, n, mode)
-    bad = ne st, 0
-    br bad -> L_ERR, L_OK
-L_ERR:
-    e = call @sa_last_errno()
-    return e
-L_OK:
-    return 0
+    r = call @sa_chmod(&path, n, mode)
+    return r
 
 @ocaml_u_chown(path: i64, uid: i64, gid: i64) -> i64:
 L_ENTRY:
@@ -14830,10 +14956,10 @@ let runtime_for_exits () =
     go 0; s := Buffer.contents buf
   in
   if not (has_exit "sigmask") then begin
-    sub "@extern sa_sigprocmask(how: i64, mask: i64, &old: ptr) -> i64\n" "";
-    sub "@extern sa_sigpending() -> i64\n" "";
+    sub "@extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32\n" "";
+    sub "@extern sa_sigpending(&out: ptr) -> i32\n" "";
     sub "r = call @sa_sigprocmask(how, mask, &out)" "r = -38";
-    sub "m = call @sa_sigpending()" "m = 0"
+    sub "r = call @sa_sigpending(&out)" "r = -38"
   end;
   if not (has_exit "itimer") then begin
     sub "@extern sa_setitimer(which: i64, interval_ns: i64, value_ns: i64, &old_interval: ptr, &old_value: ptr) -> i64\n" "";
@@ -15558,6 +15684,8 @@ external raw_md5 : bytes -> int -> int -> string = "ocaml_sa_raw_md5"
 external gc_finalise_raw : int -> ('a -> unit) -> 'a -> int
   = "ocaml_sa_gc_finalise"
 external raw_dup : int -> int = "ocaml_sa_u_dup"
+external raw_dup2 : int -> int -> int -> int = "ocaml_sa_u_dup2"
+external raw_fcntl : int -> int -> int -> int = "ocaml_sa_u_fcntl"
 external raw_signal_disp : int -> int -> int = "ocaml_sa_signal_disp"
 external exits_mask : unit -> int = "ocaml_sa_exits_mask"
 external signal_install : int -> (int -> unit) -> int -> int
@@ -16801,14 +16929,18 @@ let chan_of_fd_out fd =
 
 let fd_of_chan c = c.fd
 
-(* The close-on-exec registry. The backend has no fcntl FD_CLOEXEC
-   and its spawn inherits every descriptor, so a shell closes the
-   registered numbers in the child before execing the real program.
-   This lives in the
-   runtime rather than in Unix because Sys.command spawns too, and a
+(* The close-on-exec registry, with the kernel flag beside it now.
+   Bear's sa_fcntl landed in fc548aa, so cloexec_set sets FD_CLOEXEC
+   for real and an exec the kernel performs closes the descriptor
+   itself. The registry stays anyway, because the backend's spawn
+   routes still inherit descriptors the kernel flag would have
+   closed only at exec, and a shell closing the registered numbers
+   in the child is what covers those. This lives in the runtime
+   rather than in Unix because Sys.command spawns too, and a
    registry only Unix consulted would leak descriptors through the
-   shell. Closing a number that is already closed is harmless in
-   the shell, so stale bookkeeping cannot fail a spawn. *)
+   shell. The fcntl result is ignored here on purpose: internal
+   callers clean up numbers that may already be closed, and the
+   public Unix functions check their own descriptor first. *)
 let cloexec_fds : int list ref = ref []
 
 let cloexec_set fd on =
@@ -16817,21 +16949,11 @@ let cloexec_set fd on =
     | f :: r -> if f = fd then drop r else f :: drop r
   in
   cloexec_fds := drop !cloexec_fds;
+  ignore (raw_fcntl fd 2 (if on then 1 else 0));
   if on then cloexec_fds := fd :: !cloexec_fds
 
 let dup_onto src dst =
-  if src <> dst then begin
-    ignore (raw_close dst);
-    let rec close_all = function
-      | [] -> ()
-      | x :: r -> ignore (raw_close x); close_all r
-    in
-    let rec go extra =
-      let d = raw_dup src in
-      if d < 0 || d = dst then close_all extra else go (d :: extra)
-    in
-    go []
-  end
+  if src <> dst then ignore (raw_dup2 src dst 0)
 
 (* The closings a shell performs before it execs the real program:
    "exec 3>&- 5>&-; ". Closing them in the parent around the spawn
@@ -16879,10 +17001,11 @@ let cloexec_closings () =
    Without the signal exits the behaviour is what it always was.
    Ignore and default are recorded, so Sys.signal answers the
    previous disposition truthfully and ococ's five SIGPIPE ignores
-   compile and run (the backend ignores SIGPIPE at startup anyway,
-   which is also why the recorded initial disposition stays
-   "default": stock reports default there too, probed, whatever the
-   kernel was told). A handler refuses by name, because recording
+   compile and run. The recorded initial disposition stays
+   "default" whatever the kernel was told, because stock reports
+   default there too, probed, even under an inherited ignore --
+   and since bear's fc548aa removed the backend's startup ignore,
+   an inherited ignore is a real case rather than a masked one. A handler refuses by name, because recording
    one that never runs would hang cli_wire's alarm timer and freeze
    notty's terminal size instead of failing either. *)
 type signal_handler =
@@ -16952,18 +17075,6 @@ let sys_signal n h =
 
 let sys_set_signal n h = ignore (sys_signal n h)
 
-(* Whether the program itself asked to ignore SIGPIPE, for exec.
-   Stock resets the pipe to its default across execv unless the
-   program ignored it on purpose, probed both ways, and unix.ml
-   needs that one bit of this table to do the same. *)
-let sigpipe_ignored () =
-  let rec find = function
-    | [] -> false
-    | (13, Signal_ignore) :: _ -> true
-    | (13, _) :: _ -> false
-    | _ :: r -> find r
-  in
-  find !signal_dispositions
 (* Sys.catch_break is a SIGINT handler that raises Sys.Break, and
    turning it off restores the default, probed. The handler runs at
    the next safe point, so a blocked channel read retries only
@@ -18956,7 +19067,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.13 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.14 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

@@ -3,8 +3,10 @@
 program is deterministic, which the corpus was written to be:
 everything prints after joins, and timing lands in wide buckets.
 The smoke programs ride along ours-only, since they print what they
-checked. 21's worker-exit variant is a known-fail until bear's
-exit_group lands: a worker calling exit loses the code."""
+checked. 21 runs once per exit variant, because bear's fc548aa made
+every process exit exit_group and a worker calling exit now ends the
+process with its code, at_exit and all -- that was the known-fail
+this case was written for, so the variants run for real now."""
 import os, subprocess, sys, shutil
 HERE=os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.dirname(os.path.dirname(HERE))
 WORK=os.path.join(ROOT,"test/_work/threads"); KNOWN={"19_churn_stack":"churn and 128 parked pass; 100000 non-tail frames segfault on the 8MiB machine stack (10000 fine, 20000 not), a frame-size reading for the performance section, not a silent pass"}
@@ -28,12 +30,21 @@ def main():
             if name in KNOWN: known+=1; print(f"KNOWN {name}: {KNOWN[name]}")
             else: failed.append(name); print(f"FAIL {name} build: {(r.stdout+r.stderr).decode(errors='replace')[-300:]}")
             continue
-        a=run([rd+"/p"],rd); b=run([od+"/p"],od)
+        variants=[[]]
+        if name=="21_exit_semantics":
+            variants=[[v] for v in ("main-return","main-thread-exit","exit-in-thread","uncaught-main","flush-on-exit")]
+        def joined(prog,cwd):
+            out=err=b""; rc=0
+            for v in variants:
+                x=run([prog]+v,cwd,20)
+                out+=b"|"+str(x.returncode).encode()+b"\n"+x.stdout; err+=x.stderr; rc=x.returncode
+            return subprocess.CompletedProcess([],rc,out,err)
+        a=joined(rd+"/p",rd); b=joined(od+"/p",od)
         if name=="13_socket_server" and b.returncode!=0:
             # One EBADF on connect in ~25 runs, a descriptor race we
             # have not cornered yet; a second failure still counts.
             print("  13 first run failed, retrying once:", b.stderr[:160])
-            b=run([od+"/p"],od)
+            b=joined(od+"/p",od)
         if a.stdout==b.stdout and a.stderr==b.stderr and a.returncode==b.returncode:
             passed+=1; print(f"ok   {name} ({len(b.stdout)}B, exit {b.returncode})")
         elif name in KNOWN: known+=1; print(f"KNOWN {name}: {KNOWN[name]}")

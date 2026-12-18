@@ -4,6 +4,35 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.14 — 后端 pin 抬到 fc548aa：真管道、SIGPIPE、exit_group
+
+- bear 的 fc548aa 进来了，连带它下面的描述符批（704fd2c、68abf13）。
+  Unix.pipe 换真 pipe2，双向 socketpair 那个 known-fail 没了——往读端
+  写现在答 EBADF，和原版一样。dup2、fcntl、umask、mkfifo、access、
+  fchmod 都是真系统调用；stat 一次内核调用，fstat 认得管道、套接字
+  和已删文件，不再绕 /proc 报名字。close-on-exec 现在也写内核的
+  FD_CLOEXEC，注册表留着，因为 spawn 路线还要按号码关。
+- 后端启动不再忽略 SIGPIPE，前端也删了 exec 前的手动重置。探针先量
+  过原版：原版不忽略 SIGPIPE，写死管道就被 13 号杀，处理函数跨 exec
+  回默认，忽略（不管自己设的还是继承的）都穿过去——这正是内核自己
+  的规矩，前端插手反而会弄坏继承忽略那一例。IO 的 fifo broken-pipe
+  known-fail 跟着清了。
+- 每个进程出口都是 exit_group 了，所以 worker 调 exit 终于结束整个
+  进程并带上退出码，at_exit 照跑。旧的 worker 路线（先交运行时锁再
+  退线程）删掉了：交锁会让幸存者在 at_exit 和退出之间跑起来，原版
+  不许。threads 的 21 现在真跑五个退出变体对原版，以前它无参跑，
+  其实没证明过 worker exit。
+- 内核信号 mask 上了真出口（sa_sigprocmask、sa_sigpending），signals
+  垫片只剩 itimer 两条。快照因运行时增删整体更新，漂移都来自这一节。
+- 读数：全量门禁 211 过 0 败（26m10s）。Unix 30 过 0 known-fail，
+  IO 115 过只剩 1 条故意的（runtime_parameters 报 native 值），
+  threads 26 过 1 known-fail（深递归机器栈帧，留性能阶段），
+  signals 12 过，sweep 1344/1344。ococ 在新后端上默认限制重编
+  5m44s、零 fn-size 警告，带缓存目录 serve 3.8 秒起来、根路径 200
+  回 10,152 字节前端；全新目录首跑 180 秒没起来，但 0.1.13 的旧
+  二进制在同样负载下一样没起来，是首跑 catalog 解码的性能问题，
+  不是这一节的回归。lion 的 API 路由清单还没到，API 冒烟没跑。
+
 ## 0.1.13 — 初始化块切进子模块内部，ococ 默认限制直接编
 
 - 0.1.12 欠的第三件补上了。拆分器不再只在单元自己的结构项之间

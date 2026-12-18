@@ -22,7 +22,7 @@
    processes first, then the file metadata family, sockets, select,
    time with a real local zone, and termios as far as raw mode goes.
    What the backend cannot do raises by name at run time when ococ
-   mentions it -- lockf, mkfifo, umask, nice -- so a whole program
+   mentions it -- nice, the itimers -- so a whole program
    still compiles and the failure lands where the missing exit is actually needed, with a
    sentence saying whose gap it is. Functions ococ never mentions
    and we cannot do (datagrams, itimers, sigprocmask, map_file,
@@ -30,16 +30,19 @@
    Unix-specific diagnostic instead of a misleading one about
    libraries. Nothing here fakes a result quietly: where an
    adaptation loses something -- socket errors arrive compressed,
-   a pipe is a socketpair and stays bidirectional, fstat cannot see
-   an anonymous descriptor -- the comment at the site says what is
+   a directory listing is taken at opendir -- the comment at the
+   site says what is
    lost, and docs/UNIX-RESULT.md collects the list.
 
    Every sa_std exit under this file was probed first
-   (test/unix_probes/, backend 4f3e917, run as nobody so permission
-   readings mean something). Three neighbours lie quietly and the
-   code below is written around them: sa_fs_mkfifo issues chdir,
-   read_link truncates at 512 bytes without saying so, and
-   canonicalize hands a broken link back unchanged with status 0. *)
+   (test/unix_probes/, run as nobody so permission readings mean
+   something). Bear's fc548aa brought the descriptor batch this
+   file now stands on -- a real pipe, dup2, fcntl, the stat family,
+   access, fchmod, umask, mkfifo that is no longer chdir, the kernel
+   signal mask, exit_group, and no SIGPIPE ignore at startup. Two
+   neighbours still lie quietly: read_link truncates at 512 bytes
+   without saying so, and canonicalize hands a broken link back
+   unchanged with status 0. *)
 
 (* The raw layer, SA wrappers in bin/main.ml. The fs family returns
    a real errno; the net and process families only compress to
@@ -58,7 +61,15 @@ external raw_chdir : string -> int = "ocaml_sa_raw_chdir"
 external raw_readdir : string -> string array * int = "ocaml_sa_raw_readdir"
 external raw_getcwd : unit -> string = "ocaml_sa_raw_getcwd"
 external raw_exit : int -> 'a = "ocaml_sa_raw_exit"
-external u_stat : string -> int array * int = "ocaml_sa_u_stat"
+external u_stat : int -> string -> int array * int = "ocaml_sa_u_stat"
+external u_fstat : int -> int array * int = "ocaml_sa_u_fstat"
+external u_pipe : int -> int array = "ocaml_sa_u_pipe"
+external u_dup2 : int -> int -> int -> int = "ocaml_sa_u_dup2"
+external u_fcntl : int -> int -> int -> int = "ocaml_sa_u_fcntl"
+external u_umask : int -> int = "ocaml_sa_u_umask"
+external u_access : string -> int -> int = "ocaml_sa_u_access"
+external u_fchmod : int -> int -> int = "ocaml_sa_u_fchmod"
+external u_mkfifo : string -> int -> int = "ocaml_sa_u_mkfifo"
 external u_path_str : int -> string -> string * int = "ocaml_sa_u_path_str"
 external u_link2 : int -> string -> string -> int = "ocaml_sa_u_link2"
 external u_chmod : string -> int -> int = "ocaml_sa_u_chmod"
@@ -114,7 +125,6 @@ external cloexec_set : int -> bool -> unit = "ocaml_sa_cloexec_set"
 external cloexec_closings : unit -> string = "ocaml_sa_cloexec_closings"
 external cloexec_list : unit -> int list = "ocaml_sa_cloexec_list"
 external strerror_rt : int -> string = "ocaml_sa_strerror"
-external sigpipe_ignored : unit -> bool = "ocaml_sa_sigpipe_ignored"
 
 (* Signals, sigmask, itimers, ioctl and the pty master descriptor,
    against the exits docs/SIGNALS-BEAR.md specifies. Every one sits
@@ -403,29 +413,18 @@ let stdin = 0
 let stdout = 1
 let stderr = 2
 
-(* dup2 out of dup alone. The probe pinned the fact that makes this
-   exact rather than hopeful: dup gives the lowest free descriptor,
-   so closing the target and duping in a loop lands on the target
-   deterministically in a single thread, and the intermediates close
-   again. Threads will want bear's real dup2, because another thread
-   opening a file inside the loop breaks the argument. *)
+(* The real dup2, bear's sa_dup2. The loop this replaces was exact
+   in one thread -- dup gives the lowest free descriptor -- and
+   wrong the moment another thread could open a file inside it,
+   which Threads made ordinary. Stock's edges, probed: dup2 of a
+   descriptor onto itself with no cloexec argument does nothing,
+   even when the descriptor is bad, while naming cloexec either way
+   makes the kernel judge it and a bad one answers EBADF. *)
 let dup_to fn src dst =
   if src <> dst then begin
-    let probe = u_dup src in
-    if probe < 0 then fail (-probe) fn "";
-    ignore (raw_close probe);
-    ignore (raw_close dst);
-    cloexec_set dst false;
-    let rec go extra =
-      let d = u_dup src in
-      if d < 0 then begin
-        List.iter (fun x -> ignore (raw_close x)) extra;
-        fail (-d) fn ""
-      end else if d = dst then
-        List.iter (fun x -> ignore (raw_close x)) extra
-      else go (d :: extra)
-    in
-    go []
+    let r = u_dup2 src dst 0 in
+    if r < 0 then fail (-r) fn "";
+    cloexec_set dst false
   end
 
 let close fd =
@@ -443,14 +442,24 @@ let close fd =
   if r < 0 then fail (-r) "close" ""
 
 let dup ?cloexec fd =
-  let d = u_dup fd in
+  (* F_DUPFD_CLOEXEC makes the copy and the flag one act, so no
+     other thread's exec can catch the descriptor in between. *)
+  let d =
+    match cloexec with
+    | Some true -> u_fcntl fd 1030 0
+    | _ -> u_dup fd
+  in
   if d < 0 then fail (-d) "dup" "";
   (match cloexec with Some b -> cloexec_set d b | None -> ());
   d
 
 let dup2 ?cloexec src dst =
-  dup_to "dup2" src dst;
-  match cloexec with Some b -> cloexec_set dst b | None -> ()
+  match cloexec with
+  | None -> dup_to "dup2" src dst
+  | Some b ->
+      let r = u_dup2 src dst (if b then 524288 else 0) in
+      if r < 0 then fail (-r) "dup2" "";
+      cloexec_set dst b
 
 (* The net family's fcntl is generic underneath -- F_GETFL, flip
    O_NONBLOCK, F_SETFL -- so it works on any descriptor, probed on a
@@ -470,19 +479,22 @@ let clear_nonblock fd =
   if u_nonblock fd 0 <> 0 then fail 9 "clear_nonblock" "";
   nonblock_fds := List.filter (fun f -> f <> fd) !nonblock_fds
 
-(* Close-on-exec is a registry, not a kernel flag, because the
-   backend has no fcntl FD_CLOEXEC exit. Every spawn route in this
-   file and Sys.command hide the registered descriptors in the
-   parent around the spawn -- dup them aside, close the originals,
-   spawn, dup them back onto their numbers -- so a child genuinely
-   does not inherit them, which is the part ococ depends on when it
-   marks pipes and sockets before starting sqlite3. What the
-   registry cannot do is follow a descriptor the program closes
-   behind our back through a channel; the hiding step skips numbers
-   that no longer dup, and says nothing, because the alternative is
-   failing a spawn over bookkeeping. *)
-let set_close_on_exec fd = cloexec_set fd true
-let clear_close_on_exec fd = cloexec_set fd false
+(* Close-on-exec is the kernel flag plus a registry. The flag is
+   real since sa_fcntl landed, so an exec closes the descriptor
+   itself; the registry stays for the backend spawn routes, which
+   inherit descriptors a shell then closes by number. A bad
+   descriptor answers EBADF under set_close_on_exec for both
+   functions, probed -- stock's clear is the same C stub with the
+   flag flipped, and its diagnostic never learned the difference. *)
+let set_close_on_exec fd =
+  let r = u_fcntl fd 2 1 in
+  if r < 0 then fail (-r) "set_close_on_exec" "";
+  cloexec_set fd true
+
+let clear_close_on_exec fd =
+  let r = u_fcntl fd 2 0 in
+  if r < 0 then fail (-r) "set_close_on_exec" "";
+  cloexec_set fd false
 
 let in_channel_of_descr fd = chan_in fd
 let out_channel_of_descr fd = chan_out fd
@@ -562,11 +574,10 @@ let read fd buf ofs len =
 (* write loops until everything is out or an error stops it, and an
    error after a partial write still raises, as stock does: the
    caller cannot learn how much landed, which is exactly why
-   single_write exists. A closed pipe never reaches the EPIPE branch
-   today, because the backend does not ignore SIGPIPE and the
-   process dies with 141 first. That is the single most urgent exit
-   on the bear note; ococ sets Signal_ignore on SIGPIPE in five
-   places and expects EPIPE. *)
+   single_write exists. A closed pipe reaches the EPIPE branch only
+   when the program ignored SIGPIPE, which ococ does in five places;
+   otherwise the signal kills the process first, exactly as stock
+   dies, probed both ways. *)
 let single_write fd buf ofs len =
   check_range "single_write" (Bytes.length buf) ofs len;
   if len = 0 then 0
@@ -679,7 +690,7 @@ let stats_of a =
     st_ctime = time_of a.(12) a.(13) }
 
 let lstat_raw fn path =
-  let a, e = u_stat path in
+  let a, e = u_stat 0 path in
   if e <> 0 then fail e fn path;
   a
 
@@ -687,25 +698,14 @@ let lstat path =
   check_path "lstat" path;
   stats_of (lstat_raw "lstat" path)
 
-(* The backend has lstat and nothing else, so stat takes the route
-   the probe verified: O_PATH first, whose errno is the true one for
-   a missing file, a broken link or a loop, then canonicalize, then
-   metadata on the resolved name. The O_PATH step cannot go, because
-   canonicalize hands a broken link back unchanged and calls it
-   success. There is a race window between the three calls that a
-   real stat would not have; the bear note asks for the real thing
-   and this collapses to one call when it lands. *)
+(* One call now. The O_PATH, canonicalize, metadata route this
+   replaces existed because the backend had lstat and nothing else,
+   and it carried a race window between its three calls that a real
+   stat does not have. *)
 let stat_raw fn path =
-  let fd, errno = raw_open path 0 0 2097152 in
-  if errno <> 0 then fail errno fn path;
-  ignore (raw_close fd);
-  let real, e = u_path_str 1 path in
-  if e <> 0 || real = "" then lstat_raw fn path
-  else begin
-    let a, e = u_stat real in
-    if e <> 0 then fail e fn path;
-    a
-  end
+  let a, e = u_stat 1 path in
+  if e <> 0 then fail e fn path;
+  a
 
 let stat path =
   check_path "stat" path;
@@ -720,34 +720,16 @@ let realpath path =
   if e <> 0 then fail e "realpath" path;
   real
 
-(* fstat can only be built for descriptors that have a name.
-   /proc/self/fd/N resolves to the true path for an ordinary file,
-   probed, and metadata on that path is the true record. A pipe, a
-   socket, an anonymous or a deleted file has no such path, and the
-   honest answer there is a loud Failure rather than a fabricated
-   record with a plausible kind. ococ calls fstat once, on a file it
-   just opened, so the named case is the case that matters; the real
-   exit is high on the bear note all the same. *)
-let fd_path fd =
-  let p = "/proc/self/fd/" ^ string_of_int fd in
-  let s, e = u_path_str 0 p in
-  if e <> 0 then None
-  else if s = "" || s.[0] <> '/' then None
-  else if String.length s >= 10
-          && String.sub s (String.length s - 10) 10 = " (deleted)"
-  then None
-  else Some s
+(* Any descriptor, anonymous included. fstat used to name the
+   descriptor through /proc/self/fd/N, so a pipe, a socket or a
+   deleted file got a loud Failure; sa_fstat fills the same kernel
+   record the path calls do, and a pipe honestly reads as S_FIFO. *)
+let fstat_raw fn fd =
+  let a, e = u_fstat fd in
+  if e <> 0 then fail e fn "";
+  a
 
-let fstat fd =
-  match fd_path fd with
-  | Some p -> stats_of (lstat_raw "fstat" p)
-  | None ->
-      (* A closed descriptor deserves EBADF, not a lecture. *)
-      let d = u_dup fd in
-      if d < 0 then fail 9 "fstat" "";
-      ignore (raw_close d);
-      no_exit "fstat on an anonymous descriptor (pipe, socket or \
-               deleted file)"
+let fstat fd = stats_of (fstat_raw "fstat" fd)
 
 let isatty fd = u_isatty fd <> 0
 
@@ -787,14 +769,7 @@ module LargeFile = struct
     check_path "lstat" p;
     of_raw (lstat_raw "lstat" p)
 
-  let fstat fd =
-    match fd_path fd with
-    | Some p -> of_raw (lstat_raw "fstat" p)
-    | None ->
-        let d = u_dup fd in
-        if d < 0 then fail 9 "fstat" "";
-        ignore (raw_close d);
-        no_exit "LargeFile.fstat on an anonymous descriptor"
+  let fstat fd = of_raw (fstat_raw "fstat" fd)
 end
 
 (* ---------- names, permissions, ownership ---------- *)
@@ -848,22 +823,14 @@ let readlink path =
 
 let chmod path perm =
   check_path "chmod" path;
-  let e = u_chmod path perm in
-  if e <> 0 then fail e "chmod" path
+  let r = u_chmod path perm in
+  if r < 0 then fail (-r) "chmod" path
 
-(* fchmod through /proc/self/fd/N, which chmod follows to the file
-   itself. Named descriptors only, same boundary as fstat; ococ's
-   four uses are all on files it just created. *)
+(* The descriptor itself, not its /proc name, so an anonymous or
+   deleted file chmods the way stock chmods it. *)
 let fchmod fd perm =
-  match fd_path fd with
-  | Some p ->
-      let e = u_chmod p perm in
-      if e <> 0 then fail e "fchmod" ""
-  | None ->
-      let d = u_dup fd in
-      if d < 0 then fail 9 "fchmod" "";
-      ignore (raw_close d);
-      no_exit "fchmod on an anonymous descriptor"
+  let r = u_fchmod fd perm in
+  if r < 0 then fail (-r) "fchmod" ""
 
 let chown path uid gid =
   check_path "chown" path;
@@ -874,57 +841,24 @@ let fchown fd uid gid =
   let e = u_fchown fd uid gid in
   if e <> 0 then fail e "fchown" ""
 
-let umask _ = no_exit "umask"
+let umask mask = u_umask mask
 
 type access_permission = R_OK | W_OK | X_OK | F_OK
 
-(* The backend's exists is F_OK with no mode, so R/W/X are judged
-   from the true stat record and the process's real ids and groups,
-   What this cannot see
-   is an ACL or a capability, and the result says so in the report
-   rather than pretending. ococ asks X_OK about executables it is
-   about to spawn, which permission bits answer correctly. *)
+(* faccessat through bear's sa_access, real ids and all. Judging
+   R/W/X from the stat record and /proc/self/status was the old
+   route, and it could not see an ACL or a capability; the kernel
+   can, so the kernel answers. *)
 let access path perms =
   check_path "access" path;
-  let a = stat_raw "access" path in
-  let ids = u_ids () in
-  let uid = ids.(2) and gid = ids.(3) in
-  let mode = a.(3) land 0o7777 in
-  let groups = ref [ gid ] in
-  (try
-     let s = read_whole "/proc/self/status" in
-     List.iter
-       (fun line ->
-         if String.length line > 7 && String.sub line 0 7 = "Groups:" then
-           List.iter
-             (fun w ->
-               match int_of_string_opt w with
-               | Some g -> groups := g :: !groups
-               | None -> ())
-             (String.split_on_char ' '
-                (String.map (fun c -> if c = '\t' then ' ' else c)
-                   (String.sub line 7 (String.length line - 7)))))
-       (String.split_on_char '\n' s)
-   with _ -> ());
-  (* No root shortcut: this machine's root is a mapped one without
-     DAC override over the workspace, and the corpus caught the
-     shortcut answering ok where the kernel says denied. A real
-     privileged root would be under-reported instead, which is the
-     safer direction and one more reason for bear's faccessat. *)
-  let bits =
-    if uid = a.(4) then (mode lsr 6) land 7
-    else if List.mem a.(5) !groups then (mode lsr 3) land 7
-    else mode land 7
+  let mode =
+    List.fold_left
+      (fun m -> function
+        | F_OK -> m | R_OK -> m lor 4 | W_OK -> m lor 2 | X_OK -> m lor 1)
+      0 perms
   in
-  List.iter
-    (function
-      | F_OK -> ()
-      | R_OK -> if bits land 4 = 0 then fail 13 "access" path
-      | W_OK -> if bits land 2 = 0 then fail 13 "access" path
-      | X_OK ->
-          let ok = bits land 1 <> 0 in
-          if not ok then fail 13 "access" path)
-    perms
+  let r = u_access path mode in
+  if r < 0 then fail (-r) "access" path
 
 let utimes path atime mtime =
   check_path "utimes" path;
@@ -1004,11 +938,14 @@ let rewinddir d =
 
 let closedir d = d.dir_open <- false
 
-(* mkfifo cannot be mapped at all: the backend's sa_fs_mkfifo issues
-   system call 80, which is chdir, and the probe watched it move the
-   process into an existing directory. Calling it would be actively
-   harmful, so this refuses by name. *)
-let mkfifo _ _ = no_exit "mkfifo (the backend's sa_fs_mkfifo is chdir)"
+(* A real fifo now. The backend's sa_fs_mkfifo issued system call
+   80, which is chdir, and the probe watched it move the process
+   into an existing directory; bear's fc548aa issues mknod with
+   S_IFIFO, so this stops refusing. *)
+let mkfifo path perm =
+  check_path "mkfifo" path;
+  let r = u_mkfifo path perm in
+  if r < 0 then fail (-r) "mkfifo" path
 
 (* ---------- environment ---------- *)
 
@@ -1227,7 +1164,6 @@ let rec spawn fn prog args env_opt setsid_flag =
   if pid = 0 then begin
     if setsid_flag <> 0 then ignore (u_session 0 0 0);
     List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
-    if not (sigpipe_ignored ()) then ignore (u_signal_disp 13 0);
     ignore (u_execve real args env (if env_changed then 1 else 0));
     raw_exit 127
   end;
@@ -1479,13 +1415,12 @@ let fork () =
    entry where stock passes a truly empty argv and almost nothing
    can tell.
 
-   SIGPIPE follows stock's probed rule: the execed program gets the
-   default unless this program ignored the pipe on purpose, in which
-   case the ignore crosses. The backend ignores SIGPIPE at startup,
-   so the default half of that rule is a call this layer has to make
-   rather than a fact it can rely on, and an ignore inherited from
-   our own parent is lost in the startup ignore before anyone here
-   can see it. *)
+   SIGPIPE needs no call here any more. Bear's fc548aa removed the
+   backend's startup ignore, and the kernel's own exec rule is
+   exactly stock's probed one: a handler resets to the default, an
+   ignore crosses whether this program set it or inherited it, and
+   the default stays. The reset this layer used to make would now
+   break the inherited-ignore case it once could not even see. *)
 let exec_format fn prog real search =
   (* ENOEXEC and the interpreter, decided the way the kernel decides
      them, because the exit folds both into 127. An execute-only file
@@ -1545,7 +1480,6 @@ let exec_common fn prog args env_opt search =
            (Array.sub args 1 (Array.length args - 1)))
   in
   List.iter (fun fd -> ignore (raw_close fd)) (cloexec_list ());
-  if not (sigpipe_ignored ()) then ignore (u_signal_disp 13 0);
   let r = u_execve real args env (if env_changed then 1 else 0) in
   (* Only a failure returns, and now it says which one. *)
   fail (-r) fn prog
@@ -1642,7 +1576,8 @@ let sigprocmask cmd sigs =
 let sigpending () =
   if not (have_sigmask ()) then no_signal_exit "sigpending";
   let r = u_sigpending () in
-  sigs_of_mask r.(0) r.(1)
+  if r.(0) < 0 then fail (-r.(0)) "sigpending" "";
+  sigs_of_mask r.(1) r.(2)
 
 (* Pause needs no exit of its own, which is a pleasant consequence
    of the polling design: the pending bit stays set until a safe
@@ -1758,19 +1693,16 @@ let lockf fd cmd len =
 
 (* ---------- pipes and process channels ---------- *)
 
-(* A pipe is a socketpair, because the backend has no pipe and its
-   mkfifo is chdir. Reads, writes and EOF are all true -- closing
-   the write end lets the read end drain and then answer 0, probed --
-   and so are nonblocking and select, which is what ococ's sqlite and
-   shell plumbing actually needs. Three differences stay, and they
-   are worth knowing: the pair is bidirectional, so writing to the
-   read end succeeds where a pipe answers EBADF (shutting the wrong
-   directions down was tried and the process died of SIGPIPE on the
-   next write); fstat would call it a socket if fstat could see it at
-   all; and the buffer is a socket buffer, not 64KB of pipe. *)
+(* A real pipe, bear's sa_pipe over pipe2. The socketpair this
+   replaces read, wrote and selected correctly, and stayed
+   bidirectional: writing to the read end succeeded where stock
+   answers EBADF, fstat would have called it a socket, and the
+   buffer was a socket buffer rather than 64KB of pipe. Cloexec
+   rides in the pipe2 flags, so the flag and the descriptors are
+   one act. *)
 let pipe ?cloexec () =
-  let r = u_pair () in
-  if r.(2) <> 0 then fail 24 "pipe" "";
+  let r = u_pipe (if cloexec = Some true then 524288 else 0) in
+  if r.(2) < 0 then fail (-r.(2)) "pipe" "";
   (match cloexec with
    | Some b -> cloexec_set r.(0) b; cloexec_set r.(1) b
    | None -> ());

@@ -274,10 +274,11 @@ if python3 "$HERE/test/run_gc.py" > "$WORK/gc.log" 2>&1; then
 else
   echo "FAIL gc"; sed 's/^/  /' "$WORK/gc.log"; fail=$((fail+1)); failed="$failed gc"
 fi
-# Unix differential harness: 20 cases in test/unix/ against stock
-# with unix.cma, trees and permission bits included. One declared
-# known failure (the bidirectional socketpair pipe) is counted as
-# known, never as passed, and an unexpected pass fails the gate.
+# Unix differential harness: the cases in test/unix/ against stock
+# with unix.cma, trees and permission bits included. A declared
+# known failure is counted as known, never as passed, and an
+# unexpected pass fails the gate; the fc548aa pin cleared the last
+# one, the bidirectional socketpair pipe.
 if python3 "$HERE/test/run_unix.py" > "$WORK/unix.log" 2>&1; then
   echo "ok   unix: $(tail -n 1 "$WORK/unix.log")"; pass=$((pass+1))
 else
