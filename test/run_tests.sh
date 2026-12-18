@@ -317,6 +317,16 @@ else
   echo "FAIL compile-perf"; sed 's/^/  /' "$WORK/compile_perf.log"
   fail=$((fail+1)); failed="$failed compile-perf"
 fi
+# The unit cache: a body edit recompiles one unit, a table edit
+# reaches its consulters and no one else, an interface change under
+# a hidden body still lands, and the cached parallel .sa matches
+# the cacheless serial one byte for byte.
+if python3 "$HERE/test/unit_cache.py" > "$WORK/unit_cache.log" 2>&1; then
+  echo "ok   unit-cache: $(tail -n 1 "$WORK/unit_cache.log")"; pass=$((pass+1))
+else
+  echo "FAIL unit-cache"; sed 's/^/  /' "$WORK/unit_cache.log"
+  fail=$((fail+1)); failed="$failed unit-cache"
+fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
 # and raw input on a real pty, and the two honest gaps (no recorded

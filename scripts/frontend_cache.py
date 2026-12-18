@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """The whole-program frontend, cached on everything it reads.
 
-The frontend is whole-program on purpose -- global slots, one
-counter per name family, dead-code elimination from main -- so an
-edit to one unit really does renumber the units after it, and a
-per-unit cache that pretended otherwise would link a program nobody
-compiled. What a cache can honestly catch today is the rebuild
+Dead-code elimination still runs whole-program from main, so an
+edit still reruns this layer even though the unit cache inside the
+frontend (docs/UNIT-CACHE.md) keeps the rerun down to the edited
+unit plus elimination. What this cache catches is the rebuild
 where nothing the frontend reads has moved: relinking after a
 backend change, rerunning a build to see whether it still passes,
 the second half of a bisect. On ococ that is the difference between
@@ -20,10 +19,7 @@ the list errs on the side of hashing a directory whole.
 
 A comment-only edit misses here, correctly: the source moved. It
 gets its cutoff one layer down, where split_units.py sees an
-unchanged .sa digest and does not touch the backend. Per-unit
-frontend caching needs unit-scoped names first; bin/dce.ml's
-fragment type is already shaped for it, and docs/COMPILE-PERF.md
-records what stands in the way.
+unchanged .sa digest and does not touch the backend.
 
 usage: frontend_cache.py --here DIR --out OUT.sa --cache-dir DIR
                          --include DIR... -- CMD...

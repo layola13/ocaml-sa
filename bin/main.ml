@@ -273,18 +273,72 @@ let label f l = f.lines <- f.lines + 1; Buffer.add_string f.buf (l ^ ":\n")
    unit, on top of whatever a few hundred thousand lines of ordinary
    code spell. The table and the reversed list keep the numbering
    and the print order exactly what they were. *)
-let consts_rev : (string * string) list ref = ref []
-let const_names : (string, string) Hashtbl.t = Hashtbl.create 1024
-let const_counter = ref 0
+(* ---------- unit-scoped naming ---------- *)
+
+(* Every counter that used to be process-global lives in a unit
+   context now, and every name a unit mints carries the unit's key.
+   That is the whole naming wall the compile-perf section recorded:
+   with shared counters, an edit to one unit renumbered every unit
+   after it, so no per-unit cache could be honest and no two units
+   could generate in separate processes without colliding. A unit's
+   text now depends on the unit and on the tables it consulted, and
+   on nothing else -- not on how many functions its neighbours have,
+   not on the order units happened to run in.
+
+   Function names keep the display first (ocaml_fn_part__Json_3),
+   because DCE's pure-outline-helper rule matches the ocaml_fn_part_
+   and ocaml_fn_array_fill_ prefixes literally, and that rule should
+   not have to learn about units. Registers need no key: v_shadow
+   already repeats in every function, so registers were always
+   function-local, and the per-unit counter only has to keep them
+   unique inside one function. Slots are the one family that cannot
+   be finished inside a unit, because a slot is a word in a buffer
+   the whole program shares; alloc_slot below mints a symbolic
+   reference and the link step assigns the number. *)
+type unit_ctx = {
+  uc_key : string;
+  mutable uc_var : int;
+  mutable uc_code : int;
+  mutable uc_const : int;
+  mutable uc_slots : int;
+  mutable uc_init : int;
+  mutable uc_consts_rev : (string * string) list;
+  uc_const_names : (string, string) Hashtbl.t;
+  mutable uc_code_names_rev : string list;
+  (* What this unit's generation actually read from the rest of the
+     program: unit tables by name with the digest of the table it
+     saw (None when the table was not there), and vendored-membership
+     questions with their answers. A cache entry carries both, and a
+     hit has to reproduce them exactly, which is what makes the
+     invalidation precise rather than "something upstream moved". *)
+  mutable uc_consulted : (string * string option) list;
+  mutable uc_vqueries : (string * bool) list;
+}
+
+let make_ctx uc_key =
+  { uc_key; uc_var = 0; uc_code = 0; uc_const = 0; uc_slots = 0;
+    uc_init = 0; uc_consts_rev = []; uc_const_names = Hashtbl.create 256;
+    uc_code_names_rev = []; uc_consulted = []; uc_vqueries = [] }
+
+let main_ctx = make_ctx "main"
+let current_ctx = ref main_ctx
+
+let with_ctx ctx f =
+  let old = !current_ctx in
+  current_ctx := ctx;
+  match f () with
+  | r -> current_ctx := old; r
+  | exception e -> current_ctx := old; raise e
 
 let add_const s =
-  match Hashtbl.find_opt const_names s with
+  let ctx = !current_ctx in
+  match Hashtbl.find_opt ctx.uc_const_names s with
   | Some n -> n
   | None ->
-      let n = Printf.sprintf "OCAML_STR_%d" !const_counter in
-      incr const_counter;
-      Hashtbl.add const_names s n;
-      consts_rev := (n, s) :: !consts_rev;
+      let n = Printf.sprintf "OCAML_STR_%s_%d" ctx.uc_key ctx.uc_const in
+      ctx.uc_const <- ctx.uc_const + 1;
+      Hashtbl.add ctx.uc_const_names s n;
+      ctx.uc_consts_rev <- (n, s) :: ctx.uc_consts_rev;
       n
 
 let escape_sa s =
@@ -310,11 +364,10 @@ let sanitize s =
       then c else '_')
     s
 
-let var_counter = ref 0
-
 let rename name =
-  incr var_counter;
-  Printf.sprintf "v_%s_%d" (sanitize name) !var_counter
+  let ctx = !current_ctx in
+  ctx.uc_var <- ctx.uc_var + 1;
+  Printf.sprintf "v_%s_%d" (sanitize name) ctx.uc_var
 
 (* ---------- environment ---------- *)
 
@@ -362,7 +415,7 @@ let vendored_modules =
     ("List", [ "Seq" ]); ("Option", [ "Seq" ]);
     ("Result", [ "Seq" ]); ("Queue", [ "Seq" ]);
     ("Stack", [ "List"; "Seq" ]); ("Bool", []); ("Int", []);
-    ("Char", []); ("Uchar", []);
+    ("Char", []); ("Uchar", [ "Char" ]);
     ("Bytes", [ "Seq"; "Int"; "Char"; "Uchar" ]);
     ("String", [ "Bytes"; "Seq"; "Char"; "Uchar" ]);
     ("Array", [ "Seq" ]);
@@ -574,6 +627,18 @@ let exits_mask () =
     (fun m (n, b) -> if has_exit n then m lor b else m)
     0 exit_capabilities
 
+(* Vendored membership, asked through one door so the asking unit can
+   remember the answer. The driver generates user units against the
+   .cmi candidate set, which is a superset of the exact one, and the
+   recorded answers are how it knows which units would have
+   generated differently against the exact set -- usually none. *)
+let vendored_mem m =
+  let r = List.mem m !vendored_included in
+  let ctx = !current_ctx in
+  if not (List.mem_assoc m ctx.uc_vqueries) then
+    ctx.uc_vqueries <- (m, r) :: ctx.uc_vqueries;
+  r
+
 let vendored_unit_name m =
   (* ListLabels is include List with labels in stock; the labels
      have already become positions by the time we see the path, so
@@ -586,7 +651,7 @@ let vendored_unit_name m =
     | "ArrayLabels" -> "Array"
     | _ -> m
   in
-  if List.mem m !vendored_included then Some m else None
+  if vendored_mem m then Some m else None
 
 (* ---------- modules: flattened tables and runtime blocks ---------- *)
 
@@ -621,7 +686,7 @@ let vendored_unit_name m =
    reach it the same way they reach everything else. *)
 type module_mode = Flatten | Runtime
 
-type base = BIdent of Ident.t | BSlot of int
+type base = BIdent of Ident.t | BSlot of string
 
 (* The flag on a field chain marks recursive-module fields, whose
    words start as the null word and fill in during initialization.
@@ -671,16 +736,51 @@ let empty_module =
   { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
     mr_self = None; mr_alias = None }
 
-let globals_base_off = 8 * 2072
-let global_slots = ref 0
+let globals_base_word = 2072
+
+(* A slot reference in generated text: control characters around
+   key:index, which escaped string consts can never contain (the
+   escaper spells them as hex) and no identifier can either. The
+   link step replaces each one with the byte offset the unit's slot
+   region landed at, so DCE and the backend only ever see numbers. *)
+let slot_ref key idx = Printf.sprintf "\x01%s:%d\x02" key idx
 
 let alloc_slot () =
-  let off = globals_base_off + (8 * !global_slots) in
-  incr global_slots;
-  off
+  let ctx = !current_ctx in
+  let idx = ctx.uc_slots in
+  ctx.uc_slots <- idx + 1;
+  slot_ref ctx.uc_key idx
 
 let module_idents : (Ident.t * module_runtime) list ref = ref []
 let unit_modules : (string * module_runtime) list ref = ref []
+
+(* The one door to another unit's table. Digests are memoised by name
+   because a large table marshals to real bytes and a unit may ask
+   for the same neighbour hundreds of times; the memo is cleared
+   whenever the driver installs a different set of tables. *)
+let table_digests : (string, string option) Hashtbl.t = Hashtbl.create 64
+
+let table_digest name =
+  match Hashtbl.find_opt table_digests name with
+  | Some d -> d
+  | None ->
+      let d =
+        Option.map
+          (fun t -> Digest.to_hex (Digest.string (Marshal.to_string t [])))
+          (List.assoc_opt name !unit_modules)
+      in
+      Hashtbl.add table_digests name d;
+      d
+
+let unit_table name =
+  let ctx = !current_ctx in
+  if not (List.mem_assoc name ctx.uc_consulted) then
+    ctx.uc_consulted <- (name, table_digest name) :: ctx.uc_consulted;
+  List.assoc_opt name !unit_modules
+
+let install_unit_modules tables =
+  unit_modules := tables;
+  Hashtbl.clear table_digests
 
 (* Module identifiers that are runtime words in an environment.
    Free-variable analysis consults this set, so a closure mentioning
@@ -706,7 +806,7 @@ let rec resolve_module = function
            the corpus has a labeled case waiting for the toolchain. *)
         let name = Ident.name id in
         let name = if name = "UnixLabels" then "Unix" else name in
-        List.assoc_opt name !unit_modules
+        unit_table name
       end
       else
         List.find_map
@@ -720,7 +820,7 @@ let rec resolve_module = function
       match qualified (Path.Pdot (p, s)) with
       | Some [ "Stdlib"; m ] -> (
           match vendored_unit_name m with
-          | Some unit -> List.assoc_opt unit !unit_modules
+          | Some unit -> unit_table unit
           | None -> None)
       | _ ->
           Option.bind (resolve_module p) (fun m ->
@@ -799,7 +899,7 @@ let rec stdlib_alias_of_module me =
 
 let load_slot f off =
   let r = fresh f in
-  emit f "%s = load %s+%d as i64" r f.bounce off;
+  emit f "%s = load %s+%s as i64" r f.bounce off;
   r
 
 let rec layout_of loc env mty =
@@ -1228,7 +1328,7 @@ let runtime_unit_name = "Ocaml_sa_runtime"
 
 let runtime_value f loc name =
   match
-    Option.bind (List.assoc_opt runtime_unit_name !unit_modules)
+    Option.bind (unit_table runtime_unit_name)
       (fun t -> List.assoc_opt name t.mr_values)
   with
   | Some l -> load_locn f [] loc l
@@ -1242,7 +1342,7 @@ let runtime_value f loc name =
    says so, rather than a link-time surprise. *)
 let unit_value f loc unit name =
   match
-    Option.bind (List.assoc_opt unit !unit_modules)
+    Option.bind (unit_table unit)
       (fun t -> List.assoc_opt name t.mr_values)
   with
   | Some l -> load_locn f [] loc l
@@ -1311,7 +1411,7 @@ let exn_id_of_path f env loc path =
          the printer it registers matches on that block. Taking the
          builtin here would give protect and the user's pattern two
          different exceptions with one name. *)
-      | Some "Fun.Finally_raised" when List.mem "Fun" !vendored_included -> (
+      | Some "Fun.Finally_raised" when vendored_mem "Fun" -> (
           match locn_of (fun m -> m.mr_exns) path with
           | Some l -> load_locn f env loc l
           | None -> builtin_id f "Fun.Finally_raised")
@@ -2081,6 +2181,7 @@ let free_of_function params body =
     [] all
 
 type code_def = {
+  cd_ctx : unit_ctx;
   cd_name : string;
   cd_self : Ident.t option;
   cd_params : param list;
@@ -2097,19 +2198,20 @@ type code_def = {
    The reversed list beside it is only for printing vtables in
    registration order. *)
 let code_queue : code_def Queue.t = Queue.create ()
-let code_defs_rev : code_def list ref = ref []
-let code_counter = ref 0
 
 let register_code ~self ~display params body captures =
-  incr code_counter;
+  let ctx = !current_ctx in
+  ctx.uc_code <- ctx.uc_code + 1;
   let cd =
-    { cd_name =
-        Printf.sprintf "ocaml_fn_%s_%d" (sanitize display) !code_counter;
+    { cd_ctx = ctx;
+      cd_name =
+        Printf.sprintf "ocaml_fn_%s__%s_%d" (sanitize display) ctx.uc_key
+          ctx.uc_code;
       cd_self = self; cd_params = params; cd_body = body;
       cd_captures = captures }
   in
   Queue.add cd code_queue;
-  code_defs_rev := cd :: !code_defs_rev;
+  ctx.uc_code_names_rev <- cd.cd_name :: ctx.uc_code_names_rev;
   cd
 
 (* Make_closinfo(arity, 3) for ARCH_SIXTYFOUR. *)
@@ -2885,7 +2987,7 @@ and gen_here f (env : env) e : string =
                   match
                     (match vendored_unit_name m with
                      | Some unit ->
-                         Option.bind (List.assoc_opt unit !unit_modules)
+                         Option.bind (unit_table unit)
                            (fun t -> List.assoc_opt c t.mr_values)
                      | None -> None)
                   with
@@ -2903,7 +3005,7 @@ and gen_here f (env : env) e : string =
                   | None -> (
                       match qualified path with
                       | Some (("Unix" | "UnixLabels") :: rest)
-                        when List.mem "Unix" !vendored_included ->
+                        when vendored_mem "Unix" ->
                           (* Saying the module is not in the compilation
                              would be a lie here: the unit is in, the
                              value is not, and the reason is a backend
@@ -6227,7 +6329,7 @@ and gen_stdlib f env loc name args =
       let concat =
         match
           Option.bind
-            (List.assoc_opt "CamlinternalFormatBasics" !unit_modules)
+            (unit_table "CamlinternalFormatBasics")
             (fun t -> List.assoc_opt "concat_fmt" t.mr_values)
         with
         | Some l -> load_locn f env loc l
@@ -6979,7 +7081,7 @@ and anchor_block f env mode lay reg =
   match mode with
   | Flatten ->
       let off = alloc_slot () in
-      emit f "store %s+%d, %s as i64" f.bounce off reg;
+      emit f "store %s+%s, %s as i64" f.bounce off reg;
       (env, table_of_layout (BSlot off) [] false lay)
   | Runtime ->
       let id = Ident.create_local "module" in
@@ -7002,7 +7104,7 @@ and bind_module f env mode loc id_opt mty env_t m =
       | _ ->
           let reg = load_locn f env loc info.fn_clos in
           let off = alloc_slot () in
-          emit f "store %s+%d, %s as i64" f.bounce off reg;
+          emit f "store %s+%s, %s as i64" f.bounce off reg;
           ( env,
             { m with
               mr_functor =
@@ -7097,7 +7199,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                       match mode with
                       | Flatten ->
                           let off = alloc_slot () in
-                          emit f "store %s+%d, %s as i64" f.bounce off r;
+                          emit f "store %s+%s, %s as i64" f.bounce off r;
                           LField (BSlot off, [], false)
                       | Runtime -> LReg r
                     in
@@ -7226,7 +7328,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                  match mode with
                  | Flatten ->
                      let off = alloc_slot () in
-                     emit f "store %s+%d, %s as i64" f.bounce off clos;
+                     emit f "store %s+%s, %s as i64" f.bounce off clos;
                      LField (BSlot off, [], false)
                  | Runtime -> LReg clos
                in
@@ -7277,7 +7379,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
           match mode with
           | Flatten ->
               let off = alloc_slot () in
-              emit f "store %s+%d, %s as i64" f.bounce off blk;
+              emit f "store %s+%s, %s as i64" f.bounce off blk;
               (env, table_of_layout (BSlot off) [] true lay)
           | Runtime ->
               let id =
@@ -7355,7 +7457,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
                   (List.combine mbs tables)
               with
               | Some (_, { mr_functor = Some { fn_clos = LField (BSlot off, [], _); _ }; _ }) ->
-                  emit f "store %s+%d, %s as i64" f.bounce off clos
+                  emit f "store %s+%s, %s as i64" f.bounce off clos
               | _ -> ())
          | LSignature _ -> ());
         List.iteri
@@ -7402,7 +7504,7 @@ and gen_exn_item f env m ~prefix ~mode ec =
         match mode with
         | Flatten ->
             let off = alloc_slot () in
-            emit f "store %s+%d, %s as i64" f.bounce off r;
+            emit f "store %s+%s, %s as i64" f.bounce off r;
             LField (BSlot off, [], false)
         | Runtime -> LReg r
       in
@@ -15541,433 +15643,284 @@ let rec structure_of_module me =
         (structure_of_module inner)
   | _ -> None
 
-let compile ~source_name units =
-  (* Main runs first in the compiler, even though it prints last.
-     Top-level groups run in source order there, function closures
-     are built at their definition point and capture the earlier
-     values they mention, and local functions discovered along the
-     way join the same code queue. *)
-  let bounce = rename "bounce" in
-  let f = new_func bounce in
-  (* Main's root frame can only exist once the collector does, and
-     make_bounce is what starts it. The frame size is not known until
-     main finishes generating, so the push carries a placeholder the
-     printer fills in, and mirroring stays off for the one call
-     before it (the bounce buffer is rooted through GC state, not
-     through a slot). *)
-  f.shadow_on <- false;
-  emit f "%s = call @ocaml_make_bounce()" bounce;
-  f.shadow_on <- true;
-  emit f "v_shadow = call @ocaml_gc_shadow_push(OCAML_SA_SHADOW_SLOTS)";
-  (* The builtin identifiers live in the shared buffer, and the
-     whole of main sits under the uncaught handler, so an exception
-     nobody catches prints the stock diagnostic and exits 2. *)
-  List.iteri
-    (fun i (_, display, unique) ->
-      let id = make_exn_id f display (Some unique) in
-      emit f "store %s+%d, %s as i64" bounce (builtin_base_off + (8 * i)) id)
-    builtins;
-  f.handler <- Some "L_UNCAUGHT";
-  (* Units initialize in the order the driver hands them over, which
-     for a project is ocamldep's dependency order: a unit's effects
-     run before anything that mentions it, exactly as stock linking
-     runs them. Each unit registers its table only once it is done,
-     because a unit cannot mention itself by name anyway (probed:
-     stock says Unbound module). *)
-  (* Each unit initializes in its own functions, never in main.
-     That is the size fix that mattered most: every vendored unit
-     used to land in one main, and the sweep's main had reached
-     8896 lines against sci's 2000 warning and 5000 wall. A unit
-     still splits further at structure-item boundaries when a
-     chunk passes the budget, with the live environment spilled to
-     a block the next chunk reloads; flattened values already sit
-     in slots, so the block only carries registers. An exception
-     leaves the chunk on the return channel and main checks the
-     flag after every call, which keeps the uncaught diagnostic
-     exactly where it was. *)
+(* ---------- one unit at a time, then a link ---------- *)
+
+(* What a unit's generation produces, as plain data. The text sits
+   in the four sections the linked file prints, because the backend
+   and DCE read sections in that order and a fragment should not
+   have to know why. Slots inside the text are still symbolic, the
+   table is what later units consult, and nothing here holds a
+   closure or a Typedtree, so Marshal can carry it to a cache file
+   or back from a worker process. bin/dce.ml's fragment was shaped
+   for this; this is the generator's side of the same cut, and DCE
+   still runs on the linked program, because liveness is a property
+   of the program and not of a unit. *)
+type unit_fragment = {
+  uf_key : string;
+  uf_name : string;
+  uf_slots : int;
+  uf_inits : string list; (* init chunks, in the order main calls them *)
+  uf_fn_names : string list;
+  uf_vtables : string;
+  uf_consts : string;
+  uf_bodies : string;
+  uf_init_text : string;
+  uf_table : module_runtime;
+  uf_consulted : (string * string option) list;
+  uf_vqueries : (string * bool) list;
+}
+
+(* Each unit initializes in its own functions, never in main. That is
+   the size fix that mattered most: every vendored unit used to land
+   in one main, and the sweep's main had reached 8896 lines against
+   sci's 2000 warning and 5000 wall. A unit still splits further at
+   structure-item boundaries when a chunk passes the budget, with
+   the live environment spilled to a block the next chunk reloads;
+   flattened values already sit in slots, so the block only carries
+   registers. An exception leaves the chunk on the return channel
+   and main checks the flag after every call, which keeps the
+   uncaught diagnostic exactly where it was. *)
+let gen_unit_init ~vendored_here ctx unit_name structure =
   let init_funcs = ref [] in
-  let init_counter = ref 0 in
-  (* The calls themselves wait until every unit has generated, so
-     main can hand them to intermediate segment functions when there
-     are too many to hold itself. Main used to grow by about ten
-     lines per chunk with no gate on it at all: 87 modules reached
-     1,532 lines, and the whole target program would have crossed
-     sci's warning on bookkeeping alone. *)
-  let init_ops = ref [] in
-  let units_seen = ref [] in
-  List.iter
-    (fun (unit_name, structure) ->
-      (* A vendored standard library unit's exceptions carry the
-         Stdlib prefix stock stores in them: Queue.Empty is
-         Stdlib.Queue.Empty and Scan_failure is
-         Stdlib.Scanf.Scan_failure, both probed. Unix and the
-         Camlinternal units really are top-level --
-         CamlinternalFormat.Type_mismatch escapes through the
-         ignored-reader ambiguity scanf.ml describes, and an
-         uncaught Unix_error must not grow a prefix either --
-         libraries keep their own names, and so does a user unit.
-         Vendored units come first, so the first unit with a name
-         the closure included is the vendored one and a later
-         namesake is the user's, which is the lone buffer.ml case. *)
-      let vendored_here =
-        List.mem unit_name !vendored_included
-        && not (List.mem unit_name !units_seen)
-      in
-      units_seen := unit_name :: !units_seen;
-      let unit_prefix =
-        if
-          vendored_here
-          && not (List.mem_assoc unit_name library_units)
-          && unit_name <> "Unix"
-          && not (String.starts_with ~prefix:"Camlinternal" unit_name)
-        then "Stdlib." ^ unit_name
-        else unit_name
-      in
-      let root =
-        { fr_items = structure.str_items; fr_structure = structure;
-          fr_prefix = Some unit_prefix; fr_m = empty_module;
-          fr_finish = (fun _f env _m -> env) }
-      in
-      let stack = ref (if structure.str_items = [] then [] else [ root ]) in
-      let env = ref [] in
-      let carry = ref None in
-      init_ops := `Reset :: !init_ops;
-      (* One step of the stack: finish an emptied frame, descend
-         into a nested structure, or generate one ordinary item
-         through gen_structure exactly as before. Descending emits
-         nothing, so the caller does not count it as progress; a
-         finish can emit an include's whole signature binding, so
-         it counts, and the budget check before it means a large
-         finish starts a fresh chunk rather than overrunning the
-         one the structure ended in. *)
-      let step g =
-        let fr = List.hd !stack in
-        match fr.fr_items with
-        | [] ->
-            stack := List.tl !stack;
-            env := fr.fr_finish g !env fr.fr_m;
-            true
-        | item :: rest ->
-            fr.fr_items <- rest;
-            let descend sub_structure prefix finish =
-              stack :=
-                { fr_items = sub_structure.str_items;
-                  fr_structure = sub_structure; fr_prefix = prefix;
-                  fr_m = empty_module; fr_finish = finish }
-                :: !stack;
-              false
-            in
-            let leaf () =
-              let env', m' =
-                gen_structure ~m0:fr.fr_m g !env ~prefix:fr.fr_prefix
-                  ~mode:Flatten
-                  { fr.fr_structure with str_items = [ item ] }
-              in
-              env := env'; fr.fr_m <- m';
-              true
-            in
-            (match item.str_desc with
-             | Tstr_module mb
-               when stdlib_alias_of_module mb.mb_expr = None -> (
-                 match structure_of_module mb.mb_expr with
-                 | None -> leaf ()
-                 | Some (sub, constrain) ->
-                     let name = mb.mb_name.txt in
-                     let sub_prefix =
-                       match (fr.fr_prefix, name) with
-                       | Some p, Some n -> Some (p ^ "." ^ n)
-                       | None, _ -> None
-                       | Some _, None -> fr.fr_prefix
+  let init_names = ref [] in
+  (* A vendored standard library unit's exceptions carry the
+     Stdlib prefix stock stores in them: Queue.Empty is
+     Stdlib.Queue.Empty and Scan_failure is
+     Stdlib.Scanf.Scan_failure, both probed. Unix and the
+     Camlinternal units really are top-level --
+     CamlinternalFormat.Type_mismatch escapes through the
+     ignored-reader ambiguity scanf.ml describes, and an
+     uncaught Unix_error must not grow a prefix either --
+     libraries keep their own names, and so does a user unit.
+     Vendored units come first, so the first unit with a name
+     the closure included is the vendored one and a later
+     namesake is the user's, which is the lone buffer.ml case. *)
+  let unit_prefix =
+    if
+      vendored_here
+      && not (List.mem_assoc unit_name library_units)
+      && unit_name <> "Unix"
+      && not (String.starts_with ~prefix:"Camlinternal" unit_name)
+    then "Stdlib." ^ unit_name
+    else unit_name
+  in
+  let root =
+    { fr_items = structure.str_items; fr_structure = structure;
+      fr_prefix = Some unit_prefix; fr_m = empty_module;
+      fr_finish = (fun _f env _m -> env) }
+  in
+  let stack = ref (if structure.str_items = [] then [] else [ root ]) in
+  let env = ref [] in
+  let carry = ref None in
+  (* One step of the stack: finish an emptied frame, descend
+     into a nested structure, or generate one ordinary item
+     through gen_structure exactly as before. Descending emits
+     nothing, so the caller does not count it as progress; a
+     finish can emit an include's whole signature binding, so
+     it counts, and the budget check before it means a large
+     finish starts a fresh chunk rather than overrunning the
+     one the structure ended in. *)
+  let step g =
+    let fr = List.hd !stack in
+    match fr.fr_items with
+    | [] ->
+        stack := List.tl !stack;
+        env := fr.fr_finish g !env fr.fr_m;
+        true
+    | item :: rest ->
+        fr.fr_items <- rest;
+        let descend sub_structure prefix finish =
+          stack :=
+            { fr_items = sub_structure.str_items;
+              fr_structure = sub_structure; fr_prefix = prefix;
+              fr_m = empty_module; fr_finish = finish }
+            :: !stack;
+          false
+        in
+        let leaf () =
+          let env', m' =
+            gen_structure ~m0:fr.fr_m g !env ~prefix:fr.fr_prefix
+              ~mode:Flatten
+              { fr.fr_structure with str_items = [ item ] }
+          in
+          env := env'; fr.fr_m <- m';
+          true
+        in
+        (match item.str_desc with
+         | Tstr_module mb
+           when stdlib_alias_of_module mb.mb_expr = None -> (
+             match structure_of_module mb.mb_expr with
+             | None -> leaf ()
+             | Some (sub, constrain) ->
+                 let name = mb.mb_name.txt in
+                 let sub_prefix =
+                   match (fr.fr_prefix, name) with
+                   | Some p, Some n -> Some (p ^ "." ^ n)
+                   | None, _ -> None
+                   | Some _, None -> fr.fr_prefix
+                 in
+                 descend sub sub_prefix (fun g env m ->
+                     let env, sub = constrain g env m in
+                     let env, sub =
+                       bind_module g env Flatten mb.mb_loc mb.mb_id
+                         mb.mb_expr.mod_type mb.mb_expr.mod_env sub
                      in
-                     descend sub sub_prefix (fun g env m ->
-                         let env, sub = constrain g env m in
-                         let env, sub =
-                           bind_module g env Flatten mb.mb_loc mb.mb_id
-                             mb.mb_expr.mod_type mb.mb_expr.mod_env sub
-                         in
-                         (match mb.mb_id with
-                          | Some id ->
-                              module_idents := (id, sub) :: !module_idents
-                          | None -> ());
-                         (match name with
-                          | Some n ->
-                              fr.fr_m <-
-                                { fr.fr_m with
-                                  mr_modules = (n, sub) :: fr.fr_m.mr_modules }
-                          | None -> ());
-                         env))
-             | Tstr_include incl -> (
-                 match structure_of_module incl.incl_mod with
-                 | None -> leaf ()
-                 | Some (sub, constrain) ->
-                     descend sub fr.fr_prefix (fun g env m ->
-                         let env, src = constrain g env m in
-                         let env, included =
-                           bind_signature g env Flatten item.str_loc
-                             incl.incl_mod.mod_env src incl.incl_type
-                         in
-                         fr.fr_m <-
-                           { fr.fr_m with
-                             mr_values =
-                               included.mr_values @ fr.fr_m.mr_values;
-                             mr_exns = included.mr_exns @ fr.fr_m.mr_exns;
-                             mr_modules =
-                               included.mr_modules @ fr.fr_m.mr_modules };
-                         env))
-             | Tstr_open od -> (
-                 match structure_of_module od.open_expr with
-                 | None -> leaf ()
-                 | Some (sub, constrain) ->
-                     descend sub None (fun g env m ->
-                         let env, src = constrain g env m in
-                         let env, _ =
-                           bind_signature g env Flatten item.str_loc
-                             od.open_expr.mod_env src od.open_bound_items
-                         in
-                         env))
-             | _ -> leaf ())
-      in
-      while !stack <> [] do
-        incr init_counter;
-        let name =
-          Printf.sprintf "ocaml_init_%s_%d" (sanitize unit_name) !init_counter
+                     (match mb.mb_id with
+                      | Some id ->
+                          module_idents := (id, sub) :: !module_idents
+                      | None -> ());
+                     (match name with
+                      | Some n ->
+                          fr.fr_m <-
+                            { fr.fr_m with
+                              mr_modules = (n, sub) :: fr.fr_m.mr_modules }
+                      | None -> ());
+                     env))
+         | Tstr_include incl -> (
+             match structure_of_module incl.incl_mod with
+             | None -> leaf ()
+             | Some (sub, constrain) ->
+                 descend sub fr.fr_prefix (fun g env m ->
+                     let env, src = constrain g env m in
+                     let env, included =
+                       bind_signature g env Flatten item.str_loc
+                         incl.incl_mod.mod_env src incl.incl_type
+                     in
+                     fr.fr_m <-
+                       { fr.fr_m with
+                         mr_values =
+                           included.mr_values @ fr.fr_m.mr_values;
+                         mr_exns = included.mr_exns @ fr.fr_m.mr_exns;
+                         mr_modules =
+                           included.mr_modules @ fr.fr_m.mr_modules };
+                     env))
+         | Tstr_open od -> (
+             match structure_of_module od.open_expr with
+             | None -> leaf ()
+             | Some (sub, constrain) ->
+                 descend sub None (fun g env m ->
+                     let env, src = constrain g env m in
+                     let env, _ =
+                       bind_signature g env Flatten item.str_loc
+                         od.open_expr.mod_env src od.open_bound_items
+                     in
+                     env))
+         | _ -> leaf ())
+  in
+  while !stack <> [] do
+    ctx.uc_init <- ctx.uc_init + 1;
+    let name =
+      Printf.sprintf "ocaml_init_%s_%d" ctx.uc_key ctx.uc_init
+    in
+    let gb = rename "bounce" in
+    let g = new_func gb in
+    let carry_param = rename "carry" in
+    (match !carry with
+     | None -> ()
+     | Some ids ->
+         (* The carry block roots everything in it, so the loads
+            need no mirrors of their own: ococ's machine_link
+            carries hundreds of registers between chunks, and a
+            mirror each pushed a chunk past 2,000 lines on
+            bookkeeping alone. One copy roots the block. *)
+         let root = rename "carry_root" in
+         emit g "%s = add %s, 0" root carry_param;
+         g.shadow_on <- false;
+         env :=
+           List.mapi
+             (fun i id ->
+               let v = rename (Ident.name id) in
+               emit g "%s = load %s+%d as i64" v carry_param (8 * i);
+               (id, Reg v))
+             ids;
+         g.shadow_on <- true);
+    let progressed = ref false in
+    while
+      !stack <> []
+      && ((not !progressed)
+          || g.lines
+             <= line_budget
+                - (match !carry with
+                   | Some ids -> List.length ids
+                   | None -> 0))
+    do
+      if step g then progressed := true
+    done;
+    let result =
+      if !stack = [] then imm_reg g 0L
+      else begin
+        (* Only the registers the remaining items still mention
+           travel. Carrying the whole environment was quadratic
+           in a way small units never showed: the loads and their
+           mirrors count toward the line budget, so a unit with
+           five hundred top-level bindings reached a chunk per
+           binding, each chunk reloading and restoring everything
+           before it -- 187,000 lines for five hundred one-line
+           functions, measured. The real target has a 17,800-line
+           cli.ml. Free-variable analysis already knows exactly
+           what a structure mentions from outside itself, because
+           functor captures depend on it; a register it misses
+           would fail loudly at the lookup, not silently. Values
+           the remaining items reach through slots need no
+           register at all, which is most of them. *)
+        (* The tables on the stack cross the boundary as they
+           are, which is only honest while they hold slots. *)
+        if List.exists (fun fr -> table_has_reg fr.fr_m) !stack then
+          unsupported Location.none
+            "initialization of %s needs a chunk boundary, but a \
+             module table on the stack holds a register rather \
+             than a slot (Flatten mode slots everything a \
+             finished item produced, so this is a compiler bug \
+             or a shape that needs slotting first)"
+            unit_name;
+        let wanted =
+          free_of_items (List.concat_map (fun fr -> fr.fr_items) !stack)
         in
-        let gb = rename "bounce" in
-        let g = new_func gb in
-        let carry_param = rename "carry" in
-        (match !carry with
-         | None -> ()
-         | Some ids ->
-             (* The carry block roots everything in it, so the loads
-                need no mirrors of their own: ococ's machine_link
-                carries hundreds of registers between chunks, and a
-                mirror each pushed a chunk past 2,000 lines on
-                bookkeeping alone. One copy roots the block. *)
-             let root = rename "carry_root" in
-             emit g "%s = add %s, 0" root carry_param;
-             g.shadow_on <- false;
-             env :=
-               List.mapi
-                 (fun i id ->
-                   let v = rename (Ident.name id) in
-                   emit g "%s = load %s+%d as i64" v carry_param (8 * i);
-                   (id, Reg v))
-                 ids;
-             g.shadow_on <- true);
-        let progressed = ref false in
-        while
-          !stack <> []
-          && ((not !progressed)
-              || g.lines
-                 <= line_budget
-                    - (match !carry with
-                       | Some ids -> List.length ids
-                       | None -> 0))
-        do
-          if step g then progressed := true
-        done;
-        let result =
-          if !stack = [] then imm_reg g 0L
-          else begin
-            (* Only the registers the remaining items still mention
-               travel. Carrying the whole environment was quadratic
-               in a way small units never showed: the loads and their
-               mirrors count toward the line budget, so a unit with
-               five hundred top-level bindings reached a chunk per
-               binding, each chunk reloading and restoring everything
-               before it -- 187,000 lines for five hundred one-line
-               functions, measured. The real target has a 17,800-line
-               cli.ml. Free-variable analysis already knows exactly
-               what a structure mentions from outside itself, because
-               functor captures depend on it; a register it misses
-               would fail loudly at the lookup, not silently. Values
-               the remaining items reach through slots need no
-               register at all, which is most of them. *)
-            (* The tables on the stack cross the boundary as they
-               are, which is only honest while they hold slots. *)
-            if List.exists (fun fr -> table_has_reg fr.fr_m) !stack then
-              unsupported Location.none
-                "initialization of %s needs a chunk boundary, but a \
-                 module table on the stack holds a register rather \
-                 than a slot (Flatten mode slots everything a \
-                 finished item produced, so this is a compiler bug \
-                 or a shape that needs slotting first)"
-                unit_name;
-            let wanted =
-              free_of_items (List.concat_map (fun fr -> fr.fr_items) !stack)
-            in
-            let ids =
-              List.fold_left
-                (fun a (id, _) ->
-                  if
-                    List.exists (Ident.same id) a
-                    || not (List.exists (Ident.same id) wanted)
-                  then a
-                  else a @ [ id ])
-                [] !env
-            in
-            carry := Some ids;
-            alloc_block g 0
-              (List.map
-                 (fun id ->
-                   match lookup !env id with Some (Reg r) -> r | None -> assert false)
-                 ids)
-          end
+        let ids =
+          List.fold_left
+            (fun a (id, _) ->
+              if
+                List.exists (Ident.same id) a
+                || not (List.exists (Ident.same id) wanted)
+              then a
+              else a @ [ id ])
+            [] !env
         in
-        emit g "return %s" result;
-        init_funcs := (name, gb, carry_param, g) :: !init_funcs;
-        init_ops := `Call name :: !init_ops
-      done;
-      (* A lone buffer.ml keeps Buffer as its display prefix but
-         must not take the vendored unit's place in the table;
-         project unit names are unique, so first registration
-         winning costs nothing there. *)
-      if not (List.mem_assoc unit_name !unit_modules) then
-        unit_modules := (unit_name, root.fr_m) :: !unit_modules)
-    units;
-  (* Run the initialization calls, in main when they fit there and
-     through segment functions when they do not. A segment has an
-     init chunk's own signature, (bounce, carry) to carry, so the
-     carry threads through a boundary that falls inside a unit
-     exactly as it threads between chunks, and grouping the segment
-     calls again costs nothing to write for a program with thousands
-     of chunks. An exception returns from the segment on the flag,
-     because a segment has no handler of its own, and the caller
-     checks the flag after every call either way, so the uncaught
-     diagnostic still comes from main. Small programs emit the same
-     calls in the same order they always did. *)
-  let emit_init_ops g carry ops =
-    List.fold_left
-      (fun carry -> function
-        | `Reset -> imm_reg g 0L
-        | `Call name ->
-            (* Init chunks do not run under the trampoline, so the
-               caller does the trampoline's job here: remember the
-               shadow top, and put it back when the chunk returns,
-               however it returned. The carry block is mirrored
-               into the caller's own frame before the restore, which
-               is what keeps it alive between chunks. *)
-            let saved_top = fresh g in
-            emit g "%s = call @ocaml_gc_shadow_top()" saved_top;
-            let r = fresh g in
-            emit g "%s = call @%s(%s, %s)" r name g.bounce carry;
-            emit g "call @ocaml_gc_shadow_restore(%s)" saved_top;
-            check_exn g;
-            r)
-      carry ops
-  in
-  let rec segment_init ops =
-    if List.length ops <= 64 then ops
-    else begin
-      let rec groups acc cur n = function
-        | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
-        | op :: rest ->
-            if n >= 64 then groups (List.rev cur :: acc) [ op ] 1 rest
-            else groups acc (op :: cur) (n + 1) rest
-      in
-      segment_init
-        (List.map
-           (fun group ->
-             incr init_counter;
-             let name =
-               Printf.sprintf "ocaml_init_segment_%d" !init_counter
-             in
-             let gb = rename "bounce" in
-             let g = new_func gb in
-             let carry_param = rename "carry" in
-             emit g "return %s" (emit_init_ops g carry_param group);
-             init_funcs := (name, gb, carry_param, g) :: !init_funcs;
-             `Call name)
-           (groups [] [] 0 ops))
-    end
-  in
-  let ops = segment_init (List.rev !init_ops) in
-  (* Unsegmented calls start with a unit's reset, which is the
-     carry; segment calls need one handed in. *)
-  let carry0 = match ops with `Reset :: _ -> "" | _ -> imm_reg f 0L in
-  let _ = emit_init_ops f carry0 ops in
-  (* Normal exit runs the at_exit chain, which ends in flush_all,
-     so unclosed files and buffered stdout land. An uncaught
-     exception runs it too, before the diagnostic, probed: the
-     Fatal error line comes straight after the flushed stderr, and
-     handlers that had not run when one of them raised still run on
-     this second pass. The cleanup swallows its own exceptions so
-     the original one is the one reported. *)
-  let _ =
-    apply_regs f (runtime_value f Location.none "do_at_exit") [ unit_reg f ]
-  in
-  emit f "call @ocaml_thr_exit_process(0)";
-  emit f "return 0";
-  label f "L_UNCAUGHT";
-  let saved_exn = fresh f in
-  emit f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
-  emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
-  f.handler <- None;
-  (* Which printer reports an uncaught exception depends on whether
-     the program mentions Printexc, because that is what stock does
-     and the two printers really do differ, probed on both ocamlc
-     and ocamlopt: without Printexc linked the C fallback prints a
-     string argument as raw bytes, truncates it at a NUL and calls
-     a float an underscore, while a program that mentions Printexc
-     gets Printexc.to_string, with %S escaping, real floats,
-     Match_failure spelled as a file and line, registered printers
-     honoured and set_uncaught_exception_handler in charge. Our SA
-     printer is the C fallback and stays exactly that for programs
-     that never mention Printexc, so the existing uncaught corpus
-     does not drift; a program that does mention it goes through
-     the vendored handle_uncaught_exception, which runs do_at_exit
-     itself and swallows its own failures by its own source. The
-     slot test covers an exception raised before the Printexc unit
-     finished initializing, when its slot still holds the immediate
-     the buffer starts with and there is no closure to call yet. *)
-  let printexc_handler =
-    if List.mem "Printexc" !vendored_included then
-      Option.bind (List.assoc_opt "Printexc" !unit_modules) (fun t ->
-          List.assoc_opt "handle_uncaught_exception" t.mr_values)
-    else None
-  in
-  (match printexc_handler with
-   | None ->
-       let _ =
-         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
-           [ unit_reg f ]
-       in
-       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
-       emit f "call @ocaml_uncaught(%s)" bounce
-   | Some l ->
-       let clos = load_locn f [] Location.none l in
-       let odd = fresh f in
-       emit f "%s = and %s, 1" odd clos;
-       let l_sa = fresh_label f "UNCAUGHTSA" in
-       let l_ml = fresh_label f "UNCAUGHTML" in
-       let l_done = fresh_label f "UNCAUGHTDONE" in
-       emit f "br %s -> %s, %s" odd l_sa l_ml;
-       label f l_ml;
-       let _ = apply_regs f clos [ saved_exn; imm_reg f 0L ] in
-       emit f "jmp %s" l_done;
-       label f l_sa;
-       let _ =
-         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
-           [ unit_reg f ]
-       in
-       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
-       emit f "call @ocaml_uncaught(%s)" bounce;
-       label f l_done);
-  emit f "call @ocaml_thr_exit_process(2)";
-  emit f "return 2";
-  (* Main gets the gate every other function already had. Segmented
-     initialization should keep it far from the line, so crossing it
-     means something else is growing main and deserves to be heard
-     about here rather than from the backend. *)
-  if f.lines > fn_limit then
-    unsupported Location.none
-      "generated main still has %d lines after segmenting \
-       initialization (sci warns past 2000 and refuses past 5000; \
-       something other than the init calls is growing it)"
-      f.lines;
-  let bodies = Buffer.create 4096 in
+        carry := Some ids;
+        alloc_block g 0
+          (List.map
+             (fun id ->
+               match lookup !env id with Some (Reg r) -> r | None -> assert false)
+             ids)
+      end
+    in
+    emit g "return %s" result;
+    init_funcs := (name, gb, carry_param, g) :: !init_funcs;
+    init_names := name :: !init_names
+  done;
+  (List.rev !init_names, List.rev !init_funcs, root.fr_m)
+
+(* Drain the code queue into one buffer per unit. A function body can
+   register further functions, and they belong to the unit whose
+   body found them, which the context on the code definition already
+   says. The bundle of vendored units drains after all of them have
+   initialized, exactly as the whole-program driver did, because a
+   vendored body may consult a vendored table its declared
+   dependencies do not list; a user unit drains alone, because
+   ocamldep's order means everything it can name is already done. *)
+let drain_bodies () =
+  let bufs = ref [] in
   while not (Queue.is_empty code_queue) do
     let cd = Queue.pop code_queue in
+    current_ctx := cd.cd_ctx;
+    let bodies =
+      match List.assoc_opt cd.cd_ctx.uc_key !bufs with
+      | Some b -> b
+      | None ->
+          let b = Buffer.create 4096 in
+          bufs := (cd.cd_ctx.uc_key, b) :: !bufs;
+          b
+    in
     let clos = rename "clos" and argp = rename "args" in
     let bounce = rename "bounce" in
     let g = new_func bounce in
@@ -16057,6 +16010,356 @@ let compile ~source_name units =
         (List.length g.shadow_slots);
     Buffer.add_buffer bodies g.buf
   done;
+  current_ctx := main_ctx;
+  List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs
+
+let print_init_func out (name, gb, carry_param, g) =
+  if g.lines > fn_limit then
+    unsupported Location.none
+      "initialization chunk %s still has %d lines after splitting \
+       (sci warns past 2000 and refuses past 5000; the chunker \
+       cuts inside submodules, includes and opens, so a single \
+       item this large -- a recursive module group, a huge \
+       recursive binding group, a functor application whose \
+       argument is enormous -- needs a finer split than the \
+       frontend has yet)"
+      name g.lines;
+  Printf.bprintf out "\n@%s(%s: i64, %s: i64) -> i64:\nL_ENTRY:\n" name gb
+    carry_param;
+  if g.max_args > 0 then
+    Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+  if g.shadow_slots <> [] then
+    Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
+      (List.length g.shadow_slots);
+  Buffer.add_buffer out g.buf
+
+let finish_fragment ctx unit_name init_names init_funcs bodies table =
+  let vt = Buffer.create 1024 and cs = Buffer.create 1024 in
+  let it = Buffer.create 4096 in
+  List.iter
+    (fun n -> Printf.bprintf vt "@const VT_%s = vtable { call = @%s }\n" n n)
+    (List.rev ctx.uc_code_names_rev);
+  List.iter
+    (fun (n, s) ->
+      Printf.bprintf cs "@const %s = utf8:\"%s\"\n" n (escape_sa s))
+    (List.rev ctx.uc_consts_rev);
+  List.iter (print_init_func it) init_funcs;
+  { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
+    uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
+    uf_vtables = Buffer.contents vt; uf_consts = Buffer.contents cs;
+    uf_bodies = bodies; uf_init_text = Buffer.contents it; uf_table = table;
+    uf_consulted = ctx.uc_consulted; uf_vqueries = ctx.uc_vqueries }
+
+(* Slot regions, assigned at link time. Each unit gets a region with
+   slack -- an eighth again, at least eight words -- and a build
+   directory remembers where regions landed, so a unit that grows a
+   few top-level values keeps its base and every downstream offset
+   stands still. That memory is what lets the backend's chunk cache
+   hit after an edit that adds a binding; without slack the frontend
+   would be incremental and the backend would quietly redo the
+   program. A unit that outgrows its region moves to the end, which
+   costs its referrers their chunks and nobody else's. The collector
+   scans the whole buffer, so the slack stays modest: about an
+   eighth of some fifteen thousand words on the big target. *)
+let slot_capacity n = n + max 8 (n / 8)
+
+let assign_slots ?layout_file fragments =
+  let old =
+    match layout_file with
+    | Some f when Sys.file_exists f -> (
+        try
+          let ic = open_in_bin f in
+          let v : (string * (int * int)) list = Marshal.from_channel ic in
+          close_in ic; v
+        with _ -> [])
+    | _ -> []
+  in
+  let regions = ref [] in
+  let taken = ref [] in
+  let fits base cap =
+    List.for_all
+      (fun (b, c) -> base + cap <= b || b + c <= base)
+      !taken
+  in
+  (* Kept regions first, in their old places; then the rest fill the
+     end in fragment order, which is what makes a cold build and a
+     cacheless build land on the same layout. *)
+  List.iter
+    (fun fr ->
+      match List.assoc_opt fr.uf_key old with
+      | Some (base, cap) when fr.uf_slots <= cap && fits base cap ->
+          regions := (fr.uf_key, (base, cap)) :: !regions;
+          taken := (base, cap) :: !taken
+      | _ -> ())
+    fragments;
+  let next =
+    ref (List.fold_left (fun a (b, c) -> max a (b + c)) 0 !taken)
+  in
+  List.iter
+    (fun fr ->
+      if not (List.mem_assoc fr.uf_key !regions) then begin
+        let cap = slot_capacity fr.uf_slots in
+        regions := (fr.uf_key, (!next, cap)) :: !regions;
+        taken := (!next, cap) :: !taken;
+        next := !next + cap
+      end)
+    fragments;
+  let total = List.fold_left (fun a (b, c) -> max a (b + c)) 0 !taken in
+  (match layout_file with
+   | Some f ->
+       let oc = open_out_bin (f ^ ".tmp") in
+       Marshal.to_channel oc !regions [];
+       close_out oc;
+       Sys.rename (f ^ ".tmp") f
+   | None -> ());
+  (!regions, total)
+
+(* Replace every symbolic slot reference with its byte offset. One
+   scan over the linked text; the references are the only control
+   characters in it, by construction of the escaper. *)
+let resolve_slots regions text =
+  let bases = Hashtbl.create 64 in
+  List.iter (fun (k, (b, _)) -> Hashtbl.add bases k b) regions;
+  let n = String.length text in
+  if not (String.contains text '\x01') then text
+  else begin
+    let b = Buffer.create n in
+    let i = ref 0 in
+    while !i < n do
+      if text.[!i] = '\x01' then begin
+        let j = String.index_from text !i '\x02' in
+        let inside = String.sub text (!i + 1) (j - !i - 1) in
+        let c = String.rindex inside ':' in
+        let key = String.sub inside 0 c in
+        let idx =
+          int_of_string (String.sub inside (c + 1) (String.length inside - c - 1))
+        in
+        let base =
+          match Hashtbl.find_opt bases key with
+          | Some b -> b
+          | None ->
+              failwith ("ocaml-sa: slot reference to unknown unit " ^ key)
+        in
+        Printf.bprintf b "%d" (8 * (globals_base_word + base + idx));
+        i := j + 1
+      end
+      else begin
+        (* Copy a whole run at once; the text is millions of lines
+           and a character at a time would show. *)
+        let j =
+          match String.index_from_opt text !i '\x01' with
+          | Some j -> j
+          | None -> n
+        in
+        Buffer.add_substring b text !i (j - !i);
+        i := j
+      end
+    done;
+    Buffer.contents b
+  end
+
+(* The link: main, the runtime with a buffer big enough for every
+   region, the fragments' sections in unit order, and the slot
+   numbers. Units initialize in the order the driver hands the
+   fragments over, which for a project is ocamldep's dependency
+   order: a unit's effects run before anything that mentions it,
+   exactly as stock linking runs them. *)
+let link ~source_name ?layout_file fragments =
+  (* Two units cannot mint the same function name unless a display
+     name was crafted to look like another unit's suffix. Say so
+     rather than link whichever definition the backend picks. *)
+  let seen = Hashtbl.create 1024 in
+  List.iter
+    (fun fr ->
+      List.iter
+        (fun n ->
+          if Hashtbl.mem seen n then
+            unsupported Location.none
+              "generated name %s was minted twice (a function name \
+               that spells another unit's suffix); rename the \
+               function"
+              n;
+          Hashtbl.add seen n ())
+        (fr.uf_fn_names @ fr.uf_inits))
+    fragments;
+  current_ctx := main_ctx;
+  let bounce = rename "bounce" in
+  let f = new_func bounce in
+  (* Main's root frame can only exist once the collector does, and
+     make_bounce is what starts it. The frame size is not known until
+     main finishes generating, so the push carries a placeholder the
+     printer fills in, and mirroring stays off for the one call
+     before it (the bounce buffer is rooted through GC state, not
+     through a slot). *)
+  f.shadow_on <- false;
+  emit f "%s = call @ocaml_make_bounce()" bounce;
+  f.shadow_on <- true;
+  emit f "v_shadow = call @ocaml_gc_shadow_push(OCAML_SA_SHADOW_SLOTS)";
+  (* The builtin identifiers live in the shared buffer, and the
+     whole of main sits under the uncaught handler, so an exception
+     nobody catches prints the stock diagnostic and exits 2. *)
+  List.iteri
+    (fun i (_, display, unique) ->
+      let id = make_exn_id f display (Some unique) in
+      emit f "store %s+%d, %s as i64" bounce (builtin_base_off + (8 * i)) id)
+    builtins;
+  f.handler <- Some "L_UNCAUGHT";
+  let segment_funcs = ref [] in
+  (* Run the initialization calls, in main when they fit there and
+     through segment functions when they do not. A segment has an
+     init chunk's own signature, (bounce, carry) to carry, so the
+     carry threads through a boundary that falls inside a unit
+     exactly as it threads between chunks, and grouping the segment
+     calls again costs nothing to write for a program with thousands
+     of chunks. An exception returns from the segment on the flag,
+     because a segment has no handler of its own, and the caller
+     checks the flag after every call either way, so the uncaught
+     diagnostic still comes from main. Small programs emit the same
+     calls in the same order they always did. *)
+  let emit_init_ops g carry ops =
+    List.fold_left
+      (fun carry -> function
+        | `Reset -> imm_reg g 0L
+        | `Call name ->
+            (* Init chunks do not run under the trampoline, so the
+               caller does the trampoline's job here: remember the
+               shadow top, and put it back when the chunk returns,
+               however it returned. The carry block is mirrored
+               into the caller's own frame before the restore, which
+               is what keeps it alive between chunks. *)
+            let saved_top = fresh g in
+            emit g "%s = call @ocaml_gc_shadow_top()" saved_top;
+            let r = fresh g in
+            emit g "%s = call @%s(%s, %s)" r name g.bounce carry;
+            emit g "call @ocaml_gc_shadow_restore(%s)" saved_top;
+            check_exn g;
+            r)
+      carry ops
+  in
+  let rec segment_init ops =
+    if List.length ops <= 64 then ops
+    else begin
+      let rec groups acc cur n = function
+        | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+        | op :: rest ->
+            if n >= 64 then groups (List.rev cur :: acc) [ op ] 1 rest
+            else groups acc (op :: cur) (n + 1) rest
+      in
+      segment_init
+        (List.map
+           (fun group ->
+             main_ctx.uc_init <- main_ctx.uc_init + 1;
+             let name =
+               Printf.sprintf "ocaml_init_segment_%d" main_ctx.uc_init
+             in
+             let gb = rename "bounce" in
+             let g = new_func gb in
+             let carry_param = rename "carry" in
+             emit g "return %s" (emit_init_ops g carry_param group);
+             segment_funcs := (name, gb, carry_param, g) :: !segment_funcs;
+             `Call name)
+           (groups [] [] 0 ops))
+    end
+  in
+  let ops =
+    segment_init
+      (List.concat_map
+         (fun fr -> `Reset :: List.map (fun n -> `Call n) fr.uf_inits)
+         fragments)
+  in
+  (* Unsegmented calls start with a unit's reset, which is the
+     carry; segment calls need one handed in. *)
+  let carry0 = match ops with `Reset :: _ -> "" | _ -> imm_reg f 0L in
+  let _ = emit_init_ops f carry0 ops in
+  (* Normal exit runs the at_exit chain, which ends in flush_all,
+     so unclosed files and buffered stdout land. An uncaught
+     exception runs it too, before the diagnostic, probed: the
+     Fatal error line comes straight after the flushed stderr, and
+     handlers that had not run when one of them raised still run on
+     this second pass. The cleanup swallows its own exceptions so
+     the original one is the one reported. *)
+  let _ =
+    apply_regs f (runtime_value f Location.none "do_at_exit") [ unit_reg f ]
+  in
+  emit f "call @ocaml_thr_exit_process(0)";
+  emit f "return 0";
+  label f "L_UNCAUGHT";
+  let saved_exn = fresh f in
+  emit f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
+  emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
+  f.handler <- None;
+  (* Which printer reports an uncaught exception depends on whether
+     the program mentions Printexc, because that is what stock does
+     and the two printers really do differ, probed on both ocamlc
+     and ocamlopt: without Printexc linked the C fallback prints a
+     string argument as raw bytes, truncates it at a NUL and calls
+     a float an underscore, while a program that mentions Printexc
+     gets Printexc.to_string, with %S escaping, real floats,
+     Match_failure spelled as a file and line, registered printers
+     honoured and set_uncaught_exception_handler in charge. Our SA
+     printer is the C fallback and stays exactly that for programs
+     that never mention Printexc, so the existing uncaught corpus
+     does not drift; a program that does mention it goes through
+     the vendored handle_uncaught_exception, which runs do_at_exit
+     itself and swallows its own failures by its own source. The
+     slot test covers an exception raised before the Printexc unit
+     finished initializing, when its slot still holds the immediate
+     the buffer starts with and there is no closure to call yet. *)
+  let printexc_handler =
+    if List.mem "Printexc" !vendored_included then
+      Option.bind (List.assoc_opt "Printexc" !unit_modules) (fun t ->
+          List.assoc_opt "handle_uncaught_exception" t.mr_values)
+    else None
+  in
+  (match printexc_handler with
+   | None ->
+       let _ =
+         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
+           [ unit_reg f ]
+       in
+       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "call @ocaml_uncaught(%s)" bounce
+   | Some l ->
+       let clos = load_locn f [] Location.none l in
+       let odd = fresh f in
+       emit f "%s = and %s, 1" odd clos;
+       let l_sa = fresh_label f "UNCAUGHTSA" in
+       let l_ml = fresh_label f "UNCAUGHTML" in
+       let l_done = fresh_label f "UNCAUGHTDONE" in
+       emit f "br %s -> %s, %s" odd l_sa l_ml;
+       label f l_ml;
+       let _ = apply_regs f clos [ saved_exn; imm_reg f 0L ] in
+       emit f "jmp %s" l_done;
+       label f l_sa;
+       let _ =
+         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
+           [ unit_reg f ]
+       in
+       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "call @ocaml_uncaught(%s)" bounce;
+       label f l_done);
+  emit f "call @ocaml_thr_exit_process(2)";
+  emit f "return 2";
+  (* Main gets the gate every other function already had. Segmented
+     initialization should keep it far from the line, so crossing it
+     means something else is growing main and deserves to be heard
+     about here rather than from the backend. *)
+  if f.lines > fn_limit then
+    unsupported Location.none
+      "generated main still has %d lines after segmenting \
+       initialization (sci warns past 2000 and refuses past 5000; \
+       something other than the init calls is growing it)"
+      f.lines;
+  (* Main's own generation registers nothing today, but draining
+     here keeps that an observation rather than an assumption. *)
+  let main_bodies =
+    match drain_bodies () with [] -> "" | (_, b) :: _ -> b
+  in
+  let main_fr =
+    finish_fragment main_ctx "main" [] (List.rev !segment_funcs) main_bodies
+      empty_module
+  in
+  let regions, total_slots = assign_slots ?layout_file fragments in
   let out = Buffer.create 8192 in
   Printf.bprintf out
     "// generated by ocaml-sa from %s (Typedtree frontend)\n\
@@ -16072,7 +16375,7 @@ let compile ~source_name units =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2072 + !global_slots);
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2072 + total_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end
@@ -16081,36 +16384,11 @@ let compile ~source_name units =
            end
          in
          go 0; Buffer.contents b);
-  List.iter
-    (fun cd ->
-      Printf.bprintf out "@const VT_%s = vtable { call = @%s }\n" cd.cd_name
-        cd.cd_name)
-    (List.rev !code_defs_rev);
-  List.iter
-    (fun (n, s) -> Printf.bprintf out "@const %s = utf8:\"%s\"\n" n (escape_sa s))
-    (List.rev !consts_rev);
-  Buffer.add_buffer out bodies;
-  List.iter
-    (fun (name, gb, carry_param, g) ->
-      if g.lines > fn_limit then
-        unsupported Location.none
-          "initialization chunk %s still has %d lines after splitting \
-           (sci warns past 2000 and refuses past 5000; the chunker \
-           cuts inside submodules, includes and opens, so a single \
-           item this large -- a recursive module group, a huge \
-           recursive binding group, a functor application whose \
-           argument is enormous -- needs a finer split than the \
-           frontend has yet)"
-          name g.lines;
-      Printf.bprintf out "\n@%s(%s: i64, %s: i64) -> i64:\nL_ENTRY:\n" name gb
-        carry_param;
-      if g.max_args > 0 then
-        Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
-      if g.shadow_slots <> [] then
-        Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
-          (List.length g.shadow_slots);
-      Buffer.add_buffer out g.buf)
-    (List.rev !init_funcs);
+  let all = fragments @ [ main_fr ] in
+  List.iter (fun fr -> Buffer.add_string out fr.uf_vtables) all;
+  List.iter (fun fr -> Buffer.add_string out fr.uf_consts) all;
+  List.iter (fun fr -> Buffer.add_string out fr.uf_bodies) all;
+  List.iter (fun fr -> Buffer.add_string out fr.uf_init_text) all;
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
@@ -16127,8 +16405,7 @@ let compile ~source_name units =
   Printf.bprintf out "%d" (max 1 (List.length f.shadow_slots));
   Buffer.add_substring out body (i + String.length needle)
     (String.length body - i - String.length needle);
-  Buffer.contents out
-
+  resolve_slots regions (Buffer.contents out)
 
 let capitalize base =
   if base = "" then base
@@ -19693,6 +19970,30 @@ let vendored_closure ~shadowed referenced =
   in
   List.fold_left visit [] referenced
 
+(* Generation order for vendored units: the declaration table's
+   order, closed over dependencies. The scan's order was an accident
+   of where a program first mentioned a module and the .cmi
+   candidate's order is a different accident; Uchar's initialization
+   reads Char.unsafe_chr, so a bundle that happened to start Uchar
+   first failed outright. Type-checking keeps the order the
+   references arrived in, though, because compiler-libs stamps are
+   process-global and the old driver already learned that checking
+   a vendored unit in a new place can stop a name resolving --
+   canonical generation over old-order type-checking is the pair
+   that works. *)
+let vendored_order names =
+  let rank m =
+    let rec go i = function
+      | [] -> i
+      | (n, _) :: _ when n = m -> i
+      | _ :: r -> go (i + 1) r
+    in
+    go 0 vendored_modules
+  in
+  vendored_closure ~shadowed:[]
+    (List.sort (fun x y -> compare (rank x) (rank y)) names)
+  |> List.filter (fun m -> List.mem m names)
+
 let vendored_dir () =
   let candidates =
     (match Sys.getenv_opt "OCAML_SA_STDLIB" with
@@ -19765,6 +20066,8 @@ let () =
   let dce = ref (not (env_on "OCAML_SA_NO_DCE")) in
   let dce_stats = ref (env_on "OCAML_SA_DCE_STATS") in
   let dce_only = ref false in
+    let unit_cache = ref None in
+    let deps_file = ref None in
   let args = Array.to_list Sys.argv |> List.tl in
   let rec parse = function
     | [] -> ()
@@ -19774,6 +20077,8 @@ let () =
     | "--dce" :: rest -> dce := true; parse rest
     | "--dce-stats" :: rest -> dce_stats := true; parse rest
     | "--dce-only" :: rest -> dce_only := true; parse rest
+    | "--unit-cache" :: d :: rest -> unit_cache := Some d; parse rest
+    | "--deps" :: d :: rest -> deps_file := Some d; parse rest
     | "--exits" :: v :: rest ->
         (* Backend exits this build may call, comma-separated:
            signals, sigmask, itimer, ioctl, pty_fd. See the
@@ -19895,7 +20200,7 @@ let () =
     let cmi_candidate () =
       if not project then None
       else
-        let found = ref [] and ok = ref true in
+        let found = ref [] and ok = ref true and cmi_of = ref [] in
         List.iter
           (fun input ->
             let base = Filename.remove_extension (Filename.basename input) in
@@ -19911,6 +20216,9 @@ let () =
             | Some f -> (
                 try
                   let info = Cmi_format.read_cmi f in
+                  cmi_of :=
+                    (input, (f, List.map fst info.Cmi_format.cmi_crcs))
+                    :: !cmi_of;
                   List.iter
                     (fun (name, _) ->
                       let name =
@@ -19934,7 +20242,8 @@ let () =
                     info.Cmi_format.cmi_crcs
                 with _ -> ok := false))
           inputs;
-        if !ok then Some (vendored_closure ~shadowed (List.rev !found))
+        if !ok then
+          Some (vendored_closure ~shadowed (List.rev !found), !cmi_of)
         else None
     in
     let typecheck_vendored needed =
@@ -20005,48 +20314,583 @@ let () =
         (time_it "scan-references" (fun () ->
              referenced_vendored (List.map snd units)))
     in
-    let units =
-      match time_it "cmi-candidate" cmi_candidate with
-      | Some candidate ->
-          let candidate_units = typecheck_vendored candidate in
-          let runtime_unit = typecheck_runtime () in
-          let user = typecheck_units ~phase:"user" () in
-          let needed = exact_needed user in
-          if List.for_all (fun m -> List.mem m candidate) needed then begin
-            vendored_included := needed;
-            (* Back into the scan's order: code generation initializes
-               units in list order, and a hint must not move an init. *)
-            let stdlib_units =
-              List.map (fun m -> (m, List.assoc m candidate_units)) needed
+    (* ---------- fragments, the unit cache, and workers ---------- *)
+
+    (* A group of units generated together: every init in order, with
+       tables installed as units finish, then one drain of the code
+       queue. The vendored bundle is a group, because a vendored body
+       may consult a vendored table its declared dependencies do not
+       list and the whole-program driver always let it. A user unit
+       is a group of one, because ocamldep's order means everything
+       it can name is already done. The serial path keeps every user
+       unit in one group, which is the old driver exactly, only with
+       unit-scoped names. *)
+    (* Generation reads module layouts through Env, and Env loads
+       .cmi files from the current load path. The old driver
+       generated after the user units type-checked, so the path it
+       saw was the user's, library directory included; generating
+       the bundle right after the runtime type-checked left a
+       stdlib-only path behind, and notty's let module Uuseg =
+       Notty_grapheme_cluster quietly got an empty layout. Restore
+       the user's path before every group. *)
+    let restore_load_path () =
+      Env.reset_cache ();
+      Load_path.init
+        (user_includes @ unix_include_dirs () @ [ Config.standard_library ])
+    in
+    let gen_group units =
+      restore_load_path ();
+      let pending =
+        List.map
+          (fun (ctx, name, vendored_here, structure) ->
+            let init_names, init_funcs, table =
+              with_ctx ctx (fun () ->
+                  gen_unit_init ~vendored_here ctx name structure)
             in
-            runtime_unit :: stdlib_units @ user
+            (* A lone buffer.ml keeps Buffer as its display prefix but
+               must not take the vendored unit's place in the table;
+               project unit names are unique, so first registration
+               winning costs nothing there. *)
+            if not (List.mem_assoc name !unit_modules) then begin
+              unit_modules := (name, table) :: !unit_modules;
+              Hashtbl.remove table_digests name
+            end;
+            (ctx, name, init_names, init_funcs, table))
+          units
+      in
+      let bodies = drain_bodies () in
+      List.map
+        (fun (ctx, name, init_names, init_funcs, table) ->
+          finish_fragment ctx name init_names init_funcs
+            (Option.value (List.assoc_opt ctx.uc_key bodies) ~default:"")
+            table)
+        pending
+    in
+    let fresh_key taken name =
+      let base = sanitize name in
+      let rec go k = if List.mem k taken then go (k ^ "_unit") else k in
+      go base
+    in
+    let cache_dir =
+      match !unit_cache with
+      | Some d when not (env_on "OCAML_SA_NO_CACHE") ->
+          (try Unix.mkdir d 0o755 with Unix.Unix_error _ -> ());
+          if Sys.is_directory d then Some d else None
+      | _ -> None
+    in
+    let jobs =
+      match Sys.getenv_opt "OCAML_SA_JOBS" with
+      | Some v -> (match int_of_string_opt v with Some n when n > 0 -> n | _ -> 4)
+      | None -> 4
+    in
+    let digest_of_string s = Digest.to_hex (Digest.string s) in
+    let file_digest f =
+      try Digest.to_hex (Digest.file f) with _ -> "missing"
+    in
+    (* Everything that changes generation without changing a source:
+       this binary, the backend exits, the function-size gate, and
+       the stock library the .cmi files come from. *)
+    let flags_key =
+      String.concat "\n"
+        [ file_digest Sys.executable_name; Config.version;
+          Config.standard_library; String.concat "," !exits_enabled;
+          Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
+          String.concat ":" user_includes;
+          (match library_cmi with
+           | Some d when Sys.file_exists d ->
+               String.concat "\n"
+                 (List.map
+                    (fun f -> f ^ " " ^ file_digest (Filename.concat d f))
+                    (List.sort compare (Array.to_list (Sys.readdir d))))
+           | _ -> "-") ]
+    in
+    let cache_read name =
+      match cache_dir with
+      | None -> None
+      | Some d ->
+          let f = Filename.concat d name in
+          if not (Sys.file_exists f) then None
+          else
+            try
+              let ic = open_in_bin f in
+              let v = Marshal.from_channel ic in
+              close_in ic; Some v
+            with _ -> None
+    in
+    let cache_write name v =
+      match cache_dir with
+      | None -> ()
+      | Some d ->
+          let f = Filename.concat d name in
+          let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+          let oc = open_out_bin tmp in
+          Marshal.to_channel oc v [];
+          close_out oc;
+          Sys.rename tmp f
+    in
+    (* The runtime and the vendored units, cached as a bundle keyed
+       by the set. They are a second and a half of type-checking and
+       a few seconds of generation, their bodies may consult each
+       other's tables beyond the declared dependencies, and a user
+       edit almost never moves the set, so one entry is the honest
+       shape and per-unit entries would buy little for real risk.
+       Fragments inside the bundle are still per unit, which is what
+       lets the driver drop a unit the exact scan did not need. *)
+    let bundle_stats = ref "no bundle" in
+    let gen_bundle vendored =
+      let sources =
+        let files = ref [] in
+        let add_dir d =
+          match d with
+          | None -> ()
+          | Some d ->
+              if Sys.file_exists d then
+                Array.iter
+                  (fun f ->
+                    if Filename.check_suffix f ".ml"
+                       || Filename.check_suffix f ".mli"
+                       || Filename.check_suffix f ".cmi"
+                    then files := Filename.concat d f :: !files)
+                  (Sys.readdir d)
+        in
+        add_dir (vendored_dir ());
+        (match libraries_dir () with
+         | Some d ->
+             add_dir (Some d);
+             List.iter
+               (fun sub -> add_dir (Some (Filename.concat d sub)))
+               [ "notty"; "uutf" ]
+         | None -> ());
+        add_dir library_cmi;
+        String.concat "\n"
+          (List.map (fun f -> f ^ " " ^ file_digest f) (List.sort compare !files))
+      in
+      let key =
+        "bundle-"
+        ^ digest_of_string
+            (flags_key ^ "\n" ^ String.concat "," (vendored_order vendored) ^ "\n" ^ sources)
+        ^ ".unit"
+      in
+      match (cache_read key : unit_fragment list option) with
+      | Some fragments ->
+          bundle_stats := "bundle hit";
+          fragments
+      | None ->
+          bundle_stats := "bundle miss";
+          vendored_included := vendored;
+          install_unit_modules [];
+          (* Vendored first, runtime second, as the old driver had
+             it: type-checking CamlinternalFormatBasics after the
+             runtime has loaded the stock Int64 makes compiler-libs
+             report inconsistent assumptions over the interface it
+             just wrote. Generation still puts the runtime first. *)
+          let checked = typecheck_vendored vendored in
+          let runtime = typecheck_runtime () in
+          let stdlib_units =
+            List.map (fun m -> (m, List.assoc m checked))
+              (vendored_order vendored)
+          in
+          let fragments =
+            gen_group
+              ((make_ctx (sanitize runtime_unit_name), fst runtime, false,
+                snd runtime)
+               :: List.map
+                    (fun (m, st) -> (make_ctx (sanitize m), m, true, st))
+                    stdlib_units)
+          in
+          cache_write key fragments;
+          fragments
+    in
+    (* Does a cached fragment still describe this program? Its own
+       source is in the cache key; this checks the rest of what its
+       generation read -- every unit table it consulted, by digest,
+       and every vendored-membership answer it got. A neighbour
+       whose body changed but whose table did not (the ordinary
+       edit) therefore costs its dependents nothing, while a table
+       that really moved, a slot renumbered inside the neighbour
+       included, refuses the hit. *)
+    let fragment_valid ~tables fr =
+      let digest name =
+        if name = fr.uf_name && not (List.mem_assoc name tables) then
+          Some (digest_of_string (Marshal.to_string fr.uf_table []))
+        else
+          Option.map
+            (fun t -> digest_of_string (Marshal.to_string t []))
+            (List.assoc_opt name tables)
+      in
+      List.for_all (fun (n, d) -> digest n = d) fr.uf_consulted
+      && List.for_all
+           (fun (m, r) -> List.mem m !vendored_included = r)
+           fr.uf_vqueries
+    in
+    let stats_hits = ref 0 and stats_compiled = ref 0 in
+    let project_build candidate0 cmi_of =
+      (* One pass over the user units against a vendored set. Units
+         run when their .cmi imports are done, in forked workers
+         when there is more than one job: a worker type-checks its
+         own unit, so identifier stamps never leave the process
+         that minted them, and the tables it consults arrived by
+         fork as plain data. Cache hits are checked in the parent
+         as units become ready, because only then are the tables a
+         hit has to match actually known. *)
+      let run_user vendored bundle =
+        vendored_included := vendored;
+        let bundle_tables =
+          List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
+        in
+        let taken = List.map (fun fr -> fr.uf_key) bundle in
+        (* Implementation dependencies, from ocamldep through
+           project_cmi.py when compile.sh drives, because .cmi
+           imports only record what an interface loaded. Without a
+           deps file a unit depends on everything before it, which
+           is correct and serial, and the cache still works. *)
+        let deps_map =
+          match !deps_file with
+          | Some f when Sys.file_exists f ->
+              let ic = open_in f in
+              let acc = ref [] in
+              (try
+                 while true do
+                   let line = input_line ic in
+                   match String.index_opt line ':' with
+                   | Some i ->
+                       acc :=
+                         (String.sub line 0 i,
+                          List.filter (fun x -> x <> "")
+                            (String.split_on_char ' '
+                               (String.sub line (i + 1)
+                                  (String.length line - i - 1))))
+                         :: !acc
+                   | None -> ()
+                 done
+               with End_of_file -> ());
+              close_in ic; Some !acc
+          | _ -> None
+        in
+        let cmi_by_name =
+          List.map2
+            (fun input name -> (name, fst (List.assoc input cmi_of)))
+            inputs user_names
+        in
+        let specs =
+          List.mapi
+            (fun i input ->
+              let name = List.nth user_names i in
+              let cmi, _imports = List.assoc input cmi_of in
+              let deps =
+                match deps_map with
+                | Some m ->
+                    List.filter
+                      (fun d -> d <> name && List.mem d user_names)
+                      (Option.value (List.assoc_opt name m) ~default:[])
+                | None ->
+                    List.filteri (fun j _ -> j < i) user_names
+              in
+              let mli = Filename.remove_extension input ^ ".mli" in
+              let key1 =
+                digest_of_string
+                  (String.concat "\n"
+                     [ flags_key; input; file_digest input; cmi;
+                       file_digest cmi;
+                       (if Sys.file_exists mli then file_digest mli else "-");
+                       (* The dependencies' .cmi files, because this
+                          unit's own .cmi does not record them when
+                          an interface hides the body: Config's
+                          interface can move under Stream without
+                          Stream's .cmi or source moving at all. *)
+                       String.concat "\n"
+                         (List.map
+                            (fun d ->
+                              d ^ " "
+                              ^ file_digest (List.assoc d cmi_by_name))
+                            (List.sort compare deps)) ])
+              in
+              (input, name, fresh_key taken name, deps, key1))
+            inputs
+        in
+        let done_tbl = Hashtbl.create 64 in
+        let tables_for deps =
+          bundle_tables
+          @ List.filter_map
+              (fun d ->
+                Option.map
+                  (fun (fr, _) -> (d, fr.uf_table))
+                  (Hashtbl.find_opt done_tbl d))
+              deps
+        in
+        let generate (input, name, key, deps, _) =
+          install_unit_modules (tables_for deps);
+          let structure =
+            typecheck ~phase:"user" ~includes:user_includes ~unit:name input
+          in
+          let referenced = referenced_vendored [ structure ] in
+          let ctx = make_ctx key in
+          let fr =
+            match gen_group [ (ctx, name, false, structure) ] with
+            | [ fr ] -> fr
+            | _ -> assert false
+          in
+          (fr, referenced)
+        in
+        let cache_name (_, _, key, _, key1) = key ^ "-" ^ key1 ^ ".unit" in
+        let try_cache spec =
+          let _, _, _, deps, _ = spec in
+          match (cache_read (cache_name spec)
+                 : (unit_fragment * string list) option) with
+          | Some (fr, referenced)
+            when fragment_valid ~tables:(tables_for deps) fr ->
+              Some (fr, referenced)
+          | _ -> None
+        in
+        let pending = ref specs and running = ref [] in
+        let finish spec result =
+          let _, name, _, _, _ = spec in
+          Hashtbl.add done_tbl name result
+        in
+        let failed = ref false in
+        while (!pending <> [] || !running <> []) && not !failed do
+          (* Start everything whose dependencies are done, cache
+             first. A hit can unblock more units, so this loops
+             until a full sweep starts nothing. *)
+          let progressed = ref true in
+          while !progressed && not !failed do
+            progressed := false;
+            let ready, rest =
+              List.partition
+                (fun (_, _, _, deps, _) ->
+                  List.for_all (Hashtbl.mem done_tbl) deps)
+                !pending
+            in
+            pending := rest;
+            List.iter
+              (fun spec ->
+                if List.length !running >= jobs then
+                  pending := spec :: !pending
+                else
+                  match try_cache spec with
+                  | Some result ->
+                      incr stats_hits; progressed := true; finish spec result
+                  | None ->
+                      incr stats_compiled; progressed := true;
+                      if jobs <= 1 then begin
+                        let result = generate spec in
+                        cache_write (cache_name spec) result;
+                        finish spec result
+                      end
+                      else begin
+                        let result_file =
+                          Filename.temp_file "ocaml_sa_unit" ".marshal"
+                        in
+                        flush stderr;
+                        (match Unix.fork () with
+                         | 0 ->
+                             (* The worker. Diagnostics keep the shape
+                                the serial driver prints, because a
+                                type error in a worker is still the
+                                user's type error. *)
+                             (try
+                                let result = generate spec in
+                                let oc = open_out_bin result_file in
+                                Marshal.to_channel oc result [];
+                                close_out oc;
+                                exit 0
+                              with
+                              | Unsupported (loc, msg) ->
+                                  let pos = loc.Location.loc_start in
+                                  Printf.eprintf
+                                    "%s:%d:%d: ocaml-sa: unsupported: %s\n"
+                                    (if pos.Lexing.pos_fname = "" then
+                                       let input, _, _, _, _ = spec in input
+                                     else pos.Lexing.pos_fname)
+                                    pos.Lexing.pos_lnum
+                                    (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
+                                    msg;
+                                  exit 1
+                              | exn ->
+                                  Location.report_exception
+                                    Format.err_formatter exn;
+                                  exit 1)
+                         | pid -> running := (pid, spec, result_file) :: !running)
+                      end)
+              ready
+          done;
+          if !running <> [] then begin
+            let pid, status = Unix.wait () in
+            let mine, others =
+              List.partition (fun (p, _, _) -> p = pid) !running
+            in
+            running := others;
+            List.iter
+              (fun (_, spec, result_file) ->
+                match status with
+                | Unix.WEXITED 0 ->
+                    let ic = open_in_bin result_file in
+                    let result : unit_fragment * string list =
+                      Marshal.from_channel ic
+                    in
+                    close_in ic;
+                    (try Sys.remove result_file with _ -> ());
+                    cache_write (cache_name spec) result;
+                    finish spec result
+                | _ ->
+                    (try Sys.remove result_file with _ -> ());
+                    failed := true)
+              mine
+          end
+          else if !pending <> [] && not !failed then begin
+            (* Nothing running and nothing ready: the .cmi imports
+               say there is a cycle ocamldep did not, or a dependency
+               is missing from the inputs. Name the units rather
+               than hang. *)
+            Printf.eprintf
+              "ocaml-sa: units %s never became ready (their .cmi \
+               imports name each other or a unit that is not an \
+               input)\n"
+              (String.concat ", "
+                 (List.map (fun (_, n, _, _, _) -> n) !pending));
+            failed := true
+          end
+        done;
+        if !failed then begin
+          List.iter
+            (fun (pid, _, _) -> try Unix.kill pid Sys.sigkill with _ -> ())
+            !running;
+          exit 1
+        end;
+        List.map (fun name -> Hashtbl.find done_tbl name) user_names
+      in
+      (* The candidate set is a hint, never the authority. User units
+         generate against it, each one scans its own Typedtree, and
+         the exact set comes back with the fragments. If the scan
+         found something the imports missed, or if dropping the
+         units nobody needed would change an answer some unit
+         actually got -- a table it consulted, a membership it
+         asked about -- the driver runs the pass again against the
+         exact set, where the cache keeps every unit whose answers
+         did not move. Usually the second pass never happens, and
+         when it does it recompiles the disagreeing units and no
+         others. *)
+      let rec attempt n vendored =
+        if timing_on then
+          Printf.eprintf "ocaml-sa: timing: vendored attempt %d: %s\n" n
+            (String.concat "," vendored);
+        let bundle = time_it "bundle" (fun () -> gen_bundle vendored) in
+        let user = time_it "user-units" (fun () -> run_user vendored bundle) in
+        let referenced =
+          let seen = ref [] in
+          List.iter
+            (fun (_, refs) ->
+              List.iter
+                (fun m -> if not (List.mem m !seen) then seen := !seen @ [ m ])
+                (List.rev refs))
+            user;
+          List.rev !seen
+        in
+        let exact = vendored_closure ~shadowed referenced in
+        if exact = vendored || n >= 3 then (bundle, user, exact)
+        else begin
+          let dropped = List.filter (fun m -> not (List.mem m exact)) vendored in
+          let added = List.filter (fun m -> not (List.mem m vendored)) exact in
+          let disagrees fr =
+            List.exists
+              (fun (name, d) -> d <> None && List.mem name dropped)
+              fr.uf_consulted
+            || List.exists
+                 (fun (m, r) ->
+                   (r && List.mem m dropped) || ((not r) && List.mem m added))
+                 fr.uf_vqueries
+          in
+          let bundle_kept =
+            List.filter
+              (fun fr -> fr.uf_name = runtime_unit_name || List.mem fr.uf_name exact)
+              bundle
+          in
+          if
+            added = []
+            && not (List.exists disagrees bundle_kept)
+            && not (List.exists (fun (fr, _) -> disagrees fr) user)
+          then begin
+            (* The exact set is a subset and nobody's answers move:
+               drop the spare fragments and put the rest back in the
+               scan's order, exactly as the serial driver did. *)
+            vendored_included := exact;
+            let runtime_fr =
+              List.find (fun fr -> fr.uf_name = runtime_unit_name) bundle
+            in
+            let ordered =
+              runtime_fr
+              :: List.map
+                   (fun m -> List.find (fun fr -> fr.uf_name = m) bundle)
+                   (vendored_order exact)
+            in
+            (ordered, user, exact)
           end
           else begin
             if timing_on then
               Printf.eprintf
-                "ocaml-sa: timing: .cmi imports missed %s; falling back \
-                 to the exact set and a second user pass\n"
-                (String.concat ", "
-                   (List.filter (fun m -> not (List.mem m candidate)) needed));
-            vendored_included := needed;
-            let stdlib_units = typecheck_vendored needed in
-            let runtime_unit = typecheck_runtime () in
-            runtime_unit :: stdlib_units
-            @ typecheck_units ~phase:"user-pass2" ()
+                "ocaml-sa: timing: vendored set %s -> exact (%s added, \
+                 %s dropped with answers in use); running the pass \
+                 again, cache keeping the rest\n"
+                (String.concat "," vendored) (String.concat "," added)
+                (String.concat "," dropped);
+            attempt (n + 1) exact
           end
+        end
+      in
+      let bundle, user, _exact = attempt 0 candidate0 in
+      bundle @ List.map fst user
+    in
+    let fragments =
+      match time_it "cmi-candidate" cmi_candidate with
+      | Some (candidate, cmi_of) -> project_build candidate cmi_of
       | None ->
+          (* A lone file, or a project with no stock .cmi files: the
+             two-pass serial driver, because there are no imports to
+             schedule or cache against. Names are unit-scoped here
+             too, so the output shape does not depend on the path. *)
           let scanned = typecheck_units ~phase:"user-pass1-scan" () in
           let needed = exact_needed scanned in
           vendored_included := needed;
-          let stdlib_units = typecheck_vendored needed in
-          let runtime_unit = typecheck_runtime () in
-          runtime_unit :: stdlib_units @ typecheck_units ~phase:"user-pass2" ()
+          let checked = typecheck_vendored needed in
+          let runtime = typecheck_runtime () in
+          let stdlib_units =
+            List.map (fun m -> (m, List.assoc m checked))
+              (vendored_order needed)
+          in
+          let user = typecheck_units ~phase:"user-pass2" () in
+          install_unit_modules [];
+          let bundle =
+            gen_group
+              ((make_ctx (sanitize runtime_unit_name), fst runtime, false,
+                snd runtime)
+               :: List.map
+                    (fun (m, st) -> (make_ctx (sanitize m), m, true, st))
+                    stdlib_units)
+          in
+          let taken = ref (List.map (fun fr -> fr.uf_key) bundle) in
+          bundle
+          @ gen_group
+              (List.map
+                 (fun (name, st) ->
+                   let k = fresh_key !taken name in
+                   taken := k :: !taken;
+                   (make_ctx k, name, false, st))
+                 user)
     in
+    if timing_on then
+      Printf.eprintf
+        "ocaml-sa: timing: units: %s, %d cache hits, %d compiled, %d \
+         jobs\n"
+        !bundle_stats !stats_hits !stats_compiled jobs;
     let sa =
-      time_it "codegen" (fun () ->
-          compile
+      time_it "link" (fun () ->
+          install_unit_modules
+            (List.map (fun fr -> (fr.uf_name, fr.uf_table)) fragments);
+          link
             ~source_name:(String.concat " " (List.map Filename.basename inputs))
-            units)
+            ?layout_file:
+              (Option.map (fun d -> Filename.concat d "slot-layout") cache_dir)
+            fragments)
     in
     let sa =
       if not !dce then sa

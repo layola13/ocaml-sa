@@ -4,6 +4,33 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.20 — 命名墙拆了：单元级名字、模块缓存、worker
+
+- 编译节停在它自己说清的那面墙上：标识符 stamp 进程全局，代码
+  生成的全局槽位、函数名、const、寄存器都走共享计数器，改一个
+  单元把后面每个单元重编号。基线是真改：ococ main.ml 改一行
+  130s 墙钟，几乎全是前端为改一个单元重做 262 个。
+- 现在计数器住在单元上下文里，单元铸的每个名字带单元键；槽位
+  保持符号引用直到链接给每个单元分带余量的区；单元的 fragment
+  （文本、槽位数、模块表、生成时读过的每张表和 vendored 答案的
+  记录）缓存到盘。Fork 出的 worker 按 ocamldep 图类型检查和
+  生成单元，stamp 不离开铸它的进程。剩下的大头是整程序 DCE，
+  那是故意留的，增量 DCE 是独立一线。
+- 读数（ococ 0.1.24 ff080bf，--separate 四 job，共享 cell，
+  CPU 为准）：冷编 161s 墙钟 / 206s CPU（旧 279s CPU，后端份
+  没变）；热无改动 1.4s；main.ml 真改一行 35.5s 墙钟 / 27.9s
+  CPU，一单元编译 261 命中，后端 326/327 块缓存；json.ml 改
+  函数体 40.1s，146 个依赖 Json 的单元一个没重编，因为 Json
+  的表没动；json.ml 加新顶层值 61.2s，.cmi 变了 191 单元正确
+  重编，stock dune 同样如此。前端冷编 108.6s 到 42.9s，main
+  改一行前端 109s 到 22.3s，其中 DCE 约 17s。细节和旧顺序藏的
+  两个陷阱在 docs/UNIT-CACHE.md。缓存并行的 .sa 和无缓存串行
+  的逐字节一致。
+- 门禁：全量 214 过 0 败（30m13s），unit-cache 新语料在内。
+  Unix 32，threads 27 过 1 known-fail，IO 115，signals 12，
+  sweep 1344/1344，printf matrix 6,135,506 字节逐字节一致。
+  snapshot 对按单元级名字更新。
+
 ## 0.1.19 — TUI 三刀：分配器、浮点解析、Printf 直通
 
 - 剖面说卡顿不在终端，在三处：分配器在堆碎片化后每次小分配从头

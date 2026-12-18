@@ -79,6 +79,7 @@ def main():
     ap.add_argument("--jobs", type=int,
                     default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
     ap.add_argument("--mls-out")
+    ap.add_argument("--deps-out")
     ap.add_argument("--stats", action="store_true",
                     default=bool(os.environ.get("OCAML_SA_TIMING")))
     ap.add_argument("--no-cache", action="store_true",
@@ -309,6 +310,23 @@ def main():
     out.write("\n".join(mls) + "\n")
     if a.mls_out:
         out.close()
+    if a.deps_out:
+        # Implementation dependencies for the frontend's unit
+        # scheduler. The .cmi imports are not enough here: a unit
+        # with an interface records only what the interface loaded,
+        # so Stream, whose body forces Config.answer, imports no
+        # Config at all. ocamldep -modules sees the body, and this
+        # script already paid for the graph.
+        with open(a.deps_out, "w") as out:
+            for f in sorted_files:
+                if not f.endswith(".ml"):
+                    continue
+                mods = set(mod_deps.get(f, []))
+                mli = f[:-3] + ".mli"
+                mods |= set(mod_deps.get(mli, []))
+                mods.discard(module_of(f))
+                out.write("%s: %s\n" % (module_of(f),
+                                         " ".join(sorted(mods))))
     if a.stats:
         layers = 0
         depth = {}
