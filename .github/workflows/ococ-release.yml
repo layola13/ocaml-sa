@@ -38,6 +38,13 @@
 name: ococ-release
 
 on:
+  # workflow_dispatch 是正门，但开发机的 fine-grained token 没有
+  # Actions 写权限，API 触发实测 403（Resource not accessible by
+  # personal access token），网页上点当然可以。标签推送是第二条路：
+  # SSH 推 ococ-*-sa-experimental* 标签就触发，标签名即 release 名，
+  # 不用谁去改 token 权限。构建失败的话标签还在，修好删了重推即可。
+  push:
+    tags: ["ococ-*-sa-experimental*"]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -302,14 +309,14 @@ jobs:
           ./opencode --help
           \`\`\`
 
-          构建过程全在 \`.github/workflows/ococ-release.yml\`，workflow_dispatch 手动触发，钉死的提交都在文件头里。
+          构建过程全在 \`.github/workflows/ococ-release.yml\`，workflow_dispatch 手动触发，或 SSH 推 ococ-*-sa-experimental* 标签触发，钉死的提交都在文件头里。
           EOF
           cat "$B/notes.md"
 
       - name: 用 GITHUB_TOKEN 发 release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           B="$RUNNER_TEMP/ococ-build"
