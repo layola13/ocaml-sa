@@ -1,1 +1,1 @@
-let () = Printexc.record_backtrace true
+let () = Callback.register_exception "e" Not_found

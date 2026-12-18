@@ -113,3 +113,17 @@ rules included, and the module names `Int32.of_string` and friends
 reach the same functions. Float tokens go through the exact parser
 the Printf section built, so there is no second float parser to
 disagree with the first.
+The notty and Printexc line added `printexc.ml`, `atomic.ml` and
+`fun.ml`, again unmodified official sources. Printexc needed less
+than it looked like it would, because exception identifiers already
+had the real tag-248 shape, so `to_string`, the printer registry,
+the exception slots and the uncaught handler are the official code
+over Obj rather than a reimplementation. Atomic is
+`include CamlinternalAtomic`, and Fun was waiting for Printexc
+specifically: it registers a printer for `Finally_raised`. The
+backtrace externals underneath answer the way stock answers a
+program that never turned recording on, and `backtrace_status` stays
+false, because no call stack is recorded here and claiming otherwise
+would be the one lie in the section. `docs/NOTTY-PRINTEXC-RESULT.md`
+has the probes. Third-party libraries live under `libraries/`
+instead, with their own README.

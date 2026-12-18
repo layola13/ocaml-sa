@@ -4,6 +4,25 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.8 — Printexc、Fun、notty
+
+- 官方 printexc.ml 未改一字，Atomic 和 Fun 跟着进来。to_string、
+  打印器注册表、异常槽和未捕获处理器都是 Obj 上的普通 OCaml，
+  没重写。提不提 Printexc 决定未捕获异常走哪条打印路径，探过
+  原版两种都对。回溯没记录就说没记录：空回溯、backtrace_status
+  恒 false，偏差钉在测试里。
+- notty 0.2.3 和 uutf 1.0.4 未改一字 vendored 在 libraries/，
+  compile.sh 用原版 ocamlc 出它们的 .cmi。纯核心 4,759 字节和
+  原版相同，winsize 和 raw 输入在真 pty 上验过。Term.create 要
+  SIGWINCH 处理器，信号节落地前响亮拒绝。
+- 合并抓到两个旧 bug：异常标识计数器从 2 起会和内置撞号，现从
+  6 起；Unix 被 Scanf 的前缀规则误加 Stdlib.，现顶层。Unix 顺
+  手照原版注册 Unix_error 打印器，未捕获的 Unix_error 印
+  Unix.ENOENT 而不是构造子编号，u32 锁住。
+- 读数：门禁 208 passed、1 failed，失败是我新加的 u32 在修复
+  前的读数；修复后单独重跑和原版逐字相同，CI 在旁边全量复验。
+  sweep 1342/1342、覆盖 1340/1363，printexc-notty 6 项全过。
+
 ## 0.1.7 — 分单元汇编链接
 
 - ./compile.sh --separate 把后端和汇编拆成每单元一个对象。刀

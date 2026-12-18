@@ -1,1 +1,1 @@
-let () = print_endline (Printexc.to_string Not_found)
+let () = ignore (Lexing.from_string "x")

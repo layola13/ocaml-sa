@@ -126,6 +126,90 @@ type error =
 
 exception Unix_error of error * string * string
 
+(* Stock's Unix registers a Printexc printer for Unix_error, which
+   is also why a program that mentions Unix gets Printexc's uncaught
+   handler (probed: a float argument prints as a float there and as
+   an underscore without Unix). The shape is stock's, quotes and
+   escaping included, because Printf's %S does that part. *)
+let error_name = function
+  | E2BIG -> "Unix.E2BIG"
+  | EACCES -> "Unix.EACCES"
+  | EAGAIN -> "Unix.EAGAIN"
+  | EBADF -> "Unix.EBADF"
+  | EBUSY -> "Unix.EBUSY"
+  | ECHILD -> "Unix.ECHILD"
+  | EDEADLK -> "Unix.EDEADLK"
+  | EDOM -> "Unix.EDOM"
+  | EEXIST -> "Unix.EEXIST"
+  | EFAULT -> "Unix.EFAULT"
+  | EFBIG -> "Unix.EFBIG"
+  | EINTR -> "Unix.EINTR"
+  | EINVAL -> "Unix.EINVAL"
+  | EIO -> "Unix.EIO"
+  | EISDIR -> "Unix.EISDIR"
+  | EMFILE -> "Unix.EMFILE"
+  | EMLINK -> "Unix.EMLINK"
+  | ENAMETOOLONG -> "Unix.ENAMETOOLONG"
+  | ENFILE -> "Unix.ENFILE"
+  | ENODEV -> "Unix.ENODEV"
+  | ENOENT -> "Unix.ENOENT"
+  | ENOEXEC -> "Unix.ENOEXEC"
+  | ENOLCK -> "Unix.ENOLCK"
+  | ENOMEM -> "Unix.ENOMEM"
+  | ENOSPC -> "Unix.ENOSPC"
+  | ENOSYS -> "Unix.ENOSYS"
+  | ENOTDIR -> "Unix.ENOTDIR"
+  | ENOTEMPTY -> "Unix.ENOTEMPTY"
+  | ENOTTY -> "Unix.ENOTTY"
+  | ENXIO -> "Unix.ENXIO"
+  | EPERM -> "Unix.EPERM"
+  | EPIPE -> "Unix.EPIPE"
+  | ERANGE -> "Unix.ERANGE"
+  | EROFS -> "Unix.EROFS"
+  | ESPIPE -> "Unix.ESPIPE"
+  | ESRCH -> "Unix.ESRCH"
+  | EXDEV -> "Unix.EXDEV"
+  | EWOULDBLOCK -> "Unix.EWOULDBLOCK"
+  | EINPROGRESS -> "Unix.EINPROGRESS"
+  | EALREADY -> "Unix.EALREADY"
+  | ENOTSOCK -> "Unix.ENOTSOCK"
+  | EDESTADDRREQ -> "Unix.EDESTADDRREQ"
+  | EMSGSIZE -> "Unix.EMSGSIZE"
+  | EPROTOTYPE -> "Unix.EPROTOTYPE"
+  | ENOPROTOOPT -> "Unix.ENOPROTOOPT"
+  | EPROTONOSUPPORT -> "Unix.EPROTONOSUPPORT"
+  | ESOCKTNOSUPPORT -> "Unix.ESOCKTNOSUPPORT"
+  | EOPNOTSUPP -> "Unix.EOPNOTSUPP"
+  | EPFNOSUPPORT -> "Unix.EPFNOSUPPORT"
+  | EAFNOSUPPORT -> "Unix.EAFNOSUPPORT"
+  | EADDRINUSE -> "Unix.EADDRINUSE"
+  | EADDRNOTAVAIL -> "Unix.EADDRNOTAVAIL"
+  | ENETDOWN -> "Unix.ENETDOWN"
+  | ENETUNREACH -> "Unix.ENETUNREACH"
+  | ENETRESET -> "Unix.ENETRESET"
+  | ECONNABORTED -> "Unix.ECONNABORTED"
+  | ECONNRESET -> "Unix.ECONNRESET"
+  | ENOBUFS -> "Unix.ENOBUFS"
+  | EISCONN -> "Unix.EISCONN"
+  | ENOTCONN -> "Unix.ENOTCONN"
+  | ESHUTDOWN -> "Unix.ESHUTDOWN"
+  | ETOOMANYREFS -> "Unix.ETOOMANYREFS"
+  | ETIMEDOUT -> "Unix.ETIMEDOUT"
+  | ECONNREFUSED -> "Unix.ECONNREFUSED"
+  | EHOSTDOWN -> "Unix.EHOSTDOWN"
+  | EHOSTUNREACH -> "Unix.EHOSTUNREACH"
+  | ELOOP -> "Unix.ELOOP"
+  | EOVERFLOW -> "Unix.EOVERFLOW"
+  | EUNKNOWNERR n -> "Unix.EUNKNOWNERR " ^ string_of_int n
+
+let () =
+  Printexc.register_printer (function
+    | Unix_error (e, fn, arg) ->
+        Some
+          (Printf.sprintf "Unix.Unix_error(%s, %S, %S)" (error_name e)
+             fn arg)
+    | _ -> None)
+
 (* Linux errno numbers, the whole table stock maps. EAGAIN and
    EWOULDBLOCK are both 11 on Linux and stock answers EAGAIN, which
    is why ococ matching EWOULDBLOCK also matches EAGAIN everywhere

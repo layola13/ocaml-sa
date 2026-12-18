@@ -399,7 +399,80 @@ let vendored_modules =
        It is included only when a program mentions it, which matters
        more here than anywhere else: the unit is large, and a program
        that prints a line should not carry a time zone parser. *)
-    ("Unix", [ "List"; "String"; "Array"; "Bytes"; "Buffer"; "Char"; "Option" ]) ]
+    ("Unix",
+     [ "List"; "String"; "Array"; "Bytes"; "Buffer"; "Char"; "Option";
+       "Printexc"; "Printf" ]);
+    (* Atomic is [include CamlinternalAtomic] in stock, which in
+       4.14.1 is a sequential cell with a comment about signals, so
+       vendoring it gives exactly the stock single-domain behaviour
+       rather than an approximation of something stronger. *)
+    ("Atomic", [ "CamlinternalAtomic" ]);
+    (* Printexc is the official source whole. That matters more here
+       than it looks: to_string, the printer registry, exn_slot_id
+       and exn_slot_name, print, catch and the uncaught-exception
+       handler are all ordinary OCaml over Obj, and our exception
+       identifiers already have the real tag-248 shape, so none of
+       it needed reimplementing. The backtrace externals underneath
+       are the honest gap. This compiler records no call stack at a
+       raise, so the primitive rows answer the way stock answers a
+       program that never turned recording on -- an empty raw
+       backtrace, backtrace_slots None, get_backtrace "" -- and
+       backtrace_status stays false even after record_backtrace
+       true, because claiming to record what we do not record would
+       be the one lie in the section. docs/NOTTY-PRINTEXC-RESULT.md
+       has the probes and the shape of a real implementation, which
+       needs call-site instrumentation here, not a backend exit. *)
+    ("Printexc", [ "Printf"; "Buffer"; "Array"; "Obj"; "Atomic" ]);
+    (* Fun waited for exactly this: its official source registers a
+       Printexc printer for Finally_raised and re-raises with
+       backtraces, so vendoring it now gives the registered printer,
+       protect's exact paths and the exception's real identity in
+       one move. The table rows for const, flip, negate, id and
+       protect stay below for shapes that reach them without the
+       unit, but a program that mentions Fun gets the unit, which is
+       also what stock linking does -- Fun pulls Printexc in there
+       too, so an uncaught exception in such a program prints
+       through Printexc on both sides. *)
+    ("Fun", [ "Printexc" ]);
+    (* The first vendored libraries beyond the standard library:
+       notty 0.2.3 and the uutf 1.0.4 it depends on, unmodified
+       under libraries/ with their .mli files and licences, because
+       ococ's TUI is built on them and ococ's own tree carries no
+       copy. They ride the same closure as the standard library
+       units, dependencies included, so a program that mentions
+       Notty_unix gets Unix, the image algebra, the Unicode tables
+       and uutf in dependency order, and a program that mentions
+       none of them carries none of them. What differs is where the
+       signatures come from. There is no stock .cmi for a third-party
+       library, so compile.sh builds the .cmi files from the
+       vendored .mli files with stock ocamlc, the same way it already
+       builds a project's, and the driver adds that directory to the
+       load path when it exists. User code therefore type-checks
+       against notty's real interface, abstract types and all, and
+       the vendored .ml is checked against its own .cmi. *)
+    ("Uutf",
+     [ "Array"; "Buffer"; "Bytes"; "Char"; "Format"; "Printf"; "String";
+       "Uchar" ]);
+    ("Notty_uucp_data", []);
+    ("Notty_uucp",
+     [ "Notty_uucp_data"; "Array"; "Char"; "String"; "Uchar" ]);
+    ("Notty_grapheme_cluster", [ "Notty_uucp"; "Array"; "Uchar" ]);
+    ("Notty",
+     [ "Uutf"; "Notty_uucp"; "Notty_grapheme_cluster"; "Array"; "Buffer";
+       "Bytes"; "Char"; "Ephemeron"; "Format"; "Hashtbl"; "List"; "String";
+       "Uchar" ]);
+    ("Notty_unix",
+     [ "Notty"; "Unix"; "Buffer"; "Bytes"; "Hashtbl" ]) ]
+
+(* Which vendored units live under libraries/ rather than stdlib/,
+   and in which subdirectory. The driver type-checks these with the
+   library .cmi directory on the path, because their interfaces are
+   real .mli files and their siblings are not in the standard
+   library. *)
+let library_units =
+  [ ("Uutf", "uutf"); ("Notty_uucp_data", "notty");
+    ("Notty_uucp", "notty"); ("Notty_grapheme_cluster", "notty");
+    ("Notty", "notty"); ("Notty_unix", "notty") ]
 
 (* Which vendored units this compilation actually included. A
    Stdlib.List path resolves into the vendored unit only when the
@@ -858,8 +931,20 @@ let builtins =
     ("Fun.Finally_raised", "Stdlib.Fun.Finally_raised", 5);
     (* The stored name is CamlinternalLazy.Undefined, probed with
        Obj, and that is also what stock prints when nobody catches
-       it, even though source code spells it Lazy.Undefined. *)
-    ("Lazy.Undefined", "CamlinternalLazy.Undefined", 3) ]
+       it, even though source code spells it Lazy.Undefined. The
+       nonnegative numbers deserve a caveat the negative ones do
+       not: Exit 0, Sys.Break 1 and CamlinternalLazy.Undefined 2
+       came out the same in every probe, but Fun.Finally_raised was
+       5 in a minimal program and 8 once Unix and Format joined the
+       link, and a user exception moved from 5 to 11 the same way.
+       Stock assigns these by link order, so the exact number is not
+       a contract anyone can hold us to; uniqueness is, which is why
+       the counter in the bounce buffer starts past every fixed
+       number in this table. It used to start at 2, so the second
+       user exception shared an identifier number with
+       Lazy.Undefined and the fourth with Finally_raised. Nothing
+       could see that until Printexc.exn_slot_id existed. *)
+    ("Lazy.Undefined", "CamlinternalLazy.Undefined", 2) ]
 
 let builtin_slot name =
   let rec go i = function
@@ -1063,6 +1148,16 @@ let exn_id_of_path f env loc path =
         | _ -> None
       in
       match name with
+      (* Finally_raised has a builtin block for the programs that
+         reach it without the unit, but once the vendored Fun is in
+         the compilation its own declaration is the exception, and
+         the printer it registers matches on that block. Taking the
+         builtin here would give protect and the user's pattern two
+         different exceptions with one name. *)
+      | Some "Fun.Finally_raised" when List.mem "Fun" !vendored_included -> (
+          match locn_of (fun m -> m.mr_exns) path with
+          | Some l -> load_locn f env loc l
+          | None -> builtin_id f "Fun.Finally_raised")
       | Some n when builtin_slot n <> None -> builtin_id f n
       | _ -> (
           match locn_of (fun m -> m.mr_exns) path with
@@ -4639,13 +4734,99 @@ and external_prims : (string * prim_entry) list =
          apply_regs f (runtime_value f loc "set_buffered") rs) });
     ("caml_ml_is_buffered", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "is_buffered") rs) }) ]
+         apply_regs f (runtime_value f loc "is_buffered") rs) });
+    (* Printexc's backtrace externals. This compiler records no call
+       stack at a raise -- exceptions travel as a flag in the bounce
+       buffer and the shadow stack holds GC roots, not function
+       identity -- so there is no trace to hand out, and these rows
+       do not invent one. They answer the way stock 4.14.1 answers a
+       program that never turned recording on, probed rather than
+       remembered: an empty raw backtrace, which the vendored
+       printexc.ml then turns into backtrace_slots None and
+       get_backtrace "" by its own logic, and get_raw_backtrace_slot
+       raises stock's exact Invalid_argument because every index
+       into an empty trace really is out of bounds.
+       record_backtrace accepts the flag and does nothing with it,
+       since ococ calls it unconditionally at startup and refusing
+       would take the program down over diagnostics; the honesty
+       lives in backtrace_status, which stays false, because we are
+       not recording and a program that asks should hear that.
+       get_callstack is empty for the same reason, where stock
+       answers real frames even with recording off. That is a
+       deviation, listed as one in the section result, not a shape
+       stock ever produces. A forged nonempty raw backtrace (only
+       Obj.magic can make one here) makes the converter raise
+       Failure, which is stock's own cannot-convert signal and what
+       printexc.ml already catches into None. *)
+    ("caml_get_exception_raw_backtrace",
+     one (fun f _ _ _ -> empty_array_reg f));
+    ("caml_get_current_callstack",
+     one (fun f _ _ _ -> empty_array_reg f));
+    ("%raise_with_backtrace", two (fun f _ _ exn _bt ->
+         (* The exception itself re-raises untouched, which is the
+            part programs depend on; the trace argument is empty
+            here as it is everywhere else in the section. *)
+         raise_value f exn;
+         unit_reg f));
+    ("caml_convert_raw_backtrace", one (fun f _ _ bt ->
+         let n = call f "ocaml_array_len" [ bt ] in
+         let nonempty = fresh f in
+         emit f "%s = ne %s, 0" nonempty n;
+         raise_if f nonempty
+           (fun () ->
+             raise_builtin f "Failure"
+               [ gen_string_literal f
+                   "ocaml-sa: no backtrace was recorded, so there is \
+                    nothing to convert" ]);
+         empty_array_reg f));
+    ("caml_raw_backtrace_slot", two (fun f _ _ _ _ ->
+         raise_invalid f
+           "Printexc.get_raw_backtrace_slot: index out of bounds";
+         unit_reg f));
+    ("caml_convert_raw_backtrace_slot", one (fun f _ _ _ ->
+         raise_invalid f
+           "ocaml-sa: backtrace slots do not exist here, because no \
+            backtrace is recorded";
+         unit_reg f));
+    ("caml_raw_backtrace_next_slot", one (fun f _ _ _ ->
+         raise_invalid f
+           "ocaml-sa: backtrace slots do not exist here, because no \
+            backtrace is recorded";
+         unit_reg f));
+    ("caml_record_backtrace", one (fun f _ _ _ -> unit_reg f));
+    ("caml_backtrace_status", one (fun f _ _ _ -> imm_reg f 0L));
+    (* Zero means the debug info question does not arise, which is
+       true: there is no bytecode file to be missing or corrupt, and
+       printexc.ml only prints its error table for negative answers. *)
+    ("caml_ml_debug_info_status", one (fun f _ _ _ -> imm_reg f 0L));
+    (* The named-value registry does not exist. Printexc's
+       initializer registers its uncaught handler through here, and
+       the driver wires that handler in directly instead (see
+       L_UNCAUGHT), so dropping the registration loses nothing for
+       Printexc. Callback.register would need a real registry and a
+       way for outside code to call in, which is the dlopen
+       trampoline conversation, not this row quietly pretending. *)
+    ("caml_register_named_value", two (fun f _ _ _ _ -> unit_reg f));
+    (* notty's two C stubs, the only native code in the whole
+       library: everything else in notty_unix.ml goes through the
+       Unix module we already have. The window size maps onto the
+       backend's sa_term_winsize (see ocaml_notty_winsize for the
+       probe), and the winch number is Linux's SIGWINCH, 28, which
+       is a fact about the target rather than a guess. Handing out
+       the number does not make resize work, though. Term.create
+       passes it to Sys.signal with Signal_handle, and the backend
+       has no signal handler exit, so that call raises Failure
+       exactly as it does for any other handler. That refusal is
+       deliberate and stays; docs/NOTTY-BEAR.md carries the exit we
+       actually need. *)
+    ("caml_notty_winsize", one (fun f _ _ fd ->
+         tag_int f (call f "ocaml_notty_winsize" [ untag f fd ])));
+    ("caml_notty_winch_number", one (fun f _ _ _ -> imm_reg f 28L)) ]
 
 and module_prims : ((string * string) * prim_entry) list =
-  (* Fun is not vendored: its official source registers a Printexc
-     printer and raises with backtraces, and Printexc is a later
-     section. id and protect already live below; const, flip and
-     negate join them here as table rows. *)
+  (* Fun's rows here predate the vendored unit and stay for shapes
+     that reach the table without it; a program that mentions Fun
+     gets stdlib/fun.ml, registered printer and all. *)
   (* Obj is vendored whole now that Obj.Ephemeron has a collector
      under it. These rows stay for programs that touch repr or size
      without pulling the unit in -- the vendored Hashtbl tells a
@@ -5539,7 +5720,7 @@ and gen_stdlib_module f env loc m name args =
        | _ -> assert false)
   | ("Fun", _) ->
       unsupported loc
-        "Stdlib.Fun.%s (not in the primitive table; Fun is not vendored          because its source needs Printexc)"
+        "Stdlib.Fun.%s (not in the primitive table, and the vendored          Fun unit is not in this compilation)"
         name
   (* Float and the sized ints. One shared lowering per family, keyed
      by module, because Int32 differs from Int64 only in the 32-bit
@@ -6934,6 +7115,7 @@ let runtime = {|
 @extern sa_term_raw_enter(handle: u64, &out_session: ptr) -> i64
 @extern sa_time_sleep_ns(ns: u64) -> i64
 @extern sa_term_raw_leave(session: u64) -> i64
+@extern sa_term_winsize(handle: u64, &out_size: ptr) -> i64
 @extern sa_std_net_tcp_accept_addr(listener: u64, &out_stream: ptr, &out_addr: ptr) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
@@ -9584,6 +9766,40 @@ L_ENTRY:
     !out
     return a
 
+// notty's one C stub, caml_notty_winsize, in its exact shape: the
+// kernel's struct winsize packed as (col << 16) + ((row & 0x7fff)
+// << 1), and 0 when the ioctl fails, which notty_unix.ml reads as
+// None. The backend already had sa_term_winsize when the Unix
+// section asked bear for a generic ioctl with TIOCGWINSZ riding
+// along, so this half of that request is simply answered; termios
+// is the half that remains. Probed on a pty set to 123x41 (status 0,
+// row 41, col 123 on all three standard descriptors) and on pipes
+// (status 8) and a bad descriptor (status 2), so any nonzero status
+// is the failure the C stub collapses to 0. A pty nobody sized
+// answers 0x0 successfully, packs to 0, and notty calls that None
+// too, exactly as stock does.
+@ocaml_notty_winsize(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    st = call @sa_term_winsize(v, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    !out
+    return 0
+L_OK:
+    row = load out+0 as u16
+    p = add out, 2
+    col = load p+0 as u16
+    !out
+    a = shl col, 16
+    m = and row, 32767
+    b = shl m, 1
+    r = add a, b
+    return r
+
 @ocaml_u_env_set(name: i64, val: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(name)
@@ -10392,6 +10608,10 @@ L_ENTRY:
 // 1024 argument words. The headroom lets the trampoline prepend
 // earlier arguments in place, and it starts after the exception
 // state so prepending can never overwrite a pending exception.
+// The identifier counter at +40 starts at 6, past every fixed
+// nonnegative builtin number (Exit 0, Sys.Break 1,
+// CamlinternalLazy.Undefined 2, Fun.Finally_raised 5), so
+// Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
     p = call @ocaml_alloc(2071, 0)
@@ -10413,7 +10633,7 @@ L_SET:
     store p+0, 0 as i64
     store p+16, 0 as i64
     store p+24, 0 as i64
-    store p+40, 2 as i64
+    store p+40, 6 as i64
     e = call @ocaml_alloc(0, 0)
     store p+176, e as i64
     return p
@@ -12878,21 +13098,6 @@ let compile ~source_name units =
      exactly where it was. *)
   let init_funcs = ref [] in
   let init_counter = ref 0 in
-  (* Exception display names for the vendored units. Stock prints
-     Stdlib.Scanf.Scan_failure and Stdlib.Queue.Empty, because those
-     units live under Stdlib, while the Camlinternal ones sit at the
-     top level and stay bare -- CamlinternalFormat.Type_mismatch
-     really does escape, through the ignored-reader ambiguity
-     scanf.ml's own comment describes, so the difference is
-     observable and not a guess. Scanf is what made this worth
-     fixing: an uncaught Scan_failure is an ordinary thing for a
-     program to die of, where Queue.Empty mostly gets caught.
-
-     Only the first unit of a name can be the vendored one, since the
-     driver puts them before every user unit. That is what keeps a
-     lone queue.ml that uses Queue honest: its own exceptions keep
-     the bare prefix its file name gives them. *)
-  let seen_units = ref [] in
   (* The calls themselves wait until every unit has generated, so
      main can hand them to intermediate segment functions when there
      are too many to hold itself. Main used to grow by about ten
@@ -12900,15 +13105,32 @@ let compile ~source_name units =
      1,532 lines, and the whole target program would have crossed
      sci's warning on bookkeeping alone. *)
   let init_ops = ref [] in
+  let units_seen = ref [] in
   List.iter
     (fun (unit_name, structure) ->
-      let display_prefix =
-        let vendored =
-          List.mem unit_name !vendored_included
-          && not (List.mem unit_name !seen_units)
-        in
-        seen_units := unit_name :: !seen_units;
-        if vendored && not (String.starts_with ~prefix:"Camlinternal" unit_name)
+      (* A vendored standard library unit's exceptions carry the
+         Stdlib prefix stock stores in them: Queue.Empty is
+         Stdlib.Queue.Empty and Scan_failure is
+         Stdlib.Scanf.Scan_failure, both probed. Unix and the
+         Camlinternal units really are top-level --
+         CamlinternalFormat.Type_mismatch escapes through the
+         ignored-reader ambiguity scanf.ml describes, and an
+         uncaught Unix_error must not grow a prefix either --
+         libraries keep their own names, and so does a user unit.
+         Vendored units come first, so the first unit with a name
+         the closure included is the vendored one and a later
+         namesake is the user's, which is the lone buffer.ml case. *)
+      let vendored_here =
+        List.mem unit_name !vendored_included
+        && not (List.mem unit_name !units_seen)
+      in
+      units_seen := unit_name :: !units_seen;
+      let unit_prefix =
+        if
+          vendored_here
+          && not (List.mem_assoc unit_name library_units)
+          && unit_name <> "Unix"
+          && not (String.starts_with ~prefix:"Camlinternal" unit_name)
         then "Stdlib." ^ unit_name
         else unit_name
       in
@@ -12940,7 +13162,7 @@ let compile ~source_name units =
           let item = List.hd !items in
           items := List.tl !items;
           let env', m' =
-            gen_structure ~m0:!m g !env ~prefix:(Some display_prefix)
+            gen_structure ~m0:!m g !env ~prefix:(Some unit_prefix)
               ~mode:Flatten { structure with str_items = [ item ] }
           in
           env := env'; m := m'
@@ -13069,12 +13291,56 @@ let compile ~source_name units =
   emit f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
   emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
   f.handler <- None;
-  let _ =
-    apply_regs f (runtime_value f Location.none "uncaught_cleanup")
-      [ unit_reg f ]
+  (* Which printer reports an uncaught exception depends on whether
+     the program mentions Printexc, because that is what stock does
+     and the two printers really do differ, probed on both ocamlc
+     and ocamlopt: without Printexc linked the C fallback prints a
+     string argument as raw bytes, truncates it at a NUL and calls
+     a float an underscore, while a program that mentions Printexc
+     gets Printexc.to_string, with %S escaping, real floats,
+     Match_failure spelled as a file and line, registered printers
+     honoured and set_uncaught_exception_handler in charge. Our SA
+     printer is the C fallback and stays exactly that for programs
+     that never mention Printexc, so the existing uncaught corpus
+     does not drift; a program that does mention it goes through
+     the vendored handle_uncaught_exception, which runs do_at_exit
+     itself and swallows its own failures by its own source. The
+     slot test covers an exception raised before the Printexc unit
+     finished initializing, when its slot still holds the immediate
+     the buffer starts with and there is no closure to call yet. *)
+  let printexc_handler =
+    if List.mem "Printexc" !vendored_included then
+      Option.bind (List.assoc_opt "Printexc" !unit_modules) (fun t ->
+          List.assoc_opt "handle_uncaught_exception" t.mr_values)
+    else None
   in
-  emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
-  emit f "call @ocaml_uncaught(%s)" bounce;
+  (match printexc_handler with
+   | None ->
+       let _ =
+         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
+           [ unit_reg f ]
+       in
+       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "call @ocaml_uncaught(%s)" bounce
+   | Some l ->
+       let clos = load_locn f [] Location.none l in
+       let odd = fresh f in
+       emit f "%s = and %s, 1" odd clos;
+       let l_sa = fresh_label f "UNCAUGHTSA" in
+       let l_ml = fresh_label f "UNCAUGHTML" in
+       let l_done = fresh_label f "UNCAUGHTDONE" in
+       emit f "br %s -> %s, %s" odd l_sa l_ml;
+       label f l_ml;
+       let _ = apply_regs f clos [ saved_exn; imm_reg f 0L ] in
+       emit f "jmp %s" l_done;
+       label f l_sa;
+       let _ =
+         apply_regs f (runtime_value f Location.none "uncaught_cleanup")
+           [ unit_reg f ]
+       in
+       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "call @ocaml_uncaught(%s)" bounce;
+       label f l_done);
   emit f "return 2";
   (* Main gets the gate every other function already had. Segmented
      initialization should keep it far from the line, so crossing it
@@ -15948,6 +16214,11 @@ let referenced_vendored structures =
          it, and Unix_error therefore has a single identity, which
          stock also promises. *)
       | Some (("Unix" | "UnixLabels") :: _) -> Some "Unix"
+      (* Vendored library units are top-level too. A program that
+         only mentions Notty_unix.Term still names Notty_unix here,
+         and the closure brings Notty and uutf behind it, so the
+         scan does not need to see the library's own references. *)
+      | Some (m :: _) when List.mem_assoc m library_units -> Some m
       | _ -> None
     in
     match m with
@@ -16031,6 +16302,41 @@ let vendored_dir () =
     (fun d -> Sys.file_exists (Filename.concat d "list.ml"))
     candidates
 
+let libraries_dir () =
+  let candidates =
+    (match Sys.getenv_opt "OCAML_SA_LIBRARIES" with
+     | Some d -> [ d ]
+     | None -> [])
+    @ [ "libraries";
+        Filename.concat
+          (Filename.dirname Sys.executable_name)
+          "../../../libraries";
+        Filename.concat (Filename.dirname Sys.executable_name) "libraries" ]
+  in
+  List.find_opt
+    (fun d ->
+      Sys.file_exists (Filename.concat d "notty/notty.ml"))
+    candidates
+
+(* Where compile.sh put the .cmi files it built from the vendored
+   .mli files. The driver only adds the directory when it exists, so
+   a program that never mentions a library compiles exactly as it
+   did before, and a user unit with the same name still wins because
+   the project's own include directories come first. *)
+let library_cmi_dir () =
+  let candidates =
+    (match Sys.getenv_opt "OCAML_SA_LIBRARY_CMI" with
+     | Some d -> [ d ]
+     | None -> [])
+    @ [ "_build/ocaml-sa-libraries";
+        Filename.concat
+          (Filename.dirname Sys.executable_name)
+          "../../ocaml-sa-libraries" ]
+  in
+  List.find_opt
+    (fun d -> Sys.file_exists (Filename.concat d "notty.cmi"))
+    candidates
+
 let () =
   let inputs = ref [] and output = ref None and includes = ref [] in
   (* Dead-code elimination is on by default, and the default is the
@@ -16066,7 +16372,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.7 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.8 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -16103,6 +16409,15 @@ let () =
       exit 0
     end;
     let project = List.length inputs > 1 || !includes <> [] in
+    (* The library .cmi directory joins the load path after the
+       project's own directories, and it does not make a lone file
+       into a project: a single file that mentions Notty keeps its
+       fixed unit name, exactly as one that mentions Unix does. *)
+    let library_cmi = library_cmi_dir () in
+    let user_includes =
+      !includes
+      @ (match library_cmi with Some d -> [ d ] | None -> [])
+    in
     let typecheck_units () =
       List.map
         (fun input ->
@@ -16112,7 +16427,7 @@ let () =
              a legal module name. Project files are real modules. *)
           let unit = if project then capitalize base else "Ocaml_sa_input" in
           let display = if project then unit else capitalize base in
-          (display, typecheck ~includes:!includes ~unit input))
+          (display, typecheck ~includes:user_includes ~unit input))
         inputs
     in
     let units = typecheck_units () in
@@ -16131,24 +16446,60 @@ let () =
     let stdlib_units =
       match needed with
       | [] -> []
-      | _ -> (
-          match vendored_dir () with
-          | None ->
-              Printf.eprintf
-                "ocaml-sa: program uses vendored standard library units \
-                 (%s) but the stdlib directory was not found; set \
-                 OCAML_SA_STDLIB\n"
-                (String.concat ", " needed);
-              exit 1
-          | Some dir ->
-              List.map
-                (fun m ->
-                  let file =
-                    Filename.concat dir
-                      (String.uncapitalize_ascii m ^ ".ml")
-                  in
-                  (m, typecheck ~libraries:false ~includes:[] ~unit:m file))
-                needed)
+      | _ ->
+          let stdlib = vendored_dir () in
+          let libraries = libraries_dir () in
+          List.map
+            (fun m ->
+              match List.assoc_opt m library_units with
+              | Some sub -> (
+                  (* A library unit is checked against the .cmi its
+                     own .mli produced, with its siblings and Unix on
+                     the path. Without those .cmi files there is no
+                     honest way to type-check it, so the driver says
+                     what is missing and who builds it rather than
+                     letting the type checker report an unbound
+                     module somewhere inside notty. *)
+                  match (libraries, library_cmi) with
+                  | Some dir, Some cmi ->
+                      let file =
+                        Filename.concat
+                          (Filename.concat dir sub)
+                          (String.uncapitalize_ascii m ^ ".ml")
+                      in
+                      (m, typecheck ~includes:[ cmi ] ~unit:m file)
+                  | None, _ ->
+                      Printf.eprintf
+                        "ocaml-sa: program uses the vendored library \
+                         unit %s but the libraries directory was not \
+                         found; set OCAML_SA_LIBRARIES\n"
+                        m;
+                      exit 1
+                  | _, None ->
+                      Printf.eprintf
+                        "ocaml-sa: program uses the vendored library \
+                         unit %s but the library .cmi files have not \
+                         been built; compile through compile.sh, \
+                         which builds them from libraries/, or set \
+                         OCAML_SA_LIBRARY_CMI\n"
+                        m;
+                      exit 1)
+              | None -> (
+                  match stdlib with
+                  | None ->
+                      Printf.eprintf
+                        "ocaml-sa: program uses vendored standard \
+                         library units (%s) but the stdlib directory \
+                         was not found; set OCAML_SA_STDLIB\n"
+                        (String.concat ", " needed);
+                      exit 1
+                  | Some dir ->
+                      let file =
+                        Filename.concat dir
+                          (String.uncapitalize_ascii m ^ ".ml")
+                      in
+                      (m, typecheck ~libraries:false ~includes:[] ~unit:m file)))
+            needed
     in
     (* Type-checking a vendored unit after the user units disturbs
        identifier stamps the user Typedtrees already hold (a functor

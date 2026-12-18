@@ -1667,6 +1667,10 @@ L_ENTRY:
 // 1024 argument words. The headroom lets the trampoline prepend
 // earlier arguments in place, and it starts after the exception
 // state so prepending can never overwrite a pending exception.
+// The identifier counter at +40 starts at 6, past every fixed
+// nonnegative builtin number (Exit 0, Sys.Break 1,
+// CamlinternalLazy.Undefined 2, Fun.Finally_raised 5), so
+// Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
     p = call @ocaml_alloc(2479, 0)
@@ -1688,7 +1692,7 @@ L_SET:
     store p+0, 0 as i64
     store p+16, 0 as i64
     store p+24, 0 as i64
-    store p+40, 2 as i64
+    store p+40, 6 as i64
     e = call @ocaml_alloc(0, 0)
     store p+176, e as i64
     return p
@@ -5209,7 +5213,7 @@ L_ENTRY:
     store v_bounce_1+160, t45 as i64
     t46 = call @ocaml_str_of_const(&OCAML_STR_15, 26)
     store v_shadow+240, t46 as i64
-    t47 = 7
+    t47 = 5
     t48 = call @ocaml_alloc(2, 248)
     store v_shadow+248, t48 as i64
     store t48+0, t46 as i64

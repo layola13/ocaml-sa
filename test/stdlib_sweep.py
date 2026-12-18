@@ -22,7 +22,8 @@ MODULES = ["List", "Seq", "Option", "Result", "Queue", "Stack",
            "Bool", "Int", "Char", "String", "Bytes", "Array", "Buffer",
            "Hashtbl", "Random", "Digest", "Sys", "Filename",
            "In_channel", "Out_channel", "Printf", "Format", "Arg",
-           "Marshal", "Weak", "Obj", "Gc", "Scanf"]
+           "Marshal", "Weak", "Obj", "Gc", "Scanf", "Atomic",
+           "Printexc", "Fun"]
 # Surfaces the top-level scan cannot see because they live inside a
 # signature in the .mli: Map and Set keep everything in module type
 # S, Hashtbl's two functors return S and SeededS beside its
@@ -49,6 +50,7 @@ SIGNATURES = [
     # cuts this sig out of the top-level scan; without that the
     # enumeration invents Scanf.stdin and friends.
     ("Scanf", r"module Scanning\s*:\s*sig\b", "Scanf.Scanning"),
+    ("Printexc", r"module Slot : sig\b", "Printexc.Slot"),
 ]
 
 # name -> OCaml expression evaluating to a string. Helpers si/sb/sl/ss
@@ -2743,6 +2745,55 @@ CASES.update({
       ^ "|" ^ scaught (fun () -> Scanf.bscanf Scanf.Scanning.stdib "%d" si)''',
 })
 
+# Atomic, Printexc and Fun. The backtrace cases only sample the
+# answers stock gives a program that never turned recording on,
+# because those are the answers ocaml-sa gives always: no call stack
+# is recorded at a raise here, and record_backtrace true does not
+# change that. record_backtrace's own case therefore passes false,
+# and the deviation itself is pinned in test/printexc_notty, where a
+# case that is supposed to differ belongs. The printer registered
+# here matches Stack.Empty only, so later cases keep their stock
+# spellings, and the uncaught handler is restored before the case
+# returns.
+CASES.update({
+    "Atomic.make": 'si (Atomic.get (Atomic.make 7))',
+    "Atomic.get": 'let a = Atomic.make "x" in Atomic.get a',
+    "Atomic.set": 'let a = Atomic.make 1 in Atomic.set a 9; si (Atomic.get a)',
+    "Atomic.exchange": 'let a = Atomic.make 1 in si (Atomic.exchange a 9) ^ si (Atomic.get a)',
+    "Atomic.compare_and_set": 'let a = Atomic.make 1 in sbools [Atomic.compare_and_set a 1 5; Atomic.compare_and_set a 1 6] ^ si (Atomic.get a)',
+    "Atomic.fetch_and_add": 'let a = Atomic.make 10 in si (Atomic.fetch_and_add a 3) ^ si (Atomic.get a)',
+    "Atomic.incr": 'let a = Atomic.make 1 in Atomic.incr a; si (Atomic.get a)',
+    "Atomic.decr": 'let a = Atomic.make 1 in Atomic.decr a; si (Atomic.get a)',
+    "Printexc.to_string": 'Printexc.to_string (Failure "a\\nb") ^ Printexc.to_string Queue.Empty ^ Printexc.to_string (Match_failure ("f.ml", 3, 5))',
+    "Printexc.to_string_default": 'Printexc.to_string_default (Fun.Finally_raised (Failure "f"))',
+    "Printexc.print": 'si (Printexc.print (fun x -> x + 1) 1)',
+    "Printexc.catch": 'si (Printexc.catch (fun x -> x + 1) 1)',
+    "Printexc.print_backtrace": 'Printexc.print_backtrace stdout; "empty"',
+    "Printexc.get_backtrace": '"[" ^ Printexc.get_backtrace () ^ "]"',
+    "Printexc.record_backtrace": 'Printexc.record_backtrace false; sb (Printexc.backtrace_status ())',
+    "Printexc.backtrace_status": 'sb (Printexc.backtrace_status ())',
+    "Printexc.register_printer": 'Printexc.register_printer (function Stack.Empty -> Some "stack!" | _ -> None); Printexc.to_string Stack.Empty',
+    "Printexc.use_printers": '(match Printexc.use_printers Stack.Empty with Some s -> s | None -> "none") ^ (match Printexc.use_printers Not_found with Some _ -> "some" | None -> "none")',
+    "Printexc.raw_backtrace_entries": 'si (Array.length (Printexc.raw_backtrace_entries (Printexc.get_raw_backtrace ())))',
+    "Printexc.get_raw_backtrace": 'si (Printexc.raw_backtrace_length (try failwith "x" with _ -> Printexc.get_raw_backtrace ()))',
+    "Printexc.print_raw_backtrace": 'Printexc.print_raw_backtrace stdout (Printexc.get_raw_backtrace ()); "empty"',
+    "Printexc.raw_backtrace_to_string": '"[" ^ Printexc.raw_backtrace_to_string (Printexc.get_raw_backtrace ()) ^ "]"',
+    "Printexc.raise_with_backtrace": '(try Printexc.raise_with_backtrace (Failure "rw") (Printexc.get_raw_backtrace ()) with e -> Printexc.to_string e)',
+    "Printexc.default_uncaught_exception_handler": 'Printexc.default_uncaught_exception_handler Not_found (Printexc.get_raw_backtrace ()); "done"',
+    "Printexc.set_uncaught_exception_handler": 'Printexc.set_uncaught_exception_handler (fun _ _ -> ()); Printexc.set_uncaught_exception_handler Printexc.default_uncaught_exception_handler; "restored"',
+    "Printexc.backtrace_slots": '(match Printexc.backtrace_slots (Printexc.get_raw_backtrace ()) with None -> "None" | Some a -> si (Array.length a))',
+    "Printexc.raw_backtrace_length": 'si (Printexc.raw_backtrace_length (Printexc.get_raw_backtrace ()))',
+    "Printexc.get_raw_backtrace_slot": 'ignore (Printexc.get_raw_backtrace_slot (Printexc.get_raw_backtrace ()) 0); "no exception"',
+    "Printexc.exn_slot_id": 'sl [Printexc.exn_slot_id Not_found; Printexc.exn_slot_id (Failure "f"); Printexc.exn_slot_id End_of_file; Printexc.exn_slot_id (Match_failure ("f",1,2))]',
+    "Printexc.exn_slot_name": 'Printexc.exn_slot_name Queue.Empty ^ " " ^ Printexc.exn_slot_name (Arg.Bad "x") ^ " " ^ Printexc.exn_slot_name Lazy.Undefined',
+    "Fun.id": 'si (Fun.id 3)',
+    "Fun.const": 'si (Fun.const 4 "x")',
+    "Fun.flip": 'si (Fun.flip ( - ) 1 10)',
+    "Fun.negate": 'sb (Fun.negate (fun x -> x > 0) 5)',
+    "Fun.protect": 'let r = ref [] in let v = Fun.protect ~finally:(fun () -> r := "fin" :: !r) (fun () -> 41) in si v ^ String.concat "," !r ^ (try Fun.protect ~finally:(fun () -> failwith "f") (fun () -> failwith "w") with e -> Printexc.to_string e)',
+})
+
+
 # Why each uncovered name has no case. The enumeration still counts
 # them, the report prints them with these reasons, and the exit
 # code judges only the lines that ran, so honest coverage does not
@@ -2769,6 +2820,15 @@ UNCOVERED = {
     "Gc.huge_fallback_count": "there is no huge-allocation fallback path to count",
     "Gc.eventlog_pause": "no eventlog; OCAML_SA_GC_VERBOSE is the tracing surface",
     "Gc.eventlog_resume": "no eventlog, as eventlog_pause",
+    "Printexc.get_callstack": "no call stack is recorded, so this answers empty where stock answers real frames even with recording off; pinned in test/printexc_notty",
+    "Printexc.backtrace_slots_of_raw_entry": "no raw entry exists to convert, as get_callstack",
+    "Printexc.convert_raw_backtrace_slot": "backtrace slots do not exist here, and the row says so rather than inventing one",
+    "Printexc.get_raw_backtrace_next_slot": "backtrace slots do not exist here, as convert_raw_backtrace_slot",
+    "Printexc.Slot.is_raise": "no slot exists to ask, as get_callstack",
+    "Printexc.Slot.is_inline": "no slot exists to ask, as get_callstack",
+    "Printexc.Slot.location": "no slot exists to ask, as get_callstack",
+    "Printexc.Slot.name": "no slot exists to ask, as get_callstack",
+    "Printexc.Slot.format": "no slot exists to ask, as get_callstack",
 }
 
 HEADER = """

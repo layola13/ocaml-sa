@@ -1434,3 +1434,10 @@ docs/SEPLINK.md 是全文。合并时修了规模节留下的接缝（segment
 需求发了 bear。门禁 199 passed、0 failed（15m34；第一跑被 VM
 替换吃掉，工具链从本地 .deb 缓存装回后重跑，日志从此放
 workspace 不放 /tmp）。
+
+## Printexc、Fun、notty（0.1.8，2026-12-18）
+
+docs/NOTTY-PRINTEXC-RESULT.md 是全文。合并时修了 Unix 异常前缀
+（顶层，不带 Stdlib.）并照原版给 Unix 注册 Unix_error 打印器，
+u32 锁住。门禁 208 passed、1 failed（u32 修复前读数，修复后单独
+重跑逐字相同），sweep 1342/1342。

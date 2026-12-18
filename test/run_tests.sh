@@ -36,9 +36,9 @@ declare -A WANT=(
   [n5_map]="Stdlib.Sys.catch_break (the backend has no signal handler"
   [n6_type_error]="has type bool but an expression was expected of type"
   [n7_unbound]="Unbound value nosuch_name"
-  [n8_string_closure]="Stdlib.Printexc.to_string (not vendored"
+  [n8_string_closure]="Stdlib.Lexing.from_string (not vendored"
   [n15_array_map]="Stdlib.Callback.register (not vendored"
-  [n16_array_unsafe]="Stdlib.Printexc.record_backtrace (not vendored"
+  [n16_array_unsafe]="Stdlib.Callback.register_exception (not vendored"
   [n11_unsafe]="Stdlib.Gc.get (one non-moving heap has no minor heap"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
@@ -73,7 +73,8 @@ done
 for src in "$HERE"/test/uncaught/*.ml; do
   n="$(basename "$src" .ml)"
   cp "$src" "$WORK/$n.ml"
-  ocamlc -w -8 -o "$WORK/$n.refbin" "$WORK/$n.ml" > "$WORK/$n.refbuild.log" 2>&1
+  if grep -q "Unix" "$src"; then REFCMAS=(unix.cma); else REFCMAS=(); fi
+  ocamlc -w -8 -o "$WORK/$n.refbin" "${REFCMAS[@]}" "$WORK/$n.ml" > "$WORK/$n.refbuild.log" 2>&1
   timeout 10 "$WORK/$n.refbin" > "$WORK/$n.ref" 2> "$WORK/$n.ref.err"; ref_code=$?
   if ! "$HERE/compile.sh" "$WORK/$n.ml" -o "$WORK/$n" > "$WORK/$n.build.log" 2>&1; then
     echo "FAIL $n (build)"; sed 's/^/  /' "$WORK/$n.build.log"; fail=$((fail+1)); failed="$failed $n"; continue
@@ -304,6 +305,17 @@ if python3 "$HERE/test/seplink.py" > "$WORK/seplink.log" 2>&1; then
 else
   echo "FAIL seplink"; sed 's/^/  /' "$WORK/seplink.log"
   fail=$((fail+1)); failed="$failed seplink"
+fi
+# notty and the Printexc deviations: the pure core and the Unix
+# surface against stock building the same vendored sources, winsize
+# and raw input on a real pty, and the two honest gaps (no recorded
+# backtrace, Term.create refusing without a signal exit) pinned as
+# ours so landing either one turns this red on purpose.
+if python3 "$HERE/test/printexc_notty/run.py" > "$WORK/printexc_notty.log" 2>&1; then
+  echo "ok   printexc-notty: $(tail -n 1 "$WORK/printexc_notty.log")"; pass=$((pass+1))
+else
+  echo "FAIL printexc-notty"; sed 's/^/  /' "$WORK/printexc_notty.log"
+  fail=$((fail+1)); failed="$failed printexc-notty"
 fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend

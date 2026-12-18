@@ -33,6 +33,46 @@ while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
   if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
   shift
 done
+
+# Vendored libraries (notty and uutf today, under libraries/) have no
+# stock .cmi to type-check against, so this script builds theirs
+# from the vendored .mli files with stock ocamlc, exactly as it
+# builds a project's. The grep only decides whether to bother: a
+# false positive from a string or a comment costs a few .cmi files,
+# while the compiler itself decides what a program actually uses by
+# scanning Typedtree paths. Units go in dependency order, and a
+# stamp file keeps a warm cache from rebuilding them on every run;
+# touching any vendored .mli rebuilds the set.
+LIB_CMI="$HERE/_build/ocaml-sa-libraries"
+LIB_INC=()
+prepare_libraries() {
+  if grep -qwE 'Notty|Notty_unix|Uutf' "$@" 2>/dev/null; then
+    mkdir -p "$LIB_CMI"
+    local stamp="$LIB_CMI/.stamp"
+    local need=0
+    [ -f "$stamp" ] || need=1
+    if [ "$need" = 0 ]; then
+      local f
+      for f in "$HERE"/libraries/*/*.mli; do
+        [ "$f" -nt "$stamp" ] && need=1
+      done
+    fi
+    if [ "$need" = 1 ]; then
+      local unix_inc=()
+      if [ -d "$(ocamlc -where)/unix" ]; then unix_inc=(-I +unix); fi
+      local m
+      for m in uutf/uutf notty/notty_uucp_data notty/notty_uucp \
+               notty/notty_grapheme_cluster notty/notty notty/notty_unix; do
+        ocamlc -c "${unix_inc[@]}" -I "$LIB_CMI" \
+          -o "$LIB_CMI/$(basename "$m").cmi" "$HERE/libraries/$m.mli"
+      done
+      touch "$stamp"
+    fi
+    LIB_INC=(-I "$LIB_CMI")
+    export OCAML_SA_LIBRARY_CMI="$LIB_CMI"
+  fi
+}
+
 if [ "${1:-}" = "--project" ]; then
   DIR="$(cd "$2" && pwd)"; shift 2
   OUT="$DIR/main"
@@ -50,13 +90,14 @@ if [ "${1:-}" = "--project" ]; then
   # own driver finds the directory itself either way.
   UNIX_INC=()
   if [ -d "$(ocamlc -where)/unix" ]; then UNIX_INC=(-I +unix); fi
-  SORTED=$(ocamldep "${UNIX_INC[@]}" -sort "${FILES[@]}")
+  prepare_libraries "${FILES[@]}"
+  SORTED=$(ocamldep "${UNIX_INC[@]}" "${LIB_INC[@]}" -sort "${FILES[@]}")
   MLS=()
   for f in $SORTED; do
     base="$(basename "${f%.*}")"
     case "$f" in
-      *.mli) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" -o "$BUILD/$base.cmi" "$f" ;;
-      *.ml) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
+      *.mli) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" "${LIB_INC[@]}" -o "$BUILD/$base.cmi" "$f" ;;
+      *.ml) ocamlc -c "${UNIX_INC[@]}" -I "$BUILD" "${LIB_INC[@]}" -o "$BUILD/$base.cmo" "$f"; MLS+=("$DIR/${f#./}") ;;
     esac
   done
   "$HERE/_build/default/bin/main.exe" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
@@ -64,6 +105,7 @@ else
   IN="$1"; shift || true
   OUT="${IN%.ml}"
   if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
+  prepare_libraries "$IN"
   "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
 fi
 if [ -n "$SEPARATE" ]; then

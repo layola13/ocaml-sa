@@ -84,6 +84,7 @@
 @extern sa_term_raw_enter(handle: u64, &out_session: ptr) -> i64
 @extern sa_time_sleep_ns(ns: u64) -> i64
 @extern sa_term_raw_leave(session: u64) -> i64
+@extern sa_term_winsize(handle: u64, &out_size: ptr) -> i64
 @extern sa_std_net_tcp_accept_addr(listener: u64, &out_stream: ptr, &out_addr: ptr) -> i64
 @extern sa_math_sqrt(x: f64) -> f64
 @extern sa_math_exp(x: f64) -> f64
@@ -2734,6 +2735,40 @@ L_ENTRY:
     !out
     return a
 
+// notty's one C stub, caml_notty_winsize, in its exact shape: the
+// kernel's struct winsize packed as (col << 16) + ((row & 0x7fff)
+// << 1), and 0 when the ioctl fails, which notty_unix.ml reads as
+// None. The backend already had sa_term_winsize when the Unix
+// section asked bear for a generic ioctl with TIOCGWINSZ riding
+// along, so this half of that request is simply answered; termios
+// is the half that remains. Probed on a pty set to 123x41 (status 0,
+// row 41, col 123 on all three standard descriptors) and on pipes
+// (status 8) and a bad descriptor (status 2), so any nonzero status
+// is the failure the C stub collapses to 0. A pty nobody sized
+// answers 0x0 successfully, packs to 0, and notty calls that None
+// too, exactly as stock does.
+@ocaml_notty_winsize(fd: i64) -> i64:
+L_ENTRY:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    v = add fd, 1000000
+    st = call @sa_term_winsize(v, &out)
+    bad = ne st, 0
+    br bad -> L_ERR, L_OK
+L_ERR:
+    !out
+    return 0
+L_OK:
+    row = load out+0 as u16
+    p = add out, 2
+    col = load p+0 as u16
+    !out
+    a = shl col, 16
+    m = and row, 32767
+    b = shl m, 1
+    r = add a, b
+    return r
+
 @ocaml_u_env_set(name: i64, val: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(name)
@@ -3542,6 +3577,10 @@ L_ENTRY:
 // 1024 argument words. The headroom lets the trampoline prepend
 // earlier arguments in place, and it starts after the exception
 // state so prepending can never overwrite a pending exception.
+// The identifier counter at +40 starts at 6, past every fixed
+// nonnegative builtin number (Exit 0, Sys.Break 1,
+// CamlinternalLazy.Undefined 2, Fun.Finally_raised 5), so
+// Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
     p = call @ocaml_alloc(2479, 0)
@@ -3563,7 +3602,7 @@ L_SET:
     store p+0, 0 as i64
     store p+16, 0 as i64
     store p+24, 0 as i64
-    store p+40, 2 as i64
+    store p+40, 6 as i64
     e = call @ocaml_alloc(0, 0)
     store p+176, e as i64
     return p
@@ -63396,7 +63435,7 @@ L_ENTRY:
     store v_bounce_1+160, t45 as i64
     t46 = call @ocaml_str_of_const(&OCAML_STR_15, 26)
     store v_shadow+240, t46 as i64
-    t47 = 7
+    t47 = 5
     t48 = call @ocaml_alloc(2, 248)
     store v_shadow+248, t48 as i64
     store t48+0, t46 as i64
