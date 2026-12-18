@@ -2170,8 +2170,8 @@ L_ENTRY:
 @const OCAML_STR_53 = utf8:"Disk quota exceeded"
 @const OCAML_STR_54 = utf8:"Unknown error "
 @const OCAML_STR_55 = utf8:"ocaml_sa_runtime.ml"
-@const OCAML_STR_85 = utf8:"Array.make"
-@const OCAML_STR_117 = utf8:"Array.init"
+@const OCAML_STR_84 = utf8:"Array.make"
+@const OCAML_STR_116 = utf8:"Array.init"
 
 @ocaml_fn_bytes_create_1(v_clos_509: i64, v_args_510: i64, v_bounce_511: i64) -> i64:
 L_ENTRY:
@@ -3408,7 +3408,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_2093+64 as i64
     store v_shadow+32, t5 as i64
@@ -3509,7 +3509,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_3318+64 as i64
     store v_shadow+32, t5 as i64
@@ -3557,7 +3557,7 @@ L_TELSE_2:
     t11 = ashr t10, 1
     br t11 -> L_TTHEN_3, L_TELSE_4
 L_TTHEN_3:
-    t12 = call @ocaml_str_of_const(&OCAML_STR_117, 10)
+    t12 = call @ocaml_str_of_const(&OCAML_STR_116, 10)
     store v_shadow+40, t12 as i64
     t13 = load v_bounce_3387+64 as i64
     store v_shadow+48, t13 as i64

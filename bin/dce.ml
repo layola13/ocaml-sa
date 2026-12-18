@@ -281,8 +281,14 @@ type iclass =
    stays this short on purpose. ocaml_compare, ocaml_hash and the
    length helpers look pure and mostly are, but each addition is an
    audit someone has to redo when the runtime changes, and none of
-   them is what makes a program large. *)
-let pure_calls = [ "ocaml_alloc"; "ocaml_code_of"; "ocaml_str_of_const" ]
+   them is what makes a program large. ocaml_array_maybe_float
+   earned its place the other way: it reads a fresh literal's first
+   field and either answers the same block or copies it unboxed, it
+   is generated nowhere else, and while it counted as a root every
+   dead data table in a program survived whole behind it. *)
+let pure_calls =
+  [ "ocaml_alloc"; "ocaml_code_of"; "ocaml_str_of_const";
+    "ocaml_array_maybe_float" ]
 
 let pure_ops =
   [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or";
@@ -506,46 +512,92 @@ let eliminate_fragments fragments =
       in
       f.f_bounce <- b)
     funcs;
-  (* Carry edges come from main's own calls: a chunk whose carry
-     argument is the register an earlier chunk answered with is that
-     chunk's successor. Nothing about names or unit boundaries is
-     assumed, so a unit that splits differently still links up. *)
+  (* Carry edges come from the initialization calls themselves: a
+     chunk whose carry argument is the register an earlier chunk
+     answered with is that chunk's successor. Nothing about names or
+     unit boundaries is assumed, so a unit that splits differently
+     still links up. A large program's calls sit in segment
+     functions rather than main, and a segment is transparent here:
+     the carry a segment answers with is whatever its last call
+     answered with, and the carry it was handed is whatever its own
+     call site passed, so following a register through those two
+     seams reaches the chunk that actually produced the block. A
+     register that is neither a call result nor a segment's carry
+     is a unit's fresh immediate, which has no producer. *)
   let edge_in = Hashtbl.create 16 and edge_out = Hashtbl.create 16 in
   let init_calls = ref [] in
-  (match Hashtbl.find_opt funcs "main" with
-   | None -> ()
-   | Some main ->
-       List.iteri
-         (fun k l ->
-           match definition l with
-           | Some (res, rhs) -> (
-               match call_target rhs with
-               | Some callee when starts_with callee "ocaml_init_" -> (
-                   (* call @ocaml_init_X(bounce, carry) *)
-                   match (String.index_opt rhs '(', String.index_opt rhs ')') with
-                   | Some i, Some j ->
-                       let args =
-                         String.sub rhs (i + 1) (j - i - 1)
-                         |> String.split_on_char ',' |> List.map trim
-                       in
-                       (match args with
-                        | [ _; carry ] ->
-                            init_calls := (k, res, callee, carry) :: !init_calls
-                        | _ -> ())
-                   | _ -> ())
-               | _ -> ())
-           | None -> ())
-         main.f_item.body;
-       let by_result = Hashtbl.create 16 in
-       List.iter (fun (_, res, callee, _) -> Hashtbl.replace by_result res callee) !init_calls;
-       List.iter
-         (fun (_, _, callee, carry) ->
-           match Hashtbl.find_opt by_result carry with
-           | Some src ->
-               Hashtbl.replace edge_in callee src;
-               Hashtbl.replace edge_out src callee
-           | None -> ())
-         !init_calls);
+  let is_segment name = starts_with name "ocaml_init_segment_" in
+  Hashtbl.iter
+    (fun caller f ->
+      if caller = "main" || is_segment caller then
+        List.iteri
+          (fun k l ->
+            match definition l with
+            | Some (res, rhs) -> (
+                match call_target rhs with
+                | Some callee when starts_with callee "ocaml_init_" -> (
+                    (* call @ocaml_init_X(bounce, carry) *)
+                    match (String.index_opt rhs '(', String.index_opt rhs ')') with
+                    | Some i, Some j ->
+                        let args =
+                          String.sub rhs (i + 1) (j - i - 1)
+                          |> String.split_on_char ',' |> List.map trim
+                        in
+                        (match args with
+                         | [ _; carry ] ->
+                             init_calls :=
+                               (caller, k, res, callee, carry) :: !init_calls
+                         | _ -> ())
+                    | _ -> ())
+                | _ -> ())
+            | None -> ())
+          f.f_item.body)
+    funcs;
+  let by_result = Hashtbl.create 16 and site_of = Hashtbl.create 16 in
+  List.iter
+    (fun (caller, _, res, callee, carry) ->
+      Hashtbl.replace by_result (caller, res) callee;
+      Hashtbl.replace site_of callee (caller, carry))
+    !init_calls;
+  let return_reg name =
+    match Hashtbl.find_opt funcs name with
+    | None -> None
+    | Some f ->
+        List.find_map
+          (fun l ->
+            let s = trim l in
+            if starts_with s "return " then
+              Some (trim (String.sub s 7 (String.length s - 7)))
+            else None)
+          (List.rev f.f_item.body)
+  in
+  let carry_param name =
+    match Hashtbl.find_opt funcs name with
+    | Some f -> ( match f.f_params with [ _; c ] -> Some c | _ -> None)
+    | None -> None
+  in
+  let rec carry_source fuel caller reg =
+    if fuel <= 0 then None
+    else
+      match Hashtbl.find_opt by_result (caller, reg) with
+      | Some callee when is_segment callee ->
+          Option.bind (return_reg callee) (carry_source (fuel - 1) callee)
+      | Some callee -> Some callee
+      | None ->
+          if is_segment caller && carry_param caller = Some reg then
+            Option.bind (Hashtbl.find_opt site_of caller) (fun (c, carry) ->
+                carry_source (fuel - 1) c carry)
+          else None
+  in
+  List.iter
+    (fun (caller, _, _, callee, carry) ->
+      if not (is_segment callee) then
+        match carry_source 10000 caller carry with
+        | Some src when src <> callee ->
+            Hashtbl.replace edge_in callee src;
+            Hashtbl.replace edge_out src callee
+        | _ -> ())
+    !init_calls;
   let live_funcs = Hashtbl.create 1024 in
   let live_consts = Hashtbl.create 1024 in
   let live_externs = Hashtbl.create 64 in
@@ -849,9 +901,17 @@ let eliminate_fragments fragments =
      does not allow. A call inside the helper is pure only by the
      same rule that applies everywhere, so a tree of data helpers
      settles from the leaves, and one real call anywhere in it keeps
-     the whole tree. *)
+     the whole tree. An array_fill helper is the same question with
+     one more allowed store: the block it was handed, which the
+     generator only ever passes fresh and threads back through the
+     call's result, so a fill nobody reads the result of built a
+     table nobody can reach. *)
   and pure_part name =
-    if not (starts_with name "ocaml_fn_part_") then false
+    if
+      not
+        (starts_with name "ocaml_fn_part_"
+        || starts_with name "ocaml_fn_array_fill_")
+    then false
     else
       match Hashtbl.find_opt pure_memo name with
       | Some b -> b
@@ -885,6 +945,31 @@ let eliminate_fragments fragments =
                       | None -> true)
                     (tokens l)
                 in
+                (* The block an array_fill helper may store into: its
+                   first capture, and whatever a nested fill answered
+                   with, since the generator threads the block
+                   through those results. An apply that is not pure
+                   fails the root check below on its own, so naming
+                   its result here cannot launder an effect. *)
+                let array_regs =
+                  if not (starts_with name "ocaml_fn_array_fill_") then []
+                  else
+                    let clos =
+                      match f.f_params with [ c; _; _ ] -> Some c | _ -> None
+                    in
+                    Array.fold_left
+                      (fun acc l ->
+                        match definition l with
+                        | Some (r, rhs) -> (
+                            match (load_shape rhs, clos) with
+                            | Some (b, 24), Some c when b = c -> r :: acc
+                            | _ ->
+                                if call_target rhs = Some "ocaml_apply"
+                                then r :: acc
+                                else acc)
+                        | None -> acc)
+                      [] body
+                in
                 let ok = ref true in
                 Array.iteri
                   (fun k ins ->
@@ -899,7 +984,8 @@ let eliminate_fragments fragments =
                               && forward k s)
                           || (match store_shape s with
                               | Some ("v_argbuf", _) -> true
-                              | _ -> false)
+                              | Some (base, _) -> List.mem base array_regs
+                              | None -> false)
                           || (match definition s with
                               | Some ("v_shadow", rhs) ->
                                   call_target rhs
@@ -1083,7 +1169,7 @@ let eliminate_fragments fragments =
   let removed_init = ref [] in
   let main_rewrites = Hashtbl.create 16 in
   List.iter
-    (fun (k, res, callee, _) ->
+    (fun (caller, k, res, callee, _) ->
       match Hashtbl.find_opt funcs callee with
       | Some f when Hashtbl.mem live_funcs callee && f.f_instrs <> None ->
           let body = Array.of_list f.f_item.body in
@@ -1111,11 +1197,11 @@ let eliminate_fragments fragments =
           if
             List.length returns = 1 && List.for_all harmless kept_lines
             && Option.value (Hashtbl.find_opt init_refs callee) ~default:[]
-               = [ ("main", k) ]
+               = [ (caller, k) ]
           then begin
             removed_init := callee :: !removed_init;
             Hashtbl.remove live_funcs callee;
-            Hashtbl.replace main_rewrites k res
+            Hashtbl.replace main_rewrites (caller, k) res
           end
       | _ -> ())
     !init_calls;
@@ -1158,8 +1244,7 @@ let eliminate_fragments fragments =
                   (fun k l ->
                     if f.f_kept.(k) then
                       match
-                        if it.name = "main" then Hashtbl.find_opt main_rewrites k
-                        else None
+                        Hashtbl.find_opt main_rewrites (it.name, k)
                       with
                       | Some res -> emit_line (Printf.sprintf "    %s = 1" res)
                       | None -> emit_line l)

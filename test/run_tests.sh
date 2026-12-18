@@ -283,6 +283,16 @@ else
   echo "FAIL unix"; sed 's/^/  /' "$WORK/unix.log"
   fail=$((fail+1)); failed="$failed unix"
 fi
+# The scale shapes a large real program has: flat data tables too big
+# for one function, snapshots as thousands of literals under
+# String.concat, aliases to standard library modules, and enough
+# initialization chunks and units that main has to segment its calls.
+if python3 "$HERE/test/scale.py" > "$WORK/scale.log" 2>&1; then
+  echo "ok   $(cat "$WORK/scale.log")"; pass=$((pass+1))
+else
+  echo "FAIL scale"; sed 's/^/  /' "$WORK/scale.log"
+  fail=$((fail+1)); failed="$failed scale"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

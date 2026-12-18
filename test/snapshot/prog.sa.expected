@@ -6539,74 +6539,73 @@ L_DONE:
 @const OCAML_STR_70 = utf8:"Sys.signal: the ocaml-sci backend has no signal handler              exit yet (docs/UNIX-BEAR.md); refusing rather than              recording a handler that would never run"
 @const OCAML_STR_71 = utf8:"compare: functional value"
 @const OCAML_STR_72 = utf8:"Sys.command: command longer than the backend spawn staging area (about 7.9KB, unchecked in ocaml-sci; refusing rather than answering 127 or crashing)"
-@const OCAML_STR_73 = utf8:"the primitive refuses it rather than guessing)"
-@const OCAML_STR_74 = utf8:" (outside the conversion shapes CamlinternalFormat sends; "
-@const OCAML_STR_75 = utf8:" format "
-@const OCAML_STR_76 = utf8:"ocaml-sa: "
-@const OCAML_STR_77 = utf8:"caml_format_int"
-@const OCAML_STR_78 = utf8:"0."
-@const OCAML_STR_79 = utf8:"caml_format_float"
-@const OCAML_STR_80 = utf8:"NAN"
-@const OCAML_STR_81 = utf8:"nan"
-@const OCAML_STR_82 = utf8:"INF"
-@const OCAML_STR_83 = utf8:"inf"
-@const OCAML_STR_84 = utf8:"infinity"
-@const OCAML_STR_85 = utf8:"Array.make"
-@const OCAML_STR_86 = utf8:"output_value: integer cannot be read back on 32-bit platform"
-@const OCAML_STR_87 = utf8:"Marshal.to_buffer: buffer overflow"
-@const OCAML_STR_88 = utf8:"input_value: ill-formed message"
-@const OCAML_STR_89 = utf8:"_i"
-@const OCAML_STR_90 = utf8:"_j"
-@const OCAML_STR_91 = utf8:"_n"
-@const OCAML_STR_92 = utf8:"input_value: unknown custom block identifier"
-@const OCAML_STR_93 = utf8:"Marshal.data_size: bad object"
-@const OCAML_STR_94 = utf8:"input_value: bad object"
-@const OCAML_STR_95 = utf8:"input_value: truncated object"
-@const OCAML_STR_96 = utf8:"minor_collections:"
-@const OCAML_STR_97 = utf8:"major_collections:"
-@const OCAML_STR_98 = utf8:"compactions:"
-@const OCAML_STR_99 = utf8:"forced_major_collections:"
-@const OCAML_STR_100 = utf8:"minor_words:"
-@const OCAML_STR_101 = utf8:"promoted_words:"
-@const OCAML_STR_102 = utf8:"major_words:"
-@const OCAML_STR_103 = utf8:"top_heap_words:"
-@const OCAML_STR_104 = utf8:"heap_words:"
-@const OCAML_STR_105 = utf8:"live_words:"
-@const OCAML_STR_106 = utf8:"free_words:"
-@const OCAML_STR_107 = utf8:"largest_free:"
-@const OCAML_STR_108 = utf8:"fragments:"
-@const OCAML_STR_109 = utf8:"live_blocks:"
-@const OCAML_STR_110 = utf8:"free_blocks:"
-@const OCAML_STR_111 = utf8:"heap_chunks:"
-@const OCAML_STR_112 = utf8:"stdlib/seq.ml"
-@const OCAML_STR_113 = utf8:"Seq.init"
-@const OCAML_STR_114 = utf8:"Seq.take"
-@const OCAML_STR_115 = utf8:"Seq.drop"
-@const OCAML_STR_116 = utf8:"Float.Array.create"
-@const OCAML_STR_117 = utf8:"Array.init"
-@const OCAML_STR_118 = utf8:"Array.sub"
-@const OCAML_STR_119 = utf8:"Array.fill"
-@const OCAML_STR_120 = utf8:"Array.blit"
-@const OCAML_STR_121 = utf8:"Array.iter2: arrays must have the same length"
-@const OCAML_STR_122 = utf8:"Array.map2: arrays must have the same length"
-@const OCAML_STR_123 = utf8:"stdlib/array.ml"
-@const OCAML_STR_124 = utf8:"Array.for_all2"
-@const OCAML_STR_125 = utf8:"Array.exists2"
-@const OCAML_STR_126 = utf8:"Array.combine"
-@const OCAML_STR_127 = utf8:"int_of_string"
-@const OCAML_STR_128 = utf8:">&-"
-@const OCAML_STR_129 = utf8:" "
-@const OCAML_STR_130 = utf8:"0X"
-@const OCAML_STR_131 = utf8:"0x"
-@const OCAML_STR_132 = utf8:"-"
-@const OCAML_STR_133 = utf8:"+"
-@const OCAML_STR_134 = utf8:"."
-@const OCAML_STR_135 = utf8:"float_of_string"
-@const OCAML_STR_136 = utf8:"output_value: abstract value (Custom)"
-@const OCAML_STR_137 = utf8:"output_value: abstract value (Abstract)"
-@const OCAML_STR_138 = utf8:"output_value: functional value"
-@const OCAML_STR_139 = utf8:"output_value: value too large for the small marshal model (ocaml-sa does not write the big model yet)"
-@const OCAML_STR_140 = utf8:"input_value: unknown code module (a closure marshalled by another program, or by stock OCaml, cannot run here)"
+@const OCAML_STR_73 = utf8:" (outside the conversion shapes CamlinternalFormat sends; the primitive refuses it rather than guessing)"
+@const OCAML_STR_74 = utf8:" format "
+@const OCAML_STR_75 = utf8:"ocaml-sa: "
+@const OCAML_STR_76 = utf8:"caml_format_int"
+@const OCAML_STR_77 = utf8:"0."
+@const OCAML_STR_78 = utf8:"caml_format_float"
+@const OCAML_STR_79 = utf8:"NAN"
+@const OCAML_STR_80 = utf8:"nan"
+@const OCAML_STR_81 = utf8:"INF"
+@const OCAML_STR_82 = utf8:"inf"
+@const OCAML_STR_83 = utf8:"infinity"
+@const OCAML_STR_84 = utf8:"Array.make"
+@const OCAML_STR_85 = utf8:"output_value: integer cannot be read back on 32-bit platform"
+@const OCAML_STR_86 = utf8:"Marshal.to_buffer: buffer overflow"
+@const OCAML_STR_87 = utf8:"input_value: ill-formed message"
+@const OCAML_STR_88 = utf8:"_i"
+@const OCAML_STR_89 = utf8:"_j"
+@const OCAML_STR_90 = utf8:"_n"
+@const OCAML_STR_91 = utf8:"input_value: unknown custom block identifier"
+@const OCAML_STR_92 = utf8:"Marshal.data_size: bad object"
+@const OCAML_STR_93 = utf8:"input_value: bad object"
+@const OCAML_STR_94 = utf8:"input_value: truncated object"
+@const OCAML_STR_95 = utf8:"minor_collections:"
+@const OCAML_STR_96 = utf8:"major_collections:"
+@const OCAML_STR_97 = utf8:"compactions:"
+@const OCAML_STR_98 = utf8:"forced_major_collections:"
+@const OCAML_STR_99 = utf8:"minor_words:"
+@const OCAML_STR_100 = utf8:"promoted_words:"
+@const OCAML_STR_101 = utf8:"major_words:"
+@const OCAML_STR_102 = utf8:"top_heap_words:"
+@const OCAML_STR_103 = utf8:"heap_words:"
+@const OCAML_STR_104 = utf8:"live_words:"
+@const OCAML_STR_105 = utf8:"free_words:"
+@const OCAML_STR_106 = utf8:"largest_free:"
+@const OCAML_STR_107 = utf8:"fragments:"
+@const OCAML_STR_108 = utf8:"live_blocks:"
+@const OCAML_STR_109 = utf8:"free_blocks:"
+@const OCAML_STR_110 = utf8:"heap_chunks:"
+@const OCAML_STR_111 = utf8:"stdlib/seq.ml"
+@const OCAML_STR_112 = utf8:"Seq.init"
+@const OCAML_STR_113 = utf8:"Seq.take"
+@const OCAML_STR_114 = utf8:"Seq.drop"
+@const OCAML_STR_115 = utf8:"Float.Array.create"
+@const OCAML_STR_116 = utf8:"Array.init"
+@const OCAML_STR_117 = utf8:"Array.sub"
+@const OCAML_STR_118 = utf8:"Array.fill"
+@const OCAML_STR_119 = utf8:"Array.blit"
+@const OCAML_STR_120 = utf8:"Array.iter2: arrays must have the same length"
+@const OCAML_STR_121 = utf8:"Array.map2: arrays must have the same length"
+@const OCAML_STR_122 = utf8:"stdlib/array.ml"
+@const OCAML_STR_123 = utf8:"Array.for_all2"
+@const OCAML_STR_124 = utf8:"Array.exists2"
+@const OCAML_STR_125 = utf8:"Array.combine"
+@const OCAML_STR_126 = utf8:"int_of_string"
+@const OCAML_STR_127 = utf8:">&-"
+@const OCAML_STR_128 = utf8:" "
+@const OCAML_STR_129 = utf8:"0X"
+@const OCAML_STR_130 = utf8:"0x"
+@const OCAML_STR_131 = utf8:"-"
+@const OCAML_STR_132 = utf8:"+"
+@const OCAML_STR_133 = utf8:"."
+@const OCAML_STR_134 = utf8:"float_of_string"
+@const OCAML_STR_135 = utf8:"output_value: abstract value (Custom)"
+@const OCAML_STR_136 = utf8:"output_value: abstract value (Abstract)"
+@const OCAML_STR_137 = utf8:"output_value: functional value"
+@const OCAML_STR_138 = utf8:"output_value: value too large for the small marshal model (ocaml-sa does not write the big model yet)"
+@const OCAML_STR_139 = utf8:"input_value: unknown code module (a closure marshalled by another program, or by stock OCaml, cannot run here)"
 
 @ocaml_fn_bytes_create_1(v_clos_509: i64, v_args_510: i64, v_bounce_511: i64) -> i64:
 L_ENTRY:
@@ -15177,42 +15176,38 @@ L_END_5:
 
 @ocaml_fn_fmt_bad_146(v_clos_1531: i64, v_args_1532: i64, v_bounce_1533: i64) -> i64:
 L_ENTRY:
-    v_shadow = call @ocaml_gc_shadow_push(13)
+    v_shadow = call @ocaml_gc_shadow_push(11)
     v_what_1534 = load v_args_1532+0 as i64
     store v_shadow+0, v_what_1534 as i64
     v_fmt_1535 = load v_args_1532+8 as i64
     store v_shadow+8, v_fmt_1535 as i64
 L_RECUR:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_73, 46)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_73, 104)
     store v_shadow+16, t1 as i64
-    t2 = call @ocaml_str_of_const(&OCAML_STR_74, 58)
+    t2 = call @ocaml_str_cat(v_fmt_1535, t1)
     store v_shadow+24, t2 as i64
-    t3 = call @ocaml_str_cat(t2, t1)
+    t3 = call @ocaml_str_of_const(&OCAML_STR_74, 8)
     store v_shadow+32, t3 as i64
-    t4 = call @ocaml_str_cat(v_fmt_1535, t3)
+    t4 = call @ocaml_str_cat(t3, t2)
     store v_shadow+40, t4 as i64
-    t5 = call @ocaml_str_of_const(&OCAML_STR_75, 8)
+    t5 = call @ocaml_str_cat(v_what_1534, t4)
     store v_shadow+48, t5 as i64
-    t6 = call @ocaml_str_cat(t5, t4)
+    t6 = call @ocaml_str_of_const(&OCAML_STR_75, 10)
     store v_shadow+56, t6 as i64
-    t7 = call @ocaml_str_cat(v_what_1534, t6)
+    t7 = call @ocaml_str_cat(t6, t5)
     store v_shadow+64, t7 as i64
-    t8 = call @ocaml_str_of_const(&OCAML_STR_76, 10)
+    t8 = load v_bounce_1533+64 as i64
     store v_shadow+72, t8 as i64
-    t9 = call @ocaml_str_cat(t8, t7)
+    t9 = call @ocaml_alloc(2, 0)
     store v_shadow+80, t9 as i64
-    t10 = load v_bounce_1533+64 as i64
-    store v_shadow+88, t10 as i64
-    t11 = call @ocaml_alloc(2, 0)
-    store v_shadow+96, t11 as i64
-    store t11+0, t10 as i64
-    store t11+8, t9 as i64
-    store v_bounce_1533+32, t11 as i64
+    store t9+0, t8 as i64
+    store t9+8, t7 as i64
+    store v_bounce_1533+32, t9 as i64
     store v_bounce_1533+24, 1 as i64
     return 1
 L_DEAD_1:
-    t12 = 1
-    return t12
+    t10 = 1
+    return t10
 L_END_2:
     return 1
 
@@ -15477,7 +15472,7 @@ L_JOIN_5:
     t16 = ashr t8, 1
     br t16 -> L_THEN_8, L_ELSE_9
 L_THEN_8:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_77, 15)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_76, 15)
     store v_shadow+168, t18 as i64
     store v_argbuf+0, t18 as i64
     store v_argbuf+8, v_fmt_1568 as i64
@@ -15757,7 +15752,7 @@ L_JOIN_44:
     t124 = ashr t123, 1
     br t124 -> L_THEN_45, L_ELSE_46
 L_THEN_45:
-    t126 = call @ocaml_str_of_const(&OCAML_STR_77, 15)
+    t126 = call @ocaml_str_of_const(&OCAML_STR_76, 15)
     store v_shadow+504, t126 as i64
     store v_argbuf+0, t126 as i64
     store v_argbuf+8, v_fmt_1568 as i64
@@ -15871,7 +15866,7 @@ L_POK_65:
     store v_shadow+560, t133 as i64
     jmp L_MJOIN_52
 L_NEXT_64:
-    t160 = call @ocaml_str_of_const(&OCAML_STR_77, 15)
+    t160 = call @ocaml_str_of_const(&OCAML_STR_76, 15)
     store v_shadow+600, t160 as i64
     store v_argbuf+0, t160 as i64
     store v_argbuf+8, v_fmt_1568 as i64
@@ -17634,7 +17629,7 @@ L_POK_11:
     t35 = ashr t34, 1
     br t35 -> L_TTHEN_12, L_TELSE_13
 L_TTHEN_12:
-    t36 = call @ocaml_str_of_const(&OCAML_STR_78, 2)
+    t36 = call @ocaml_str_of_const(&OCAML_STR_77, 2)
     store v_shadow+144, t36 as i64
     store v_argbuf+0, v_b_1683 as i64
     store v_argbuf+8, t36 as i64
@@ -18220,7 +18215,7 @@ L_JOIN_5:
     t16 = ashr t8, 1
     br t16 -> L_THEN_8, L_ELSE_9
 L_THEN_8:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_79, 17)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_78, 17)
     store v_shadow+152, t18 as i64
     store v_argbuf+0, t18 as i64
     store v_argbuf+8, v_fmt_1734 as i64
@@ -18366,7 +18361,7 @@ L_JOIN_22:
     t74 = ashr t73, 1
     br t74 -> L_THEN_25, L_ELSE_26
 L_THEN_25:
-    t76 = call @ocaml_str_of_const(&OCAML_STR_79, 17)
+    t76 = call @ocaml_str_of_const(&OCAML_STR_78, 17)
     store v_shadow+328, t76 as i64
     store v_argbuf+0, t76 as i64
     store v_argbuf+8, v_fmt_1734 as i64
@@ -18431,7 +18426,7 @@ L_ORSUCC_35:
     store v_shadow+376, t83 as i64
     jmp L_MJOIN_32
 L_NEXT_33:
-    t90 = call @ocaml_str_of_const(&OCAML_STR_79, 17)
+    t90 = call @ocaml_str_of_const(&OCAML_STR_78, 17)
     store v_shadow+384, t90 as i64
     store v_argbuf+0, t90 as i64
     store v_argbuf+8, v_fmt_1734 as i64
@@ -18687,13 +18682,13 @@ L_THEN_77:
     t192 = ashr v_upper_1748, 1
     br t192 -> L_THEN_80, L_ELSE_81
 L_THEN_80:
-    t194 = call @ocaml_str_of_const(&OCAML_STR_80, 3)
+    t194 = call @ocaml_str_of_const(&OCAML_STR_79, 3)
     store v_shadow+736, t194 as i64
     t193 = add t194, 0
     store v_shadow+744, t193 as i64
     jmp L_JOIN_82
 L_ELSE_81:
-    t195 = call @ocaml_str_of_const(&OCAML_STR_81, 3)
+    t195 = call @ocaml_str_of_const(&OCAML_STR_80, 3)
     store v_shadow+752, t195 as i64
     t193 = add t195, 0
     store v_shadow+744, t193 as i64
@@ -18706,13 +18701,13 @@ L_ELSE_78:
     t196 = ashr v_upper_1748, 1
     br t196 -> L_THEN_83, L_ELSE_84
 L_THEN_83:
-    t198 = call @ocaml_str_of_const(&OCAML_STR_82, 3)
+    t198 = call @ocaml_str_of_const(&OCAML_STR_81, 3)
     store v_shadow+768, t198 as i64
     t197 = add t198, 0
     store v_shadow+776, t197 as i64
     jmp L_JOIN_85
 L_ELSE_84:
-    t199 = call @ocaml_str_of_const(&OCAML_STR_83, 3)
+    t199 = call @ocaml_str_of_const(&OCAML_STR_82, 3)
     store v_shadow+784, t199 as i64
     t197 = add t199, 0
     store v_shadow+776, t197 as i64
@@ -19266,13 +19261,13 @@ L_RAISEOK_20:
     t84 = ashr t83, 1
     br t84 -> L_THEN_22, L_ELSE_23
 L_THEN_22:
-    t86 = call @ocaml_str_of_const(&OCAML_STR_81, 3)
+    t86 = call @ocaml_str_of_const(&OCAML_STR_80, 3)
     store v_shadow+368, t86 as i64
     t85 = add t86, 0
     store v_shadow+376, t85 as i64
     jmp L_JOIN_24
 L_ELSE_23:
-    t87 = call @ocaml_str_of_const(&OCAML_STR_84, 8)
+    t87 = call @ocaml_str_of_const(&OCAML_STR_83, 8)
     store v_shadow+384, t87 as i64
     t85 = add t87, 0
     store v_shadow+376, t85 as i64
@@ -20019,7 +20014,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_1795+64 as i64
     store v_shadow+32, t5 as i64
@@ -23567,7 +23562,7 @@ L_EXN_96:
 L_EXNOK_97:
     v_rest_2010 = add t242, 0
     store v_shadow+784, v_rest_2010 as i64
-    t244 = call @ocaml_str_of_const(&OCAML_STR_83, 3)
+    t244 = call @ocaml_str_of_const(&OCAML_STR_82, 3)
     store v_shadow+792, t244 as i64
     t245 = call @ocaml_compare(v_rest_2010, t244, 0)
     store v_shadow+800, t245 as i64
@@ -23593,7 +23588,7 @@ L_RAISEOK_99:
     t253 = ashr t252, 1
     br t253 -> L_SHORT_102, L_RHS_101
 L_RHS_101:
-    t255 = call @ocaml_str_of_const(&OCAML_STR_84, 8)
+    t255 = call @ocaml_str_of_const(&OCAML_STR_83, 8)
     store v_shadow+832, t255 as i64
     t256 = call @ocaml_compare(v_rest_2010, t255, 0)
     store v_shadow+840, t256 as i64
@@ -23643,7 +23638,7 @@ L_TELSE_110:
     store t270+0, t269 as i64
     return t270
 L_TELSE_108:
-    t271 = call @ocaml_str_of_const(&OCAML_STR_81, 3)
+    t271 = call @ocaml_str_of_const(&OCAML_STR_80, 3)
     store v_shadow+904, t271 as i64
     t272 = call @ocaml_compare(v_rest_2010, t271, 0)
     store v_shadow+912, t272 as i64
@@ -24246,7 +24241,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_2093+64 as i64
     store v_shadow+32, t5 as i64
@@ -24783,7 +24778,7 @@ L_JOIN_3:
     t14 = ashr t3, 1
     br t14 -> L_THEN_7, L_ELSE_8
 L_THEN_7:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_86, 60)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_85, 60)
     store v_shadow+56, t16 as i64
     t17 = load v_bounce_2151+72 as i64
     store v_shadow+64, t17 as i64
@@ -26834,7 +26829,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_THEN_5, L_ELSE_6
 L_THEN_5:
-    t10 = call @ocaml_str_of_const(&OCAML_STR_87, 34)
+    t10 = call @ocaml_str_of_const(&OCAML_STR_86, 34)
     store v_shadow+96, t10 as i64
     t11 = load v_bounce_2269+72 as i64
     store v_shadow+104, t11 as i64
@@ -26912,7 +26907,7 @@ L_ENTRY:
     v_unit_2291 = load v_args_2289+0 as i64
     store v_shadow+0, v_unit_2291 as i64
 L_RECUR:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_88, 31)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_87, 31)
     store v_shadow+8, t1 as i64
     t2 = load v_bounce_2290+72 as i64
     store v_shadow+16, t2 as i64
@@ -27756,7 +27751,7 @@ L_JOIN_25:
     store t54+48, v_i_2367 as i64
     v_make_2372 = add t54, 0
     store v_shadow+304, v_make_2372 as i64
-    t55 = call @ocaml_str_of_const(&OCAML_STR_89, 2)
+    t55 = call @ocaml_str_of_const(&OCAML_STR_88, 2)
     store v_shadow+312, t55 as i64
     t56 = load v_id_2369+0 as i64
     store v_shadow+320, t56 as i64
@@ -27802,7 +27797,7 @@ L_EXNOK_34:
     store v_bounce_2354+0, 1 as i64
     return 1
 L_TELSE_32:
-    t70 = call @ocaml_str_of_const(&OCAML_STR_90, 2)
+    t70 = call @ocaml_str_of_const(&OCAML_STR_89, 2)
     store v_shadow+368, t70 as i64
     t71 = load v_id_2369+0 as i64
     store v_shadow+376, t71 as i64
@@ -27848,7 +27843,7 @@ L_EXNOK_41:
     store v_bounce_2354+0, 1 as i64
     return 1
 L_TELSE_39:
-    t85 = call @ocaml_str_of_const(&OCAML_STR_91, 2)
+    t85 = call @ocaml_str_of_const(&OCAML_STR_90, 2)
     store v_shadow+424, t85 as i64
     t86 = load v_id_2369+0 as i64
     store v_shadow+432, t86 as i64
@@ -27943,7 +27938,7 @@ L_TELSE_54:
     store v_bounce_2354+0, 1 as i64
     return 1
 L_TELSE_46:
-    t117 = call @ocaml_str_of_const(&OCAML_STR_92, 44)
+    t117 = call @ocaml_str_of_const(&OCAML_STR_91, 44)
     store v_shadow+504, t117 as i64
     t118 = load v_bounce_2354+72 as i64
     store v_shadow+512, t118 as i64
@@ -29539,7 +29534,7 @@ L_NEXT_3:
     t12 = eq t1, 1
     br t12 -> L_POK_7, L_NEXT_6
 L_POK_7:
-    t13 = call @ocaml_str_of_const(&OCAML_STR_93, 29)
+    t13 = call @ocaml_str_of_const(&OCAML_STR_92, 29)
     store v_shadow+80, t13 as i64
     t14 = load v_bounce_2453+72 as i64
     store v_shadow+88, t14 as i64
@@ -29607,7 +29602,7 @@ L_EXNOK_2:
     t3 = eq t1, 1
     br t3 -> L_POK_4, L_NEXT_3
 L_POK_4:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_94, 23)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_93, 23)
     store v_shadow+64, t4 as i64
     t5 = load v_bounce_2460+72 as i64
     store v_shadow+72, t5 as i64
@@ -29876,7 +29871,7 @@ L_JOIN_7:
     t25 = ashr t24, 1
     br t25 -> L_THEN_9, L_ELSE_10
 L_THEN_9:
-    t27 = call @ocaml_str_of_const(&OCAML_STR_95, 29)
+    t27 = call @ocaml_str_of_const(&OCAML_STR_94, 29)
     store v_shadow+136, t27 as i64
     t28 = load v_bounce_2473+72 as i64
     store v_shadow+144, t28 as i64
@@ -29934,7 +29929,7 @@ L_THEN_18:
     store v_shadow+192, t47 as i64
     jmp L_JOIN_20
 L_ELSE_19:
-    t49 = call @ocaml_str_of_const(&OCAML_STR_94, 23)
+    t49 = call @ocaml_str_of_const(&OCAML_STR_93, 23)
     store v_shadow+200, t49 as i64
     t50 = load v_bounce_2473+72 as i64
     store v_shadow+208, t50 as i64
@@ -29990,7 +29985,7 @@ L_JOIN_24:
     t67 = ashr t58, 1
     br t67 -> L_THEN_27, L_ELSE_28
 L_THEN_27:
-    t69 = call @ocaml_str_of_const(&OCAML_STR_95, 29)
+    t69 = call @ocaml_str_of_const(&OCAML_STR_94, 29)
     store v_shadow+248, t69 as i64
     t70 = load v_bounce_2473+72 as i64
     store v_shadow+256, t70 as i64
@@ -30025,7 +30020,7 @@ L_EXNOK_32:
     t77 = eq t75, 1
     br t77 -> L_POK_34, L_NEXT_33
 L_POK_34:
-    t78 = call @ocaml_str_of_const(&OCAML_STR_94, 23)
+    t78 = call @ocaml_str_of_const(&OCAML_STR_93, 23)
     store v_shadow+288, t78 as i64
     t79 = load v_bounce_2473+72 as i64
     store v_shadow+296, t79 as i64
@@ -30149,7 +30144,7 @@ L_EXNOK_53:
     t128 = ashr t127, 1
     br t128 -> L_THEN_54, L_ELSE_55
 L_THEN_54:
-    t130 = call @ocaml_str_of_const(&OCAML_STR_95, 29)
+    t130 = call @ocaml_str_of_const(&OCAML_STR_94, 29)
     store v_shadow+424, t130 as i64
     t131 = load v_bounce_2473+72 as i64
     store v_shadow+432, t131 as i64
@@ -31120,7 +31115,7 @@ L_RECUR:
     v_line_2576 = add t4, 0
     store v_shadow+64, v_line_2576 as i64
     t5 = 1
-    t6 = call @ocaml_str_of_const(&OCAML_STR_96, 18)
+    t6 = call @ocaml_str_of_const(&OCAML_STR_95, 18)
     store v_shadow+72, t6 as i64
     store v_argbuf+0, t6 as i64
     store v_argbuf+8, t5 as i64
@@ -31140,7 +31135,7 @@ L_EXNOK_2:
 L_EXN_3:
     return 1
 L_EXNOK_4:
-    t12 = call @ocaml_str_of_const(&OCAML_STR_97, 18)
+    t12 = call @ocaml_str_of_const(&OCAML_STR_96, 18)
     store v_shadow+96, t12 as i64
     store v_argbuf+0, t12 as i64
     store v_argbuf+8, t10 as i64
@@ -31152,7 +31147,7 @@ L_EXN_5:
     return 1
 L_EXNOK_6:
     t15 = 1
-    t16 = call @ocaml_str_of_const(&OCAML_STR_98, 12)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_97, 12)
     store v_shadow+112, t16 as i64
     store v_argbuf+0, t16 as i64
     store v_argbuf+8, t15 as i64
@@ -31164,7 +31159,7 @@ L_EXN_7:
     return 1
 L_EXNOK_8:
     t19 = 1
-    t20 = call @ocaml_str_of_const(&OCAML_STR_99, 25)
+    t20 = call @ocaml_str_of_const(&OCAML_STR_98, 25)
     store v_shadow+128, t20 as i64
     store v_argbuf+0, t20 as i64
     store v_argbuf+8, t19 as i64
@@ -31186,7 +31181,7 @@ L_EXN_11:
     return 1
 L_EXNOK_12:
     t26 = 1
-    t27 = call @ocaml_str_of_const(&OCAML_STR_100, 12)
+    t27 = call @ocaml_str_of_const(&OCAML_STR_99, 12)
     store v_shadow+152, t27 as i64
     store v_argbuf+0, t27 as i64
     store v_argbuf+8, t26 as i64
@@ -31198,7 +31193,7 @@ L_EXN_13:
     return 1
 L_EXNOK_14:
     t30 = 1
-    t31 = call @ocaml_str_of_const(&OCAML_STR_101, 15)
+    t31 = call @ocaml_str_of_const(&OCAML_STR_100, 15)
     store v_shadow+168, t31 as i64
     store v_argbuf+0, t31 as i64
     store v_argbuf+8, t30 as i64
@@ -31218,7 +31213,7 @@ L_EXNOK_16:
 L_EXN_17:
     return 1
 L_EXNOK_18:
-    t37 = call @ocaml_str_of_const(&OCAML_STR_102, 12)
+    t37 = call @ocaml_str_of_const(&OCAML_STR_101, 12)
     store v_shadow+192, t37 as i64
     store v_argbuf+0, t37 as i64
     store v_argbuf+8, t35 as i64
@@ -31248,7 +31243,7 @@ L_EXNOK_22:
 L_EXN_23:
     return 1
 L_EXNOK_24:
-    t46 = call @ocaml_str_of_const(&OCAML_STR_103, 15)
+    t46 = call @ocaml_str_of_const(&OCAML_STR_102, 15)
     store v_shadow+224, t46 as i64
     store v_argbuf+0, t46 as i64
     store v_argbuf+8, t44 as i64
@@ -31268,7 +31263,7 @@ L_EXNOK_26:
 L_EXN_27:
     return 1
 L_EXNOK_28:
-    t52 = call @ocaml_str_of_const(&OCAML_STR_104, 11)
+    t52 = call @ocaml_str_of_const(&OCAML_STR_103, 11)
     store v_shadow+248, t52 as i64
     store v_argbuf+0, t52 as i64
     store v_argbuf+8, t50 as i64
@@ -31288,7 +31283,7 @@ L_EXNOK_30:
 L_EXN_31:
     return 1
 L_EXNOK_32:
-    t58 = call @ocaml_str_of_const(&OCAML_STR_105, 11)
+    t58 = call @ocaml_str_of_const(&OCAML_STR_104, 11)
     store v_shadow+272, t58 as i64
     store v_argbuf+0, t58 as i64
     store v_argbuf+8, t56 as i64
@@ -31308,7 +31303,7 @@ L_EXNOK_34:
 L_EXN_35:
     return 1
 L_EXNOK_36:
-    t64 = call @ocaml_str_of_const(&OCAML_STR_106, 11)
+    t64 = call @ocaml_str_of_const(&OCAML_STR_105, 11)
     store v_shadow+296, t64 as i64
     store v_argbuf+0, t64 as i64
     store v_argbuf+8, t62 as i64
@@ -31328,7 +31323,7 @@ L_EXNOK_38:
 L_EXN_39:
     return 1
 L_EXNOK_40:
-    t70 = call @ocaml_str_of_const(&OCAML_STR_107, 13)
+    t70 = call @ocaml_str_of_const(&OCAML_STR_106, 13)
     store v_shadow+320, t70 as i64
     store v_argbuf+0, t70 as i64
     store v_argbuf+8, t68 as i64
@@ -31340,7 +31335,7 @@ L_EXN_41:
     return 1
 L_EXNOK_42:
     t73 = 1
-    t74 = call @ocaml_str_of_const(&OCAML_STR_108, 10)
+    t74 = call @ocaml_str_of_const(&OCAML_STR_107, 10)
     store v_shadow+336, t74 as i64
     store v_argbuf+0, t74 as i64
     store v_argbuf+8, t73 as i64
@@ -31370,7 +31365,7 @@ L_EXNOK_46:
 L_EXN_47:
     return 1
 L_EXNOK_48:
-    t83 = call @ocaml_str_of_const(&OCAML_STR_109, 12)
+    t83 = call @ocaml_str_of_const(&OCAML_STR_108, 12)
     store v_shadow+368, t83 as i64
     store v_argbuf+0, t83 as i64
     store v_argbuf+8, t81 as i64
@@ -31390,7 +31385,7 @@ L_EXNOK_50:
 L_EXN_51:
     return 1
 L_EXNOK_52:
-    t89 = call @ocaml_str_of_const(&OCAML_STR_110, 12)
+    t89 = call @ocaml_str_of_const(&OCAML_STR_109, 12)
     store v_shadow+392, t89 as i64
     store v_argbuf+0, t89 as i64
     store v_argbuf+8, t87 as i64
@@ -31402,7 +31397,7 @@ L_EXN_53:
     return 1
 L_EXNOK_54:
     t92 = 3
-    t93 = call @ocaml_str_of_const(&OCAML_STR_111, 12)
+    t93 = call @ocaml_str_of_const(&OCAML_STR_110, 12)
     store v_shadow+408, t93 as i64
     store v_argbuf+0, t93 as i64
     store v_argbuf+8, t92 as i64
@@ -31762,7 +31757,7 @@ L_EXNOK_9:
     store t15+8, t13 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t16 as i64
     t17 = 5
     t18 = 63
@@ -31853,7 +31848,7 @@ L_EXNOK_11:
     store t17+8, t13 as i64
     return t17
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t18 as i64
     t19 = 47
     t20 = 71
@@ -31976,7 +31971,7 @@ L_EXNOK_16:
     store t28+8, t26 as i64
     return t28
 L_NEXT_12:
-    t29 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t29 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+152, t29 as i64
     t30 = 13
     t31 = 85
@@ -31996,7 +31991,7 @@ L_NEXT_12:
     return 1
 L_DEAD_17:
 L_NEXT_5:
-    t35 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t35 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+184, t35 as i64
     t36 = 61
     t37 = 79
@@ -32105,7 +32100,7 @@ L_TELSE_11:
     store v_shadow+24, v_unit_2687 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t23 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t23 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+128, t23 as i64
     t24 = 53
     t25 = 93
@@ -32190,7 +32185,7 @@ L_EXNOK_9:
     store v_bounce_2692+0, 1 as i64
     return 1
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+88, t16 as i64
     t17 = 49
     t18 = 107
@@ -32286,7 +32281,7 @@ L_EXNOK_11:
     store v_bounce_2701+0, 1 as i64
     return 1
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t18 as i64
     t19 = 57
     t20 = 117
@@ -32378,7 +32373,7 @@ L_EXNOK_9:
     store v_shadow+24, v_seq_2715 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t17 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t17 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+120, t17 as i64
     t18 = 5
     t19 = 133
@@ -32462,7 +32457,7 @@ L_EXNOK_9:
     store v_shadow+16, v_seq_2724 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t17 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t17 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t17 as i64
     t18 = 5
     t19 = 147
@@ -32546,7 +32541,7 @@ L_EXNOK_9:
     store t15+8, t13 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t16 as i64
     t17 = 5
     t18 = 161
@@ -32607,7 +32602,7 @@ L_POK_7:
     t13 = 1
     return t13
 L_NEXT_5:
-    t14 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t14 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+40, t14 as i64
     t15 = 5
     t16 = 171
@@ -32678,7 +32673,7 @@ L_POK_7:
     t14 = 1
     return t14
 L_NEXT_6:
-    t15 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t15 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+72, t15 as i64
     t16 = 5
     t17 = 185
@@ -32759,7 +32754,7 @@ L_POK_7:
     store v_shadow+16, v_xs_2751 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t22 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t22 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+80, t22 as i64
     t23 = 5
     t24 = 203
@@ -32876,7 +32871,7 @@ L_EXNOK_9:
     store v_shadow+24, v_xs_2764 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+112, t26 as i64
     t27 = 5
     t28 = 223
@@ -33004,7 +32999,7 @@ L_EXNOK_9:
     store v_shadow+32, v_xs_2780 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+136, t26 as i64
     t27 = 5
     t28 = 245
@@ -33123,7 +33118,7 @@ L_SHORT_11:
 L_JOIN_12:
     return t16
 L_NEXT_5:
-    t19 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t19 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t19 as i64
     t20 = 5
     t21 = 267
@@ -33218,7 +33213,7 @@ L_SHORT_11:
 L_JOIN_12:
     return t16
 L_NEXT_5:
-    t19 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t19 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t19 as i64
     t20 = 5
     t21 = 281
@@ -33310,7 +33305,7 @@ L_TELSE_11:
     store v_shadow+16, v_xs_2812 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t19 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t19 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t19 as i64
     t20 = 5
     t21 = 295
@@ -33413,7 +33408,7 @@ L_POK_14:
     store v_shadow+112, v_result_2823 as i64
     return v_result_2823
 L_NEXT_12:
-    t24 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t24 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+120, t24 as i64
     t25 = 13
     t26 = 317
@@ -33433,7 +33428,7 @@ L_NEXT_12:
     return 1
 L_DEAD_15:
 L_NEXT_5:
-    t30 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t30 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+152, t30 as i64
     t31 = 5
     t32 = 309
@@ -33557,7 +33552,7 @@ L_EXNOK_16:
     store v_shadow+24, v_ys_2830 as i64
     jmp L_RECUR
 L_NEXT_12:
-    t30 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t30 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+160, t30 as i64
     t31 = 13
     t32 = 353
@@ -33577,7 +33572,7 @@ L_NEXT_12:
     return 1
 L_DEAD_17:
 L_NEXT_5:
-    t36 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t36 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+192, t36 as i64
     t37 = 5
     t38 = 345
@@ -33708,7 +33703,7 @@ L_EXNOK_16:
     store v_shadow+32, v_ys_2842 as i64
     jmp L_RECUR
 L_NEXT_12:
-    t29 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t29 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+184, t29 as i64
     t30 = 13
     t31 = 377
@@ -33728,7 +33723,7 @@ L_NEXT_12:
     return 1
 L_DEAD_17:
 L_NEXT_5:
-    t35 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t35 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+216, t35 as i64
     t36 = 5
     t37 = 369
@@ -33860,7 +33855,7 @@ L_SHORT_18:
 L_JOIN_19:
     return t28
 L_NEXT_12:
-    t31 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t31 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+152, t31 as i64
     t32 = 13
     t33 = 401
@@ -33880,7 +33875,7 @@ L_NEXT_12:
     return 1
 L_DEAD_22:
 L_NEXT_5:
-    t37 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t37 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+184, t37 as i64
     t38 = 5
     t39 = 393
@@ -34012,7 +34007,7 @@ L_SHORT_18:
 L_JOIN_19:
     return t28
 L_NEXT_12:
-    t31 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t31 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+152, t31 as i64
     t32 = 13
     t33 = 423
@@ -34032,7 +34027,7 @@ L_NEXT_12:
     return 1
 L_DEAD_22:
 L_NEXT_5:
-    t37 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t37 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+184, t37 as i64
     t38 = 5
     t39 = 415
@@ -34221,7 +34216,7 @@ L_ORSUCC_22:
     t55 = 1
     return t55
 L_NEXT_20:
-    t56 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t56 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+272, t56 as i64
     t57 = 5
     t58 = 437
@@ -34413,7 +34408,7 @@ L_POK_24:
     t60 = 3
     return t60
 L_NEXT_21:
-    t61 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t61 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+288, t61 as i64
     t62 = 5
     t63 = 457
@@ -34510,7 +34505,7 @@ L_RECUR:
     t5 = ashr t4, 1
     br t5 -> L_TTHEN_1, L_TELSE_2
 L_TTHEN_1:
-    t6 = call @ocaml_str_of_const(&OCAML_STR_113, 8)
+    t6 = call @ocaml_str_of_const(&OCAML_STR_112, 8)
     store v_shadow+24, t6 as i64
     t7 = load v_bounce_2903+64 as i64
     store v_shadow+32, t7 as i64
@@ -34700,7 +34695,7 @@ L_EXNOK_11:
     store t17+8, t15 as i64
     return t17
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t18 as i64
     t19 = 5
     t20 = 551
@@ -34874,7 +34869,7 @@ L_EXNOK_11:
     store t25+8, t21 as i64
     return t25
 L_NEXT_5:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+112, t26 as i64
     t27 = 5
     t28 = 609
@@ -34992,7 +34987,7 @@ L_EXNOK_11:
     store t17+8, t15 as i64
     return t17
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+120, t18 as i64
     t19 = 5
     t20 = 641
@@ -35102,7 +35097,7 @@ L_RECUR:
     t5 = ashr t4, 1
     br t5 -> L_THEN_1, L_ELSE_2
 L_THEN_1:
-    t7 = call @ocaml_str_of_const(&OCAML_STR_114, 8)
+    t7 = call @ocaml_str_of_const(&OCAML_STR_113, 8)
     store v_shadow+24, t7 as i64
     t8 = load v_bounce_2994+64 as i64
     store v_shadow+32, t8 as i64
@@ -35209,7 +35204,7 @@ L_TELSE_9:
     store v_shadow+16, v_xs_3003 as i64
     jmp L_RECUR
 L_NEXT_5:
-    t29 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t29 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+88, t29 as i64
     t30 = 5
     t31 = 707
@@ -35248,7 +35243,7 @@ L_RECUR:
     t5 = ashr t4, 1
     br t5 -> L_TTHEN_1, L_TELSE_2
 L_TTHEN_1:
-    t6 = call @ocaml_str_of_const(&OCAML_STR_115, 8)
+    t6 = call @ocaml_str_of_const(&OCAML_STR_114, 8)
     store v_shadow+24, t6 as i64
     t7 = load v_bounce_3008+64 as i64
     store v_shadow+32, t7 as i64
@@ -35363,7 +35358,7 @@ L_TELSE_11:
     t19 = 1
     return t19
 L_NEXT_5:
-    t20 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t20 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t20 as i64
     t21 = 5
     t22 = 751
@@ -35461,7 +35456,7 @@ L_TTHEN_10:
 L_TELSE_11:
     return v_node_3028
 L_NEXT_5:
-    t20 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t20 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+120, t20 as i64
     t21 = 5
     t22 = 765
@@ -35593,7 +35588,7 @@ L_EXNOK_19:
     store t25+8, t17 as i64
     return t25
 L_NEXT_5:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+160, t26 as i64
     t27 = 5
     t28 = 779
@@ -35638,7 +35633,7 @@ L_RECUR:
     store v_shadow+8, v_s_3051 as i64
     jmp L_PARAMOK_2
 L_PARAMFAIL_1:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+16, t1 as i64
     t2 = 35
     t3 = 817
@@ -35687,7 +35682,7 @@ L_RECUR:
     store v_shadow+24, v_s_3058 as i64
     jmp L_PARAMOK_2
 L_PARAMFAIL_1:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+32, t1 as i64
     t2 = 31
     t3 = 827
@@ -35753,7 +35748,7 @@ L_RECUR:
     store v_shadow+16, v_f_3069 as i64
     jmp L_PARAMOK_2
 L_PARAMFAIL_1:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+24, t1 as i64
     t2 = 25
     t3 = 855
@@ -35966,7 +35961,7 @@ L_EXNOK_16:
     store t28+8, t25 as i64
     return t28
 L_NEXT_12:
-    t29 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t29 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+152, t29 as i64
     t30 = 13
     t31 = 925
@@ -35986,7 +35981,7 @@ L_NEXT_12:
     return 1
 L_DEAD_17:
 L_NEXT_5:
-    t35 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t35 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+184, t35 as i64
     t36 = 5
     t37 = 917
@@ -36114,7 +36109,7 @@ L_EXNOK_18:
     store t29+8, t25 as i64
     return t29
 L_NEXT_12:
-    t30 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t30 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+160, t30 as i64
     t31 = 13
     t32 = 947
@@ -36134,7 +36129,7 @@ L_NEXT_12:
     return 1
 L_DEAD_19:
 L_NEXT_5:
-    t36 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t36 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+192, t36 as i64
     t37 = 5
     t38 = 939
@@ -36221,7 +36216,7 @@ L_EXNOK_9:
     store t15+8, t13 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t16 as i64
     t17 = 5
     t18 = 961
@@ -36306,7 +36301,7 @@ L_POK_7:
     store v_bounce_3115+0, 1 as i64
     return 1
 L_NEXT_5:
-    t13 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t13 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t13 as i64
     t14 = 5
     t15 = 999
@@ -36391,7 +36386,7 @@ L_POK_7:
     store v_bounce_3126+0, 1 as i64
     return 1
 L_NEXT_5:
-    t13 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t13 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t13 as i64
     t14 = 5
     t15 = 1013
@@ -36609,7 +36604,7 @@ L_POK_17:
     store v_bounce_3147+0, 1 as i64
     return 1
 L_NEXT_13:
-    t36 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t36 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+224, t36 as i64
     t37 = 5
     t38 = 1039
@@ -36693,7 +36688,7 @@ L_EXNOK_9:
     store t17+8, t15 as i64
     return t17
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t18 as i64
     t19 = 5
     t20 = 1061
@@ -36777,7 +36772,7 @@ L_EXNOK_9:
     store t17+8, t15 as i64
     return t17
 L_NEXT_5:
-    t18 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t18 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+104, t18 as i64
     t19 = 5
     t20 = 1075
@@ -36944,7 +36939,7 @@ L_POK_17:
     store v_shadow+24, v_unit_3186 as i64
     jmp L_RECUR
 L_NEXT_15:
-    t34 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t34 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+168, t34 as i64
     t35 = 13
     t36 = 1115
@@ -36964,7 +36959,7 @@ L_NEXT_15:
     return 1
 L_DEAD_18:
 L_NEXT_5:
-    t40 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t40 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+200, t40 as i64
     t41 = 5
     t42 = 1107
@@ -37096,7 +37091,7 @@ L_EXNOK_17:
     store t33+8, t31 as i64
     return t33
 L_NEXT_13:
-    t34 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t34 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+168, t34 as i64
     t35 = 13
     t36 = 1137
@@ -37116,7 +37111,7 @@ L_NEXT_13:
     return 1
 L_DEAD_18:
 L_NEXT_5:
-    t40 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t40 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+200, t40 as i64
     t41 = 5
     t42 = 1129
@@ -37287,7 +37282,7 @@ L_EXNOK_2:
     store v_shadow+72, v_tails_3229 as i64
     jmp L_LETOK_4
 L_LETFAIL_3:
-    t5 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t5 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+80, t5 as i64
     t6 = 13
     t7 = 1189
@@ -37329,7 +37324,7 @@ L_EXNOK_11:
     t16 = ashr t14, 1
     br t16 -> L_AOK_12, L_AFAIL_13
 L_AFAIL_13:
-    t17 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t17 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+128, t17 as i64
     t18 = 9
     t19 = 1193
@@ -37460,7 +37455,7 @@ L_EXNOK_12:
     store v_shadow+184, v_tails_3245 as i64
     jmp L_LETOK_14
 L_LETFAIL_13:
-    t25 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t25 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+192, t25 as i64
     t26 = 29
     t27 = 1235
@@ -37534,7 +37529,7 @@ L_EXNOK_25:
     store v_shadow+288, v_tails_3247 as i64
     jmp L_LETOK_27
 L_LETFAIL_26:
-    t43 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t43 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+296, t43 as i64
     t44 = 29
     t45 = 1247
@@ -37569,7 +37564,7 @@ L_EXNOK_30:
     store t51+8, t49 as i64
     return t51
 L_NEXT_22:
-    t52 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t52 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+344, t52 as i64
     t53 = 13
     t54 = 1219
@@ -37600,7 +37595,7 @@ L_POK_33:
     store v_bounce_3232+0, 1 as i64
     return 1
 L_NEXT_32:
-    t60 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t60 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+376, t60 as i64
     t61 = 5
     t62 = 1215
@@ -38022,7 +38017,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_3313+64 as i64
     store v_shadow+32, t5 as i64
@@ -38053,7 +38048,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_85, 10)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_84, 10)
     store v_shadow+24, t4 as i64
     t5 = load v_bounce_3318+64 as i64
     store v_shadow+32, t5 as i64
@@ -38171,7 +38166,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_116, 18)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_115, 18)
     store v_shadow+16, t4 as i64
     t5 = load v_bounce_3353+64 as i64
     store v_shadow+24, t5 as i64
@@ -38200,7 +38195,7 @@ L_RECUR:
     t3 = eq t2, 0
     br t3 -> L_RAISE_1, L_RAISEOK_2
 L_RAISE_1:
-    t4 = call @ocaml_str_of_const(&OCAML_STR_116, 18)
+    t4 = call @ocaml_str_of_const(&OCAML_STR_115, 18)
     store v_shadow+16, t4 as i64
     t5 = load v_bounce_3357+64 as i64
     store v_shadow+24, t5 as i64
@@ -38447,7 +38442,7 @@ L_TELSE_2:
     t11 = ashr t10, 1
     br t11 -> L_TTHEN_3, L_TELSE_4
 L_TTHEN_3:
-    t12 = call @ocaml_str_of_const(&OCAML_STR_117, 10)
+    t12 = call @ocaml_str_of_const(&OCAML_STR_116, 10)
     store v_shadow+40, t12 as i64
     t13 = load v_bounce_3387+64 as i64
     store v_shadow+48, t13 as i64
@@ -38785,7 +38780,7 @@ L_JOIN_3:
     t25 = ashr t6, 1
     br t25 -> L_TTHEN_9, L_TELSE_10
 L_TTHEN_9:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_118, 9)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_117, 9)
     store v_shadow+64, t26 as i64
     t27 = load v_bounce_3423+64 as i64
     store v_shadow+72, t27 as i64
@@ -38876,7 +38871,7 @@ L_JOIN_3:
     t25 = ashr t6, 1
     br t25 -> L_TTHEN_9, L_TELSE_10
 L_TTHEN_9:
-    t26 = call @ocaml_str_of_const(&OCAML_STR_119, 10)
+    t26 = call @ocaml_str_of_const(&OCAML_STR_118, 10)
     store v_shadow+72, t26 as i64
     t27 = load v_bounce_3431+64 as i64
     store v_shadow+80, t27 as i64
@@ -39012,7 +39007,7 @@ L_JOIN_3:
     t45 = ashr t6, 1
     br t45 -> L_TTHEN_17, L_TELSE_18
 L_TTHEN_17:
-    t46 = call @ocaml_str_of_const(&OCAML_STR_120, 10)
+    t46 = call @ocaml_str_of_const(&OCAML_STR_119, 10)
     store v_shadow+104, t46 as i64
     t47 = load v_bounce_3440+64 as i64
     store v_shadow+112, t47 as i64
@@ -39145,7 +39140,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_TTHEN_5, L_TELSE_6
 L_TTHEN_5:
-    t9 = call @ocaml_str_of_const(&OCAML_STR_121, 45)
+    t9 = call @ocaml_str_of_const(&OCAML_STR_120, 45)
     store v_shadow+56, t9 as i64
     t10 = load v_bounce_3458+64 as i64
     store v_shadow+64, t10 as i64
@@ -39396,7 +39391,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_TTHEN_5, L_TELSE_6
 L_TTHEN_5:
-    t9 = call @ocaml_str_of_const(&OCAML_STR_122, 44)
+    t9 = call @ocaml_str_of_const(&OCAML_STR_121, 44)
     store v_shadow+88, t9 as i64
     t10 = load v_bounce_3479+64 as i64
     store v_shadow+96, t10 as i64
@@ -39828,7 +39823,7 @@ L_POK_5:
     store v_shadow+16, v_arg_3523 as i64
     jmp L_RECUR
 L_NEXT_3:
-    t17 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t17 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+72, t17 as i64
     t18 = 55
     t19 = 295
@@ -39935,7 +39930,7 @@ L_EXNOK_9:
     store v_bounce_3527+0, 1 as i64
     return 1
 L_NEXT_3:
-    t21 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t21 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+136, t21 as i64
     t22 = 29
     t23 = 303
@@ -40113,7 +40108,7 @@ L_EXNOK_8:
     store v_shadow+128, v_elt_3559 as i64
     jmp L_LETOK_10
 L_LETFAIL_9:
-    t17 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t17 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+136, t17 as i64
     t18 = 17
     t19 = 341
@@ -40197,7 +40192,7 @@ L_EXNOK_21:
     store v_shadow+264, v_elt_3564 as i64
     jmp L_LETOK_23
 L_LETFAIL_22:
-    t44 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t44 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+272, t44 as i64
     t45 = 21
     t46 = 349
@@ -40472,7 +40467,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_TTHEN_5, L_TELSE_6
 L_TTHEN_5:
-    t9 = call @ocaml_str_of_const(&OCAML_STR_124, 14)
+    t9 = call @ocaml_str_of_const(&OCAML_STR_123, 14)
     store v_shadow+72, t9 as i64
     t10 = load v_bounce_3595+64 as i64
     store v_shadow+80, t10 as i64
@@ -40556,7 +40551,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_TTHEN_5, L_TELSE_6
 L_TTHEN_5:
-    t9 = call @ocaml_str_of_const(&OCAML_STR_125, 13)
+    t9 = call @ocaml_str_of_const(&OCAML_STR_124, 13)
     store v_shadow+72, t9 as i64
     t10 = load v_bounce_3606+64 as i64
     store v_shadow+80, t10 as i64
@@ -40870,7 +40865,7 @@ L_EXNOK_7:
     store v_shadow+136, v_b0_3660 as i64
     jmp L_LETOK_9
 L_LETFAIL_8:
-    t19 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t19 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+144, t19 as i64
     t20 = 17
     t21 = 531
@@ -40959,7 +40954,7 @@ L_EXNOK_22:
     store v_shadow+272, v_bi_3666 as i64
     jmp L_LETOK_24
 L_LETFAIL_23:
-    t46 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t46 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+280, t46 as i64
     t47 = 21
     t48 = 541
@@ -41059,7 +41054,7 @@ L_EXNOK_4:
     t8 = ashr t7, 1
     br t8 -> L_THEN_5, L_ELSE_6
 L_THEN_5:
-    t10 = call @ocaml_str_of_const(&OCAML_STR_126, 13)
+    t10 = call @ocaml_str_of_const(&OCAML_STR_125, 13)
     store v_shadow+80, t10 as i64
     t11 = load v_bounce_3669+64 as i64
     store v_shadow+88, t11 as i64
@@ -41870,7 +41865,7 @@ L_EXNOK_9:
     store v_bounce_3734+0, 1 as i64
     return 1
 L_NEXT_3:
-    t28 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t28 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+144, t28 as i64
     t29 = 37
     t30 = 835
@@ -43389,7 +43384,7 @@ L_ENTRY:
 L_RECUR:
     t1 = load v_bounce_3867+72 as i64
     store v_shadow+8, t1 as i64
-    t2 = call @ocaml_str_of_const(&OCAML_STR_127, 13)
+    t2 = call @ocaml_str_of_const(&OCAML_STR_126, 13)
     store v_shadow+16, t2 as i64
     t3 = call @ocaml_alloc(2, 0)
     store v_shadow+24, t3 as i64
@@ -45159,14 +45154,14 @@ L_POK_5:
     store v_shadow+48, v_fd_3972 as i64
     v_r_3973 = add t8, 0
     store v_shadow+56, v_r_3973 as i64
-    t9 = call @ocaml_str_of_const(&OCAML_STR_128, 3)
+    t9 = call @ocaml_str_of_const(&OCAML_STR_127, 3)
     store v_shadow+64, t9 as i64
     t11 = ashr v_fd_3972, 1
     t10 = call @ocaml_i64_to_string(t11)
     store v_shadow+72, t10 as i64
     t12 = call @ocaml_str_cat(t10, t9)
     store v_shadow+80, t12 as i64
-    t13 = call @ocaml_str_of_const(&OCAML_STR_129, 1)
+    t13 = call @ocaml_str_of_const(&OCAML_STR_128, 1)
     store v_shadow+88, t13 as i64
     t14 = call @ocaml_str_cat(t13, t12)
     store v_shadow+96, t14 as i64
@@ -45425,14 +45420,14 @@ L_POK_5:
     t13 = ashr t12, 1
     br t13 -> L_THEN_6, L_ELSE_7
 L_THEN_6:
-    t15 = call @ocaml_str_of_const(&OCAML_STR_128, 3)
+    t15 = call @ocaml_str_of_const(&OCAML_STR_127, 3)
     store v_shadow+64, t15 as i64
     t17 = ashr v_fd_3999, 1
     t16 = call @ocaml_i64_to_string(t17)
     store v_shadow+72, t16 as i64
     t18 = call @ocaml_str_cat(t16, t15)
     store v_shadow+80, t18 as i64
-    t19 = call @ocaml_str_of_const(&OCAML_STR_129, 1)
+    t19 = call @ocaml_str_of_const(&OCAML_STR_128, 1)
     store v_shadow+88, t19 as i64
     t20 = call @ocaml_str_cat(t19, t18)
     store v_shadow+96, t20 as i64
@@ -46040,13 +46035,13 @@ L_THEN_30:
     t77 = ashr v_upper_4042, 1
     br t77 -> L_THEN_33, L_ELSE_34
 L_THEN_33:
-    t79 = call @ocaml_str_of_const(&OCAML_STR_130, 2)
+    t79 = call @ocaml_str_of_const(&OCAML_STR_129, 2)
     store v_shadow+352, t79 as i64
     t78 = add t79, 0
     store v_shadow+360, t78 as i64
     jmp L_JOIN_35
 L_ELSE_34:
-    t80 = call @ocaml_str_of_const(&OCAML_STR_131, 2)
+    t80 = call @ocaml_str_of_const(&OCAML_STR_130, 2)
     store v_shadow+368, t80 as i64
     t78 = add t80, 0
     store v_shadow+360, t78 as i64
@@ -46067,7 +46062,7 @@ L_JOIN_32:
     t82 = ashr v_neg_4043, 1
     br t82 -> L_THEN_36, L_ELSE_37
 L_THEN_36:
-    t84 = call @ocaml_str_of_const(&OCAML_STR_132, 1)
+    t84 = call @ocaml_str_of_const(&OCAML_STR_131, 1)
     store v_shadow+400, t84 as i64
     t83 = add t84, 0
     store v_shadow+408, t83 as i64
@@ -46088,7 +46083,7 @@ L_JOIN_41:
     t88 = ashr t86, 1
     br t88 -> L_THEN_42, L_ELSE_43
 L_THEN_42:
-    t90 = call @ocaml_str_of_const(&OCAML_STR_133, 1)
+    t90 = call @ocaml_str_of_const(&OCAML_STR_132, 1)
     store v_shadow+432, t90 as i64
     t89 = add t90, 0
     store v_shadow+440, t89 as i64
@@ -46109,7 +46104,7 @@ L_JOIN_47:
     t94 = ashr t92, 1
     br t94 -> L_THEN_48, L_ELSE_49
 L_THEN_48:
-    t96 = call @ocaml_str_of_const(&OCAML_STR_129, 1)
+    t96 = call @ocaml_str_of_const(&OCAML_STR_128, 1)
     store v_shadow+464, t96 as i64
     t95 = add t96, 0
     store v_shadow+472, t95 as i64
@@ -47498,7 +47493,7 @@ L_ENTRY:
     v_unit_4161 = load v_args_4147+0 as i64
     store v_shadow+96, v_unit_4161 as i64
 L_RECUR:
-    t1 = call @ocaml_str_of_const(&OCAML_STR_131, 2)
+    t1 = call @ocaml_str_of_const(&OCAML_STR_130, 2)
     store v_shadow+104, t1 as i64
     store v_argbuf+0, v_b_4150 as i64
     store v_argbuf+8, t1 as i64
@@ -47805,7 +47800,7 @@ L_RECUR:
     t4 = ashr t3, 1
     br t4 -> L_TTHEN_1, L_TELSE_2
 L_TTHEN_1:
-    t5 = call @ocaml_str_of_const(&OCAML_STR_134, 1)
+    t5 = call @ocaml_str_of_const(&OCAML_STR_133, 1)
     store v_shadow+40, t5 as i64
     t6 = call @ocaml_str_cat(v_s_4169, t5)
     store v_shadow+48, t6 as i64
@@ -48144,7 +48139,7 @@ L_ENTRY:
 L_RECUR:
     t1 = load v_bounce_4184+72 as i64
     store v_shadow+8, t1 as i64
-    t2 = call @ocaml_str_of_const(&OCAML_STR_135, 15)
+    t2 = call @ocaml_str_of_const(&OCAML_STR_134, 15)
     store v_shadow+16, t2 as i64
     t3 = call @ocaml_alloc(2, 0)
     store v_shadow+24, t3 as i64
@@ -49937,7 +49932,7 @@ L_EXNOK_88:
     store v_bounce_4264+0, 1 as i64
     return 1
 L_TELSE_61:
-    t194 = call @ocaml_str_of_const(&OCAML_STR_136, 37)
+    t194 = call @ocaml_str_of_const(&OCAML_STR_135, 37)
     store v_shadow+504, t194 as i64
     t195 = load v_bounce_4264+64 as i64
     store v_shadow+512, t195 as i64
@@ -49959,7 +49954,7 @@ L_TELSE_25:
     t202 = ashr t201, 1
     br t202 -> L_TTHEN_90, L_TELSE_91
 L_TTHEN_90:
-    t203 = call @ocaml_str_of_const(&OCAML_STR_137, 39)
+    t203 = call @ocaml_str_of_const(&OCAML_STR_136, 39)
     store v_shadow+528, t203 as i64
     t204 = load v_bounce_4264+64 as i64
     store v_shadow+536, t204 as i64
@@ -50001,7 +49996,7 @@ L_TTHEN_96:
     t220 = ashr t219, 1
     br t220 -> L_THEN_98, L_ELSE_99
 L_THEN_98:
-    t222 = call @ocaml_str_of_const(&OCAML_STR_138, 30)
+    t222 = call @ocaml_str_of_const(&OCAML_STR_137, 30)
     store v_shadow+568, t222 as i64
     t223 = load v_bounce_4264+64 as i64
     store v_shadow+576, t223 as i64
@@ -50258,7 +50253,7 @@ L_JOIN_3:
     t35 = ashr t15, 1
     br t35 -> L_THEN_10, L_ELSE_11
 L_THEN_10:
-    t37 = call @ocaml_str_of_const(&OCAML_STR_139, 101)
+    t37 = call @ocaml_str_of_const(&OCAML_STR_138, 101)
     store v_shadow+112, t37 as i64
     t38 = load v_bounce_4286+72 as i64
     store v_shadow+120, t38 as i64
@@ -50942,7 +50937,7 @@ L_RAISEOK_78:
     t187 = ashr t186, 1
     br t187 -> L_THEN_80, L_ELSE_81
 L_THEN_80:
-    t189 = call @ocaml_str_of_const(&OCAML_STR_140, 110)
+    t189 = call @ocaml_str_of_const(&OCAML_STR_139, 110)
     store v_shadow+448, t189 as i64
     t190 = load v_bounce_4308+72 as i64
     store v_shadow+456, t190 as i64
@@ -51878,7 +51873,7 @@ L_EXNOK_9:
     store t23+8, t21 as i64
     return t23
 L_NEXT_5:
-    t24 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t24 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+96, t24 as i64
     t25 = 13
     t26 = 677
@@ -52031,7 +52026,7 @@ L_EXNOK_9:
     store t15+8, t13 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+88, t16 as i64
     t17 = 9
     t18 = 881
@@ -52111,7 +52106,7 @@ L_EXNOK_9:
     store t15+8, t13 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+88, t16 as i64
     t17 = 9
     t18 = 899
@@ -52249,7 +52244,7 @@ L_POK_7:
     store t12+8, v_c_4454 as i64
     return t12
 L_NEXT_5:
-    t13 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t13 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+64, t13 as i64
     t14 = 9
     t15 = 1323
@@ -52322,7 +52317,7 @@ L_POK_7:
     store t15+0, v_x_4462 as i64
     return t15
 L_NEXT_5:
-    t16 = call @ocaml_str_of_const(&OCAML_STR_112, 13)
+    t16 = call @ocaml_str_of_const(&OCAML_STR_111, 13)
     store v_shadow+80, t16 as i64
     t17 = 9
     t18 = 1345
@@ -52467,7 +52462,7 @@ L_EXNOK_7:
     store v_shadow+32, v_arg_4479 as i64
     jmp L_RECUR
 L_NEXT_3:
-    t21 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t21 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+104, t21 as i64
     t22 = 47
     t23 = 311
@@ -53043,7 +53038,7 @@ L_POK_11:
     store v_shadow+88, v_r_4557 as i64
     return v_r_4557
 L_NEXT_9:
-    t24 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t24 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+96, t24 as i64
     t25 = 13
     t26 = 513
@@ -53686,7 +53681,7 @@ L_DIVOK_2:
     t22 = ashr t21, 1
     br t22 -> L_AOK_4, L_AFAIL_5
 L_AFAIL_5:
-    t23 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t23 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+72, t23 as i64
     t24 = 9
     t25 = 645
@@ -54431,7 +54426,7 @@ L_EXNOK_7:
     store v_shadow+32, v_arg_4696 as i64
     jmp L_RECUR
 L_NEXT_3:
-    t21 = call @ocaml_str_of_const(&OCAML_STR_123, 15)
+    t21 = call @ocaml_str_of_const(&OCAML_STR_122, 15)
     store v_shadow+104, t21 as i64
     t22 = 47
     t23 = 845

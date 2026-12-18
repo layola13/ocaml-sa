@@ -491,11 +491,18 @@ type module_runtime = {
   (* The block itself, when one exists. A flattened structure has
      none and materializes on demand; an application result has
      one, and aliases of it should share it rather than copy it. *)
+  mr_alias : Path.t option;
+  (* An alias to a standard library module this compiler handles by
+     path rather than as a unit (Int32, Float, Sys and friends).
+     There is no block and no table behind it, because the values
+     were never anywhere: a use of the alias rewrites to the
+     Stdlib path it stands for and lowers through the same table
+     the unaliased name would have used. *)
 }
 
 let empty_module =
   { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
-    mr_self = None }
+    mr_self = None; mr_alias = None }
 
 let globals_base_off = 8 * 2071
 let global_slots = ref 0
@@ -556,6 +563,71 @@ let rec resolve_module = function
 let locn_of get = function
   | Path.Pdot (p, s) ->
       Option.bind (resolve_module p) (fun m -> List.assoc_opt s (get m))
+  | _ -> None
+
+(* Aliases to standard library modules that are not vendored units.
+   Int32, Float, Sys and their kin exist only as rows keyed by
+   Stdlib.<Module>.<name>, so [let module I = Int32 in I.add] has
+   nothing to bind a block to, and materializing one would mean
+   building closures for the whole signature to use three of them,
+   unsupported rows included. The alias therefore stays a compile
+   time fact: the binding records which Stdlib path the identifier
+   stands for, and every use site canonicalizes its path before
+   dispatch, so I.add, I.zero and a pattern on an aliased exception
+   land exactly where Int32.add would have. Identifiers carry
+   unique stamps, so a table that outlives the scope cannot confuse
+   two aliases that happen to share a name, and a closure drained
+   long after its let module generated still finds its alias.
+   A structure-level alias also leaves mr_alias in the unit table,
+   which is what lets another unit write A.I.add. *)
+let stdlib_alias_idents : (Ident.t * Path.t) list ref = ref []
+
+let alias_target path =
+  match path with
+  | Path.Pident id ->
+      List.find_map
+        (fun (i, p) -> if Ident.same i id then Some p else None)
+        !stdlib_alias_idents
+  | _ -> Option.bind (resolve_module path) (fun m -> m.mr_alias)
+
+let rec canon_path = function
+  | Path.Pdot (p, s) -> (
+      match alias_target p with
+      | Some target -> Path.Pdot (target, s)
+      | None -> Path.Pdot (canon_path p, s))
+  | path -> path
+
+(* Rewrite an identifier expression's path in place, for the
+   application dispatch that reads the function position before gen
+   ever sees it as a value. *)
+let canon_ident e =
+  match e.exp_desc with
+  | Texp_ident (path, lid, vd) ->
+      let path' = canon_path path in
+      if path' = path then e
+      else { e with exp_desc = Texp_ident (path', lid, vd) }
+  | _ -> e
+
+(* Whether a module expression is an alias this mechanism can carry:
+   a plain identifier naming a Stdlib module with no unit in this
+   compilation, an alias of an alias, or either under a signature
+   constraint. The constraint needs no code here, because the type
+   checker already refused uses of anything it hid. A vendored
+   module resolves to its unit and keeps the ordinary table path,
+   which is also what keeps first-class modules over it working;
+   an aliased Int32 packed as a first-class module still refuses by
+   name where the block would have to exist. *)
+let rec stdlib_alias_of_module me =
+  match me.mod_desc with
+  | Tmod_constraint (inner, _, _, _) -> stdlib_alias_of_module inner
+  | Tmod_ident (path, _) -> (
+      match alias_target path with
+      | Some _ as t -> t
+      | None -> (
+          match qualified path with
+          | Some [ "Stdlib"; _ ] when resolve_module path = None ->
+              Some path
+          | _ -> None))
   | _ -> None
 
 let load_slot f off =
@@ -971,6 +1043,7 @@ let test_eq f r n =
    in the shared buffer, because every function already receives
    that pointer and SA has no mutable globals to put them in. *)
 let exn_id_of_path f env loc path =
+  let path = canon_path path in
   match path with
   | Path.Pident id -> (
       match lookup env id with
@@ -2124,7 +2197,83 @@ type case_cont = {
   cc_helper_call : func -> string -> string -> unit;
 }
 
+(* A string built entirely from literals is one literal. The target
+   program embeds data snapshots as thousands of base64 lines under
+   String.concat "", and generating that honestly cost roughly a
+   closure and two consts per line: one module accounted for 285k
+   lines of SA and 7.7k functions, which the backend then charges
+   for by the function. Folding is semantics-preserving here rather
+   than a shortcut, because every piece is a literal with no effect
+   to order, and the result still allocates fresh at every
+   evaluation through gen_string_literal, the same freshness the
+   runtime concat would have produced. What a program could observe
+   is the collector's allocation counters, which already count our
+   representation rather than stock's. The shapes are String.concat
+   over a literal list, ( ^ ) and String.cat, nested as the source
+   likes; anything with a variable in it declines and generates
+   normally. Both gen and gen_tail ask before outlining, or a
+   snapshot in tail position would bounce into the vendored concat
+   with the whole list still attached. *)
+(* Pieces rather than finished strings, joined once at the end, so
+   a long ( ^ ) chain does not recopy its own suffix at every link. *)
+let rec const_string_pieces e =
+  match e.exp_desc with
+  | Texp_constant (Const_string (s, _, _)) -> Some [ s ]
+  | Texp_apply (fn, args) -> (
+      let args = List.map (fun (_, a) -> a) args in
+      match (fn.exp_desc, args) with
+      | Texp_ident (path, _, _), [ Some a; Some b ] -> (
+          let path = canon_path path in
+          match (stdlib_name path, stdlib_module path) with
+          | Some "^", _
+          | _, Some (("String" | "StringLabels"), "cat") -> (
+              match (const_string_pieces a, const_string_pieces b) with
+              | Some x, Some y -> Some (x @ y)
+              | _ -> None)
+          | _, Some (("String" | "StringLabels"), "concat") -> (
+              match (const_string_pieces a, const_string_list b) with
+              | Some sep, Some elements ->
+                  let sep = String.concat "" sep in
+                  let rec join = function
+                    | [] -> []
+                    | [ last ] -> last
+                    | x :: rest -> x @ (sep :: join rest)
+                  in
+                  Some (join elements)
+              | _ -> None)
+          | _ -> None)
+      | _ -> None)
+  | _ -> None
+
+and const_string_list e =
+  let rec go acc e =
+    match e.exp_desc with
+    | Texp_construct (_, cstr, []) when cstr.Types.cstr_name = "[]" ->
+        Some (List.rev acc)
+    | Texp_construct (_, cstr, [ h; t ]) when cstr.Types.cstr_name = "::" -> (
+        match const_string_pieces h with
+        | Some s -> go (s :: acc) t
+        | None -> None)
+    | _ -> None
+  in
+  go [] e
+
+let const_string e = Option.map (String.concat "") (const_string_pieces e)
+
+(* Only an application can fold; a bare literal already has its
+   own arm, and asking const_string about every expression would
+   walk trees gen is about to walk anyway. *)
+let folded_string e =
+  match e.exp_desc with Texp_apply _ -> const_string e | _ -> None
+
 let rec gen f (env : env) e : string =
+  match folded_string e with
+  | Some s ->
+      f.fresh_root <- false;
+      gen_string_literal f s
+  | None -> gen_unfolded f env e
+
+and gen_unfolded f (env : env) e : string =
   let root = f.fresh_root in
   f.fresh_root <- false;
   let w = expr_weight e in
@@ -2147,6 +2296,7 @@ let rec gen f (env : env) e : string =
   else gen_here f env e
 
 and gen_here f (env : env) e : string =
+  let e = canon_ident e in
   let loc = e.exp_loc in
   match e.exp_desc with
   | Texp_constant (Const_int n) -> imm_reg f (Int64.of_int n)
@@ -2457,7 +2607,7 @@ and gen_here f (env : env) e : string =
               od.open_bound_items
           in
           gen f env e)
-  | Texp_apply (fn, args) -> gen_apply f env loc fn args
+  | Texp_apply (fn, args) -> gen_apply f env loc (canon_ident fn) args
   | Texp_function _ -> make_closure f env ~self:None ~display:"fun" e
   | Texp_tuple exprs ->
       List.iter
@@ -2569,7 +2719,17 @@ and gen_here f (env : env) e : string =
               runtime when x turns out to be a float, probed, so the
               tag decision belongs to the runtime and not to the
               static type. *)
-           let a = alloc_block f 0 (gen_right_to_left gen f env exprs) in
+           let items = List.mapi (fun i e -> (i, e)) exprs in
+           let a =
+             if array_leaf items then
+               alloc_block f 0 (gen_right_to_left gen f env exprs)
+             else begin
+               let a = fresh f in
+               emit f "%s = call @ocaml_alloc(%d, 0)" a
+                 (List.length exprs);
+               gen_array_fill f env a items
+             end
+           in
            let r = fresh f in
            emit f "%s = call @ocaml_array_maybe_float(%s)" r a;
            r)
@@ -2594,18 +2754,30 @@ and gen_here f (env : env) e : string =
   | Texp_new _ -> unsupported loc "new"
   | Texp_send _ -> unsupported loc "method call"
   | Texp_override _ -> unsupported loc "object override"
-  | Texp_letmodule (id, _, _, me, body) ->
-      (* A local module is a block bound to its identifier, built at
-         every evaluation, which is the whole point of writing one
-         inside a function. *)
-      let env, m = gen_module_expr f env ~prefix:None ~mode:Runtime me in
-      let env, m =
-        bind_module f env Runtime loc id me.mod_type me.mod_env m
-      in
-      (match id with
-       | Some id -> module_idents := (id, m) :: !module_idents
-       | None -> ());
-      gen f env body
+  | Texp_letmodule (id, _, _, me, body) -> (
+      match stdlib_alias_of_module me with
+      | Some target ->
+          (* No block exists to build; the alias is a path fact, and
+             uses in the body canonicalize to the Stdlib module. *)
+          (match id with
+           | Some id ->
+               stdlib_alias_idents := (id, target) :: !stdlib_alias_idents
+           | None -> ());
+          gen f env body
+      | None ->
+          (* A local module is a block bound to its identifier, built
+             at every evaluation, which is the whole point of writing
+             one inside a function. *)
+          let env, m =
+            gen_module_expr f env ~prefix:None ~mode:Runtime me
+          in
+          let env, m =
+            bind_module f env Runtime loc id me.mod_type me.mod_env m
+          in
+          (match id with
+           | Some id -> module_idents := (id, m) :: !module_idents
+           | None -> ());
+          gen f env body)
   | Texp_letexception (ec, body) ->
       gen f (gen_exception_decl f env ec) body
   | Texp_pack me ->
@@ -3139,8 +3311,9 @@ and gen_bindings f env rec_flag bindings =
          whole group in scope: placeholders for the cyclic names,
          finished closures and suspensions for the rest. Each result
          is copied over its placeholder as soon as it exists. The
-         copy is loads and stores only, with no call and no
-         allocation between the first field and the header, so no
+         copy is loads and stores only, unrolled or through the
+         runtime loop, with no allocation between the first field
+         and the header, so no
          collection can observe the block halfway between two tags;
          the mark bit is masked off the copied header for the same
          reason the sweep clears it. The width check in front is
@@ -3174,11 +3347,18 @@ and gen_bindings f env rec_flag bindings =
                    "ocaml-sa: recursive value %s did not produce the %d-word block its shape promised"
                    (Ident.name id) n) ];
           label f lok;
-          for i = 0 to n - 1 do
-            let v = fresh f in
-            emit f "%s = load %s+%d as i64" v tmp (8 * i);
-            emit f "store %s+%d, %s as i64" blk (8 * i) v
-          done;
+          if n > 32 then begin
+            (* A wide cyclic table unrolled here would put the
+               function back over the line the array split just got
+               it under. *)
+            emit f "call @ocaml_copy_words(%s, %s, %d)" blk tmp n
+          end
+          else
+            for i = 0 to n - 1 do
+              let v = fresh f in
+              emit f "%s = load %s+%d as i64" v tmp (8 * i);
+              emit f "store %s+%d, %s as i64" blk (8 * i) v
+            done;
           let clean = fresh f in
           emit f "%s = and %s, -257" clean hdr;
           emit f "store %s-8, %s as i64" blk clean)
@@ -3244,6 +3424,121 @@ and outline_closure f env e =
 and outline_expr f env e =
   Option.map (fun clos -> apply_regs f clos [ unit_reg f ])
     (outline_closure f env e)
+
+(* A big array literal fills in chunks, because outlining alone
+   cannot save it: the outline moves the whole literal into a helper
+   whose root expression is that same literal, and a root never
+   outlines itself, so the helper came back at 2,019 lines for a
+   288-entry Unicode table and 4,897 for 612 pairs. A list does not
+   have this problem, since its tail is always a subexpression the
+   budget can move; an array is flat, and flatness needs its own
+   split. The block allocates first, zeros and all, which is the
+   same legal-at-every-collection shape the recursive placeholders
+   rely on, and each chunk is a closure that evaluates its elements
+   and stores them at their offsets. Chunks run last to first and
+   elements within a chunk right to left, so effects and exceptions
+   keep the probed stock order; the block itself is fresh and
+   unreachable until the fill finishes, so allocating it before the
+   elements is observable only in the collector's counters. A chunk
+   too big for one function splits again inside its own helper,
+   which is what keeps the parent small however many chunks the
+   whole literal needs, and a single huge element still outlines or
+   chunks itself through ordinary gen. *)
+and array_item_weight e =
+  (* expr_weight answers 0 for shapes outlining declines, which are
+     exactly the ones that are not cheap. *)
+  let w = expr_weight e in
+  (if w = 0 then 32 else w) + 4
+
+and array_leaf items =
+  List.length items <= 96
+  && List.fold_left (fun a (_, e) -> a + array_item_weight e) 0 items <= 512
+
+and gen_array_fill f env a items =
+  let direct a items =
+    List.iter
+      (fun (i, e) ->
+        let r = gen f env e in
+        emit f "store %s+%d, %s as i64" a (8 * i) r)
+      (List.rev items);
+    a
+  in
+  if List.length items <= 1 || array_leaf items then direct a items
+  else begin
+    let total =
+      List.fold_left (fun acc (_, e) -> acc + array_item_weight e) 0 items
+    in
+    (* At most 32 calls land in this function; a literal that needs
+       more chunks than that gets bigger chunks here and splits
+       them again one level down. *)
+    let want_w = max 512 ((total + 31) / 32) in
+    let want_n = max 96 ((List.length items + 31) / 32) in
+    let rec partition acc cur cur_w cur_n = function
+      | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+      | ((_, e) as item) :: rest ->
+          let w = array_item_weight e in
+          if cur <> [] && (cur_w + w > want_w || cur_n >= want_n) then
+            partition (List.rev cur :: acc) [ item ] w 1 rest
+          else partition acc (item :: cur) (cur_w + w) (cur_n + 1) rest
+    in
+    let chunks = partition [] [] 0 0 items in
+    (* Each helper answers with the block and the next chunk takes
+       that register, rather than every call naming the original
+       allocation. The dataflow is the point: dead-code elimination
+       can then see that a fill whose result nobody reads is a dead
+       table, and a live array keeps every chunk that built it. *)
+    List.fold_left
+      (fun a chunk ->
+        let caps =
+          List.fold_left
+            (fun acc (_, e) ->
+              List.fold_left
+                (fun acc id ->
+                  if List.exists (Ident.same id) acc then acc
+                  else acc @ [ id ])
+                acc (free_vars e))
+            [] chunk
+        in
+        if List.exists (fun id -> lookup env id = None) caps then
+          (* The outline's rule: a capture that is not a register
+             here declines the split, and the size gate says so out
+             loud if that leaves the function too long. *)
+          direct a chunk
+        else begin
+          (* The block travels as a capture, not as the argument,
+             and the helper takes unit like an outline helper does.
+             An argument would sit in an argbuf store, which
+             dead-code elimination must treat as a root, and that
+             one store would keep a whole dead table alive; a
+             capture sits in the closure block and dies with it. *)
+          let arr_id = Ident.create_local "array" in
+          let params =
+            [ { p_id = None; p_name = "unit";
+                p_loc = (snd (List.hd chunk)).exp_loc; p_pat = None;
+                p_default = None } ]
+          in
+          let body g genv _regs =
+            g.fresh_root <- false;
+            let a =
+              match lookup genv arr_id with
+              | Some (Reg r) -> r
+              | None -> failwith "array_fill lost its block"
+            in
+            emit g "return %s" (gen_array_fill g genv a chunk)
+          in
+          let cd =
+            register_code ~self:None ~display:"array_fill" params
+              (Custom body) (arr_id :: caps)
+          in
+          let clos =
+            emit_closure f cd
+              (a
+              :: List.map (capture_reg (snd (List.hd chunk)).exp_loc env) caps)
+          in
+          apply_regs f clos [ unit_reg f ]
+        end)
+      a (List.rev chunks)
+  end
 
 and value_cont f r lj =
   { cc_branch =
@@ -5347,7 +5642,7 @@ and gen_stdlib_module f env loc m name args =
              f1 ("sa_math_" ^ name)
          | "log2" -> f1 "sa_math_log2"
          | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ unbox_float f x; unbox_float f y ]))
-         | "fmod" -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
+         | ("fmod" | "rem") -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
          | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ unbox_float f x; unbox_float f y ]))
          | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ unbox_float f x; unbox_float f y ]))
          | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ unbox_float f x; unbox_float f y ]))
@@ -5982,11 +6277,23 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
             | Some _, None -> prefix
           in
           let env, sub =
-            gen_module_expr f env ~prefix:sub_prefix ~mode mb.mb_expr
-          in
-          let env, sub =
-            bind_module f env mode mb.mb_loc mb.mb_id mb.mb_expr.mod_type
-              mb.mb_expr.mod_env sub
+            match stdlib_alias_of_module mb.mb_expr with
+            | Some target ->
+                (* The table remembers what the name stands for, so
+                   this unit and any later one canonicalize uses to
+                   the Stdlib path; nothing initializes. *)
+                (match mb.mb_id with
+                 | Some id ->
+                     stdlib_alias_idents :=
+                       (id, target) :: !stdlib_alias_idents
+                 | None -> ());
+                (env, { empty_module with mr_alias = Some target })
+            | None ->
+                let env, sub =
+                  gen_module_expr f env ~prefix:sub_prefix ~mode mb.mb_expr
+                in
+                bind_module f env mode mb.mb_loc mb.mb_id
+                  mb.mb_expr.mod_type mb.mb_expr.mod_env sub
           in
           (match mb.mb_id with
            | Some id -> module_idents := (id, sub) :: !module_idents
@@ -6370,6 +6677,13 @@ let rec tail_cont f self =
     cc_helper_call = (fun g clos scrut -> emit_bounce g clos [ scrut ]) }
 
 and gen_tail f env (self : (Ident.t * string list) option) e =
+  match folded_string e with
+  | Some s ->
+      f.fresh_root <- false;
+      emit f "return %s" (gen_string_literal f s)
+  | None -> gen_tail_unfolded f env self e
+
+and gen_tail_unfolded f env (self : (Ident.t * string list) option) e =
   let root = f.fresh_root in
   f.fresh_root <- false;
   let w = expr_weight e in
@@ -6450,18 +6764,30 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
               od.open_bound_items
           in
           gen_tail f env self e)
-  | Texp_letmodule (id, _, _, me, body) ->
-      (* The body keeps tail position, so a loop that builds a local
-         module per turn still bounces instead of nesting applies. *)
-      let env, m = gen_module_expr f env ~prefix:None ~mode:Runtime me in
-      let env, m =
-        bind_module f env Runtime e.exp_loc id me.mod_type me.mod_env m
-      in
-      (match id with
-       | Some id -> module_idents := (id, m) :: !module_idents
-       | None -> ());
-      gen_tail f env self body
+  | Texp_letmodule (id, _, _, me, body) -> (
+      match stdlib_alias_of_module me with
+      | Some target ->
+          (match id with
+           | Some id ->
+               stdlib_alias_idents := (id, target) :: !stdlib_alias_idents
+           | None -> ());
+          gen_tail f env self body
+      | None ->
+          (* The body keeps tail position, so a loop that builds a
+             local module per turn still bounces instead of nesting
+             applies. *)
+          let env, m =
+            gen_module_expr f env ~prefix:None ~mode:Runtime me
+          in
+          let env, m =
+            bind_module f env Runtime e.exp_loc id me.mod_type me.mod_env m
+          in
+          (match id with
+           | Some id -> module_idents := (id, m) :: !module_idents
+           | None -> ());
+          gen_tail f env self body)
   | Texp_apply (fn, args) ->
+      let fn = canon_ident fn in
       let args = supplied_args args in
       if List.exists (fun a -> a = None) args then begin
         (* An application with holes builds a wrapper closure, so it
@@ -12567,6 +12893,13 @@ let compile ~source_name units =
      lone queue.ml that uses Queue honest: its own exceptions keep
      the bare prefix its file name gives them. *)
   let seen_units = ref [] in
+  (* The calls themselves wait until every unit has generated, so
+     main can hand them to intermediate segment functions when there
+     are too many to hold itself. Main used to grow by about ten
+     lines per chunk with no gate on it at all: 87 modules reached
+     1,532 lines, and the whole target program would have crossed
+     sci's warning on bookkeeping alone. *)
+  let init_ops = ref [] in
   List.iter
     (fun (unit_name, structure) ->
       let display_prefix =
@@ -12582,7 +12915,7 @@ let compile ~source_name units =
       let items = ref structure.str_items in
       let env = ref [] and m = ref empty_module in
       let carry = ref None in
-      let carry_reg = ref (imm_reg f 0L) in
+      init_ops := `Reset :: !init_ops;
       while !items <> [] do
         incr init_counter;
         let name =
@@ -12650,19 +12983,7 @@ let compile ~source_name units =
         in
         emit g "return %s" result;
         init_funcs := (name, gb, carry_param, g) :: !init_funcs;
-        (* Init chunks do not run under the trampoline, so main does
-           the trampoline's job here: remember the shadow top, and
-           put it back when the chunk returns, however it returned.
-           The carry block is mirrored into main's own frame before
-           the restore, which is what keeps it alive between
-           chunks. *)
-        let saved_top = fresh f in
-        emit f "%s = call @ocaml_gc_shadow_top()" saved_top;
-        let r = fresh f in
-        emit f "%s = call @%s(%s, %s)" r name bounce !carry_reg;
-        emit f "call @ocaml_gc_shadow_restore(%s)" saved_top;
-        carry_reg := r;
-        check_exn f
+        init_ops := `Call name :: !init_ops
       done;
       (* A lone buffer.ml keeps Buffer as its display prefix but
          must not take the vendored unit's place in the table;
@@ -12671,6 +12992,67 @@ let compile ~source_name units =
       if not (List.mem_assoc unit_name !unit_modules) then
         unit_modules := (unit_name, !m) :: !unit_modules)
     units;
+  (* Run the initialization calls, in main when they fit there and
+     through segment functions when they do not. A segment has an
+     init chunk's own signature, (bounce, carry) to carry, so the
+     carry threads through a boundary that falls inside a unit
+     exactly as it threads between chunks, and grouping the segment
+     calls again costs nothing to write for a program with thousands
+     of chunks. An exception returns from the segment on the flag,
+     because a segment has no handler of its own, and the caller
+     checks the flag after every call either way, so the uncaught
+     diagnostic still comes from main. Small programs emit the same
+     calls in the same order they always did. *)
+  let emit_init_ops g carry ops =
+    List.fold_left
+      (fun carry -> function
+        | `Reset -> imm_reg g 0L
+        | `Call name ->
+            (* Init chunks do not run under the trampoline, so the
+               caller does the trampoline's job here: remember the
+               shadow top, and put it back when the chunk returns,
+               however it returned. The carry block is mirrored
+               into the caller's own frame before the restore, which
+               is what keeps it alive between chunks. *)
+            let saved_top = fresh g in
+            emit g "%s = call @ocaml_gc_shadow_top()" saved_top;
+            let r = fresh g in
+            emit g "%s = call @%s(%s, %s)" r name g.bounce carry;
+            emit g "call @ocaml_gc_shadow_restore(%s)" saved_top;
+            check_exn g;
+            r)
+      carry ops
+  in
+  let rec segment_init ops =
+    if List.length ops <= 64 then ops
+    else begin
+      let rec groups acc cur n = function
+        | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+        | op :: rest ->
+            if n >= 64 then groups (List.rev cur :: acc) [ op ] 1 rest
+            else groups acc (op :: cur) (n + 1) rest
+      in
+      segment_init
+        (List.map
+           (fun group ->
+             incr init_counter;
+             let name =
+               Printf.sprintf "ocaml_init_segment_%d" !init_counter
+             in
+             let gb = rename "bounce" in
+             let g = new_func gb in
+             let carry_param = rename "carry" in
+             emit g "return %s" (emit_init_ops g carry_param group);
+             init_funcs := (name, gb, carry_param, g) :: !init_funcs;
+             `Call name)
+           (groups [] [] 0 ops))
+    end
+  in
+  let ops = segment_init (List.rev !init_ops) in
+  (* Unsegmented calls start with a unit's reset, which is the
+     carry; segment calls need one handed in. *)
+  let carry0 = match ops with `Reset :: _ -> "" | _ -> imm_reg f 0L in
+  let _ = emit_init_ops f carry0 ops in
   (* Normal exit runs the at_exit chain, which ends in flush_all,
      so unclosed files and buffered stdout land. An uncaught
      exception runs it too, before the diagnostic, probed: the
@@ -12694,6 +13076,16 @@ let compile ~source_name units =
   emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
   emit f "call @ocaml_uncaught(%s)" bounce;
   emit f "return 2";
+  (* Main gets the gate every other function already had. Segmented
+     initialization should keep it far from the line, so crossing it
+     means something else is growing main and deserves to be heard
+     about here rather than from the backend. *)
+  if f.lines > 2000 then
+    unsupported Location.none
+      "generated main still has %d lines after segmenting \
+       initialization (sci warns past 2000 and refuses past 5000; \
+       something other than the init calls is growing it)"
+      f.lines;
   let bodies = Buffer.create 4096 in
   while not (Queue.is_empty code_queue) do
     let cd = Queue.pop code_queue in
@@ -15674,7 +16066,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.2 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.6 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
