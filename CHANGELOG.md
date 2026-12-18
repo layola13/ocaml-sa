@@ -4,6 +4,44 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.26 — chunk 身份由 kept 摘要合成，不再哈希整份文本
+
+- 上一节留下的靶子：split 的 chunks 段约 0.5s，chunk_pieces 加
+  150MB sha256，只为学 325/326 个 chunk 没动。现在索引升 v3，
+  每函数带 kept 摘要：DCE 用原 item span 的摘要（进 parse 摘要
+  缓存，worker 里算，摘要版本 dce-summary-4）、kept 位图、解析后
+  的 slot 行、被改写的 init 调用、从上一 fragment 继承的 trivia
+  合成。chunk 身份是这些摘要加拆分器自己放的 header 行（preamble、
+  extern/const head、foreign 声明）、chunk 名、stamp 输入，计数
+  分段 framing；命中 chunk 不拼 pieces、不哈希文本，stale 才写。
+  唯一不精确是保守方向：kept 函数里一条 dead 行移动会移原摘要、
+  重编该 chunk，哈希文本本可命中；反方向漏输入静默旧对象是这节
+  审计的重点，新语料 test/chunk_identity.py 39 例逐个点名
+  （kept 集移动、slot 区移动、SA_* 开关、backend 同 size 同
+  mtime 替换靠 inode 识别、删 chunk .sa、篡改 stamp、v2 索引
+  回退文本哈希、v3 坏 digest 拒绝索引走文本、合成 fragment 验
+  pending trivia/slot/rewrite 三处 extras）。stamp 输入扩到
+  backend stat 身份与全部 SA_* 环境变量，热截止同口径；升级
+  首编 finish+as 全重跑一遍，.s 由 bear 批量缓存供。bear 新头
+  内容触发执行风险检查，未 checkout/构建/测试，pin 保持
+  f8a20a0，SA_NO_CONSTPROP=1 不动，等用户明确放行。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试）：chunks 段 0.49-0.76s 墙钟降到 0.17-0.22；冷编
+  151.7/188.9（load 1.53-1.72，v0.1.25 为 136.3/185.5 load 0.78，
+  冷编仍是 bear 段不冒认收益）；热 0.28/0.27；main 真改
+  11.59/5.78（load 约 0.9）；json 变长两轮 4.82/5.14 与
+  4.43/4.73。墙钟与 CPU 的差仍是共享 cell 与 ld 页缓存。
+  json/main 编辑后 326 个 chunk 与 kept .sa 文件路径切的逐字节
+  相同。细节在 docs/COMPILE-PERF.md，证据
+  komodo-evidence/ococ-compile-0.1.26/。
+- 门禁：全量 215 过 1 败，唯一败 signals 段 pty.real 30s 超时，
+  单项复跑 signals 全绿（12 PASS，FAILURES: none），按负载波动记
+  不冒充全绿；chunk-identity 39、compile-perf 41、seplink 26、
+  unit-cache 12、dce-cache 18 同绿，sweep 1344/1344，snapshot 与
+  snapshot-dce 逐字节未动。门禁中途 VM 重启一次、参考侧 ocamlrun
+  缺失两次污染读数，均作废重跑，证据
+  komodo-evidence/gates/gate-0.1.26d.log。
+
 ## 0.1.25 — 摘要打包，调度不再重扫，热构建 0.3s
 
 - DCE 摘要读是上一节留下的靶子（2392 文件 107MB，Marshal 分配

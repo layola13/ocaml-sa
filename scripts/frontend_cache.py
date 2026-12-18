@@ -129,21 +129,29 @@ def check(a, cmd, t0):
         stored = open(a.check).read().strip()
     if stored != key or not os.path.exists(a.out):
         return 3
-    # The splitter's stamp tail: backend, its size and mtime, the
-    # chunk budgets, constprop, the linker. The frontend key cannot
-    # see any of those move, and a hot hit that skipped a backend
-    # swap would serve the old backend's binary as the new one's.
-    # The linker choice spells split_units.py's choose_linker; keep
-    # them in step.
+    # The splitter's stamp tail: the backend's stat identity, the
+    # chunk budgets, constprop, every SA_* variable's digest, the
+    # linker. The frontend key cannot see any of those move, and a
+    # hot hit that skipped a backend swap or an emission switch
+    # would serve the old setting's binary as the new one's. Each
+    # piece spells split_units.py's version (backend_identity,
+    # sa_env_items, choose_linker); keep them in step, or the hot
+    # path misses and only the chunk cutoff saves the build.
     try:
         st = os.stat(a.backend)
         linker = (os.environ.get("OCAML_SA_LD")
                   or shutil.which("ld.lld") or "ld")
-        tail = "%s %d %d %s %s constprop=%s ld=%s" % (
-            a.backend, st.st_size, int(st.st_mtime),
+        backend_id = "%s:%d:%d:%d:%d" % (
+            a.backend, st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns)
+        sa_env = hashlib.sha256(json.dumps(sorted(
+            (k, v) for k, v in os.environ.items()
+            if k.startswith("SA_"))).encode()).hexdigest()
+        tail = "%s %s %s constprop=%s saenv=%s ld=%s" % (
+            backend_id,
             os.environ.get("OCAML_SA_UNIT_LINES", "60000"),
             os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
-            os.environ.get("SA_NO_CONSTPROP", ""), linker)
+            os.environ.get("SA_NO_CONSTPROP", ""), sa_env, linker)
         stamp = open(a.stamp).read().strip()
     except OSError:
         return 3

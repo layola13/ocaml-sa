@@ -338,6 +338,18 @@ else
   echo "FAIL dce-cache"; sed 's/^/  /' "$WORK/dce_cache.log"
   fail=$((fail+1)); failed="$failed dce-cache"
 fi
+# Chunk identity from kept digests (index v3): every input the
+# identity might miss is a silent stale object, so the corpus walks
+# them -- body and dead-line edits, kept-set moves, slot regions,
+# SA_* toggles, a replaced backend, deleted chunk files, tampered
+# stamps, budgets, the linker, v2 and malformed indexes, and the
+# DCE extras through synthetic fragments.
+if python3 "$HERE/test/chunk_identity.py" > "$WORK/chunk_identity.log" 2>&1; then
+  echo "ok   chunk-identity: $(tail -n 1 "$WORK/chunk_identity.log")"; pass=$((pass+1))
+else
+  echo "FAIL chunk-identity"; sed 's/^/  /' "$WORK/chunk_identity.log"
+  fail=$((fail+1)); failed="$failed chunk-identity"
+fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
 # and raw input on a real pty, and the two honest gaps (no recorded

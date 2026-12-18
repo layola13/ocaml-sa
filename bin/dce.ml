@@ -383,6 +383,20 @@ type item = {
   i_body_refs : (int * string) list; (* unknown items only *)
   i_vtable : string option; (* consts: the splitter's regex, answered *)
   i_func : func_parse option;
+  i_digest : string;
+    (* Functions only: the digest of the item's whole original span
+       in its fragment, trivia through last body line, symbolic
+       slots still symbolic. It is computed where the summary is,
+       in a worker on the build that generates the unit, and carried
+       in the summary, so an edit build never re-hashes unchanged
+       text to name it. The emit loop combines it with the kept
+       bitmap and everything emission changed -- resolved slot
+       lines, a rewritten init call, trivia inherited from an
+       earlier fragment -- into the kept digest the split index
+       carries, which is what lets a chunk's identity be composed
+       from its items instead of hashed out of 150MB of text.
+       Empty for consts and externs: the splitter places only
+       their head line, short enough to hash where it stands. *)
 }
 
 (* Lines are offsets into the fragment text, which the caller keeps.
@@ -748,10 +762,18 @@ let parse_fragment ~first text =
         List.rev !acc
       end
     in
+    let i_digest =
+      if kind <> Func then ""
+      else begin
+        let start = p_off.(trivia) in
+        let stop = if upto < !count then p_off.(upto) else n in
+        Digest.to_hex (Digest.substring text start (stop - start))
+      end
+    in
     { i_kind = kind; i_name = name; i_trivia = trivia; i_head = head;
       i_end = upto; i_head_refs = head_refs; i_body_refs = body_refs;
       i_vtable = (if kind = Const then vtable_target head_text else None);
-      i_func = func }
+      i_func = func; i_digest }
   in
   let p_items = Array.of_list (List.rev_map build_item !items) in
   { p_off = pack_ints p_off; p_nlines = !count;
@@ -1335,7 +1357,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-3"
+let summary_version = "dce-summary-4"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -2158,10 +2180,37 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      program an extra time on the way. *)
   let out = Buffer.create (max 65536 (total_text - (total_text / 16))) in
   let lines_after = ref 0 in
+  (* The kept digest's extras, collected while a function item is
+     emitted: every line emission changed from the original span
+     the item digest names. A slot line is spelled resolved, because
+     the offset it lands on is the linked program's, not the
+     fragment's -- a unit growing past its slot region moves its
+     referrers' text without moving their fragments, and an identity
+     that missed that would serve the old offsets silently. A
+     rewritten init call is spelled with its line, because which
+     call vanished is not in the kept bitmap. Length-prefixed, in
+     emission order, so no two different extra sequences spell the
+     same bytes. [None] outside a function item: consts and externs
+     are placed by head line alone and the splitter hashes that. *)
+  let identity_extras : Buffer.t option ref = ref None in
+  let note_extra tag s =
+    match !identity_extras with
+    | None -> ()
+    | Some b ->
+        (* By hand, not Printf: this runs per kept slot line, and
+           there are hundreds of thousands of them. *)
+        Buffer.add_char b tag;
+        Buffer.add_string b (string_of_int (String.length s));
+        Buffer.add_char b ':';
+        Buffer.add_string b s
+  in
   let emit_line fi i =
     let p = parsed.(fi) in
-    if Bytes.get p.p_slot_ref i <> '\x00' then
-      Buffer.add_string out (resolve (line_string texts.(fi) p i))
+    if Bytes.get p.p_slot_ref i <> '\x00' then begin
+      let resolved = resolve (line_string texts.(fi) p i) in
+      note_extra 'S' resolved;
+      Buffer.add_string out resolved
+    end
     else begin
       let a, b = line_range texts.(fi) p i in
       Buffer.add_substring out texts.(fi) a (b - a)
@@ -2218,7 +2267,61 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      in a list would cost the splitter nothing, but a missing name
      would cost the link. *)
   let stamp = ref 0 in
-  let index_item it start head_start head_end nbody item_lines calls amps =
+  (* A function's kept identity, composed rather than hashed out of
+     the emitted bytes: the original span's digest (from the parse
+     summary), the trivia inherited from earlier fragments spelled
+     by digest -- it is not in the span, and the first item of a
+     fragment carries the previous fragment's tail -- the kept
+     bitmap, and the extras emission collected. Together they pin
+     the emitted span exactly: the span's lines are the original
+     lines the bitmap keeps, in order, with slot lines and a
+     rewritten call replaced by the extras in the order they were
+     emitted. The one inexactness is deliberate and conservative:
+     a dead line moving inside the span moves the original digest
+     and rebuilds the chunk, where hashing the emitted text would
+     have hit. That costs one chunk on a dead-code edit; the other
+     direction -- an identity that misses an input and serves a
+     stale object -- is the one this composition is audited
+     against, input by input, in test/chunk_identity.py. *)
+  let kept_digest it g pending_ranges extras =
+    (* Nested digests rather than one buffer holding the bitmap
+       and extras: Digest.bytes hashes the bitmap where it stands,
+       and emit's heap is already carrying the summaries, so
+       copying five megabytes of bitmaps through a scratch buffer
+       per build showed up as GC in this phase. Each component is
+       fixed-width hex or a tagged line, so the composition is
+       unambiguous. *)
+    let b = Buffer.create 160 in
+    Buffer.add_string b "ocaml-sa-kept-1\n";
+    Buffer.add_string b it.i_digest;
+    Buffer.add_char b '\n';
+    List.iter
+      (fun (f, a, bb) ->
+        if bb > a then begin
+          let p = parsed.(f) in
+          let start = packed_get p.p_off a in
+          let stop =
+            if bb < p.p_nlines then packed_get p.p_off bb
+            else String.length texts.(f)
+          in
+          Buffer.add_char b 'P';
+          Buffer.add_string b
+            (Digest.to_hex
+               (Digest.substring texts.(f) start (stop - start)));
+          Buffer.add_char b '\n'
+        end)
+      pending_ranges;
+    Buffer.add_char b 'K';
+    Buffer.add_string b (Digest.to_hex (Digest.bytes g.g_kept));
+    Buffer.add_string b "\nE";
+    Buffer.add_string b
+      (if Buffer.length extras = 0 then "-"
+       else Digest.to_hex (Digest.string (Buffer.contents extras)));
+    Buffer.add_char b '\n';
+    Digest.to_hex (Digest.string (Buffer.contents b))
+  in
+  let index_item it start head_start head_end nbody item_lines calls amps
+      digest =
     let kind =
       match it.i_kind with
       | Func -> "f"
@@ -2235,9 +2338,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
       (* Version 2 adds the item's emitted line count (trivia, head
          and kept body) as an eleventh field, so the splitter can
          report a chunk's .sa lines without scanning 150MB for
-         newlines. Everything else is version 1's shape. Spelled
-         into the buffer by hand: a Printf per item, 77k of them
-         with two list concats each, was a visible slice of emit. *)
+         newlines. Version 3 adds a twelfth: a function's kept
+         digest, composed above, so a chunk's identity is its
+         items' digests and header lines rather than a sha256 over
+         its 150MB of text; consts and externs spell "-" because
+         the splitter places only their head line and hashes that
+         where it stands. Everything else is version 1's shape.
+         Spelled into the buffer by hand: a Printf per item, 77k of
+         them with two list concats each, was a visible slice of
+         emit. *)
       let add_int n =
         Buffer.add_string index (string_of_int n);
         Buffer.add_char index ' '
@@ -2268,6 +2377,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
       add_names calls;
       add_names amps;
       Buffer.add_string index (string_of_int item_lines);
+      Buffer.add_char index ' ';
+      Buffer.add_string index digest;
       Buffer.add_char index '\n'
     end
   in
@@ -2277,6 +2388,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
     Buffer.length out
   in
   let pending = ref [] in (* trailing trivia ranges, (fragment, a, b) *)
+  (* One extras buffer for the whole emit, cleared per function:
+     77k items allocating one each was GC pressure in a phase whose
+     heap already carries the summaries. *)
+  let extras = Buffer.create 256 in
   for fi = 0 to nfrag - 1 do
     let p = parsed.(fi) in
     let ref_stamp = Array.make (Array.length p.p_ref_names) 0 in
@@ -2298,6 +2413,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                 live_externs.(Hashtbl.find extern_id it.i_name)
             | _ -> true
           in
+          let pending_ranges = if ii = 0 then !pending else [] in
           let trivia_ranges =
             if ii = 0 then begin
               let rs = !pending @ [ (fi, it.i_trivia, it.i_head) ] in
@@ -2307,12 +2423,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
             else [ (fi, it.i_trivia, it.i_head) ]
           in
           if keep then begin
+            let id = item_func.(fi).(ii) in
+            if it.i_kind = Func && id >= 0 then begin
+              Buffer.clear extras;
+              identity_extras := Some extras
+            end;
             let start = Buffer.length out in
             List.iter (fun (f, a, b) -> emit_range f (a, b)) trivia_ranges;
             let head_start = Buffer.length out in
             emit_line fi it.i_head;
             let head_end = Buffer.length out - 1 in
-            let id = item_func.(fi).(ii) in
             let nbody = ref 0 in
             let calls = ref [] and amps = ref [] in
             if it.i_kind = Func && id >= 0 then begin
@@ -2343,6 +2463,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                          looking for a function the program does not
                          define. So no references are collected. *)
                       flush b;
+                      note_extra 'R' (string_of_int b ^ ":" ^ res);
                       Printf.bprintf out "    %s = 1\n" res;
                       incr lines_after
                   | None ->
@@ -2377,11 +2498,17 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
               nbody := it.i_end - it.i_head - 1;
               emit_range fi (it.i_head + 1, it.i_end)
             end;
+            identity_extras := None;
             let trivia_lines =
               List.fold_left (fun a (_, x, y) -> a + (y - x)) 0 trivia_ranges
             in
+            let digest =
+              if it.i_kind = Func && id >= 0 then
+                kept_digest it funcs.(id) pending_ranges extras
+              else "-"
+            in
             index_item it start head_start head_end !nbody
-              (trivia_lines + 1 + !nbody) !calls !amps
+              (trivia_lines + 1 + !nbody) !calls !amps digest
           end)
         p.p_items;
       let a, b = p.p_tail in
@@ -2400,7 +2527,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
     if not !index_ok then None
     else
       Some
-        (Printf.sprintf "ocaml-sa-split-index 2 %d %s\npreamble %d\n%s"
+        (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
            (Buffer.length out)
            (if sa_digest then
               Digest.to_hex (Digest.string (Buffer.contents out))

@@ -514,3 +514,114 @@ CPU with DCE at 1.43. Cold is still bear's segment: `as` at about
 batch's 89.9. The 326 chunk files after the json edit are
 byte-identical to the ones cut from a kept .sa through the file
 path. Evidence is in komodo-evidence/ococ-compile-0.1.25/.
+
+## Chunk identity from kept digests, not from the text
+
+The previous section left the splitter's chunks phase as the target:
+about 0.5s on an edit, `chunk_pieces` plus a sha256 over 150MB, paid
+to learn that 325 of 326 chunks were already built. It also left the
+warning that makes this its own section: an identity composed from
+digests that misses an input serves a stale object silently. So the
+inputs were enumerated before any code moved. A chunk's object is
+determined by its name (spelled in the header comment), the
+preamble, the extern heads it declares (all of them, for the
+runtime), the foreign declarations, the const heads it carries, each
+function's emitted span in order, the backend, every environment
+variable that steers backend emission, and the splitter's own
+assembly and finishing shape. A function's emitted span is
+determined by its original span in its fragment, which body lines
+DCE kept, the resolved text of its slot lines (the offset is the
+linked program's, and a unit growing past its slot region moves its
+referrers without moving their fragments), a rewritten init call
+and which line it was, and the trivia inherited from the previous
+fragment's tail, which is not in the span at all.
+
+Index version 3 carries that composition per function: the original
+span's digest, computed where the parse summary is -- in a worker,
+on the build that generates the unit, carried in the summary
+(`dce-summary-4`) -- the kept bitmap's digest, and the extras
+emission collected, nested-digest style so emit does not copy five
+megabytes of bitmaps through a scratch buffer on a heap already
+carrying the summaries. Consts and externs spell `-`: the splitter
+places only their head line and hashes that where it stands, which
+is also what keeps a foreign function's body from moving the chunks
+that only declare it. The chunk identity is a count-framed line list
+-- identity version, stamp inputs, name, preamble, extern heads,
+foreign declarations as placed, const heads, kept digests -- hashed
+once. A hit builds no pieces; a stale chunk builds them to write,
+exactly as before, and the sets both paths use come from one
+function so they cannot disagree about what a chunk carries. A
+version 1 or 2 index, or the text path, has no kept digests and
+keeps the old identity, a hash over the chunk text; a malformed
+version 3 digest refuses the whole index for the text rather than
+naming chunks with a digest nobody composed. The index grew from
+10.71MB to 11.65MB on the big target.
+
+The stamp inputs widened with it, because they were the other half
+of the same audit. The backend is named by stat identity -- device,
+inode, size, nanosecond mtime -- so a backend replaced at the same
+size and timestamp still misses, where size-plus-seconds could not
+tell them apart. Every `SA_*` variable is in, not the known ones:
+bear adds emission switches per segment, and enumerating them here
+would silently keep the other setting's objects the day a new one
+appears; `SA_NO_CONSTPROP` rides along, which is what retires the
+constprop-off objects when compile.sh drops it. The hot cutoff in
+`frontend_cache.py` spells the same tail. A deleted chunk `.sa`
+beside a live stamp no longer hits. The price is one upgrade build
+of finish+`as` over every chunk, with bear's batch cache serving
+the `.s`, the same price the constprop stamp charged. The one
+inexactness is conservative and pinned by a test: a dead line
+moving inside a kept function moves its original digest and
+rebuilds the chunk, where hashing the emitted text would have hit.
+A wholly dead item is in no kept digest and costs nothing.
+
+`test/chunk_identity.py` is the corpus, 39 cases walking the inputs:
+body and dead-line edits, a dropped and restored reference moving
+the kept set in an untouched unit, a slot region moving under a
+referrer, a string const, an `SA_*` toggle the backend does not
+know, a backend replaced at the same size and mtime, a deleted
+chunk file, a tampered stamp, a deleted object, budgets, the linker
+(which must not move chunk identity), version 2 falling back to the
+text hash with identical chunks, a malformed digest refusing the
+index, synthetic fragments against `bin/dce.ml` for the three
+extras no OCaml source can isolate (inherited trivia, a resolved
+slot offset, a rewritten init call), and identity against pieces on
+a real program -- same sets, same line counts, a foreign body
+moving only its owner's chunk.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+content triggered an execution-risk check and was not checked out,
+built or tested; the pin stays f8a20a0 with `SA_NO_CONSTPROP=1`,
+pending the user's explicit go-ahead. The chunks phase is the
+reading this section claims: 0.49-0.76s of wall on an edit in
+v0.1.25, 0.17-0.22s here, across the main and json edits below.
+Emit, which now composes the digests, read 0.44-0.71s of CPU across
+rounds against 0.41 in v0.1.25's profile round; the shared cell's
+CPU accounting moves that much between rounds, so the net is
+claimed at the phase level, not the build level.
+
+| build | wall | CPU | v0.1.25 wall / CPU |
+|---|---|---|---|
+| cold | 151.7s | 188.9s | 136.3 / 185.5 |
+| hot, nothing moved | 0.28s | 0.27s | 0.32 / 0.30 |
+| main.ml, one real line | 11.59s | 5.78s | 10.8 / 4.29 |
+| json.ml, length-changing body edit | 4.82 / 4.43s | 5.14 / 4.73s | 10.2 / 4.94 |
+
+Load ran about 1.5-1.7 on the cold build against 0.78 for
+v0.1.25's, and `ld` page cache moved the incremental wall the other
+way, so neither cold nor incremental wall is claimed; CPU is the
+comparison and it is in the same band within the cell's noise, with the
+chunks phase cut underneath it. Cold is still bear's segment:
+backend batch 91.2s of work, `as` 83.3, finish 30.2, split 1.70 of
+which chunks 0.70 -- every chunk stale, pieces written as before.
+The 326 chunk files after the edits are byte-identical to the ones
+cut from a kept `.sa` through the file path and the version 3
+index. Evidence is in komodo-evidence/ococ-compile-0.1.26/.
+The gate ran 215 passed, 1 failed: the signals section's pty.real
+30s timeout, which reran green alone (12 PASS), recorded as load
+variance rather than claimed as a clean gate -- the same shape
+v0.1.24's gate had. Chunk-identity 39, compile-perf 41, seplink 26,
+unit-cache 12 and dce-cache 18 are green inside it, sweep
+1344/1344, and both snapshots are byte-identical, because this
+section changed how chunks are named, not what they contain.

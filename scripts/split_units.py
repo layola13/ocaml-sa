@@ -108,9 +108,25 @@ process parses 77k items and partitions them, and the chunk phase
 waits for the drain. Index version 2 adds each item's emitted line
 count, which is what lets a chunk's .sa lines be arithmetic instead
 of a newline scan over 150MB; version 1 indexes still read, with
-the scan as their fallback. Chunk text is hashed and, when stale,
-written piece by piece from slices of the SA, so an unchanged chunk
-costs a hash and no 150MB join. Linking prefers ld.lld when it is
+the scan as their fallback. Index version 3 adds each function's
+kept digest -- DCE composes it from the item's original span, the
+kept bitmap, resolved slot lines, a rewritten init call and
+inherited trivia, the full input list audited in bin/dce.ml -- and
+a chunk's identity is composed from those digests plus the header
+lines the splitter itself places (preamble, extern and const heads,
+foreign declarations), the chunk name, and the stamp inputs below.
+An unchanged chunk therefore costs neither a join nor a sha256
+over its text, and its pieces are built only when it is stale and
+has to be written. A version 1 or 2 index, or the text path, has
+no kept digests and keeps the old identity: a hash over the chunk
+text itself, pieces and all. The stamp inputs are the backend's
+stat identity (device, inode, size, mtime in nanoseconds -- a
+rebuilt or replaced backend misses even at the same size), every
+SA_* environment variable (they steer backend emission, bear adds
+new ones per segment, and a toggle must not keep the other
+setting's objects), and an identity version that moves whenever
+chunk assembly or assembly finishing changes shape. Linking
+prefers ld.lld when it is
 on PATH (OCAML_SA_LD overrides): on the big target it links the
 326 objects in about 0.15s against GNU ld's 0.4s warm, at about a
 megabyte of binary size, and the build stamp carries the linker so
@@ -132,6 +148,14 @@ import subprocess
 import sys
 import time
 
+# The chunk identity's version. It moves whenever chunk assembly
+# (chunk_pieces, chunk_sets) or assembly finishing (finish_asm)
+# changes what object a given chunk text produces, because the
+# identity is a claim about the object, not only about the text:
+# a splitter that started placing a const differently must not
+# keep the old placement's objects under a matching stamp.
+CHUNK_IDENTITY = b"ocaml-sa-chunk-1"
+
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 CALL_REF = re.compile(r"\bcall @(%s)" % IDENT)
 AMP_REF = re.compile(r"&(%s)" % IDENT)
@@ -152,12 +176,13 @@ class Item:
     never has to look inside a body at all.
     """
     __slots__ = ("kind", "name", "order", "nbody", "nlines", "vt",
-                 "calls", "amps",
+                 "calls", "amps", "digest",
                  "_sa", "_span", "_head_span", "_text", "_head")
 
     def __init__(self, kind, name, order):
         self.kind, self.name, self.order = kind, name, order
         self.nbody, self.nlines, self.vt = 0, None, None
+        self.digest = None
         self.calls, self.amps = set(), set()
         self._sa = self._span = self._head_span = None
         self._text = self._head = None
@@ -233,7 +258,8 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
         if sa_len is None:
             sa_len = len(sa)
         if (len(head) != 4 or head[0] != b"ocaml-sa-split-index"
-                or head[1] not in (b"1", b"2") or int(head[2]) != sa_len
+                or head[1] not in (b"1", b"2", b"3")
+                or int(head[2]) != sa_len
                 or head[3] != want):
             sys.stderr.write("ocaml-sa: separate: the split index does "
                              "not describe this .sa; reading the text\n")
@@ -270,6 +296,21 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 # leaves the line count to be scanned out of the
                 # text.
                 it.nlines = int(f[10]) if len(f) > 10 else None
+                # Version 3's twelfth field: the kept digest, 32
+                # hex digits. A malformed one refuses the whole
+                # index for the text rather than naming a chunk
+                # with a digest nobody composed -- fromhex raises
+                # ValueError, which the handler below turns into
+                # the text path. Older indexes leave it None and
+                # chunk identity hashes the text, as it did.
+                if head[1] == b"3":
+                    if len(f) <= 11 or len(f[11]) != 32:
+                        raise ValueError("kept digest field for %s"
+                                         % it.name)
+                    bytes.fromhex(f[11].decode())
+                    it.digest = f[11]
+                else:
+                    it.digest = None
                 it.vt = None
                 # Lists, not sets: DCE already deduplicated them,
                 # and building 77k sets to iterate them once was a
@@ -288,6 +329,9 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 it._span = None
                 it.nbody = 0
                 it.nlines = None
+                it.digest = None
+                if head[1] == b"3" and (len(f) <= 11 or f[11] != b"-"):
+                    raise ValueError("kept digest field for %s" % it.name)
                 it.vt = None if f[7] == b"-" else f[7].decode()
                 it.calls = []
                 it.amps = []
@@ -509,22 +553,14 @@ def partition(items, budget_lines, budget_funcs):
     return chunks, funcs, consts, externs, vt, notes
 
 
-def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
-                 view):
-    """One chunk's .sa as pieces, in the order the joined file had.
+def chunk_sets(chunk, funcs, consts, externs, vt):
+    """The header sets a chunk's text is built from.
 
-    The pieces are slices of the SA (memoryviews, no copy) and the
-    small synthesized heads. Hashing them with a newline after each
-    is hashing the joined text, and writing them the same way is
-    writing it, so an unchanged chunk -- 325 of 326 on an edit --
-    never pays for a join of its text, and the changed one never
-    pays for a second copy. The line count is arithmetic on the
-    same pieces: one newline per piece from the join, plus each
-    function item's internal newlines, which the index's line count
-    knows (trivia, head and kept body, minus the last line's own
-    newline, which the span excludes and the join puts back). A
-    version 1 index does not carry the count, and there the scan
-    over the piece is the fallback.
+    Shared by the pieces and by the identity, because the two
+    disagreeing about which consts a chunk carries is exactly the
+    stale-object shape the identity exists to avoid: the identity
+    must name everything the pieces would place, no more and no
+    less.
     """
     local = {it.name for it in chunk["funcs"]}
     wanted_consts, foreign, used_externs = set(), set(), set()
@@ -544,13 +580,95 @@ def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
         # runtime calls: the backend emits a builtin because it was
         # declared, and this object is where all of them live.
         used_externs = set(externs)
-    # Names in program order, sorted as (order, name) tuples: the
-    # key-function form called orders.get once per name per chunk,
-    # 54k Python calls on an edit to sort lists whose order the
-    # items already know.
+    return wanted_consts, foreign, used_externs
+
+
+def chunk_identity(chunk, preamble, funcs, consts, externs, vt, orders,
+                   view, stamp_inputs):
+    """A chunk's identity without hashing its text, or None.
+
+    None when any function lacks a kept digest -- a version 1 or 2
+    index, or the text path -- and the caller falls back to hashing
+    the pieces, the identity this replaces.
+
+    The preimage is a line list with a count before each section,
+    so section boundaries cannot shift: the identity version and
+    stamp inputs, the chunk name (it is spelled in the header
+    comment), the preamble lines, the extern heads in program
+    order, the foreign declarations as placed, the const heads,
+    and each function's kept digest in chunk order. Every element
+    is a single line -- heads and preamble by construction, digests
+    hex, stamp inputs json -- so joining with newlines is an
+    unambiguous encoding. What is not here is as deliberate: the
+    budgets, because the partition they produced is already in the
+    sets and the function list, and the linker, because it does
+    not change the object; the build stamp carries that for the
+    relink decision. The line count is the pieces' arithmetic
+    without the pieces.
+    """
+    if any(it.digest is None for it in chunk["funcs"]):
+        return None
+    wanted_consts, foreign, used_externs = chunk_sets(
+        chunk, funcs, consts, externs, vt)
+    in_order = orders.__getitem__
+    lines = [CHUNK_IDENTITY, stamp_inputs,
+             chunk["name"].encode(),
+             str(len(preamble)).encode()]
+    lines.extend(preamble)
+    used = sorted(used_externs, key=in_order)
+    lines.append(str(len(used)).encode())
+    for name in used:
+        lines.append(bytes(externs[name].head_piece(view)))
+    foreign_ordered = sorted(foreign, key=in_order)
+    lines.append(str(len(foreign_ordered)).encode())
+    for name in foreign_ordered:
+        head = bytes(funcs[name].head_piece(view))
+        if not head.endswith(b":"):
+            die("function header without its colon: %r" % head[:120])
+        lines.append(b"@extern " + head[1:-1])
+    wanted = sorted(wanted_consts, key=in_order)
+    lines.append(str(len(wanted)).encode())
+    for name in wanted:
+        lines.append(bytes(consts[name].head_piece(view)))
+    lines.append(str(len(chunk["funcs"])).encode())
+    for it in chunk["funcs"]:
+        lines.append(it.digest)
+    digest = hashlib.sha256(b"\n".join(lines)).hexdigest()
+    # The pieces' line arithmetic: comment, preamble, externs,
+    # foreign, a blank, consts, then a blank and the item per
+    # function.
+    sa_lines = (1 + len(preamble) + len(used) + len(foreign_ordered)
+                + 1 + len(wanted))
+    for it in chunk["funcs"]:
+        sa_lines += 2 + (it.nlines - 1 if it.nlines is not None
+                         else bytes(it.text_piece(view)).count(b"\n"))
+    return digest, sorted(foreign), sorted(wanted_consts), sa_lines
+
+
+def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
+                 view):
+    """One chunk's .sa as pieces, in the order the joined file had.
+
+    The pieces are slices of the SA (memoryviews, no copy) and the
+    small synthesized heads. Writing them with a newline after each
+    is writing the joined text, so a stale chunk never pays for a
+    join of its text, and an unchanged one is never built at all:
+    its identity came from the index digests. The line count is
+    arithmetic on the same pieces: one newline per piece from the
+    join, plus each function item's internal newlines, which the
+    index's line count knows (trivia, head and kept body, minus the
+    last line's own newline, which the span excludes and the join
+    puts back). A version 1 index does not carry the count, and
+    there the scan over the piece is the fallback.
+    """
+    wanted_consts, foreign, used_externs = chunk_sets(
+        chunk, funcs, consts, externs, vt)
+
     def in_order(names):
-        return [name for _, name in sorted((orders[name], name)
-                                            for name in names)]
+        # Program order, keyed by the dict's own getitem: a Python
+        # key function per name was a visible slice of the chunks
+        # phase on an edit.
+        return sorted(names, key=orders.__getitem__)
 
     out = []
     out.append(("// %s, split from the whole-program .sa after DCE by "
@@ -870,6 +988,36 @@ def choose_linker():
             or shutil.which("ld.lld") or "ld")
 
 
+def backend_identity(path, st):
+    # Device, inode, size and nanosecond mtime: a backend rebuilt
+    # in place moves the mtime, one replaced by rename moves the
+    # inode, and either must miss every stamp even when the size
+    # and the second-granularity mtime the old stamp carried happen
+    # to match. Deliberately forging all four is tampering, the
+    # same trust the index already gets. Spelled the same in
+    # scripts/frontend_cache.py's hot cutoff -- keep them in step.
+    return "%s:%d:%d:%d:%d" % (path, st.st_dev, st.st_ino,
+                               st.st_size, st.st_mtime_ns)
+
+
+def sa_env_items():
+    # Every SA_* variable, because they steer backend emission and
+    # bear adds new ones per segment (SA_INLINE_FALLIBLE,
+    # SA_INLINE_DEPTH2, the inline caps): enumerating the known
+    # ones here would silently keep the other setting's objects
+    # the day a new switch appears. SA_NO_CONSTPROP rides along,
+    # which is what retires the constprop-off objects when
+    # compile.sh drops it. Spelled the same in
+    # scripts/frontend_cache.py -- keep them in step.
+    return sorted((k, v) for k, v in os.environ.items()
+                  if k.startswith("SA_"))
+
+
+def sa_env_digest():
+    return hashlib.sha256(
+        json.dumps(sa_env_items()).encode()).hexdigest()
+
+
 def build_chunks(a, chunks, work, jobs, directory, build_stamp,
                  stamp_path, results, linker):
     # Longest first. Chunk order is unit order, and the biggest
@@ -981,23 +1129,26 @@ def main():
     directory = a.dir or (a.out + ".units")
     os.makedirs(directory, exist_ok=True)
     t0 = time.time()
-    # The backend identity every stamp carries. SA_NO_CONSTPROP is
-    # in it because it steers emission and compile.sh sets it: the
-    # day bear's srem fix lands and the variable goes away, chunk
-    # stamps must miss or the constprop-off objects would quietly
-    # outlive the workaround -- and a user who toggled it by hand
-    # would keep whichever objects the first setting built. The
-    # price is one rebuild of finish+as on upgrade, with bear's
-    # batch cache serving the .s.
+    # The inputs every chunk identity carries beside the chunk's
+    # own content: the backend's stat identity and every SA_*
+    # variable (see backend_identity and sa_env_items). The price
+    # of widening them is one rebuild of finish+as on upgrade, with
+    # bear's batch cache serving the .s; the alternative is objects
+    # quietly outliving the setting that built them.
     constprop = os.environ.get("SA_NO_CONSTPROP", "")
     linker = choose_linker()
     st0 = os.stat(a.backend)
-    # The linker is in the tail for the same reason constprop is:
-    # switching it must relink, not reuse the other linker's binary
-    # under a stamp that cannot tell them apart.
-    stamp_tail = "%s %d %d %d %d constprop=%s ld=%s" % (
-        a.backend, st0.st_size, int(st0.st_mtime),
-        a.budget_lines, a.budget_funcs, constprop, linker)
+    stamp_inputs = json.dumps(
+        [backend_identity(a.backend, st0), sa_env_items()]).encode()
+    # The linker is in the build stamp's tail, not in chunk
+    # identities: switching it must relink, not rebuild objects
+    # that did not change, and not reuse the other linker's binary
+    # under a stamp that cannot tell them apart. The tail is
+    # spelled the same in scripts/frontend_cache.py's hot cutoff.
+    stamp_tail = "%s %d %d constprop=%s saenv=%s ld=%s" % (
+        backend_identity(a.backend, st0),
+        a.budget_lines, a.budget_funcs, constprop, sa_env_digest(),
+        linker)
     stamp_path = os.path.join(directory, ".build-stamp")
     streamed = a.sa == "-"
     drain = None
@@ -1140,41 +1291,53 @@ def main():
             preamble.pop()
         for it in items:
             it._sa = sa_bytes
-    stamp = "%s %d %d %s constprop=%s" % (
-        a.backend, st0.st_size, int(st0.st_mtime),
-        os.path.basename(__file__), constprop)
     orders = {it.name: it.order for it in items}
     view = memoryview(sa_bytes)
     manifest, work, results = [], [], {}
     chunk_digests = []
     for ch in chunks:
-        pieces, foreign, cs, sa_lines = chunk_pieces(
-            ch, preamble, funcs, consts, externs, vt, orders, view)
         path = os.path.join(directory, ch["name"] + ".sa")
+        # Identity first, pieces only for a stale chunk. With a
+        # version 3 index the identity is composed from kept
+        # digests and header lines; without one it is the old hash
+        # over the chunk text, pieces built to hash. Either way a
+        # chunk whose digest matches its stamp keeps its object
+        # and its .sa is not touched -- and the .sa must exist to
+        # hit, because a deleted chunk file beside a live stamp
+        # would otherwise leave the manifest describing a file
+        # nobody can hand to the backend or to bear.
+        ident = chunk_identity(ch, preamble, funcs, consts, externs,
+                               vt, orders, view, stamp_inputs)
+        pieces = None
+        if ident is not None:
+            digest, foreign, cs, sa_lines = ident
+        else:
+            pieces, foreign, cs, sa_lines = chunk_pieces(
+                ch, preamble, funcs, consts, externs, vt, orders, view)
+            h = hashlib.sha256()
+            h.update(CHUNK_IDENTITY)
+            h.update(b"\n")
+            h.update(stamp_inputs)
+            h.update(b"\n")
+            for piece in pieces:
+                h.update(piece)
+                h.update(b"\n")
+            digest = h.hexdigest()
         ch.update(sa=path, foreign=foreign, consts=cs,
                   sa_lines=sa_lines)
-        # Content addressing, decided while the pieces are in hand.
-        # The old shape read every chunk file back to compare it,
-        # wrote the ones that moved, and then hashed the files again
-        # inside the workers -- three passes over 150MB to learn
-        # that 326 of 327 chunks were already built. A chunk whose
-        # digest matches its stamp keeps its object and its .sa is
-        # not touched, and now its text is not even joined: the
-        # hash runs over slices of the SA.
-        h = hashlib.sha256()
-        for piece in pieces:
-            h.update(piece)
-            h.update(b"\n")
-        h.update(stamp.encode())
-        digest = h.hexdigest()
         chunk_digests.append((ch["name"], digest))
         stamp_file = path[:-3] + ".stamp"
         if (not os.environ.get("OCAML_SA_NO_CACHE")
+                and os.path.exists(path)
                 and os.path.exists(path[:-3] + ".o")
                 and os.path.exists(stamp_file)
                 and open(stamp_file).read().strip() == digest):
             results[ch["name"]] = (0.0, True, 0.0, [], None)
             continue
+        if pieces is None:
+            pieces, foreign, cs, sa_lines = chunk_pieces(
+                ch, preamble, funcs, consts, externs, vt, orders, view)
+            ch.update(foreign=foreign, consts=cs, sa_lines=sa_lines)
         with open(path, "wb") as f:
             for piece in pieces:
                 f.write(piece)

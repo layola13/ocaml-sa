@@ -74,9 +74,14 @@ Chunking is policy — budgets, unit grouping, what a backend wants in
 one object — and nothing in the index bakes one in, so bear's batch
 cache and direct object mode can read the same items under their own
 grouping. The version in the header is where that negotiation
-happens, and a chunk's cache key should still be its own text, since
-a foreign function's body moving must not rebuild the chunks that
-only declare it.
+happens. Version 3 adds each function's kept digest, composed from
+its original span, the kept bitmap, resolved slot lines, a rewritten
+init call and inherited trivia; a chunk's identity is composed from
+those digests and the header lines the splitter places, so a foreign
+function's body moving still does not rebuild the chunks that only
+declare it — their identity names its head line, not its digest.
+docs/COMPILE-PERF.md carries the audit and the readings, and
+test/chunk_identity.py walks the ways that identity can lie.
 
 ## The readings
 
