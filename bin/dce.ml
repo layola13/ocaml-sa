@@ -1525,6 +1525,650 @@ type gfunc = {
   mutable g_guards : bool;
 }
 
+(* ---------- the partition, handed to the splitter ----------
+
+   Streamed to the splitter, the index used to be item-shaped text
+   (version 3): 77k lines, 11.65MB on the big target, which Python
+   then split, int-parsed and partitioned -- load_index, partition
+   and the chunk identities were about 0.9s of CPU on an edit, the
+   largest single slice left in the splitter, for facts this pass
+   already holds in tables. So when the caller streams and spells
+   the chunk budgets, the partition happens here, where the tables
+   are, and the index is chunk-shaped binary (version 4): a chunk
+   directory the splitter reads whole (326 records), name and span
+   lists it only opens for a stale chunk or the manifest, and each
+   chunk's content digest composed below. The splitter's remaining
+   work on an edit is comparing 326 stamps and writing the one
+   chunk that moved.
+
+   The partition is scripts/split_units.py's, rule for rule: units
+   own their init chunks and what they reach through vtables, first
+   unit to reach a shared function keeps it (the note says so),
+   orphans go to Ocaml_sa_shared, the runtime chunk is the
+   hand-written functions plus segments plus main, and size cuts a
+   unit into parts. The Python partition stays as the file path's
+   and the text fallback's, and the two are held to each other by
+   the chunk bytes: a streamed build and a kept-.sa build of the
+   same program must cut identical chunks under identical stamps
+   (test/chunk_identity.py, and the ococ readings). Anything this
+   partition cannot spell exactly -- a duplicate name, a vtable
+   naming no function, a call to neither function nor extern, no
+   main -- raises [Partition_fallback] and no index travels, so the
+   splitter reads the text and dies or succeeds exactly as it did
+   before this section existed. Loud and slow beats fast and
+   almost.
+
+   Everything here runs on the program's integer ids, the ones the
+   worklist already resolved references to: emit collects a kept
+   function's calls and const references as ids, not names, so the
+   partition hashes a name only where a name is the fact (a unit
+   spelled in an init chunk's name, a vtable target, the duplicate
+   check). A first version spelled names through hash tables the
+   way Python does and cost 0.7s of CPU doing it, most of the win
+   handed back.
+
+   A chunk's content digest is the MD5 of the identity lines the
+   splitter used to join and sha256 itself: chunk name, preamble,
+   extern heads, foreign declarations, const heads and the kept
+   digests, counts framing each section (chunk_identity in
+   split_units.py spells the list; the two must move together).
+   MD5 because that is the digest this pass already composes kept
+   identities from, and the splitter wraps it with the stamp inputs
+   only it knows -- backend identity, SA_* variables -- under
+   sha256, so the stamp still names everything it named. *)
+
+type emitted = {
+  e_kind : kind;
+  e_id : int; (* index into the program's func/const/extern table *)
+  e_name : string;
+  e_order : int;
+  e_start : int;
+  e_head_start : int;
+  e_head_end : int;
+  e_end : int;
+  e_nbody : int;
+  e_nlines : int;
+  e_calls : int list;
+    (* Encoded as the worklist resolved them: a function id, or
+       [-extern_id - 2], or -1 for neither, which the partition
+       refuses. Order is not kept: sets and validation are the
+       only readers. *)
+  e_amps : int list;
+    (* Const ids, first-occurrence order: the owner walk's stack
+       discipline, and with it the shared-function notes, depends
+       on it. Address-of-local names never reach here. *)
+  e_vt : string option;
+  e_digest : string;
+}
+
+exception Partition_fallback
+
+let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
+    ~nconsts ~nexterns ~func_id items =
+  let fail () = raise Partition_fallback in
+  if Buffer.length out >= 0x40000000 then fail ();
+  let func_items = Array.make nfuncs None in
+  let const_items = Array.make nconsts None in
+  let extern_items = Array.make nexterns None in
+  let seen_names = Hashtbl.create 4096 in
+  let main_item = ref None in
+  let live_funcs = ref 0 in
+  let live_extern_ids = ref [] in
+  Array.iter
+    (fun e ->
+      if Hashtbl.mem seen_names e.e_name then fail ();
+      Hashtbl.add seen_names e.e_name ();
+      match e.e_kind with
+      | Func ->
+          if e.e_id < 0 || e.e_id >= nfuncs || func_items.(e.e_id) <> None
+          then fail ();
+          func_items.(e.e_id) <- Some e;
+          incr live_funcs;
+          if e.e_name = "main" then main_item := Some e
+      | Const ->
+          if e.e_id < 0 || e.e_id >= nconsts || const_items.(e.e_id) <> None
+          then fail ();
+          const_items.(e.e_id) <- Some e
+      | Extern ->
+          if e.e_id < 0 || e.e_id >= nexterns || extern_items.(e.e_id) <> None
+          then fail ();
+          extern_items.(e.e_id) <- Some e;
+          live_extern_ids := e.e_id :: !live_extern_ids
+      | Unknown -> fail ())
+    items;
+  let main_item =
+    match !main_item with Some e -> e | None -> fail ()
+  in
+  let live_extern_ids = List.rev !live_extern_ids in
+  let func_item id =
+    match func_items.(id) with Some e -> e | None -> fail ()
+  in
+  (* Vtable targets as function ids, and each function's const
+     references filtered to consts this program actually emitted:
+     an &name is a const reference only then, the splitter's rule.
+     A call must name an emitted function or extern; the splitter
+     dies on one that does not, so here it falls back to the path
+     that dies. *)
+  let vt_target = Array.make nconsts (-1) in
+  let func_emitted = ref [] in
+  Array.iter
+    (fun e ->
+      match e.e_kind with
+      | Func -> func_emitted := e :: !func_emitted
+      | Const -> (
+          match e.e_vt with
+          | Some target -> (
+              match Hashtbl.find_opt func_id target with
+              | Some id -> vt_target.(e.e_id) <- id
+              | None -> fail ())
+          | None -> ())
+      | _ -> ())
+    items;
+  Array.iter
+    (fun id -> if id >= 0 && func_items.(id) = None then fail ())
+    vt_target;
+  let amps_of = Array.make nfuncs [] in
+  List.iter
+    (fun e ->
+      amps_of.(e.e_id) <-
+        List.filter
+          (fun cid -> cid >= 0 && cid < nconsts && const_items.(cid) <> None)
+          e.e_amps;
+      List.iter
+        (fun c ->
+          if c >= 0 then begin
+            if c >= nfuncs || func_items.(c) = None then fail ()
+          end
+          else if c < -1 then begin
+            let xid = -c - 2 in
+            if xid >= nexterns || extern_items.(xid) = None then fail ()
+          end
+          else fail ())
+        e.e_calls)
+    !func_emitted;
+  dce_mark "partition-tables";
+  let is_digits s =
+    let n = String.length s in
+    let rec go i = i = n || (s.[i] >= '0' && s.[i] <= '9' && go (i + 1)) in
+    n > 0 && go 0
+  in
+  let is_segment_name n =
+    starts_with n "ocaml_init_segment_"
+    && is_digits (String.sub n 19 (String.length n - 19))
+  in
+  let init_unit name =
+    if not (starts_with name "ocaml_init_") then None
+    else
+      let rest = String.sub name 11 (String.length name - 11) in
+      match String.rindex_opt rest '_' with
+      | None -> None
+      | Some i ->
+          let unit = String.sub rest 0 i in
+          let digits =
+            String.sub rest (i + 1) (String.length rest - i - 1)
+          in
+          if unit = "" || not (is_digits digits) then None else Some unit
+  in
+  (* One pass for the name-shape classes. Lists come out reversed
+     and are reversed where order is a fact. *)
+  let segments = ref [] in
+  let inits = ref [] in
+  let hand = ref [] in
+  let fn_funcs = ref [] in
+  Array.iter
+    (fun e ->
+      if e.e_kind = Func then begin
+        if is_segment_name e.e_name then segments := e :: !segments
+        else if init_unit e.e_name <> None then inits := e :: !inits
+        else if starts_with e.e_name "ocaml_fn_" then
+          fn_funcs := e :: !fn_funcs
+        else if
+          (not (starts_with e.e_name "ocaml_init_")) && e.e_name <> "main"
+        then hand := e :: !hand
+      end)
+    items;
+  let segments = List.rev !segments in
+  let inits = List.rev !inits in
+  let hand = List.rev !hand @ segments in
+  let fn_funcs = List.rev !fn_funcs in
+  (* Units in first-init order, each with its init ids as a stack:
+     consed in program order, so the head is the last init, which
+     is the splitter's list-and-pop order exactly. *)
+  let unit_index = Hashtbl.create 256 in
+  let unit_names = ref [] in
+  let inits_of = ref [] in
+  List.iter
+    (fun e ->
+      let unit = Option.get (init_unit e.e_name) in
+      match Hashtbl.find_opt unit_index unit with
+      | Some ui ->
+          let arr = Array.of_list !inits_of in
+          arr.(ui) <- e.e_id :: arr.(ui);
+          inits_of := Array.to_list arr
+      | None ->
+          Hashtbl.add unit_index unit (List.length !unit_names);
+          unit_names := unit :: !unit_names;
+          inits_of := !inits_of @ [ [ e.e_id ] ])
+    inits;
+  let unit_names = Array.of_list (List.rev !unit_names) in
+  let inits_of = Array.of_list !inits_of in
+  let owner = Array.make nfuncs (-1) in
+  let notes = ref [] in
+  Array.iteri
+    (fun ui stack0 ->
+      let stack = ref stack0 in
+      while !stack <> [] do
+        let fid = List.hd !stack in
+        stack := List.tl !stack;
+        if owner.(fid) >= 0 then begin
+          if owner.(fid) <> ui then
+            notes :=
+              Printf.sprintf
+                "%s is reachable from %s and %s; it stays in %s and \
+                 the other unit names it through an extern vtable"
+                (func_item fid).e_name unit_names.(owner.(fid))
+                unit_names.(ui) unit_names.(owner.(fid))
+              :: !notes
+        end
+        else begin
+          owner.(fid) <- ui;
+          List.iter
+            (fun cid ->
+              let target = vt_target.(cid) in
+              if
+                target >= 0
+                && starts_with (func_item target).e_name "ocaml_fn_"
+              then stack := target :: !stack)
+            amps_of.(fid)
+        end
+      done)
+    inits_of;
+  let orphans = List.filter (fun e -> owner.(e.e_id) < 0) fn_funcs in
+  let unit_names, n_units =
+    if orphans = [] then (unit_names, Array.length unit_names)
+    else begin
+      let ui = Array.length unit_names in
+      List.iter (fun e -> owner.(e.e_id) <- ui) orphans;
+      notes :=
+        Printf.sprintf
+          "%d generated functions are not reachable from any init chunk; \
+           they went into Ocaml_sa_shared (%s)"
+          (List.length orphans)
+          (String.concat ", "
+             (List.filteri (fun i _ -> i < 5)
+                (List.sort String.compare
+                   (List.map (fun e -> e.e_name) orphans))))
+        :: !notes;
+      (Array.append unit_names [| "Ocaml_sa_shared" |], ui + 1)
+    end
+  in
+  let notes = List.rev !notes in
+  dce_mark "partition-owner";
+  let owned = Array.make n_units [] in
+  Array.iter
+    (fun e ->
+      if e.e_kind = Func && owner.(e.e_id) >= 0 then
+        owned.(owner.(e.e_id)) <- e :: owned.(owner.(e.e_id)))
+    items;
+  (* Every live function placed exactly once, or no index: the
+     runtime chunk takes the hand-written ones, segments and main,
+     units take the owned, and the two sets are disjoint by name
+     shape. *)
+  let placed = Array.make nfuncs false in
+  let placed_count = ref 0 in
+  let raw_chunks = ref [] in
+  let add_chunk name unit runtime chunk_funcs =
+    List.iter
+      (fun e ->
+        if placed.(e.e_id) then fail ();
+        placed.(e.e_id) <- true;
+        incr placed_count)
+      chunk_funcs;
+    raw_chunks := (name, unit, runtime, chunk_funcs) :: !raw_chunks
+  in
+  add_chunk "runtime" None true (hand @ [ main_item ]);
+  Array.iteri
+    (fun ui unit ->
+      let owned = List.rev owned.(ui) in
+      let parts = ref [] in
+      let cur = ref [] and cur_len = ref 0 and cur_lines = ref 0 in
+      List.iter
+        (fun e ->
+          if
+            !cur <> []
+            && (!cur_lines + (1 + e.e_nbody) > budget_lines
+               || !cur_len >= budget_funcs)
+          then begin
+            parts := List.rev !cur :: !parts;
+            cur := [];
+            cur_len := 0;
+            cur_lines := 0
+          end;
+          cur := e :: !cur;
+          incr cur_len;
+          cur_lines := !cur_lines + (1 + e.e_nbody))
+        owned;
+      if !cur <> [] then parts := List.rev !cur :: !parts;
+      let parts = List.rev !parts in
+      List.iteri
+        (fun i part ->
+          let name =
+            if List.length parts = 1 then unit
+            else Printf.sprintf "%s.part%d" unit (i + 1)
+          in
+          add_chunk name (Some unit) false part)
+        parts)
+    unit_names;
+  if !placed_count <> !live_funcs then fail ();
+  let raw_chunks = List.rev !raw_chunks in
+  dce_mark "partition-chunks";
+  let preamble_lines =
+    if preamble_end = 0 then []
+    else
+      let text = Buffer.sub out 0 preamble_end in
+      let lines = String.split_on_char '\n' text in
+      match List.rev lines with
+      | "" :: rest -> List.rev rest
+      | _ -> lines
+  in
+  let head_of e = Buffer.sub out e.e_head_start (e.e_head_end - e.e_head_start) in
+  (* Heads repeat across chunks -- a wanted const is placed in
+     every chunk that references it -- so each distinct head is
+     cut out of the output buffer once and the string reused. *)
+  let const_heads = Array.make nconsts None in
+  let extern_heads = Array.make nexterns None in
+  let foreign_decls = Array.make nfuncs None in
+  let cached cache e =
+    match cache.(e.e_id) with
+    | Some s -> s
+    | None ->
+        let s = head_of e in
+        cache.(e.e_id) <- Some s;
+        s
+  in
+  let preamble_segment =
+    let b = Buffer.create 1024 in
+    Buffer.add_char b '\n';
+    Buffer.add_string b (string_of_int (List.length preamble_lines));
+    List.iter
+      (fun line ->
+        Buffer.add_char b '\n';
+        Buffer.add_string b line)
+      preamble_lines;
+    Buffer.contents b
+  in
+  (* Per chunk: the header sets, in program order, the content
+     digest over the identity lines, and the .sa line count -- the
+     three things chunk_identity and chunk_pieces in the splitter
+     used to derive from the item index on every edit. Sets are
+     stamp arrays over ids, generation-counted per chunk, because
+     hashing every name in every chunk was the expensive way to
+     learn a set this pass already had as integers. *)
+  let wanted_stamp = Array.make nconsts 0 in
+  let foreign_stamp = Array.make nfuncs 0 in
+  let local_stamp = Array.make nfuncs 0 in
+  let used_stamp = Array.make nexterns 0 in
+  let generation = ref 0 in
+  let chunks =
+    List.map
+      (fun (name, unit, runtime, chunk_funcs) ->
+        incr generation;
+        let gen = !generation in
+        List.iter (fun e -> local_stamp.(e.e_id) <- gen) chunk_funcs;
+        let wanted = ref [] in
+        let foreign = ref [] in
+        let used = ref [] in
+        List.iter
+          (fun e ->
+            List.iter
+              (fun cid ->
+                if wanted_stamp.(cid) <> gen then begin
+                  wanted_stamp.(cid) <- gen;
+                  wanted := cid :: !wanted
+                end)
+              amps_of.(e.e_id);
+            List.iter
+              (fun c ->
+                if c >= 0 then begin
+                  if local_stamp.(c) <> gen && foreign_stamp.(c) <> gen
+                  then begin
+                    foreign_stamp.(c) <- gen;
+                    foreign := c :: !foreign
+                  end
+                end
+                else begin
+                  let xid = -c - 2 in
+                  if used_stamp.(xid) <> gen then begin
+                    used_stamp.(xid) <- gen;
+                    used := xid :: !used
+                  end
+                end)
+              e.e_calls)
+          chunk_funcs;
+        List.iter
+          (fun cid ->
+            let target = vt_target.(cid) in
+            if
+              target >= 0 && local_stamp.(target) <> gen
+              && foreign_stamp.(target) <> gen
+            then begin
+              foreign_stamp.(target) <- gen;
+              foreign := target :: !foreign
+            end)
+          !wanted;
+        let ordered ids table =
+          List.sort
+            (fun a b ->
+              compare
+                (Option.get table.(a)).e_order
+                (Option.get table.(b)).e_order)
+            ids
+          |> List.map (fun id -> Option.get table.(id))
+        in
+        let used_items =
+          if runtime then
+            List.map (fun id -> Option.get extern_items.(id)) live_extern_ids
+          else ordered !used extern_items
+        in
+        let foreign_items = ordered !foreign func_items in
+        let wanted_items = ordered !wanted const_items in
+        let lines_buf = Buffer.create 4096 in
+        let first = ref true in
+        let add_line s =
+          if !first then first := false
+          else Buffer.add_char lines_buf '\n';
+          Buffer.add_string lines_buf s
+        in
+        add_line name;
+        Buffer.add_string lines_buf preamble_segment;
+        add_line (string_of_int (List.length used_items));
+        List.iter (fun e -> add_line (cached extern_heads e)) used_items;
+        add_line (string_of_int (List.length foreign_items));
+        List.iter
+          (fun e ->
+            match foreign_decls.(e.e_id) with
+            | Some decl -> add_line decl
+            | None ->
+                let head = head_of e in
+                let n = String.length head in
+                if n = 0 || head.[n - 1] <> ':' then fail ();
+                let decl = "@extern " ^ String.sub head 1 (n - 2) in
+                foreign_decls.(e.e_id) <- Some decl;
+                add_line decl)
+          foreign_items;
+        add_line (string_of_int (List.length wanted_items));
+        List.iter (fun e -> add_line (cached const_heads e)) wanted_items;
+        add_line (string_of_int (List.length chunk_funcs));
+        List.iter (fun e -> add_line e.e_digest) chunk_funcs;
+        let content_digest = Digest.string (Buffer.contents lines_buf) in
+        let sa_lines =
+          1 + List.length preamble_lines + List.length used_items
+          + List.length foreign_items + 1 + List.length wanted_items
+          + List.fold_left
+              (fun acc e -> acc + 2 + (e.e_nlines - 1))
+              0 chunk_funcs
+        in
+        let inits =
+          List.filter
+            (fun e ->
+              starts_with e.e_name "ocaml_init_"
+              && not (is_segment_name e.e_name))
+            chunk_funcs
+        in
+        let chunk_segments =
+          List.filter (fun e -> is_segment_name e.e_name) chunk_funcs
+        in
+        ( name,
+          unit,
+          runtime,
+          sa_lines,
+          content_digest,
+          used_items,
+          foreign_items,
+          wanted_items,
+          chunk_funcs,
+          inits,
+          chunk_segments ))
+      raw_chunks
+  in
+  dce_mark "partition-sets";
+  (* Names interned once: chunk and unit names, foreign names and
+     function names are all the splitter spells, and only for the
+     manifest and a stale chunk, so they travel as one blob plus
+     offsets and decode on demand. Function names intern through
+     an id array; every function is placed, so every foreign name
+     is already there. *)
+  let name_ids = Hashtbl.create 64 in
+  let names = ref [] in
+  let next_name_id = ref 0 in
+  let intern name =
+    match Hashtbl.find_opt name_ids name with
+    | Some id -> id
+    | None ->
+        let id = !next_name_id in
+        incr next_name_id;
+        Hashtbl.add name_ids name id;
+        names := name :: !names;
+        id
+  in
+  let func_name_id = Array.make nfuncs (-1) in
+  let intern_func e =
+    if func_name_id.(e.e_id) >= 0 then func_name_id.(e.e_id)
+    else begin
+      let id = !next_name_id in
+      incr next_name_id;
+      func_name_id.(e.e_id) <- id;
+      names := e.e_name :: !names;
+      id
+    end
+  in
+  List.iter
+    (fun (name, unit, _, _, _, _, _, _, chunk_funcs, _, _) ->
+      ignore (intern name);
+      Option.iter (fun u -> ignore (intern u)) unit;
+      List.iter (fun e -> ignore (intern_func e)) chunk_funcs)
+    chunks;
+  let names = Array.of_list (List.rev !names) in
+  let add_u32 b n = Buffer.add_int32_le b (Int32.of_int n) in
+  let encode_chunk
+      ( name,
+        unit,
+        runtime,
+        sa_lines,
+        content_digest,
+        used_items,
+        foreign_items,
+        wanted_items,
+        chunk_funcs,
+        inits,
+        chunk_segments ) =
+    let b = Buffer.create 1024 in
+    add_u32 b (intern name);
+    add_u32 b (match unit with Some u -> intern u | None -> -1);
+    add_u32 b (if runtime then 1 else 0);
+    add_u32 b sa_lines;
+    add_u32 b (List.length wanted_items);
+    Buffer.add_string b content_digest;
+    add_u32 b (List.length used_items);
+    List.iter
+      (fun e ->
+        add_u32 b e.e_head_start;
+        add_u32 b e.e_head_end)
+      used_items;
+    add_u32 b (List.length foreign_items);
+    List.iter
+      (fun e ->
+        add_u32 b (intern_func e);
+        add_u32 b e.e_head_start;
+        add_u32 b e.e_head_end)
+      foreign_items;
+    add_u32 b (List.length wanted_items);
+    List.iter
+      (fun e ->
+        add_u32 b e.e_head_start;
+        add_u32 b e.e_head_end)
+      wanted_items;
+    add_u32 b (List.length chunk_funcs);
+    List.iter
+      (fun e ->
+        add_u32 b (intern_func e);
+        add_u32 b e.e_start;
+        add_u32 b e.e_end)
+      chunk_funcs;
+    add_u32 b (List.length inits);
+    List.iter (fun e -> add_u32 b (intern_func e)) inits;
+    add_u32 b (List.length chunk_segments);
+    List.iter (fun e -> add_u32 b (intern_func e)) chunk_segments;
+    Buffer.contents b
+  in
+  let records = List.map encode_chunk chunks in
+  let name_blob = Buffer.create 4096 in
+  let name_offsets = ref [] in
+  Array.iter
+    (fun n ->
+      name_offsets := Buffer.length name_blob :: !name_offsets;
+      Buffer.add_string name_blob n)
+    names;
+  let name_offsets =
+    Array.of_list (List.rev (Buffer.length name_blob :: !name_offsets))
+  in
+  let header =
+    Printf.sprintf "ocaml-sa-split-index 4 %d - %d %d\n" (Buffer.length out)
+      budget_lines budget_funcs
+  in
+  (* Directory offsets are from the first binary byte, after the
+     header line, so the splitter slices records without scanning
+     the ones before them. *)
+  let prefix_len =
+    4 (* preamble_end *) + 4 (* chunk count *)
+    + 4 + List.fold_left (fun acc n -> acc + 4 + String.length n) 0 notes
+    + 4 + Buffer.length name_blob + 4
+    + 4 * Array.length name_offsets
+    + 4 * List.length records
+  in
+  let b = Buffer.create (String.length header + prefix_len + 1_000_000) in
+  Buffer.add_string b header;
+  add_u32 b preamble_end;
+  add_u32 b (List.length records);
+  add_u32 b (List.length notes);
+  List.iter
+    (fun n ->
+      add_u32 b (String.length n);
+      Buffer.add_string b n)
+    notes;
+  add_u32 b (Buffer.length name_blob);
+  Buffer.add_buffer b name_blob;
+  add_u32 b (Array.length names);
+  Array.iter (add_u32 b) name_offsets;
+  let offset = ref prefix_len in
+  List.iter
+    (fun r ->
+      add_u32 b !offset;
+      offset := !offset + String.length r)
+    records;
+  List.iter (Buffer.add_string b) records;
+  Buffer.contents b
+
 (* [digests] runs parallel to [texts]: the digest of each section,
    when the caller already knows it. The link's sections are unit
    fragments, and a fragment that came out of the unit cache carries
@@ -1535,9 +2179,13 @@ type gfunc = {
    splitter: the index header then carries "-" instead of the whole
    file's md5, because nobody downstream is going to check a file
    that was never written, and hashing 150MB to fill a field with no
-   reader was one of the two whole-program hashes an edit paid. *)
-let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true) ~jobs ~resolve
-    texts =
+   reader was one of the two whole-program hashes an edit paid.
+   [partition_budgets] is set exactly when the output streams to
+   the splitter with those chunk budgets: the index is then the
+   version 4 partition above instead of version 3 items, and a
+   partition this pass cannot spell travels as no index at all. *)
+let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
+    ?partition_budgets ~jobs ~resolve texts =
   let pairs =
     match digests with
     | Some ds when List.length ds = List.length texts ->
@@ -1555,7 +2203,7 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true) ~jobs ~resolve
     | t :: rest -> t.[String.length t - 1] = '\n' && boundaries_ok rest
   in
   if not (boundaries_ok texts) then
-    eliminate_texts ?cache_dir ~sa_digest ~jobs ~resolve
+    eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
       [ String.concat "" texts ]
   else begin
     dce_t0 := Sys.time ();
@@ -1589,14 +2237,15 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true) ~jobs ~resolve
       nfrag > 1
       && Array.exists (fun p -> p.p_lead_body) parsed
     then
-      eliminate_texts ?cache_dir ~sa_digest ~jobs ~resolve
+      eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
         [ String.concat "" (Array.to_list texts) ]
     else
-      eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests
-        parsed
+      eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
+        texts digests parsed
   end
 
-and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
+and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
+    ~resolve texts digests parsed =
   let nfrag = Array.length texts in
   let warnings = ref [] in
   let warn w = if not (List.mem w !warnings) then warnings := w :: !warnings in
@@ -2367,8 +3016,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
     Buffer.add_char b '\n';
     Digest.to_hex (Digest.string (Buffer.contents b))
   in
-  let index_item it start head_start head_end nbody item_lines calls amps
-      digest =
+  (* Streamed with budgets, the emit loop's per-item facts are kept
+     as records for the partition instead of spelled as version 3
+     text: same facts, no 11MB of decimal for Python to parse back
+     into the tables this pass already has. *)
+  let emitted_items = ref [] in
+  let emitted_order = ref 0 in
+  let index_item it id start head_start head_end nbody item_lines calls amps
+      call_ids amp_ids digest =
     let kind =
       match it.i_kind with
       | Func -> "f"
@@ -2381,6 +3036,27 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
       || (it.i_kind <> Func && it.i_end <> it.i_head + 1)
       || String.contains it.i_name ' ' || String.contains it.i_name ','
     then index_ok := false
+    else if partition_budgets <> None then begin
+      emitted_items :=
+        {
+          e_kind = it.i_kind;
+          e_id = id;
+          e_name = it.i_name;
+          e_order = !emitted_order;
+          e_start = start;
+          e_head_start = head_start;
+          e_head_end = head_end;
+          e_end = Buffer.length out - 1;
+          e_nbody = nbody;
+          e_nlines = item_lines;
+          e_calls = call_ids;
+          e_amps = List.rev amp_ids;
+          e_vt = it.i_vtable;
+          e_digest = digest;
+        }
+        :: !emitted_items;
+      incr emitted_order
+    end
     else begin
       (* Version 2 adds the item's emitted line count (trivia, head
          and kept body) as an eleventh field, so the splitter can
@@ -2448,16 +3124,20 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
     else begin
       Array.iteri
         (fun ii it ->
-          let keep =
+          let keep, item_id =
             match it.i_kind with
             | Func ->
                 let id = item_func.(fi).(ii) in
-                id < 0 (* duplicate, kept as unknown *) || funcs.(id).g_live
+                ( id < 0 (* duplicate, kept as unknown *)
+                  || funcs.(id).g_live,
+                  id )
             | Const when it.i_end = it.i_head + 1 ->
-                live_consts.(Hashtbl.find const_id it.i_name)
+                let id = Hashtbl.find const_id it.i_name in
+                (live_consts.(id), id)
             | Extern when it.i_end = it.i_head + 1 ->
-                live_externs.(Hashtbl.find extern_id it.i_name)
-            | _ -> true
+                let id = Hashtbl.find extern_id it.i_name in
+                (live_externs.(id), id)
+            | _ -> (true, -1)
           in
           let pending_ranges = if ii = 0 then !pending else [] in
           let trivia_ranges =
@@ -2481,6 +3161,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
             let head_end = Buffer.length out - 1 in
             let nbody = ref 0 in
             let calls = ref [] and amps = ref [] in
+            let call_ids = ref [] and amp_ids = ref [] in
+            let partitioning = partition_budgets <> None in
             if it.i_kind = Func && id >= 0 then begin
               let g = funcs.(id) in
               let fp = Option.get it.i_func in
@@ -2533,7 +3215,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                           let mark = !stamp + (if kind = 2 then 1 else 0) in
                           if ref_stamp.(rid) <> mark then begin
                             ref_stamp.(rid) <- mark;
-                            if kind = 1 then
+                            if partitioning then begin
+                              (* Ids the worklist already resolved:
+                                 the partition never hashes a name
+                                 it can read as an integer. *)
+                              if kind = 1 then
+                                call_ids := ref_at.(fi).(rid) :: !call_ids
+                              else begin
+                                let cid = ref_amp.(fi).(rid) in
+                                if cid >= 0 then amp_ids := cid :: !amp_ids
+                              end
+                            end
+                            else if kind = 1 then
                               calls := p.p_ref_names.(rid) :: !calls
                             else amps := p.p_ref_names.(rid) :: !amps
                           end
@@ -2563,8 +3256,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                 kept_digest it funcs.(id) pending_ranges extras
               else "-"
             in
-            index_item it start head_start head_end !nbody
-              (trivia_lines + 1 + !nbody) !calls !amps digest
+            index_item it item_id start head_start head_end !nbody
+              (trivia_lines + 1 + !nbody) !calls !amps !call_ids !amp_ids
+              digest
           end)
         p.p_items;
       let a, b = p.p_tail in
@@ -2582,15 +3276,26 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
   let split_index =
     if not !index_ok then None
     else
-      Some
-        (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
-           (Buffer.length out)
-           (if sa_digest then
-              Digest.to_hex (Digest.string (Buffer.contents out))
-            else "-")
-           preamble_end (Buffer.contents index))
+      match partition_budgets with
+      | Some (budget_lines, budget_funcs) ->
+          (try
+             Some
+               (partition_index ~budget_lines ~budget_funcs ~out
+                  ~preamble_end ~nfuncs:(Array.length funcs)
+                  ~nconsts:(Array.length consts_at)
+                  ~nexterns:(Array.length externs_at) ~func_id
+                  (Array.of_list (List.rev !emitted_items)))
+           with Partition_fallback -> None)
+      | None ->
+          Some
+            (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
+               (Buffer.length out)
+               (if sa_digest then
+                  Digest.to_hex (Digest.string (Buffer.contents out))
+                else "-")
+               preamble_end (Buffer.contents index))
   in
-  dce_mark "index digest";
+  dce_mark (if partition_budgets = None then "index digest" else "partition");
   let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
   ( out,
     { lines_before =

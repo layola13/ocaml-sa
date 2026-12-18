@@ -151,9 +151,10 @@ if [ "${1:-}" = "--project" ]; then
   if [ -n "$SEPARATE" ] && [ -z "${OCAML_SA_KEEP_SA:-}" ]; then
     # Separate linking is the one path where the splitter is the
     # .sa's only reader, so the whole file is never written: the
-    # frontend streams DCE's index and the SA straight into the
-    # splitter, which chunks from the index without a whole-program
-    # hash on either side. On the big target that file was 150MB
+    # frontend streams DCE's partition index (version 4: the
+    # chunks already cut, under OCAML_SA_UNIT_LINES/FUNCS) and the
+    # SA straight into the splitter, which compares chunk stamps
+    # without a whole-program hash on either side. On the big target that file was 150MB
     # written, read back and hashed twice before the chunk hashes.
     # The hot cutoff is the frontend key plus the splitter's stamp
     # (scripts/frontend_cache.py --check); a comment-only edit

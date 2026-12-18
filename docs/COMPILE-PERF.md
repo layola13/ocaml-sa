@@ -713,3 +713,84 @@ the splitter's index parse -- the next cuts there are a partition
 the frontend hands over or summaries that are not Marshal at all,
 both bigger than this section. Evidence is in
 komodo-evidence/ococ-compile-0.1.27/.
+
+## The frontend hands over the partition
+
+Last section named two bigger cuts: a partition the frontend hands
+over, or summaries that are not Marshal at all. Profiling a steady
+json edit on v0.1.27 chose between them. The frontend was 3.19s of
+CPU (DCE 2.15: parse summaries 0.42, classify 0.38, worklist 0.58,
+emit 0.59) and the splitter's load_index, partition and chunks
+were 0.42, 0.21 and 0.49s of wall, 1.43s of split in all; offline
+on the big target's index, load_index plus partition plus chunk
+identity were 0.55, 0.19 and 0.16s of CPU. The summary reads cap
+at about 0.80s of CPU and taking them off Marshal means rewriting
+every worklist access to a flat blob; the splitter's 0.9s of
+Python is parsing 77k item lines to re-derive tables DCE already
+holds, and it compresses to stamp comparisons. That was the cut.
+
+Streamed, the index is now version 4: DCE partitions the program
+after emit, rule for rule the splitter's partition (units own
+their init chunks and what they reach through vtables, first unit
+keeps a shared function and the note says so, orphans to
+Ocaml_sa_shared, runtime is hand-written plus segments plus main,
+size cuts parts), and spells it chunk-shaped and binary -- a
+directory of 326 records, header sets and function spans into the
+SA, one interned name blob, each chunk's content digest. 1.76MB
+against version 3's 11.65MB of text. The splitter reads the
+directory while the SA drains, compares stamps, and materialises
+pieces only for a stale chunk; load_partition reads 0.04-0.07s of
+wall and chunks 0.04-0.10, split about 0.46s in all. The budgets
+the partition was cut under ride in the header
+(OCAML_SA_UNIT_LINES/FUNCS, read by the frontend exactly as the
+splitter reads them); a run asked for other budgets, a malformed
+index, or a partition DCE cannot spell exactly -- duplicate name,
+vtable naming no function, call to neither function nor extern --
+refuses the index for the text path, where the Python partition
+still decides, loudly in the stats. The file path keeps the
+version 3 item index, and the two partitions are held to each
+other by the chunk bytes and stamps, which must agree exactly.
+
+Chunk identity became compositional to let the frontend precompose
+it: the content lines past the stamp inputs (chunk name, preamble,
+extern heads, foreign declarations, const heads, kept digests,
+counts framing each section) are MD5'd -- the digest DCE already
+composes kept identities from -- and the stamp inputs only the
+splitter knows wrap that digest under sha256. Identity version
+ocaml-sa-chunk-2; either path names a chunk identically, and the
+upgrade price is one build of finish+`as` over every chunk with
+bear's batch cache serving the `.s`. The frontend partition itself
+runs on resolved integer ids end to end -- emit collects calls and
+const references as ids, chunk sets are stamp arrays -- because a
+first version that hashed names the way Python does cost 0.77s of
+CPU and handed most of the win back; on ids it reads 0.35-0.39
+(tables 0.11-0.15, owner walk 0.03, sets and digests 0.18-0.19,
+encode 0.02-0.04), and emit no longer spells 11MB of decimal.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+content triggered an execution-risk check and was not checked out,
+built or tested; the pin stays f8a20a0 with `SA_NO_CONSTPROP=1`,
+pending the user's explicit go-ahead. Load ran about 1.4-3.3
+across these readings, so wall is reported as measured with its
+load and the phase readings above are the claim; cold is still
+bear's segment (backend batch 122.0s of work, `as` 116.0, finish
+44.6, all inflated with the neighbours).
+
+| build | wall | CPU | v0.1.27 wall / CPU |
+|---|---|---|---|
+| cold | 205.7s | 273.3s | 208.2 / 275.4 (load 4.5-6.7) |
+| hot, nothing moved | 0.37s | 0.36s | 0.43 / 0.42 |
+| main.ml, one real line | 12.21 / 4.58s | 6.08 / 4.92s | 10.87 / 8.56, 6.87 / 6.03 |
+| json.ml, length-changing body edit | 6.02 / 4.82s | 5.37 / 5.24s | 10.51 / 7.04, 6.71 / 6.24 |
+
+After the edits, a kept-.sa build through the file path and
+version 3 index cuts 326 chunk `.sa` files and stamps
+byte-identical to the streamed partition build (652 files, 0
+diff), manifest records and notes agree, and the binary answers
+`--version`/`--help` with rc=0. What is left in an edit is the
+worklist and emit at about 0.6s of CPU each, the summary reads at
+about 0.6 together, user-units about 0.6, and now the frontend
+partition at about 0.37 -- the summary format is the next big
+shape, and it is still bigger than one section. Evidence is in
+komodo-evidence/ococ-compile-0.1.28/.

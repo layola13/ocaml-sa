@@ -101,11 +101,23 @@ index goes straight to chunking, the build's identity is the chunk
 digests in link order, and unchanged chunks skip ld. The file path
 stays for a saved .sa, a single file, and OCAML_SA_KEEP_SA=1.
 
-The stream is read in two parts so the index parse and the
-partition overlap the SA's trip through the pipe: the header and
-index are read first, a drain thread copies the SA while this
-process parses 77k items and partitions them, and the chunk phase
-waits for the drain. Index version 2 adds each item's emitted line
+The stream is read in two parts so the index parse overlaps the
+SA's trip through the pipe: the header and index are read first, a
+drain thread copies the SA while this process reads the index, and
+the chunk phase waits for the drain. Streamed, the index is
+version 4: the frontend partitioned the program where its tables
+already were (bin/dce.ml spells the rules, which are this script's
+partition rule for rule) and the index is chunk-shaped binary -- a
+directory of a few hundred records, header sets and function spans
+into the SA, and each chunk's content digest -- so an edit build
+here is comparing stamps and materialising the one chunk that
+moved, where parsing 77k item lines and partitioning them in
+Python was about 0.9s of CPU. The budgets the partition was cut
+under ride in the header; a run asked for other budgets, a
+malformed index, or a frontend that could not spell a partition
+falls back to the item index or the text, and the paths are tested
+to cut identical chunks under identical stamps. The file path's
+index stays item-shaped text: version 2 adds each item's emitted line
 count, which is what lets a chunk's .sa lines be arithmetic instead
 of a newline scan over 150MB; version 1 indexes still read, with
 the scan as their fallback. Index version 3 adds each function's
@@ -115,9 +127,12 @@ inherited trivia, the full input list audited in bin/dce.ml -- and
 a chunk's identity is composed from those digests plus the header
 lines the splitter itself places (preamble, extern and const heads,
 foreign declarations), the chunk name, and the stamp inputs below.
-An unchanged chunk therefore costs neither a join nor a sha256
-over its text, and its pieces are built only when it is stale and
-has to be written. A version 1 or 2 index, or the text path, has
+The content lines past the stamp inputs are MD5'd -- the digest
+DCE composes kept identities from, and what version 4 carries
+precomposed -- and the stamp inputs wrap that digest under sha256,
+so either path names a chunk identically. An unchanged chunk
+therefore costs neither a join nor a hash over its text, and its
+pieces are built only when it is stale and has to be written. A version 1 or 2 index, or the text path, has
 no kept digests and keeps the old identity: a hash over the chunk
 text itself, pieces and all. The stamp inputs are the backend's
 stat identity (device, inode, size, mtime in nanoseconds -- a
@@ -144,6 +159,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -154,7 +170,7 @@ import time
 # identity is a claim about the object, not only about the text:
 # a splitter that started placing a const differently must not
 # keep the old placement's objects under a matching stamp.
-CHUNK_IDENTITY = b"ocaml-sa-chunk-1"
+CHUNK_IDENTITY = b"ocaml-sa-chunk-2"
 
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 CALL_REF = re.compile(r"\bcall @(%s)" % IDENT)
@@ -348,6 +364,203 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
         sys.stderr.write("ocaml-sa: separate: unreadable split index "
                          "(%s); reading the text\n" % e)
         return None
+
+def load_partition_index(index_bytes, sa_len, budget_lines, budget_funcs):
+    """The frontend's partition, index version 4, streamed only.
+
+    bin/dce.ml partitioned the program where the tables already
+    were and spelled the result chunk-shaped and binary: a header
+    line, the notes, one name blob with offsets, a chunk directory,
+    and per chunk the header sets as spans into the SA, the
+    function spans, and the content digest composed from the
+    identity lines. This reads the directory and each chunk's
+    lists -- a few hundred records and flat integer tuples unpacked
+    in C, against 77k text lines split and int-parsed before the
+    partition could even start -- and the caller materialises a
+    chunk's pieces only when its stamp misses.
+
+    The budgets in the header must be the budgets this run was
+    given: the partition was cut under them, and a splitter asked
+    for other budgets cannot re-cut from chunk records, so it
+    refuses the index and reads the text, where its own partition
+    still can. The same refusal covers a malformed index --
+    offsets, counts, name ids and spans are all bounds-checked
+    here, because a streamed index that does not describe the SA
+    beside it must cost a slow build, not a wrong one. What is
+    trusted is what version 3 trusted: that the digests and spans
+    the frontend composed name the text they claim to.
+    """
+    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
+        return None
+    try:
+        nl = index_bytes.index(b"\n")
+        head = index_bytes[:nl].split(b" ")
+        if (len(head) != 6 or head[0] != b"ocaml-sa-split-index"
+                or head[1] != b"4" or int(head[2]) != sa_len
+                or head[3] != b"-"):
+            return None
+        if int(head[4]) != budget_lines or int(head[5]) != budget_funcs:
+            sys.stderr.write(
+                "ocaml-sa: separate: the partition index was cut "
+                "under budgets %s/%s, this run asked %d/%d; reading "
+                "the text\n" % (head[4].decode(), head[5].decode(),
+                                budget_lines, budget_funcs))
+            return None
+        buf = index_bytes
+        base = nl + 1
+        end = len(buf)
+
+        def u32s(off, count):
+            if count < 0 or off < base or off + 4 * count > end:
+                raise ValueError("partition index out of bounds")
+            return struct.unpack_from("<%dI" % count, buf, off)
+
+        def u32(off):
+            return u32s(off, 1)[0]
+
+        pos = base
+        preamble_end = u32(pos)
+        pos += 4
+        if preamble_end > sa_len:
+            raise ValueError("preamble past the SA")
+        n_chunks = u32(pos)
+        pos += 4
+        if n_chunks == 0 or n_chunks > 100000:
+            raise ValueError("chunk count %d" % n_chunks)
+        n_notes = u32(pos)
+        pos += 4
+        notes = []
+        for _ in range(n_notes):
+            size = u32(pos)
+            pos += 4
+            if pos + size > end:
+                raise ValueError("note out of bounds")
+            notes.append(buf[pos:pos + size].decode())
+            pos += size
+        blob_len = u32(pos)
+        pos += 4
+        if pos + blob_len > end:
+            raise ValueError("name blob out of bounds")
+        blob = buf[pos:pos + blob_len]
+        pos += blob_len
+        n_names = u32(pos)
+        pos += 4
+        offsets = u32s(pos, n_names + 1)
+        pos += 4 * (n_names + 1)
+        if (offsets[0] != 0 or offsets[-1] != blob_len
+                or any(a > b for a, b in zip(offsets, offsets[1:]))):
+            raise ValueError("name offsets do not describe the blob")
+
+        def name_bytes(name_id):
+            if name_id >= n_names:
+                raise ValueError("name id %d" % name_id)
+            return blob[offsets[name_id]:offsets[name_id + 1]]
+
+        directory = u32s(pos, n_chunks)
+        pos += 4 * n_chunks
+        chunks = []
+        seen_names = set()
+        total_funcs = 0
+        for record_off in directory:
+            pos = base + record_off
+            (name_id, unit_id, runtime, sa_lines, n_consts) = u32s(pos, 5)
+            pos += 20
+            if pos + 16 > end or runtime not in (0, 1):
+                raise ValueError("chunk record out of bounds")
+            content_digest = buf[pos:pos + 16].hex()
+            pos += 16
+            name = name_bytes(name_id).decode()
+            if name in seen_names or "/" in name or name in ("", ".", ".."):
+                raise ValueError("chunk name %r" % name)
+            seen_names.add(name)
+            unit = None if unit_id == 0xFFFFFFFF \
+                else name_bytes(unit_id).decode()
+
+            def spans(item_size):
+                nonlocal pos
+                count = u32(pos)
+                pos += 4
+                flat = u32s(pos, count * item_size)
+                pos += 4 * count * item_size
+                return count, flat
+
+            def check_spans(flat, first):
+                for i in range(first, len(flat), 3 if first else 2):
+                    if flat[i] > flat[i + 1] or flat[i + 1] > sa_len:
+                        raise ValueError("span out of bounds")
+
+            _, extern_spans = spans(2)
+            check_spans(extern_spans, 0)
+            _, foreign = spans(3)
+            check_spans(foreign, 1)
+            _, const_spans = spans(2)
+            check_spans(const_spans, 0)
+            if len(const_spans) // 2 != n_consts:
+                raise ValueError("const count disagrees with its spans")
+            n_funcs, funcs = spans(3)
+            check_spans(funcs, 1)
+            total_funcs += n_funcs
+            _, init_ids = spans(1)
+            _, segment_ids = spans(1)
+            chunks.append({
+                "name": name, "unit": unit, "runtime": bool(runtime),
+                "sa_lines": sa_lines, "n_consts": n_consts,
+                "content_digest": content_digest,
+                "extern_spans": extern_spans, "foreign": foreign,
+                "const_spans": const_spans, "funcs": funcs,
+                "n_funcs": n_funcs,
+                "inits": [name_bytes(i).decode() for i in init_ids],
+                "segments": [name_bytes(i).decode() for i in segment_ids],
+                "foreign_names": sorted(
+                    name_bytes(foreign[i])
+                    for i in range(0, len(foreign), 3)),
+            })
+        if total_funcs == 0:
+            raise ValueError("partition places no functions")
+        return {"preamble_end": preamble_end, "notes": notes,
+                "blob": blob, "offsets": offsets, "chunks": chunks}
+    except (ValueError, IndexError, UnicodeDecodeError,
+            struct.error) as e:
+        sys.stderr.write("ocaml-sa: separate: unreadable partition "
+                         "index (%s); reading the text\n" % e)
+        return None
+
+
+def partition_chunk_pieces(chunk, preamble, view):
+    """One chunk's .sa pieces from its partition record.
+
+    The same pieces chunk_pieces builds from items, in the same
+    order: comment, preamble, extern heads, foreign declarations,
+    a blank, const heads, then a blank and the item per function.
+    The spans are the frontend's, the bytes are the SA's, and a
+    stale chunk is the only one that pays for slicing them.
+    """
+    out = [("// %s, split from the whole-program .sa after DCE by "
+            "scripts/split_units.py" % chunk["name"]).encode()]
+    out.extend(preamble)
+    spans = chunk["extern_spans"]
+    for i in range(0, len(spans), 2):
+        out.append(view[spans[i]:spans[i + 1]])
+    foreign = chunk["foreign"]
+    for i in range(0, len(foreign), 3):
+        head = bytes(view[foreign[i + 1]:foreign[i + 2]])
+        if not head.endswith(b":"):
+            die("function header without its colon: %r" % head[:120])
+        out.append(b"@extern " + head[1:-1])
+    out.append(b"")
+    spans = chunk["const_spans"]
+    for i in range(0, len(spans), 2):
+        out.append(view[spans[i]:spans[i + 1]])
+    funcs = chunk["funcs"]
+    for i in range(0, len(funcs), 3):
+        out.append(b"")
+        out.append(view[funcs[i + 1]:funcs[i + 2]])
+    return out
+
+
+def partition_name(partitioned, name_id):
+    offsets = partitioned["offsets"]
+    return partitioned["blob"][offsets[name_id]:offsets[name_id + 1]]
 
 
 def parse(sa):
@@ -650,7 +863,17 @@ def chunk_identity(chunk, preamble, funcs, consts, externs, vt, orders,
     lines.append(str(len(chunk["funcs"])).encode())
     for it in chunk["funcs"]:
         lines.append(it.digest)
-    digest = hashlib.sha256(b"\n".join(lines)).hexdigest()
+    # The content digest is the MD5 of the identity lines past the
+    # stamp inputs -- the same lines bin/dce.ml composes when it
+    # hands over the partition (index version 4), because MD5 is
+    # the digest that pass already builds kept identities from --
+    # and the stamp inputs only this script knows wrap it under
+    # sha256. Either path therefore names a chunk identically, and
+    # alternating streamed and kept-.sa builds hits the same stamps.
+    content = hashlib.md5(b"\n".join(lines[2:])).hexdigest()
+    digest = hashlib.sha256(
+        CHUNK_IDENTITY + b"\n" + stamp_inputs + b"\n"
+        + content.encode()).hexdigest()
     # The pieces' line arithmetic: comment, preamble, externs,
     # foreign, a blank, consts, then a blank and the item per
     # function.
@@ -1071,19 +1294,30 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
     manifest = []
     for ch in chunks:
         ta, cached, finish_s, stubs, asm_lines = results[ch["name"]]
+        # A partition record (index version 4) carries these counts
+        # and name lists precomputed; an item chunk derives them
+        # from its functions here. Same manifest either way.
+        if "n_funcs" in ch:
+            n_funcs, inits, segments = ch["n_funcs"], ch["inits"], ch["segments"]
+            n_consts = ch["n_consts"]
+        else:
+            n_funcs = len(ch["funcs"])
+            inits = [it.name.decode() for it in ch["funcs"]
+                     if it.name.startswith(b"ocaml_init_")
+                     and not (it.name.startswith(b"ocaml_init_segment_")
+                              and it.name[19:].isdigit())]
+            segments = [it.name.decode() for it in ch["funcs"]
+                        if it.name.startswith(b"ocaml_init_segment_")
+                        and it.name[19:].isdigit()]
+            n_consts = len(ch["consts"])
         manifest.append({
             "name": ch["name"], "unit": ch["unit"], "runtime": ch["runtime"],
-            "functions": len(ch["funcs"]),
-            "inits": [it.name.decode() for it in ch["funcs"]
-                      if it.name.startswith(b"ocaml_init_")
-                      and not (it.name.startswith(b"ocaml_init_segment_")
-                               and it.name[19:].isdigit())],
-            "segments": [it.name.decode() for it in ch["funcs"]
-                         if it.name.startswith(b"ocaml_init_segment_")
-                         and it.name[19:].isdigit()],
+            "functions": n_funcs,
+            "inits": inits,
+            "segments": segments,
             "sa_lines": ch["sa_lines"], "asm_lines": asm_lines,
-            "consts": len(ch["consts"]),
-            "foreign": [n.decode() for n in ch["foreign"]],
+            "consts": n_consts,
+            "foreign": [n.decode() for n in ch.get("foreign_names", ch["foreign"])],
             # No per-chunk backend time any more: one batch
             # invocation doesn't attribute its pool's wall to
             # files, and inventing a share would be worse than
@@ -1281,14 +1515,31 @@ def main():
         if split_timing:
             marks.append((label, time.time()))
 
-    loaded = load_index(index_bytes, sa_bytes, sa_digest, sa_len)
-    mark("load_index")
-    source = "index" if loaded else "text"
-    if loaded:
-        preamble, items = loaded
-        chunks, funcs, consts, externs, vt, notes = partition(
-            items, a.budget_lines, a.budget_funcs)
-        mark("partition")
+    # Streamed, the frontend's partition (index version 4) is the
+    # usual shape now: chunk records read while the SA drains,
+    # stamps compared, one chunk materialised. The item index and
+    # the text remain for a kept .sa, a frontend that could not
+    # spell a partition, budgets this run disagrees with, and
+    # --no-dce, in that order of preference.
+    partitioned = load_partition_index(
+        index_bytes, sa_len, a.budget_lines, a.budget_funcs) \
+        if streamed else None
+    loaded = None
+    if partitioned:
+        mark("load_partition")
+        source = "partition"
+        chunks = partitioned["chunks"]
+        notes = partitioned["notes"]
+        preamble = partitioned["preamble_end"]
+    else:
+        loaded = load_index(index_bytes, sa_bytes, sa_digest, sa_len)
+        mark("load_index")
+        source = "index" if loaded else "text"
+        if loaded:
+            preamble, items = loaded
+            chunks, funcs, consts, externs, vt, notes = partition(
+                items, a.budget_lines, a.budget_funcs)
+            mark("partition")
     if drain is not None:
         drain.join()
         mark("drain-wait")
@@ -1296,7 +1547,13 @@ def main():
             die("split stream truncated: header promises %d SA "
                 "bytes, stdin gave %d" % (sa_len, drained[0]))
         sa_bytes = sa_buf
-    if not loaded:
+    if partitioned:
+        preamble = sa_bytes[:preamble].split(b"\n")
+        if preamble and preamble[-1] == b"":
+            preamble.pop()
+        if partitioned["preamble_end"] == 0:
+            preamble = []
+    elif not loaded:
         preamble, items = parse(sa_bytes)
         chunks, funcs, consts, externs, vt, notes = partition(
             items, a.budget_lines, a.budget_funcs)
@@ -1309,8 +1566,32 @@ def main():
             preamble.pop()
         for it in items:
             it._sa = sa_bytes
-    orders = {it.name: it.order for it in items}
+    orders = None if partitioned else {it.name: it.order for it in items}
     view = memoryview(sa_bytes)
+    extern_names_all = None
+
+    def all_extern_names():
+        # finish_asm wants every extern the program declared. The
+        # item path has the table; a partition record spells them
+        # as the runtime chunk's extern heads, in program order,
+        # and the names come off those heads only when a chunk is
+        # actually stale.
+        nonlocal extern_names_all
+        if extern_names_all is None:
+            if partitioned:
+                runtime = next(ch for ch in chunks if ch["runtime"])
+                spans = runtime["extern_spans"]
+                names = []
+                for i in range(0, len(spans), 2):
+                    head = bytes(view[spans[i]:spans[i + 1]])
+                    if not head.startswith(b"@extern "):
+                        die("extern head I cannot place: %r" % head[:120])
+                    names.append(
+                        head[8:].split(b"(", 1)[0].decode())
+                extern_names_all = names
+            else:
+                extern_names_all = [n.decode() for n in externs]
+        return extern_names_all
     manifest, work, results = [], [], {}
     chunk_digests = []
     for ch in chunks:
@@ -1324,25 +1605,35 @@ def main():
         # hit, because a deleted chunk file beside a live stamp
         # would otherwise leave the manifest describing a file
         # nobody can hand to the backend or to bear.
-        ident = chunk_identity(ch, preamble, funcs, consts, externs,
-                               vt, orders, view, stamp_inputs)
         pieces = None
-        if ident is not None:
-            digest, foreign, cs, sa_lines = ident
+        if partitioned:
+            # The frontend composed the content digest from the
+            # identity lines; the stamp inputs wrap it exactly as
+            # chunk_identity wraps its own, so the stamp is the
+            # same name either path would give this chunk.
+            digest = hashlib.sha256(
+                CHUNK_IDENTITY + b"\n" + stamp_inputs + b"\n"
+                + ch["content_digest"].encode()).hexdigest()
+            ch.update(sa=path)
         else:
-            pieces, foreign, cs, sa_lines = chunk_pieces(
-                ch, preamble, funcs, consts, externs, vt, orders, view)
-            h = hashlib.sha256()
-            h.update(CHUNK_IDENTITY)
-            h.update(b"\n")
-            h.update(stamp_inputs)
-            h.update(b"\n")
-            for piece in pieces:
-                h.update(piece)
+            ident = chunk_identity(ch, preamble, funcs, consts, externs,
+                                   vt, orders, view, stamp_inputs)
+            if ident is not None:
+                digest, foreign, cs, sa_lines = ident
+            else:
+                pieces, foreign, cs, sa_lines = chunk_pieces(
+                    ch, preamble, funcs, consts, externs, vt, orders, view)
+                h = hashlib.sha256()
+                h.update(CHUNK_IDENTITY)
                 h.update(b"\n")
-            digest = h.hexdigest()
-        ch.update(sa=path, foreign=foreign, consts=cs,
-                  sa_lines=sa_lines)
+                h.update(stamp_inputs)
+                h.update(b"\n")
+                for piece in pieces:
+                    h.update(piece)
+                    h.update(b"\n")
+                digest = h.hexdigest()
+            ch.update(sa=path, foreign=foreign, consts=cs,
+                      sa_lines=sa_lines)
         chunk_digests.append((ch["name"], digest))
         stamp_file = path[:-3] + ".stamp"
         if (not os.environ.get("OCAML_SA_NO_CACHE")
@@ -1352,18 +1643,24 @@ def main():
                 and open(stamp_file).read().strip() == digest):
             results[ch["name"]] = (0.0, True, 0.0, [], None)
             continue
-        if pieces is None:
-            pieces, foreign, cs, sa_lines = chunk_pieces(
-                ch, preamble, funcs, consts, externs, vt, orders, view)
-            ch.update(foreign=foreign, consts=cs, sa_lines=sa_lines)
+        if partitioned:
+            pieces = partition_chunk_pieces(ch, preamble, view)
+            func_names = [
+                partition_name(partitioned, ch["funcs"][i]).decode()
+                for i in range(0, len(ch["funcs"]), 3)]
+        else:
+            if pieces is None:
+                pieces, foreign, cs, sa_lines = chunk_pieces(
+                    ch, preamble, funcs, consts, externs, vt, orders, view)
+                ch.update(foreign=foreign, consts=cs, sa_lines=sa_lines)
+            func_names = [it.name.decode() for it in ch["funcs"]]
         with open(path, "wb") as f:
             for piece in pieces:
                 f.write(piece)
                 f.write(b"\n")
         work.append((ch["sa_lines"],
-                     (ch["name"], ch["runtime"],
-                      [it.name.decode() for it in ch["funcs"]], path,
-                      [n.decode() for n in externs], digest)))
+                     (ch["name"], ch["runtime"], func_names, path,
+                      all_extern_names(), digest)))
     mark("chunks")
     if split_timing:
         for (l0, t_a), (l1, t_b) in zip(marks, marks[1:]):

@@ -4,6 +4,37 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.28 — frontend 交 partition 给 splitter，索引升 v4
+
+- 两候选剖后选一：v0.1.27 稳态 json 改 frontend 3.19 CPU（DCE 2.15：
+  parse 0.42、classify 0.38、worklist 0.58、emit 0.59），splitter
+  load_index 0.42 + partition 0.21 + chunks 0.49 墙钟、split 总 1.43，
+  离线三者 0.92 CPU；summary 脱 Marshal 上界约 0.80 且要重写 worklist
+  访问层，partition 这边可压到约 0.1，选它。流式时 DCE emit 后在
+  frontend 做 partition（规则与 split_units.py 逐条相同，emit 收集
+  resolved id、stamp 数组做 chunk sets，名字哈希版 0.77 CPU 已改 id
+  版 0.35-0.39），索引升 v4 chunk 形二进制 1.76MB（v3 文本 11.65MB），
+  splitter 只读 chunk 目录、比 stamp、stale 块才展开 pieces：
+  load_partition 0.04-0.07、chunks 0.04-0.10 墙钟，split 总约 0.46。
+  chunk 身份改组合式（内容行 MD5 外包 stamp inputs 的 sha256，
+  ocaml-sa-chunk-2），两路同名；升级首编全部 chunk 重 stamp 一遍，
+  backend batch cache 供 .s。预算不一致/索引损坏/frontend 拼不出
+  partition 时拒绝索引走文本路径。bear 新头内容触发执行风险检查，
+  未 checkout/构建/测试，pin 保持 f8a20a0，SA_NO_CONSTPROP=1 不动，
+  等用户本人明确放行。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试，load 约 1.4-3.3）：冷编 205.7/273.3（仍是 bear 段）；
+  热 0.37/0.36；main 真改两轮 12.21/6.08 与 4.58/4.92；json 变长
+  两轮 6.02/5.37 与 4.82/5.24。编辑后 keep-sa 文件路径切的 326 个
+  chunk .sa 与 .stamp 共 652 文件与流式 v4 逐字节相同，manifest
+  记录与 notes 一致。细节在 docs/COMPILE-PERF.md，证据
+  komodo-evidence/ococ-compile-0.1.28/。
+- 门禁：全量 216 passed / 0 failed（restart drain 中断后整轮重跑，
+  40m41s），chunk-identity 45（新增 v4 对照与拒绝
+  路径 6 例）、compile-perf 41、seplink 26、unit-cache 12、
+  dce-cache 20 同绿，snapshot 与 snapshot-dce 逐字节未动。证据
+  komodo-evidence/gates/gate-0.1.28.log。
+
 ## 0.1.27 — 摘要按值宽打包，增量大头再砍一刀
 
 - 剖 v0.1.26 稳态增量剩余大头：frontend 2.71 CPU 中 DCE 2.11

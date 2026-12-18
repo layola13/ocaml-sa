@@ -24,7 +24,11 @@ init call) are exercised through synthetic fragments against
 bin/dce.ml directly, and the splitter's identity is checked
 against its own pieces on a real program: same sets, same line
 count, and a foreign function's body moving must not move the
-chunks that only declare it.
+chunks that only declare it. The frontend's partition (index
+version 4, streamed) is held to the splitter's own partition
+(index version 3, kept .sa) chunk for chunk and stamp for stamp,
+and a malformed or budget-mismatched partition index is refused
+for the text rather than trusted.
 
 Speed is not asserted here; docs/COMPILE-PERF.md carries the
 readings and a shared machine makes thresholds flaky.
@@ -232,6 +236,39 @@ def main():
     check("cold: nothing cached", man and not any(man.values()),
           str(sorted(man.items())[:4]))
     lib_stamp = open(os.path.join(units, "Lib.stamp")).read().strip()
+
+    # The streamed build above cut its chunks from the frontend's
+    # partition (index version 4); a kept-.sa build cuts the same
+    # program from the splitter's own partition over the version 3
+    # item index. Chunk bytes, stamps and the manifest's chunk
+    # records must agree exactly -- that agreement is the whole
+    # correctness argument for moving the partition.
+    def chunk_files(directory):
+        return {f: open(os.path.join(directory, f), "rb").read()
+                for f in sorted(os.listdir(directory))
+                if f.endswith((".sa", ".stamp"))}
+
+    kept_out = os.path.join(WORK, "kept-early")
+    r = run([os.path.join(HERE, "compile.sh"), "--separate",
+             "--project", proj, "-o", kept_out],
+            {"OCAML_SA_KEEP_SA": "1", "OCAML_SA_SEPARATE_STATS": "1"})
+    check("partition index: streamed chunks and stamps match kept-.sa",
+          r.returncode == 0 and "items from index" in r.stderr
+          and chunk_files(units) == chunk_files(kept_out + ".units"),
+          r.stderr[-200:])
+    man_stream = json.load(open(os.path.join(units, "manifest.json")))
+    man_kept = json.load(open(os.path.join(kept_out + ".units",
+                                           "manifest.json")))
+    check("partition index: manifest says partition, records agree",
+          man_stream.get("items_from") == "partition"
+          and [{k: v for k, v in c.items()
+                if k not in ("cached", "as_s", "finish_s", "asm_lines")}
+               for c in man_stream["chunks"]]
+          == [{k: v for k, v in c.items()
+               if k not in ("cached", "as_s", "finish_s", "asm_lines")}
+              for c in man_kept["chunks"]]
+          and man_stream["notes"] == man_kept["notes"],
+          str(man_stream.get("items_from")))
 
     r, man = build()
     check("warm: hot cutoff skips frontend and splitter",
@@ -454,6 +491,73 @@ def main():
           and chunk_bytes(db) == chunks_v3
           and run([os.path.join(WORK, "badprog")]).stdout
           == "122 entry-data-longer side\n", rb.stderr[-200:])
+
+    # The partition index through the splitter directly: a valid
+    # stream, a corrupted one, and one cut under other budgets.
+    # The frontend is run the way compile.sh runs it, off the
+    # build directory the kept build left behind.
+    build_dir = os.path.join(proj, "_ocaml_sa_build")
+    mls = open(os.path.join(build_dir, ".mls")).read().splitlines()
+    frontend = os.path.join(HERE, "_build", "default", "bin", "main.exe")
+    env = dict(os.environ)
+    env.setdefault("SA_NO_CONSTPROP", "1")
+    stream = subprocess.run(
+        [frontend, "--unit-cache", os.path.join(build_dir, ".unit-cache"),
+         "--deps", os.path.join(build_dir, ".deps"),
+         "-I", build_dir] + mls + ["--split-stream"],
+        capture_output=True, cwd=proj, env=env)
+    header, _, rest = stream.stdout.partition(b"\n")
+    hparts = header.split(b" ")
+    index_len = int(hparts[2]) if len(hparts) == 4 else 0
+    index_bytes, sa_bytes = rest[:index_len], rest[index_len:]
+    check("frontend streams a version 4 partition index",
+          stream.returncode == 0
+          and index_bytes.startswith(b"ocaml-sa-split-index 4 "),
+          header.decode() + " " + index_bytes[:40].decode("utf-8", "replace"))
+
+    def do_stream(label, index, extra=()):
+        d = os.path.join(WORK, label + ".units")
+        payload = (b"ocaml-sa-split-stream 1 %d %d\n"
+                   % (len(index), len(sa_bytes))) + index + sa_bytes
+        rr = subprocess.run(
+            ["python3", split, "-", "--backend", backend,
+             "--out", os.path.join(WORK, label), "--dir", d,
+             "--stats"] + list(extra),
+            input=payload, capture_output=True, env=env)
+        return rr, d
+
+    r4, d4 = do_stream("v4prog", index_bytes)
+    check("v4 stream: partition chunks match the kept-.sa chunks",
+          r4.returncode == 0 and b"items from partition" in r4.stderr
+          and chunk_bytes(d4) == chunks_v3
+          and run([os.path.join(WORK, "v4prog")]).stdout
+          == "122 entry-data-longer side\n",
+          r4.stderr[-200:].decode("utf-8", "replace"))
+    # Corrupt a chunk directory offset: the last directory entry
+    # sits just before the records; flipping bytes deep in the
+    # index must refuse it for the text, never chunk wrongly.
+    bad_index = bytearray(index_bytes)
+    nl = bad_index.index(b"\n")
+    for i in range(nl + 1, min(nl + 9, len(bad_index))):
+        bad_index[i] ^= 0xFF
+    rb4, db4 = do_stream("v4bad", bytes(bad_index))
+    man_b4 = json.load(open(os.path.join(db4, "manifest.json")))
+    check("malformed partition index: refused, text chunks same",
+          rb4.returncode == 0 and man_b4.get("items_from") == "text"
+          and chunk_bytes(db4) == chunks_v3
+          and run([os.path.join(WORK, "v4bad")]).stdout
+          == "122 entry-data-longer side\n",
+          rb4.stderr[-200:].decode("utf-8", "replace"))
+    rbudget, dbudget = do_stream("v4budget", index_bytes,
+                                 ["--budget-funcs", "1"])
+    man_budget = json.load(open(os.path.join(dbudget, "manifest.json")))
+    check("budget-mismatched partition index: text repartitions",
+          rbudget.returncode == 0
+          and man_budget.get("items_from") == "text"
+          and len(man_budget["chunks"]) > len(chunks_v3)
+          and run([os.path.join(WORK, "v4budget")]).stdout
+          == "122 entry-data-longer side\n",
+          rbudget.stderr[-200:].decode("utf-8", "replace"))
 
     # Identity against pieces, in process, on the real program.
     spec = importlib.util.spec_from_file_location("split_units", split)

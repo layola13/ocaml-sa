@@ -20171,7 +20171,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.26 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.28 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -21084,10 +21084,28 @@ let () =
          Buffer.add_string b text;
          (b, None))
       else
+        (* Streamed, DCE hands the splitter its partition (index
+           version 4) under the same budgets the splitter reads:
+           OCAML_SA_UNIT_LINES / OCAML_SA_UNIT_FUNCS, defaults
+           60000/800. A budget the splitter was given some other
+           way disagrees with the index header and it falls back
+           to reading the text, loudly in its stats. *)
+        let partition_budgets =
+          if not !split_stream then None
+          else
+            let budget name default =
+              match Sys.getenv_opt name with
+              | Some s -> (try int_of_string s with _ -> default)
+              | None -> default
+            in
+            Some
+              ( budget "OCAML_SA_UNIT_LINES" 60000,
+                budget "OCAML_SA_UNIT_FUNCS" 800 )
+        in
         let sa, st, index =
           time_it "dce" (fun () ->
               Dce.eliminate_texts ?cache_dir:dce_cache ~digests:text_digests
-                ~sa_digest:(not !split_stream) ~jobs
+                ~sa_digest:(not !split_stream) ?partition_budgets ~jobs
                 ~resolve:(slot_resolver regions) texts)
         in
         List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
