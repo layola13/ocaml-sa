@@ -250,64 +250,91 @@ type kind = Extern | Const | Func | Unknown
 type offset = Num of int | Slot of string (* "key:index" *)
 
 (* The big integer tables a summary carries -- line offsets, ref
-   starts, operands, edges -- are packed four bytes to an entry in
-   a bytes, not int arrays. An int array marshals element by
-   element and lands in the heap at eight bytes an entry plus a
-   header per array; on the big target the summaries held about
-   400MB of heap that way and reading them back was the largest
-   single slice of an edit build's DCE, ahead of the worklist
-   itself. A bytes marshals as one block copy and reads back at
-   four bytes an entry, and the decode below is four byte loads
-   and shifts with no allocation, which the worklist pays per
-   access and still comes out ahead. Every packed value is a
-   count, an offset or an index, so it fits a signed 32-bit word
-   with room to spare; [pack_ints] says so loudly rather than
-   truncating, because a fragment past two gigabytes is a shape
-   this pass has not audited. [c_load], [c_arg] and
-   [c_carry_loads] are signed, because a carry field offset is
-   spelled with its sign in the text. *)
-let pack_ints a =
-  let b = Bytes.create (4 * Array.length a) in
+   starts, operands, edges -- are packed into a bytes, not int
+   arrays. An int array marshals element by element and lands in
+   the heap at eight bytes an entry plus a header per array; on
+   the big target the summaries held about 400MB of heap that way
+   and reading them back was the largest single slice of an edit
+   build's DCE, ahead of the worklist itself. A bytes marshals as
+   one block copy, and the decode below is byte loads and shifts
+   with no allocation, which the worklist pays per access and
+   still comes out ahead.
+
+   The entry width is the table's own, spelled in its first byte:
+   most tables' values are small -- a function's operand count, a
+   register number, a slot index -- and four bytes an entry made
+   the summaries 186MB on the big target, more than the .sa they
+   describe, read back through Marshal on every edit. Widths run
+   one to four bytes, chosen by the largest value the table
+   actually holds; line offsets in a large fragment still take
+   three or four. Every packed value is a count, an offset or an
+   index, so it fits a signed 32-bit word with room to spare;
+   [pack_ints] says so loudly rather than truncating, because a
+   fragment past two gigabytes is a shape this pass has not
+   audited. [c_load], [c_arg] and [c_carry_loads] are signed,
+   because a carry field offset is spelled with its sign in the
+   text; a signed table's width is chosen for its range, and the
+   decode sign-extends from that width. *)
+let pack_width signed a =
+  let lo = ref 0 and hi = ref 0 in
+  Array.iter
+    (fun v ->
+      if v < !lo then lo := v;
+      if v > !hi then hi := v)
+    a;
+  if (not signed && !lo < 0) || !lo < -0x80000000 || !hi > 0x7fffffff then
+    invalid_arg
+      (Printf.sprintf
+         "dce summary value range %d..%d does not pack into 32 bits" !lo
+         !hi);
+  let fits w =
+    if signed then
+      !lo >= -(1 lsl (8 * w - 1)) && !hi < 1 lsl (8 * w - 1)
+    else !hi < 1 lsl (8 * w)
+  in
+  if fits 1 then 1 else if fits 2 then 2 else if fits 3 then 3 else 4
+
+let pack_ints_gen signed a =
+  let w = pack_width signed a in
+  let b = Bytes.create (1 + w * Array.length a) in
+  Bytes.unsafe_set b 0 (Char.unsafe_chr w);
   Array.iteri
     (fun i v ->
-      if v < 0 || v > 0x7fffffff then
-        invalid_arg
-          (Printf.sprintf "dce summary value %d does not pack into 32 bits" v);
-      let o = 4 * i in
-      Bytes.unsafe_set b o (Char.unsafe_chr (v land 0xff));
-      Bytes.unsafe_set b (o + 1) (Char.unsafe_chr ((v lsr 8) land 0xff));
-      Bytes.unsafe_set b (o + 2) (Char.unsafe_chr ((v lsr 16) land 0xff));
-      Bytes.unsafe_set b (o + 3) (Char.unsafe_chr ((v lsr 24) land 0xff)))
+      let o = 1 + w * i in
+      for k = 0 to w - 1 do
+        Bytes.unsafe_set b (o + k)
+          (Char.unsafe_chr ((v lsr (8 * k)) land 0xff))
+      done)
     a;
   b
 
-let pack_ints_signed a =
-  let b = Bytes.create (4 * Array.length a) in
-  Array.iteri
-    (fun i v ->
-      if v < -0x80000000 || v > 0x7fffffff then
-        invalid_arg
-          (Printf.sprintf "dce summary value %d does not pack into 32 bits" v);
-      let o = 4 * i in
-      Bytes.unsafe_set b o (Char.unsafe_chr (v land 0xff));
-      Bytes.unsafe_set b (o + 1) (Char.unsafe_chr ((v lsr 8) land 0xff));
-      Bytes.unsafe_set b (o + 2) (Char.unsafe_chr ((v lsr 16) land 0xff));
-      Bytes.unsafe_set b (o + 3) (Char.unsafe_chr ((v lsr 24) land 0xff)))
-    a;
-  b
+let pack_ints a = pack_ints_gen false a
+let pack_ints_signed a = pack_ints_gen true a
 
 let[@inline] packed_get b i =
-  let o = i lsl 2 in
-  Char.code (Bytes.unsafe_get b o)
-  lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
-  lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
-  lor (Char.code (Bytes.unsafe_get b (o + 3)) lsl 24)
+  let w = Char.code (Bytes.unsafe_get b 0) in
+  let o = 1 + i * w in
+  if w = 2 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+  else if w = 1 then Char.code (Bytes.unsafe_get b o)
+  else if w = 4 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+    lor (Char.code (Bytes.unsafe_get b (o + 3)) lsl 24)
+  else
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
 
 let[@inline] packed_get_signed b i =
+  let w = Char.code (Bytes.unsafe_get b 0) in
   let v = packed_get b i in
-  if v >= 0x80000000 then v - 0x100000000 else v
+  if v >= 1 lsl (8 * w - 1) then v - (1 lsl (8 * w)) else v
 
-let packed_len b = Bytes.length b / 4
+let packed_len b =
+  (Bytes.length b - 1) / Char.code (Bytes.unsafe_get b 0)
 
 (* Instruction classes, as tags in a bytes so a summary stays small
    on disk and the worklist stays in integers.
@@ -1357,7 +1384,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-4"
+let summary_version = "dce-summary-5"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -1768,29 +1795,28 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      [ref_amp] answers an &name: a const id or [-1]. The worklist
      and the index then read integers where they used to hash a
      string per occurrence. *)
-  let ref_at =
-    Array.map
-      (fun p ->
-        Array.map
-          (fun name ->
-            match Hashtbl.find_opt func_id name with
-            | Some id -> id
-            | None -> (
-                match Hashtbl.find_opt extern_id name with
-                | Some e -> -e - 2
-                | None -> -1))
-          p.p_ref_names)
-      parsed
-  in
-  let ref_amp =
-    Array.map
-      (fun p ->
-        Array.map
-          (fun name ->
-            Option.value (Hashtbl.find_opt const_id name) ~default:(-1))
-          p.p_ref_names)
-      parsed
-  in
+  (* One pass over the distinct names for both tables: the two
+     maps walked the same arrays and hashed every name twice. *)
+  let ref_at = Array.make nfrag [||] and ref_amp = Array.make nfrag [||] in
+  Array.iteri
+    (fun fi p ->
+      let n = Array.length p.p_ref_names in
+      let at = Array.make n (-1) and amp = Array.make n (-1) in
+      for rid = 0 to n - 1 do
+        let name = p.p_ref_names.(rid) in
+        (match Hashtbl.find_opt func_id name with
+         | Some id -> at.(rid) <- id
+         | None ->
+             Option.iter
+               (fun e -> at.(rid) <- -e - 2)
+               (Hashtbl.find_opt extern_id name));
+        Option.iter
+          (fun c -> amp.(rid) <- c)
+          (Hashtbl.find_opt const_id name)
+      done;
+      ref_at.(fi) <- at;
+      ref_amp.(fi) <- amp)
+    parsed;
   let is_init_func =
     Array.map
       (fun at -> starts_with (item_of at).i_name "ocaml_init_")
@@ -1827,7 +1853,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      Tags: 0 function, 1 const, 2 slot, 3 carry (chunk, offset),
      4 instruction (function, line), 5 register (function, register). *)
   let stack = ref (Array.make (3 * 4096) 0) and sp = ref 0 in
-  let push tag a b =
+  let[@inline] push tag a b =
     if !sp + 3 > Array.length !stack then begin
       let bigger = Array.make (2 * Array.length !stack) 0 in
       Array.blit !stack 0 bigger 0 !sp;
@@ -2193,14 +2219,27 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      same bytes. [None] outside a function item: consts and externs
      are placed by head line alone and the splitter hashes that. *)
   let identity_extras : Buffer.t option ref = ref None in
+  (* An integer spelled straight into a buffer: [string_of_int]
+     allocates a string the buffer then copies, and the index
+     spells six integers for each of 77k items. Digits are built
+     backwards in a scratch that outlives the emit. *)
+  let int_scratch = Bytes.create 20 in
+  let add_int buf n =
+    let rec go n pos =
+      Bytes.unsafe_set int_scratch pos
+        (Char.unsafe_chr (48 + (n mod 10)));
+      if n >= 10 then go (n / 10) (pos - 1) else pos
+    in
+    let first = go (abs n) 19 in
+    if n < 0 then Buffer.add_char buf '-';
+    Buffer.add_subbytes buf int_scratch first (20 - first)
+  in
   let note_extra tag s =
     match !identity_extras with
     | None -> ()
     | Some b ->
-        (* By hand, not Printf: this runs per kept slot line, and
-           there are hundreds of thousands of them. *)
         Buffer.add_char b tag;
-        Buffer.add_string b (string_of_int (String.length s));
+        add_int b (String.length s);
         Buffer.add_char b ':';
         Buffer.add_string b s
   in
@@ -2283,6 +2322,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
      direction -- an identity that misses an input and serves a
      stale object -- is the one this composition is audited
      against, input by input, in test/chunk_identity.py. *)
+  let digest_scratch = Buffer.create 160 in
+  let add_hex buf digest =
+    let hex = "0123456789abcdef" in
+    String.iter
+      (fun c ->
+        let v = Char.code c in
+        Buffer.add_char buf hex.[v lsr 4];
+        Buffer.add_char buf hex.[v land 15])
+      digest
+  in
   let kept_digest it g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
        and extras: Digest.bytes hashes the bitmap where it stands,
@@ -2291,7 +2340,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
        per build showed up as GC in this phase. Each component is
        fixed-width hex or a tagged line, so the composition is
        unambiguous. *)
-    let b = Buffer.create 160 in
+    let b = digest_scratch in
+    Buffer.clear b;
     Buffer.add_string b "ocaml-sa-kept-1\n";
     Buffer.add_string b it.i_digest;
     Buffer.add_char b '\n';
@@ -2305,18 +2355,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
             else String.length texts.(f)
           in
           Buffer.add_char b 'P';
-          Buffer.add_string b
-            (Digest.to_hex
-               (Digest.substring texts.(f) start (stop - start)));
+          add_hex b (Digest.substring texts.(f) start (stop - start));
           Buffer.add_char b '\n'
         end)
       pending_ranges;
     Buffer.add_char b 'K';
-    Buffer.add_string b (Digest.to_hex (Digest.bytes g.g_kept));
+    add_hex b (Digest.bytes g.g_kept);
     Buffer.add_string b "\nE";
-    Buffer.add_string b
-      (if Buffer.length extras = 0 then "-"
-       else Digest.to_hex (Digest.string (Buffer.contents extras)));
+    if Buffer.length extras = 0 then Buffer.add_char b '-'
+    else add_hex b (Digest.string (Buffer.contents extras));
     Buffer.add_char b '\n';
     Digest.to_hex (Digest.string (Buffer.contents b))
   in
@@ -2348,7 +2395,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
          them with two list concats each, was a visible slice of
          emit. *)
       let add_int n =
-        Buffer.add_string index (string_of_int n);
+        add_int index n;
         Buffer.add_char index ' '
       in
       let add_names = function
@@ -2376,8 +2423,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
       Buffer.add_char index ' ';
       add_names calls;
       add_names amps;
-      Buffer.add_string index (string_of_int item_lines);
-      Buffer.add_char index ' ';
+      add_int item_lines;
       Buffer.add_string index digest;
       Buffer.add_char index '\n'
     end
@@ -2439,6 +2485,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
               let g = funcs.(id) in
               let fp = Option.get it.i_func in
               stamp := !stamp + 2;
+              (* The ref table's starts are walked in line order
+                 here, so each line's end is the next line's start
+                 and one packed read a line answers both. *)
+              let ref_next = ref (packed_get fp.fp_ref_start 0) in
               let run = ref (-1) in
               let flush upto =
                 if !run >= 0 then begin
@@ -2447,7 +2497,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                 end
               in
               for b = 0 to Bytes.length g.g_kept - 1 do
-                if Bytes.get g.g_kept b = '\x00' then flush b
+                if Bytes.get g.g_kept b = '\x00' then begin
+                  ref_next := packed_get fp.fp_ref_start (b + 1);
+                  flush b
+                end
                 else begin
                   incr nbody;
                   let rewrite =
@@ -2457,6 +2510,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                   in
                   match rewrite with
                   | Some res ->
+                      ref_next := packed_get fp.fp_ref_start (b + 1);
                       (* A rewritten line calls nothing any more: the
                          chunk it named is gone, and an index that
                          still named it would send the splitter
@@ -2467,8 +2521,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ~jobs ~resolve texts digests parsed =
                       Printf.bprintf out "    %s = 1\n" res;
                       incr lines_after
                   | None ->
-                      for i = packed_get fp.fp_ref_start b
-                              to packed_get fp.fp_ref_start (b + 1) - 1 do
+                      let ref_lo = !ref_next in
+                      let ref_hi = packed_get fp.fp_ref_start (b + 1) in
+                      ref_next := ref_hi;
+                      for i = ref_lo to ref_hi - 1 do
                         let kind =
                           Char.code (Bytes.unsafe_get fp.fp_ref_kind i)
                         in

@@ -227,6 +227,35 @@ def main():
           and run([os.path.join(WORK, "stale")]).stdout.startswith("991 "),
           r.stderr[-300:])
 
+    # Summary tables pack at the width their values need
+    # (dce-summary-5): one byte for a small function's counts, two
+    # or three where registers, references, operands or line
+    # offsets outgrow it, sign-extended where the table is signed.
+    # A width chosen or decoded wrong truncates a value the
+    # worklist then trusts, so this program crosses the one-byte
+    # boundary in every table it can reach -- 320 helpers called
+    # from main, a 400-deep let chain in one function, 600 slots
+    # of data -- and the cached build must match the uncached one
+    # byte for byte and answer right.
+    write(os.path.join(proj, "lib.ml"),
+          "".join("let h%d x = x + %d\n" % (i, i) for i in range(320))
+          + "let data = [| %s |]\n"
+          % "; ".join(str(i * 7) for i in range(600))
+          + "let chain x =\n"
+          + "".join("  let a%d = a%d + 1 in\n" % (i, i - 1)
+                    for i in range(1, 400)).replace("a0", "x", 1)
+          + "  a399\n")
+    write(os.path.join(proj, "main.ml"),
+          "let () =\n  print_int ("
+          + " + ".join("Lib.h%d 0" % i for i in range(320))
+          + " + Lib.chain 0 + Lib.data.(599)); print_newline ()\n")
+    r = build()
+    want = str(sum(range(320)) + 399 + 599 * 7) + "\n"
+    check("packed widths build and answer",
+          r.returncode == 0 and run([out]).stdout == want,
+          repr(run([out]).stdout) + " want " + repr(want))
+    same_without_summary_cache("packed widths")
+
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 

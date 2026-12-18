@@ -20085,6 +20085,24 @@ let library_cmi_dir () =
     candidates
 
 let () =
+  (* The edit build's frontend is a Marshal reader: 262 unit
+     fragments and a few thousand DCE summaries land in this heap
+     before DCE runs, a few hundred megabytes of mostly long-lived
+     blocks, and the stock 2MB minor heap with space_overhead 120
+     spent a visible slice of the phase collecting around them.
+     Measured on the big target's summaries, a 16MB minor heap and
+     space_overhead 200 took the read from about 0.64s of CPU to
+     about 0.55, at about 20MB more heap; the workers forked for
+     unit compiles inherit the setting, which is the same trade
+     there. An explicit OCAMLRUNPARAM is the user's word and is
+     left alone. docs/COMPILE-PERF.md carries the readings. *)
+  (match Sys.getenv_opt "OCAMLRUNPARAM" with
+   | Some _ -> ()
+   | None ->
+       Gc.set
+         { (Gc.get ()) with
+           Gc.minor_heap_size = 2_097_152;
+           Gc.space_overhead = 200 });
   let inputs = ref [] and output = ref None and includes = ref [] in
   (* Dead-code elimination is on by default, and the default is the
      point: a pass that only runs when someone asks is a pass the

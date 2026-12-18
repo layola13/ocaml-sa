@@ -282,7 +282,13 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
             f = line.split(b" ")
             it = Item.__new__(Item)
             it.kind = f[0]
-            it.name = f[1].decode()
+            # Names stay bytes end to end, like the text: decoding
+            # 77k names and every call/amp list to hash them back
+            # into dicts was a visible slice of this parse, and the
+            # only readers that need str -- chunk file names, the
+            # manifest, the assembler's glue -- decode the few
+            # hundred names they actually spell.
+            it.name = f[1]
             it.order = order
             order += 1
             it._sa = sa
@@ -306,7 +312,7 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 if head[1] == b"3":
                     if len(f) <= 11 or len(f[11]) != 32:
                         raise ValueError("kept digest field for %s"
-                                         % it.name)
+                                         % it.name.decode())
                     bytes.fromhex(f[11].decode())
                     it.digest = f[11]
                 else:
@@ -315,8 +321,8 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 # Lists, not sets: DCE already deduplicated them,
                 # and building 77k sets to iterate them once was a
                 # visible slice of this function's time on an edit.
-                it.calls = [] if f[8] == b"-" else f[8].decode().split(",")
-                it.amps = [] if f[9] == b"-" else f[9].decode().split(",")
+                it.calls = [] if f[8] == b"-" else f[8].split(b",")
+                it.amps = [] if f[9] == b"-" else f[9].split(b",")
             else:
                 # A const or an extern is only ever asked for its
                 # head text, and a const for its vtable target:
@@ -331,8 +337,9 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
                 it.nlines = None
                 it.digest = None
                 if head[1] == b"3" and (len(f) <= 11 or f[11] != b"-"):
-                    raise ValueError("kept digest field for %s" % it.name)
-                it.vt = None if f[7] == b"-" else f[7].decode()
+                    raise ValueError("kept digest field for %s"
+                                     % it.name.decode())
+                it.vt = None if f[7] == b"-" else f[7]
                 it.calls = []
                 it.amps = []
             append(it)
@@ -380,13 +387,13 @@ def parse(sa):
             if preamble is None:
                 preamble, trivia = trivia, []
             cur = Item({"func": b"f", "const": b"c",
-                        "extern": b"e"}[kind], name, len(items))
+                        "extern": b"e"}[kind], name.encode(), len(items))
             cur._head = line.encode()
             trivia_of[cur.order] = trivia
             body_of[cur.order] = []
             m = re.search(r"vtable \{ call = @(%s) \}" % IDENT, line) \
                 if kind == "const" else None
-            cur.vt = m.group(1) if m else None
+            cur.vt = m.group(1).encode() if m else None
             items.append(cur)
         elif cur is not None:
             body_of[cur.order].extend(pending)
@@ -409,9 +416,11 @@ def parse(sa):
         # answers the same question with the same rules.
         for line in body:
             if "call @" in line:
-                it.calls.update(CALL_REF.findall(line))
+                it.calls.update(n.encode()
+                                for n in CALL_REF.findall(line))
             if "&" in line:
-                it.amps.update(AMP_REF.findall(line))
+                it.amps.update(n.encode()
+                               for n in AMP_REF.findall(line))
         it.calls = list(it.calls)
         it.amps = list(it.amps)
     return [l.encode() for l in (preamble or [])], items
@@ -426,14 +435,14 @@ def partition(items, budget_lines, budget_funcs):
     if len(funcs) + len(consts) + len(externs) != len(items):
         die("duplicate top-level names in the .sa; the frontend's counters "
             "should make that impossible")
-    if "main" not in funcs:
+    if b"main" not in funcs:
         die("no @main in the .sa, so there is nothing to link around")
     vt = {}
     for name, it in consts.items():
         if it.vt:
             if it.vt not in funcs:
                 die("vtable %s names %s, which the program does not define"
-                    % (name, it.vt))
+                    % (name.decode(), it.vt.decode()))
             vt[name] = it.vt
     # An &name is a const reference only if this program defines
     # that const; the rest is address-of-local in the runtime. The
@@ -444,7 +453,7 @@ def partition(items, budget_lines, budget_funcs):
         for c in it.calls:
             if c not in funcs and c not in externs:
                 die("%s calls @%s, which is neither defined nor declared"
-                    % (name, c))
+                    % (name.decode(), c.decode()))
 
     # Segment functions are main's own bookkeeping, not a unit: the
     # scale section moves initialization calls into
@@ -460,24 +469,24 @@ def partition(items, budget_lines, budget_funcs):
     # ocaml_init_<unit>_<digits> with a non-empty unit.
     def init_unit(name):
         # The unit an init chunk belongs to, or None.
-        if not name.startswith("ocaml_init_"):
+        if not name.startswith(b"ocaml_init_"):
             return None
-        rest = name[len("ocaml_init_"):]
-        unit, sep, digits = rest.rpartition("_")
+        rest = name[len(b"ocaml_init_"):]
+        unit, sep, digits = rest.rpartition(b"_")
         if not sep or not unit or not digits.isdigit():
             return None
         return unit
 
     segments = [it for it in items if it.kind == b"f"
-                and it.name.startswith("ocaml_init_segment_")
-                and it.name[len("ocaml_init_segment_"):].isdigit()]
+                and it.name.startswith(b"ocaml_init_segment_")
+                and it.name[len(b"ocaml_init_segment_"):].isdigit()]
     segment_names = {it.name for it in segments}
     inits = [it for it in items
              if it.kind == b"f" and init_unit(it.name) is not None
              and it.name not in segment_names]
     hand = [it for it in items if it.kind == b"f"
-            and not it.name.startswith(("ocaml_fn_", "ocaml_init_"))
-            and it.name != "main"] + segments
+            and not it.name.startswith((b"ocaml_fn_", b"ocaml_init_"))
+            and it.name != b"main"] + segments
     # A unit owns its init chunks and everything they reach through
     # vtables. Init names carry a global counter as the last field,
     # so the unit is everything before it, digits in unit names
@@ -499,31 +508,35 @@ def partition(items, budget_lines, budget_funcs):
                 if owner[name] != unit:
                     notes.append("%s is reachable from %s and %s; it stays "
                                  "in %s and the other unit names it through "
-                                 "an extern vtable" % (name, owner[name], unit,
-                                                       owner[name]))
+                                 "an extern vtable"
+                                 % (name.decode(), owner[name].decode(),
+                                    unit.decode(), owner[name].decode()))
                 continue
             owner[name] = unit
             for c in funcs[name].amps:
                 target = vt.get(c)
-                if target and target.startswith("ocaml_fn_"):
+                if target and target.startswith(b"ocaml_fn_"):
                     stack.append(target)
-    orphans = [n for n in funcs if n.startswith("ocaml_fn_") and n not in owner]
+    orphans = [n for n in funcs
+               if n.startswith(b"ocaml_fn_") and n not in owner]
     if orphans:
         # DCE kept them, so something reaches them that is not an
         # init chunk -- main building a closure directly would do
         # it. They get their own unit rather than a guess.
-        units["Ocaml_sa_shared"] = []
-        order.append("Ocaml_sa_shared")
+        units[b"Ocaml_sa_shared"] = []
+        order.append(b"Ocaml_sa_shared")
         for n in orphans:
-            owner[n] = "Ocaml_sa_shared"
+            owner[n] = b"Ocaml_sa_shared"
         notes.append("%d generated functions are not reachable from any "
                      "init chunk; they went into Ocaml_sa_shared (%s)"
-                     % (len(orphans), ", ".join(sorted(orphans)[:5])))
+                     % (len(orphans),
+                        ", ".join(n.decode()
+                                  for n in sorted(orphans)[:5])))
     for name, unit in owner.items():
         units[unit].append(funcs[name])
 
     chunks = [{"name": "runtime", "unit": None, "runtime": True,
-               "funcs": hand + [funcs["main"]]}]
+               "funcs": hand + [funcs[b"main"]]}]
     for unit in order:
         owned = sorted(units[unit], key=lambda it: it.order)
         # A unit is the natural object, but a data module can be
@@ -542,8 +555,12 @@ def partition(items, budget_lines, budget_funcs):
         if cur:
             parts.append(cur)
         for i, part in enumerate(parts):
-            name = unit if len(parts) == 1 else "%s.part%d" % (unit, i + 1)
-            chunks.append({"name": name, "unit": unit, "runtime": False,
+            # The chunk's name and unit are spelled in file names
+            # and the manifest, so they decode here, once per chunk;
+            # item names stay bytes.
+            uname = unit.decode()
+            name = uname if len(parts) == 1 else "%s.part%d" % (uname, i + 1)
+            chunks.append({"name": name, "unit": uname, "runtime": False,
                            "funcs": part})
     seen = [it.name for ch in chunks for it in ch["funcs"]]
     if len(seen) != len(funcs) or set(seen) != set(funcs):
@@ -1057,15 +1074,16 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
         manifest.append({
             "name": ch["name"], "unit": ch["unit"], "runtime": ch["runtime"],
             "functions": len(ch["funcs"]),
-            "inits": [it.name for it in ch["funcs"]
-                      if it.name.startswith("ocaml_init_")
-                      and not (it.name.startswith("ocaml_init_segment_")
+            "inits": [it.name.decode() for it in ch["funcs"]
+                      if it.name.startswith(b"ocaml_init_")
+                      and not (it.name.startswith(b"ocaml_init_segment_")
                                and it.name[19:].isdigit())],
-            "segments": [it.name for it in ch["funcs"]
-                         if it.name.startswith("ocaml_init_segment_")
+            "segments": [it.name.decode() for it in ch["funcs"]
+                         if it.name.startswith(b"ocaml_init_segment_")
                          and it.name[19:].isdigit()],
             "sa_lines": ch["sa_lines"], "asm_lines": asm_lines,
-            "consts": len(ch["consts"]), "foreign": ch["foreign"],
+            "consts": len(ch["consts"]),
+            "foreign": [n.decode() for n in ch["foreign"]],
             # No per-chunk backend time any more: one batch
             # invocation doesn't attribute its pool's wall to
             # files, and inventing a share would be worse than
@@ -1344,8 +1362,8 @@ def main():
                 f.write(b"\n")
         work.append((ch["sa_lines"],
                      (ch["name"], ch["runtime"],
-                      [it.name for it in ch["funcs"]], path,
-                      list(externs), digest)))
+                      [it.name.decode() for it in ch["funcs"]], path,
+                      [n.decode() for n in externs], digest)))
     mark("chunks")
     if split_timing:
         for (l0, t_a), (l1, t_b) in zip(marks, marks[1:]):

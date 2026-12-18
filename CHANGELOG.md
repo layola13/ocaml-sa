@@ -4,6 +4,41 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.27 — 摘要按值宽打包，增量大头再砍一刀
+
+- 剖 v0.1.26 稳态增量剩余大头：frontend 2.71 CPU 中 DCE 2.11
+  （parse summaries 0.29、classify 0.37、worklist 0.57、emit
+  0.68），splitter load_index 0.49 墙钟。summary 整数表此前一律
+  4 字节一项，2392 文件共 186MB，比它描述的 .sa 还大，每次编辑
+  Marshal 读回。现在每表按自身最大值选 1-4 字节宽打包（首字节
+  拼宽度，有符号表按范围选宽、解码符号扩展，超 32 位仍响亮
+  报错），摘要版本 dce-summary-5，总量 89.9MB；classify 段
+  0.37-0.53 降到 0.17-0.20 CPU，parse 0.29-0.51 降到约 0.26。
+  升级首编 unit cache 与 summary 因 binary digest 全失效重算，
+  chunk 身份不变（325/326 stamp 命中），不重跑 backend。
+  splitter 名字全程 bytes，不再 decode 77k 名字与 calls/amps
+  列表，离线 load_index+partition+identity CPU 0.96 降到 0.91。
+  frontend GC 默认 minor heap 16MB、space_overhead 200
+  （OCAMLRUNPARAM 显式设置不动），summary 读取微测 0.64 降到
+  0.55 CPU，堆约多 20MB。emit 全保留函数快路径试过没降
+  （0.60 -> 0.65-0.70），已回退不冒认。bear 新头内容触发执行
+  风险检查，未 checkout/构建/测试，pin 保持 f8a20a0，
+  SA_NO_CONSTPROP=1 不动，等用户本人明确放行。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试）：本轮 load 4.5-6.7，墙钟与 CPU 都被邻居污染，
+  与 v0.1.26 低 load 读数不可比，如实记不冒认构建级收益，收益
+  在段级与 summary 字节数上认。冷编 208.2/275.4（load 起 6.69
+  终 5.09，仍是 bear 段）；热 0.43/0.42；main 真改两轮
+  10.87/6.87 与 8.56/6.03；json 变长两轮 10.51/6.71 与
+  7.04/6.24。编辑后 326 个 chunk 与 kept .sa 文件路径切的逐
+  字节相同，索引仍 11.65MB。细节在 docs/COMPILE-PERF.md，
+  证据 komodo-evidence/ococ-compile-0.1.27/。
+- 门禁：全量 216 过 0 败（load 约 3-5），chunk-identity 39、
+  compile-perf 41、seplink 26、unit-cache 12、dce-cache 20
+  （新增宽度边界两例）、signals 12 同绿，sweep 1344/1344，
+  snapshot 与 snapshot-dce 逐字节未动。证据
+  komodo-evidence/gates/gate-0.1.27.log。
+
 ## 0.1.26 — chunk 身份由 kept 摘要合成，不再哈希整份文本
 
 - 上一节留下的靶子：split 的 chunks 段约 0.5s，chunk_pieces 加

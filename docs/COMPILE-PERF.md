@@ -625,3 +625,91 @@ v0.1.24's gate had. Chunk-identity 39, compile-perf 41, seplink 26,
 unit-cache 12 and dce-cache 18 are green inside it, sweep
 1344/1344, and both snapshots are byte-identical, because this
 section changed how chunks are named, not what they contain.
+
+## Summaries pack at the width their values need
+
+The chunks phase was last section's target; this one profiled what
+an edit still pays after it. On the v0.1.26 steady json edit the
+frontend was 2.71s of CPU -- DCE 2.11 of it (parse summaries 0.29,
+tables and edges 0.12, classify summaries 0.37, worklist 0.57,
+emit 0.68), user-units 0.37 -- and the splitter's load_index,
+partition and chunks read 0.49, 0.19 and 0.20s of wall. The
+summary reads are the slice with a shape problem left: the packed
+tables from the 0.1.25 section are four bytes an entry whatever
+they hold, and most of them hold small numbers -- a function's
+operand count, a register number, a slot index. Added up, the
+2,392 summary files were 186MB, more than the .sa they describe,
+read back through Marshal on every edit before the worklist
+starts.
+
+Each table now packs at its own width, one to four bytes, spelled
+in its first byte and chosen by the largest value it actually
+holds; signed tables choose by range and the decode sign-extends
+from the width, and a value outside 32 bits still stops the build
+by name. Line offsets in a large fragment still take three or
+four bytes. The summary version moved to `dce-summary-5`, and the
+binary digest was already in every key, so the upgrade price is
+one frontend recompile and summary recompute with chunk stamps
+hitting throughout -- the SA and the kept digests did not move,
+325 of 326 chunks cached on the first build with the new binary.
+Summaries are 89.9MB now. In profile rounds classify summaries
+fell from 0.37-0.53s of CPU to 0.17-0.20 and parse summaries from
+0.29-0.51 to about 0.26; the worklist and emit pay a width branch
+per packed read and did not move outside noise (0.58 and 0.60).
+The corpus gained the boundary cases: 320 helpers called from
+main, a 400-deep let chain, 600 slots of data, cached against
+uncached byte for byte, because a width decoded wrong truncates a
+value the worklist then trusts.
+
+Two smaller cuts ride along. The splitter's item names stay bytes
+end to end, like the text already did: decoding 77k names and
+every call/amp list to hash them back into dicts was part of
+load_index, and the only readers that need str -- chunk file
+names, the manifest, the assembler's glue -- decode the few
+hundred names they spell. Offline on the big target's index,
+load_index plus partition plus chunk identity went from 0.96s of
+CPU to 0.91, min of rounds. And the frontend sets its GC for the
+shape of an edit build -- 262 unit fragments and a few thousand
+summaries landing in one heap, a few hundred megabytes of mostly
+long-lived blocks -- a 16MB minor heap and space_overhead 200
+where stock is 2MB and 120, unless OCAMLRUNPARAM says otherwise.
+On the summaries alone that read 0.64s of CPU to 0.55, at about
+20MB more heap; the forked unit workers inherit it. GC tuning was
+tried and dropped in an earlier section, when the heap was
+int-array summaries; the Marshal-reader shape is what changed.
+
+One cut was tried and reverted, recorded so it is not retried on
+the same evidence: a fully-kept function emitting as the runs
+between its slot lines, references collected flat from the
+summary. Emit read 0.60s of CPU before and 0.65-0.70 with it --
+too few functions are kept whole for the bitmap scan to pay, and
+emit's cost sits elsewhere (the index spelling, the kept digests,
+the slot-line resolves, copying 150MB into the pipe buffer).
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+content triggered an execution-risk check and was not checked out,
+built or tested; the pin stays f8a20a0 with `SA_NO_CONSTPROP=1`,
+pending the user's explicit go-ahead. Load ran 4.5-6.7 across
+these readings against 0.8-1.7 for v0.1.26's, and both wall and
+the summed CPU inflate with the neighbours -- the backend batch's
+own work read 124.9s cold against 91.2 last round -- so the build
+level is reported as measured and not claimed; the phase and byte
+readings above are the claim.
+
+| build | wall | CPU | v0.1.26 wall / CPU |
+|---|---|---|---|
+| cold | 208.2s | 275.4s | 151.7 / 188.9 |
+| hot, nothing moved | 0.43s | 0.42s | 0.28 / 0.27 |
+| main.ml, one real line | 10.87 / 8.56s | 6.87 / 6.03s | 11.59 / 5.78 |
+| json.ml, length-changing body edit | 10.51 / 7.04s | 6.71 / 6.24s | 4.82 / 5.14, 4.43 / 4.73 |
+
+The 326 chunk files after the edits are byte-identical to the
+ones cut from a kept .sa through the file path, the index is the
+same 11.65MB, and the binary answers `--version`/`--help` with
+rc=0. What is left in an edit is the worklist and emit at about
+0.6s of CPU each, the summary reads at about 0.45 together, and
+the splitter's index parse -- the next cuts there are a partition
+the frontend hands over or summaries that are not Marshal at all,
+both bigger than this section. Evidence is in
+komodo-evidence/ococ-compile-0.1.27/.

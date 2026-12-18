@@ -492,7 +492,7 @@ def main():
     # not move a chunk that only declares it: runtime declares
     # Lib's init chunk, whose head does not move.
     lib_init = next(it for it in funcs.values()
-                    if it.name.startswith("ocaml_init_Lib_"))
+                    if it.name.startswith(b"ocaml_init_Lib_"))
     saved = lib_init.digest
     lib_init.digest = b"0" * 32
     check("foreign body move: declaring chunk stands, owner moves",
