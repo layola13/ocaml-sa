@@ -162,21 +162,49 @@ else
   echo "FAIL $n"; sed 's/^/  /' "$WORK/$n.build.log"; diff "$WORK/$n.ref" "$WORK/$n.out" 2>/dev/null | sed 's/^/  /'
   fail=$((fail+1)); failed="$failed $n"
 fi
-# .sa snapshot diff, borrowed from the sa_plugin_sla equivalence gate.
-# The differential corpus catches behaviour; this catches emission
-# drift during a refactor that behaviour alone would let through.
-# It is a regression snapshot of our own output, never a semantic
-# oracle. Update it deliberately with UPDATE_SNAPSHOTS=1 when a
-# section changes the runtime or the lowering on purpose, and say
-# so in RESULT.
-(cd "$HERE" && ./_build/default/bin/main.exe test/snapshot/prog.ml -o "$WORK/snapshot.sa") 2> "$WORK/snapshot.diag"
-if [ "${UPDATE_SNAPSHOTS:-0}" = 1 ]; then cp "$WORK/snapshot.sa" "$HERE/test/snapshot/prog.sa.expected"; fi
-if cmp -s "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa"; then
-  echo "ok   snapshot (.sa byte-identical)"; pass=$((pass+1))
+# .sa snapshot diffs, borrowed from the sa_plugin_sla equivalence
+# gate. The differential corpus catches behaviour; these catch
+# emission drift during a refactor that behaviour alone would let
+# through. They are regression snapshots of our own output, never a
+# semantic oracle. Update them deliberately with UPDATE_SNAPSHOTS=1
+# when a section changes the runtime or the lowering on purpose, and
+# say so in RESULT.
+#
+# There are two because dead-code elimination is the default now.
+# prog.sa.expected is --no-dce, which keeps the original job: a
+# runtime change in a helper this program never calls still shows up
+# here, where elimination would have hidden it. prog.dce.sa.expected
+# is what a user actually gets, and it is small enough to read in a
+# diff. Both run from the repository root with relative paths, since
+# Match_failure positions carry the file name the compiler was given.
+(cd "$HERE" && ./_build/default/bin/main.exe --no-dce test/snapshot/prog.ml -o "$WORK/snapshot.sa") 2> "$WORK/snapshot.diag"
+(cd "$HERE" && ./_build/default/bin/main.exe test/snapshot/prog.ml -o "$WORK/snapshot.dce.sa") 2>> "$WORK/snapshot.diag"
+if [ "${UPDATE_SNAPSHOTS:-0}" = 1 ]; then
+  cp "$WORK/snapshot.sa" "$HERE/test/snapshot/prog.sa.expected"
+  cp "$WORK/snapshot.dce.sa" "$HERE/test/snapshot/prog.dce.sa.expected"
+fi
+for snap in "snapshot prog.sa.expected snapshot.sa" "snapshot-dce prog.dce.sa.expected snapshot.dce.sa"; do
+  set -- $snap
+  if cmp -s "$HERE/test/snapshot/$2" "$WORK/$3"; then
+    echo "ok   $1 (.sa byte-identical, $(wc -l < "$WORK/$3") lines)"; pass=$((pass+1))
+  else
+    echo "FAIL $1 (.sa drift; rerun with UPDATE_SNAPSHOTS=1 if deliberate)"
+    diff "$HERE/test/snapshot/$2" "$WORK/$3" | head -n 40 | sed 's/^/  /'
+    fail=$((fail+1)); failed="$failed $1"
+  fi
+done
+# Dead-code elimination where it could be wrong: closures inside
+# blocks, functors, first-class packages, exception identifiers,
+# initialization effects, outlined data, Marshal closures, weak and
+# finalised values, Unix externs, and the guard that turns slot
+# elimination off when a runtime helper reaches into the global
+# area. The corpus already runs with elimination on; this checks
+# that the dead code is actually gone, too.
+if python3 "$HERE/test/dce.py" > "$WORK/dce.log" 2>&1; then
+  echo "ok   $(cat "$WORK/dce.log")"; pass=$((pass+1))
 else
-  echo "FAIL snapshot (.sa drift; rerun with UPDATE_SNAPSHOTS=1 if deliberate)"
-  diff "$HERE/test/snapshot/prog.sa.expected" "$WORK/snapshot.sa" | head -n 40 | sed 's/^/  /'
-  fail=$((fail+1)); failed="$failed snapshot"
+  echo "FAIL dce"; sed 's/^/  /' "$WORK/dce.log"
+  fail=$((fail+1)); failed="$failed dce"
 fi
 # Printf matrix and the AI-style CLI programs. The matrix is the
 # conversion evidence (bit patterns, not hand-picked decimals);

@@ -222,14 +222,25 @@ let emit f fmt =
 
 let label f l = f.lines <- f.lines + 1; Buffer.add_string f.buf (l ^ ":\n")
 
-let consts : (string * string) list ref = ref []
+(* String consts, deduplicated by content. This was a list scan plus
+   an append, which is quadratic in the number of distinct literals,
+   and a data module makes that number real: the target program
+   embeds a snapshot as some eight thousand string literals in one
+   unit, on top of whatever a few hundred thousand lines of ordinary
+   code spell. The table and the reversed list keep the numbering
+   and the print order exactly what they were. *)
+let consts_rev : (string * string) list ref = ref []
+let const_names : (string, string) Hashtbl.t = Hashtbl.create 1024
+let const_counter = ref 0
 
 let add_const s =
-  match List.find_opt (fun (_, v) -> v = s) !consts with
-  | Some (n, _) -> n
+  match Hashtbl.find_opt const_names s with
+  | Some n -> n
   | None ->
-      let n = Printf.sprintf "OCAML_STR_%d" (List.length !consts) in
-      consts := !consts @ [ (n, s) ];
+      let n = Printf.sprintf "OCAML_STR_%d" !const_counter in
+      incr const_counter;
+      Hashtbl.add const_names s n;
+      consts_rev := (n, s) :: !consts_rev;
       n
 
 let escape_sa s =
@@ -312,7 +323,11 @@ let vendored_modules =
     ("String", [ "Bytes"; "Seq"; "Char"; "Uchar" ]);
     ("Array", [ "Seq" ]);
     ("Buffer", [ "Bytes"; "String"; "Seq"; "Uchar" ]);
-    ("Map", [ "Seq" ]); ("Set", [ "Seq" ]);
+    ("Map", [ "Seq" ]);
+    (* Set.of_list calls List.length and List.sort_uniq. The
+       dependency was missing until the DCE cases used Set without
+       naming List themselves, which no corpus program had done. *)
+    ("Set", [ "Seq"; "List" ]);
     (* Random's seeding runs Digest.string over the seed, which is a
        primitive table row rather than a vendored unit, so the only
        unit dependencies are Array, Int and Char. *)
@@ -1484,7 +1499,12 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
         let bound =
           List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings @ bound
         in
-        List.iter (fun vb -> go bound vb.vb_expr) bindings;
+        List.iter
+          (fun vb ->
+            List.iter (fun id -> if not (bound_in bound id) then add id)
+              (pat_exn_ids vb.vb_pat);
+            go bound vb.vb_expr)
+          bindings;
         go bound body
     | Texp_function _ when immediate -> ()
     | Texp_lazy _ when immediate -> ()
@@ -1632,11 +1652,20 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
      | _ -> ());
     ec.ext_id :: bound
   in
-  walk go go_module;
+  walk go go_module go_structure;
   !acc
 
-let free_vars e = free_collect (fun go _ -> go [] e)
-let free_of_module me = free_collect (fun _ go_module -> go_module [] me)
+let free_vars e = free_collect (fun go _ _ -> go [] e)
+let free_of_module me = free_collect (fun _ go_module _ -> go_module [] me)
+
+(* What a stretch of structure items mentions from before itself,
+   with each item binding its names for the items after it. Init
+   chunking asks this at every boundary, below. *)
+let free_of_items items =
+  free_collect (fun _ _ go_structure ->
+      ignore
+        (go_structure []
+           { str_items = items; str_type = []; str_final_env = Env.empty }))
 
 (* What a module touches while it initializes, as opposed to what
    its functions will touch later. Recursive modules initialize in
@@ -1644,7 +1673,7 @@ let free_of_module me = free_collect (fun _ go_module -> go_module [] me)
    long before the sibling's fields exist, but an immediate load
    cannot. *)
 let immediate_of_module bases me =
-  free_collect ~immediate:true ~bases (fun _ go_module -> go_module [] me)
+  free_collect ~immediate:true ~bases (fun _ go_module _ -> go_module [] me)
 
 let free_of_function params body =
   let bound =
@@ -1706,8 +1735,14 @@ type code_def = {
 
 (* Code definitions accumulate while main and other functions are
    generated, then drain as a queue, because a function body can
-   contain further functions of its own. *)
-let code_defs : code_def list ref = ref []
+   contain further functions of its own. The queue is a real queue
+   now: appending to a list and then indexing into it while it grows
+   is quadratic in the number of functions, which a small program
+   never notices and a few hundred thousand lines would not survive.
+   The reversed list beside it is only for printing vtables in
+   registration order. *)
+let code_queue : code_def Queue.t = Queue.create ()
+let code_defs_rev : code_def list ref = ref []
 let code_counter = ref 0
 
 let register_code ~self ~display params body captures =
@@ -1718,7 +1753,8 @@ let register_code ~self ~display params body captures =
       cd_self = self; cd_params = params; cd_body = body;
       cd_captures = captures }
   in
-  code_defs := !code_defs @ [ cd ];
+  Queue.add cd code_queue;
+  code_defs_rev := cd :: !code_defs_rev;
   cd
 
 (* Make_closinfo(arity, 3) for ARCH_SIXTYFOUR. *)
@@ -12041,10 +12077,29 @@ let compile ~source_name units =
         let result =
           if !items = [] then imm_reg g 0L
           else begin
+            (* Only the registers the remaining items still mention
+               travel. Carrying the whole environment was quadratic
+               in a way small units never showed: the loads and their
+               mirrors count toward the line budget, so a unit with
+               five hundred top-level bindings reached a chunk per
+               binding, each chunk reloading and restoring everything
+               before it -- 187,000 lines for five hundred one-line
+               functions, measured. The real target has a 17,800-line
+               cli.ml. Free-variable analysis already knows exactly
+               what a structure mentions from outside itself, because
+               functor captures depend on it; a register it misses
+               would fail loudly at the lookup, not silently. Values
+               the remaining items reach through slots need no
+               register at all, which is most of them. *)
+            let wanted = free_of_items !items in
             let ids =
               List.fold_left
                 (fun a (id, _) ->
-                  if List.exists (Ident.same id) a then a else a @ [ id ])
+                  if
+                    List.exists (Ident.same id) a
+                    || not (List.exists (Ident.same id) wanted)
+                  then a
+                  else a @ [ id ])
                 [] !env
             in
             carry := Some ids;
@@ -12056,7 +12111,7 @@ let compile ~source_name units =
           end
         in
         emit g "return %s" result;
-        init_funcs := !init_funcs @ [ (name, gb, carry_param, g) ];
+        init_funcs := (name, gb, carry_param, g) :: !init_funcs;
         (* Init chunks do not run under the trampoline, so main does
            the trampoline's job here: remember the shadow top, and
            put it back when the chunk returns, however it returned.
@@ -12102,10 +12157,8 @@ let compile ~source_name units =
   emit f "call @ocaml_uncaught(%s)" bounce;
   emit f "return 2";
   let bodies = Buffer.create 4096 in
-  let index = ref 0 in
-  while !index < List.length !code_defs do
-    let cd = List.nth !code_defs !index in
-    incr index;
+  while not (Queue.is_empty code_queue) do
+    let cd = Queue.pop code_queue in
     let clos = rename "clos" and argp = rename "args" in
     let bounce = rename "bounce" in
     let g = new_func bounce in
@@ -12222,10 +12275,10 @@ let compile ~source_name units =
     (fun cd ->
       Printf.bprintf out "@const VT_%s = vtable { call = @%s }\n" cd.cd_name
         cd.cd_name)
-    !code_defs;
+    (List.rev !code_defs_rev);
   List.iter
     (fun (n, s) -> Printf.bprintf out "@const %s = utf8:\"%s\"\n" n (escape_sa s))
-    !consts;
+    (List.rev !consts_rev);
   Buffer.add_buffer out bodies;
   List.iter
     (fun (name, gb, carry_param, g) ->
@@ -12244,7 +12297,7 @@ let compile ~source_name units =
         Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
           (List.length g.shadow_slots);
       Buffer.add_buffer out g.buf)
-    !init_funcs;
+    (List.rev !init_funcs);
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
@@ -14942,13 +14995,34 @@ let vendored_dir () =
 
 let () =
   let inputs = ref [] and output = ref None and includes = ref [] in
+  (* Dead-code elimination is on by default, and the default is the
+     point: a pass that only runs when someone asks is a pass the
+     gate never exercises, and the output nobody tests is the output
+     that ships broken. --no-dce (or OCAML_SA_NO_DCE, which is how the
+     test harness reaches it through compile.sh) is for bisection and
+     for the emission snapshot, whose job is to catch generator drift
+     that elimination would otherwise hide. --dce-stats prints the
+     readings; guard warnings print either way, because a silent
+     fallback to keeping everything is how a program quietly grows
+     back to millions of lines. *)
+  let env_on name =
+    match Sys.getenv_opt name with Some ("" | "0") | None -> false | Some _ -> true
+  in
+  let dce = ref (not (env_on "OCAML_SA_NO_DCE")) in
+  let dce_stats = ref (env_on "OCAML_SA_DCE_STATS") in
+  let dce_only = ref false in
   let args = Array.to_list Sys.argv |> List.tl in
   let rec parse = function
     | [] -> ()
     | "-o" :: o :: rest -> output := Some o; parse rest
     | "-I" :: d :: rest -> includes := !includes @ [ d ]; parse rest
+    | "--no-dce" :: rest -> dce := false; parse rest
+    | "--dce" :: rest -> dce := true; parse rest
+    | "--dce-stats" :: rest -> dce_stats := true; parse rest
+    | "--dce-only" :: rest -> dce_only := true; parse rest
     | ("-h" | "--help") :: _ ->
-        print_endline "usage: ocaml-sa [-I dir] <file.ml>... [-o out.sa]";
+        print_endline
+          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] <file.ml>... [-o out.sa]";
         exit 0
     | ("-version" | "--version") :: _ ->
         (* Keep in step with VERSION at the repository root: 0.1.0 was
@@ -14974,6 +15048,22 @@ let () =
     | None -> Filename.remove_extension (List.hd (List.rev inputs)) ^ ".sa"
   in
   try
+    if !dce_only then begin
+      (* Elimination over a .sa that already exists. This is how the
+         guard tests splice a runtime helper the pass has not audited
+         into a real program, and it is also the fastest way to
+         bisect a backend problem against a saved --no-dce file. *)
+      let ic = open_in_bin (List.hd inputs) in
+      let sa = really_input_string ic (in_channel_length ic) in
+      close_in ic;
+      let sa, st = Dce.eliminate sa in
+      List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
+      if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
+      let oc = open_out_bin output in
+      output_string oc sa;
+      close_out oc;
+      exit 0
+    end;
     let project = List.length inputs > 1 || !includes <> [] in
     let typecheck_units () =
       List.map
@@ -15042,6 +15132,14 @@ let () =
       compile
         ~source_name:(String.concat " " (List.map Filename.basename inputs))
         units
+    in
+    let sa =
+      if not !dce then sa
+      else
+        let sa, st = Dce.eliminate sa in
+        List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
+        if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
+        sa
     in
     let oc = open_out_bin output in
     output_string oc sa;

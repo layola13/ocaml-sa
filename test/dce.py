@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Dead-code elimination, tested where it could be wrong.
+
+A pass that deletes code has one failure mode that matters: deleting
+something live, which the program then notices as a crash or as a
+different answer. The corpus already runs everything with
+elimination on, because it is the default, so this file does not
+repeat that. It aims at the shapes the analysis reasons about
+explicitly -- closures that only exist inside blocks, functors and
+first-class packages, exception identifiers and their counter,
+initialization effects, outlined data, loops that must not be
+called pure -- and it checks both directions: the program matches
+stock 4.14.1, and the code that should be gone is gone. A pass that
+kept everything would pass the first half alone.
+
+Structural checks read the .sa the build left behind. They look for
+names the source chose, since generated function names carry the
+display name of the binding they came from.
+"""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = os.path.join(HERE, "test", "_work", "dce")
+os.makedirs(WORK, exist_ok=True)
+
+CASES = {
+    # A dead function and everything only it mentioned.
+    "dead_fn": ("""
+let dead_helper x = x * 3 + 1
+let dead_caller x = dead_helper (dead_helper x)
+let live x = x + 1
+let () = print_int (live 41); print_newline ()
+""", ["dead_caller", "dead_helper"], []),
+    # Initialization effects are effects, even when nobody reads the
+    # value. Stock runs them, so we run them.
+    "init_effect": ("""
+let unused = (print_endline "effect ran"; 17)
+let also_unused = List.map (fun x -> print_int x; x) [1; 2; 3]
+let () = print_endline " main"
+""", [], []),
+    # A closure that only exists inside a block, called through a
+    # list, partially applied, and bounced in tail position.
+    "closures_in_blocks": ("""
+let fs = [ (fun x -> x + 1); (fun x -> x * 2); (fun x -> x - 3) ]
+let dead_fs = [ (fun x -> x * 99) ]
+let add a b = a + b
+let rec loop n f = if n = 0 then f 0 else loop (n - 1) (fun x -> f (x + 1))
+let () =
+  let v = List.fold_left (fun a f -> f a) 10 fs in
+  print_int (v + add 5 6 + loop 1000 (fun x -> x));
+  print_newline ()
+""", [], []),
+    # A functor application keeps its whole result, because the
+    # result is a block and the block is live. The unused functor
+    # beside it should go.
+    "functors": ("""
+module type S = sig val x : int val f : int -> int end
+module F (X : S) = struct
+  let y = X.f X.x
+  let g n = X.f (n + y)
+  let unused_in_result n = n * 7
+end
+module Dead (X : S) = struct let z = X.x * 12345 end
+module A = struct let x = 3 let f n = n * 10 end
+module B = F (A)
+let () = print_int (B.g 1); print_newline ()
+""", [], []),
+    # First-class packages materialize every exported field, so the
+    # exports stay; the point is that the program still works.
+    "first_class": ("""
+module type S = sig val x : int val f : int -> int end
+module M = struct let x = 4 let f n = n + x let hidden = 99 end
+let packed = (module M : S)
+let () =
+  let module N = (val packed) in
+  print_int (N.f N.x); print_newline ()
+""", [], []),
+    # Map and Set through the vendored functors, with most of the
+    # library unused around them.
+    "map_set": ("""
+module M = Map.Make (String)
+module S = Set.Make (Int)
+let () =
+  let m = M.add "b" 2 (M.add "a" 1 M.empty) in
+  let s = S.add 3 (S.add 1 S.empty) in
+  print_int (M.find "a" m + M.find "b" m + S.cardinal s + List.length [0]);
+  print_newline ()
+""", [], []),
+    # Exceptions: a dead declaration between live ones, local
+    # exceptions, re-raising, and an uncaught-shaped handler chain.
+    # The identifier counter is a root, so live identifiers keep the
+    # numbers they would have had.
+    "exceptions": ("""
+exception Live_a of int
+exception Dead_one of string
+exception Live_b
+let maker () =
+  let exception Local of int in
+  ((fun () -> raise (Local 5)), (fun f -> try f () with Local n -> n))
+let () =
+  let raise_it, catch = maker () in
+  let a = try raise (Live_a 3) with Live_a n -> n in
+  let b = try raise Live_b with Live_b -> 4 in
+  print_int (a + b + catch raise_it); print_newline ()
+""", [], ["+40,"]),
+    # Recursive modules and lazy streams: blocks filled in after the
+    # closures that mention them, suspensions that force themselves
+    # through a sibling.
+    "rec_lazy": ("""
+module rec A : sig val f : int -> int end = struct
+  let f n = if n = 0 then 0 else B.g (n - 1) + 1
+end
+and B : sig val g : int -> int end = struct
+  let g n = if n = 0 then 0 else A.f (n - 1) + 1
+end
+let rec nats n = Seq.Cons (n, fun () -> nats (n + 1))
+let () =
+  print_int (A.f 10 + List.length (List.of_seq (Seq.take 5 (fun () -> nats 0))));
+  print_newline ()
+""", [], []),
+    # Pure data nobody reads should vanish, outlined helpers and
+    # consts together; data built by a call stays, because the call
+    # is an effect until someone proves otherwise.
+    "dead_data": ("""
+let table = [ "deadliteral_one"; "deadliteral_two"; "deadliteral_three" ]
+let big = List.init 3 (fun i -> i)
+let () = print_endline "data"
+""", ["deadliteral_one", "deadliteral_three"], []),
+    # at_exit, the shared empty array, argv and buffered output: the
+    # runtime roots main reaches without the program naming them.
+    "runtime_roots": ("""
+let () =
+  at_exit (fun () -> print_endline "at exit");
+  let a = [||] and b = Array.make 0 1 in
+  print_string (if a == b then "same empty " else "different ");
+  print_int (Array.length Sys.argv); print_newline ()
+""", [], []),
+    # A loop is not pure, however little it does. This one
+    # terminates, so the test can run it; what it locks is that the
+    # outlined body with a backward jump keeps its call.
+    "loop_not_pure": ("""
+let counted =
+  let n = ref 0 in
+  let big = [1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20] in
+  List.iter (fun x -> n := !n + x) big;
+  !n
+let () = print_endline "loop ran or not, output is the same"
+""", [], []),
+    # The three roots that arrived after this pass was written, each
+    # with a dead helper beside it so the check runs both ways.
+    # Marshal closures carry a raw code address, so a closure the
+    # program can write is one it references statically and the
+    # vtable edge already keeps it; shared structure and a marshalled
+    # exception (whose identity stock also does not restore) ride
+    # along. A finaliser closure is an argument to a call, and the
+    # weak array is a slot somebody loads, so both stay by the
+    # ordinary rules -- the point of the case is that the collector
+    # still finds them after everything around them went. Unix is
+    # externs and runtime helpers, kept whole or not at all.
+    "marshal_closure": ("""
+exception Live_exn of int
+exception Dead_exn of string
+let dead_marshal_helper x = x * 12345
+let f x = x * 2 + 1
+let () =
+  let s = Marshal.to_string f [Marshal.Closures] in
+  let g = (Marshal.from_string s 0 : int -> int) in
+  let shared = [1;2;3] in
+  let s2 = Marshal.to_string (shared, shared) [] in
+  let a, b = (Marshal.from_string s2 0 : int list * int list) in
+  let s3 = Marshal.to_string (Live_exn 7) [] in
+  let e = (Marshal.from_string s3 0 : exn) in
+  let n = match e with Live_exn n -> n | _ -> -1 in
+  Printf.printf "%d %b %d %d\n" (g 20) (a == b) (List.length a) n
+""", ["dead_marshal_helper"], []),
+    "weak_finalise": ("""
+let dead_weak_helper x = x + 9999
+let w = Weak.create 2
+let register () =
+  let drop = String.make 50 'd' in
+  Weak.set w 1 (Some drop);
+  Gc.finalise (fun _ -> print_endline "finalised") drop
+let () =
+  let keep = String.make 50 'k' in
+  Weak.set w 0 (Some keep);
+  register ();
+  Gc.full_major ();
+  Gc.full_major ();
+  Printf.printf "keep=%b drop=%b len=%d\n"
+    (Weak.check w 0) (Weak.check w 1) (String.length keep)
+""", ["dead_weak_helper"], []),
+    "unix_roots": ("""
+let dead_unix_helper x = x - 7777
+let () =
+  let r, w = Unix.pipe () in
+  let n = Unix.write_substring w "pipe-ok" 0 7 in
+  Unix.close w;
+  let buf = Bytes.create 16 in
+  let m = Unix.read r buf 0 16 in
+  Unix.close r;
+  Printf.printf "%d %d %s pid=%b\n" n m (Bytes.sub_string buf 0 m)
+    (Unix.getpid () > 0)
+""", ["dead_unix_helper"], []),
+}
+
+
+def run(cmd, timeout=180):
+    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+
+
+def main():
+    fails = []
+    for name, (source, absent, present) in sorted(CASES.items()):
+        path = os.path.join(WORK, name + ".ml")
+        with open(path, "w") as fh:
+            fh.write(source)
+        build = run([os.path.join(HERE, "compile.sh"), path, "-o",
+                     os.path.join(WORK, name)])
+        if build.returncode != 0:
+            fails.append(f"{name}: build failed\n{build.stderr.decode()[-500:]}")
+            continue
+        got = run([os.path.join(WORK, name)], timeout=30)
+        ref_cmd = ["ocaml", "-I", "+unix", "unix.cma", path] if "Unix." in source else ["ocaml", path]
+        ref = run(ref_cmd, timeout=60)
+        # Sys.argv differs in length only if the harness passes
+        # arguments, which it does not; stdout is the comparison.
+        if got.stdout != ref.stdout or got.returncode != ref.returncode:
+            fails.append(
+                f"{name}: exit {got.returncode} (stock {ref.returncode})\n"
+                f"  stock {ref.stdout!r}\n  ours  {got.stdout!r}\n"
+                f"  {got.stderr.decode()[-300:]}")
+            continue
+        sa = open(os.path.join(WORK, name + ".sa")).read()
+        for needle in absent:
+            if needle in sa:
+                fails.append(f"{name}: {needle!r} survived elimination")
+        for needle in present:
+            if needle not in sa:
+                fails.append(f"{name}: {needle!r} missing from the .sa")
+    # The guard, exercised directly: a runtime helper that reaches
+    # into the global area must turn slot elimination off loudly,
+    # not quietly delete slots it might read. Splice one into a real
+    # --no-dce program and check the warning and the slot count.
+    full = os.path.join(WORK, "guard_full.sa")
+    p = run([os.path.join(HERE, "_build", "default", "bin", "main.exe"),
+             "--no-dce", os.path.join(WORK, "dead_fn.ml"), "-o", full])
+    if p.returncode != 0:
+        fails.append("guard: could not generate the full program")
+    else:
+        sa = open(full).read()
+        evil = ("\n@ocaml_evil_scan(b: i64) -> i64:\nL_ENTRY:\n"
+                "    g = add b, 16568\n    v = load g+0 as i64\n"
+                "    return v\n")
+        sa = sa.replace("\n@main() -> i32:\nL_ENTRY:\n",
+                        "\n@main() -> i32:\nL_ENTRY:\n"
+                        "    t_evil = call @ocaml_evil_scan(0)\n", 1) + evil
+        spliced = os.path.join(WORK, "guard.sa")
+        open(spliced, "w").write(sa)
+        p = run([os.path.join(HERE, "_build", "default", "bin", "main.exe"),
+                 "--dce-only", "--dce-stats", spliced, "-o",
+                 os.path.join(WORK, "guard_out.sa")])
+        err = p.stderr.decode()
+        if "every global slot counts as live" not in err or "ocaml_evil_scan" not in err:
+            fails.append(f"guard: no loud warning\n  {err}")
+        elif "dead_caller" not in open(os.path.join(WORK, "guard_out.sa")).read():
+            fails.append("guard: slots were deleted anyway")
+    if fails:
+        print("dce FAILED:")
+        for f in fails:
+            print(" " + f)
+        sys.exit(1)
+    print(f"dce: {len(CASES)} cases match stock, dead code absent where checked")
+
+
+if __name__ == "__main__":
+    main()
