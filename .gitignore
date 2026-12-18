@@ -2,3 +2,5 @@ _build/
 test/_work/
 test/_work_io/
 test/_work_unix/
+test/_work_seplink/
+scripts/__pycache__/

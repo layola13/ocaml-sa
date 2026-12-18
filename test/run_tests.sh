@@ -293,6 +293,18 @@ else
   echo "FAIL scale"; sed 's/^/  /' "$WORK/scale.log"
   fail=$((fail+1)); failed="$failed scale"
 fi
+# Separate assembly and linking, where an object boundary could
+# show: cross-unit slots and exceptions, functors, the collector,
+# fine budgets cutting inside units, --no-dce, segmented
+# initialization with an uncaught exception inside a segment, the
+# cache, and the guards that refuse a backend shape the splitter
+# cannot carry. The single-file path above is the control.
+if python3 "$HERE/test/seplink.py" > "$WORK/seplink.log" 2>&1; then
+  echo "ok   seplink: $(tail -n 1 "$WORK/seplink.log")"; pass=$((pass+1))
+else
+  echo "FAIL seplink"; sed 's/^/  /' "$WORK/seplink.log"
+  fail=$((fail+1)); failed="$failed seplink"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

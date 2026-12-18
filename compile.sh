@@ -2,6 +2,7 @@
 # OCaml -> SA -> ASM -> executable, one command.
 # usage: ./compile.sh prog.ml [-o prog]
 #        ./compile.sh --project DIR [-o prog]
+#        ./compile.sh --separate --project DIR [-o prog]
 #
 # A project is the .ml and .mli files at the top of DIR. ocamldep
 # decides the order and reports dependency cycles with the official
@@ -20,6 +21,18 @@ ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SA="${OCAML_SCI:-$HERE/../ocaml-sci-4f3/_build/default/bin/main.exe}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
+# Separate assembly: the frontend and DCE still see the whole
+# program, and the cut lands where the scale probe found the wall,
+# between DCE and the backend. scripts/split_units.py explains the
+# symbol convention and docs/SEPLINK.md carries the readings.
+# OCAML_SA_JOBS sets the parallelism, OCAML_SA_UNIT_LINES and
+# OCAML_SA_UNIT_FUNCS the chunk budget, OCAML_SA_SEPARATE_STATS=1
+# prints the summary.
+SEPARATE="${OCAML_SA_SEPARATE:-}"
+while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
+  if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
+  shift
+done
 if [ "${1:-}" = "--project" ]; then
   DIR="$(cd "$2" && pwd)"; shift 2
   OUT="$DIR/main"
@@ -53,7 +66,11 @@ else
   if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
   "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
 fi
-"$SA" build-asm "$OUT.sa" -o "$OUT.s"
-as -o "$OUT.o" "$OUT.s"
-ld -o "$OUT" "$OUT.o"
+if [ -n "$SEPARATE" ]; then
+  python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT"
+else
+  "$SA" build-asm "$OUT.sa" -o "$OUT.s"
+  as -o "$OUT.o" "$OUT.s"
+  ld -o "$OUT" "$OUT.o"
+fi
 echo "$OUT"
