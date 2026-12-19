@@ -483,11 +483,12 @@ sa_heap_cursor: .quad 0
         check("direct_o_no_chunk_text", stray == [],
               "(%s)" % stray)
         # Switching to object text rebuilds every chunk (the mode
-        # is in the stamp), and switching back rebuilds again:
-        # bear's cache is opt-in since its cold key computation
-        # was measured at three times the backend's real work on
-        # ococ, so the default has no earlier direct object to
-        # serve. compile_perf covers the opt-in hitting.
+        # is in the stamp, and in bear's cache key, so the cache
+        # cannot serve a direct object where text was asked for).
+        # Switching back is the mirror: the backend cache is on by
+        # default again at the 5333edd pin, so it serves the
+        # earlier direct objects whole. compile_perf covers the
+        # cold cache still missing every chunk.
         if build(proj, out, {"OCAML_SA_DIRECT_O": "0"}):
             man = json.load(open(out + ".units/manifest.json"))
             check("direct_o_switch_back_rebuilds",
@@ -497,9 +498,9 @@ sa_heap_cursor: .quad 0
         if build(proj, out):
             man = json.load(open(out + ".units/manifest.json"))
             bb = man["backend_batch"]
-            check("direct_o_switch_again_rebuilds",
-                  bb["files"] > 0 and bb["hits"] == 0
-                  and bb["misses"] == bb["files"]
+            check("direct_o_switch_again_hits_backend_cache",
+                  bb["files"] > 0 and bb["hits"] == bb["files"]
+                  and bb["misses"] == 0
                   and bb.get("fallbacks", []) == [],
                   "(%s)" % bb)
             compare("direct_o_switch_again_runs", out, ref)
