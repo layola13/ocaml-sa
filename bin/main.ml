@@ -193,7 +193,7 @@ let new_func bounce =
     shadow_on = true;
     scalar_loads =
       List.map (fun off -> "load " ^ bounce ^ off)
-        [ "+24 as i64"; "+40 as i64"; "+16568 as i64" ];
+        [ "+24 as i64"; "+40 as i64"; "+16568 as i64"; "+16576 as i64" ];
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
     exn_ret = false; recur_at = None; recur_used = false }
 
@@ -927,7 +927,14 @@ let empty_module =
   { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
     mr_self = None; mr_alias = None }
 
-let globals_base_word = 2072
+(* Word 2072 of the shared buffer holds the GC state pointer, so
+   generated code and the trampoline read it in one load instead of
+   calling ocaml_gc_state, which called the backend's linear-scan
+   modstate table, on every allocation and every call. The word
+   sits just past the transient area the thread switch copies
+   (bytes 184..16576), because the state belongs to the process,
+   and the marker skips it: it is an mmap, not a heap block. *)
+let globals_base_word = 2073
 
 (* A slot reference in generated text: control characters around
    key:index, which escaped string consts can never contain (the
@@ -1220,9 +1227,19 @@ let check_exn f =
 (* Every heap block in the program comes through this one runtime
    entry, which is the seam where a later GC replaces the arena
    without the frontend changing at all. *)
-let alloc_block f tag fields =
+let gc_state_reg f =
+  let st = fresh f in
+  emit f "%s = load %s+16576 as i64" st f.bounce;
+  st
+
+let alloc_raw f n tag =
+  let st = gc_state_reg f in
   let r = fresh f in
-  emit f "%s = call @ocaml_alloc(%d, %d)" r (List.length fields) tag;
+  emit f "%s = call @ocaml_alloc_st(%s, %s, %d)" r st n tag;
+  r
+
+let alloc_block f tag fields =
+  let r = alloc_raw f (string_of_int (List.length fields)) tag in
   List.iteri (fun i v -> emit f "store %s+%d, %s as i64" r (8 * i) v) fields;
   (* Allocation is the signal safe point, the way it is in stock:
      ocaml_alloc polls the backend's pending mask and runs handlers
@@ -1249,15 +1266,60 @@ let alloc_block f tag fields =
 let gen_right_to_left gen f env exprs =
   List.rev (List.map (gen f env) (List.rev exprs))
 
-(* A string literal allocates a fresh tag-252 block at every
-   evaluation and copies its bytes out of a @const. Fresh each time
-   is the 4.14.1 bytecode behaviour I probed: two spellings of the
-   same literal are not physically equal, while a variable is equal
-   to itself. *)
-let gen_string_literal f str =
+(* A literal site owns one block for the life of the program.
+   Stock 4.14.1 puts constants in static data, and probing the
+   bytecode referee shows the exact shape: the same spelling
+   evaluated twice is physically equal ((fun () -> "x") () ==
+   (fun () -> "x") () is true when it is one function), two
+   spellings of the same text are not, and the same holds for a
+   float and a sized int. What this compiler did instead was
+   allocate and copy a fresh string at every evaluation, which
+   the profiles charged everywhere at once -- a JSON printer
+   rebuilt "null" and every escape per value, a TUI frame rebuilt
+   its style strings and Printf specifications per draw, and the
+   collector then marked and swept all of it.
+
+   So each site takes one global slot, built on first evaluation
+   and loaded after that. Per site, not per content, is the whole
+   point: interning by text would make two spellings physically
+   equal, which the referee says they are not, and a program that
+   mutates a literal through Bytes.unsafe_of_string sees exactly
+   what stock shows it, one shared block per spelling. The slot
+   starts as the immediate every slot starts as, the marker roots
+   it by layout, and dead-code elimination already knows how to
+   drop a slot nobody loads. A folded concatenation is not a
+   literal -- stock builds "a" ^ "b" fresh per evaluation, probed
+   -- so that path keeps [gen_string_fresh]. *)
+let gen_string_fresh f str =
   let c = add_const str in
   let r = fresh f in
   emit f "%s = call @ocaml_str_of_const(&%s, %d)" r c (String.length str);
+  r
+
+(* One call, not an inline branch: the branch version measured
+   faster per literal and still lost, because seven lines per
+   literal pushed ordinary functions over the outlining budget and
+   a loop body came back as a closure call per iteration. *)
+let gen_string_literal f str =
+  let c = add_const str in
+  let slot = alloc_slot () in
+  let r = fresh f in
+  emit f "%s = call @ocaml_lit_string(%s, %s, &%s, %d)" r f.bounce slot c
+    (String.length str);
+  r
+
+let gen_float_literal f bits =
+  let slot = alloc_slot () in
+  let r = fresh f in
+  emit f "%s = call @ocaml_lit_float(%s, %s, %Ld)" r f.bounce slot bits;
+  if has_exit "signals" then check_exn f;
+  r
+
+let gen_sized_literal f kind n =
+  let slot = alloc_slot () in
+  let r = fresh f in
+  emit f "%s = call @ocaml_lit_sized(%s, %s, %d, %Ld)" r f.bounce slot kind n;
+  if has_exit "signals" then check_exn f;
   r
 
 let empty_array_reg f =
@@ -1639,10 +1701,15 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
       jump_if_false (test_eq f scrut (val_long (Int64.of_int (Char.code c))));
       []
   | Tpat_constant (Const_string (str, _, _)) ->
-      let lit = gen_string_literal f str in
+      (* The scrutinee's type says string, so equality is length
+         plus bytes against the @const itself. Building the literal
+         and walking the generic compare per test was a real slice
+         of every key match in a JSON decoder. *)
+      let c = add_const str in
       let k = fresh f in
-      emit f "%s = call @ocaml_compare(%s, %s, 0)" k scrut lit;
-      jump_if_false (test_eq f k 0L);
+      emit f "%s = call @ocaml_str_eq_const(%s, &%s, %d)" k scrut c
+        (String.length str);
+      jump_if_false k;
       []
   | Tpat_constant (Const_float lit) ->
       (* Float pattern equality is OCaml float equality, not a bit
@@ -3010,7 +3077,7 @@ let rec gen f (env : env) e : string =
   match folded_string e with
   | Some s ->
       f.fresh_root <- false;
-      gen_string_literal f s
+      gen_string_fresh f s
   | None -> gen_unfolded f env e
 
 and gen_unfolded f (env : env) e : string =
@@ -3045,13 +3112,16 @@ and gen_here f (env : env) e : string =
   | Texp_constant (Const_float lit) ->
       (* The official frontend kept the spelling; float_of_string on
          it here is the same 4.14.1 parser, so the bits are exactly
-         the stock ones. A fresh box per evaluation matches stock
-         bytecode physical equality, probed. *)
-      box_float f (float_bits_reg f (float_of_string lit))
-  | Texp_constant (Const_int32 n) -> box_sized f 32 (const_reg f (Int64.of_int32 n))
-  | Texp_constant (Const_int64 n) -> box_sized f 64 (const_reg f n)
+         the stock ones. One box per spelling matches stock
+         bytecode physical equality, probed the same way as the
+         string literal above. *)
+      gen_float_literal f (Int64.bits_of_float (float_of_string lit))
+  | Texp_constant (Const_int32 n) ->
+      gen_sized_literal f 32 (Int64.of_int32 n)
+  | Texp_constant (Const_int64 n) ->
+      gen_sized_literal f 64 n
   | Texp_constant (Const_nativeint n) ->
-      box_sized f 65 (const_reg f (Int64.of_nativeint n))
+      gen_sized_literal f 65 (Int64.of_nativeint n)
   | Texp_construct (_, cstr, args) -> (
       match cstr.Types.cstr_tag with
       | Types.Cstr_constant i -> imm_reg f (Int64.of_int i)
@@ -7928,7 +7998,7 @@ and gen_tail f env (self : (Ident.t * string list) option) e =
   match folded_string e with
   | Some s ->
       f.fresh_root <- false;
-      emit f "return %s" (gen_string_literal f s)
+      emit f "return %s" (gen_string_fresh f s)
   | None -> gen_tail_unfolded f env self e
 
 and gen_tail_unfolded f env (self : (Ident.t * string list) option) e =
@@ -8720,8 +8790,9 @@ L_E:
 // argument area unconditionally up to the count (apply clears the
 // bounce flag before it uses the arguments, so scanning by flag
 // would miss roots at the most dangerous moment), and every global
-// slot from 2072 to the end of the block, hidden values included.
-// Word 2071 is the preemption budget, a plain integer the marker
+// slot from 2073 to the end of the block, hidden values included.
+// Word 2071 is the preemption budget and 2072 the GC state
+// pointer, neither of them a heap block the marker
 // never touches.
 @ocaml_gc_mark_bounce(st: i64) -> void:
 L_ENTRY:
@@ -8758,8 +8829,8 @@ L_3:
     args = add b, 8376
     call @ocaml_gc_mark_range(st, args, n)
     words = lshr hdr, 10
-    gn = sub words, 2072
-    g = add b, 16576
+    gn = sub words, 2073
+    g = add b, 16584
     call @ocaml_gc_mark_range(st, g, gn)
     return
 
@@ -8895,21 +8966,133 @@ L_L:
 // exception from a finaliser stops the queue where it is; the rest
 // stay queued for finalise_release or the next cycle.
 
+// The marker's inner loop, with the scan and the per-field mark
+// written out in it. The shape this replaced called ocaml_gc_scan
+// per object, which called ocaml_gc_mark_range, which called
+// ocaml_gc_mark_value per field: three calls around every live
+// block, on a backend where every variable round-trips a stack
+// slot and a call is never free. The catalog profile put 24% of
+// the whole parse in mark_value's own body and another slice in
+// scan and collect around it. The tag rules are ocaml_gc_scan's,
+// unchanged -- it stays for the readers, this loop is the only
+// caller it ever had -- and the mark stack top lives in a register
+// for the duration, because nothing else runs while the marker
+// drains. Base, committed size, bitmap and mark stack are read
+// once; a collection does not grow the heap underneath itself.
 @ocaml_gc_drain(st: i64) -> void:
 L_ENTRY:
     top = load st+72 as i64
-    more = sgt top, 0
-    br more -> L_POP, L_DONE
-L_POP:
-    top = sub top, 1
-    store st+72, top as i64
     ms = load st+64 as i64
+    base = load st+0 as i64
+    committed = load st+8 as i64
+    bm = load st+56 as i64
+L_POP:
+    more = sgt top, 0
+    br more -> L_ONE, L_DONE
+L_ONE:
+    top = sub top, 1
     off = mul top, 8
-    p = add ms, off
-    v = load p+0 as i64
-    call @ocaml_gc_scan(st, v)
-    jmp L_ENTRY
+    mp = add ms, off
+    v = load mp+0 as i64
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    leaf = sge tag, 252
+    br leaf -> L_POP, L_1
+L_1:
+    a = eq tag, 249
+    br a -> L_BAD, L_2
+L_BAD:
+    r = call @ocaml_gc_fatal(&OCAML_GC_TAG, 128)
+    return
+L_2:
+    b = eq tag, 251
+    br b -> L_EPHE, L_3
+L_EPHE:
+    small = slt words, 2
+    br small -> L_POP, L_EPHE1
+L_EPHE1:
+    n2 = load st+200 as i64
+    arr = load st+192 as i64
+    off2 = mul n2, 8
+    q2 = add arr, off2
+    store q2+0, v as i64
+    n2 = add n2, 1
+    store st+200, n2 as i64
+    jmp L_POP
+L_3:
+    c = eq tag, 247
+    br c -> L_CLOS, L_4
+L_CLOS:
+    fp = add v, 16
+    n = sub words, 2
+    jmp L_FIELDS
+L_4:
+    d = eq tag, 246
+    br d -> L_ONEF, L_5
+L_5:
+    e = eq tag, 250
+    br e -> L_ONEF, L_6
+L_6:
+    g = eq tag, 248
+    br g -> L_ONEF, L_ALL
+L_ONEF:
+    fp = add v, 0
+    n = 1
+    z = eq words, 0
+    br z -> L_POP, L_FIELDS
+L_ALL:
+    fp = add v, 0
+    n = add words, 0
+L_FIELDS:
+    nb = mul n, 8
+    fend = add fp, nb
+L_FC:
+    fmore = slt fp, fend
+    br fmore -> L_F1, L_POP
+L_F1:
+    w = load fp+0 as i64
+    fp = add fp, 8
+    odd = and w, 1
+    br odd -> L_FC, L_V1
+L_V1:
+    z2 = eq w, 0
+    br z2 -> L_FC, L_V2
+L_V2:
+    voff = sub w, base
+    lo = slt voff, 8
+    br lo -> L_FC, L_V3
+L_V3:
+    hi = sge voff, committed
+    br hi -> L_FC, L_V4
+L_V4:
+    al8 = and voff, 15
+    al = eq al8, 8
+    br al -> L_V5, L_FC
+L_V5:
+    hoff = sub voff, 8
+    bword = lshr hoff, 3
+    bbyte = lshr bword, 3
+    bq = add bm, bbyte
+    bv = load bq+0 as u8
+    bsh = and bword, 7
+    bone = shl 1, bsh
+    ok = and bv, bone
+    br ok -> L_GO, L_FC
+L_GO:
+    whdr = load w-8 as i64
+    marked = and whdr, 256
+    br marked -> L_FC, L_MARK
+L_MARK:
+    h2 = or whdr, 256
+    store w-8, h2 as i64
+    moff = mul top, 8
+    mq = add ms, moff
+    store mq+0, w as i64
+    top = add top, 1
+    jmp L_FC
 L_DONE:
+    store st+72, top as i64
     return
 
 // 0 empty, 1 alive, 2 a heap object nobody marked. An immediate is
@@ -10641,6 +10824,8 @@ L_STATS:
     store st+160, free_w as i64
     store st+168, free_b as i64
     store st+176, largest as i64
+    awc = load st+88 as i64
+    store st+800, awc as i64
     n = load st+80 as i64
     n = add n, 1
     store st+80, n as i64
@@ -11293,6 +11478,11 @@ L_ENTRY:
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    r = call @ocaml_alloc_st(st, n, tag)
+    return r
+
+@ocaml_alloc_st(st: i64, n: i64, tag: i64) -> i64:
+L_ENTRY:
     wm = load st+1104 as i64
     br wm -> L_SIGC, L_PQ
 L_SIGC:
@@ -11336,13 +11526,94 @@ L_2:
 L_EVERY:
     call @ocaml_gc_collect(st)
 L_2b:
+    // The bucket pop and the carve, written out here: they answer
+    // nearly every allocation, and the call to ocaml_gc_try was
+    // most of what the fast path cost once the collector stopped
+    // collecting so often. A miss on both still goes to the full
+    // try, which rechecks them for a handful of instructions and
+    // then does the refills.
+    small = sle total, 128
+    br small -> L_FB, L_FT
+L_FB:
+    idx = lshr total, 1
+    offb = mul idx, 8
+    slotb = add st, 256
+    slotb = add slotb, offb
+    p = load slotb+0 as i64
+    z = eq p, 0
+    br z -> L_FC, L_FPOP
+L_FPOP:
+    nxtb = load p+8 as i64
+    store slotb+0, nxtb as i64
+    jmp L_HAVE
+L_FC:
+    c = load st+776 as i64
+    zc = eq c, 0
+    br zc -> L_FT, L_FCHK
+L_FCHK:
+    csize = load c+0 as i64
+    fits = sge csize, total
+    br fits -> L_FTAKE, L_FT
+L_FTAKE:
+    rem = sub csize, total
+    zr = eq rem, 0
+    br zr -> L_FNONE, L_FREM
+L_FREM:
+    off2 = mul total, 8
+    q = add c, off2
+    store q+0, rem as i64
+    store st+776, q as i64
+    p = add c, 0
+    jmp L_HAVE
+L_FNONE:
+    store st+776, 0 as i64
+    p = add c, 0
+    jmp L_HAVE
+L_FT:
     p = call @ocaml_gc_try(st, total)
     z = eq p, 0
     br z -> L_SLOW, L_HAVE
 L_SLOW:
     flags = load st+128 as i64
     off = and flags, 1
-    br off -> L_GROW, L_COLLECT
+    br off -> L_GROW, L_PACE
+L_PACE:
+    // A failed allocation is not by itself a reason to mark the
+    // whole live set. The catalog parse showed why: eleven full
+    // collections at one heap size with the live set under 40% of
+    // it, each one triggered by a Hashtbl array that found no
+    // contiguous run because small allocations had carved the
+    // large free blocks up, and each pause cost more than the
+    // garbage it reclaimed. Stock never faces the question -- its
+    // minor heap absorbs the churn and the major cycle is paced by
+    // allocation -- so pace this collector the same way: until the
+    // mutator has allocated a live set's worth of words since the
+    // last collection (state+800, at least a million words so a
+    // small program keeps its old behaviour), a failure grows the
+    // heap instead, and the growth rule already sizes that by the
+    // live set. Past the budget, or when growth cannot help, the
+    // collection runs exactly as before, which is also what keeps
+    // a long-running program bounded: every live-sized round of
+    // allocation still pays one full mark, no more.
+    aw = load st+88 as i64
+    last = load st+800 as i64
+    since = sub aw, last
+    live0 = load st+96 as i64
+    budget = add live0, 0
+    bsmall = slt budget, 1048576
+    br bsmall -> L_P1, L_P2
+L_P1:
+    budget = 1048576
+L_P2:
+    young = slt since, budget
+    br young -> L_PGROW, L_COLLECT
+L_PGROW:
+    g0 = call @ocaml_gc_grow(st, total)
+    br g0 -> L_PRETRY, L_COLLECT
+L_PRETRY:
+    p = call @ocaml_gc_try(st, total)
+    zp = eq p, 0
+    br zp -> L_COLLECT, L_HAVE
 L_COLLECT:
     call @ocaml_gc_collect(st)
     live = load st+96 as i64
@@ -11481,19 +11752,72 @@ L_ENTRY:
 @ocaml_str_of_const(src: ptr, n: i64) -> i64:
 L_ENTRY:
     s = call @ocaml_bytes_alloc(n)
-    i = 0
-L_C:
-    more = slt i, n
-    br more -> L_B, L_E
-L_B:
-    sp = add src, i
-    v = load sp+0 as u8
-    dp = add s, i
-    store dp+0, v as u8
-    i = add i, 1
-    jmp L_C
-L_E:
+    r = call @memmove(&s, &src, n)
     return s
+
+// A string against a @const: length first, then the bytes. The
+// caller knows the scrutinee is a string from its type, so there
+// is no tag to check and no literal to build.
+@ocaml_str_eq_const(s: i64, src: ptr, n: i64) -> i64:
+L_ENTRY:
+    len = call @ocaml_str_len(s)
+    same = eq len, n
+    br same -> L_CMP, L_NO
+L_NO:
+    return 0
+L_CMP:
+    c = call @memcmp(&s, &src, n)
+    z = eq c, 0
+    return z
+
+// One literal site's block, built on first evaluation. The slot
+// starts as the immediate every slot starts as, so an odd word is
+// exactly "not built yet"; the marker roots the slot by layout.
+// These allocate at most once and run no user code, and their
+// arguments are a buffer, an offset and constants, so no frame.
+@ocaml_lit_string(bounce: i64, off: i64, src: ptr, n: i64) -> i64:
+L_ENTRY:
+    p = add bounce, off
+    v = load p+0 as i64
+    odd = and v, 1
+    br odd -> L_MK, L_OK
+L_OK:
+    return v
+L_MK:
+    v = call @ocaml_str_of_const(&src, n)
+    store p+0, v as i64
+    return v
+
+@ocaml_lit_float(bounce: i64, off: i64, bits: i64) -> i64:
+L_ENTRY:
+    p = add bounce, off
+    v = load p+0 as i64
+    odd = and v, 1
+    br odd -> L_MK, L_OK
+L_OK:
+    return v
+L_MK:
+    st = load bounce+16576 as i64
+    v = call @ocaml_alloc_st(st, 1, 253)
+    store v+0, bits as i64
+    store p+0, v as i64
+    return v
+
+@ocaml_lit_sized(bounce: i64, off: i64, kind: i64, n: i64) -> i64:
+L_ENTRY:
+    p = add bounce, off
+    v = load p+0 as i64
+    odd = and v, 1
+    br odd -> L_MK, L_OK
+L_OK:
+    return v
+L_MK:
+    st = load bounce+16576 as i64
+    v = call @ocaml_alloc_st(st, 2, 255)
+    store v+0, kind as i64
+    store v+8, n as i64
+    store p+0, v as i64
+    return v
 
 @ocaml_str_cat(a: i64, b: i64) -> i64:
 L_ENTRY:
@@ -13706,7 +14030,7 @@ L_ENTRY:
 // Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2072, 0)
+    p = call @ocaml_alloc(2073, 0)
     st = call @ocaml_gc_state()
     store st+24, p as i64
     hdr = load p-8 as i64
@@ -13727,6 +14051,7 @@ L_SET:
     store p+24, 0 as i64
     store p+40, 6 as i64
     store p+16568, 20000 as i64
+    store p+16576, st as i64
     thr = call @ocaml_thr_ensure()
     e = call @ocaml_alloc(0, 0)
     store p+176, e as i64
@@ -13775,11 +14100,89 @@ L_E:
 // the last call's arguments for the rest of the program.
 @ocaml_apply(clos0: i64, args0: i64, n0: i64, bounce: i64) -> i64:
 L_ENTRY:
-    fr = call @ocaml_gc_shadow_push(8)
-    clos = add clos0, 0
-    args = add args0, 0
-    n = add n0, 0
-    head = 0
+    // The common call -- nothing supplied earlier, exactly the
+    // arity -- allocates nothing and runs no user code but the
+    // callee, so it needs no root frame of its own: the caller's
+    // shadow frame holds the closure and every argument register
+    // for the whole call, which is the same argument the small
+    // allocating helpers below already rely on. That one check
+    // removes a shadow push (a modstate scan and a memset), a
+    // shadow top and two restores from every ordinary call, and
+    // the state pointer comes out of the shared buffer in one
+    // load. Anything else -- partial, over, supplied words, or a
+    // callee that bounces -- falls into the general loop below,
+    // frame and all, exactly as before.
+    st = load bounce+16576 as i64
+    thr_b = load bounce+16568 as i64
+    thr_b = sub thr_b, 1
+    store bounce+16568, thr_b as i64
+    thr_z = sle thr_b, 0
+    br thr_z -> L_FTICK, L_FCHK
+L_FTICK:
+    call @ocaml_thr_tick()
+L_FCHK:
+    fsup = load clos0+16 as i64
+    fhdr = load fsup-8 as i64
+    fs = lshr fhdr, 10
+    br fs -> L_GENERAL0, L_F1
+L_F1:
+    finfo = load clos0+8 as i64
+    farity = ashr finfo, 56
+    fexact = eq n0, farity
+    br fexact -> L_FCALL, L_GENERAL0
+L_FCALL:
+    store bounce+0, 0 as i64
+    store bounce+16, 0 as i64
+    fcode = load clos0+0 as i64
+    ftop = load st+40 as i64
+    fraw = call_indirect fcode(clos0, args0, bounce)
+    store st+40, ftop as i64
+    fres = add fraw, 0
+    !fraw
+    fpend = load bounce+24 as i64
+    br fpend -> L_FRET, L_F2
+L_F2:
+    fflag = load bounce+0 as i64
+    br fflag -> L_FBOUNCE, L_FRET
+L_FRET:
+    return fres
+L_FBOUNCE:
+    store bounce+0, 0 as i64
+    clos = load bounce+8 as i64
+    n = load bounce+16 as i64
+    args = add bounce, 8376
+    r = call @ocaml_apply_general(clos, args, n, bounce, 1024, st)
+    return r
+L_GENERAL0:
+    r = call @ocaml_apply_general(clos0, args0, n0, bounce, 0, st)
+    return r
+
+// The general loop in its own function, so the fast path above
+// does not carry this one's frame: the backend gives every
+// variable a stack slot, and one function holding both shapes
+// paid the loop's prologue on every ordinary call.
+@ocaml_apply_general(clos: i64, args: i64, n: i64, bounce: i64, head: i64, st: i64) -> i64:
+L_ENTRY:
+L_FRAME:
+    // ocaml_gc_shadow_push(8), written out against the state
+    // pointer already in hand, with the zeroing as stores: the
+    // loop fills the first two words itself.
+    fr = load st+40 as i64
+    fnt = add fr, 64
+    fend = load st+48 as i64
+    fover = sgt fnt, fend
+    br fover -> L_FOVER, L_FOK
+L_FOVER:
+    fx = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
+    return 0
+L_FOK:
+    store st+40, fnt as i64
+    store fr+16, 0 as i64
+    store fr+24, 0 as i64
+    store fr+32, 0 as i64
+    store fr+40, 0 as i64
+    store fr+48, 0 as i64
+    store fr+56, 0 as i64
     store fr+0, clos as i64
     store fr+8, args as i64
 L_LOOP:
@@ -13806,7 +14209,7 @@ L_NOTPART:
     br gt -> L_OVER, L_EXACT
 L_PARTIAL:
     total = add s, n
-    newsup = call @ocaml_alloc(total, 0)
+    newsup = call @ocaml_alloc_st(st, total, 0)
     store fr+32, newsup as i64
     call @ocaml_copy_words(newsup, supplied, s)
     off = mul s, 8
@@ -13814,15 +14217,15 @@ L_PARTIAL:
     call @ocaml_copy_words(dst, args, n)
     hdr = load clos-8 as i64
     size = lshr hdr, 10
-    newclos = call @ocaml_alloc(size, 247)
+    newclos = call @ocaml_alloc_st(st, size, 247)
     call @ocaml_copy_words(newclos, clos, size)
     store newclos+16, newsup as i64
     store bounce+16, 0 as i64
-    call @ocaml_gc_shadow_restore(fr)
+    store st+40, fr as i64
     return newclos
 L_OVER:
     remn = sub n, want
-    rem = call @ocaml_alloc(remn, 0)
+    rem = call @ocaml_alloc_st(st, remn, 0)
     store fr+16, rem as i64
     off = mul want, 8
     src = add args, off
@@ -13852,7 +14255,7 @@ L_INPLACE:
     call @ocaml_copy_words(complete, supplied, s)
     jmp L_CALL
 L_ALLOCC:
-    complete = call @ocaml_alloc(arity, 0)
+    complete = call @ocaml_alloc_st(st, arity, 0)
     store fr+24, complete as i64
     call @ocaml_copy_words(complete, supplied, s)
     off = mul s, 8
@@ -13864,9 +14267,9 @@ L_CALL:
     store bounce+0, 0 as i64
     store bounce+16, 0 as i64
     code = load clos+0 as i64
-    top = call @ocaml_gc_shadow_top()
+    top = load st+40 as i64
     raw = call_indirect code(clos, complete, bounce)
-    call @ocaml_gc_shadow_restore(top)
+    store st+40, top as i64
     res = add raw, 0
     store fr+48, res as i64
     !raw
@@ -13883,7 +14286,7 @@ L_BOUNCE:
     head = 1024
     jmp L_LOOP
 L_RET:
-    call @ocaml_gc_shadow_restore(fr)
+    store st+40, fr as i64
     return res
 
 
@@ -16997,7 +17400,8 @@ let link ~source_name ?layout_file fragments =
     finish_fragment main_ctx "main" [] (List.rev !segment_funcs) main_bodies
       empty_module
   in
-  let regions, total_slots = assign_slots ?layout_file fragments in
+  let regions, total_slots =
+    assign_slots ?layout_file (fragments @ [ main_fr ]) in
   let out = Buffer.create 8192 in
   Printf.bprintf out
     "// generated by ocaml-sa from %s (Typedtree frontend)\n\
@@ -17005,7 +17409,7 @@ let link ~source_name ?layout_file fragments =
     source_name;
   Buffer.add_string out
     (let runtime = runtime_for_exits () in
-     let needle = "call @ocaml_alloc(2072, 0)" in
+     let needle = "call @ocaml_alloc(2073, 0)" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -17013,7 +17417,7 @@ let link ~source_name ?layout_file fragments =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2072 + total_slots);
+             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2073 + total_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end

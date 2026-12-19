@@ -55,7 +55,7 @@
  *
  * The three dead stores, and why each is safe:
  *
- * 1. A store to a global slot (shared buffer past word 2072) that no
+ * 1. A store to a global slot (shared buffer past word 2073) that no
  *    kept instruction loads. The buffer starts as immediate 1s and
  *    the collector scans the slots by layout, so an unstored slot is
  *    a legal word the marker skips, not garbage. This is the edge
@@ -654,11 +654,12 @@ let bounce_of name params body_line nbody =
   end
   else None
 
-(* Word 2072 of the shared buffer, in bytes: globals_base_off in
+(* Word 2073 of the shared buffer, in bytes: globals_base_word in
    main.ml. The buffer's own layout (bounce, exception channel,
    identifier counter, builtin identifiers, shared empty array,
-   argument area) lives below it and is always a root. *)
-let globals_base = 8 * 2072
+   argument area, tick budget, GC state pointer) lives below it
+   and is always a root. *)
+let globals_base = 8 * 2073
 
 (* Where a line sits in its fragment, and the line itself. *)
 let line_range text p i =
@@ -1000,10 +1001,15 @@ let parse_fragment ~first text =
    earned its place the other way: it reads a fresh literal's first
    field and either answers the same block or copies it unboxed, it
    is generated nowhere else, and while it counted as a root every
-   dead data table in a program survived whole behind it. *)
+   dead data table in a program survived whole behind it. The
+   literal helpers are the same audit: each builds one site's
+   constant into that site's own slot on first evaluation, and a
+   dead call means nobody reads the block, so the slot staying an
+   immediate is exactly what an unevaluated literal looks like. *)
 let pure_calls =
-  [ "ocaml_alloc"; "ocaml_code_of"; "ocaml_str_of_const";
-    "ocaml_array_maybe_float" ]
+  [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_code_of"; "ocaml_str_of_const";
+    "ocaml_array_maybe_float"; "ocaml_lit_string"; "ocaml_lit_float";
+    "ocaml_lit_sized" ]
 
 let pure_ops =
   [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or";
@@ -1021,7 +1027,8 @@ let pure_ops =
 let bounce_receivers =
   [ "ocaml_apply"; "ocaml_lazy_force"; "ocaml_lazy_map_val";
     "ocaml_array_make"; "ocaml_array_create_float"; "ocaml_array_sub";
-    "ocaml_array_append"; "ocaml_array_concat"; "ocaml_uncaught" ]
+    "ocaml_array_append"; "ocaml_array_concat"; "ocaml_uncaught";
+    "ocaml_lit_string"; "ocaml_lit_float"; "ocaml_lit_sized" ]
 
 (* The two runtime functions allowed to know where the globals start.
    The marker reads every slot to root it, which is exactly why an
@@ -1523,7 +1530,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     else
       let r = (entry e).sn_reg in
       r >= 0 && r < nregs0 && def_k.(r) >= 0
-      && call_is def_k.(r) "ocaml_alloc"
+      && (call_is def_k.(r) "ocaml_alloc"
+          || call_is def_k.(r) "ocaml_alloc_st")
   in
   (* Tokens of one span, in buffers the function reuses. This is
      [tokens] with the list and the strings left out: each token is
@@ -3622,6 +3630,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                        call_target rhs = Some "ocaml_gc_shadow_push"
                    | Some (_, rhs) ->
                        is_integer rhs || call_target rhs = Some "ocaml_alloc"
+                       || call_target rhs = Some "ocaml_alloc_st"
+                       || (starts_with rhs "load "
+                           && String.length rhs > 14
+                           && String.sub rhs (String.length rhs - 14) 14
+                              = "+16576 as i64")
                    | None -> false)
                   || (match store_shape s with
                       | Some ("v_shadow", _) -> true

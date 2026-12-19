@@ -34,15 +34,22 @@ for m in re.finditer(r"^@(\w+)\([^)]*\) -> [^:]+:\n(.*?)(?=^@\w+\(|^@const |\Z)"
 # and the argument is unit.
 EXEMPT = {"ocaml_make_bounce", "ocaml_raw_desc", "ocaml_raw_open",
           "ocaml_raw_seek", "ocaml_raw_getcwd", "ocaml_raw_exe",
-          "ocaml_thr_entry"}
-USER_CODE = {"ocaml_apply", "ocaml_lazy_force", "call_indirect"}
+          "ocaml_thr_entry",
+          # ocaml_apply is only the exact-call fast path now: it
+          # allocates nothing itself, the caller's frame holds the
+          # closure and argument registers for the indirect call,
+          # and everything that allocates lives in
+          # ocaml_apply_general, which carries the frame and is
+          # checked below like anything else.
+          "ocaml_apply"}
+USER_CODE = {"ocaml_apply", "ocaml_apply_general", "ocaml_lazy_force", "call_indirect"}
 
 def direct(body):
     return re.findall(r"call @(\w+)", body) + (["call_indirect"] if "call_indirect" in body else [])
 
 allocs = {}
 def count(name, seen):
-    if name == "ocaml_alloc":
+    if name in ("ocaml_alloc", "ocaml_alloc_st"):
         return 1
     if name in allocs:
         return allocs[name]
@@ -58,12 +65,15 @@ def count(name, seen):
 
 bad = []
 for name, body in sorted(funcs.items()):
-    if name.startswith("ocaml_gc_") or name == "ocaml_alloc" or name in EXEMPT:
+    if name.startswith("ocaml_gc_") or name in ("ocaml_alloc", "ocaml_alloc_st") or name in EXEMPT:
         continue
     calls = direct(body)
     n = sum(count(c, {name}) for c in calls if not c.startswith("ocaml_gc_"))
     user = [c for c in calls if c in USER_CODE]
-    frame = "ocaml_gc_shadow_push" in body
+    # ocaml_apply_general writes its frame out against the state pointer
+    # it already holds (L_FRAME, restored by storing the frame
+    # back into st+40).
+    frame = "ocaml_gc_shadow_push" in body or "L_FRAME:" in body
     # A loop makes one textual allocation many, so a back-edge plus
     # any allocation counts as allocating twice.
     loop = False
@@ -76,7 +86,7 @@ for name, body in sorted(funcs.items()):
     if (n >= 2 or (n >= 1 and loop) or user) and not frame:
         bad.append(f"{name}: {n} allocation(s){', loop' if loop else ''}"
                    f"{', runs ' + '/'.join(user) if user else ''}, no shadow frame")
-    if frame and "ocaml_gc_shadow_restore" not in body:
+    if frame and "ocaml_gc_shadow_restore" not in body and "store st+40, fr" not in body:
         bad.append(f"{name}: pushes a shadow frame and never restores it")
 
 if bad:
