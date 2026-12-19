@@ -107,6 +107,7 @@ external u_spawn : string array -> string -> int -> int array = "ocaml_sa_u_spaw
 external u_execve : string -> string array -> string array -> int -> int
   = "ocaml_sa_u_execve"
 external u_fork : unit -> int = "ocaml_sa_u_fork"
+external thr_after_fork_child : unit -> unit = "ocaml_sa_thr_after_fork_child"
 external u_waitpid : int -> int -> int array = "ocaml_sa_u_waitpid"
 external u_kill : int -> int -> int = "ocaml_sa_u_kill"
 external u_lockf : int -> int -> int -> int = "ocaml_sa_u_lockf"
@@ -1453,8 +1454,9 @@ let _exit code = raw_exit code
    what ococ's double-forked migration and its pty daemon need and
    what no spawn could impersonate. The backend applies its own
    after-fork reset in the child -- heap lock, thread globals, rand,
-   errno, the main TCB -- and what remains is ours, below. Fork only
-   works from the main thread, the backend's rule, and a failure is
+   errno, the main TCB -- our fork exit resets the scheduler beside
+   it, and what remains is below. Any thread may fork, and the
+   survivor keeps its id, the way stock leaves it; a failure is
    the kernel's errno as a Unix_error, because ococ's migration
    handler catches exactly that and the old Failure took server
    start down instead of degrading the migration. *)
@@ -1471,12 +1473,23 @@ let _exit code = raw_exit code
    and exec in the child closing the registered numbers is exactly
    what keeps a forked sqlite3 from holding its siblings' pipes open.
    Select builds its epoll per call, so there is no cached one to
-   share. Two hazards are recorded rather than solved here: inherited
+   share. One hazard is recorded rather than solved here: inherited
    finalisers can run in the child as well as the parent, which stock
-   also allows, and threads other than the caller do not exist in the
-   child, so the Threads line's after-fork step joins this function
-   when its runtime lands. *)
+   also allows.
+
+   Threads other than the caller do not exist in the child, and that
+   took until the ococ deep test to bite, because the reset was
+   written and never called: the child kept the parent's lock queue
+   and its first blocking call waited forever for a thread that was
+   not there. The scheduler half now runs inside the fork exit
+   itself, before any OCaml runs in the child and on the
+   create_process path too. What joins this function is the record
+   half, which notes which ids vanished so the channel locks and
+   Thread.exit's drain do not park behind them; a user mutex a
+   vanished thread held stays locked and joining one still hangs,
+   because stock does both. *)
 let after_fork_child () =
+  thr_after_fork_child ();
   children := [];
   alarm_deadline := 0
 
