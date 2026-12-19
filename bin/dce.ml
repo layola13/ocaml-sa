@@ -288,6 +288,38 @@ let dce_mark label =
     dce_a0 := a
   end
 
+(* Sub-phase accounting inside a summary worker,
+   OCAML_SA_DCE_SUBTIMING=1. The worker line says how long its
+   summaries took as a lump, and SIGPROF samples blur that lump
+   across the collector, so this splits it where the work actually
+   is: parse offsets/walk/build/digest/assemble, classify
+   shape/closure/main/pure/mirror/exn/blob, and the cache write.
+   Off, a lap is one boolean read a function. *)
+let dce_subtiming = Sys.getenv_opt "OCAML_SA_DCE_SUBTIMING" <> None
+let dce_sub = Array.make 16 0.
+let dce_sub_n = Array.make 16 0
+let dce_lap t i =
+  if dce_subtiming then begin
+    let now = Sys.time () in
+    dce_sub.(i) <- dce_sub.(i) +. (now -. !t);
+    t := now
+  end
+let dce_sub_report () =
+  if dce_subtiming then begin
+    let names =
+      [| "parse-offsets"; "parse-walk"; "parse-build"; "parse-digest";
+         "parse-assemble"; "cls-shape"; "cls-closure"; "cls-main";
+         "cls-pure"; "cls-mirror"; "cls-exn"; "cls-blob"; "cache-write";
+         "nfuncs/body/checks"; "region-lines"; "cls-other" |]
+    in
+    Array.iteri
+      (fun i v ->
+        if v > 0. || dce_sub_n.(i) > 0 then
+          Printf.eprintf "ocaml-sa: dce sub: %-18s %8.3fs cpu n=%d\n"
+            names.(i) v dce_sub_n.(i))
+      dce_sub
+  end
+
 (* ---------- the summary: one fragment's own facts ---------- *)
 
 type kind = Extern | Const | Func | Unknown
@@ -745,6 +777,7 @@ let vtable_target head =
   go 0
 
 let parse_fragment ~first text =
+  let __t = ref (if dce_subtiming then Sys.time () else 0.) in
   let n = String.length text in
   let ends_nl = n > 0 && text.[n - 1] = '\n' in
   (* Line offsets in one scan, with the slot-reference flag beside
@@ -778,6 +811,8 @@ let parse_fragment ~first text =
   end;
   let p_off = Array.sub !offs 0 !count in
   let p_slot_ref = Bytes.sub !slot_ref 0 !count in
+  if dce_subtiming then begin dce_sub_n.(0) <- dce_sub_n.(0) + !count; dce_sub_n.(1) <- dce_sub_n.(1) + n end;
+  dce_lap __t 0;
   let line_range i =
     let start = p_off.(i) in
     let stop =
@@ -859,6 +894,7 @@ let parse_fragment ~first text =
     end
   done;
   flush !pending;
+  dce_lap __t 1;
   let tail = (!pending, !count) in
   ignore seen_item;
   (* Intern reference names inside the fragment, as small integers.
@@ -1003,7 +1039,11 @@ let parse_fragment ~first text =
       else begin
         let start = p_off.(trivia) in
         let stop = if upto < !count then p_off.(upto) else n in
-        Digest.to_hex (Digest.substring text start (stop - start))
+        (let __d = if dce_subtiming then Sys.time () else 0. in
+         let v = Digest.to_hex (Digest.substring text start (stop - start)) in
+         if dce_subtiming then
+           dce_sub.(3) <- dce_sub.(3) +. (Sys.time () -. __d);
+         v)
       end
     in
     let vtable =
@@ -1024,6 +1064,7 @@ let parse_fragment ~first text =
      resolves them through [p_ref_names], so the numbering itself
      is not a fact anything downstream can see. *)
   let built = List.rev_map build_item !items in
+  dce_lap __t 2;
   let p_items = Array.of_list (List.map (fun (it, _, _) -> it) built) in
   let head_ref_start = Array.make (List.length built + 1) 0 in
   let head_refs_all = ref [] and head_refs_total = ref 0 in
@@ -1039,6 +1080,7 @@ let parse_fragment ~first text =
     (fun (it, _, digest) ->
       if it.i_kind = Func then Buffer.add_string digests digest)
     built;
+  let __r =
   { p_off = pack_ints p_off; p_nlines = !count;
     p_ends_nl = ends_nl; p_slot_ref;
     p_preamble = (0, !preamble_end); p_items;
@@ -1048,6 +1090,9 @@ let parse_fragment ~first text =
     p_digests = Buffer.to_bytes digests;
     p_ref_names = Array.of_list (List.rev !intern_names);
     p_tail = tail; p_lead_body = !lead_body }
+  in
+  dce_lap __t 4;
+  __r
 
 (* ---------- classification: what each instruction is ---------- *)
 
@@ -1432,7 +1477,9 @@ let bounce_receivers_set = span_set bounce_receivers
    data the worklist resolves, for the invalidation reasons at the
    top of the file. *)
 let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
+  let __t = ref (if dce_subtiming then Sys.time () else 0.) in
   let nbody = it.i_end - it.i_head - 1 in
+  if dce_subtiming then begin dce_sub_n.(13) <- dce_sub_n.(13) + 1; dce_sub_n.(5) <- dce_sub_n.(5) + nbody end;
   (* The body's lines as offsets into the fragment. They are
      contiguous, so one array of starts plus the last line's end
      says where every line sits, which is what [line_range] answers
@@ -1610,6 +1657,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       && (call_is def_k.(r) "ocaml_alloc"
           || call_is def_k.(r) "ocaml_alloc_st")
   in
+  dce_lap __t 5;
   (* Tokens of one span, in buffers the function reuses. This is
      [tokens] with the list and the strings left out: each token is
      its span and the name it turned out to be, -1 for the
@@ -1746,6 +1794,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
               | _ -> None)
     end
   in
+  dce_lap __t 6;
   let slot_guard = ref None and carry_guards = ref [] in
   let trip_slot why =
     if !slot_guard = None then slot_guard := Some (why ())
@@ -1979,6 +2028,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     end
   done;
   op_start.(nbody) <- !nop;
+  dce_lap __t 7;
   let pa = Array.of_list (List.rev !pa) in
   (* Whether this helper's own lines only allocate. Outlining is how
      the generator keeps functions under sci's limit, and it hides
@@ -2064,6 +2114,111 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       (!ok, Array.to_list (Array.map snd pa))
     end
   in
+  dce_lap __t 8;
+  (* The control-flow facts both passes below read, read once.
+     The mirror pass and the exception-check pass each used to
+     derive the whole graph for themselves: intern every label,
+     ask every line whether it was a label and what terminator it
+     was, scan every terminator's tokens for its targets. The
+     questions were the same questions, and the answers cannot
+     differ, because neither pass moves the text -- the mirror
+     pass only drops edges, and the check pass marks lines dead
+     after its graph is built. Worse than the duplication was the
+     repetition inside each pass. [collects] re-audited a call's
+     name against the shadow pushes on every fixpoint walk that
+     crossed it, about seventeen million times on ococ for 5.6
+     million body lines, and [term] re-read a line's first bytes
+     for the block walk, the successor walk, every region a check
+     walked and every line the safety question asked about. Sub-
+     timing put the two passes at about 1.4 and 1.2 seconds of
+     worker CPU, two of classify's four large bills, and a good
+     share of both was re-deriving facts the other had just had
+     in hand. So labels, terminators, collection points, line
+     successors and label reference counts are tables now, and
+     the passes read bytes.
+
+     One validity flag serves both, and that takes a sentence to
+     justify. A label that is also a register refused both passes
+     already. A terminator whose targets are not all labels in
+     this function refused the check pass for every terminator,
+     and the mirror pass for every block's last line -- but blocks
+     start after terminators, so a terminator is always its
+     block's last line, and the two sets were always the same set.
+     The mirror pass keeps its own block successors below, built
+     from these line successors in the order its token scan used
+     to cons them, so its queues walk exactly as they did. *)
+  let cfg_label = Bytes.make nbody '\x00' in
+  let cfg_term = Bytes.make nbody '\x00' in
+  let cfg_collects = Bytes.make nbody '\x00' in
+  let cfg_ok = ref true in
+  for k = 0 to nbody - 1 do
+    if
+      tb.(k) - ta.(k) > 1
+      && text.[tb.(k) - 1] = ':'
+      && ident_span text ta.(k) tb.(k) = tb.(k) - 1
+    then begin
+      Bytes.set cfg_label k '\x01';
+      let e = nt_intern_span names text ta.(k) (tb.(k) - 1) in
+      if (entry e).sn_reg >= 0 then cfg_ok := false;
+      (entry e).sn_label <- k
+    end;
+    Bytes.set cfg_term k
+      (Char.chr
+         (if span_starts text ta.(k) tb.(k) "jmp " then 1
+          else if span_starts text ta.(k) tb.(k) "br " then 2
+          else if
+            span_starts text ta.(k) tb.(k) "return"
+            && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
+          then 3
+          else 0));
+    if
+      if call_a.(k) >= 0 then
+        not
+          (call_is k "ocaml_code_of"
+          || call_is k "ocaml_gc_shadow_push"
+          || call_is k "ocaml_gc_shadow_push_st"
+          || span_starts text call_a.(k) call_b.(k) "sa_math_")
+      else
+        (* Generated code calls through names today, but an indirect
+           call is a call whatever the generator learns next. *)
+        let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
+        span_starts text x tb.(k) "call_indirect "
+        || span_starts text x tb.(k) "call "
+    then Bytes.set cfg_collects k '\x01'
+  done;
+  let is_label k = Bytes.get cfg_label k <> '\x00' in
+  let term k = Char.code (Bytes.get cfg_term k) in
+  let collects k = Bytes.get cfg_collects k <> '\x00' in
+  (* Successors and label references. A terminator whose targets
+     are not all labels in this function turns the whole function
+     back to keeping every mirror and every check, for the reason
+     above. *)
+  let succ_a = Array.make nbody (-1) and succ_b = Array.make nbody (-1) in
+  let refs = Array.make nbody 0 in
+  for k = 0 to nbody - 1 do
+    match term k with
+    | 1 | 2 as t ->
+        let n = scan_tokens ta.(k) tb.(k) in
+        let targets = ref [] in
+        for i = 0 to n - 1 do
+          if !tok_e.(i) >= 0 then begin
+            let j = (entry !tok_e.(i)).sn_label in
+            if j >= 0 then targets := j :: !targets
+          end
+        done;
+        (match List.rev !targets with
+         | [ a ] when t = 1 ->
+             succ_a.(k) <- a;
+             refs.(a) <- refs.(a) + 1
+         | [ a; b ] when t = 2 ->
+             succ_a.(k) <- a;
+             succ_b.(k) <- b;
+             refs.(a) <- refs.(a) + 1;
+             refs.(b) <- refs.(b) + 1
+         | _ -> cfg_ok := false)
+    | 3 -> ()
+    | _ -> if k + 1 < nbody then succ_a.(k) <- k + 1
+  done;
   (* Shadow mirrors that no collection can ever need. The generator
      mirrors every register that might hold a heap value the moment
      it is defined, because the emitter cannot know what the rest of
@@ -2130,25 +2285,6 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      this point, and deleting a use or a call cannot make a proved
      mirror necessary again. *)
   let () =
-    let is_label k =
-      tb.(k) - ta.(k) > 1
-      && text.[tb.(k) - 1] = ':'
-      && ident_span text ta.(k) tb.(k) = tb.(k) - 1
-    in
-    let collects k =
-      if call_a.(k) >= 0 then
-        not
-          (call_is k "ocaml_code_of"
-          || call_is k "ocaml_gc_shadow_push"
-          || call_is k "ocaml_gc_shadow_push_st"
-          || span_starts text call_a.(k) call_b.(k) "sa_math_")
-      else
-        (* Generated code calls through names today, but an indirect
-           call is a call whatever the generator learns next. *)
-        let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
-        span_starts text x tb.(k) "call_indirect "
-        || span_starts text x tb.(k) "call "
-    in
     let nmirror = ref 0 and ncall = ref 0 in
     for k = 0 to nbody - 1 do
       if Char.code (Bytes.get cls k) = cls_shadow then incr nmirror;
@@ -2165,26 +2301,10 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         done
       end
       else begin
-        let ok = ref true in
-        for k = 0 to nbody - 1 do
-          if is_label k then begin
-            let e = nt_intern_span names text ta.(k) (tb.(k) - 1) in
-            if (entry e).sn_reg >= 0 then ok := false;
-            (entry e).sn_label <- k
-          end
-        done;
+        let ok = cfg_ok in
         (* Blocks start at labels and after terminators, so a
            terminator is always its block's last real line and
            fallthrough is the next block. *)
-        let term k =
-          if span_starts text ta.(k) tb.(k) "jmp " then 1
-          else if span_starts text ta.(k) tb.(k) "br " then 2
-          else if
-            span_starts text ta.(k) tb.(k) "return"
-            && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
-          then 3
-          else 0
-        in
         let block_of = Array.make nbody 0 in
         let starts_rev = ref [ 0 ] and nblocks = ref 1 in
         for k = 1 to nbody - 1 do
@@ -2204,17 +2324,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
              line by construction; trivia after it would have
              started a block of its own. *)
           match term last with
-          | 1 | 2 as t ->
-              let n = scan_tokens ta.(last) tb.(last) in
-              let targets = ref [] in
-              for i = 0 to n - 1 do
-                if !tok_e.(i) >= 0 then begin
-                  let j = (entry !tok_e.(i)).sn_label in
-                  if j >= 0 then targets := block_of.(j) :: !targets
-                end
-              done;
-              if List.length !targets <> t then ok := false;
-              succ.(b) <- !targets
+          | 1 ->
+              if succ_a.(last) >= 0 then succ.(b) <- [ block_of.(succ_a.(last)) ]
+          | 2 ->
+              (* Reverse text order, the order the old token scan
+                 consed its targets in. A terminator the shared
+                 graph refused has no successors here, and [ok]
+                 already says the pass will not run. *)
+              if succ_a.(last) >= 0 && succ_b.(last) >= 0 then
+                succ.(b) <-
+                  [ block_of.(succ_b.(last)); block_of.(succ_a.(last)) ]
           | 3 -> ()
           | _ -> if b + 1 < nblocks then succ.(b) <- [ b + 1 ]
         done;
@@ -2360,6 +2479,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       nby := !w
     end
   in
+  dce_lap __t 9;
   (* Exception checks a later check already makes. The generator
      checks the pending flag after every call that can raise and,
      with signals in the program, after every allocation too,
@@ -2446,57 +2566,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      function with one check and a long body. *)
   let () =
     if bounce_e >= 0 then begin
-      let is_label k =
-        tb.(k) - ta.(k) > 1
-        && text.[tb.(k) - 1] = ':'
-        && ident_span text ta.(k) tb.(k) = tb.(k) - 1
-      in
-      let ok = ref true in
-      for k = 0 to nbody - 1 do
-        if is_label k then begin
-          let e = nt_intern_span names text ta.(k) (tb.(k) - 1) in
-          if (entry e).sn_reg >= 0 then ok := false;
-          (entry e).sn_label <- k
-        end
-      done;
-      let term k =
-        if span_starts text ta.(k) tb.(k) "jmp " then 1
-        else if span_starts text ta.(k) tb.(k) "br " then 2
-        else if
-          span_starts text ta.(k) tb.(k) "return"
-          && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
-        then 3
-        else 0
-      in
-      (* Successors and label references, read once. A terminator
-         whose targets are not all labels in this function turns
-         the whole function back to keeping every check. *)
-      let succ_a = Array.make nbody (-1) and succ_b = Array.make nbody (-1) in
-      let refs = Array.make nbody 0 in
-      for k = 0 to nbody - 1 do
-        match term k with
-        | 1 | 2 as t ->
-            let n = scan_tokens ta.(k) tb.(k) in
-            let targets = ref [] in
-            for i = 0 to n - 1 do
-              if !tok_e.(i) >= 0 then begin
-                let j = (entry !tok_e.(i)).sn_label in
-                if j >= 0 then targets := j :: !targets
-              end
-            done;
-            (match List.rev !targets with
-             | [ a ] when t = 1 ->
-                 succ_a.(k) <- a;
-                 refs.(a) <- refs.(a) + 1
-             | [ a; b ] when t = 2 ->
-                 succ_a.(k) <- a;
-                 succ_b.(k) <- b;
-                 refs.(a) <- refs.(a) + 1;
-                 refs.(b) <- refs.(b) + 1
-             | _ -> ok := false)
-        | 3 -> ()
-        | _ -> if k + 1 < nbody then succ_a.(k) <- k + 1
-      done;
+      let ok = cfg_ok in
       (* How often each register is read, so a flag register with a
          second reader is not a check this pass recognises. *)
       let uses = Array.make nregs0 0 in
@@ -2546,6 +2616,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           && !operands.(op_start.(k + 1)) = (entry def_e.(k)).sn_reg
         then begin
           dest.(k) <- succ_a.(k + 1);
+          if dce_subtiming then dce_sub_n.(10) <- dce_sub_n.(10) + 1;
           incr ncheck
         end
       done;
@@ -2765,6 +2836,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       end
     end
   in
+  dce_lap __t 10;
   let by_reg_start = Array.make (!nregs + 1) 0 in
   for i = 0 to !nby - 1 do
     by_reg_start.(by_r.(i) + 1) <- by_reg_start.(by_r.(i) + 1) + 1
@@ -2791,6 +2863,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         pack_ints_signed (Array.of_list (List.rev !carry_loads));
         pack_ints by_reg_start; pack_ints by_reg_flat ]
   in
+  dce_lap __t 11;
   { c_blob; c_arg_off = c_offsets.(1); c_op_start_off = c_offsets.(2);
     c_operands_off = c_offsets.(3); c_load_off = c_offsets.(4);
     c_carry_loads_off = c_offsets.(5); c_by_reg_start_off = c_offsets.(6);
@@ -2926,14 +2999,16 @@ let cache_read buf dir name =
   with _ -> None
 
 let cache_write dir name v =
-  try
+  let __t = if dce_subtiming then Sys.time () else 0. in
+  (try
     let f = Filename.concat dir name in
     let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
     let oc = open_out_bin tmp in
     Marshal.to_channel oc v [];
     close_out oc;
     Sys.rename tmp f
-  with _ -> ()
+  with _ -> ());
+  if dce_subtiming then dce_sub.(12) <- dce_sub.(12) +. (Sys.time () -. __t)
 
 let summary_hits = ref 0 and summary_misses = ref 0
 
@@ -3177,6 +3252,7 @@ let fetch ~cache_dir ~jobs entries =
                              "ocaml-sa: dce worker: %d summaries, %.2fs cpu, %d major collections\n"
                              (List.length ms) (Sys.time () -. cpu0)
                              ((Gc.quick_stat ()).Gc.major_collections - maj0);
+                         dce_sub_report ();
                          exit 0
                        with exn ->
                          Printf.eprintf "ocaml-sa: dce worker: %s\n"

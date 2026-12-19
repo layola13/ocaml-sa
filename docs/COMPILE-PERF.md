@@ -1305,3 +1305,50 @@ tree path explains, jobs=2, 4 and 8 write the same stream, and
 the TUI is the identical program: first frame 0.44s, settle 10.0s
 of CPU, 15 keys at 16.1ms median, clean exit 0. Evidence is in
 komodo-evidence/dce-bundle-2026-12-20/.
+
+## Inside the summary workers (0.1.48)
+
+The warmer hid the summaries where a machine has cores to spare; this
+section priced the workers themselves, because on this machine they
+are paid in full either way. SIGPROF samples blur across the
+collector, so the workers carry sub-phase accounting now
+(OCAML_SA_DCE_SUBTIMING=1, one boolean a function when it is off).
+On ococ 0.1.42 the two parse workers spend about 3.0s of CPU between
+them -- offsets 0.82, walk 0.21, build 1.59 with 0.60 of per-function
+MD5 inside it, assemble 0.22, cache write 0.21 -- and the classify
+workers about 6.4s, in four bills of similar size rather than one
+large one: shape scan 1.32, main token loop 1.47, mirror pass 1.37,
+exception-check pass 1.23, plus closure, purity, blob packing and the
+cache write.
+
+The largest single cut was not inside any one of those bills but
+between two of them. The mirror pass and the exception-check pass each
+derived the whole control-flow graph for themselves -- labels,
+terminators, terminator targets -- and each re-asked its questions as
+it walked: the collection-point test re-audited a call's name on every
+fixpoint walk that crossed it, about seventeen million times for 5.6
+million body lines, and the terminator test re-read a line's first
+bytes for the block walk, the successor walk, every region a check
+walked and every line the safety question asked about. The graph is
+tables now, read once and shared, with one validity flag for both
+passes; blocks start after terminators, so the terminators the mirror
+pass validated were always the same set the check pass validated. The
+mirror pass keeps its block successors in the order its token scan
+used to cons them, so its queues walk exactly as they did.
+
+Alternating frontend rounds against v0.1.47 on ococ 0.1.42 at jobs=2,
+the classify workers read 6.14/5.81/5.58s of CPU against
+6.42/6.55/6.35s -- about 0.7s, roughly a ninth of the summary bill,
+in the same direction in every pair -- while parse, which this section
+did not touch, stayed where it was. Wall is inside this machine's
+drift and the readings say so: one pair's DCE wall doubled under
+throttling with the worker CPU nearly unchanged. The generated SA is
+the same program: zero differing lines against the same tree before
+the change, and against v0.1.47 in its own tree only the 625 lines the
+tree path and its string lengths explain, none unexplained. What
+remains is named rather than chased here: the shape and main scans
+still hash every token into the name table, parse still walks the text
+by bytes for offsets and references and hashes each function with MD5,
+and muse's next section is the type segment's own accounting, which is
+the larger bill. Evidence is in
+komodo-evidence/summary-workers-2026-12-20/.
