@@ -5637,6 +5637,16 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_unsetenv", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (unit_value f loc "Unix" "unsetenv_stub") rs) });
+    (* sqrequest's one C stub (sqrequest/sq_stubs.c): streaming
+       brotli/zstd decode through dlopen of the system library,
+       pulled and pushed through the caller's callbacks. The SA
+       binary is static and the backend has no codec exit yet, so
+       unix.ml keeps the contract with the system's decoder
+       programs and refuses by name when none exists; the gap
+       itself goes to bear. *)
+    ("sq_decode_dl", { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (unit_value f loc "Unix" "sq_decode_dl_stub") rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
