@@ -4,6 +4,31 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.43 — 前端 worker 阶段拆分：先看清钱在哪，再下刀
+
+worker 在每份读数里都只是一个 CPU 总数，内部的阶段计时随进程
+一起丢了。这版把阶段数带回父进程、给 worker 加了 SIGPROF 采样
+（OCAML_SA_PROFILE），然后对着栈修掉生成代码里的平方级和重复
+拷贝。ococ 0.1.42（2e7e077）同场次前端 A/B：worker CPU 约 -3%，
+bundle 子进程约 -0.8s，前端一共约 -4%；全量冷编 user 时间中位
+约 -2.3%，总 CPU 被 sys 噪声盖住分不开，照报。生成 SA 逐行没变
+（差异只有编译树路径长度带来的 602 行字符串长度）。
+
+- Stock 接口父进程预载一次。每个 worker 原来各自重读
+  Stdlib/Unix 的 .cmi 并重做子模块组件替换；父进程现在 fork
+  之前加载一次、每模块摸一个值，所有 worker 继承同一状态，
+  池开池关和加宽重试都一样。项目自己的 .cmi 不这样缓存，
+  因为加载会铸本地 stamp，任务分配会改变 .cmi 字节；被遮蔽
+  的名字不载。expr_weight 记忆化（12.2M 到 0.92M 个节点，
+  计数不变），mirror 不切子串，free_collect 用表，tick 拼接
+  按段写，bundle 子进程拿到 worker 的堆设置。
+
+全量门禁 227 过 / 0 败（叠在 pin53 3403621 上的最终树整轮跑）。
+TUI 字节帧数逐项相同、退出码 0，settle 没看出倒退——SA 没变，
+本来就不该变。VM 在测量中途重启过，跨场次绝对数不可比，证据
+里写明了。外部联网欠账照旧：sqrequest TLS、decode_dl、真模型
+API、models fetch、OAuth、upgrade、websearch。
+
 ## 0.1.42 — 异常检查合并：后一次检查会做的，这次不做
 
 生成器在每个可能抛异常的调用后面检查挂起标志，程序带信号时

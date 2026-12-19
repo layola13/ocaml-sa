@@ -66,6 +66,72 @@ let timing_report () =
     Printf.eprintf "ocaml-sa: timing: %-28s %8.3fs cpu\n" "TOTAL(instrumented)" !total
   end
 
+module Ident_tbl = Hashtbl.Make (struct
+  type t = Ident.t
+  let equal = Ident.same
+  let hash id = Hashtbl.hash (Ident.name id)
+end)
+
+let timing_counters : (string, int ref) Hashtbl.t = Hashtbl.create 16
+let count_add label n =
+  if timing_on then
+    let c =
+      match Hashtbl.find_opt timing_counters label with
+      | Some c -> c
+      | None -> let c = ref 0 in Hashtbl.add timing_counters label c; c
+    in
+    c := !c + n
+let timing_clear () =
+  Hashtbl.clear timing_tbl;
+  Hashtbl.clear timing_counters;
+  timing_order := []
+
+(* A worker's timing table as lines, for the file it leaves on the
+   way out: the parent's table never saw a worker's stages, so the
+   worker CPU total stood in every profile with nothing inside it. *)
+let timing_dump oc =
+  Hashtbl.iter
+    (fun label (t, n) -> Printf.fprintf oc "%s %.4f %d\n" label !t !n)
+    timing_tbl;
+  Hashtbl.iter
+    (fun label n -> Printf.fprintf oc "count:%s %d.0 1\n" label !n)
+    timing_counters
+
+(* OCAML_SA_PROFILE=path: SIGPROF sampling inside a worker, because
+   stage timers say which stage and only a stack says what in it.
+   The handler keeps raw callstacks; printing them in the handler
+   would allocate in signal context and skew what it measures. Each
+   worker appends its stacks to the path on the way out. *)
+let profile_samples : Printexc.raw_backtrace list ref = ref []
+let profile_start () =
+  match Sys.getenv_opt "OCAML_SA_PROFILE" with
+  | None | Some "" -> ()
+  | Some path ->
+      Printexc.record_backtrace true;
+      Sys.set_signal Sys.sigprof
+        (Sys.Signal_handle
+           (fun _ ->
+             profile_samples :=
+               Printexc.get_callstack 14 :: !profile_samples));
+      ignore
+        (Unix.setitimer Unix.ITIMER_PROF
+           { Unix.it_interval = 0.004; Unix.it_value = 0.004 });
+      at_exit (fun () ->
+          ignore
+            (Unix.setitimer Unix.ITIMER_PROF
+               { Unix.it_interval = 0.; Unix.it_value = 0. });
+          if !profile_samples <> [] then begin
+            let oc =
+              open_out_gen [ Open_append; Open_creat ] 0o644 path
+            in
+            List.iter
+              (fun bt ->
+                output_string oc "===\n";
+                output_string oc (Printexc.raw_backtrace_to_string bt))
+              !profile_samples;
+            close_out oc
+          end)
+
 let unsupported loc fmt =
   Printf.ksprintf (fun s -> raise (Unsupported (loc, s))) fmt
 
@@ -241,11 +307,11 @@ let label_referenced f l = Hashtbl.mem f.refs l
 
 let fresh f =
   f.tmp <- f.tmp + 1;
-  Printf.sprintf "t%d" f.tmp
+  "t" ^ string_of_int f.tmp
 
 let fresh_label f base =
   f.lab <- f.lab + 1;
-  Printf.sprintf "L_%s_%d" base f.lab
+  "L_" ^ base ^ "_" ^ string_of_int f.lab
 
 (* Shadow-stack mirroring lives here, in the one exit every emitted
    instruction passes through, because the alternative -- teaching
@@ -298,38 +364,51 @@ let mirror f line =
   if f.shadow_on then
     match String.index_opt line '=' with
     | Some i when i > 1 && line.[i - 1] = ' ' && i + 2 < String.length line ->
-        let reg = String.sub line 0 (i - 1) in
-        let rhs = String.sub line (i + 2) (String.length line - i - 2) in
-        let starts p = starts_at rhs 0 p in
-        let first_word =
-          match String.index_opt rhs ' ' with
-          | Some j -> String.sub rhs 0 j
-          | None -> rhs
-        in
+        (* Offsets into the line, not substrings of it: this runs on
+           every instruction, and copying the right-hand side out to
+           ask what it starts with was several allocations a line
+           for an answer the line already holds. The dispatch is on
+           the first letter for the same reason. *)
+        let r0 = i + 2 in
+        let n = String.length line in
+        let starts p = starts_at line r0 p in
         let wanted =
-          if reg = "v_shadow" || reg = "v_argbuf" then false
-          else if starts "load " then
-            (* Only word loads can carry a pointer, and the bounce
-               flag and counter never do. *)
-            let n = String.length rhs in
-            n > 7 && starts_at rhs (n - 7) " as i64"
-            && not (List.mem rhs f.scalar_loads)
-          else if starts "call @" then
-            not (starts "call @ocaml_code_of" || starts "call @sa_math_"
-                 || starts "call @ocaml_gc_shadow"
-                 || starts "call @ocaml_gc_stat_word")
-          else if starts "add " then
-            (* The copy, and only the copy: add x, 0. *)
-            let n = String.length rhs in
-            n > 3 && starts_at rhs (n - 3) ", 0"
-          else if scalar_op first_word then false
+          if (i - 1 = 8 && starts_at line 0 "v_shadow")
+             || (i - 1 = 8 && starts_at line 0 "v_argbuf")
+          then false
           else
-            (* A bare constant is scalar; anything else is a shape
-               this function has not met, and it mirrors. *)
-            let c = rhs.[0] in
-            not ((c >= '0' && c <= '9') || c = '-' || c = '&')
+            match line.[r0] with
+            | 'l' when starts "load " ->
+                (* Only word loads can carry a pointer, and the bounce
+                   flag and counter never do. *)
+                n - r0 > 7 && starts_at line (n - 7) " as i64"
+                && not
+                     (List.exists
+                        (fun p ->
+                          String.length p = n - r0 && starts_at line r0 p)
+                        f.scalar_loads)
+            | 'c' when starts "call @" ->
+                not (starts "call @ocaml_code_of" || starts "call @sa_math_"
+                     || starts "call @ocaml_gc_shadow"
+                     || starts "call @ocaml_gc_stat_word")
+            | 'a' when starts "add " ->
+                (* The copy, and only the copy: add x, 0. *)
+                n - r0 > 3 && starts_at line (n - 3) ", 0"
+            | _ ->
+                let first_word =
+                  match String.index_from_opt line r0 ' ' with
+                  | Some j -> String.sub line r0 (j - r0)
+                  | None -> String.sub line r0 (n - r0)
+                in
+                if scalar_op first_word then false
+                else
+                  (* A bare constant is scalar; anything else is a shape
+                     this function has not met, and it mirrors. *)
+                  let c = line.[r0] in
+                  not ((c >= '0' && c <= '9') || c = '-' || c = '&')
         in
         if wanted then begin
+          let reg = String.sub line 0 (i - 1) in
           let slot =
             match Hashtbl.find_opt f.shadow_slots reg with
             | Some n -> n
@@ -340,8 +419,11 @@ let mirror f line =
                 n
           in
           f.lines <- f.lines + 1;
-          Printf.bprintf f.buf "    store v_shadow+%d, %s as i64\n"
-            (8 * slot) reg
+          Buffer.add_string f.buf "    store v_shadow+";
+          Buffer.add_string f.buf (string_of_int (8 * slot));
+          Buffer.add_string f.buf ", ";
+          Buffer.add_string f.buf reg;
+          Buffer.add_string f.buf " as i64\n"
         end
     | _ -> ()
 
@@ -641,19 +723,36 @@ let add_const s =
       n
 
 let escape_sa s =
-  let b = Buffer.create (String.length s * 2) in
-  String.iter
-    (fun c ->
-      match c with
-      | '\n' -> Buffer.add_string b "\\n"
-      | '\t' -> Buffer.add_string b "\\t"
-      | '\r' -> Buffer.add_string b "\\r"
-      | '"' -> Buffer.add_string b "\\\""
-      | '\\' -> Buffer.add_string b "\\\\"
-      | c when Char.code c >= 0x20 && Char.code c < 0x7f -> Buffer.add_char b c
-      | c -> Printf.bprintf b "\\x%02x" (Char.code c))
-    s;
-  Buffer.contents b
+  (* Runs of ordinary characters copy at once: embedded snapshots
+     are megabytes of base64, and a character at a time through a
+     closure showed up in the finish stage. *)
+  let n = String.length s in
+  let plain c = c >= ' ' && c < '\x7f' && c <> '"' && c <> '\\' in
+  let rec all_plain i = i = n || (plain s.[i] && all_plain (i + 1)) in
+  if all_plain 0 then s
+  else begin
+    let b = Buffer.create (n + 16) in
+    let i = ref 0 in
+    while !i < n do
+      if plain s.[!i] then begin
+        let j = ref (!i + 1) in
+        while !j < n && plain s.[!j] do incr j done;
+        Buffer.add_substring b s !i (!j - !i);
+        i := !j
+      end
+      else begin
+        (match s.[!i] with
+         | '\n' -> Buffer.add_string b "\\n"
+         | '\t' -> Buffer.add_string b "\\t"
+         | '\r' -> Buffer.add_string b "\\r"
+         | '"' -> Buffer.add_string b "\\\""
+         | '\\' -> Buffer.add_string b "\\\\"
+         | c -> Printf.bprintf b "\\x%02x" (Char.code c));
+        incr i
+      end
+    done;
+    Buffer.contents b
+  end
 
 let sanitize s =
   String.map
@@ -666,7 +765,7 @@ let sanitize s =
 let rename name =
   let ctx = !current_ctx in
   ctx.uc_var <- ctx.uc_var + 1;
-  Printf.sprintf "v_%s_%d" (sanitize name) ctx.uc_var
+  "v_" ^ sanitize name ^ "_" ^ string_of_int ctx.uc_var
 
 (* ---------- environment ---------- *)
 
@@ -2380,9 +2479,16 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
         Some id
     | _ -> None
   in
-  let acc = ref [] in
+  (* First-mention order, kept by a reversed list beside a table:
+     the append and the scan were both quadratic in the capture
+     count, and an init chunk can capture hundreds. *)
+  let acc_rev = ref [] in
+  let seen = Ident_tbl.create 64 in
   let add id =
-    if not (List.exists (Ident.same id) !acc) then acc := !acc @ [ id ]
+    if not (Ident_tbl.mem seen id) then begin
+      Ident_tbl.add seen id ();
+      acc_rev := id :: !acc_rev
+    end
   in
   let bound_in bound id = List.exists (Ident.same id) bound in
   let add_free bound id = if not (bound_in bound id) then add id in
@@ -2575,7 +2681,8 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
     ec.ext_id :: bound
   in
   walk go go_module go_structure;
-  !acc
+  count_add "free-calls" 1;
+  List.rev !acc_rev
 
 let free_vars e = free_collect (fun go _ _ -> go [] e)
 let free_of_module me = free_collect (fun _ go_module _ -> go_module [] me)
@@ -3003,47 +3110,91 @@ let fn_limit =
    checks the pending flag, and sweep's outlined helper came back at
    2,038 lines under the old numbers. *)
 
+(* Generation asks every expression how big it is before deciding
+   whether to outline it, and the answer used to be a fresh walk of
+   the whole subtree: 829,108 calls visiting 12.2 million nodes on
+   ococ, quadratic in exactly the large expressions the question
+   exists for. A subtree's weight never changes, so the walk below
+   stops at each child expression and asks the table, which makes
+   the whole unit linear. The count is the same count -- the
+   iterator still decides what a child is, patterns included, and
+   an unsafe shape anywhere below still answers 0 at the top --
+   so every outlining decision, and therefore every generated
+   byte, stays where it was. Keys are physical, because two
+   identical subtrees are two expressions; the location only
+   hashes. The table holds the unit's Typedtree alive, which the
+   worker was holding anyway, and it dies with the worker. *)
+module Expr_tbl = Hashtbl.Make (struct
+  type t = expression
+  let equal a b = a == b
+  let hash e =
+    let l = e.exp_loc in
+    Hashtbl.hash
+      (l.Location.loc_start.Lexing.pos_cnum,
+       l.Location.loc_end.Lexing.pos_cnum)
+end)
+
+let expr_weight_tbl : (int * bool) Expr_tbl.t = Expr_tbl.create 4096
+
+let rec expr_weight_pair e =
+  match Expr_tbl.find_opt expr_weight_tbl e with
+  | Some r -> r
+  | None ->
+      let n = ref 0 and unsafe = ref false in
+      let it =
+        { Tast_iterator.default_iterator with
+          Tast_iterator.expr =
+            (fun it x ->
+              if x != e then begin
+                let cn, cu = expr_weight_pair x in
+                n := !n + cn;
+                if cu then unsafe := true
+              end
+              else begin
+                incr n;
+                match x.exp_desc with
+                (* A nested function or suspension is already its own
+                   code definition; only building the closure lands here. *)
+                | Texp_function _ | Texp_lazy _ -> ()
+                | Texp_letmodule _ | Texp_pack _ -> unsafe := true
+                | Texp_record { fields; _ } ->
+                    (* Kept fields are not expressions, so the iterator
+                       cannot see them, but generation pays for every
+                       one: a load from the base, a store into the new
+                       block, and the shadow mirrors around both. ococ's
+                       Tui_app updates a state record over a hundred
+                       fields wide inside match cases, each update
+                       costing some four hundred lines while weighing
+                       like the handful of overrides it spells, and the
+                       cases helper came back at 2,011 instructions on
+                       0.1.24 and a part helper at 2,353 on 0.1.48. The
+                       field count is the weight the budget was missing;
+                       overridden expressions still count through the
+                       walk below. *)
+                    n := !n + Array.length fields;
+                    Tast_iterator.default_iterator.Tast_iterator.expr it x
+                | Texp_open (od, _) ->
+                    (match od.open_expr.mod_desc with
+                     | Tmod_ident _ ->
+                         Tast_iterator.default_iterator.Tast_iterator.expr it x
+                     | _ -> unsafe := true)
+                | _ -> Tast_iterator.default_iterator.Tast_iterator.expr it x
+              end);
+          Tast_iterator.pat =
+            (fun it p ->
+              incr n;
+              Tast_iterator.default_iterator.Tast_iterator.pat it p) }
+      in
+      it.Tast_iterator.expr it e;
+      count_add "weight-nodes" 1;
+      let r = (!n, !unsafe) in
+      Expr_tbl.add expr_weight_tbl e r;
+      r
+
 let expr_weight e =
-  let n = ref 0 and unsafe = ref false in
-  let it =
-    { Tast_iterator.default_iterator with
-      Tast_iterator.expr =
-        (fun it e ->
-          incr n;
-          match e.exp_desc with
-          (* A nested function or suspension is already its own
-             code definition; only building the closure lands here. *)
-          | Texp_function _ | Texp_lazy _ -> ()
-          | Texp_letmodule _ | Texp_pack _ -> unsafe := true
-          | Texp_record { fields; _ } ->
-              (* Kept fields are not expressions, so the iterator
-                 cannot see them, but generation pays for every
-                 one: a load from the base, a store into the new
-                 block, and the shadow mirrors around both. ococ's
-                 Tui_app updates a state record over a hundred
-                 fields wide inside match cases, each update
-                 costing some four hundred lines while weighing
-                 like the handful of overrides it spells, and the
-                 cases helper came back at 2,011 instructions on
-                 0.1.24 and a part helper at 2,353 on 0.1.48. The
-                 field count is the weight the budget was missing;
-                 overridden expressions still count through the
-                 walk below. *)
-              n := !n + Array.length fields;
-              Tast_iterator.default_iterator.Tast_iterator.expr it e
-          | Texp_open (od, _) ->
-              (match od.open_expr.mod_desc with
-               | Tmod_ident _ ->
-                   Tast_iterator.default_iterator.Tast_iterator.expr it e
-               | _ -> unsafe := true)
-          | _ -> Tast_iterator.default_iterator.Tast_iterator.expr it e);
-      Tast_iterator.pat =
-        (fun it p ->
-          incr n;
-          Tast_iterator.default_iterator.Tast_iterator.pat it p) }
-  in
-  it.Tast_iterator.expr it e;
-  if !unsafe then 0 else !n
+  count_add "weight-calls" 1;
+  let n, unsafe = expr_weight_pair e in
+  if unsafe then 0 else n
 
 (* How a match branch continues, here and in an outlined helper.
    The helper forms exist because gen_cases can move its remaining
@@ -17916,9 +18067,8 @@ let drain_bodies () =
        every leaf, because a leaf is exactly the function that
        answers no to all four. *)
     let calls_generated = g.calls_generated in
-    Buffer.add_string bodies
-      (if not calls_generated then text
-       else begin
+    if not calls_generated then Buffer.add_string bodies text
+    else begin
          let b = fresh g and z = fresh g in
          let lt = fresh_label g "TICK" and lo = fresh_label g "TICKOK" in
          let tick =
@@ -17933,9 +18083,14 @@ let drain_bodies () =
               %s:\n"
              b bounce b b bounce b z b z lt lo lt lo
          in
-         String.sub text 0 tick_at ^ tick
-         ^ String.sub text tick_at (String.length text - tick_at)
-       end)
+         (* Spans into the unit buffer, not a rebuilt function:
+            the concatenation copied every calling function's text
+            twice more on its way to the same buffer. *)
+         Buffer.add_substring bodies text 0 tick_at;
+         Buffer.add_string bodies tick;
+         Buffer.add_substring bodies text tick_at
+           (String.length text - tick_at)
+    end
   done;
   current_ctx := main_ctx;
   (List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs, facts)
@@ -21844,10 +21999,77 @@ let unix_include_dirs () =
       Filename.concat (Filename.dirname std) "threads";
       Filename.concat std "../ocaml/threads" ]
 
+(* Stock interfaces loaded once, in the parent, before any worker
+   forks. Every worker used to unmarshal Stdlib.cmi and Unix.cmi
+   for itself and redo the component substitution behind them --
+   about a twentieth of worker CPU on ococ, for bytes that never
+   move during a build. The parent still never type-checks: loading
+   a persistent signature mints no local stamps a unit could carry
+   differently depending on which worker it drew, because every
+   worker inherits the same loaded state, pool or no pool, first
+   attempt or widening retry (the load happens once a process).
+   Project .cmi files are not preloaded -- most do not exist yet,
+   and a unit that shadows a stock name keeps its own, because a
+   shadowed name is left out of the list below. Workers re-init the
+   load path as before, so directories are rescanned and a .cmi a
+   neighbour just wrote is seen; only the Env cache reset goes. *)
+let stock_preloaded = ref false
+let env_reset_cache () =
+  if not !stock_preloaded then Env.reset_cache ()
+let preload_stock ~includes ~shadowed =
+  if not !stock_preloaded && not (List.mem "Stdlib" shadowed) then begin
+    stock_preloaded := true;
+    Env.reset_cache ();
+    Load_path.init (includes @ unix_include_dirs () @ [ Config.standard_library ]);
+    let env =
+      Typemod.initial_env ~loc:Location.none ~safe_string:true
+        ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
+    in
+    List.iter
+      (fun m ->
+        if not (List.mem m shadowed) then
+          try ignore (Env.open_pers_signature m env) with _ -> ())
+      [ "Unix"; "UnixLabels"; "Thread"; "Mutex"; "Condition"; "Event";
+        "Semaphore"; "CamlinternalFormat"; "CamlinternalFormatBasics";
+        "CamlinternalAtomic"; "Notty"; "Notty_unix"; "Uutf" ];
+    (* Opening a signature only unmarshals it. The expensive part --
+       the component substitution behind Stdlib.List and friends,
+       each an alias to its own .cmi -- waits for the first value
+       looked up inside the module, and it lands in a global cache
+       the workers inherit. One value a module, looked up with
+       use:false so no alert or usage warning thinks the program
+       wrote these names; a module this install does not have, or a
+       value a version renamed, simply is not preloaded. *)
+    List.iter
+      (fun q ->
+        let m = List.hd (String.split_on_char '.' q) in
+        if not (List.mem m shadowed) then
+          try
+            ignore
+              (Env.lookup_value ~use:false ~loc:Location.none
+                 (Longident.unflatten (String.split_on_char '.' q)
+                  |> Option.get)
+                 env)
+          with _ -> ())
+      [ "List.map"; "String.length"; "Hashtbl.create"; "Printf.sprintf";
+        "Array.make"; "Buffer.create"; "Format.fprintf"; "Char.code";
+        "Bytes.create"; "Filename.concat"; "Random.int"; "Queue.create";
+        "Stack.create"; "Scanf.sscanf"; "Marshal.to_string";
+        "Printexc.to_string"; "Seq.map"; "Option.map"; "Result.map";
+        "Int.max_int"; "Float.pi"; "Sys.argv"; "Gc.minor"; "Obj.magic";
+        "Lazy.force"; "Digest.string"; "Arg.parse"; "Weak.create";
+        "Atomic.make"; "Fun.id"; "Bool.not"; "Uchar.of_int";
+        "In_channel.stdin"; "Out_channel.stdout"; "Complex.zero";
+        "Int32.zero"; "Int64.zero"; "Nativeint.zero"; "Lexing.from_string";
+        "Callback.register"; "Unix.openfile"; "Thread.create";
+        "Mutex.create"; "Condition.create"; "Event.new_channel";
+        "Semaphore.Binary.make"; "Notty.I.empty"; "Uutf.decoder" ]
+  end
+
 let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
     ~includes ~unit input =
   time_it (phase ^ ":setup") (fun () ->
-      Env.reset_cache ();
+      env_reset_cache ();
       Load_path.init
         (includes
          @ (if libraries then unix_include_dirs () else [])
@@ -21905,7 +22127,7 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
    body edit of any length, and the cache cutoff downstream is
    built on it not moving. *)
 let typecheck_interface ~includes ~unit ~cmi_path input =
-  Env.reset_cache ();
+  env_reset_cache ();
   Load_path.init
     (includes @ unix_include_dirs () @ [ Config.standard_library ]);
   let ic = open_in_bin input in
@@ -22522,14 +22744,14 @@ let () =
        Notty_grapheme_cluster quietly got an empty layout. Restore
        the user's path before every group. *)
     let restore_load_path () =
-      Env.reset_cache ();
+      env_reset_cache ();
       Load_path.init
         (user_includes @ unix_include_dirs () @ [ Config.standard_library ])
     in
     let gen_group units =
-      restore_load_path ();
+      time_it "gen:restore-path" restore_load_path;
       let pending =
-        List.map
+        time_it "gen:init" (fun () -> List.map
           (fun (ctx, name, vendored_here, structure) ->
             let init_names, init_funcs, table =
               with_ctx ctx (fun () ->
@@ -22544,9 +22766,9 @@ let () =
               Hashtbl.remove table_digests name
             end;
             (ctx, name, init_names, init_funcs, table))
-          units
+          units)
       in
-      let bodies, facts = drain_bodies () in
+      let bodies, facts = time_it "gen:drain" drain_bodies in
       (* The bodies have answered the bounce question the tables
          could not when the inits installed them, so the tables take
          the real answers before anything else reads them: the
@@ -22601,12 +22823,12 @@ let () =
                 | _ -> (n, d))
               ctx.uc_consulted)
         pending;
-      List.map
+      time_it "gen:finish" (fun () -> List.map
         (fun (ctx, name, init_names, init_funcs, table, _) ->
           finish_fragment ~facts ctx name init_names init_funcs
             (Option.value (List.assoc_opt ctx.uc_key bodies) ~default:"")
             table)
-        pending
+        pending)
     in
     let fresh_key taken name =
       let base = sanitize name in
@@ -22854,6 +23076,32 @@ let () =
             flush stderr;
             match Unix.fork () with
             | 0 ->
+                timing_clear ();
+                (* The bundle child is a worker too -- one bundle,
+                   then exit -- so it gets the worker's heap setting
+                   rather than the parent's, which docs/WORKER-POOL.md
+                   left on the table. *)
+                (match Sys.getenv_opt "OCAML_SA_WORKER_SPACE_OVERHEAD" with
+                 | Some v -> (
+                     match int_of_string_opt v with
+                     | Some n -> Gc.set { (Gc.get ()) with Gc.space_overhead = n }
+                     | None -> ())
+                 | None ->
+                     if Sys.getenv_opt "OCAMLRUNPARAM" = None then
+                       Gc.set { (Gc.get ()) with Gc.space_overhead = 1000 });
+                if timing_on then
+                  at_exit (fun () ->
+                      let st = Gc.quick_stat () in
+                      Printf.eprintf
+                        "ocaml-sa: timing: bundle child CPU %.2fs in %d major collections, heap %.0fMiB\n"
+                        (Sys.time ()) st.Gc.major_collections
+                        (float st.Gc.top_heap_words *. 8. /. 1048576.);
+                      Hashtbl.iter
+                        (fun l (t, n) ->
+                          Printf.eprintf
+                            "ocaml-sa: timing: bundle stage %-24s %8.3fs cpu  (%d calls)\n"
+                            l !t !n)
+                        timing_tbl);
                 (try
                    let fragments = compute () in
                    (match result_file with
@@ -23321,6 +23569,8 @@ let () =
         let dir = match !cmi_dir with Some d -> d | None -> assert false in
         vendored_included := vendored;
         let mods_tbl, mlis_tbl = Lazy.force deps_data in
+        preload_stock ~includes:user_includes
+          ~shadowed:(shadowed @ Hashtbl.fold (fun n _ acc -> n :: acc) mlis_tbl []);
         let bundle_tables =
           List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
         in
@@ -23560,7 +23810,9 @@ let () =
                   ~cmi_prefix:(Filename.concat dir (base_of name))
                   ~includes:user_includes ~unit:name input
               in
-              let referenced = referenced_vendored [ structure ] in
+              let referenced =
+                time_it "worker:scan" (fun () -> referenced_vendored [ structure ])
+              in
               let missing =
                 List.filter
                   (fun m -> not (List.mem m vendored))
@@ -23584,12 +23836,13 @@ let () =
                 | _ -> assert false
               in
               let result = (fr, referenced) in
-              (match result_file with
-               | Some f ->
-                   let oc = open_out_bin f in
-                   Marshal.to_channel oc result [];
-                   close_out oc
-               | None -> cache_write cache_name result);
+              time_it "worker:write" (fun () ->
+                  match result_file with
+                  | Some f ->
+                      let oc = open_out_bin f in
+                      Marshal.to_channel oc result [];
+                      close_out oc
+                  | None -> cache_write cache_name result);
               exit 0
         in
         let dependents = Hashtbl.create 512 in
@@ -23686,6 +23939,9 @@ let () =
         let worker_cpu = ref 0. in
         let worker_majors = ref 0 in
         let worker_heap_max = ref 0 in
+        let worker_stages : (string, float ref * int ref) Hashtbl.t =
+          Hashtbl.create 32
+        in
         (* Length-prefixed Marshal over the raw descriptor, never a
            channel: the parent selects on these descriptors, and a
            channel buffer holding a completion the descriptor no
@@ -23748,6 +24004,8 @@ let () =
               `Full (name, input, dep_tables_for deps, cache_name)
         in
         let worker_entry node wire result_file need_file =
+          timing_clear ();
+          profile_start ();
           (* A worker lives for one unit and then exits, so most of
              what its major GC collects is a Typedtree the exit was
              about to throw away anyway. Letting the heap run looser
@@ -23783,6 +24041,7 @@ let () =
                   let st = Gc.quick_stat () in
                   Printf.fprintf oc "%.4f %d %d\n" (Sys.time ())
                     st.Gc.major_collections st.Gc.top_heap_words;
+                  timing_dump oc;
                   close_out oc
                 with _ -> ());
           (* Diagnostics keep the shape the serial driver prints,
@@ -23907,7 +24166,17 @@ let () =
             else
               Printf.eprintf
                 "ocaml-sa: timing: worker pool off, %d workers forked from the parent, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
-                !pool_tasks !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.)
+                !pool_tasks !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.);
+            let rows =
+              Hashtbl.fold (fun l (t, n) acc -> (l, !t, !n) :: acc)
+                worker_stages []
+            in
+            List.iter
+              (fun (l, t, n) ->
+                Printf.eprintf
+                  "ocaml-sa: timing: worker stage %-24s %8.3fs cpu  (%d calls)\n"
+                  l t n)
+              (List.sort (fun (_, a, _) (_, b, _) -> compare b a) rows)
         in
         let start_worker node job =
           let result_file =
@@ -24102,14 +24371,30 @@ let () =
                    (try
                       let ic = open_in f in
                       let line = input_line ic in
-                      close_in ic;
-                      match String.split_on_char ' ' line with
-                      | [ c; m; h ] ->
-                          worker_cpu := !worker_cpu +. float_of_string c;
-                          worker_majors := !worker_majors + int_of_string m;
-                          worker_heap_max :=
-                            max !worker_heap_max (int_of_string h)
-                      | _ -> ()
+                      (match String.split_on_char ' ' line with
+                       | [ c; m; h ] ->
+                           worker_cpu := !worker_cpu +. float_of_string c;
+                           worker_majors := !worker_majors + int_of_string m;
+                           worker_heap_max :=
+                             max !worker_heap_max (int_of_string h)
+                       | _ -> ());
+                      (try
+                         while true do
+                           match String.split_on_char ' ' (input_line ic) with
+                           | [ label; t; n ] ->
+                               let cell =
+                                 match Hashtbl.find_opt worker_stages label with
+                                 | Some c -> c
+                                 | None ->
+                                     let c = (ref 0., ref 0) in
+                                     Hashtbl.add worker_stages label c; c
+                               in
+                               (fst cell) := !(fst cell) +. float_of_string t;
+                               (snd cell) := !(snd cell) + int_of_string n
+                           | _ -> ()
+                         done
+                       with End_of_file -> ());
+                      close_in ic
                     with _ -> ());
                    try Sys.remove f with _ -> ()
                  end);
