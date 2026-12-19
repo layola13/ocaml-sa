@@ -13,7 +13,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
     ./compile.sh prog.ml -o prog   # OCaml -> SA -> ASM -> 可执行文件
     ./test/run_tests.sh             # 和原版 ocaml 差分对拍
 
-后端默认找 ../ocaml-sci-f8a 的 main.exe（bear-ocaml-asm f8a20a0：cab27bb 的 fork 家族、信号与内核掩码、描述符基础件、exit_group、pty 子进程 cwd、alloc 快径、TUI 渲染合并和 chan select/yield 语义，加上编译性能链——批量 build-asm 加内容缓存、叶子内联、常量传播、模板数据化、直出 .o 的 U1 解析器），可用 OCAML_SCI 环境变量指别处，但批量模式已经是构建路径的一部分，9449e68 之前的后端会被拆分器响亮拒绝。需要 OCaml 4.14.1、dune 3.14.0，
+后端默认找 ../ocaml-sci-f44 的 main.exe（bear-ocaml-asm f4454a7：f8a20a0 之后逐段抬 pin 六十五段——verify row-direct 链、传递与放宽的叶子内联、emit/classify 融合、冷编并行批量的子进程侧缓存键、srem 幂二修复，以及 --emit-obj 背后的直出 .o 编码器；拆分器在 object mode 落地前仍走 .s 路径。常量传播因冷编约多花 12 秒后端工时保持关闭，SA_NO_CONSTPROP=0 可打开），可用 OCAML_SCI 环境变量指别处，但批量模式已经是构建路径的一部分，9449e68 之前的后端会被拆分器响亮拒绝。需要 OCaml 4.14.1、dune 3.14.0，
 以及 as 和 ld；scripts/setup-toolchain.sh 是这台机器上的安装步骤，
 包括 apt 只用 Azure 源那件小事（cogentco 镜像会卡住，看着像装死了）。
 

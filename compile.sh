@@ -19,29 +19,36 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm f8a20a0, the head bear and we
-# settled on for the cold re-measure (relay 64726): cab27bb plus
-# the compile-performance chain -- timing, the hash name sets,
-# batch build-asm with its content cache (9449e68), leaf inlining
-# and constant propagation, the template data, direct .o U1
-# (25bb4f0, observation only) and the join counters. Batch mode
-# is load-bearing below, so an older backend fails loudly in the
-# splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-f8a/_build/default/bin/main.exe}"
-# Constant propagation stays off until bear fixes what it exposes.
-# The strength reduction for a signed remainder by a power of two
-# (6f6596c) is wrong -- srem 3, 2 comes out as shl 63 / sar 63 and
-# answers -1, srem 7, 8 answers -1 too -- and constprop is what
-# turns our register divisors into the immediates that reach it,
-# which is how `x mod 2 = 1` became always false in three corpus
-# cases the first time this pin ran the gate. Our own SA never
-# spells an immediate power-of-two srem (the runtime's are all
-# by 10, and sdiv by a power of two measured correct), so turning
-# constprop off is enough, and the cache key carries the variable
-# so no stale .s survives the switch. The minimal SA case went to
-# bear on the relay; delete this when the fix lands and the corpus
-# says so.
+# The backend pin is bear-ocaml-asm f4454a7, raised segment by
+# segment from f8a20a0 (65 segments: the 43-segment queue plus the
+# extension through direct .o and the movsx fix; relay 66255 and
+# the 0.1.31 changelog carry the readings). It brings the verify
+# row-direct chain, transitive and wider leaf inlining, the emit
+# and classify fusions, child-side cache keying for cold parallel
+# batches, and the direct .o encoder behind --emit-obj (the
+# splitter still takes the .s path until object mode lands).
+# Batch mode is load-bearing below, so an older backend fails
+# loudly in the splitter rather than quietly taking a slower path.
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-f44/_build/default/bin/main.exe}"
+# Constant propagation stays off, now for compile time rather than
+# correctness. The signed-remainder-by-power-of-two strength
+# reduction that constprop exposed is fixed (5dd6ed3; the srem
+# corpus matches stock with constprop on and off), but on the
+# ococ 0.1.24 cold build constprop costs about 12s of backend
+# work (91.3s against 79.3s at segment 1) for an 81KB smaller
+# binary, and compile time is the priority. The cache key carries
+# the variable, so no stale .s survives flipping it; set
+# SA_NO_CONSTPROP=0 to opt back in.
 export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
+# Depth-2 transitive inlining (623d977) miscompiles exception
+# paths: corpus 33_exn_control and 55_polyvariant_basic segfault
+# at the f4454a7 pin, bisect puts 55's first bad at 623d977 and
+# 33's at b30fa90 (body 128 / multi 8 widening the same shape),
+# and SA_INLINE_DEPTH2=0 alone makes both match stock again.
+# The gate at the pin is 213 passed / 3 failed with it on. Off
+# until bear fixes it; the backend cache key carries the switch.
+# Dispatched to bear with the bisect on the relay.
+export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,

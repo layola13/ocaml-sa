@@ -4,6 +4,51 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.31 — 后端 pin 逐段抬到 f4454a7，constprop 因编译成本保留关闭
+
+- 用户本人放行后，bear-ocaml-asm 从 f8a20a0 逐段抬到 f4454a7，
+  共六十五段：原四十三段队列（含 8e046f6、1a3fbe2、00787ea、
+  70fdd7d）加扩展二十二段（直出 .o 编码器、movsx 0c78d59、
+  子进程侧缓存键 77e88e4 等）。段 1 是十四提交的捆绑段，含
+  srem 幂二修复 5dd6ed3。拆分器新增 OCAML_SA_BACKEND_PROFILE_LOG，
+  把批量后端 stderr 的 [timing]/[profile]/[inline] 行留档，
+  SA_PROFILE 读数与拒绝桶同一次冷编取。
+- 读数口径：ococ 0.1.24 ff080bf，--separate 四 job，冷编加
+  main.ml 真改（Gc.space_overhead +1），只编译加 --version/--help，
+  未联网测试，SA_NO_CONSTPROP=1 出货口径。基线 f8a20a0 冷编
+  152.0 墙钟 / 200.8 CPU，后端工时 88.4；段 1 a44b7b8 后端工时
+  79.3（verify 24.0→16.0，process 13.7→6.4），冷编墙钟 153.1，
+  as 段吃掉收益。段 2-13 冷编墙钟 145-154、CPU 195-203、后端
+  工时 76-83，基本走平，和 bear 预判一致：这批砍的是后端内
+  段，冷编大头在 as（约 79 秒）和前端。内联拒绝桶（段 1）：
+  sites 411,159、expanded 1,492、sig_kind 408,868（99.4%），
+  放宽内联在 ococ 上天花板很小。
+- 段 14 398220b 起冷编 CPU 跳到 250-303、批量墙钟 51.9→132.3
+  而逐 chunk 计时和只 79→86，疑父进程串行算 326 份缓存键/
+  manifest 在计时外，已带读数派 bear（中继 66491）；77e88e4
+  的子进程侧缓存键正是这条的修法。段 14 起并行负载灌入，
+  性能归因作废、正确性保留；用户定剩余段只验正确性：段
+  32-65 每段构建后端、srem 三形状加十二样本对 stock、
+  hello/maps_sets 对 stock，三十四段全过。段 0-31 每段 srem
+  亦全过，ococ --version/--help rc=0。
+- SA_NO_CONSTPROP 复测：srem 语料 constprop 开/关都对 stock
+  （5dd6ed3 已修），但段 1 冷编 constprop 开后端工时 91.3 对
+  关 79.3，约多 12 秒、二进制小 81KB。编译时间优先，保留
+  SA_NO_CONSTPROP=1，理由从正确性换成成本，SA_NO_CONSTPROP=0
+  可打开。
+- 门禁在 f4454a7 默认配置下 213 过 / 3 败：33_exn_control、
+  55_polyvariant_basic 段错误，gc stress 同源。二分：55 首坏
+  623d977（depth-2 传递内联），33 首坏 b30fa90（body 128 /
+  multi 8 放宽同一形状）；SA_INLINE_DEPTH2=0 单独即让两者对
+  stock。compile.sh 默认关 depth-2（缓存键带开关），带二分
+  派 bear 修，修好再打开。内联天花板本就小（expanded 1,492 /
+  sites 411,159），关掉不伤冷编大局。
+- pin 抬到 f4454a7（compile.sh 默认 ../ocaml-sci-f44，CI 与
+  ococ-release 的 BACKEND_SHA 同步）。直出 .o 在后端已就绪
+  （--emit-obj，as 兜底），拆分器 object mode 仍是独立线，
+  本版构建路径不变。证据在 komodo-evidence/pin-raise-0.1.31/
+  （results.jsonl、correct.jsonl、逐段日志）。
+
 ## 0.1.30 — worklist/emit/user-units 先剖后砍，摘要升 dce-summary-7
 
 - 剖了再定（v0.1.29 稳态 json 改，load 约 0.7-1.3：worklist
