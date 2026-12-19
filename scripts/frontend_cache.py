@@ -163,7 +163,8 @@ def check(a, cmd, t0):
             os.environ.get("SA_NO_CONSTPROP", ""), sa_env, linker,
             "legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
             else "object+direct-o"
-            if os.environ.get("OCAML_SA_DIRECT_O") else "object")
+            if os.environ.get("OCAML_SA_DIRECT_O", "1")
+            not in ("", "0") else "object")
         stamp = open(a.stamp).read().strip()
     except OSError:
         return 3

@@ -19,29 +19,30 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm f8a20a0, the head bear and we
-# settled on for the cold re-measure (relay 64726): cab27bb plus
-# the compile-performance chain -- timing, the hash name sets,
-# batch build-asm with its content cache (9449e68), leaf inlining
-# and constant propagation, the template data, direct .o U1
-# (25bb4f0, observation only) and the join counters. Batch mode
-# is load-bearing below, so an older backend fails loudly in the
+# The backend pin is bear-ocaml-asm f4454a7, raised from f8a20a0
+# after the pin queue walked the chain segment by segment
+# (segments 0-31 in full, 32-65 for correctness, all green). The
+# chain brings the srem-by-a-power-of-two fix (5dd6ed3), direct
+# .o emission (7fc4ec6) with the movsx m32 shape (0c78d59) and
+# the encoder cuts after it, on top of everything f8a20a0 had:
+# batch build-asm with its content cache (9449e68), leaf inlining,
+# constant propagation and the template data. Batch mode is
+# load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-f8a/_build/default/bin/main.exe}"
-# Constant propagation stays off until bear fixes what it exposes.
-# The strength reduction for a signed remainder by a power of two
-# (6f6596c) is wrong -- srem 3, 2 comes out as shl 63 / sar 63 and
-# answers -1, srem 7, 8 answers -1 too -- and constprop is what
-# turns our register divisors into the immediates that reach it,
-# which is how `x mod 2 = 1` became always false in three corpus
-# cases the first time this pin ran the gate. Our own SA never
-# spells an immediate power-of-two srem (the runtime's are all
-# by 10, and sdiv by a power of two measured correct), so turning
-# constprop off is enough, and the cache key carries the variable
-# so no stale .s survives the switch. The minimal SA case went to
-# bear on the relay; delete this when the fix lands and the corpus
-# says so.
-export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-f44/_build/default/bin/main.exe}"
+# Constant propagation runs now. It stayed off (SA_NO_CONSTPROP=1)
+# while the backend's strength reduction for a signed remainder
+# by a power of two (6f6596c) was wrong, because constprop is
+# what turns our register divisors into the immediates that reach
+# it. bear fixed that in 5dd6ed3, and the raise retested with the
+# switch actually removed, not just under the queue's off
+# reading: the srem corpus that went red at f8a20a0, an extended
+# srem/sdiv sweep (powers of two, non-powers, negatives,
+# min/max) and the arithmetic corpus cases, in single, object
+# and direct-.o mode, all byte-identical to stock 4.14.1, with
+# the emitted assembly differing from the off build by thousands
+# of lines so the pass really ran. SA_NO_CONSTPROP=1 still works
+# for bisection, and the cache keys carry it either way.
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -49,12 +50,12 @@ export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
 # symbol convention and docs/SEPLINK.md carries the readings.
 # OCAML_SA_JOBS sets the parallelism, OCAML_SA_UNIT_LINES and
 # OCAML_SA_UNIT_FUNCS the chunk budget, OCAML_SA_SEPARATE_STATS=1
-# prints the summary. OCAML_SA_DIRECT_O=1 makes the backend write
-# each chunk's .o itself (--emit-obj, whole-unit as fallback);
-# it needs a backend at bear 7fc4ec6 or later, so it stays opt-in
-# until the pin above passes the encoder -- point OCAML_SCI at a
-# newer backend to use it. The runtime prelude goes through as
-# either way.
+# prints the summary. The backend writes each chunk's .o itself
+# by default (--emit-obj, bear 7fc4ec6, in the pin above), with
+# a whole-unit fallback to as for a shape its encoder does not
+# know; OCAML_SA_DIRECT_O=0 goes back to object text plus as,
+# and OCAML_SA_LEGACY_STRIP=1 keeps the old strip path, both for
+# bisection. The runtime prelude goes through as in every mode.
 SEPARATE="${OCAML_SA_SEPARATE:-}"
 while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
   if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi

@@ -460,50 +460,47 @@ sa_heap_cursor: .quad 0
     except SystemExit:
         check("guard_elf_not_elf", True)
 
-    # Direct .o end to end, when the runner points OCAML_SCI at a
-    # backend with the encoder (bear 7fc4ec6+) and sets
-    # OCAML_SA_TEST_DIRECT_O. The shipped pin predates --emit-obj,
-    # so this stays opt-in here exactly as the mode does.
-    if os.environ.get("OCAML_SA_TEST_DIRECT_O"):
-        out = os.path.join(WORK, "prog_direct")
-        if build(proj, out, {"OCAML_SA_DIRECT_O": "1"}):
-            compare("direct_o_project", out, ref)
+    # Direct .o end to end. It is the default since the f4454a7
+    # pin passed the encoder, so no switch is set for the first
+    # build -- that is the point of the case -- and
+    # OCAML_SA_DIRECT_O=0 is how a build asks for object text.
+    out = os.path.join(WORK, "prog_direct")
+    if build(proj, out):
+        compare("direct_o_project", out, ref)
+        man = json.load(open(out + ".units/manifest.json"))
+        # No fallback at this pin: the one shape the encoder used
+        # to reject here, the runtime chunk's movsx r64, m32
+        # (Unix stat), landed in bear 0c78d59. The count stays
+        # exact rather than "at most one", because a fallback
+        # coming back is how a new backend shape announces
+        # itself, and it should be loud here first.
+        fb = man["backend_batch"].get("fallbacks", [])
+        check("direct_o_mode",
+              man.get("asm_mode") == "object+direct-o" and fb == [],
+              "(%s, fallbacks %s)" % (man.get("asm_mode"), fb))
+        stray = [f for f in os.listdir(out + ".units")
+                 if f.endswith(".s") and f != "runtime-prelude.s"]
+        check("direct_o_no_chunk_text", stray == [],
+              "(%s)" % stray)
+        # Switching to object text rebuilds every chunk (the mode
+        # is in the stamp), and switching back to direct is
+        # served by bear's cache under its own key.
+        if build(proj, out, {"OCAML_SA_DIRECT_O": "0"}):
             man = json.load(open(out + ".units/manifest.json"))
-            # One real fallback today: the hand-written runtime
-            # chunk carries a movsx r64, m32 shape the encoder
-            # rejects (bear's to fix or accept), so it goes
-            # whole-unit to as. Every other chunk encodes.
-            fb = man["backend_batch"].get("fallbacks", [])
-            check("direct_o_mode",
-                  man.get("asm_mode") == "object+direct-o"
-                  and len(fb) == 1 and "runtime.o" in fb[0],
-                  "(%s, fallbacks %s)" % (man.get("asm_mode"), fb))
-            stray = [f for f in os.listdir(out + ".units")
-                     if f.endswith(".s") and f != "runtime-prelude.s"]
-            check("direct_o_no_chunk_text", stray == [],
-                  "(%s)" % stray)
-            # Switching back to object mode rebuilds every chunk
-            # (the mode is in the stamp), and switching to direct
-            # again is served by bear's cache under its own key.
-            if build(proj, out):
-                man = json.load(open(out + ".units/manifest.json"))
-                check("direct_o_switch_back_rebuilds",
-                      man.get("asm_mode") == "object"
-                      and not any(c["cached"] for c in man["chunks"]))
-                compare("direct_o_switch_back_runs", out, ref)
-            if build(proj, out, {"OCAML_SA_DIRECT_O": "1"}):
-                man = json.load(open(out + ".units/manifest.json"))
-                # The fallback unit is not in bear's cache, so
-                # it misses again; every encoded chunk hits.
-                bb = man["backend_batch"]
-                check("direct_o_switch_again_backend_cache",
-                      bb["hits"] == bb["files"] - 1
-                      and bb["misses"] == 1
-                      and len(bb.get("fallbacks", [])) == 1,
-                      "(%s)" % bb)
-                compare("direct_o_switch_again_runs", out, ref)
-        else:
-            check("direct_o_project", False, "(build)")
+            check("direct_o_switch_back_rebuilds",
+                  man.get("asm_mode") == "object"
+                  and not any(c["cached"] for c in man["chunks"]))
+            compare("direct_o_switch_back_runs", out, ref)
+        if build(proj, out):
+            man = json.load(open(out + ".units/manifest.json"))
+            bb = man["backend_batch"]
+            check("direct_o_switch_again_backend_cache",
+                  bb["hits"] == bb["files"] and bb["misses"] == 0
+                  and bb.get("fallbacks", []) == [],
+                  "(%s)" % bb)
+            compare("direct_o_switch_again_runs", out, ref)
+    else:
+        check("direct_o_project", False, "(build)")
 
     print("\n%d passed, %d failed%s" % (passed, len(failed),
           (" (" + " ".join(failed) + ")") if failed else ""))

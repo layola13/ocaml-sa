@@ -218,3 +218,25 @@ seplink 的工程用例就走这条路，并验了回落块不入 bear 的缓存
 （movsx m32）或接受现状，每程序一个块回落的代价是那个块的
 `as` 时间。证据在
 `komodo-evidence/object-mode/direct-o-integrate-2026-12-19/`。
+
+## pin 抬到 f4454a7，直出成了默认（2026-12-19，merge/compile-cuts）
+
+上面两节的合并前置条件结清了。object-mode 两个提交 cherry-pick 进
+merge/compile-cuts 零冲突，后端 pin 从 f8a20a0 抬到 f4454a7
+（pin 队列段 0-31 全量、段 32-65 正确性，全绿）。直出的默认值放在
+拆分器里而不是 compile.sh 里，这样直接调拆分器和走 compile.sh 的构建
+不可能对模式看法不一致；`OCAML_SA_DIRECT_O=0` 回对象文本加 `as`，
+`OCAML_SA_LEGACY_STRIP=1` 还留着二分，单独设它不会和直出默认值打架，
+只有两个开关都显式设了才响亮死。seplink 的直出用例去掉了门控，第一
+次构建什么开关都不设——那正是这个用例的意义。
+
+movsx 那一刀 bear 已经砍了（0c78d59，在 pin 里）：Unix 程序现在零
+回落，seplink 的工程用例 27 个块全直出、切回直出时 bear 缓存 27/27
+命中。回落数在用例里保持精确的零，不写"至多一个"，因为回落再出现
+就是新后端形状的报信，该先在这里响。常量传播也随这一节打开了：
+srem 修复（5dd6ed3）在队列里验过，但那是关着开关的口径，所以摘开关
+之前真验了一轮——srem 语料、扩展的 srem/sdiv 扫表、算术相关 corpus，
+单文件/对象/直出三模式全对 stock，且汇编和关着的构建差几千行，证明
+那一遍真跑了。测试里几处写死的旧 pin 路径和 `SA_NO_CONSTPROP=1`
+（chunk_identity、dce_cache、signals）一起改了，不然门禁会悄悄拿旧
+后端验这几节。证据在 `komodo-evidence/merge-compile-2026-12-19/`。

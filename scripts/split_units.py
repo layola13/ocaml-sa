@@ -57,7 +57,7 @@ when a function turns out to be shared or orphaned. Those cases
 are recorded in the manifest instead of being silently absorbed.
 
 The backend's object mode (docs/OBJECT_MODE.md in ocaml-sci, in
-the f8a20a0 pin) is the default path now. Every chunk goes
+the pin since f8a20a0) is the default path now. Every chunk goes
 through build-asm --object, which emits only its functions and
 read-only consts, exports the bare-name alias beside each
 sa_f_ definition, and leaves declared externs and the heap
@@ -69,12 +69,13 @@ not change shape for this -- the runtime chunk still declares
 every extern, which an object unit simply leaves undefined --
 so the partition, the identities (past the mode in the stamp
 inputs) and bear's batch cache all carry over. Direct .o
-emission (bear 7fc4ec6) landed behind that same invocation
-behind OCAML_SA_DIRECT_O=1: the backend writes each chunk's ELF
-object itself, falling back whole-unit to as for a shape its
-encoder does not know, and this script's guard reads the object
-instead of the text. It stays opt-in until the backend pin
-passes the encoder; the prelude goes through as in every mode.
+emission (bear 7fc4ec6) rides that same invocation and is the
+default since the pin passed the encoder (f4454a7): the backend
+writes each chunk's ELF object itself, falling back whole-unit
+to as for a shape its encoder does not know, and this script's
+guard reads the object instead of the text. OCAML_SA_DIRECT_O=0
+goes back to object text plus as; the prelude goes through as
+in every mode.
 
 OCAML_SA_LEGACY_STRIP=1 keeps the path this replaced, for
 bisection against a backend or a mode regression. There, every .s carries the heap
@@ -216,22 +217,24 @@ def asm_mode():
     # switch for bisection. "object+direct-o" adds --emit-obj
     # (bear 7fc4ec6 and later): the backend writes each chunk's
     # ELF object itself and falls back to as, whole unit, for a
-    # shape its encoder does not know. It is opt-in until the
-    # backend pin passes the encoder, because the f8a20a0 pin
-    # predates it and would read the flag as a file; the runtime
-    # prelude stays on as in every mode. The mode rides in the
+    # shape its encoder does not know. It is the default since
+    # the f4454a7 pin passed the encoder -- the default lives
+    # here rather than in compile.sh, so a direct splitter call
+    # and a compile.sh build cannot disagree about the mode --
+    # and OCAML_SA_DIRECT_O=0 turns it off. The runtime prelude
+    # stays on as in every mode. The mode rides in the
     # stamp inputs and the build stamp's tail, so switching
     # rebuilds instead of serving the other path's objects.
     # scripts/frontend_cache.py spells the tail the same way;
     # keep them in step.
+    direct = os.environ.get("OCAML_SA_DIRECT_O", "1") not in ("", "0")
     if os.environ.get("OCAML_SA_LEGACY_STRIP"):
-        if os.environ.get("OCAML_SA_DIRECT_O"):
+        if direct and "OCAML_SA_DIRECT_O" in os.environ:
             die("OCAML_SA_LEGACY_STRIP and OCAML_SA_DIRECT_O are "
                 "both set; direct .o emission lives in object "
                 "mode, so pick one")
         return "legacy-strip"
-    return ("object+direct-o" if os.environ.get("OCAML_SA_DIRECT_O")
-            else "object")
+    return "object+direct-o" if direct else "object"
 
 
 # ---------- the items: DCE's index, or the text itself ----------
@@ -1307,8 +1310,8 @@ FILE_LINE = re.compile(r"^\[timing\] build-asm load_parse=.* total=([0-9.]+)s")
 def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     """Every stale chunk through one backend invocation.
 
-    bear's batch mode (9449e68, in the f8a20a0 pin) forks its own
-    pool over the file list and caches each unit's .s on a digest
+    bear's batch mode (9449e68, in the pin since f8a20a0) forks
+    its own pool over the file list and caches each unit's .s on a digest
     of its dependency manifest -- the source, any import closure
     or sidecar, the link and mode flags, the fn-size thresholds,
     the environment that steers emission, and a fingerprint of
@@ -1330,7 +1333,7 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     all, because those are the backend telling the user something
     true about their program.
 
-    With OCAML_SA_DIRECT_O the same invocation carries
+    In direct mode (the default) the same invocation carries
     --emit-obj (bear 7fc4ec6): each chunk's .o is written by the
     backend's encoder, and a shape it does not know falls back
     whole-unit to as inside the backend, uncached there because
@@ -1390,7 +1393,7 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
             "diagnostics above name the units" % (len(paths), r.returncode))
     if not seen_batch:
         die("the backend printed no batch summary, so it predates "
-            "bear's batch mode (9449e68). The pin is f8a20a0; point "
+            "bear's batch mode (9449e68). The pin is f4454a7; point "
             "OCAML_SCI at a backend at least that new, or at none.")
     return {"wall_s": wall, "work_s": work, "hits": hits,
             "misses": misses, "files": len(paths),

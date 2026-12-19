@@ -395,7 +395,7 @@ def main():
     # stamp's size-plus-seconds could not tell them apart.
     backend = os.environ.get(
         "OCAML_SCI",
-        os.path.join(HERE, "..", "ocaml-sci-f8a", "_build", "default",
+        os.path.join(HERE, "..", "ocaml-sci-f44", "_build", "default",
                      "bin", "main.exe"))
     copy = os.path.join(WORK, "backend-copy")
     shutil.copyfile(backend, copy)
@@ -421,7 +421,6 @@ def main():
           and output() == "122 entry-data-longer side\n")
 
     # The index shapes, through the splitter directly on a kept .sa.
-    os.environ.setdefault("SA_NO_CONSTPROP", "1")
     kept = os.path.join(WORK, "kept")
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", kept],
@@ -500,7 +499,6 @@ def main():
     mls = open(os.path.join(build_dir, ".mls")).read().splitlines()
     frontend = os.path.join(HERE, "_build", "default", "bin", "main.exe")
     env = dict(os.environ)
-    env.setdefault("SA_NO_CONSTPROP", "1")
     stream = subprocess.run(
         [frontend, "--unit-cache", os.path.join(build_dir, ".unit-cache"),
          "--deps", os.path.join(build_dir, ".deps"),

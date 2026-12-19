@@ -17,12 +17,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SCI = os.environ.get(
-    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-f8a/_build/default/bin/main.exe"))
+    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-f44/_build/default/bin/main.exe"))
 EXITS = "signals,sigmask,itimer,ioctl,pty_fd"
-# Same reason as compile.sh: constprop exposes the backend's
-# wrong srem-by-a-power-of-two reduction, and this script calls
-# the backend directly.
-os.environ.setdefault("SA_NO_CONSTPROP", "1")
 # Empty since the cab27bb pin: bear's ba8dd15 landed the itimer
 # exits, so the smoke tests the real ones. The strip machinery
 # stays for the next exit that needs a shim before it lands.

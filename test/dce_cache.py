@@ -183,12 +183,9 @@ def main():
     # The splitter, both ways over the same .sa.
     backend = os.environ.get(
         "OCAML_SCI",
-        os.path.join(HERE, "..", "ocaml-sci-f8a", "_build", "default",
+        os.path.join(HERE, "..", "ocaml-sci-f44", "_build", "default",
                      "bin", "main.exe"))
     split = os.path.join(HERE, "scripts", "split_units.py")
-    # Direct splitter calls bypass compile.sh, which is where the
-    # srem-by-a-power-of-two workaround normally lives.
-    os.environ.setdefault("SA_NO_CONSTPROP", "1")
 
     def do_split(label, sa, extra=None):
         d = os.path.join(WORK, label + ".units")
