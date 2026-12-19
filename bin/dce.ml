@@ -75,11 +75,16 @@
  *    from ocaml_alloc, and the dead load on the other side is gone
  *    too, so nobody ever sees the zero.
  *
- * Shadow-stack mirrors are the fourth case and the easiest: a mirror
- * roots a register, so it stays exactly when the register is needed
- * for some other reason, and it never makes a register needed by
- * itself. Frame sizes are not renumbered. A smaller frame is a
- * separate, riskier change, and the lines are the problem here.
+ * Shadow-stack mirrors are the fourth case: a mirror roots a
+ * register, so it never makes a register needed by itself, and
+ * classification also drops the mirrors the control-flow graph
+ * proves no collection can need -- collection runs only inside a
+ * call, so a value that dies before the next call, on every path
+ * including the back edges, was never in danger. That analysis
+ * lives beside the classifier, with the call-argument and
+ * argument-buffer cases it has to respect. Frame sizes are not
+ * renumbered. A smaller frame is a separate, riskier change, and
+ * the lines are the problem here.
  *
  * Scale, because the target is millions of lines. The analysis is a
  * worklist over monotone facts, not rounds to a fixpoint: each
@@ -1985,6 +1990,302 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         end
       done;
       (!ok, Array.to_list (Array.map snd pa))
+    end
+  in
+  (* Shadow mirrors that no collection can ever need. The generator
+     mirrors every register that might hold a heap value the moment
+     it is defined, because the emitter cannot know what the rest of
+     the function does with it; on ococ that is 883,939 lines, and a
+     census in text order put a third of them dead before the next
+     call. Text order is not the program, though -- a back edge
+     carries a value past calls the text puts above it -- so the
+     question gets asked of the control-flow graph, and only a
+     mirror the graph proves useless loses its edge below. The line
+     keeps its class and its slot; without the edge nothing wakes
+     it, and frames are not renumbered, for the reason the header
+     gives.
+
+     What a mirror is for, stated as narrowly as the runtime allows.
+     Collection runs only inside ocaml_alloc or an explicit Gc call,
+     one thread of OCaml runs at a time under the runtime lock, and
+     signals wait for the tick, so between two calls in generated
+     code nothing can collect and nobody else can run. A call is
+     therefore the only collection point this analysis needs, and
+     it counts every call as one except three shapes that were read
+     and cannot allocate, switch or poll: ocaml_code_of is one
+     load, the sa_math_ externs compute on f64 words while this
+     thread holds the lock, and the shadow pushes bump a
+     pointer and memsets. A value needs its mirror exactly when a
+     collection point can meet it still mattering:
+
+     - it is live after the call, so the code past the call reads
+       the register again;
+     - it is an operand of the call, because a runtime helper may
+       allocate before it roots what it was handed, and the
+       trampoline says outright that the caller's frame holds the
+       closure for the whole call;
+     - it was stored into v_argbuf with a call still ahead of it,
+       which is the same argument one step earlier: the argument
+       buffer is stack, nothing scans it, and ocaml_apply's general
+       loop copies closures before the callee mirrors its
+       parameters.
+
+     A store anywhere else hands the duty over rather than keeping
+     it. The shared buffer is scanned by its layout, and a heap
+     block either is reachable from roots already -- a capture
+     through its closure, a global through its slot -- or it lives
+     only in registers, in which case the block's own mirror faces
+     this same question at every call where the block still
+     matters, and keeps the contents with it. A return hands the
+     duty to the caller, who mirrors the call's result before
+     anything can collect; the callee's frame is popped by then in
+     any case, so its mirror could not have helped.
+
+     The analysis is one backward walk of the graph carrying two
+     bitsets: which registers are live, and which of those a
+     collection point ahead can still catch mattering. Crossing a
+     call backward moves everything live after it into the second
+     set, a definition clears both bits for the value it replaces,
+     and an ordinary use makes a register live without endangering
+     it. A mirror stays exactly when its register is in the second
+     set just after the mirror. Everything the graph cannot spell
+     -- a jump to a label that is not here, a branch without its
+     two targets, a label that is also a register -- turns the
+     whole function back to keeping every mirror, because a shape
+     this pass has not met is a reason to stop pruning, not to
+     guess. The fact is about this function's own text alone, so
+     the summary may remember it; DCE only ever deletes lines after
+     this point, and deleting a use or a call cannot make a proved
+     mirror necessary again. *)
+  let () =
+    let is_label k =
+      tb.(k) - ta.(k) > 1
+      && text.[tb.(k) - 1] = ':'
+      && ident_span text ta.(k) tb.(k) = tb.(k) - 1
+    in
+    let collects k =
+      if call_a.(k) >= 0 then
+        not
+          (call_is k "ocaml_code_of"
+          || call_is k "ocaml_gc_shadow_push"
+          || call_is k "ocaml_gc_shadow_push_st"
+          || span_starts text call_a.(k) call_b.(k) "sa_math_")
+      else
+        (* Generated code calls through names today, but an indirect
+           call is a call whatever the generator learns next. *)
+        let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
+        span_starts text x tb.(k) "call_indirect "
+        || span_starts text x tb.(k) "call "
+    in
+    let nmirror = ref 0 and ncall = ref 0 in
+    for k = 0 to nbody - 1 do
+      if Char.code (Bytes.get cls k) = cls_shadow then incr nmirror;
+      if collects k then incr ncall
+    done;
+    if !nmirror > 0 && nregs0 > 0 then begin
+      let dead = Bytes.make nbody '\x00' in
+      if !ncall = 0 then begin
+        (* No collection point anywhere in the function: every
+           mirror roots a value nothing can take away. *)
+        for k = 0 to nbody - 1 do
+          if Char.code (Bytes.get cls k) = cls_shadow && arg.(k) < nregs0
+          then Bytes.set dead k '\x01'
+        done
+      end
+      else begin
+        let ok = ref true in
+        for k = 0 to nbody - 1 do
+          if is_label k then begin
+            let e = nt_intern_span names text ta.(k) (tb.(k) - 1) in
+            if (entry e).sn_reg >= 0 then ok := false;
+            (entry e).sn_label <- k
+          end
+        done;
+        (* Blocks start at labels and after terminators, so a
+           terminator is always its block's last real line and
+           fallthrough is the next block. *)
+        let term k =
+          if span_starts text ta.(k) tb.(k) "jmp " then 1
+          else if span_starts text ta.(k) tb.(k) "br " then 2
+          else if
+            span_starts text ta.(k) tb.(k) "return"
+            && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
+          then 3
+          else 0
+        in
+        let block_of = Array.make nbody 0 in
+        let starts_rev = ref [ 0 ] and nblocks = ref 1 in
+        for k = 1 to nbody - 1 do
+          if is_label k || term (k - 1) <> 0 then begin
+            starts_rev := k :: !starts_rev;
+            incr nblocks
+          end;
+          block_of.(k) <- !nblocks - 1
+        done;
+        let nblocks = !nblocks in
+        let bstart = Array.of_list (List.rev !starts_rev) in
+        let bstop b = if b + 1 < nblocks then bstart.(b + 1) else nbody in
+        let succ = Array.make nblocks [] in
+        for b = 0 to nblocks - 1 do
+          let last = bstop b - 1 in
+          (* The terminator, when there is one, is the block's last
+             line by construction; trivia after it would have
+             started a block of its own. *)
+          match term last with
+          | 1 | 2 as t ->
+              let n = scan_tokens ta.(last) tb.(last) in
+              let targets = ref [] in
+              for i = 0 to n - 1 do
+                if !tok_e.(i) >= 0 then begin
+                  let j = (entry !tok_e.(i)).sn_label in
+                  if j >= 0 then targets := block_of.(j) :: !targets
+                end
+              done;
+              if List.length !targets <> t then ok := false;
+              succ.(b) <- !targets
+          | 3 -> ()
+          | _ -> if b + 1 < nblocks then succ.(b) <- [ b + 1 ]
+        done;
+        if !ok then begin
+          let preds = Array.make nblocks [] in
+          Array.iteri
+            (fun b ss ->
+              List.iter (fun s -> preds.(s) <- b :: preds.(s)) ss)
+            succ;
+          (* Whether a collection point is reachable from a block's
+             entry, which is what an argument-buffer store asks:
+             with no call ahead of it the buffer is never read by
+             anyone who could collect first. *)
+          let call_in = Array.make nblocks false in
+          let queue = ref [] in
+          for b = 0 to nblocks - 1 do
+            let rec has k =
+              k < bstop b && (collects k || has (k + 1))
+            in
+            if has bstart.(b) then begin
+              call_in.(b) <- true;
+              queue := b :: !queue
+            end
+          done;
+          while !queue <> [] do
+            match !queue with
+            | b :: rest ->
+                queue := rest;
+                List.iter
+                  (fun p ->
+                    if not call_in.(p) then begin
+                      call_in.(p) <- true;
+                      queue := p :: !queue
+                    end)
+                  preds.(b)
+            | [] -> ()
+          done;
+          let words = (nregs0 + 59) / 60 in
+          let live_in = Array.make (nblocks * words) 0 in
+          let danger_in = Array.make (nblocks * words) 0 in
+          let live = Array.make words 0 and danger = Array.make words 0 in
+          let set a r = a.(r / 60) <- a.(r / 60) lor (1 lsl (r mod 60)) in
+          let clear a r =
+            a.(r / 60) <- a.(r / 60) land lnot (1 lsl (r mod 60))
+          in
+          let has a r = a.(r / 60) land (1 lsl (r mod 60)) <> 0 in
+          (* One block backward from the sets its successors start
+             with. [note] sees each mirror with the sets standing
+             just after it, which is the whole question; the
+             fixpoint passes a note that does nothing and the final
+             walk records the answer. *)
+          let walk b note =
+            Array.fill live 0 words 0;
+            Array.fill danger 0 words 0;
+            List.iter
+              (fun s ->
+                for w = 0 to words - 1 do
+                  live.(w) <- live.(w) lor live_in.(s * words + w);
+                  danger.(w) <- danger.(w) lor danger_in.(s * words + w)
+                done)
+              succ.(b);
+            let call_ahead =
+              ref (List.exists (fun s -> call_in.(s)) succ.(b))
+            in
+            for k = bstop b - 1 downto bstart.(b) do
+              let tag = Char.code (Bytes.get cls k) in
+              if tag = cls_shadow then note k
+              else if tag <> cls_trivia then begin
+                if def_e.(k) >= 0 then begin
+                  let r = (entry def_e.(k)).sn_reg in
+                  if r >= 0 && r < nregs0 then begin
+                    clear live r;
+                    clear danger r
+                  end
+                end;
+                let call = collects k in
+                if call then begin
+                  call_ahead := true;
+                  for w = 0 to words - 1 do
+                    danger.(w) <- danger.(w) lor live.(w)
+                  done
+                end;
+                let argbuf =
+                  (not call) && !call_ahead && st_a.(k) >= 0
+                  && st_e.(k) = argbuf_e
+                in
+                for i = op_start.(k) to op_start.(k + 1) - 1 do
+                  let r = !operands.(i) in
+                  set live r;
+                  if call || (argbuf && r <> (entry argbuf_e).sn_reg)
+                  then set danger r
+                done
+              end
+            done
+          in
+          let inqueue = Array.make nblocks true in
+          let queue = ref (List.init nblocks (fun b -> nblocks - 1 - b)) in
+          while !queue <> [] do
+            match !queue with
+            | b :: rest ->
+                queue := rest;
+                inqueue.(b) <- false;
+                walk b (fun _ -> ());
+                let changed = ref false in
+                for w = 0 to words - 1 do
+                  if
+                    live_in.(b * words + w) <> live.(w)
+                    || danger_in.(b * words + w) <> danger.(w)
+                  then begin
+                    live_in.(b * words + w) <- live.(w);
+                    danger_in.(b * words + w) <- danger.(w);
+                    changed := true
+                  end
+                done;
+                if !changed then
+                  List.iter
+                    (fun p ->
+                      if not inqueue.(p) then begin
+                        inqueue.(p) <- true;
+                        queue := p :: !queue
+                      end)
+                    preds.(b)
+            | [] -> ()
+          done;
+          for b = 0 to nblocks - 1 do
+            walk b (fun k ->
+                if arg.(k) < nregs0 && not (has danger arg.(k)) then
+                  Bytes.set dead k '\x01')
+          done
+        end
+      end;
+      (* Drop the proved mirrors' edges, keep every other edge in
+         its order: the summary's bytes move only where a mirror
+         went. *)
+      let w = ref 0 in
+      for i = 0 to !nby - 1 do
+        if Bytes.get dead by_k.(i) = '\x00' then begin
+          by_r.(!w) <- by_r.(i);
+          by_k.(!w) <- by_k.(i);
+          incr w
+        end
+      done;
+      nby := !w
     end
   in
   let by_reg_start = Array.make (!nregs + 1) 0 in
