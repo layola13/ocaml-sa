@@ -19,6 +19,12 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SCI = os.environ.get(
     "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-f44/_build/default/bin/main.exe"))
 EXITS = "signals,sigmask,itimer,ioctl,pty_fd"
+# This script calls the backend directly, so it carries the same
+# defaults compile.sh sets: constprop off for compile time,
+# depth-2 inlining off because it miscompiles exception paths at
+# this pin (corpus 33 and 55).
+os.environ.setdefault("SA_NO_CONSTPROP", "1")
+os.environ.setdefault("SA_INLINE_DEPTH2", "0")
 # Empty since the cab27bb pin: bear's ba8dd15 landed the itimer
 # exits, so the smoke tests the real ones. The strip machinery
 # stays for the next exit that needs a shim before it lands.

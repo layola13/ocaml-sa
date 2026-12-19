@@ -233,10 +233,13 @@ merge/compile-cuts 零冲突，后端 pin 从 f8a20a0 抬到 f4454a7
 movsx 那一刀 bear 已经砍了（0c78d59，在 pin 里）：Unix 程序现在零
 回落，seplink 的工程用例 27 个块全直出、切回直出时 bear 缓存 27/27
 命中。回落数在用例里保持精确的零，不写"至多一个"，因为回落再出现
-就是新后端形状的报信，该先在这里响。常量传播也随这一节打开了：
-srem 修复（5dd6ed3）在队列里验过，但那是关着开关的口径，所以摘开关
-之前真验了一轮——srem 语料、扩展的 srem/sdiv 扫表、算术相关 corpus，
-单文件/对象/直出三模式全对 stock，且汇编和关着的构建差几千行，证明
-那一遍真跑了。测试里几处写死的旧 pin 路径和 `SA_NO_CONSTPROP=1`
-（chunk_identity、dce_cache、signals）一起改了，不然门禁会悄悄拿旧
-后端验这几节。证据在 `komodo-evidence/merge-compile-2026-12-19/`。
+就是新后端形状的报信，该先在这里响。常量传播最后没有打开：srem
+修复（5dd6ed3）真验过，打开也全对 stock，但开着后端多花约 12s 只换
+二进制小 81KB，编译优先，所以 `SA_NO_CONSTPROP=1` 保留。同一节还
+关了 depth-2 内联（`SA_INLINE_DEPTH2=0`）：623d977 起它误编译异常
+路径，corpus 33_exn_control 和 55_polyvariant_basic 在 f4454a7
+段错误，关掉单独一项两例就都对 stock，bisect 已发 bear。测试里几处
+写死的旧 pin 路径（chunk_identity、dce_cache、signals）一起改到
+f44，直接调后端/拆分器的那几处补上和 compile.sh 同样的两个开关
+默认，不然门禁会悄悄拿旧后端或错的开关验这几节。证据在
+`komodo-evidence/merge-compile-2026-12-19/`。

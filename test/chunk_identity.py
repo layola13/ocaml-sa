@@ -421,6 +421,12 @@ def main():
           and output() == "122 entry-data-longer side\n")
 
     # The index shapes, through the splitter directly on a kept .sa.
+    # Direct splitter calls bypass compile.sh, which is where the
+    # backend switches normally live: constprop off for compile
+    # time, depth-2 inlining off because it miscompiles
+    # exception paths at this pin (corpus 33 and 55).
+    os.environ.setdefault("SA_NO_CONSTPROP", "1")
+    os.environ.setdefault("SA_INLINE_DEPTH2", "0")
     kept = os.path.join(WORK, "kept")
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", kept],

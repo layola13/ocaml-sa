@@ -185,6 +185,12 @@ def main():
         "OCAML_SCI",
         os.path.join(HERE, "..", "ocaml-sci-f44", "_build", "default",
                      "bin", "main.exe"))
+    # Direct splitter calls bypass compile.sh, which is where the
+    # backend switches normally live: constprop off for compile
+    # time, depth-2 inlining off because it miscompiles
+    # exception paths at this pin (corpus 33 and 55).
+    os.environ.setdefault("SA_NO_CONSTPROP", "1")
+    os.environ.setdefault("SA_INLINE_DEPTH2", "0")
     split = os.path.join(HERE, "scripts", "split_units.py")
 
     def do_split(label, sa, extra=None):

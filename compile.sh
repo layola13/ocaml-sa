@@ -30,19 +30,28 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
 SA="${OCAML_SCI:-$HERE/../ocaml-sci-f44/_build/default/bin/main.exe}"
-# Constant propagation runs now. It stayed off (SA_NO_CONSTPROP=1)
-# while the backend's strength reduction for a signed remainder
-# by a power of two (6f6596c) was wrong, because constprop is
-# what turns our register divisors into the immediates that reach
-# it. bear fixed that in 5dd6ed3, and the raise retested with the
-# switch actually removed, not just under the queue's off
-# reading: the srem corpus that went red at f8a20a0, an extended
-# srem/sdiv sweep (powers of two, non-powers, negatives,
-# min/max) and the arithmetic corpus cases, in single, object
-# and direct-.o mode, all byte-identical to stock 4.14.1, with
-# the emitted assembly differing from the off build by thousands
-# of lines so the pass really ran. SA_NO_CONSTPROP=1 still works
-# for bisection, and the cache keys carry it either way.
+# Constant propagation stays off, now for compile time rather than
+# correctness. It was off because the backend's strength
+# reduction for a signed remainder by a power of two (6f6596c)
+# was wrong and constprop turned our register divisors into the
+# immediates that reach it; bear fixed that in 5dd6ed3, and the
+# raise retested with the switch actually removed -- the srem
+# corpus, an extended srem/sdiv sweep and the arithmetic corpus
+# cases match stock 4.14.1 with constprop on, in single, object
+# and direct-.o mode. But on the ococ cold build constprop costs
+# about 12s of backend work for an 81KB smaller binary, and
+# compile time is the priority, so the default stays off. The
+# cache keys carry the variable either way; set
+# SA_NO_CONSTPROP=0 to opt back in.
+export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
+# Depth-2 transitive inlining (623d977) miscompiles exception
+# paths: corpus 33_exn_control and 55_polyvariant_basic segfault
+# (exit 139) at the f4454a7 pin, bisect puts 55's first bad at
+# 623d977 and 33's at b30fa90 (body 128 / multi 8 widening the
+# same shape), and SA_INLINE_DEPTH2=0 alone makes both match
+# stock again. Off until bear fixes it; the backend cache key
+# carries the switch. Dispatched to bear with the bisect.
+export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
