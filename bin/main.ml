@@ -23,34 +23,40 @@ exception Unsupported of Location.t * string
    runs the pass again. *)
 exception Need_more_vendored of string list
 
-(* Phase timing, OCAML_SA_TIMING=1. Sys.time is CPU time, which is
-   the honest number for a serial frontend on a shared machine:
-   wall clock here mostly measures whoever else is compiling.
+(* Phase timing, OCAML_SA_TIMING=1. Sys.time is this process's CPU
+   time, which is the honest number for work this process does on a
+   shared machine, and wall clock rides beside it because CPU alone
+   cannot see a phase spent waiting: the bundle child and DCE's
+   summary workers both looked like a few hundredths of a second
+   in the parent's table while the build stood still for seconds.
    Labels accumulate, so per-unit work sums into its phase, and the
    report prints in first-seen order with a call count. *)
 let timing_on =
   match Sys.getenv_opt "OCAML_SA_TIMING" with
   | Some ("" | "0") | None -> false
   | Some _ -> true
-let timing_tbl : (string, float ref * int ref) Hashtbl.t = Hashtbl.create 16
+let timing_tbl : (string, float ref * float ref * int ref) Hashtbl.t =
+  Hashtbl.create 16
 let timing_order = ref []
 let time_it label f =
   if not timing_on then f ()
   else begin
-    let t0 = Sys.time () in
+    let t0 = Sys.time () and w0 = Unix.gettimeofday () in
     let r = f () in
-    let dt = Sys.time () -. t0 in
+    let dt = Sys.time () -. t0 and dw = Unix.gettimeofday () -. w0 in
     let cell =
       match Hashtbl.find_opt timing_tbl label with
       | Some c -> c
       | None ->
-          let c = (ref 0., ref 0) in
+          let c = (ref 0., ref 0., ref 0) in
           Hashtbl.add timing_tbl label c;
           timing_order := label :: !timing_order;
           c
     in
-    (fst cell) := !(fst cell) +. dt;
-    incr (snd cell);
+    let t, w, n = cell in
+    t := !t +. dt;
+    w := !w +. dw;
+    incr n;
     r
   end
 let timing_report () =
@@ -58,10 +64,11 @@ let timing_report () =
     let total = ref 0. in
     List.iter
       (fun label ->
-        let t, n = Hashtbl.find timing_tbl label in
+        let t, w, n = Hashtbl.find timing_tbl label in
         total := !total +. !t;
-        Printf.eprintf "ocaml-sa: timing: %-28s %8.3fs cpu  (%d calls)\n"
-          label !t !n)
+        Printf.eprintf
+          "ocaml-sa: timing: %-28s %8.3fs cpu %8.3fs wall  (%d calls)\n" label
+          !t !w !n)
       (List.rev !timing_order);
     Printf.eprintf "ocaml-sa: timing: %-28s %8.3fs cpu\n" "TOTAL(instrumented)" !total
   end
@@ -91,7 +98,7 @@ let timing_clear () =
    worker CPU total stood in every profile with nothing inside it. *)
 let timing_dump oc =
   Hashtbl.iter
-    (fun label (t, n) -> Printf.fprintf oc "%s %.4f %d\n" label !t !n)
+    (fun label (t, _, n) -> Printf.fprintf oc "%s %.4f %d\n" label !t !n)
     timing_tbl;
   Hashtbl.iter
     (fun label n -> Printf.fprintf oc "count:%s %d.0 1\n" label !n)
@@ -23256,6 +23263,204 @@ let () =
       | Some v -> (match int_of_string_opt v with Some n when n > 0 -> n | _ -> 4)
       | None -> 4
     in
+
+    (* Elimination summaries live beside the unit cache, because they
+       have the same lifetime: a build directory that remembers its
+       units should remember what their text means. OCAML_SA_NO_CACHE
+       already took the directory away; OCAML_SA_NO_DCE_CACHE is for
+       the test that proves the cached output is the uncached one.
+       The directory is settled here rather than beside the DCE call
+       because the warmer below needs it while the units are still
+       compiling. *)
+    let dce_cache_dir =
+      match cache_dir with
+      | Some d when not (env_on "OCAML_SA_NO_DCE_CACHE") ->
+          let d = Filename.concat d "dce" in
+          (try Unix.mkdir d 0o755 with Unix.Unix_error _ -> ());
+          if Sys.is_directory d then Some d else None
+      | _ -> None
+    in
+    (* ---- DCE summaries, warmed as fragments arrive ----
+
+       bin/dce.ml carries why a section's summaries are known the
+       moment its fragment is, and why predicting the carry chain
+       cannot move the output. This side is only scheduling, and the
+       scheduling question is whose CPU the summaries may spend.
+       They are not on any unit's critical path -- nothing waits for
+       a summary until DCE -- while a unit worker often has the
+       graph behind it, so the first version, which ran warmers
+       beside the workers and merely niced them, measured as a
+       clear loss on a CPU-limited machine: nice does not help
+       against a quota the whole build shares, the user phase
+       stretched by half, and forty-odd children each sweeping the
+       parent's inherited heap added seconds of CPU the summaries
+       themselves never cost. Jobs is a budget, so warmers live
+       inside it. A warmer starts only in a slot the dependency
+       graph could not fill -- the tail where one large unit drains
+       alone, the depth where eight slots hold three ready units --
+       it takes everything queued, split across the free slots, so
+       forks stay few, and it runs niced for the moment a unit
+       becomes ready while it is still working. What the graph
+       cannot hide is warmed at the end, where one child parsing
+       and classifying a fragment in a single pass still beats the
+       two summary phases forking separately.
+
+       The bundle goes in first, before the user units start, because
+       it is the one set of fragments known whole at the beginning
+       and its summaries have the entire user phase to hide in. A
+       fragment whose summaries are already on disk is never queued,
+       which is what keeps a hot edit from forking warmers to learn
+       that three hundred unchanged units are still unchanged.
+       The warmer is off by default (muse ruling 2026-12-20): on
+       this ~1.5-core box jobs=2 already oversubscribes the quota,
+       so summary workers steal cycles from user units and the
+       overlap is a net loss (dce-bundle A/B readings).  Setting
+       OCAML_SA_DCE_WARM to a positive number opts in with that
+       many warmers at once, for re-measurement on a true multicore
+       machine; unset, zero, or unparsable means off. *)
+    let warm_limit =
+      if jobs <= 1 then 0
+      else
+        match Sys.getenv_opt "OCAML_SA_DCE_WARM" with
+        | Some v -> max 0 (Option.value (int_of_string_opt v) ~default:0)
+        | None -> 0
+    in
+    let warm_queue : unit_fragment list ref = ref [] in
+    let warm_running : int list ref = ref [] in
+    let warm_queued = ref 0 and warm_children = ref 0 in
+    let fragment_bytes fr =
+      String.length fr.uf_vtables + String.length fr.uf_consts
+      + String.length fr.uf_bodies + String.length fr.uf_init_text
+    in
+    let fragment_sections fr =
+      let a, b, c, d = fr.uf_digests in
+      [ (fr.uf_vtables, a, false); (fr.uf_consts, b, false);
+        (fr.uf_bodies, c, false); (fr.uf_init_text, d, true) ]
+    in
+    let warm_reaped pid =
+      let was = List.mem pid !warm_running in
+      if was then warm_running := List.filter (fun p -> p <> pid) !warm_running;
+      was
+    in
+    let warm_draining = ref false in
+    let warm_free = ref 0 in
+    let idle_slot_seconds = ref 0. in
+    let warm_at_drain = ref 0 in
+    let rec warm_poll () =
+      (* Reap whoever finished, then fill the slots. A scheduler's
+         own [Unix.wait] may reap a warmer first; it says so through
+         [warm_reaped], and a pid that is already gone here is not
+         an error worth a build. *)
+      warm_running :=
+        List.filter
+          (fun pid ->
+            try
+              let reaped, _ = Unix.waitpid [ Unix.WNOHANG ] pid in
+              reaped = 0
+            with Unix.Unix_error _ -> false)
+          !warm_running;
+      let slots =
+        if !warm_draining then warm_limit else min warm_limit !warm_free
+      in
+      let queued_bytes =
+        List.fold_left (fun a fr -> a + fragment_bytes fr) 0 !warm_queue
+      in
+      match (dce_cache_dir, !warm_queue) with
+      | Some dir, _ :: _
+        when warm_limit > 0 && List.length !warm_running < slots
+             && (!warm_draining || queued_bytes >= 1_000_000) ->
+          (* Largest first, in batches worth a fork: the queue is
+             short, and a data module left for last would be the
+             tail DCE waits on. *)
+          warm_queue :=
+            List.sort
+              (fun a b -> compare (fragment_bytes b) (fragment_bytes a))
+              !warm_queue;
+          (* Everything queued, split across the slots still free:
+             a child that finishes early cannot be replaced until
+             the scheduler comes round again, so small batches
+             would leave an idle slot idle twice. *)
+          let share =
+            queued_bytes / max 1 (slots - List.length !warm_running) + 1
+          in
+          let rec take acc bytes = function
+            | fr :: rest when acc = [] || bytes < share ->
+                take (fr :: acc) (bytes + fragment_bytes fr) rest
+            | rest -> (List.rev acc, rest)
+          in
+          let batch, rest = take [] 0 !warm_queue in
+          warm_queue := rest;
+          incr warm_children;
+          flush stderr;
+          (match Unix.fork () with
+           | 0 ->
+               (try ignore (Unix.nice 10) with _ -> ());
+               (* No looser heap, for the reason bin/dce.ml gives at
+                  its summary workers: it bought no CPU and took
+                  the peak RSS past a gigabyte. *)
+               (try
+                  List.iter
+                    (fun fr ->
+                      Dce.warm_sections ~cache_dir:dir ~inits:fr.uf_inits
+                        (fragment_sections fr))
+                    batch;
+                  exit 0
+                with exn ->
+                  (* A summary that would not warm is a summary DCE
+                     computes itself, where the same failure gets
+                     the diagnostic and the context it deserves. *)
+                  if timing_on then
+                    Printf.eprintf "ocaml-sa: dce warmer: %s\n"
+                      (Printexc.to_string exn);
+                  exit 1)
+           | pid -> warm_running := pid :: !warm_running);
+          warm_poll ()
+      | _ -> ()
+    in
+    let warm_fragment fr =
+      match dce_cache_dir with
+      | Some dir when warm_limit > 0 && !dce ->
+          if
+            not
+              (Dce.summaries_present ~cache_dir:dir ~inits:fr.uf_inits
+                 (fragment_sections fr))
+          then begin
+            incr warm_queued;
+            warm_queue := fr :: !warm_queue
+          end;
+          warm_poll ()
+      | _ -> ()
+    in
+    let warm_finish () =
+      (* Everything queued gets a warmer and every warmer gets
+         waited for, because a summary half written when DCE looks
+         is a miss DCE recomputes beside the child still computing
+         it. The wait is the honest residue: what the graph could
+         not hide. *)
+      let t0 = Unix.gettimeofday () in
+      warm_at_drain := List.length !warm_queue;
+      (* A small program's summaries are cheaper in the pass than
+         in a fork of this parent, which is the same megabyte
+         threshold the pass's own workers use. *)
+      if
+        !warm_running = []
+        && List.fold_left (fun a fr -> a + fragment_bytes fr) 0 !warm_queue
+           < 1_000_000
+      then warm_queue := [];
+      warm_draining := true;
+      warm_poll ();
+      while !warm_running <> [] do
+        let pid = List.hd !warm_running in
+        (try ignore (Unix.waitpid [] pid) with Unix.Unix_error _ -> ());
+        warm_running := List.filter (fun p -> p <> pid) !warm_running;
+        warm_poll ()
+      done;
+      if timing_on && !warm_queued > 0 then
+        Printf.eprintf
+          "ocaml-sa: timing: dce warmer: %d fragments queued, %d still queued at DCE, %d children, %.2fs wall left to wait at DCE, %.2f idle slot-seconds in the graph\n"
+          !warm_queued !warm_at_drain !warm_children
+          (Unix.gettimeofday () -. t0) !idle_slot_seconds
+    in
     let digest_of_string s = Digest.to_hex (Digest.string s) in
     (* Memoised for the run: a unit's key digests its dependencies'
        .cmi files, so a popular interface was read and hashed once
@@ -23506,10 +23711,10 @@ let () =
                         (Sys.time ()) st.Gc.major_collections
                         (float st.Gc.top_heap_words *. 8. /. 1048576.);
                       Hashtbl.iter
-                        (fun l (t, n) ->
+                        (fun l (t, w, n) ->
                           Printf.eprintf
-                            "ocaml-sa: timing: bundle stage %-24s %8.3fs cpu  (%d calls)\n"
-                            l !t !n)
+                            "ocaml-sa: timing: bundle stage %-24s %8.3fs cpu %8.3fs wall  (%d calls)\n"
+                            l !t !w !n)
                         timing_tbl);
                 (try
                    let fragments = compute () in
@@ -23803,6 +24008,7 @@ let () =
         let ndone = ref 0 in
         let finish spec result =
           let _, name, _, _, _ = spec in
+          warm_fragment (fst result);
           Hashtbl.add done_tbl name result;
           Hashtbl.replace tables_tbl name (fst result).uf_table;
           incr ndone;
@@ -23886,8 +24092,14 @@ let () =
             | spec :: rest -> queued := rest; start_worker spec
             | [] -> ()
           done;
+          warm_free := jobs - List.length !running;
+          warm_poll ();
           if !running <> [] then begin
             let pid, status = Unix.wait () in
+            (* A DCE warmer may be the child that finished; it is
+               not a unit, and the loop simply comes round again. *)
+            ignore (warm_reaped pid);
+            warm_poll ();
             let mine, others =
               List.partition (fun (p, _, _) -> p = pid) !running
             in
@@ -24277,6 +24489,7 @@ let () =
                 `Inline
                   (fun () ->
                     incr stats_hits;
+                    warm_fragment (fst result);
                     Hashtbl.replace cmi_digests name d;
                     Hashtbl.replace done_tbl name result;
                     Hashtbl.replace tables_tbl name (fst result).uf_table)
@@ -24846,11 +25059,16 @@ let () =
            writing a cache entry nobody is waiting for. *)
         let wait_one () =
           if not pool_on then begin
-            let pid, status = Unix.wait () in
-            let entry =
-              List.find (fun (p, _, _, _, _, _) -> p = pid) !running
+            (* Warmers are the parent's children too, so a bare wait
+               can answer with one of them; keep waiting for a unit. *)
+            let rec go () =
+              let pid, status = Unix.wait () in
+              if warm_reaped pid then begin warm_poll (); go () end
+              else
+                ( List.find (fun (p, _, _, _, _, _) -> p = pid) !running,
+                  status )
             in
-            (entry, status)
+            go ()
           end
           else begin
             let fds =
@@ -24924,8 +25142,15 @@ let () =
               | [] -> ()
             done
           end;
+          (* Slots the graph could not fill go to DCE summaries. *)
+          warm_free := slots - List.length !running;
+          warm_poll ();
           if !running <> [] then begin
+            let wait_t0 = Unix.gettimeofday () in
             let ((pid, _, _, _, _, _) as entry), status = wait_one () in
+            idle_slot_seconds :=
+              !idle_slot_seconds
+              +. float !warm_free *. (Unix.gettimeofday () -. wait_t0);
             running :=
               List.filter (fun (p, _, _, _, _, _) -> p <> pid) !running;
             List.iter
@@ -24939,6 +25164,7 @@ let () =
                  | Unix.WEXITED 0, `Type_only (_, _, _, key, result) ->
                      incr cmi_compiled;
                      record_cmi (name ^ ".ml") key name;
+                     warm_fragment (fst result);
                      Hashtbl.replace done_tbl name result;
                      Hashtbl.replace tables_tbl name (fst result).uf_table;
                      finish node
@@ -24962,6 +25188,7 @@ let () =
                      in
                      match result with
                      | Some result ->
+                         warm_fragment (fst result);
                          Hashtbl.replace done_tbl name result;
                          Hashtbl.replace tables_tbl name
                            (fst result).uf_table;
@@ -25076,6 +25303,9 @@ let () =
           Printf.eprintf "ocaml-sa: timing: vendored attempt %d: %s\n" n
             (String.concat "," vendored);
         let bundle = time_it "bundle" (fun () -> gen_bundle vendored) in
+        (* The bundle's summaries have the whole user phase to hide
+           in, so they are queued before a single user unit starts. *)
+        List.iter warm_fragment bundle;
         match
           try
             `Ok
@@ -25225,19 +25455,8 @@ let () =
               (Option.map (fun d -> Filename.concat d "slot-layout") cache_dir)
             fragments)
     in
-    (* Elimination summaries live beside the unit cache, because they
-       have the same lifetime: a build directory that remembers its
-       units should remember what their text means. OCAML_SA_NO_CACHE
-       already took the directory away; OCAML_SA_NO_DCE_CACHE is for
-       the test that proves the cached output is the uncached one. *)
-    let dce_cache =
-      match cache_dir with
-      | Some d when not (env_on "OCAML_SA_NO_DCE_CACHE") ->
-          let d = Filename.concat d "dce" in
-          (try Unix.mkdir d 0o755 with Unix.Unix_error _ -> ());
-          if Sys.is_directory d then Some d else None
-      | _ -> None
-    in
+    let dce_cache = dce_cache_dir in
+    if !dce then time_it "dce-warm-wait" warm_finish;
     let sa, split_index =
       if not !dce then
         (let text = resolve_slots regions (String.concat "" texts) in

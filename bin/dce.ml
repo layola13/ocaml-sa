@@ -224,6 +224,40 @@ let refs_in s =
   done;
   List.rev !acc
 
+(* [refs_in] over a span of a fragment, answering through a
+   callback. The parse used to cut every body line out of the text
+   to ask this question, and then throw the line and the reference
+   list away together -- on the big target that is millions of
+   short strings for a scan that only ever reads bytes and keeps
+   the names it finds. The rule is [refs_in]'s, byte for byte: a
+   reference cannot cross the span, and the [call] boundary check
+   looks no further back than the span starts. *)
+let refs_in_span text a b f =
+  for i = a to b - 1 do
+    let c = String.unsafe_get text i in
+    if c = '@' || c = '&' then begin
+      let j = ref (i + 1) in
+      if !j < b && is_ident_start (String.unsafe_get text !j) then begin
+        incr j;
+        while !j < b && is_ident (String.unsafe_get text !j) do incr j done;
+        let kind =
+          if c = '&' then 2
+          else if
+            i - a >= 5
+            && String.unsafe_get text (i - 5) = 'c'
+            && String.unsafe_get text (i - 4) = 'a'
+            && String.unsafe_get text (i - 3) = 'l'
+            && String.unsafe_get text (i - 2) = 'l'
+            && String.unsafe_get text (i - 1) = ' '
+            && (i - a = 5 || not (is_ident (String.unsafe_get text (i - 6))))
+          then 1
+          else 0
+        in
+        f kind (String.sub text (i + 1) (!j - i - 1))
+      end
+    end
+  done
+
 let int_of_digits s =
   (* Offsets and small constants only; a number that does not fit an
      OCaml int is a hash constant or a closinfo, never an offset. *)
@@ -236,13 +270,21 @@ let int_of_digits s =
 let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
+let dce_w0 = ref 0.
 let dce_mark label =
   if dce_timing then begin
     let t = Sys.time () in
+    let w = Unix.gettimeofday () in
     let a = Gc.allocated_bytes () in
-    Printf.eprintf "ocaml-sa: dce-phase: %-14s %8.3fs cpu alloc %.1fMB\n" label
-      (t -. !dce_t0) ((a -. !dce_a0) /. 1048576.);
+    (* Wall beside CPU, for the reason bin/main.ml's timing carries
+       both: the summary phases fork workers and then wait, so the
+       parent's CPU there is the cache read-back and nothing about
+       how long the build stood in the phase. *)
+    Printf.eprintf
+      "ocaml-sa: dce-phase: %-18s %8.3fs cpu %8.3fs wall alloc %.1fMB\n" label
+      (t -. !dce_t0) (w -. !dce_w0) ((a -. !dce_a0) /. 1048576.);
     dce_t0 := t;
+    dce_w0 := w;
     dce_a0 := a
   end
 
@@ -736,18 +778,33 @@ let parse_fragment ~first text =
   end;
   let p_off = Array.sub !offs 0 !count in
   let p_slot_ref = Bytes.sub !slot_ref 0 !count in
-  let line i =
+  let line_range i =
     let start = p_off.(i) in
     let stop =
       if i + 1 < !count then p_off.(i + 1) - 1
       else if ends_nl then n - 1
       else n
     in
+    (start, stop)
+  in
+  let line i =
+    let start, stop = line_range i in
     String.sub text start (stop - start)
   in
+  (* Trivia and item heads are settled on the span. Every line used
+     to be cut out of the text twice before its body was even read
+     -- once to learn it was not a comment, once to learn it was
+     not a head -- and almost every line is neither: a comment
+     starts with the two bytes [starts_with] asked for, an empty
+     line is spaces and tabs, and every head [item_head] knows
+     starts with [@]. Only a line that could be a head is cut. *)
   let is_trivia i =
-    let s = line i in
-    trim s = "" || starts_with s "//"
+    let a, b = line_range i in
+    (b - a >= 2 && text.[a] = '/' && text.[a + 1] = '/')
+    || (let rec blank j =
+          j >= b || ((text.[j] = ' ' || text.[j] = '\t') && blank (j + 1))
+        in
+        blank a)
   in
   (* The same walk the whole-file parse did, over line numbers. Only
      the first fragment may have a preamble; a later fragment's
@@ -769,8 +826,8 @@ let parse_fragment ~first text =
   for i = 0 to !count - 1 do
     if is_trivia i then ()
     else begin
-      let s = line i in
-      match item_head s with
+      let a, b = line_range i in
+      match (if a < b && text.[a] = '@' then item_head (line i) else None) with
       | Some (kind, name) ->
           flush !pending;
           let trivia =
@@ -825,13 +882,15 @@ let parse_fragment ~first text =
     s
   in
   let globals_text = string_of_int globals_base in
-  let mentions_globals s =
-    let n = String.length s and m = String.length globals_text in
+  let mentions_globals a b =
+    let m = String.length globals_text in
     let rec go i =
-      i + m <= n && ((s.[i] = globals_text.[0]
-                      && String.sub s i m = globals_text) || go (i + 1))
+      i + m <= b
+      && ((text.[i] = globals_text.[0]
+           && String.sub text i m = globals_text)
+          || go (i + 1))
     in
-    go 0
+    go a
   in
   let build_item (kind, name, trivia, head, upto) =
     let head_text = line head in
@@ -852,20 +911,18 @@ let parse_fragment ~first text =
         let globals_line = ref (-1) in
         let whole = not (generated_name name && bounce <> None) in
         for k = 0 to nbody - 1 do
-          let s = line (head + 1 + k) in
+          let a, b = line_range (head + 1 + k) in
           ref_start.(k) <- !total;
           let interesting =
             ref (Bytes.get p_slot_ref (head + 1 + k) <> '\x00')
           in
-          List.iter
-            (fun (kind, r) ->
+          refs_in_span text a b (fun kind r ->
               if kind = 1 || kind = 2 then interesting := true;
               refs := intern_id r :: !refs;
               kinds := kind :: !kinds;
-              incr total)
-            (refs_in s);
+              incr total);
           if !interesting then emit_lines := k :: !emit_lines;
-          if whole && !globals_line < 0 && mentions_globals s then
+          if whole && !globals_line < 0 && mentions_globals a b then
             globals_line := k
         done;
         ref_start.(nbody) <- !total;
@@ -934,9 +991,9 @@ let parse_fragment ~first text =
       else begin
         let acc = ref [] in
         for k = 0 to nbody - 1 do
-          List.iter
-            (fun (kind, r) -> acc := (kind, intern r) :: !acc)
-            (refs_in (line (head + 1 + k)))
+          let a, b = line_range (head + 1 + k) in
+          refs_in_span text a b (fun kind r ->
+              acc := (kind, intern r) :: !acc)
         done;
         List.rev !acc
       end
@@ -1200,12 +1257,24 @@ let rec span_matches text i b s j =
   || (String.unsafe_get text i = String.unsafe_get s j
      && span_matches text (i + 1) b s (j + 1))
 
+(* The last byte asked first, because the names these compare
+   differ mostly at the end -- registers in a bucket share their
+   prefix and their length, [ocaml_init_] and [ocaml_fn_] share
+   six bytes -- and a left-to-right walk paid for every shared
+   byte before it reached the one that settles the question. *)
 let[@inline] span_eq text a b s =
-  b - a = String.length s && span_matches text a b s 0
+  let m = String.length s in
+  b - a = m
+  && (m = 0
+      || (String.unsafe_get text (b - 1) = String.unsafe_get s (m - 1)
+          && span_matches text a b s 0))
 
 let[@inline] span_starts text a b s =
   let m = String.length s in
-  b - a >= m && span_matches text a (a + m) s 0
+  b - a >= m
+  && (m = 0
+      || (String.unsafe_get text (a + m - 1) = String.unsafe_get s (m - 1)
+          && span_matches text a (a + m) s 0))
 
 (* [is_ident] and [is_ident_start] as a table, because the token
    scanner asks about every byte of every line and the predicates
@@ -2875,6 +2944,173 @@ let summary_hits = ref 0 and summary_misses = ref 0
    second protocol to keep honest; a summary that still is not there
    afterwards is computed here, because a cache directory that
    cannot be written is a slow build, not a failed one. *)
+(* OCAML_SA_DCE_PROFILE=path: SIGPROF sampling inside a summary
+   worker, the same shape bin/main.ml uses for unit workers. The
+   summary phases run in forked children, so no parent-side timer
+   or stack ever saw inside them -- which is how ten seconds of
+   worker CPU stood in the profiles as two tenths of parent CPU. *)
+let dce_profile_samples : Printexc.raw_backtrace list ref = ref []
+let dce_profile_start () =
+  match Sys.getenv_opt "OCAML_SA_DCE_PROFILE" with
+  | None | Some "" -> ()
+  | Some path ->
+      Printexc.record_backtrace true;
+      Sys.set_signal Sys.sigprof
+        (Sys.Signal_handle
+           (fun _ ->
+             dce_profile_samples :=
+               Printexc.get_callstack 12 :: !dce_profile_samples));
+      ignore
+        (Unix.setitimer Unix.ITIMER_PROF
+           { Unix.it_interval = 0.002; Unix.it_value = 0.002 });
+      at_exit (fun () ->
+          ignore
+            (Unix.setitimer Unix.ITIMER_PROF
+               { Unix.it_interval = 0.; Unix.it_value = 0. });
+          if !dce_profile_samples <> [] then begin
+            let oc =
+              open_out_gen [ Open_append; Open_creat ] 0o644 path
+            in
+            List.iter
+              (fun bt ->
+                output_string oc "===\n";
+                output_string oc (Printexc.raw_backtrace_to_string bt))
+              !dce_profile_samples;
+            close_out oc
+          end)
+
+
+(* A fragment's carry context: the edges its classification reads
+   and the string its cache key spells them as. One spelling, asked
+   by the pass itself with the program's tables and by the warmer
+   below with a unit's own chain, because a warmer that spelled the
+   context its own way would write summaries under keys nobody
+   reads. Only init chunks carry edges, and most fragments have
+   none; building a list of every item to discover that, a few
+   thousand fragments at a time, was measurable in this phase. The
+   context string is the same bytes the list version spelled, so
+   summaries survive. *)
+let classify_context p lookup =
+  let edges = ref [] in
+  let context = Buffer.create 64 in
+  Array.iter
+    (fun it ->
+      if starts_with it.i_name "ocaml_init_" then begin
+        let i, o = lookup it.i_name in
+        if i <> None || o then begin
+          edges := (it.i_name, (i, o)) :: !edges;
+          if Buffer.length context > 0 then Buffer.add_char context ';';
+          Printf.bprintf context "%s<%s>%b" it.i_name
+            (Option.value i ~default:"-") o
+        end
+      end)
+    p.p_items;
+  (List.rev !edges, Buffer.contents context)
+
+(* ---------- warming summaries while the units compile ----------
+
+   The summary phases were the largest thing in the frontend that
+   no profile could see. They fork, so the parent's CPU there is
+   the cache read-back -- two tenths of a second on ococ -- while
+   the workers spend about ten seconds of CPU between them and the
+   build stands in the two phases for most of that, after every
+   unit has finished and nothing else is left to overlap them
+   with. A section's summaries do not need the program, though.
+   The parse summary is the section's own text, and the
+   classification adds only the carry chain, which the link builds
+   one unit at a time: a reset, then that unit's init chunks in
+   order, with segment functions transparent to the edge walk. So
+   the chain a chunk sits in is known the moment its fragment is,
+   and the driver warms the cache as fragments arrive instead of
+   saving the whole bill for the end.
+
+   Warming is a hint, never an authority, and that is what makes
+   it safe to predict. Every summary lands under the content key
+   the pass itself would compute -- the parse key is the section
+   digest, the classify key adds the context spelled above from
+   the parsed items, not from the prediction -- so a chain the
+   prediction got wrong (a duplicate name, a chunk the program's
+   walk links somewhere else) costs a summary nobody reads, and
+   the pass then misses and computes the right one exactly as it
+   did before this existed. Nothing here can make the output move;
+   it can only make a cache hit arrive early. *)
+
+(* The carry lookup one unit's chain spells: each chunk's
+   predecessor inside the unit, and whether a successor reads its
+   carry. A name the chain does not hold has no edges, which is
+   what a segment or a stray init name gets from the program's
+   walk too. *)
+let chain_lookup inits =
+  let tbl = Hashtbl.create 16 in
+  let rec go prev = function
+    | [] -> ()
+    | name :: rest ->
+        Hashtbl.replace tbl name (prev, rest <> []);
+        go (Some name) rest
+  in
+  go None inits;
+  fun name -> Option.value (Hashtbl.find_opt tbl name) ~default:(None, false)
+
+let parse_key digest = "parse-" ^ cache_key [ "later"; digest ] ^ ".dce"
+let classify_key digest context = "cls-" ^ cache_key [ digest; context ] ^ ".dce"
+
+(* The context a section will almost certainly spell, without
+   parsing it: the init section holds the unit's chunks in chain
+   order and nothing else, and no other section holds an init item.
+   This only decides whether a fragment is worth queueing, so a
+   section that surprises it costs a queue entry or a missed warm,
+   never a wrong summary -- the warmer re-spells the context from
+   the parsed items before it writes anything. *)
+let predicted_context ~inits ~is_init =
+  if not is_init then ""
+  else
+    let lookup = chain_lookup inits in
+    inits
+    |> List.filter_map (fun name ->
+           if not (starts_with name "ocaml_init_") then None
+           else
+             let i, o = lookup name in
+             if i = None && not o then None
+             else
+               Some
+                 (Printf.sprintf "%s<%s>%b" name
+                    (Option.value i ~default:"-") o))
+    |> String.concat ";"
+
+(* Sections are [(text, digest, is_init)]. *)
+let summaries_present ~cache_dir ~inits sections =
+  List.for_all
+    (fun (text, digest, is_init) ->
+      text = ""
+      || (Sys.file_exists (Filename.concat cache_dir (parse_key digest))
+          && Sys.file_exists
+               (Filename.concat cache_dir
+                  (classify_key digest
+                     (predicted_context ~inits ~is_init)))))
+    sections
+
+let warm_sections ~cache_dir ~inits sections =
+  let lookup = chain_lookup inits in
+  let read_buf = ref (Bytes.create 65536) in
+  List.iter
+    (fun (text, digest, _is_init) ->
+      if text <> "" then begin
+        let pkey = parse_key digest in
+        let parsed =
+          match cache_read read_buf cache_dir pkey with
+          | Some v -> v
+          | None ->
+              let v = parse_fragment ~first:false text in
+              cache_write cache_dir pkey v;
+              v
+        in
+        let edges, context = classify_context parsed lookup in
+        let ckey = classify_key digest context in
+        if not (Sys.file_exists (Filename.concat cache_dir ckey)) then
+          cache_write cache_dir ckey (classify_fragment text parsed ~edges)
+      end)
+    sections
+
 let fetch ~cache_dir ~jobs entries =
   let n = Array.length entries in
   let out = Array.make n None in
@@ -2918,11 +3154,29 @@ let fetch ~cache_dir ~jobs entries =
                 else
                   match Unix.fork () with
                   | 0 ->
+                      (* No worker heap setting here, though the bundle
+                         child and the unit workers both get one. A
+                         summary worker inherits the parent's whole
+                         heap and a looser major collector mostly lets
+                         it grow: measured on ococ, space_overhead 1000
+                         cut the major collections from seven to three,
+                         moved the worker CPU by nothing anyone could
+                         resolve, and took the build's peak RSS from
+                         about 600MiB past 750. The summaries are the
+                         cost, not the sweeping. *)
+                      dce_profile_start ();
                       (try
+                         let cpu0 = Sys.time () in
+                         let maj0 = (Gc.quick_stat ()).Gc.major_collections in
                          List.iter
                            (fun (_, key, _, compute) ->
                              cache_write dir key (compute ()))
                            ms;
+                         if dce_timing then
+                           Printf.eprintf
+                             "ocaml-sa: dce worker: %d summaries, %.2fs cpu, %d major collections\n"
+                             (List.length ms) (Sys.time () -. cpu0)
+                             ((Gc.quick_stat ()).Gc.major_collections - maj0);
                          exit 0
                        with exn ->
                          Printf.eprintf "ocaml-sa: dce worker: %s\n"
@@ -3667,7 +3921,8 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
     eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
       [ String.concat "" texts ]
   else begin
-    dce_t0 := Sys.time (); dce_a0 := Gc.allocated_bytes ();
+    dce_t0 := Sys.time (); dce_w0 := Unix.gettimeofday ();
+    dce_a0 := Gc.allocated_bytes ();
     summary_hits := 0;
     summary_misses := 0;
     let texts = Array.of_list texts in
@@ -3868,29 +4123,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     fetch ~cache_dir ~jobs
       (Array.mapi
          (fun fi t ->
-           (* Only init chunks carry edges, and most fragments have
-              none; building a list of every item to discover that,
-              a few thousand fragments at a time, was measurable in
-              this phase. The context string is the same bytes the
-              list version spelled, so summaries survive. *)
-           let edges = ref [] in
-           let context = Buffer.create 64 in
-           Array.iter
-             (fun it ->
-               if starts_with it.i_name "ocaml_init_" then begin
-                 let i = Hashtbl.find_opt edge_in it.i_name in
-                 let o = Hashtbl.mem edge_out it.i_name in
-                 if i <> None || o then begin
-                   edges := (it.i_name, (i, o)) :: !edges;
-                   if Buffer.length context > 0 then
-                     Buffer.add_char context ';';
-                   Printf.bprintf context "%s<%s>%b" it.i_name
-                     (Option.value i ~default:"-") o
-                 end
-               end)
-             parsed.(fi).p_items;
-           let edges = List.rev !edges in
-           let context = Buffer.contents context in
+           let edges, context =
+             classify_context parsed.(fi) (fun name ->
+                 (Hashtbl.find_opt edge_in name, Hashtbl.mem edge_out name))
+           in
            ( "cls-" ^ cache_key [ digests.(fi); context ] ^ ".dce",
              String.length t,
              fun () -> classify_fragment t parsed.(fi) ~edges ))

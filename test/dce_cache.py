@@ -284,6 +284,89 @@ def main():
           + r.stderr[-300:])
     same_without_summary_cache("torn summaries")
 
+    # Summaries warmed while the units compile, in slots the graph
+    # could not fill and for whatever is left at the end. The warmer
+    # predicts each unit's carry chain -- a reset, then its init
+    # chunks in order -- and writes under the content keys the pass
+    # itself computes, so the ways this can lie are narrow and both
+    # are checked here. If the predicted chain or the context
+    # spelling drifted from the program's walk, the pass would miss
+    # the warmed summaries and compute them itself, which the
+    # summary counts below would show; and whatever the warmer
+    # wrote, the .sa has to be the unwarmed build's byte for byte.
+    # The project is a chain of units with data and several init
+    # chunks apiece, because a graph with no depth never leaves a
+    # slot idle and a unit with one chunk has no carry context to
+    # get wrong.
+    warm_proj = os.path.join(WORK, "warmproj")
+    os.makedirs(warm_proj)
+    for i in range(14):
+        prev = "U%02d.total + " % (i - 1) if i else ""
+        write(os.path.join(warm_proj, "u%02d.ml" % i),
+              "".join('let v%d = [%s]\n' % (j, "; ".join(
+                  '"u%d-%d-%d"' % (i, j, k) for k in range(10)))
+                  for j in range(40))
+              + "".join("let h%d x = x + %d + List.length v%d\n"
+                        % (j, j, j % 40) for j in range(30))
+              + "let total = %s%s\n" % (prev, " + ".join(
+                  "h%d 0" % j for j in range(30))))
+    write(os.path.join(warm_proj, "main.ml"),
+          'let () = print_int U13.total; print_string " ";\n'
+          '  print_string (List.nth U03.v7 3); print_newline ()\n')
+    warm_out = os.path.join(WORK, "warmprog")
+
+    def warm_build(extra):
+        shutil.rmtree(os.path.join(warm_proj, "_ocaml_sa_build"),
+                      ignore_errors=True)
+        shutil.rmtree(warm_out + ".units", ignore_errors=True)
+        env = {"OCAML_SA_DCE_STATS": "1", "OCAML_SA_KEEP_SA": "1",
+               "OCAML_SA_TIMING": "1", "OCAML_SA_JOBS": "4"}
+        env.update(extra)
+        return run([os.path.join(HERE, "compile.sh"), "--separate",
+                    "--project", warm_proj, "-o", warm_out], env)
+
+    def summary_counts(stderr):
+        import re
+        m = re.search(r"summaries (\d+) hit / (\d+) computed", stderr)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+    # The warmer is off by default on muse's ruling -- this
+    # machine's quota makes jobs=2 oversubscribed already -- so the
+    # test opts in by number, the way a multicore machine would.
+    r = warm_build({"OCAML_SA_DCE_WARM": "4"})
+    warmed_sa = open(warm_out + ".sa", "rb").read() if r.returncode == 0 else b""
+    hit, computed = summary_counts(r.stderr)
+    check("warmed cold build runs",
+          r.returncode == 0 and run([warm_out]).stdout.endswith(" u3-7-3\n"),
+          repr(run([warm_out]).stdout) + r.stderr[-300:])
+    check("warmer queued the bundle and the units",
+          "dce warmer:" in r.stderr and "fragments queued" in r.stderr,
+          [l for l in r.stderr.splitlines() if "warmer" in l][:1])
+    # The runtime, main and main's own fragment are generated at
+    # link time and are the pass's own; everything a fragment owns should already be on
+    # disk. A predicted chain that drifted would show up here as
+    # the init sections being computed again.
+    check("warmed summaries are the ones the pass reads",
+          hit > 100 and computed <= 10,
+          "%d hit / %d computed" % (hit, computed))
+    r = warm_build({"OCAML_SA_DCE_WARM": "0"})
+    hit0, computed0 = summary_counts(r.stderr)
+    check("unwarmed cold build computes them all",
+          r.returncode == 0 and computed0 > 100,
+          "%d hit / %d computed" % (hit0, computed0))
+    check("warmed .sa == unwarmed .sa",
+          open(warm_out + ".sa", "rb").read() == warmed_sa)
+    r = warm_build({})
+    check("the default stays unwarmed and still agrees",
+          r.returncode == 0 and "dce warmer:" not in r.stderr
+          and open(warm_out + ".sa", "rb").read() == warmed_sa,
+          r.stderr[-300:] if r.returncode else "")
+    r = warm_build({"OCAML_SA_JOBS": "1", "OCAML_SA_DCE_WARM": "4"})
+    check("one job stays serial and still agrees",
+          r.returncode == 0 and "dce warmer:" not in r.stderr
+          and open(warm_out + ".sa", "rb").read() == warmed_sa,
+          r.stderr[-300:] if r.returncode else "")
+
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 

@@ -4,6 +4,43 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.47 — DCE 摘要和 bundle、单元重叠；计时终于有墙钟
+
+这一节第一件事是给段计时补墙钟，补完账就变了。DCE 在所有剖面里
+一直是 1.9s，那是父进程 CPU；摘要段是 fork 的，工人在 ococ
+0.1.42 上合计约十秒 CPU（parse 约 3.7、classify 约 6.4），构建
+在所有单元跑完之后干等它。摘要是前端第二大笔，仅次于类型检查，
+之前没人看得见。bundle 子进程同形：父进程 0.03s，墙钟约 2s。
+
+- 段摘要不需要整个程序。carry 链在链接时一个单元一条，fragment
+  一到就知道它在链里哪，所以驱动在 fragment 到达时就预热摘要
+  缓存，bundle 第一个进去。预热只是提示：每份摘要都落在 pass 自
+  己算的内容键上，上下文从解析后的条目重拼，预测错了只多写一份
+  没人读的摘要，pass 照旧自己算。
+- 预热在哪跑是量了两遍定的。和工人并排跑、只靠 nice，在限流机器
+  上是明确的亏：nice 对总配额没用，user 段拉长一半，四十几个孩子
+  各扫父堆。现在预热只用图填不满的空槽，攒批、nice，剩下的在末
+  尾 parse+classify 一次做完。按 muse 的裁决它默认关——这台机器
+  jobs=2 已经超配额——`OCAML_SA_DCE_WARM` 给正数才开，给真多核机
+  器留的。大家都拿到的是墙钟、工人记账和更便宜的摘要。
+- 摘要本身也便宜了。采样显示 parse 每行切两三次子串；trivia、
+  head 和引用现在都在 span 上定，classifier 的 span 比较先问最
+  后一字节。松堆设置试过又撤了：CPU 分辨不出，峰值 RSS 从约
+  600MiB 涨过 1GB。
+
+ococ 0.1.42（2e7e077）同场交替，前端 jobs=2：新版约 42.9s CPU，
+v0.1.46 是 45.2–46.4s，墙钟在机器漂移里不冒认。预热开时 DCE 段
+从 8.7–11.4s 墙钟塌到约 1.6s 加 0.6s 末尾等待，摘要搬进了 user
+段；图让出的空槽 jobs=2 约 1.8 槽秒、jobs=4 约 8.8、jobs=8 约
+57，所以重叠的价值在更好的机器上，这里不编多核读数。冷编全量
+61.2/61.6s 对基线 62.3s，330 块零 fallback；noop 0.42s，真改一
+个常量只排队那一个 fragment、重编一块。SA 流和 v0.1.46 逐行一
+样，除树路径能解释的 601 处字符串长度，jobs 2/4/8 同流。TUI 首
+帧 0.44s、settle 10.0s CPU、15 键中位 16.1ms、退出码 0。本地不
+外联；sqrequest TLS、decode_dl、真模型 API、models fetch、
+OAuth、upgrade、websearch 只点名。证据在
+komodo-evidence/dce-bundle-2026-12-20/。
+
 ## 0.1.46 — spawn 变换的禁用态：Typedtree 识别器、计划和诚实的零命中
 
 muse 裁这一节转 spawn 禁用态，其后才是 DCE 与 bundle 重叠。fork+exec

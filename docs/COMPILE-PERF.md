@@ -1226,3 +1226,82 @@ program it is: first frame about 0.9s, settle about 10s of CPU,
 15 keys at 17.6ms median, slash menu, Ctrl-P, resize and idle
 unchanged, clean exit 0. Evidence is in
 komodo-evidence/cold-next-2026-12-20/.
+
+## DCE summaries overlap the bundle and the units
+
+This section started by giving the phase timing a wall clock, and
+the wall clock immediately corrected the account the section was
+planned from. DCE stood in every profile as about 1.9s, because
+that is the parent's CPU and the summary phases fork. The workers
+behind them spend about ten seconds of CPU between them on ococ
+0.1.42 -- parse summaries about 3.7s, classify about 6.4s -- and
+the build stands in those two phases for most of it, after every
+unit has finished and nothing is left to overlap them with. That
+makes the summaries the second largest thing in the frontend,
+behind type checking and ahead of generation, and no parent-side
+timer could see them. The bundle child was the same shape in
+miniature: three hundredths of a second of parent CPU, about two
+seconds of wall.
+
+A section's summaries do not need the program. The parse summary
+is the section's own text, and classification adds only the carry
+chain, which the link builds one unit at a time -- a reset, then
+that unit's init chunks in order, with segment functions
+transparent to the edge walk. So the chain a chunk sits in is known
+the moment its fragment is, and the driver now warms the summary
+cache as fragments arrive. The bundle goes in first, before a
+single user unit starts, because its summaries have the whole user
+phase to hide in. Warming is a hint and never an authority: every
+summary lands under the content key the pass itself computes, with
+the context re-spelled from the parsed items rather than from the
+prediction, so a chain the prediction got wrong costs a summary
+nobody reads and the pass computes the right one exactly as before.
+
+Where the warmers may run took two measurements to get right.
+Running them beside the workers, merely niced, was a clear loss on
+a CPU-limited machine: nice does not help against a quota the whole
+build shares, the user phase stretched by half, and forty-odd
+children each sweeping the parent's inherited heap added seconds
+the summaries themselves never cost. Jobs is a budget, so warmers
+live inside it. A warmer starts only in a slot the dependency graph
+could not fill, takes everything queued split across the free
+slots so forks stay few, and runs niced for the moment a unit
+becomes ready while it is still working. What the graph cannot
+hide is warmed at the end, where one child parsing and classifying
+a fragment in a single pass still beats two summary phases forking
+separately. A looser worker heap was tried and dropped: it bought
+no resolvable CPU and took peak RSS from about 600MiB past a
+gigabyte.
+
+The summaries also got cheaper in their own right. Sampling the
+workers -- they have their own SIGPROF switch now -- put the parse
+at the top of its own profile for cutting every line out of the
+text two or three times: once to learn it was not a comment, once
+to learn it was not a head, and again to read its references.
+Trivia, heads and references are settled on spans now, and the
+classifier's span comparisons ask the last byte first, because the
+names they compare share their prefixes and differ at the end.
+
+On this machine, which has about 1.5 CPUs and throttles hard, the
+honest claim is CPU and shape rather than a resolved wall gain.
+The frontend on ococ 0.1.42 at jobs=2 reads about 42.9s of CPU
+against v0.1.46's 45.2-46.4s in alternating rounds, with wall
+inside the machine's drift. DCE itself goes from 8.7-11.4s of wall
+to about 1.6s, plus about 0.6s waiting for what the graph could
+not hide; the rest of the summaries moved into the user phase,
+which is the point and also why the total wall here does not move
+by the same amount. The graph leaves about 1.8 idle slot-seconds
+at jobs=2, 8.8 at jobs=4 and 57 at jobs=8 on this machine's
+stretched clock, so the overlap is worth most exactly where the
+machine is better than this one, and the readings say so rather
+than claiming a multi-core number nobody measured. That is also
+why the warmer ships off by default, on muse's ruling: jobs=2
+already oversubscribes this machine's quota, so the overlap here
+is a wash at best, and OCAML_SA_DCE_WARM takes a positive number
+for a machine with cores to spare. What ships on for everyone is
+the wall clock, the worker accounting and the cheaper summaries. The SA stream
+matches v0.1.46's line for line apart from 601 string lengths the
+tree path explains, jobs=2, 4 and 8 write the same stream, and
+the TUI is the identical program: first frame 0.44s, settle 10.0s
+of CPU, 15 keys at 16.1ms median, clean exit 0. Evidence is in
+komodo-evidence/dce-bundle-2026-12-20/.
