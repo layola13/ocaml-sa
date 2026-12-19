@@ -98,6 +98,10 @@ external u_ids : unit -> int array = "ocaml_sa_u_ids"
 external u_raw_enter : int -> int array = "ocaml_sa_u_raw_enter"
 external u_raw_leave : int -> int = "ocaml_sa_u_raw_leave"
 external u_env_set : string -> string -> int = "ocaml_sa_u_env_set"
+external u_term_restore_install : string -> int
+  = "ocaml_sa_u_term_restore_install"
+external u_term_restore_set_active : int -> int
+  = "ocaml_sa_u_term_restore_set_active"
 external u_spawn : string array -> string -> int -> int array = "ocaml_sa_u_spawn"
 external u_execve : string -> string array -> string array -> int -> int
   = "ocaml_sa_u_execve"
@@ -401,6 +405,7 @@ let have_sigmask () = exits_mask () land 2 <> 0
 let have_itimer () = exits_mask () land 4 <> 0
 let have_ioctl () = exits_mask () land 8 <> 0
 let have_pty_fd () = exits_mask () land 16 <> 0
+let have_term_restore () = exits_mask () land 32 <> 0
 
 (* Pty children and masters, in their own tables because the
    backend's pty handle is a different registry from the spawn
@@ -3649,3 +3654,22 @@ let pty_resize_stub fd cols rows =
         let r = pty_op 1 h cols rows in
         if r.(0) <> 0 then fail 9 "pty_resize" ""
     | None -> fail 9 "pty_resize" ""
+
+(* ococ 0.1.48's terminal-restore stubs. Install hands the backend
+   the caller's restore sequence; it keeps a 255-byte-truncated
+   copy, stdin's pre-TUI termios and the owner pid, and covers the
+   eight fatal signals. Set_active only flips the flag: release
+   clears it before writing the sequence itself, so the handler
+   never double-restores, and a forked child never restores the
+   parent's terminal. Both answer unit whatever happened, like
+   the C; the one refusal is a backend without the exits, raised
+   by name so a missing capability is never faked as installed. *)
+let term_restore_install_stub seq =
+  if have_term_restore () then ignore (u_term_restore_install seq)
+  else no_signal_exit "term_restore_install (sa_term_restore_install)"
+
+let term_restore_set_active_stub active =
+  if have_term_restore () then
+    ignore (u_term_restore_set_active (if active then 1 else 0))
+  else
+    no_signal_exit "term_restore_set_active (sa_term_restore_set_active)"
