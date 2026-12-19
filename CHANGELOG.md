@@ -4,6 +4,93 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.35 — main 挪到自有大栈线程：ococ 0.1.48 的 TUI 对话和 CLI run 在默认栈上真能跑了
+
+靶子是 ococ 0.1.48（ab1e441），用户定的稳定基线。这一版的代码
+变化只有一件（a6b7ae4），但它是深测挖出的第二个严重 bug，也
+是用户 12-18 说「TUI 对话还不能用」的真身。第一个严重 bug，
+多线程 fork 死锁，修法已经在 0.1.34 里出货（814eb99）；这里把
+两个放在一起记，因为深测的结论要合起来才完整。
+
+### 两个严重 bug
+
+- **主线程栈溢出（这一版）**：生成的帧比 stock 大得多（纯递归
+  每帧机栈约 1.1KB，stock 原生 16 字节），继承来的 8MiB 主栈
+  只装得下约 7,700 帧。ococ run 在主线程上组装指令和模型请求，
+  默认栈下三次段错误，请求根本没发出去；serve 的 handler 线程
+  有自有栈，所以一直没事，深测第一次真走到请求组装才暴露。
+  生成的 main 现在第一行调 bootstrap，在收集器和描述符都还不
+  存在时起一根自有栈（512MiB，带保护页的 mmap，只有真碰到的
+  页才驻留）的线程重入 main，原线程屏蔽一切信号停泊在 join
+  里，跑程序的那根恢复继承的掩码——没有 SA_RESTART 时信号落
+  到停泊线程上会让阻塞的 read 继续睡，这个竞态不能留。没走
+  setrlimit：实测 Linux 确实能把主栈长到新上限，但后端没有
+  rlimit 出口，而且抬了上限每个子进程都继承。ulimit -s 对
+  OCaml 代码从此没有意义，两个方向都是，控制换成
+  OCAML_SA_STACK_KB；clone 或 mmap 被拒时 stderr 警告一句、
+  在继承的栈上跑，不让一个本来能跑的程序死在启动。默认栈下
+  纯递归 7,687 帧段错误变成 381,000 帧后影子栈报错 exit 2
+  （stock 522,000），限制现在完全是 32MiB 影子栈。
+- **fork 死锁（0.1.34）**：多线程进程 fork 后，孩子里调度器锁
+  还记在不存在的线程名下，第一次分配就 futex 挂死，shell
+  全灭，整台服务跟着楔死。孩子现在重置调度器、保留存活线程
+  自己的描述符和影子栈。
+
+### ococ 0.1.48 端到端，全部默认栈、本地假 provider
+
+- **TUI 真对话通了**。pty 里打字回车，shell/glob/grep 三轮工具
+  跑完，终答上屏，marker 落盘，provider 收到 5 个请求，之后还
+  能打字，ctrl-c 干净退出。旧二进制同脚本在标题请求之后段
+  错误 exit -11，provider 停在 1 个请求。慢还是慢，请求从第一
+  个到最后一个跨了约 16s，运行时性能的账没变。
+- CLI run 两轮 rc=0，三轮工具真执行；serve 加 prompt 没回归。
+  四条 fork 路（fs/find、异步 shell、会话 shell、插件 RPC）在
+  冷 HOME 两轮全通，没孤儿进程。
+- lion 的 conformance 477/478，唯一红是共用 HOME 的脚本假象：
+  first-run 依赖清单被先跑的原生消费掉了，清空 HOME 各跑一遍
+  stdout/stderr/退出码逐字节相同。API 面近乎逐字节一致
+  （571,048 B 的 openapi.json、model/agent/skill、git vcs、
+  错误体），SSE 序列、sqlite schema 和行数、重启持久化、目录
+  缓存交叉读都对上，diff 只有 pid、时间戳和生成 id。
+- 体积原样记：SA 二进制 72,158,200 字节（约 72MB），原生
+  42.8MB。体积线按用户定的排在正确性后面。
+
+### 门禁
+
+合并树 e7ff8df（0.1.34 的 a5debfa 加 a6b7ae4，快照无冲突，
+main-stack 那份就是合并后编译器该生成的，门禁里逐字节验过）
+全量 test/run_tests.sh 单轮跑完 1607s：218 过、1 红，红是
+signals 段 pty.real 30 秒超时，当时机器上还有运行时性能线在
+跑 ococ（load 峰值 6.69，可用内存低到 160MB）。没拿拼凑的数
+冒充单轮 219/0。那一段随后单独重跑两遍都绿（12 个 PASS，
+FAILURES: none，38-42s 一遍），pty.real 单独连跑 120 次全过，
+最慢 0.17s，所以这红归因超时假红，根因没钉死，记在证据里。
+顶层口径仍是 219 段：threads 整段只算一个 ok，known-fail 删除
+体现在段内，28 过 1 known-fail 变成 29/0/0，
+19_churn_stack 整条转绿。其余摘录：sweep 1344/1344 行、io
+115 过 1 known-fail、unix 33/0、gc root gate 256 个运行时
+函数、compile-perf 44/0、seplink 47/0、fn-size 92,867 个
+函数最大 1549/2000 行。开跑前亲验参考侧：ocaml 4.14.1、
+ocamlc 编出的程序、unix.cma 都 rc=0，后端 pin 是 bear
+6dfa456。
+
+### 没测的和欠账，点名
+
+外部联网一条没做：TLS/decode_dl、真模型 API、models fetch、
+OAuth、upgrade、websearch 都欠，假 provider 是本地的。
+Stack_overflow 还是不可捕获，深递归到顶我们 exit 2 带一句话，
+stock 抛异常能接住继续跑；依赖捕获栈溢出降级的程序还是跑
+不了，真异常是单独一节。formatter、mcp stdio、
+snapshot/worktree、oauth、identity 这几处 fork 点没单独触发。
+Str/Bigarray/Dynlink/Graphics 没做。每个程序现在多一根停泊的
+OS 线程（/proc 里 Threads: 2），启动中位 0.60ms 到 0.69ms。
+
+功劳不是科莫多一个人的：bear 的后端（6dfa456 的 pty 预算、
+sa_thr_create、fork 后的后端重置）让主栈这条路不用等任何人，
+lion 的 ococ 和 conformance 套件是深测的靶子和裁判之一。证据
+komodo-evidence/deep-test-0.1.48/（conformance/、merge-retest/、
+main-stack/、release/）。
+
 ## 0.1.34 — ococ 深测修复收口：多线程 fork 不再挂死、pty 普通环境能开、listener 的 close-on-exec 保住，pin 抬到 6dfa456
 
 - ococ 0.1.42（2e7e077）正确性深测在 v0.1.33 上抓到三个红，
