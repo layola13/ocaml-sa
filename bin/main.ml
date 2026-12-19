@@ -5788,6 +5788,9 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_thr_exit", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "thr_exit") rs) });
+    ("ocaml_sa_thr_after_fork_child", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (runtime_value f loc "thr_after_fork_child") rs) });
     ("ocaml_sa_thr_delay", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (runtime_value f loc "thr_delay") rs) });
@@ -10064,23 +10067,78 @@ L_ENTRY:
     call @sys_exit(code)
     return
 
-// The fork child's fresh start, ready for the fork section: one
-// thread survives a fork, so every other descriptor is done, the
-// queue is empty, and the OS lock and condition go back to zeroed
-// blocks, which is their initialized state. OCaml-level locks held
-// by vanished threads stay locked, exactly as pthread leaves
-// them, and the fork section owns saying so.
-@ocaml_thr_after_fork_child() -> i64:
+// The fork child's fresh start. This was written with the threads
+// section and then left uncalled, and the ococ 0.1.48 deep test
+// found what that costs: a handler thread forked a shell, the
+// child kept the parent's scheduler whole, and its first blocking
+// call -- the open inside exec_format's precheck -- released the
+// runtime lock to the head of a queue of threads that do not exist
+// in the child and then waited on a futex for one of them to hand
+// it back. The collector was never the problem, since it marks
+// other descriptors rather than stopping the world; the lock was.
+// A preemption tick with anybody queued does the same thing, which
+// is why create_process children were only ever lucky.
+//
+// The survivor arrives as an argument, captured before the fork,
+// and that is the part the first version got wrong. The backend's
+// child reset puts FS back on the main TCB with the TLS word
+// cleared whoever forked, so asking ocaml_thr_current afterwards
+// answers "main". A worker's child would then run as main's
+// descriptor while GC state still names the worker's shadow stack,
+// and the first save would write the worker's top into main's
+// descriptor beside main's base. Stock keeps the forking thread's
+// id in the child, probed, and so does this.
+//
+// What each line is for. The queue goes empty and the live count
+// goes to one, which together are the fix: release and tick both
+// take their single-thread paths until the child creates a thread
+// of its own. Every other descriptor is done and its thunk dropped,
+// so the collector stops rooting locals of threads that are gone --
+// their values become ordinary garbage, finalisers included, which
+// is what stock does with them too -- and spawn can reuse the
+// descriptor and its shadow stack whole, as it already does for a
+// thread that finished. Ids are not touched, so a thread born in
+// the child cannot collide with a vanished one. The survivor's
+// descriptor takes the current shadow top, because GC state holds
+// the live one and the descriptor only had last switch's. The OS
+// mutex and condition go back to zeroed blocks, their initialized
+// state: the fork held the mutex across the call, below, so the
+// child inherits it locked by a tid that no longer exists, and
+// condition waiters in the parent are not waiters here. The tick
+// budget goes astronomical the way tick itself leaves it for a
+// lone thread.
+//
+// The backend's own reset already ran inside sa_unix_fork -- heap
+// lock, thread globals, rand, errno, the pending signal mask, FS
+// on the main TCB with the child's tid -- so sa_thr_after_fork_child
+// is not called again here; it is the same reset minus the signal
+// mask. Two consequences are worth keeping in mind. FS on the main
+// TCB is what makes sa_thr_exit exit_group for the survivor, so a
+// worker's child that simply returns ends the process instead of
+// leaving it threadless. And signal dispositions and our handler
+// table stay inherited while pending signals do not, which is
+// exactly POSIX and needs nothing here.
+//
+// What this deliberately does not repair is OCaml-level state:
+// a mutex a vanished thread held stays locked and joining one
+// hangs, both probed against stock, which behaves the same. The
+// runtime unit records which ids vanished, for the two places
+// stock does not hang -- main's Thread.exit drain and the channel
+// locks.
+@ocaml_thr_after_fork_child(me: i64) -> i64:
 L_ENTRY:
-    me = call @ocaml_thr_current()
-    r = call @sa_thr_after_fork_child()
     z = call @sa_thr_tls_set(me)
     st = call @ocaml_gc_state()
     store st+1024, me as i64
     store st+1032, 0 as i64
     store st+1040, 0 as i64
     store st+1064, 1 as i64
+    now = call @sa_time_instant_ns()
+    store st+1072, now as i64
     store me+16, 0 as i64
+    store me+56, 0 as i64
+    top = load st+40 as i64
+    store me+32, top as i64
     d = load st+1048 as i64
 L_C:
     zz = eq d, 0
@@ -10091,12 +10149,19 @@ L_B:
 L_KILL:
     store d+16, 4 as i64
     store d+48, 0 as i64
+    store d+56, 0 as i64
 L_NX:
     d = load d+64 as i64
     jmp L_C
 L_DONE:
     m = add st, 1536
     q = call @memset(&m, 0, 64)
+    b = load st+24 as i64
+    zb = eq b, 0
+    br zb -> L_OUT, L_BUDGET
+L_BUDGET:
+    store b+16568, 1099511627776 as i64
+L_OUT:
     return 0
 
 // Roots of every thread that is not running. The owner's live
@@ -12352,16 +12417,46 @@ L_MK:
 // alarm and signal dispositions in dbd7e1a). Failures come back as
 // the negated errno, which is why these wrappers can be this thin:
 // there is no status code to map in context and no handle table to
-// consult, so unix.ml raises the kernel's own name. Fork's child
-// reset -- heap lock, thread globals, rand, errno -- is the
-// backend's; the handle registries are copied as they stand, and
-// unix.ml's after_fork_child forgets the parent's children above
-// this layer. setpgid, getpgid and getsid ride along in one wrapper
+// consult, so unix.ml raises the kernel's own name. The backend
+// resets its own state in the child -- heap lock, thread globals,
+// rand, errno, pending signals, FS -- and unix.ml's
+// after_fork_child forgets the parent's children above this layer,
+// but the scheduler between them is ours, and forgetting it hung
+// every multithreaded fork child on a futex. So the reset sits
+// here, in the exit itself, where Unix.fork and the fork underneath
+// create_process both pass through it before any OCaml runs in the
+// child; ocaml_thr_after_fork_child carries the reasoning.
+//
+// The caller holds the runtime lock, because this wrapper never
+// releases it, so the heap, the collector's registries and every
+// OCaml queue are at a consistent instant. What can still move is
+// the scheduler's own lock: a thread returning from a system call
+// takes it to enqueue itself, and forking inside that window would
+// copy a queue mid-splice and a mutex locked by somebody else.
+// Taking the OS lock across the fork is the atfork prepare step --
+// threads coming back wait for the length of one fork, the parent
+// hands the lock straight back, and the child zeroes it along with
+// the condition. Nothing else needs preparing, because nobody else
+// can be inside OCaml. The one lock we cannot take is the backend's
+// heap lock, which has no exit; a thread caught mid-allocation in a
+// blocking wrapper could still leave backend heap metadata torn in
+// the child, and that one belongs to bear.
+// setpgid, getpgid and getsid ride along in one wrapper
 // even though 4.14.1's Unix has no surface for them, because the
 // pty engine will want them and the exit costs nothing to carry.
 @ocaml_u_fork() -> i64:
 L_ENTRY:
+    me = call @ocaml_thr_current()
+    st = call @ocaml_gc_state()
+    call @ocaml_thr_os_lock(st)
     r = call @sa_unix_fork()
+    kid = eq r, 0
+    br kid -> L_CHILD, L_PARENT
+L_CHILD:
+    z = call @ocaml_thr_after_fork_child(me)
+    return 0
+L_PARENT:
+    call @ocaml_thr_os_unlock(st)
     return r
 
 @ocaml_u_waitpid(pid: i64, opts: i64) -> i64:
@@ -17060,6 +17155,41 @@ let thr_join r =
     thr_park_raw ()
   end
 
+(* The threads a fork left behind, by id. The SA core has already
+   made the child single-threaded before any OCaml ran there, so
+   this is only about records. Stock was probed for every case
+   here, because the obvious tidy-up -- mark them all done --
+   is not what it does: joining a vanished thread hangs in stock,
+   and a mutex one held stays locked. Both stay that way here,
+   since t_done is left alone and mutexes have no registry to walk
+   even if we wanted one. Two places do not hang in stock, and
+   those are what this list exists for. Main's Thread.exit drain
+   skips the vanished, because stock's thread list is reinitialised
+   in the child. And a channel whose lock a vanished thread held
+   is usable again, which matters more here than in stock: our
+   channel lock covers the blocking read itself, so a thread
+   blocked in input_line, or merely preempted inside a flush, would
+   otherwise park the child's first print -- including the flush
+   at exit -- forever. Ids only ever go up, in the child as in the
+   parent, so nothing born later can be mistaken for vanished, and
+   a second fork just adds its own. *)
+let thr_vanished : int list ref = ref []
+
+let thr_is_vanished id =
+  let rec go = function [] -> false | x :: r -> x = id || go r in
+  go !thr_vanished
+
+let thr_after_fork_child () =
+  let me = thr_current_id () in
+  let rec go acc = function
+    | [] -> acc
+    | r :: rest ->
+        if r.t_id <> me && not r.t_done && not (thr_is_vanished r.t_id)
+        then go (r.t_id :: acc) rest
+        else go acc rest
+  in
+  thr_vanished := go !thr_vanished !thr_registry
+
 (* Main's exit waits for everybody and skips at_exit, probed; a
    worker's just leaves, finally clauses included, because the SA
    core abandons the stack rather than returning through it. *)
@@ -17070,7 +17200,8 @@ let thr_exit () =
       let rec find = function
         | [] -> None
         | r :: rest ->
-            if r.t_id <> 0 && not r.t_done then Some r else find rest
+            if r.t_id <> 0 && not r.t_done && not (thr_is_vanished r.t_id)
+            then Some r else find rest
       in
       match find !thr_registry with
       | None -> ()
@@ -17330,6 +17461,19 @@ type chan = {
 let with_chan c f =
   let m = c.ch_lock in
   let me = thr_current_id () in
+  (* A fork child's first touch of a channel a vanished thread was
+     inside. The buffer fields are at a consistent instant -- the
+     forking thread held the runtime lock, so the owner was either
+     blocked in the system call, with curr and max not yet moved, or
+     preempted between calls -- though a flush that had already
+     written part of the buffer will write that part again, which
+     is the same duplication stock's unflushed fork already
+     promises. The queue can only hold vanished threads at this
+     point, because anybody born in the child takes this same
+     branch before it could queue. *)
+  if m.m_owner >= 0 && m.m_owner <> me && thr_is_vanished m.m_owner then begin
+    m.m_owner <- -1; m.m_depth <- 0; m.m_queue <- []
+  end;
   if m.m_owner = me then m.m_depth <- m.m_depth + 1
   else if m.m_owner < 0 then begin m.m_owner <- me; m.m_depth <- 1 end
   else begin
