@@ -106,6 +106,7 @@
 @extern sa_pty_master_fd(handle: i64, &out_fd: ptr) -> i64
 @extern sa_alarm(ms: i64) -> i64
 @extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32
+@extern sa_thr_join(handle: u64, &out: ptr) -> i32
 @extern sa_thr_detach(handle: u64) -> i32
 @extern sa_thr_exit(result: u64) -> void
 @extern sa_thr_tls_get() -> u64
@@ -1823,8 +1824,11 @@ L_ENTRY:
 // 32MiB of virtual space each; ids still only ever go up. The
 // thunk lands in the descriptor before the OS thread exists, so
 // it is rooted from the first moment a collection could ask. The
-// machine stack is 64MiB, comfortably past stock's hundred
-// thousand non-tail frames in a thread. Failure answers the
+// machine stack is ocaml_stack_bytes, the same 512MiB main gets
+// below and for the same reason: a generated frame runs about
+// 1.1KB against stock's 16 bytes, so 64MiB only ever bought some
+// sixty thousand non-tail frames, well short of stock's hundred
+// thousand and short of our own shadow stack too. Failure answers the
 // negative errno and the OCaml side raises Sys_error with it;
 // nothing here falls back to running the thunk synchronously.
 @ocaml_thr_spawn(thunk: i64) -> i64:
@@ -1870,7 +1874,8 @@ L_REUSE:
     store st+1064, n as i64
     out = stack_alloc 8
     store out+0, 0 as i64
-    c = call @ocaml_thr_create_os(&d, &out, 67108864)
+    stk = call @ocaml_stack_bytes()
+    c = call @ocaml_thr_create_os(&d, &out, stk)
     bad = ne c, 0
     br bad -> L_FAIL, L_OK
 L_FAIL:
@@ -1963,6 +1968,217 @@ L_ENTRY:
 @ocaml_thr_exit_process(code: i64) -> void:
 L_ENTRY:
     call @sys_exit(code)
+    return
+
+// ---------- main's own stack ----------
+//
+// Main does not run on the stack the kernel gave it. That stack is
+// whatever ulimit -s said, 8MiB by default, and generated frames
+// are nothing like stock's: a plain non-tail recursion measured
+// about 1.1KB a frame here against stock native's 16 bytes, so
+// 8MiB buys some 7,700 frames where stock gets 522,000 and then a
+// catchable Stack_overflow. Ordinary programs walk into that. The
+// ococ 0.1.48 deep test found `ococ run` segfaulting while it
+// assembled the model request on the main thread, three times out
+// of three, while the same work on a serve handler thread passed,
+// because threads already had a stack of their own.
+//
+// So the first line of generated main calls ocaml_main_bootstrap,
+// which moves the whole program onto a thread with a real stack
+// and re-enters main there. Re-entering main, rather than renaming
+// the generated body and calling it from here, keeps main the
+// shape the elimination and the splitter already know: the runtime
+// chunk holds the hand-written functions, the segments and main
+// together, and the bounce scan still finds the buffer where it
+// always was. A sentinel in bear's TLS word says which entry this
+// is, and the bootstrap clears it before any OCaml runs, so
+// ocaml_thr_ensure still builds the main descriptor exactly as it
+// did and the collector's shadow stack is the same 32MiB either
+// way. Nothing above this line has run yet -- no heap, no buffer,
+// no descriptor -- which is what makes the move cheap to reason
+// about.
+//
+// Raising RLIMIT_STACK instead was measured before it was dropped.
+// On this Linux the main stack really does grow to a raised soft
+// limit, 64MiB and 1GiB both, even with the collector's 2GiB
+// reservation already mapped, because the mmap area lands hundreds
+// of gigabytes below the stack. But the backend has no rlimit exit
+// at all, so that route waits on bear for a fix this one needs
+// nobody for, and it would also hand every child process the
+// raised limit, where a shell or a compiler we spawn has no
+// business inheriting a 512MiB stack. A thread's stack is ours
+// alone. The price is one extra OS thread that spends its life
+// parked in the join, visible in ps, and the backend's heap
+// multithreaded flag going on at startup instead of at the first
+// Thread.create.
+//
+// The size is 512MiB, and the number comes from the shadow stack
+// rather than from ococ, which needed somewhere between 8 and
+// 32MiB. Roots are checked on every push, so a recursion that
+// exhausts the 32MiB of shadow dies with a sentence saying so,
+// while one that exhausts the machine stack first dies as a bare
+// SIGSEGV on a guard page. Measured across plain, allocating,
+// wide, mutual, try-wrapped, indirect and JSON-shaped recursion,
+// the machine frame runs at most about twelve times the shadow
+// frame, so 512MiB puts the checked limit first for every shape we
+// tried and leaves a quarter again in hand. That does not pay the
+// Stack_overflow debt -- stock raises a catchable exception and
+// we still exit 2 with a message, and at 381,000 plain frames
+// against stock's 522,000 we also stop sooner -- but it turns a
+// segfault into an explanation, and a real exception wants a flag
+// check after every shadow push plus headroom for the handler,
+// which is its own section. The stack is one mmap with a guard
+// page and only the pages recursion actually touches become
+// resident, so 128 parked threads cost address space and nothing
+// else; 512 such mappings at once measured fine on an 8GB machine
+// with heuristic overcommit.
+//
+// Signals are the part that needs care. The backend's handler only
+// sets a pending bit, which any thread could do, but there is no
+// SA_RESTART, so a blocking read comes back EINTR only when the
+// signal lands on the thread that is blocked in it. A parked main
+// thread left unmasked would sometimes take the SIGALRM or SIGINT
+// itself and leave the read asleep, and a program that never
+// created a thread would have gained that race from us. So the
+// bootstrap blocks everything before the clone and stays blocked,
+// and the entry restores the inherited mask on the thread that
+// runs the program, which leaves process-directed signals exactly
+// the audience they had before. Without the sigmask capability
+// there is no exit to do this with and the program keeps the race,
+// which is one more reason that capability is on by default.
+//
+// Fork and exit need nothing. Every way out of generated main goes
+// through sys_exit, which is exit_group, so the program ends from
+// its own thread and the join below normally never returns; it
+// exits with main's code if it ever does. A fork child keeps only
+// the forking thread, which is now always one with a real stack,
+// and the backend's reset puts FS back on the main TCB with the
+// TLS word cleared whoever forked, so the survivor story above is
+// unchanged. Thread.exit from main still drains the registry and
+// calls raw_exit, because main is still descriptor 0.
+//
+// ulimit -s therefore stops meaning anything for OCaml code, in
+// both directions: a small limit no longer constrains recursion
+// and a huge one no longer extends it. Threads already behaved
+// that way, and honouring the limit would mean honouring 8MiB for
+// almost everybody, which is the bug. OCAML_SA_STACK_KB is the
+// control instead, for main and workers together, read through
+// the collector's environment reader so a typo dies loudly with
+// the variable's name. Setting it small really does set it small,
+// guard page and all.
+
+@const OCAML_STACK_KB = utf8:"OCAML_SA_STACK_KB"
+@const OCAML_STACK_RANGE = utf8:"OCAML_SA_STACK_KB out of range (256 to 1048576 KiB), got "
+@const OCAML_STACK_WARN = utf8:"ocaml-sa: could not create the main stack thread, errno "
+@const OCAML_STACK_WARN2 = utf8:"; running on the inherited stack"
+@const VT_OCAML_MAIN_ENTRY = vtable { call = @ocaml_main_entry }
+
+@ocaml_stack_bytes() -> i64:
+L_ENTRY:
+    kb = call @ocaml_gc_env(&OCAML_STACK_KB, 17)
+    missing = slt kb, 0
+    br missing -> L_DFL, L_CHK
+L_DFL:
+    return 536870912
+L_CHK:
+    lo = slt kb, 256
+    br lo -> L_BAD, L_1
+L_1:
+    hi = sgt kb, 1048576
+    br hi -> L_BAD, L_OK
+L_BAD:
+    r = call @ocaml_gc_fatal_num(&OCAML_STACK_RANGE, 57, kb)
+    return 0
+L_OK:
+    b = mul kb, 1024
+    return b
+
+// The program thread's first steps: say which entry this is, take
+// back the signal mask the process was started with, and run main
+// for real. blk is the parked thread's stack slot, which stays
+// alive for exactly as long as the join does.
+@ocaml_main_entry(&blk: ptr) -> u64:
+L_ENTRY:
+    z = call @sa_thr_tls_set(1)
+    how = 2
+    mask = load blk+0 as i64
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    r = call @sa_sigprocmask(how, mask, &out)
+    !out
+    c = call @main()
+    return c
+
+@ffi_wrapper ocaml_main_create_os(&blk: ptr, &slot: ptr, stack: u64) -> i32:
+L_E:
+    vt = &VT_OCAML_MAIN_ENTRY
+    fn = load vt+0 as ptr
+    safe = assume_safe fn
+    c = call @sa_thr_create(*safe, blk, stack, &slot)
+    !safe
+    !fn
+    !vt
+    !blk
+    !slot
+    !stack
+    return c
+
+// Failure to clone is not fatal, and it is not quiet either. A
+// process limit or an address-space limit can refuse the mmap or
+// the clone, and a program that would have run on the inherited
+// stack should not start dying at startup over headroom it may
+// never need; but running with 8MiB after asking for 512 is
+// exactly the kind of thing somebody debugging a segfault deserves
+// to be told. The mask goes back before the warning, since this
+// thread is about to be the program after all.
+@ocaml_main_bootstrap() -> void:
+L_ENTRY:
+    t = call @sa_thr_tls_get()
+    mine = eq t, 1
+    br mine -> L_GO, L_1
+L_GO:
+    z = call @sa_thr_tls_set(0)
+    return
+L_1:
+    other = ne t, 0
+    br other -> L_RET, L_SPAWN
+L_RET:
+    return
+L_SPAWN:
+    blk = stack_alloc 16
+    store blk+0, 0 as i64
+    store blk+8, 0 as i64
+    how = 0
+    mask = sub 0, 1
+    out = add blk, 0
+    r = call @sa_sigprocmask(how, mask, &out)
+    stk = call @ocaml_stack_bytes()
+    slot = add blk, 8
+    c = call @ocaml_main_create_os(&blk, &slot, stk)
+    bad = ne c, 0
+    br bad -> L_FAIL, L_WAIT
+L_WAIT:
+    h = load blk+8 as i64
+    res = stack_alloc 8
+    store res+0, 0 as i64
+    j = call @sa_thr_join(h, &res)
+    code = load res+0 as i64
+    call @sys_exit(code)
+    return
+L_FAIL:
+    how2 = 2
+    saved = load blk+0 as i64
+    out2 = stack_alloc 8
+    store out2+0, 0 as i64
+    how = add how2, 0
+    mask = add saved, 0
+    out = add out2, 0
+    r = call @sa_sigprocmask(how, mask, &out)
+    e = sub 0, c
+    a = call @sa_io_write_all(3, &OCAML_STACK_WARN, 56)
+    call @ocaml_eprint_i64(e)
+    b = call @sa_io_write_all(3, &OCAML_STACK_WARN2, 32)
+    g = call @sa_io_write_all(3, &OCAML_NL, 1)
     return
 
 // The fork child's fresh start. This was written with the threads
@@ -79108,6 +79324,7 @@ L_RET_32:
 @main() -> i32:
 L_ENTRY:
     v_argbuf = stack_alloc 8
+    call @ocaml_main_bootstrap()
     v_bounce_1 = call @ocaml_make_bounce()
     v_shadow = call @ocaml_gc_shadow_push(56)
     t1 = call @ocaml_str_of_const(&OCAML_STR_main_0, 13)
