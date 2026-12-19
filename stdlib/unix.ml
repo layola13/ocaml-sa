@@ -1173,14 +1173,22 @@ let find_prog fn prog env search =
    up the limit below. An unchanged environment skips all of it and
    spawns directly.
 
-   That staging area is about 7.9KB and unchecked: 9000 bytes of
-   arguments silently answer 127 and 20000 segfault the parent,
-   measured in the IO section. Every spawn route here counts bytes
-   and refuses loudly past a safe budget, naming the numbers,
-   because ococ's shell tool passes a full environment plus a
-   command and will meet this wall for real. It is near the top of
-   the bear note. *)
-let spawn_budget = 7000
+   That staging area used to be about 7.9KB and unchecked: 9000
+   bytes of arguments silently answered 127 and 20000 segfaulted
+   the parent, measured in the IO section, and an ordinary server
+   environment (8720 bytes with the command) met the wall for real
+   in ococ's pty route. Bear's 6dfa456 stages the pty argv in an
+   mmap sized to the vector, capped at 4096 entries, 1MiB for one
+   string and 4MiB in total, answering ERR_NOMEM past that. The
+   budget below mirrors those caps with a margin under the total,
+   so the refusal still happens here, loudly and with the numbers,
+   before the backend has to answer for it. Create_process and the
+   exec family no longer pass through here at all: they fork and
+   take the vector execve, so this budget now guards only the pty
+   wrapper. *)
+let spawn_budget = 4_000_000
+let spawn_max_entries = 4096
+let spawn_max_entry = 1_000_000
 
 (* The child's stdio, arranged by the child. This used to happen in
    the parent around the spawn -- with_stdio swapped 0, 1 and 2,
@@ -1360,15 +1368,22 @@ and wrap_argv fn real args env env_changed closings =
     Array.fold_left (fun n s -> n + String.length s + 1) 0 argv
     + String.length arg0 + 1
   in
-  if bytes > spawn_budget then
+  let longest =
+    Array.fold_left (fun n s -> max n (String.length s)) 0 argv
+  in
+  if bytes > spawn_budget || Array.length argv > spawn_max_entries
+     || longest > spawn_max_entry then
     raise
       (Failure
          ("Unix." ^ fn ^ ": arguments and environment come to "
-          ^ string_of_int bytes
-          ^ " bytes, past the backend's unchecked spawn staging area \
-             (about 7.9KB; 9000 bytes silently answer 127 and 20000 \
-             segfault the parent). Refusing rather than crashing; \
-             the exit is on the bear note in docs/UNIX-BEAR.md"));
+          ^ string_of_int bytes ^ " bytes in "
+          ^ string_of_int (Array.length argv)
+          ^ " entries, longest "
+          ^ string_of_int longest
+          ^ " bytes, past the backend's pty spawn staging caps \
+             (4096 entries, 1MiB one string, 4MiB total; bear \
+             6dfa456). Refusing rather than handing the backend a \
+             vector it answers ERR_NOMEM for"));
   (argv, arg0)
 
 let create_process prog args i o e =
