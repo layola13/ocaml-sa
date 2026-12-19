@@ -186,3 +186,35 @@ stamp 的尾巴，`OCAML_SA_LEGACY_STRIP=1` 切回旧路径会重编，不会串
 进 `.data.rel.ro`，静态二进制里落 RW 段（剥离路径是 `.rodata`），语义上
 没人写它，但这事该 bear 知道。证据在
 `komodo-evidence/object-mode/object-mode-2026-12-19/`。
+
+## 直出 .o 接上了（2026-12-19，object-mode 分支，未合并）
+
+bear 的编码器（7fc4ec6）差分干净之后，拆分器接了 `--emit-obj`：
+`OCAML_SA_DIRECT_O=1` 时每个块的 `.o` 由后端直接写，编码器不认识的
+形状整单元回落 `as`（后端内部完成，不入 bear 的缓存），前奏永久走
+`as`。模式字符串是 `object+direct-o`，进 stamp 输入、构建 stamp
+尾巴和前端热缓存的尾巴拼法，切换模式重编不串对象；bear 的缓存键
+带 flags，切回直出时他的缓存直接命中。回落行计数进 manifest 的
+`backend_batch.fallbacks` 和 stats 行，不只是滚过终端。
+
+它保持 opt-in 的原因只有一个：出货 pin f8a20a0 早于编码器，会把
+`--emit-obj` 当文件。pin 队列抬过 7fc4ec6 之后，把 compile.sh 的
+默认打开即可，代码不用再动；在此之前用 `OCAML_SCI` 指新后端加
+`OCAML_SA_DIRECT_O=1`。
+
+守卫从文本换成了对象：`check_object_elf` 读 ELF，查 x86-64
+relocatable 形状、allocatable 节白名单、定义的 `_start`/堆符号
+（`sa_heap`、`SA_HEAP_BYTES` 的 ABS 符号、`sa_modstate_tab`）、
+定义了不属于本块的 extern（桩在对象层的样子）、以及划分交给它的
+函数是否都定义了。缺内建仍由前奏的 `check_prelude_asm` 按名字报，
+未定义符号仍由链接器点名。回落单元的 `.o` 是 `as` 出的，同一套
+守卫照读不误。
+
+回落今天真有一处：拉进 Unix 的程序，手写运行时块里有
+`movsx rax, dword ptr [rax + 24]`（Unix stat），编码器拒
+movsx 的 32 位源，这个块整单元回落 `as`，其余块全直出。
+seplink 的工程用例就走这条路，并验了回落块不入 bear 的缓存
+（切回直出时它再 miss 一次，编码块全 hit）。这是 bear 的一刀
+（movsx m32）或接受现状，每程序一个块回落的代价是那个块的
+`as` 时间。证据在
+`komodo-evidence/object-mode/direct-o-integrate-2026-12-19/`。

@@ -201,13 +201,27 @@ def main():
         if man.get("runtime_prelude"):
             objects.append("runtime-prelude")
         for name in objects:
+            if man.get("asm_mode") == "object+direct-o" \
+                    and name != "runtime-prelude":
+                # No .s text in direct mode; the defined symbols
+                # of the object itself are the evidence.
+                nm = subprocess.run(
+                    ["nm", "--defined-only",
+                     os.path.join(out + ".units", name + ".o")],
+                    capture_output=True, text=True).stdout
+                defined = {l.split()[-1] for l in nm.splitlines()
+                           if len(l.split()) >= 3}
+                if defined & {"sa_heap", "sa_modstate_tab", "_start"}:
+                    holders.append(name)
+                continue
             s = open(os.path.join(out + ".units", name + ".s")).read()
             if "\nsa_heap:" in s or "\nsa_modstate_tab:" in s or "\n_start:" in s:
                 holders.append(name)
         # Object mode puts the prelude in its own --runtime object;
         # the legacy strip kept it inside the runtime chunk. Either
         # way exactly one object holds the heap and _start.
-        want = (["runtime-prelude"] if man.get("asm_mode") == "object"
+        want = (["runtime-prelude"]
+                if man.get("asm_mode", "").startswith("object")
                 else ["runtime"])
         check("one_heap_one_start", holders == want, "(%s)" % holders)
         # A second build with nothing moved reuses every object.
@@ -392,6 +406,104 @@ sa_heap_cursor: .quad 0
         check("guard_prelude_missing", False, "(accepted)")
     except SystemExit:
         check("guard_prelude_missing", True)
+
+    # The direct-.o guard reads the ELF for the same shapes. The
+    # objects here are assembled by as, which is also what a
+    # whole-unit fallback hands the guard, so both producers are
+    # covered by the same cases.
+    def elf_of(asm):
+        src = os.path.join(WORK, "guard.s")
+        obj = os.path.join(WORK, "guard.o")
+        open(src, "w").write(asm)
+        subprocess.run(["as", "-o", obj, src], check=True,
+                       capture_output=True)
+        return open(obj, "rb").read()
+
+    good = elf_of("    .intel_syntax noprefix\n    .text\n"
+                  "    .globl sa_f_x\nsa_f_x:\n    ret\n"
+                  "    .globl x\n    .set x, sa_f_x\n"
+                  "    .section .rodata\nmsg: .ascii \"_start: stub\"\n")
+    su.check_object_elf("X", good, ["x"], ["ocaml_alloc"])
+    check("guard_elf_good", True)
+    for label, asm, funcs, externs in (
+            ("start", "    .text\n    .globl _start\n_start:\n    ret\n"
+                      "    .globl sa_f_x\nsa_f_x:\n    ret\n",
+             ["x"], []),
+            ("heap", "    .text\n    .globl sa_f_x\nsa_f_x:\n    ret\n"
+                     "    .section .bss\n    .globl sa_heap\n"
+                     "sa_heap: .zero 16\n",
+             ["x"], []),
+            ("heap_equ", "    .equ SA_HEAP_BYTES, 268435456\n"
+                         "    .text\n    .globl sa_f_x\nsa_f_x:\n    ret\n",
+             ["x"], []),
+            ("stub", "    .intel_syntax noprefix\n    .text\n"
+                     "    .globl ocaml_init_X_1\n"
+                     "ocaml_init_X_1:\n    mov edi, 99\n    ret\n"
+                     "    .globl sa_f_x\nsa_f_x:\n    ret\n",
+             ["x"], ["ocaml_init_X_1"]),
+            ("missing_func", "    .text\n    .globl sa_f_y\n"
+                             "sa_f_y:\n    ret\n",
+             ["x"], []),
+            ("unknown_section",
+             "    .text\n    .globl sa_f_x\nsa_f_x:\n    ret\n"
+             "    .section .init_array,\"aw\",@progbits\n"
+             "    .quad sa_f_x\n",
+             ["x"], [])):
+        try:
+            su.check_object_elf("X", elf_of(asm), funcs, externs)
+            check("guard_elf_" + label, False, "(accepted)")
+        except SystemExit:
+            check("guard_elf_" + label, True)
+    try:
+        su.check_object_elf("X", b"not an object", ["x"], [])
+        check("guard_elf_not_elf", False, "(accepted)")
+    except SystemExit:
+        check("guard_elf_not_elf", True)
+
+    # Direct .o end to end, when the runner points OCAML_SCI at a
+    # backend with the encoder (bear 7fc4ec6+) and sets
+    # OCAML_SA_TEST_DIRECT_O. The shipped pin predates --emit-obj,
+    # so this stays opt-in here exactly as the mode does.
+    if os.environ.get("OCAML_SA_TEST_DIRECT_O"):
+        out = os.path.join(WORK, "prog_direct")
+        if build(proj, out, {"OCAML_SA_DIRECT_O": "1"}):
+            compare("direct_o_project", out, ref)
+            man = json.load(open(out + ".units/manifest.json"))
+            # One real fallback today: the hand-written runtime
+            # chunk carries a movsx r64, m32 shape the encoder
+            # rejects (bear's to fix or accept), so it goes
+            # whole-unit to as. Every other chunk encodes.
+            fb = man["backend_batch"].get("fallbacks", [])
+            check("direct_o_mode",
+                  man.get("asm_mode") == "object+direct-o"
+                  and len(fb) == 1 and "runtime.o" in fb[0],
+                  "(%s, fallbacks %s)" % (man.get("asm_mode"), fb))
+            stray = [f for f in os.listdir(out + ".units")
+                     if f.endswith(".s") and f != "runtime-prelude.s"]
+            check("direct_o_no_chunk_text", stray == [],
+                  "(%s)" % stray)
+            # Switching back to object mode rebuilds every chunk
+            # (the mode is in the stamp), and switching to direct
+            # again is served by bear's cache under its own key.
+            if build(proj, out):
+                man = json.load(open(out + ".units/manifest.json"))
+                check("direct_o_switch_back_rebuilds",
+                      man.get("asm_mode") == "object"
+                      and not any(c["cached"] for c in man["chunks"]))
+                compare("direct_o_switch_back_runs", out, ref)
+            if build(proj, out, {"OCAML_SA_DIRECT_O": "1"}):
+                man = json.load(open(out + ".units/manifest.json"))
+                # The fallback unit is not in bear's cache, so
+                # it misses again; every encoded chunk hits.
+                bb = man["backend_batch"]
+                check("direct_o_switch_again_backend_cache",
+                      bb["hits"] == bb["files"] - 1
+                      and bb["misses"] == 1
+                      and len(bb.get("fallbacks", [])) == 1,
+                      "(%s)" % bb)
+                compare("direct_o_switch_again_runs", out, ref)
+        else:
+            check("direct_o_project", False, "(build)")
 
     print("\n%d passed, %d failed%s" % (passed, len(failed),
           (" (" + " ".join(failed) + ")") if failed else ""))

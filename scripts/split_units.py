@@ -68,9 +68,13 @@ sa_heap_alloc and _start exactly once. The chunk .sa files did
 not change shape for this -- the runtime chunk still declares
 every extern, which an object unit simply leaves undefined --
 so the partition, the identities (past the mode in the stamp
-inputs) and bear's batch cache all carry over, and direct .o
-emission will land behind the same invocation with no text for
-this script to touch.
+inputs) and bear's batch cache all carry over. Direct .o
+emission (bear 7fc4ec6) landed behind that same invocation
+behind OCAML_SA_DIRECT_O=1: the backend writes each chunk's ELF
+object itself, falling back whole-unit to as for a shape its
+encoder does not know, and this script's guard reads the object
+instead of the text. It stays opt-in until the backend pin
+passes the encoder; the prelude goes through as in every mode.
 
 OCAML_SA_LEGACY_STRIP=1 keeps the path this replaced, for
 bisection against a backend or a mode regression. There, every .s carries the heap
@@ -209,11 +213,24 @@ def die(msg):
 def asm_mode():
     # "object" drives bear's --object/--runtime; "legacy-strip"
     # is the text surgery it replaced, kept behind an environment
-    # switch for bisection. The mode rides in the stamp inputs and
-    # the build stamp's tail, so switching rebuilds instead of
-    # serving the other path's objects. scripts/frontend_cache.py
-    # spells the tail the same way; keep them in step.
-    return ("legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
+    # switch for bisection. "object+direct-o" adds --emit-obj
+    # (bear 7fc4ec6 and later): the backend writes each chunk's
+    # ELF object itself and falls back to as, whole unit, for a
+    # shape its encoder does not know. It is opt-in until the
+    # backend pin passes the encoder, because the f8a20a0 pin
+    # predates it and would read the flag as a file; the runtime
+    # prelude stays on as in every mode. The mode rides in the
+    # stamp inputs and the build stamp's tail, so switching
+    # rebuilds instead of serving the other path's objects.
+    # scripts/frontend_cache.py spells the tail the same way;
+    # keep them in step.
+    if os.environ.get("OCAML_SA_LEGACY_STRIP"):
+        if os.environ.get("OCAML_SA_DIRECT_O"):
+            die("OCAML_SA_LEGACY_STRIP and OCAML_SA_DIRECT_O are "
+                "both set; direct .o emission lives in object "
+                "mode, so pick one")
+        return "legacy-strip"
+    return ("object+direct-o" if os.environ.get("OCAML_SA_DIRECT_O")
             else "object")
 
 
@@ -1130,6 +1147,103 @@ def check_object_asm(name, data):
             "a real definition." % (name, m.group(1).decode()))
 
 
+# The direct-.o counterpart: no .s text reaches this script, so
+# the same three shapes are read off the ELF instead -- a defined
+# _start, the heap's symbols (sa_heap, and SA_HEAP_BYTES as the
+# absolute symbol the .equ becomes), and a defined extern the
+# chunk does not own, which is what an exit-99 stub is once the
+# comment that named it is gone. Around those, the object has to
+# be the relocatable x86-64 ELF the mode promises, carry only
+# sections an object unit is known to carry, and define every
+# function the partition handed it; anything else is the backend
+# ignoring or regressing in the mode, and linking it is the
+# outcome the guards exist to refuse. Undefined symbols are the
+# linker's to name, as in object mode, and the missing-builtin
+# check stays on the prelude text, which still goes through as.
+OBJECT_SECTIONS = {".text", ".rodata", ".data", ".data.rel.ro",
+                   ".bss", ".note.GNU-stack"}
+OBJECT_HEAP_SYMBOLS = {"_start", "sa_heap", "SA_HEAP_BYTES",
+                       "sa_modstate_tab"}
+
+
+def check_object_elf(name, data, func_names, extern_names):
+    def bad(why):
+        die("%s came back from --emit-obj %s. The backend ignored "
+            "the mode or regressed in it; refusing to link it."
+            % (name, why))
+    if len(data) < 64 or data[:4] != b"\x7fELF" \
+            or data[4] != 2 or data[5] != 1:
+        bad("as something that is not a 64-bit little-endian ELF "
+            "(%d bytes, head %r)" % (len(data), data[:8]))
+    (e_type, e_machine) = struct.unpack_from("<HH", data, 16)
+    if e_type != 1 or e_machine != 62:
+        bad("as ELF type %d machine %d, not an x86-64 relocatable"
+            % (e_type, e_machine))
+    (e_shoff,) = struct.unpack_from("<Q", data, 0x28)
+    (e_shentsize, e_shnum, e_shstrndx) = struct.unpack_from(
+        "<HHH", data, 0x3a)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 \
+            or e_shstrndx >= e_shnum \
+            or e_shoff + e_shentsize * e_shnum > len(data):
+        bad("with a section table this script cannot place "
+            "(shoff %d, %d sections)" % (e_shoff, e_shnum))
+    sections = []
+    for i in range(e_shnum):
+        (sh_name, sh_type, sh_flags, _addr, sh_off, sh_size,
+         sh_link, _info, _align, sh_entsize) = struct.unpack_from(
+            "<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+        sections.append([sh_name, sh_type, sh_flags, sh_off,
+                         sh_size, sh_link, sh_entsize, ""])
+    shstr = sections[e_shstrndx]
+    shstrtab = data[shstr[3]:shstr[3] + shstr[4]]
+
+    def cstr(tab, off):
+        if off >= len(tab):
+            return ""
+        end = tab.find(b"\0", off)
+        return tab[off:len(tab) if end < 0 else end].decode(
+            errors="replace")
+
+    for s in sections:
+        s[7] = cstr(shstrtab, s[0])
+    for s in sections:
+        # Allocatable sections are the ones that reach the
+        # program; symbol, string and relocation tables are the
+        # linker's bookkeeping and spell themselves.
+        if s[2] & 0x2 and s[7] not in OBJECT_SECTIONS:
+            bad("carrying allocatable section %r, which no object "
+                "unit is known to carry" % s[7])
+    symtab = next((s for s in sections if s[1] == 2), None)
+    if symtab is None or symtab[6] < 24 \
+            or symtab[5] >= len(sections):
+        bad("with no usable symbol table, so nothing here can "
+            "tell a stub from a definition")
+    strtab_sec = sections[symtab[5]]
+    strtab = data[strtab_sec[3]:strtab_sec[3] + strtab_sec[4]]
+    defined = set()
+    for (st_name, _info, _other, st_shndx, _value,
+         _size) in struct.iter_unpack(
+            "<IBBHQQ", data[symtab[3]:symtab[3] + symtab[4]]):
+        if st_shndx != 0 and st_name:
+            defined.add(cstr(strtab, st_name))
+    heap = sorted(defined & OBJECT_HEAP_SYMBOLS)
+    if heap:
+        bad("defining %s, which belongs to the runtime prelude; "
+            "linking it would give the unit a private heap or a "
+            "second entry point" % ", ".join(heap))
+    own = set(func_names) | {"sa_f_" + n for n in func_names}
+    stubs = sorted((defined & set(extern_names)) - own)
+    if stubs:
+        bad("defining %s, externs this chunk does not own; that "
+            "is an exit-99 stub shadowing the real definition in "
+            "another object" % ", ".join(stubs[:8]))
+    missing = [n for n in func_names
+               if n not in defined and "sa_f_" + n not in defined]
+    if missing:
+        bad("without defining %s, functions the partition handed "
+            "it" % ", ".join(sorted(missing)[:8]))
+
+
 def finish_asm(chunk, text, extern_names):
     text, stubs = strip_stubs_text(text)
     glue = []
@@ -1216,24 +1330,32 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     all, because those are the backend telling the user something
     true about their program.
 
-    Direct .o emission is U1 in this pin (25bb4f0): a parser, an
-    instruction ADT and shape classification behind SA_OBJ_STATS,
-    observation only, and only in --object mode. Object mode is
-    what this script drives by default now, so the encoder lands
-    behind this same invocation as one more flag; the runtime
-    prelude stays on as either way, because x87, lock, rep and
-    syscall live there and nowhere else.
+    With OCAML_SA_DIRECT_O the same invocation carries
+    --emit-obj (bear 7fc4ec6): each chunk's .o is written by the
+    backend's encoder, and a shape it does not know falls back
+    whole-unit to as inside the backend, uncached there because
+    the assembler's version is not in its cache key. The flag
+    rides in bear's flags string, so his cache cannot serve a
+    .s where a .o belongs or the reverse, and the mode in our
+    stamp inputs keeps our own objects apart the same way.
+    Fallback lines are counted into the manifest rather than
+    only scrolling past: a fallback is correct and slower, and
+    the count is how a new backend shape announces itself. The
+    runtime prelude stays on as either way, because x87, lock,
+    rep and syscall live there and nowhere else.
     """
     if not paths:
         return {"wall_s": 0.0, "work_s": 0.0, "hits": 0, "misses": 0,
-                "files": 0}
+                "files": 0, "fallbacks": []}
     cmd = [backend, "build-asm", "--timing", "--jobs", str(jobs)]
-    if mode == "object":
+    if mode.startswith("object"):
         # The mode is in bear's cache key (the flags string), so a
         # cache shared with legacy builds cannot serve a
         # whole-program .s to an object build or the reverse
         # (measured: switching modes misses, switching back hits).
         cmd.append("--object")
+        if mode == "object+direct-o":
+            cmd.append("--emit-obj")
     if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
         cmd += ["--cache-dir", cache_dir]
     cmd += paths
@@ -1244,6 +1366,7 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     work = 0.0
     seen_batch = False
     rest = []
+    fallbacks = []
     for line in r.stderr.splitlines():
         m = BATCH_LINE.search(line)
         if m:
@@ -1256,6 +1379,8 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
             continue
         if line.startswith(("[timing]", "[profile]")):
             continue
+        if line.startswith("[emit-obj] fallback to as for "):
+            fallbacks.append(line[len("[emit-obj] fallback to as for "):])
         rest.append(line)
     if rest:
         sys.stderr.write("\n".join(rest) + "\n")
@@ -1268,7 +1393,8 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
             "bear's batch mode (9449e68). The pin is f8a20a0; point "
             "OCAML_SCI at a backend at least that new, or at none.")
     return {"wall_s": wall, "work_s": work, "hits": hits,
-            "misses": misses, "files": len(paths)}
+            "misses": misses, "files": len(paths),
+            "fallbacks": fallbacks}
 
 
 def finish_chunk(job):
@@ -1282,7 +1408,21 @@ def finish_chunk(job):
     o_path = sa_path[:-3] + ".o"
     stamp_path = sa_path[:-3] + ".stamp"
     t0 = time.time()
-    if mode == "object":
+    if mode == "object+direct-o":
+        # No text at all: the backend wrote the object, by its
+        # encoder or by falling back to as whole-unit, and the
+        # guard reads the ELF for the shapes the text guard read
+        # the .s for. A stale .s from an object-mode build is
+        # removed rather than left to be mistaken for this
+        # build's output; asm_lines is None, not invented.
+        data = open(o_path, "rb").read()
+        check_object_elf(name, data, func_names, extern_names)
+        finish_s = time.time() - t0
+        stubs, asm_lines = [], None
+        if os.path.exists(s_path):
+            os.remove(s_path)
+        t_as = 0.0
+    elif mode == "object":
         # No surgery: the backend emitted this unit's functions,
         # its consts and its bare-name aliases, and left the rest
         # undefined for the linker. What remains is the forbidden-
@@ -1294,13 +1434,14 @@ def finish_chunk(job):
         check_object_asm(name, data)
         finish_s = time.time() - t0
         stubs, asm_lines = [], data.count(b"\n")
+        t_as = run(["as", "-o", o_path, s_path])
     else:
         text = open(s_path).read()
         finished, stubs = finish_asm(chunk, text, extern_names)
         finish_s = time.time() - t0
         open(s_path, "w").write(finished)
         asm_lines = finished.count("\n")
-    t_as = run(["as", "-o", o_path, s_path])
+        t_as = run(["as", "-o", o_path, s_path])
     open(stamp_path, "w").write(digest + "\n")
     return name, t_as, False, finish_s, stubs, asm_lines
 
@@ -1421,7 +1562,7 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
     # that would not divide by the job count.
     work.sort(key=lambda w: -w[0])
     prelude_info, prelude_o = None, None
-    if mode == "object":
+    if mode.startswith("object"):
         # First, so a builtin the backend cannot define stops the
         # build before hundreds of chunks compile for a program
         # that will not link, and even when no chunk was stale:
@@ -1508,7 +1649,8 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
             "ocaml-sa: separate: %d objects (%d units), %d functions, "
             "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
             "backend batch %.2fs wall / %.2fs of work (%d files, "
-            "%d cache hits, %d misses), finish %.2fs, as %.2fs, "
+            "%d cache hits, %d misses, %d direct-o fallbacks), "
+            "finish %.2fs, as %.2fs, "
             "ld %.2fs (%s), wall %.2fs on %d jobs, %d chunks cached, "
             "items from %s\n"
             % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
@@ -1517,6 +1659,7 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
                backend_batch["wall_s"], backend_batch["work_s"],
                backend_batch["files"], backend_batch["hits"],
                backend_batch["misses"],
+               len(backend_batch.get("fallbacks", [])),
                sum(m["finish_s"] for m in manifest),
                sum(m["as_s"] for m in manifest), t_ld,
                os.path.basename(linker), doc["total_s"], jobs,
@@ -1872,7 +2015,7 @@ def main():
             and open(stamp_path).read().strip() == build_stamp
             and not os.environ.get("OCAML_SA_NO_CACHE")):
         backend_batch = {"wall_s": 0.0, "work_s": 0.0, "hits": 0,
-                         "misses": 0, "files": 0}
+                         "misses": 0, "files": 0, "fallbacks": []}
         t_ld, prelude_info = 0.0, None
         if a.stats:
             sys.stderr.write(

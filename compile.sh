@@ -49,7 +49,12 @@ export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
 # symbol convention and docs/SEPLINK.md carries the readings.
 # OCAML_SA_JOBS sets the parallelism, OCAML_SA_UNIT_LINES and
 # OCAML_SA_UNIT_FUNCS the chunk budget, OCAML_SA_SEPARATE_STATS=1
-# prints the summary.
+# prints the summary. OCAML_SA_DIRECT_O=1 makes the backend write
+# each chunk's .o itself (--emit-obj, whole-unit as fallback);
+# it needs a backend at bear 7fc4ec6 or later, so it stays opt-in
+# until the pin above passes the encoder -- point OCAML_SCI at a
+# newer backend to use it. The runtime prelude goes through as
+# either way.
 SEPARATE="${OCAML_SA_SEPARATE:-}"
 while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
   if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
