@@ -19,7 +19,14 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm 6dfa456, raised from 54dc542
+# The backend pin is bear-ocaml-asm cf62ab5, raised from 6dfa456
+# after pin seg46-53 were each cold-compiled against pristine
+# ococ 0.1.48 (ab1e441) and recovered cold_rc=0 with smoke ok
+# (seg53 cf62ab5 itself: build 32s, wall 143.68s under load,
+# user 101.35 sys 32.13, bin 94704368B); muse ruled the pin
+# landed in relay 69923, with this default and CI in sync --
+# CI had lagged at f4454a7 while this default sat at 6dfa456.
+# Below that, 6dfa456 was raised from 54dc542
 # for the pty retest (bear 67809): sa_pty_spawn and
 # sa_pty_spawn_cwd stage argv in an mmap sized to the vector
 # (4096 entries, 1MiB one string, 4MiB total, ERR_NOMEM past
@@ -47,7 +54,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-6df/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-pin53-cf62ab5/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)

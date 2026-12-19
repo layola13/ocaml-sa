@@ -183,7 +183,7 @@ def main():
     # The splitter, both ways over the same .sa.
     backend = os.environ.get(
         "OCAML_SCI",
-        os.path.join(HERE, "..", "ocaml-sci-f44", "_build", "default",
+        os.path.join(HERE, "..", "ocaml-sci-pin53-cf62ab5", "_build", "default",
                      "bin", "main.exe"))
     # Direct splitter calls bypass compile.sh, which is where the
     # backend switches normally live: constprop off for compile

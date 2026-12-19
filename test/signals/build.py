@@ -17,7 +17,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SCI = os.environ.get(
-    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-f44/_build/default/bin/main.exe"))
+    "OCAML_SCI", os.path.join(ROOT, "../ocaml-sci-pin53-cf62ab5/_build/default/bin/main.exe"))
 EXITS = "signals,sigmask,itimer,ioctl,pty_fd"
 # This script calls the backend directly, so it carries the same
 # defaults compile.sh sets: constprop off for compile time,
