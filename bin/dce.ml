@@ -1025,7 +1025,7 @@ let pure_ops =
    the lazy closure entries, which touch the exception channel only.
    A new name here is a claim that someone read the helper. *)
 let bounce_receivers =
-  [ "ocaml_apply"; "ocaml_lazy_force"; "ocaml_lazy_map_val";
+  [ "ocaml_apply"; "ocaml_run_bounce"; "ocaml_lazy_force"; "ocaml_lazy_map_val";
     "ocaml_array_make"; "ocaml_array_create_float"; "ocaml_array_sub";
     "ocaml_array_append"; "ocaml_array_concat"; "ocaml_uncaught";
     "ocaml_lit_string"; "ocaml_lit_float"; "ocaml_lit_sized" ]
@@ -1755,7 +1755,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
          || ld_e.(k) = bounce_e
          || call_in k bounce_receivers_set
          || (call_a.(k) >= 0
-             && span_starts text call_a.(k) call_b.(k) "ocaml_init_")
+             && (span_starts text call_a.(k) call_b.(k) "ocaml_init_"
+                 (* A direct call to known generated code hands the
+                    buffer to exactly the code ocaml_apply would
+                    have entered indirectly, and the closure and
+                    argument registers are operands of the line, so
+                    the callee's own summary still says what it
+                    reads. The outlined helpers keep the apply shape
+                    the pure-helper rule below reads; the generator
+                    does not direct-call those. *)
+                 || span_starts text call_a.(k) call_b.(k) "ocaml_fn_"))
        in
        if not allowed then
          trip_slot (fun () ->

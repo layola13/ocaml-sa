@@ -905,8 +905,22 @@ type functor_info = {
   fn_result : layout;
 }
 
+(* A value the compiler can name the code of: the SA function its
+   closure points at and that function's parameter-group arity.
+   The fact rides beside the value's location rather than in a
+   table of its own, so shadowing, include and signature
+   constraints cannot let it drift onto a different value that
+   happens to share the name -- wherever a value entry moves, its
+   code fact moves with it, and a later binding of the same name
+   prepends a fresh entry that every lookup meets first. A runtime
+   block's fields carry None: a functor result's functions depend
+   on the application, and a recursive module's fields may not
+   exist yet, so neither is a code name this compiler can swear
+   to. *)
+type known_code = string * int
+
 type module_runtime = {
-  mr_values : (string * locn) list;
+  mr_values : (string * locn * known_code option) list;
   mr_exns : (string * locn) list;
   mr_modules : (string * module_runtime) list;
   mr_functor : functor_info option;
@@ -926,6 +940,26 @@ type module_runtime = {
 let empty_module =
   { mr_values = []; mr_exns = []; mr_modules = []; mr_functor = None;
     mr_self = None; mr_alias = None }
+
+let find_value name m =
+  List.find_map
+    (fun (n, l, c) -> if n = name then Some (l, c) else None)
+    m.mr_values
+
+let value_locn name m = Option.map fst (find_value name m)
+
+(* Local identifiers whose closure code is known, filled where the
+   binding is generated: a named syntactic function registers its
+   own code, an alias of a known name inherits the fact, and the
+   fresh identifiers an include or a non-trivial open mints inherit
+   it from the source table. Identifiers carry unique stamps and
+   the stamp counter never rewinds inside a process, so the table
+   cannot confuse two scopes or two units; a worker only ever sees
+   its own unit's identifiers anyway. *)
+let known_fns : known_code Ident.Tbl.t = Ident.Tbl.create 1024
+
+let note_known id kc = Ident.Tbl.replace known_fns id kc
+let known_of_id id = Ident.Tbl.find_opt known_fns id
 
 (* Word 2072 of the shared buffer holds the GC state pointer, so
    generated code and the trampoline read it in one load instead of
@@ -1028,6 +1062,11 @@ let rec resolve_module = function
 let locn_of get = function
   | Path.Pdot (p, s) ->
       Option.bind (resolve_module p) (fun m -> List.assoc_opt s (get m))
+  | _ -> None
+
+let entry_of_path = function
+  | Path.Pdot (p, s) ->
+      Option.bind (resolve_module p) (fun m -> find_value s m)
   | _ -> None
 
 (* Aliases to standard library modules that are not vendored units.
@@ -1144,7 +1183,7 @@ let rec table_of_layout base idx checked = function
           let here = LField (base, idx @ [ i ], checked) in
           let m =
             match item with
-            | LIValue -> { m with mr_values = (name, here) :: m.mr_values }
+            | LIValue -> { m with mr_values = (name, here, None) :: m.mr_values }
             | LIExn -> { m with mr_exns = (name, here) :: m.mr_exns }
             | LIModule lay ->
                 { m with
@@ -1578,6 +1617,33 @@ let load_locn f env loc = function
           v)
         start idx
 
+(* The code a name's closure points at, when this compiler can
+   swear to it. The dispatch mirrors the identifier case of gen
+   exactly, because the fact is only true of the word that case
+   loads: a local identifier answers from the known table, a
+   vendored Stdlib value and an ordinary qualified name answer
+   from the unit table entry beside their slot, and everything gen
+   builds on the spot -- a Stdlib wrapper closure, a constant, a
+   runtime block's field, a recursive module's checked field --
+   answers None and keeps the ordinary apply. *)
+let known_code_of_path env path =
+  let path = canon_path path in
+  match path with
+  | Path.Pident id ->
+      if lookup env id = None then None else known_of_id id
+  | _ -> (
+      match stdlib_name path with
+      | Some _ -> None
+      | None -> (
+          match stdlib_module path with
+          | Some (m, c) -> (
+              match vendored_unit_name m with
+              | Some unit ->
+                  Option.bind (unit_table unit) (fun t ->
+                      Option.bind (find_value c t) snd)
+              | None -> None)
+          | None -> Option.bind (entry_of_path path) snd))
+
 (* The IO and Sys runtime is an OCaml unit the compiler builds
    first, from source embedded below, so its values are ordinary
    slots and its closures go through the ordinary apply. *)
@@ -1586,7 +1652,7 @@ let runtime_unit_name = "Ocaml_sa_runtime"
 let runtime_value f loc name =
   match
     Option.bind (unit_table runtime_unit_name)
-      (fun t -> List.assoc_opt name t.mr_values)
+      (fun t -> value_locn name t)
   with
   | Some l -> load_locn f [] loc l
   | None -> failwith ("runtime unit has no value " ^ name)
@@ -1600,7 +1666,7 @@ let runtime_value f loc name =
 let unit_value f loc unit name =
   match
     Option.bind (unit_table unit)
-      (fun t -> List.assoc_opt name t.mr_values)
+      (fun t -> value_locn name t)
   with
   | Some l -> load_locn f [] loc l
   | None ->
@@ -2474,6 +2540,16 @@ let register_code ~self ~display params body captures =
   in
   Queue.add cd code_queue;
   ctx.uc_code_names_rev <- cd.cd_name :: ctx.uc_code_names_rev;
+  (* A named function -- a let, a let rec member, an external --
+     is known code from here on. Anonymous code (a lazy thunk, an
+     outlined helper, a label wrapper) registers no name: nothing
+     in the source can call it by one, and the outlined helpers in
+     particular keep the ordinary apply shape, because DCE's
+     pure-helper rule reads exactly that shape to learn that a dead
+     data table is dead. *)
+  Option.iter
+    (fun id -> note_known id (cd.cd_name, List.length params))
+    self;
   cd
 
 (* Make_closinfo(arity, 3) for ARCH_SIXTYFOUR. *)
@@ -3269,7 +3345,7 @@ and gen_here f (env : env) e : string =
                     (match vendored_unit_name m with
                      | Some unit ->
                          Option.bind (unit_table unit)
-                           (fun t -> List.assoc_opt c t.mr_values)
+                           (fun t -> value_locn c t)
                      | None -> None)
                   with
                   | Some l -> load_locn f env loc l
@@ -3281,8 +3357,8 @@ and gen_here f (env : env) e : string =
                         m c m)
               | Some _ -> stdlib_closure f e
               | None -> (
-                  match locn_of (fun m -> m.mr_values) path with
-                  | Some l -> load_locn f env loc l
+                  match entry_of_path path with
+                  | Some (l, _) -> load_locn f env loc l
                   | None -> (
                       match qualified path with
                       | Some (("Unix" | "UnixLabels") :: rest)
@@ -3805,6 +3881,14 @@ and gen_binding f rhs_env acc vb =
       let _ =
         require_value pat.pat_loc "a let binding" pat.pat_env pat.pat_type
       in
+      (* An alias of a known name is the same word, so it inherits
+         the code fact; anything else -- a call's result, a field, a
+         conditional -- proves nothing and inherits nothing. *)
+      (match vb.vb_expr.exp_desc with
+       | Texp_ident (path, _, _) ->
+           Option.iter (note_known id)
+             (known_code_of_path rhs_env path)
+       | _ -> ());
       let v = rename (Ident.name id) in
       emit f "%s = add %s, 0" v r;
       (id, Reg v) :: acc
@@ -4237,6 +4321,89 @@ and apply_regs f clos regs =
   check_exn f;
   r
 
+(* A call whose code the compiler knows, at exactly that code's
+   parameter-group arity. The closure still travels, captures and
+   all, and the arguments still travel in the same stack slot, so
+   the callee cannot tell the difference: what disappears is only
+   ocaml_apply's frame, its supplied-and-arity checks and the
+   indirect call, which the ococ profile put at 17% of catalog
+   decoding even after the fast path shed its root frame. Naming
+   the code also lets the backend inline a small leaf it can see,
+   which an indirect call never allows.
+
+   Exact arity is the whole licence, and it is checked against the
+   group collect_params cut, not the type's arrow count: a
+   non-simple pattern ends a group, so f 2 on (0|1) y is exact here
+   and raises Match_failure in the callee's entry exactly as stock
+   does, while f 2 3 is over-application and keeps the runtime
+   loop, leftover block and all. Under-application, a labelled
+   hole and a value used as a value likewise never reach here, so
+   partial applications still copy the closure in ocaml_apply and a
+   reused one still reruns its defaults per call.
+
+   Two duties move rather than vanish. The shadow top still has to
+   go back around the call, because generated functions have no
+   epilogue, and a callee that tail-bounces still has to meet a
+   trampoline: the flag test below hands that case to
+   ocaml_run_bounce, which is the general loop ocaml_apply would
+   have entered. The bounce flag needs no clearing first, because
+   every path that sets it returns at once and every trampoline
+   clears it before running user code again, and the exception
+   check runs after the bounce settles, in ocaml_apply's own order
+   -- a pending exception and a set bounce flag cannot coexist,
+   since a raise never writes the flag. The preemption tick lives
+   in the callee's entry now, once per function instead of once per
+   call site. *)
+and apply_known f (name, _arity) clos regs =
+  f.max_args <- max f.max_args (List.length regs);
+  List.iteri
+    (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
+    regs;
+  let st = gc_state_reg f in
+  let top = fresh f in
+  f.shadow_on <- false;
+  emit f "%s = load %s+40 as i64" top st;
+  f.shadow_on <- true;
+  let r = fresh f in
+  emit f "%s = call @%s(%s, v_argbuf, %s)" r name clos f.bounce;
+  emit f "store %s+40, %s as i64" st top;
+  let flag = fresh f in
+  f.shadow_on <- false;
+  emit f "%s = load %s+0 as i64" flag f.bounce;
+  f.shadow_on <- true;
+  let lb = fresh_label f "BOUNCE" in
+  let lo = fresh_label f "BOUNCEOK" in
+  emit f "br %s -> %s, %s" flag lb lo;
+  label f lb;
+  emit f "%s = call @ocaml_run_bounce(%s)" r f.bounce;
+  label f lo;
+  check_exn f;
+  r
+
+(* The compiler's own calls into a unit table -- the runtime unit's
+   fmt_fast and parsers, Buffer.add_string under the Printf fast
+   path, the Unix stubs -- know their code the same way a source
+   name does, from the entry beside the slot. The closure load and
+   its failure message stay runtime_value's and unit_value's; only
+   the call shape changes, and only at the exact arity the entry
+   records, so a runtime helper whose group ever splits differently
+   than its callers expect falls back to the ordinary apply rather
+   than entering code with the wrong row. *)
+and apply_table_entry f unit name clos regs =
+  match
+    Option.bind (unit_table unit) (fun t ->
+        Option.bind (find_value name t) snd)
+  with
+  | Some (_, arity) as k when arity = List.length regs ->
+      apply_known f (Option.get k) clos regs
+  | _ -> apply_regs f clos regs
+
+and apply_runtime f loc name regs =
+  apply_table_entry f runtime_unit_name name (runtime_value f loc name) regs
+
+and apply_unit f loc unit name regs =
+  apply_table_entry f unit name (unit_value f loc unit name) regs
+
 (* Move one expression into its own unit closure and call it now.
    Captures are the expression's free identifiers, and the call goes
    through the ordinary apply, so an exception inside travels the
@@ -4499,13 +4666,13 @@ and gen_apply f env loc fn args =
              if regs = [] then empty_array_reg f else alloc_block f 0 regs
            in
            let text =
-             apply_regs f (runtime_value f loc "fmt_fast") [ spec; argv ]
+             apply_runtime f loc "fmt_fast" [ spec; argv ]
            in
            (match (plan.fp_kind, target) with
             | "sprintf", _ -> text
             | "bprintf", Some b ->
                 let _ =
-                  apply_regs f (unit_value f loc "Buffer" "add_string")
+                  apply_unit f loc "Buffer" "add_string"
                     [ b; text ]
                 in
                 unit_reg f
@@ -4517,11 +4684,11 @@ and gen_apply f env loc fn args =
                   | _ -> runtime_value f loc "stdout"
                 in
                 let _ =
-                  apply_regs f (runtime_value f loc "output_string")
+                  apply_runtime f loc "output_string"
                     [ oc; text ]
                 in
                 if plan.fp_flush then
-                  ignore (apply_regs f (runtime_value f loc "flush") [ oc ]);
+                  ignore (apply_runtime f loc "flush" [ oc ]);
                 unit_reg f)
        | None -> (
       match direct_prim fn (List.length args) with
@@ -4541,9 +4708,19 @@ and gen_apply f env loc fn args =
               and the corpus locks it. A partial or labelled Stdlib
               use lands here too, because gen on the name builds its
               wrapper closure and the positions already line up. *)
+           let known =
+             match fn.exp_desc with
+             | Texp_ident (path, _, _) -> (
+                 match known_code_of_path env path with
+                 | Some (_, arity) as k when arity = List.length args -> k
+                 | _ -> None)
+             | _ -> None
+           in
            let regs = gen_right_to_left gen f env args in
            let clos = gen f env fn in
-           apply_regs f clos regs)))
+           (match known with
+            | Some k -> apply_known f k clos regs
+            | None -> apply_regs f clos regs))))
   | Some _ ->
       (* Holes, which is what f ~c:3 leaves when a and b come first.
          Stock does not eta-expand the whole application, and the
@@ -4875,23 +5052,23 @@ and external_prims : (string * prim_entry) list =
        prints for stock. *)
     ("caml_format_int", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "format_int63") rs) });
+         apply_runtime f loc "format_int63" rs) });
     ("caml_int32_format", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "format_int32_rt") rs) });
+         apply_runtime f loc "format_int32_rt" rs) });
     ("caml_int64_format", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "format_int64_rt") rs) });
+         apply_runtime f loc "format_int64_rt" rs) });
     ("caml_nativeint_format", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "format_nativeint_rt") rs) });
+         apply_runtime f loc "format_nativeint_rt" rs) });
     ("caml_format_float", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "format_float_rt") rs) });
+         apply_runtime f loc "format_float_rt" rs) });
     ("caml_hexstring_of_float",
      { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "hexstring_of_float_rt") rs) });
+         apply_runtime f loc "hexstring_of_float_rt" rs) });
     (* The string parsers under the names official sources declare
        them by. The vendored scanf.ml asks for the three sized ones
        itself, since Int32.of_string and friends are not reachable
@@ -4901,19 +5078,19 @@ and external_prims : (string * prim_entry) list =
        already reaches, exact float rounding included. *)
     ("caml_int_of_string", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "int_of_string") rs) });
+         apply_runtime f loc "int_of_string" rs) });
     ("caml_float_of_string", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "float_of_string_rt") rs) });
+         apply_runtime f loc "float_of_string_rt" rs) });
     ("caml_int32_of_string", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "int32_of_string_rt") rs) });
+         apply_runtime f loc "int32_of_string_rt" rs) });
     ("caml_int64_of_string", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "int64_of_string_rt") rs) });
+         apply_runtime f loc "int64_of_string_rt" rs) });
     ("caml_nativeint_of_string", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "nativeint_of_string_rt") rs) });
+         apply_runtime f loc "nativeint_of_string_rt" rs) });
     ("caml_obj_truncate", two (fun f _ _ a n ->
          let _ = call f "ocaml_obj_truncate" [ a; untag f n ] in
          unit_reg f));
@@ -5181,25 +5358,25 @@ and external_prims : (string * prim_entry) list =
        stock messages around them. *)
     ("caml_output_value", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_to_channel") rs) });
+         apply_runtime f loc "marshal_to_channel" rs) });
     ("caml_output_value_to_bytes", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_to_bytes") rs) });
+         apply_runtime f loc "marshal_to_bytes" rs) });
     ("caml_output_value_to_string", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_to_string") rs) });
+         apply_runtime f loc "marshal_to_string" rs) });
     ("caml_output_value_to_buffer", { prim_arity = 5;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_to_buffer") rs) });
+         apply_runtime f loc "marshal_to_buffer" rs) });
     ("caml_input_value", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_from_channel") rs) });
+         apply_runtime f loc "marshal_from_channel" rs) });
     ("caml_input_value_from_bytes", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_from_bytes") rs) });
+         apply_runtime f loc "marshal_from_bytes" rs) });
     ("caml_marshal_data_size", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "marshal_data_size") rs) });
+         apply_runtime f loc "marshal_data_size" rs) });
     (* Obj, now that Obj.Ephemeron has a collector under it. The
        loads are the same dumb doors as above; block, dup, with_tag
        and reachable_words have enough shape to live in the runtime
@@ -5266,16 +5443,16 @@ and external_prims : (string * prim_entry) list =
          | [ a; i; v ] -> arr_set f false a i v | _ -> assert false));
     ("caml_obj_block", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "obj_block_rt") rs) });
+         apply_runtime f loc "obj_block_rt" rs) });
     ("caml_obj_dup", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "obj_dup_rt") rs) });
+         apply_runtime f loc "obj_dup_rt" rs) });
     ("caml_obj_with_tag", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "obj_with_tag_rt") rs) });
+         apply_runtime f loc "obj_with_tag_rt" rs) });
     ("caml_obj_reachable_words", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "obj_reachable_rt") rs) });
+         apply_runtime f loc "obj_reachable_rt" rs) });
     (* The ephemeron block operations. Keys start at field 2 and the
        data is field 1, as in weak.h, so Weak and Obj.Ephemeron are
        the same rows with different offsets. Bounds and messages
@@ -5607,10 +5784,10 @@ and external_prims : (string * prim_entry) list =
        name; the handle layer above stays available either way. *)
     ("ocaml_pty_spawn", { prim_arity = 5;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (unit_value f loc "Unix" "pty_spawn_stub") rs) });
+         apply_unit f loc "Unix" "pty_spawn_stub" rs) });
     ("ocaml_pty_resize", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (unit_value f loc "Unix" "pty_resize_stub") rs) });
+         apply_unit f loc "Unix" "pty_resize_stub" rs) });
     (* ococ 0.1.48's terminal-restore C stubs (lib/term_stubs.c):
        install takes the caller's restore escape sequence, set_active
        flips the flag the signal handler consults. Both live in
@@ -5636,7 +5813,7 @@ and external_prims : (string * prim_entry) list =
        backend table Sys.getenv reads. *)
     ("ocaml_unsetenv", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (unit_value f loc "Unix" "unsetenv_stub") rs) });
+         apply_unit f loc "Unix" "unsetenv_stub" rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
@@ -5672,37 +5849,37 @@ and external_prims : (string * prim_entry) list =
        this unit cannot see the runtime's types. *)
     ("ocaml_sa_chan_in", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "chan_of_fd_in") rs) });
+         apply_runtime f loc "chan_of_fd_in" rs) });
     ("ocaml_sa_chan_out", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "chan_of_fd_out") rs) });
+         apply_runtime f loc "chan_of_fd_out" rs) });
     ("ocaml_sa_fd_of_chan", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "fd_of_chan") rs) });
+         apply_runtime f loc "fd_of_chan" rs) });
     ("ocaml_sa_cloexec_set", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "cloexec_set") rs) });
+         apply_runtime f loc "cloexec_set" rs) });
     ("ocaml_sa_cloexec_closings", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "cloexec_closings") rs) });
+         apply_runtime f loc "cloexec_closings" rs) });
     ("ocaml_sa_cloexec_list", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "cloexec_list") rs) });
+         apply_runtime f loc "cloexec_list" rs) });
     ("ocaml_sa_strerror", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "strerror") rs) });
+         apply_runtime f loc "strerror" rs) });
     ("caml_sys_open", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "open_desc") rs) });
+         apply_runtime f loc "open_desc" rs) });
     ("caml_sys_close", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "close_desc") rs) });
+         apply_runtime f loc "close_desc" rs) });
     ("caml_ml_set_buffered", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "set_buffered") rs) });
+         apply_runtime f loc "set_buffered" rs) });
     ("caml_ml_is_buffered", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "is_buffered") rs) });
+         apply_runtime f loc "is_buffered" rs) });
     (* Printexc's backtrace externals. This compiler records no call
        stack at a raise -- exceptions travel as a flag in the bounce
        buffer and the shadow stack holds GC roots, not function
@@ -5821,100 +5998,100 @@ and external_prims : (string * prim_entry) list =
        themselves never get a second definition. *)
     ("ocaml_sa_thr_mutex_create", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_mutex_create") rs) });
+         apply_runtime f loc "thr_mutex_create" rs) });
     ("ocaml_sa_thr_mutex_lock", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_mutex_lock") rs) });
+         apply_runtime f loc "thr_mutex_lock" rs) });
     ("ocaml_sa_thr_mutex_try_lock", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_mutex_try_lock") rs) });
+         apply_runtime f loc "thr_mutex_try_lock" rs) });
     ("ocaml_sa_thr_mutex_unlock", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_mutex_unlock") rs) });
+         apply_runtime f loc "thr_mutex_unlock" rs) });
     ("ocaml_sa_thr_condition_create", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_condition_create") rs) });
+         apply_runtime f loc "thr_condition_create" rs) });
     ("ocaml_sa_thr_condition_wait", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_condition_wait") rs) });
+         apply_runtime f loc "thr_condition_wait" rs) });
     ("ocaml_sa_thr_condition_signal", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_condition_signal") rs) });
+         apply_runtime f loc "thr_condition_signal" rs) });
     ("ocaml_sa_thr_condition_broadcast", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_condition_broadcast") rs) });
+         apply_runtime f loc "thr_condition_broadcast" rs) });
     ("ocaml_sa_thr_thread_create", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_thread_create") rs) });
+         apply_runtime f loc "thr_thread_create" rs) });
     ("ocaml_sa_thr_self", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_self") rs) });
+         apply_runtime f loc "thr_self" rs) });
     ("ocaml_sa_thr_thread_id", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_thread_id") rs) });
+         apply_runtime f loc "thr_thread_id" rs) });
     ("ocaml_sa_thr_join", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_join") rs) });
+         apply_runtime f loc "thr_join" rs) });
     ("ocaml_sa_thr_exit", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_exit") rs) });
+         apply_runtime f loc "thr_exit" rs) });
     ("ocaml_sa_thr_after_fork_child", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_after_fork_child") rs) });
+         apply_runtime f loc "thr_after_fork_child" rs) });
     ("ocaml_sa_thr_delay", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_delay") rs) });
+         apply_runtime f loc "thr_delay" rs) });
     ("ocaml_sa_thr_yield_fn", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_yield_fn") rs) });
+         apply_runtime f loc "thr_yield_fn" rs) });
     ("ocaml_sa_thr_sem_counting_make", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_counting_make") rs) });
+         apply_runtime f loc "thr_sem_counting_make" rs) });
     ("ocaml_sa_thr_sem_binary_make", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_binary_make") rs) });
+         apply_runtime f loc "thr_sem_binary_make" rs) });
     ("ocaml_sa_thr_sem_release", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_release") rs) });
+         apply_runtime f loc "thr_sem_release" rs) });
     ("ocaml_sa_thr_sem_acquire", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_acquire") rs) });
+         apply_runtime f loc "thr_sem_acquire" rs) });
     ("ocaml_sa_thr_sem_try_acquire", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_try_acquire") rs) });
+         apply_runtime f loc "thr_sem_try_acquire" rs) });
     ("ocaml_sa_thr_sem_get_value", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_sem_get_value") rs) });
+         apply_runtime f loc "thr_sem_get_value" rs) });
     ("ocaml_sa_thr_event_new_channel", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_new_channel") rs) });
+         apply_runtime f loc "thr_event_new_channel" rs) });
     ("ocaml_sa_thr_event_send", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_send") rs) });
+         apply_runtime f loc "thr_event_send" rs) });
     ("ocaml_sa_thr_event_receive", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_receive") rs) });
+         apply_runtime f loc "thr_event_receive" rs) });
     ("ocaml_sa_thr_event_always", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_always") rs) });
+         apply_runtime f loc "thr_event_always" rs) });
     ("ocaml_sa_thr_event_choose", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_choose") rs) });
+         apply_runtime f loc "thr_event_choose" rs) });
     ("ocaml_sa_thr_event_wrap", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_wrap") rs) });
+         apply_runtime f loc "thr_event_wrap" rs) });
     ("ocaml_sa_thr_event_wrap_abort", { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_wrap_abort") rs) });
+         apply_runtime f loc "thr_event_wrap_abort" rs) });
     ("ocaml_sa_thr_event_guard", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_guard") rs) });
+         apply_runtime f loc "thr_event_guard" rs) });
     ("ocaml_sa_thr_event_sync", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_sync") rs) });
+         apply_runtime f loc "thr_event_sync" rs) });
     ("ocaml_sa_thr_event_poll", { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "thr_event_poll") rs) }) ]
+         apply_runtime f loc "thr_event_poll" rs) }) ]
 
 and module_prims : ((string * string) * prim_entry) list =
   (* Fun's rows here predate the vendored unit and stay for shapes
@@ -6150,19 +6327,19 @@ and module_prims : ((string * string) * prim_entry) list =
     (("Digest", "output"),
      { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "output_string") rs) });
+         apply_runtime f loc "output_string" rs) });
     (("Digest", "channel"),
      { prim_arity = 2;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "digest_channel") rs) });
+         apply_runtime f loc "digest_channel" rs) });
     (("Digest", "file"),
      { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "digest_file") rs) });
+         apply_runtime f loc "digest_file" rs) });
     (("Digest", "input"),
      { prim_arity = 1;
        prim_gen = (fun f _ loc rs ->
-         apply_regs f (runtime_value f loc "digest_input") rs) });
+         apply_runtime f loc "digest_input" rs) });
     (("Fun", "const"),
      { prim_arity = 2;
        prim_gen = (fun _ _ _ rs ->
@@ -6546,13 +6723,13 @@ and gen_stdlib f env loc name args =
         | "set_binary_mode_in" | "set_binary_mode_out" -> "set_binary_mode"
         | n -> n
       in
-      apply_regs f (runtime_value f loc runtime_name)
+      apply_runtime f loc runtime_name
         (gen_right_to_left gen f env args)
   | ("input_value" | "output_value") ->
-      apply_regs f (runtime_value f loc name)
+      apply_runtime f loc name
         (gen_right_to_left gen f env args)
   | ("read_float" | "read_float_opt" | "float_of_string_opt") ->
-      apply_regs f (runtime_value f loc name)
+      apply_runtime f loc name
         (gen_right_to_left gen f env args)
   | "string_of_bool" ->
       one (fun a ->
@@ -6657,7 +6834,7 @@ and gen_stdlib f env loc name args =
   | "format_of_string" -> one (gen f env)
   | "valid_float_lexem" ->
       one (fun a ->
-          apply_regs f (runtime_value f loc "valid_float_lexem")
+          apply_runtime f loc "valid_float_lexem"
             [ gen f env a ])
   | "^^" ->
       (* Stock's own definition: concat_fmt from the vendored
@@ -6675,7 +6852,7 @@ and gen_stdlib f env loc name args =
         match
           Option.bind
             (unit_table "CamlinternalFormatBasics")
-            (fun t -> List.assoc_opt "concat_fmt" t.mr_values)
+            (fun t -> value_locn "concat_fmt" t)
         with
         | Some l -> load_locn f env loc l
         | None ->
@@ -6720,7 +6897,7 @@ and gen_stdlib f env loc name args =
           alloc_block f 0 [ box_float f fr; box_float f i ])
   | "float_of_string" ->
       one (fun a ->
-          apply_regs f (runtime_value f loc "float_of_string_rt")
+          apply_runtime f loc "float_of_string_rt"
             [ gen f env a ])
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
 
@@ -6959,10 +7136,10 @@ and gen_stdlib_module f env loc m name args =
          | "of_bits" -> one (fun x -> box_float f (unbox_sized f x))
          | "of_string" ->
              one (fun x ->
-                 apply_regs f (runtime_value f loc "float_of_string_rt") [ x ])
+                 apply_runtime f loc "float_of_string_rt" [ x ])
          | "of_string_opt" ->
              one (fun x ->
-                 apply_regs f (runtime_value f loc "float_of_string_opt") [ x ])
+                 apply_runtime f loc "float_of_string_opt" [ x ])
          | _ ->
              unsupported loc
                "Stdlib.Float.%s (the standard library comes after basic syntax; \
@@ -7080,7 +7257,7 @@ and gen_stdlib_module f env loc m name args =
              | "mkdir" | "rmdir" | "chdir" | "getcwd" | "readdir"
              | "command" | "enable_runtime_warnings"
              | "runtime_warnings_enabled")) ->
-      apply_regs f (runtime_value f loc ("sys_" ^ name)) (regs ())
+      apply_runtime f loc ("sys_" ^ name) (regs ())
   | ("Sys", "time") ->
       arity 1;
       let _ = regs () in
@@ -7115,19 +7292,19 @@ and gen_stdlib_module f env loc m name args =
          does, rather than at compile time: a program that arms
          it on a path it never takes should still compile. *)
       arity 1;
-      apply_regs f (runtime_value f loc "sys_catch_break") (regs ())
+      apply_runtime f loc "sys_catch_break" (regs ())
   | ("LargeFile", ("seek_in" | "seek_out")) ->
       arity 2;
       (match regs () with
        | [ c; p ] ->
-           apply_regs f (runtime_value f loc name)
+           apply_runtime f loc name
              [ c; tag_int f (trunc63 f (unbox_sized f p)) ]
        | _ -> assert false)
   | ("LargeFile", ("pos_in" | "pos_out" | "in_channel_length"
                    | "out_channel_length")) ->
       arity 1;
       box_sized f 64
-        (untag f (apply_regs f (runtime_value f loc name) (regs ())))
+        (untag f (apply_runtime f loc name (regs ())))
   (* The Gc module over the real collector. There is one heap here,
      not a minor and a major, so the record says exactly that:
      minor and promoted words are zero because no such heap exists,
@@ -7242,7 +7419,7 @@ and gen_stdlib_module f env loc m name args =
        | _ -> assert false)
   | ("Gc", "print_stat") ->
       arity 1;
-      apply_regs f (runtime_value f loc "gc_print_stat") (regs ())
+      apply_runtime f loc "gc_print_stat" (regs ())
   | ("Gc", "get") ->
       arity 1;
       let _ = regs () in
@@ -7304,7 +7481,7 @@ and materialize f env loc m lay =
            (fun (name, item) ->
              match item with
              | LIValue -> (
-                 match List.assoc_opt name m.mr_values with
+                 match value_locn name m with
                  | Some l -> load_locn f env loc l
                  | None ->
                      unsupported loc
@@ -7390,8 +7567,9 @@ and constrain_module f env loc m lay =
         (fun acc (name, item) ->
           match item with
           | LIValue -> (
-              match List.assoc_opt name m.mr_values with
-              | Some l -> { acc with mr_values = (name, l) :: acc.mr_values }
+              match find_value name m with
+              | Some (l, c) ->
+                  { acc with mr_values = (name, l, c) :: acc.mr_values }
               | None -> acc)
           | LIExn -> (
               match List.assoc_opt name m.mr_exns with
@@ -7483,13 +7661,16 @@ and bind_signature f env mode loc env_t src sg =
     (fun (env, m) item ->
       match item with
       | Types.Sig_value (id, _, _) -> (
-          match List.assoc_opt (Ident.name id) src.mr_values with
-          | Some l ->
+          match find_value (Ident.name id) src with
+          | Some (l, c) ->
               let r = load_locn f env loc l in
               let v = rename (Ident.name id) in
               emit f "%s = add %s, 0" v r;
+              (* The word itself moved, so the code fact moves with
+                 it: the fresh identifier names the same closure. *)
+              Option.iter (note_known id) c;
               ( (id, Reg v) :: env,
-                { m with mr_values = (Ident.name id, l) :: m.mr_values } )
+                { m with mr_values = (Ident.name id, l, c) :: m.mr_values } )
           | None -> (env, m))
       | Types.Sig_typext (id, _, _, _) -> (
           match List.assoc_opt (Ident.name id) src.mr_exns with
@@ -7548,7 +7729,9 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                           LField (BSlot off, [], false)
                       | Runtime -> LReg r
                     in
-                    { m with mr_values = (Ident.name id, l) :: m.mr_values }
+                    { m with
+                      mr_values =
+                        (Ident.name id, l, known_of_id id) :: m.mr_values }
                 | None -> m)
               m ids
           in
@@ -7663,7 +7846,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                  emit g "return %s" r
                in
                let cd =
-                 register_code ~self:None
+                 register_code ~self:(Some vd.val_id)
                    ~display:(Ident.name vd.val_id) params
                    (Custom gen_body) []
                in
@@ -7679,7 +7862,9 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                in
                ( env,
                  { m with
-                   mr_values = (Ident.name vd.val_id, l) :: m.mr_values } ))
+                   mr_values =
+                     (Ident.name vd.val_id, l, known_of_id vd.val_id)
+                     :: m.mr_values } ))
       | Tstr_class _ | Tstr_class_type _ -> unsupported item.str_loc "classes"
       | Tstr_attribute _ -> (env, m))
     (env, m0) structure.str_items
@@ -7810,7 +7995,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
             let reg =
               match item with
               | LIValue ->
-                  load_locn f env loc (List.assoc name src.mr_values)
+                  load_locn f env loc (Option.get (value_locn name src))
               | LIExn -> load_locn f env loc (List.assoc name src.mr_exns)
               | LIModule sub_lay ->
                   materialize f env loc (List.assoc name src.mr_modules)
@@ -14112,15 +14297,13 @@ L_ENTRY:
     // load. Anything else -- partial, over, supplied words, or a
     // callee that bounces -- falls into the general loop below,
     // frame and all, exactly as before.
+    // No preemption tick here any more: every generated function
+    // spends the budget in its own entry, which is the one place a
+    // direct call, this indirect one and a bounce all pass. The
+    // runtime's own closures (a lazy blackhole, a reraising thunk)
+    // run no user code and return at once, and the general loop
+    // below keeps its tick per turn for the bounces it drives.
     st = load bounce+16576 as i64
-    thr_b = load bounce+16568 as i64
-    thr_b = sub thr_b, 1
-    store bounce+16568, thr_b as i64
-    thr_z = sle thr_b, 0
-    br thr_z -> L_FTICK, L_FCHK
-L_FTICK:
-    call @ocaml_thr_tick()
-L_FCHK:
     fsup = load clos0+16 as i64
     fhdr = load fsup-8 as i64
     fs = lshr fhdr, 10
@@ -14155,6 +14338,24 @@ L_FBOUNCE:
     return r
 L_GENERAL0:
     r = call @ocaml_apply_general(clos0, args0, n0, bounce, 0, st)
+    return r
+
+// The trampoline a direct call meets when its callee tail-bounced:
+// the same pickup ocaml_apply's L_FBOUNCE makes, as an entry of its
+// own so a known-code call site stays a flag test and a call rather
+// than a copy of the general loop's argument plumbing. A frameless
+// exact-arity loop here was measured and dropped: the general loop
+// already turns a whole bounce chain inside one frame, so the fast
+// loop saved a shadow push per chain and paid its own checks per
+// turn, and a 20M-turn mutual tail loop came out no faster.
+@ocaml_run_bounce(bounce: i64) -> i64:
+L_ENTRY:
+    store bounce+0, 0 as i64
+    clos = load bounce+8 as i64
+    n = load bounce+16 as i64
+    args = add bounce, 8376
+    st = load bounce+16576 as i64
+    r = call @ocaml_apply_general(clos, args, n, bounce, 1024, st)
     return r
 
 // The general loop in its own function, so the fast path above
@@ -16627,7 +16828,7 @@ type init_frame = {
 
 let rec table_has_reg m =
   let reg = function LReg _ -> true | LField _ -> false in
-  List.exists (fun (_, l) -> reg l) m.mr_values
+  List.exists (fun (_, l, _) -> reg l) m.mr_values
   || List.exists (fun (_, l) -> reg l) m.mr_exns
   || List.exists (fun (_, sub) -> table_has_reg sub) m.mr_modules
   || (match m.mr_functor with Some i -> reg i.fn_clos | None -> false)
@@ -16961,6 +17162,24 @@ let drain_bodies () =
         (List.combine cd.cd_params regs)
       @ env
     in
+    (* The preemption budget is spent here, at the one place every
+       entry into generated code passes, however the caller reached
+       it -- a direct call, ocaml_apply's indirect call, a bounce
+       the general loop picked up. It used to sit in ocaml_apply,
+       which a direct call would have had to copy to every call
+       site; once per function is the same accounting for a
+       fraction of the text, and the captures and parameters are
+       already mirrored in this frame when a switch can happen.
+       The self tail call keeps its own tick before the jump,
+       because a loop that never re-enters never passes here. The
+       tick itself waits until the body exists, below: a function
+       that calls no generated code returns in bounded time
+       whatever it does -- a tail bounce included, since the
+       trampoline that picks the bounce up ticks per turn -- so
+       ococ's nine thousand leaves neither pay the budget at
+       runtime nor carry its eight lines. *)
+    let tick_at = Buffer.length g.buf in
+    g.lines <- g.lines + 8 (* the tick, counted whether or not it lands *);
     recur_label g;
     (* Patterns and defaults run in parameter order, which is
        observable when both can fail: stock runs a default written
@@ -17030,7 +17249,39 @@ let drain_bodies () =
     if g.shadow_n > 0 then
       Printf.bprintf bodies "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
         g.shadow_n;
-    Buffer.add_string bodies (func_text g)
+    let text = func_text g in
+    let calls_generated =
+      let has p =
+        let n = String.length p in
+        let rec go i =
+          i + n <= String.length text
+          && (starts_at text i p || go (i + 1))
+        in
+        go 0
+      in
+      has "call @ocaml_fn_" || has "call @ocaml_apply("
+      || has "call @ocaml_lazy_force" || has "call @ocaml_run_bounce"
+    in
+    Buffer.add_string bodies
+      (if not calls_generated then text
+       else begin
+         let b = fresh g and z = fresh g in
+         let lt = fresh_label g "TICK" and lo = fresh_label g "TICKOK" in
+         let tick =
+           Printf.sprintf
+             "    %s = load %s+16568 as i64\n\
+              \    %s = sub %s, 1\n\
+              \    store %s+16568, %s as i64\n\
+              \    %s = sle %s, 0\n\
+              \    br %s -> %s, %s\n\
+              %s:\n\
+              \    call @ocaml_thr_tick()\n\
+              %s:\n"
+             b bounce b b bounce b z b z lt lo lt lo
+         in
+         String.sub text 0 tick_at ^ tick
+         ^ String.sub text tick_at (String.length text - tick_at)
+       end)
   done;
   current_ctx := main_ctx;
   List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs
@@ -17346,7 +17597,7 @@ let link ~source_name ?layout_file fragments =
   let printexc_handler =
     if List.mem "Printexc" !vendored_included then
       Option.bind (List.assoc_opt "Printexc" !unit_modules) (fun t ->
-          List.assoc_opt "handle_uncaught_exception" t.mr_values)
+          value_locn "handle_uncaught_exception" t)
     else None
   in
   (match printexc_handler with

@@ -41,7 +41,14 @@ EXEMPT = {"ocaml_make_bounce", "ocaml_raw_desc", "ocaml_raw_open",
           # and everything that allocates lives in
           # ocaml_apply_general, which carries the frame and is
           # checked below like anything else.
-          "ocaml_apply"}
+          "ocaml_apply",
+          # ocaml_run_bounce is the same pickup as ocaml_apply's
+          # L_FBOUNCE, for a direct call whose callee tail-bounced:
+          # it allocates nothing itself, the bounce buffer roots
+          # the pending closure (word 1) and the argument area up
+          # to the count for the whole handoff, and
+          # ocaml_apply_general carries the frame from there.
+          "ocaml_run_bounce"}
 USER_CODE = {"ocaml_apply", "ocaml_apply_general", "ocaml_lazy_force", "call_indirect"}
 
 def direct(body):
