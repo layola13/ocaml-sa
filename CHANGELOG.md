@@ -4,6 +4,39 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.33 — ococ 0.1.42 基线立住，冷编 60-64 秒，ocaml_unsetenv 接上
+
+- 0.1.42 在 lib/pty.ml 多了第三个 C 桩 ocaml_unsetenv，前端响亮
+  拒绝了它，所以先补缺口再量读数。实现住在 unix.ml 的 putenv
+  旁边：环境列表和后端表（sa_env_remove_var）一起动，glibc 拒绝
+  的名字（空、带 =）保持安静，因为 C 桩本来就忽略返回值。探针和
+  test/signals/pty.ml 都验了 Sys/Unix/列表三处一致、空串和未设置
+  分得开、子进程继承的是删除后的环境。快照多了运行时函数七行，
+  gc root gate 现在数 251 个运行时函数。
+- 读数（ococ 0.1.42 2e7e077，271 个 .ml，--separate 四 job，
+  FN_LIMIT=4900，出货默认 SA_NO_CONSTPROP=1、SA_INLINE_DEPTH2=0、
+  pin f4454a7、直出 .o 默认、后端缓存 opt-in，只编译加
+  --version/--help，未联网）：冷编两轮 63.9s 墙钟/83.3s CPU 和
+  60.5s/81.4s，335 块全部直出零回退、零函数警告，SA 4,765,120
+  行，二进制 71,095,528 字节，--version 打 opencode v2.5.1。热
+  noop 0.25s；main 真改 CPU 3.66/3.44s，json 变长真改
+  3.76/3.40s，每次一单元重编、270 个 .cmi 命中。sqrequest 不在
+  口径里，不和 lion 的 main+sqrequest 原生读数比，0.1.24 也不混。
+- 直出 .o 净收益：同口径 OCAML_SA_DIRECT_O=0 冷编 76.0s 墙钟/
+  104.3s CPU（后端工时 65.9 + as 87.7 + finish 7.3）。直出删掉
+  as 和 finish，编码器让后端批量工时涨到 100.9，整编净省约 22 秒
+  CPU、墙钟约 13-16 秒。后端缓存还开着时同树冷编 152.5s/207.7
+  CPU，和 0.1.32 改 opt-in 的归因对得上。
+- flat-summary 没合。交错 A/B（frontend-only，每侧四轮有效）DCE
+  中位旧 1.442 对 flat 1.411 CPU，差 0.03 秒在噪声里，parse 分配
+  56.9MB 降到 45.3MB；这个收益不值它和 classify 原地化在 dce.ml
+  上的大冲突，补丁留档。冷编已在 100 秒线以内，编译优化到此停，
+  下一步转正确性深测。
+- 全量门禁 219 过 / 0 败（语料 102 进了计数，compile-perf 44/0，
+  signals 12 过含 unsetenv 检查）。证据
+  komodo-evidence/ococ-0.1.42-baseline/（READINGS.md、readings.log、
+  readings-cache-on.log、flat-ab.log、gate-full.log）。
+
 ## 0.1.32 — 编译刀全合、直出 .o 默认，ococ 0.1.24 冷编 68-80 秒
 
 - 五件编译刀合入主线：classify 原地化（摘要逐字节不变）、SA
