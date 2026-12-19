@@ -973,3 +973,110 @@ together, the fragment decode inside user-units, and the
 frontend partition at about 0.25 -- the flat summary access
 layer is still the next big shape behind them. Evidence is in
 komodo-evidence/ococ-compile-0.1.30/.
+
+## The SA itself was carrying a fifth of control flow that says nothing
+
+Every section above made a consumer cheaper. This one shrinks what
+they all consume, because SA text is a tax collected five times:
+the frontend writes it, DCE's cold summaries parse it back, the
+splitter hashes it, bear's backend parses and verifies it, and the
+assembler reads what the backend made of it. A census of ococ
+0.1.24's 326 chunks (5,033,561 lines, 151.7MB) said where the
+lines were. Labels were 862,329 of them. Exception checks were
+256,787, and each one carried a private two-line trampoline, a
+label and a `return 1` or a jump to a handler the branch could
+have named itself. Another 361,208 lines sat in blocks no path can
+reach, most of them Match_failure blocks behind patterns that
+cannot fail: 2,861 of 2,914 parameter patterns, 967 of 970 let
+patterns, and 6,116 match cases nothing could fall out of, each
+with its string, block and exception check intact.
+
+The fix is in the emitter, which now knows three things about the
+function it is writing: what the last line was, which labels any
+branch has named, and whether some check wants an exception exit.
+`check_exn` branches straight to the handler, or to one `L_EXNRET:`
+per function written at the end, where it also replaces the
+unconditional `L_END:` and dummy return. A jump is held back by
+one label, so `jmp L` immediately before `L:` never gets written
+(SA falls into labels), and a dead label is invented only when an
+instruction really does follow a terminator. `L_RECUR:` is
+remembered by position and spliced in for the 1,266 functions that
+loop, not the 23,137 that don't. Pattern sites ask the branch
+record whether anything named their failure label, and a match
+case that always runs and ends in a terminator ends the match.
+Deciding from the branches this function emitted, rather than from
+a second irrefutability analysis over the Typedtree, is what keeps
+this honest: a pattern shape that grows a test later keeps its
+failure block without anyone remembering to update a list.
+
+Two constraints shaped the exit's placement. DCE's pure-outline
+rule wants every jump in a part helper to go forward, and an exit
+at the end is as forward as it gets. An initialization chunk's
+carry block is recognised from the chunk's final `return`, so a
+chunk writes its exit before that return, behind a jump over it;
+appending `return 1` after it would have hidden the carry and kept
+every carry field in the program alive, quietly.
+
+ococ 0.1.24, frontend cold with fresh unit and summary caches,
+four jobs, then the real chunks through the pinned backend
+(f8a20a0, `SA_NO_CONSTPROP=1`, one job) and `as`. The machine was
+shared throughout (load 0.3-8), so CPU is the claim and wall is in
+the evidence:
+
+| | before | after |
+|---|---|---|
+| SA before DCE | 5,750,237 lines | 4,764,773 (-17.1%) |
+| SA after DCE | 4,997,132 lines, 149.6MB | 4,129,740, 134.3MB (-17.4% / -10.2%) |
+| labels | 862,329 | 512,137 (-40.6%) |
+| functions / chunks | 25,317 / 326 | 24,845 / 320 |
+| frontend cold CPU | 72.2 / 69.7s | 68.9 / 64.9s |
+| backend, all chunks | 32.02s CPU, 4.89M insts | 29.36s, 4.03M |
+| assembly | 12.56M lines, 330.0MB | 11.05M, 281.9MB |
+| `as`, all chunks | 30.73s CPU | 27.55s |
+
+Frontend CPU moved less than the text did, and the two runs of each
+side spread by two to four seconds under this load, so the honest
+reading is three to five seconds there. The backend and assembler
+together give back about six seconds of CPU on top, before the
+Python finishing pass, which also reads 15% less assembly. Fewer
+lines also means fewer outline helpers and init chunks, which is
+where the function count went.
+
+What didn't get cut, with the numbers that decided it. Shadow
+mirrors are now the largest line class by far, 738,745 lines, and
+a liveness pass over sampled chunks found 40% of them rooting a
+register that isn't live across any call. Deleting every mirror
+in five large chunks took the backend from 6.36 to 4.45 seconds
+of CPU over three repetitions, so the 40% is worth roughly four
+seconds across backend and `as`, plus the runtime stores. It
+belongs in DCE's classifier, where the operands already are, and
+it needs the collector's safepoint argument written down and
+reviewed rather than smuggled in beside this section; the
+flat-summary line owns that file right now anyway. Cold summaries
+cost about 12.3 seconds of CPU (a warm-unit build at 14.9 against
+2.6 with summaries present), which is the case for recording
+summary facts during code generation, but the emitter is string
+based and the classifier wants items, operands and guards, so that
+is a refactor with perhaps half of those seconds in it, not a cut.
+Indentation is 16.1MB and worth nothing measurable to the backend
+(6.32 against 6.36); shortening `v_bounce_N`, `v_shadow` and the
+exception labels saved 1.0MB in the sample and about 5% of backend
+CPU there, which extrapolates to a second or so. Readable SA is
+the product, so neither ships by default. If a compile-only short
+spelling is ever wanted, those are its numbers.
+
+Correctness here is the corpus, because the text is supposed to
+move. `test/corpus/101_sa_volume.ml` pairs every cut with a
+refutable or reachable twin -- a refutable let and parameter still
+raise Match_failure, a guard still falls through, cases behind a
+sometimes-case still run -- and it matches stock 4.14.1 along with
+34 neighbouring corpus cases, DCE's 14, seplink's 26 (segmented
+initialization and an uncaught exception inside a segment
+included) and unit-cache's 15. Both snapshots were regenerated
+after the snapshot program matched stock: 90,187 to 78,722 lines
+without DCE, 12,582 to 10,051 with it. One behaviour does change
+on purpose: a case behind a case that always runs is no longer
+generated at all, so an unsupported shape hiding in a case the
+type checker already calls unused no longer refuses the program.
+The full gate belongs to the merge. Evidence is in
+komodo-evidence/frontend-cold-2026-12-19/sa-volume/.

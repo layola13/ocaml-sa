@@ -153,13 +153,46 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               bounce : string; mutable max_args : int;
               mutable handler : string option; mutable lines : int;
               mutable fresh_root : bool;
-              mutable shadow_slots : (string * int) list;
-              mutable shadow_on : bool }
+              shadow_slots : (string, int) Hashtbl.t;
+              mutable shadow_n : int;
+              mutable shadow_on : bool;
+              scalar_loads : string list;
+              (* What the emitter knows about the shape of the function
+                 so far, which is what lets it not write control flow
+                 that says nothing. A census of ococ's chunks put
+                 361,000 of 5.03M lines in blocks nothing can reach
+                 and another half million in per-check exception
+                 trampolines, and every one of those lines is paid
+                 for again by DCE's cold summary parse, the
+                 splitter's hash, the backend's parser and verifier
+                 (a label is a basic block there, not just text),
+                 and the assembler. [tail] is the last thing written,
+                 [pending_jmp] is a jump held back until the next
+                 label says whether it goes anywhere, [refs] is
+                 every label a branch has named, [exn_ret] says some
+                 check wants the shared exception exit, and
+                 [recur_at]/[recur_used] do the same for the
+                 self-tail-call label, which most functions never
+                 jump to. *)
+              mutable tail : [ `Term | `Label | `Code ];
+              mutable pending_jmp : string option;
+              refs : (string, unit) Hashtbl.t;
+              mutable exn_ret : bool;
+              mutable recur_at : int option;
+              mutable recur_used : bool }
 
 let new_func bounce =
   { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
-    handler = None; lines = 0; fresh_root = true; shadow_slots = [];
-    shadow_on = true }
+    handler = None; lines = 0; fresh_root = true;
+    shadow_slots = Hashtbl.create 32; shadow_n = 0;
+    shadow_on = true;
+    scalar_loads =
+      List.map (fun off -> "load " ^ bounce ^ off)
+        [ "+24 as i64"; "+40 as i64"; "+16568 as i64" ];
+    tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
+    exn_ret = false; recur_at = None; recur_used = false }
+
+let label_referenced f l = Hashtbl.mem f.refs l
 
 let fresh f =
   f.tmp <- f.tmp + 1;
@@ -197,11 +230,24 @@ let fresh_label f base =
    behind, which retains at most one object until the frame dies;
    clearing on every scalar write would cost more than it saves and
    would need the same blacklist to be exact, which it is not. *)
-let scalar_ops =
-  [ "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or"; "xor";
-    "shl"; "ashr"; "lshr"; "eq"; "ne"; "slt"; "sle"; "sgt"; "sge";
-    "ult"; "ule"; "ugt"; "uge"; "not"; "fadd"; "fsub"; "fmul"; "fdiv";
-    "fneg"; "fptosi"; "sitofp"; "stack_alloc"; "arena_alloc"; "alloc" ]
+(* A match rather than a list scan, and the shadow slots a table
+   rather than an association list whose length was also the next
+   slot number: [mirror] runs on every instruction the compiler
+   emits, and a function with a thousand registers made every new
+   slot walk the thousand before it. The numbering is unchanged --
+   first mirror, next number -- so this part moves no text. *)
+let scalar_op = function
+  | "sub" | "mul" | "sdiv" | "srem" | "udiv" | "urem" | "and" | "or"
+  | "xor" | "shl" | "ashr" | "lshr" | "eq" | "ne" | "slt" | "sle"
+  | "sgt" | "sge" | "ult" | "ule" | "ugt" | "uge" | "not" | "fadd"
+  | "fsub" | "fmul" | "fdiv" | "fneg" | "fptosi" | "sitofp"
+  | "stack_alloc" | "arena_alloc" | "alloc" -> true
+  | _ -> false
+
+let starts_at s i p =
+  let n = String.length p in
+  i + n <= String.length s
+  && (let rec go k = k = n || (s.[i + k] = p.[k] && go (k + 1)) in go 0)
 
 let mirror f line =
   if f.shadow_on then
@@ -209,10 +255,7 @@ let mirror f line =
     | Some i when i > 1 && line.[i - 1] = ' ' && i + 2 < String.length line ->
         let reg = String.sub line 0 (i - 1) in
         let rhs = String.sub line (i + 2) (String.length line - i - 2) in
-        let starts p =
-          String.length rhs >= String.length p
-          && String.sub rhs 0 (String.length p) = p
-        in
+        let starts p = starts_at rhs 0 p in
         let first_word =
           match String.index_opt rhs ' ' with
           | Some j -> String.sub rhs 0 j
@@ -224,10 +267,8 @@ let mirror f line =
             (* Only word loads can carry a pointer, and the bounce
                flag and counter never do. *)
             let n = String.length rhs in
-            n > 7 && String.sub rhs (n - 7) 7 = " as i64"
-            && rhs <> "load " ^ f.bounce ^ "+24 as i64"
-            && rhs <> "load " ^ f.bounce ^ "+40 as i64"
-            && rhs <> "load " ^ f.bounce ^ "+16568 as i64"
+            n > 7 && starts_at rhs (n - 7) " as i64"
+            && not (List.mem rhs f.scalar_loads)
           else if starts "call @" then
             not (starts "call @ocaml_code_of" || starts "call @sa_math_"
                  || starts "call @ocaml_gc_shadow"
@@ -235,8 +276,8 @@ let mirror f line =
           else if starts "add " then
             (* The copy, and only the copy: add x, 0. *)
             let n = String.length rhs in
-            n > 3 && String.sub rhs (n - 3) 3 = ", 0"
-          else if List.mem first_word scalar_ops then false
+            n > 3 && starts_at rhs (n - 3) ", 0"
+          else if scalar_op first_word then false
           else
             (* A bare constant is scalar; anything else is a shape
                this function has not met, and it mirrors. *)
@@ -245,11 +286,12 @@ let mirror f line =
         in
         if wanted then begin
           let slot =
-            match List.assoc_opt reg f.shadow_slots with
+            match Hashtbl.find_opt f.shadow_slots reg with
             | Some n -> n
             | None ->
-                let n = List.length f.shadow_slots in
-                f.shadow_slots <- (reg, n) :: f.shadow_slots;
+                let n = f.shadow_n in
+                f.shadow_n <- n + 1;
+                Hashtbl.add f.shadow_slots reg n;
                 n
           in
           f.lines <- f.lines + 1;
@@ -258,13 +300,154 @@ let mirror f line =
         end
     | _ -> ()
 
-let emit f fmt =
+(* The emitter holds a jump back by one label. SA lets a block fall
+   into the label after it (docs/SA-NOTES.md, and the backend's own
+   fallthrough rule), so [jmp L] written immediately before [L:] is
+   an instruction that does nothing -- 19,000 of them in ococ, from
+   the second arm of every if, match and pick. Holding the jump is
+   what makes dropping it a local decision: the next label either
+   is the target, and the jump never existed, or it is not, and the
+   jump lands exactly where it would have.
+
+   The same state answers the dead label. A raise used to write one
+   unconditionally, because SA wants a label after every terminator
+   and generation continues; in 34,073 of 34,641 cases the next
+   thing generated was a label of its own, which satisfies the rule
+   without help. Now a label is invented only when an instruction
+   actually follows a terminator, which is the case that needs it,
+   and a site that forgets its label gets a dead block rather than
+   invalid SA.
+
+   Branch targets go in [refs] on the way through, including a jump
+   that later turns out to be a fallthrough. That is deliberate
+   slack in the safe direction: [refs] answers "did anything name
+   this label", and a dropped jump naming it only keeps a block
+   that could have gone. *)
+let write_instr f s =
   f.lines <- f.lines + 1;
+  Buffer.add_string f.buf "    ";
+  Buffer.add_string f.buf s;
+  Buffer.add_char f.buf '\n'
+
+let flush_jmp f =
+  match f.pending_jmp with
+  | None -> ()
+  | Some t -> f.pending_jmp <- None; write_instr f ("jmp " ^ t)
+
+let label f l =
+  (match f.pending_jmp with
+   | Some t when t = l -> f.pending_jmp <- None
+   | _ -> flush_jmp f);
+  f.lines <- f.lines + 1;
+  Buffer.add_string f.buf l;
+  Buffer.add_string f.buf ":\n";
+  f.tail <- `Label
+
+let emit f fmt =
   Printf.ksprintf
-    (fun s -> Buffer.add_string f.buf ("    " ^ s ^ "\n"); mirror f s)
+    (fun s ->
+      if starts_at s 0 "jmp " then begin
+        let t = String.sub s 4 (String.length s - 4) in
+        Hashtbl.replace f.refs t ();
+        if t = "L_RECUR" && not f.recur_used then begin
+          f.recur_used <- true;
+          f.lines <- f.lines + 1 (* the label func_text will splice in *)
+        end;
+        if f.tail = `Term then begin
+          flush_jmp f;
+          label f (fresh_label f "DEAD")
+        end;
+        f.pending_jmp <- Some t;
+        f.tail <- `Term
+      end
+      else begin
+        if f.tail = `Term then begin
+          flush_jmp f;
+          label f (fresh_label f "DEAD")
+        end;
+        let term =
+          if starts_at s 0 "br " then begin
+            (* [br c -> A, B]: the two targets, for [refs]. *)
+            (match String.index_opt s '>' with
+             | Some i ->
+                 let rest = String.sub s (i + 2) (String.length s - i - 2) in
+                 (match String.index_opt rest ',' with
+                  | Some j ->
+                      Hashtbl.replace f.refs (String.sub rest 0 j) ();
+                      Hashtbl.replace f.refs
+                        (String.sub rest (j + 2) (String.length rest - j - 2))
+                        ()
+                  | None -> ())
+             | None -> ());
+            true
+          end
+          else starts_at s 0 "return"
+        in
+        write_instr f s;
+        f.tail <- (if term then `Term else `Code);
+        mirror f s
+      end)
     fmt
 
-let label f l = f.lines <- f.lines + 1; Buffer.add_string f.buf (l ^ ":\n")
+(* The self-tail-call label, remembered rather than written. Every
+   closure body used to carry [L_RECUR:] and 23,137 of 24,403 in
+   ococ were never jumped to, which costs a basic block in the
+   backend's verifier as well as a line everywhere else. The
+   position is where the label would have gone; [func_text] splices
+   it back in for the functions that do loop, so those come out
+   exactly as they did. *)
+let recur_label f =
+  flush_jmp f;
+  f.recur_at <- Some (Buffer.length f.buf)
+
+let func_text f =
+  flush_jmp f;
+  let s = Buffer.contents f.buf in
+  match (f.recur_at, f.recur_used) with
+  | Some i, true ->
+      String.sub s 0 i ^ "L_RECUR:\n"
+      ^ String.sub s i (String.length s - i)
+  | _ -> s
+
+(* One exception exit per function. [check_exn] used to build a
+   two-line trampoline at every check -- a label and [return 1], or
+   a label and a jump to the handler the branch could have named
+   directly -- and ococ has 256,787 checks, because allocation
+   checks the flag too. That was 513,574 lines and, worse, 256,787
+   basic blocks of the program's 862,329 labels for the backend to
+   verify and join. A handler is named by the branch itself now,
+   and the no-handler case branches to a single [L_EXNRET:] that
+   the function writes once at the end, where it also does the job
+   the unconditional [L_END:] plus dummy return used to do.
+
+   Two things had to stay true. DCE's pure-outline-helper rule wants
+   every jump in a part or array_fill helper to go forward, and an
+   exit at the end of the function is as forward as it gets. And an
+   initialization chunk's carry block is recognised by DCE from the
+   chunk's final [return], so a chunk writes its exit before that
+   return, behind a jump over it, rather than after it: appending
+   [return 1] there would have hidden the carry and kept every
+   carry field in the program alive. *)
+let emit_exn_ret f =
+  if f.exn_ret then begin
+    f.exn_ret <- false;
+    label f "L_EXNRET";
+    emit f "return 1"
+  end
+
+let finish_body f =
+  if f.exn_ret then emit_exn_ret f
+  else if f.tail <> `Term then emit f "return 1";
+  flush_jmp f
+
+let return_chunk f result =
+  if f.exn_ret then begin
+    let lret = fresh_label f "RET" in
+    emit f "jmp %s" lret;
+    emit_exn_ret f;
+    label f lret
+  end;
+  emit f "return %s" result
 
 (* String consts, deduplicated by content. This was a list scan plus
    an append, which is quadratic in the number of distinct literals,
@@ -1010,17 +1193,20 @@ let bool_reg f raw = tag_int f raw
 let exn_flag_off = 24
 let exn_val_off = 32
 
-(* After any call that can raise. *)
+(* After any call that can raise. The branch names its destination
+   directly -- the handler, or the function's one [L_EXNRET:] exit
+   (see [emit_exn_ret]) -- where it used to name a trampoline built
+   for this check alone. *)
 let check_exn f =
   let flag = fresh f in
   emit f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
-  let lraise = fresh_label f "EXN" in
   let lok = fresh_label f "EXNOK" in
+  let lraise =
+    match f.handler with
+    | Some l -> l
+    | None -> f.exn_ret <- true; "L_EXNRET"
+  in
   emit f "br %s -> %s, %s" flag lraise lok;
-  label f lraise;
-  (match f.handler with
-   | Some l -> emit f "jmp %s" l
-   | None -> emit f "return 1");
   label f lok
 
 (* Every heap block in the program comes through this one runtime
@@ -1190,13 +1376,14 @@ let builtin_id f name =
   | None -> failwith ("unknown builtin exception " ^ name)
 
 (* Leave the current expression for the nearest handler, or for the
-   caller with the flag still set. A fresh label follows, because SA
-   wants a label after every terminator and generation continues. *)
+   caller with the flag still set. No label follows here: the
+   emitter invents a dead one if an instruction turns up after this
+   terminator, and the label generation usually writes next does
+   the job on its own. *)
 let leave_for_handler f =
-  (match f.handler with
-   | Some l -> emit f "jmp %s" l
-   | None -> emit f "return 1");
-  label f (fresh_label f "DEAD")
+  match f.handler with
+  | Some l -> emit f "jmp %s" l
+  | None -> emit f "return 1"
 
 let raise_value f v =
   emit f "store %s+%d, %s as i64" f.bounce exn_val_off v;
@@ -3457,8 +3644,23 @@ and gen_cases_here f env scrut cases ~cont ~fallthrough =
            emit f "br %s -> %s, %s" c lbody lnext;
            label f lbody;
            cont.cc_branch env' rhs);
-      label f lnext;
-      gen_cases f env scrut rest ~cont ~fallthrough
+      (* A case nothing can fall out of ends the match. Pattern
+         failure is a branch to [lnext] and so is a false guard, so
+         a [lnext] no branch named means this case always runs;
+         when its body also ends in a terminator, which the emitter
+         is asked rather than told, the cases after it and the
+         fallthrough raise are code no path reaches. ococ carried
+         6,116 such labels, most of them the last case of a match
+         whose pattern cannot fail, each with a whole Match_failure
+         block behind it -- string, block, exception check and all.
+         The type checker already calls those cases unused; this
+         only stops paying for them, and it decides from the
+         branches this function actually emitted, so a pattern
+         shape that grows a test later keeps its successors. *)
+      if label_referenced f lnext || f.tail <> `Term then begin
+        label f lnext;
+        gen_cases f env scrut rest ~cont ~fallthrough
+      end
 
 (* The handler half of a try, or of a match with exception cases.
    The pending flag clears before any case runs, so a guard or a body
@@ -3524,10 +3726,18 @@ and gen_binding f rhs_env acc vb =
       let lo = fresh_label f "LETOK" in
       let bs = gen_pat f rhs_env s pat ~lfail:lp in
       let acc = bind_pat f acc bs in
-      emit f "jmp %s" lo;
-      label f lp;
-      raise_loc_exn f "Match_failure" pat.pat_loc;
-      label f lo;
+      (* An irrefutable pattern emitted no branch to [lp], so the
+         failure block is unreachable and the jump over it is a jump
+         over nothing. 967 of ococ's 970 let patterns are this
+         shape; the same question, asked of the emitter's own
+         branch record, is in [gen_cases_here] and the parameter
+         patterns. *)
+      if label_referenced f lp then begin
+        emit f "jmp %s" lo;
+        label f lp;
+        raise_loc_exn f "Match_failure" pat.pat_loc;
+        label f lo
+      end;
       acc
 
 (* The statically known field count of a block a recursive binding
@@ -15900,7 +16110,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
              ids)
       end
     in
-    emit g "return %s" result;
+    return_chunk g result;
     init_funcs := (name, gb, carry_param, g) :: !init_funcs;
     init_names := name :: !init_names
   done;
@@ -15948,7 +16158,7 @@ let drain_bodies () =
         (List.combine cd.cd_params regs)
       @ env
     in
-    label g "L_RECUR";
+    recur_label g;
     (* Patterns and defaults run in parameter order, which is
        observable when both can fail: stock runs a default written
        before a failing pattern first, and the pattern first when
@@ -15964,10 +16174,12 @@ let drain_bodies () =
                 let lo = fresh_label g "PARAMOK" in
                 let bs = gen_pat g env r pat ~lfail:lp in
                 let env = bind_pat g env bs in
-                emit g "jmp %s" lo;
-                label g lp;
-                raise_loc_exn g "Match_failure" pat.pat_loc;
-                label g lo;
+                if label_referenced g lp then begin
+                  emit g "jmp %s" lo;
+                  label g lp;
+                  raise_loc_exn g "Match_failure" pat.pat_loc;
+                  label g lo
+                end;
                 env
           in
           match p.p_default with
@@ -15995,10 +16207,11 @@ let drain_bodies () =
          gen_cases g env s (fst (split_cases cases))
            ~cont:(tail_cont g self)
            ~fallthrough:(fun h _ -> raise_loc_exn h "Match_failure" mloc));
-    (* A raise at the very end leaves a dead label behind, so every
-       body closes with a label and a dummy return. *)
-    label g (fresh_label g "END");
-    emit g "return 1";
+    (* The shared exception exit closes the body when some check
+       wanted one, and a body that already ends in a terminator
+       needs nothing after it. Only a body left standing on a label
+       or an instruction gets the dummy return SA requires. *)
+    finish_body g;
     if g.lines > fn_limit then
       unsupported Location.none
         "generated function %s still has %d lines after outlining \
@@ -16011,10 +16224,10 @@ let drain_bodies () =
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
       Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
-    if g.shadow_slots <> [] then
+    if g.shadow_n > 0 then
       Printf.bprintf bodies "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
-        (List.length g.shadow_slots);
-    Buffer.add_buffer bodies g.buf
+        g.shadow_n;
+    Buffer.add_string bodies (func_text g)
   done;
   current_ctx := main_ctx;
   List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs
@@ -16034,10 +16247,10 @@ let print_init_func out (name, gb, carry_param, g) =
     carry_param;
   if g.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
-  if g.shadow_slots <> [] then
+  if g.shadow_n > 0 then
     Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
-      (List.length g.shadow_slots);
-  Buffer.add_buffer out g.buf
+      g.shadow_n;
+  Buffer.add_string out (func_text g)
 
 let finish_fragment ctx unit_name init_names init_funcs bodies table =
   let vt = Buffer.create 1024 and cs = Buffer.create 1024 in
@@ -16269,7 +16482,7 @@ let link ~source_name ?layout_file fragments =
              let gb = rename "bounce" in
              let g = new_func gb in
              let carry_param = rename "carry" in
-             emit g "return %s" (emit_init_ops g carry_param group);
+             return_chunk g (emit_init_ops g carry_param group);
              segment_funcs := (name, gb, carry_param, g) :: !segment_funcs;
              `Call name)
            (groups [] [] 0 ops))
@@ -16354,6 +16567,9 @@ let link ~source_name ?layout_file fragments =
        label f l_done);
   emit f "call @ocaml_thr_exit_process(2)";
   emit f "return 2";
+  (* The uncaught half runs with no handler, so its checks want the
+     shared exit too. *)
+  finish_body f;
   (* Main gets the gate every other function already had. Segmented
      initialization should keep it far from the line, so crossing it
      means something else is growing main and deserves to be heard
@@ -16404,7 +16620,7 @@ let link ~source_name ?layout_file fragments =
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
   (* Fill in main's frame size, now that mirroring has counted it. *)
-  let body = Buffer.contents f.buf in
+  let body = func_text f in
   let needle = "OCAML_SA_SHADOW_SLOTS" in
   let rec find i =
     if i + String.length needle <= String.length body
@@ -16413,7 +16629,7 @@ let link ~source_name ?layout_file fragments =
   in
   let i = find 0 in
   Buffer.add_substring out body 0 i;
-  Printf.bprintf out "%d" (max 1 (List.length f.shadow_slots));
+  Printf.bprintf out "%d" (max 1 f.shadow_n);
   Buffer.add_substring out body (i + String.length needle)
     (String.length body - i - String.length needle);
   (* The sections stay apart, with the slot references still symbolic.
