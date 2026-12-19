@@ -5396,6 +5396,9 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_u_env_set", ary 2 (fun f -> function
          | [ a; b ] -> tag_int f (call f "ocaml_u_env_set" [ a; b ])
          | _ -> assert false));
+    ("ocaml_sa_u_env_unset", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_env_unset" [ a ])
+         | _ -> assert false));
     ("ocaml_sa_u_spawn", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_spawn" [ a; b; untag f c ]
          | _ -> assert false));
@@ -5526,6 +5529,14 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_pty_resize", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (unit_value f loc "Unix" "pty_resize_stub") rs) });
+    (* ococ 0.1.42 added a third pty C stub, ocaml_unsetenv: a bare
+       unsetenv(3) whose result the C ignores. It lives in unix.ml
+       beside putenv, because that layer keeps the environment's
+       truth and a removal has to move both its list and the
+       backend table Sys.getenv reads. *)
+    ("ocaml_unsetenv", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (unit_value f loc "Unix" "unsetenv_stub") rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
@@ -8097,6 +8108,7 @@ let runtime = {|
 @extern sys_exit(code: i32) -> void
 @extern sa_std_process_id() -> i64
 @extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+@extern sa_env_remove_var(&name: ptr, nlen: u64) -> i64
 @extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
 @extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
 @extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
@@ -12207,6 +12219,12 @@ L_ENTRY:
     n = call @ocaml_str_len(name)
     m = call @ocaml_str_len(val)
     st = call @sa_env_set_var(&name, n, &val, m)
+    return st
+
+@ocaml_u_env_unset(name: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(name)
+    st = call @sa_env_remove_var(&name, n)
     return st
 
 // spawn_command_ext is the process exit worth building on: the

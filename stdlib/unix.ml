@@ -98,6 +98,7 @@ external u_ids : unit -> int array = "ocaml_sa_u_ids"
 external u_raw_enter : int -> int array = "ocaml_sa_u_raw_enter"
 external u_raw_leave : int -> int = "ocaml_sa_u_raw_leave"
 external u_env_set : string -> string -> int = "ocaml_sa_u_env_set"
+external u_env_unset : string -> int = "ocaml_sa_u_env_unset"
 external u_spawn : string array -> string -> int -> int array = "ocaml_sa_u_spawn"
 external u_execve : string -> string array -> string array -> int -> int
   = "ocaml_sa_u_execve"
@@ -1025,6 +1026,21 @@ let putenv name value =
       List.map (fun (k, v) -> if k = name then (k, value) else (k, v)) !environ
   else environ := !environ @ [ (name, value) ];
   ignore (u_env_set name value)
+
+(* ococ's ocaml_unsetenv C stub: unsetenv(3) with the result
+   ignored, so an empty name, a name with '=' and a name that was
+   never set all answer unit quietly, exactly as glibc leaves them.
+   The list and the backend table move together, for putenv's
+   reason: Unix.environment and the spawn routes read the list,
+   Sys.getenv reads the table. *)
+let unsetenv_stub name =
+  if name <> "" && not (String.contains name '=')
+     && not (String.contains name '\000')
+  then begin
+    environ_dirty := true;
+    environ := List.filter (fun (k, _) -> k <> name) !environ;
+    ignore (u_env_unset name)
+  end
 
 (* ---------- processes ---------- *)
 

@@ -10,6 +10,8 @@ external spawn_native :
 external resize_native : Unix.file_descr -> int -> int -> unit
   = "ocaml_pty_resize"
 
+external unsetenv : string -> unit = "ocaml_unsetenv"
+
 let fails = ref 0
 
 let check name ok =
@@ -119,4 +121,31 @@ let () =
     (match resize_native master 80 24 with
      | () -> false
      | exception Unix.Unix_error _ -> true);
+  (* ococ 0.1.42's third stub: unsetenv(3), result ignored. A
+     removal has to move Sys.getenv, Unix.getenv, the environment
+     list and what a child actually inherits, and the names glibc
+     refuses stay quiet. *)
+  Unix.putenv "KOMODO_UNSET" "v1";
+  check "putenv visible" (Sys.getenv_opt "KOMODO_UNSET" = Some "v1");
+  unsetenv "KOMODO_UNSET";
+  check "unset clears Sys" (Sys.getenv_opt "KOMODO_UNSET" = None);
+  check "unset clears Unix"
+    ((try Some (Unix.getenv "KOMODO_UNSET") with Not_found -> None) = None);
+  check "unset leaves the list"
+    (not (Array.exists
+            (fun e -> String.length e >= 12
+                      && String.sub e 0 12 = "KOMODO_UNSET")
+            (Unix.environment ())));
+  unsetenv "KOMODO_UNSET";
+  unsetenv "";
+  unsetenv "A=B";
+  unsetenv "KOMODO_NEVER_SET_XYZ";
+  check "refused names stay quiet" true;
+  Unix.putenv "KOMODO_UNSET" "";
+  check "empty is set, not unset" (Sys.getenv_opt "KOMODO_UNSET" = Some "");
+  unsetenv "KOMODO_UNSET";
+  let ic = Unix.open_process_in "echo child=[$KOMODO_UNSET]" in
+  let line = input_line ic in
+  ignore (Unix.close_process_in ic);
+  check "child inherits the removal" (line = "child=[]");
   if !fails = 0 then print_endline "PTY OK" else exit 1
