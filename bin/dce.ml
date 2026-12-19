@@ -1977,7 +1977,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                      &&
                      let r = (entry st_e.(k)).sn_reg in
                      r >= 0 && r < nregs0 && array_regs.(r))))
-            || (def_e.(k) = shadow_e && call_is k "ocaml_gc_shadow_push")
+            || (def_e.(k) = shadow_e && (call_is k "ocaml_gc_shadow_push" || call_is k "ocaml_gc_shadow_push_st"))
             || (def_e.(k) = argbuf_e
                && span_starts text rhs_a.(k) tb.(k) "stack_alloc ")
           in
@@ -3636,7 +3636,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 let ok =
                   (match definition s with
                    | Some ("v_shadow", rhs) ->
-                       call_target rhs = Some "ocaml_gc_shadow_push"
+                       (call_target rhs = Some "ocaml_gc_shadow_push"
+                        || call_target rhs = Some "ocaml_gc_shadow_push_st")
                    | Some (_, rhs) ->
                        is_integer rhs || call_target rhs = Some "ocaml_alloc"
                        || call_target rhs = Some "ocaml_alloc_st"

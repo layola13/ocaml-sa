@@ -3129,7 +3129,7 @@ let folded_string e =
 
 (* Printf with a literal format, straight through. The generic
    path is the official CamlinternalFormat, and it earns its keep
-   on %a, %t, %(%) and the float conversions, but a TUI frame
+   on %a, %t, %(%) and the hex floats, but a TUI frame
    asks it for "\027[38;2;%d;%d;%dm" a few hundred times and pays
    for all of it every time: the format tree itself is rebuilt as
    heap blocks at each call site, because the Typedtree spells it
@@ -3139,7 +3139,9 @@ let folded_string e =
    one sprintf at 31 microseconds.
 
    So when the format is a literal tree made only of literal text,
-   %d/%i/%u/%x/%X/%o with literal padding, %s, %b, %c and %!, and
+   %d/%i/%u/%x/%X/%o with literal padding, %s, %b, %c, the C float
+   conversions %f/%e/%E/%g/%G with literal padding and precision,
+   and %!, and
    the call supplies exactly the arguments it wants, the compiler
    encodes the tree once into a specification string and the
    runtime's fmt_fast writes the whole result in one pass over one
@@ -3147,8 +3149,9 @@ let folded_string e =
    the original spelling, because the type checker has already
    settled what %05s and %-05d mean (right and left padding, not
    zeros) and re-deriving that in the runtime would be a second
-   place to get it wrong. Everything else -- floats, %S, %a,
-   precision, argument padding, the %#d underscore shape, a format
+   place to get it wrong. Everything else -- %F and the hex floats,
+   %S, %a, integer precision, argument padding or precision, the
+   %#d underscore shape, a format
    that is not a literal, a partial application -- declines and
    generates through CamlinternalFormat exactly as before, so the
    format matrix still referees the hard shapes and this path only
@@ -3253,6 +3256,47 @@ let fast_format_spec e =
                  Buffer.add_char buf 'C';
                  incr nargs;
                  walk rest
+             | "Float", [ conv; pad; prec; rest ] -> (
+                 (* The C conversions only. %F adds a dot and renames
+                    the specials, %h/%H/%#F are hexadecimal, and
+                    none of them is what a program serializing data
+                    asks for a few thousand times; they keep the
+                    generic path. The hash flag never reaches the
+                    tree for these kinds -- compute_float_conv drops
+                    it -- so the tree is the whole story, precision
+                    included: absent means six, and a stated one
+                    goes through abs the way format_of_fconv does. *)
+                 let fconv =
+                   match conv.exp_desc with
+                   | Texp_tuple [ flag; kind ] -> (
+                       match (cstr flag, cstr kind) with
+                       | Some (("Float_flag_" | "Float_flag_p"
+                               | "Float_flag_s") as fl, []),
+                         Some (("Float_f" | "Float_e" | "Float_E"
+                               | "Float_g" | "Float_G") as k, []) ->
+                           Some
+                             ( k.[6],
+                               if fl = "Float_flag_p" then '+'
+                               else if fl = "Float_flag_s" then 's'
+                               else '-' )
+                       | _ -> None)
+                   | _ -> None
+                 in
+                 let prec =
+                   match cstr prec with
+                   | Some ("No_precision", []) -> Some 6
+                   | Some ("Lit_precision", [ n ]) -> (
+                       match n.exp_desc with
+                       | Texp_constant (Const_int n) -> Some (abs n)
+                       | _ -> None)
+                   | _ -> None
+                 in
+                 match (fconv, padding pad, prec) with
+                 | Some (k, signc), Some (ty, w), Some pr ->
+                     Printf.bprintf buf "F%c%c%c%d;%d;" k signc ty w pr;
+                     incr nargs;
+                     walk rest
+                 | _ -> false)
              | _ -> false)
         | None -> false
       in
@@ -5533,6 +5577,18 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_val_addr", one (fun f _ _ x -> tag_int f x));
     ("ocaml_sa_gc_stat_word", one (fun f _ _ i ->
          tag_int f (call f "ocaml_gc_stat_word" [ untag f i ])));
+    (* The exact decimal digits of m*2^e2, in SA. The OCaml spelling
+       multiplied base-ten digits one byte at a time through refs,
+       and ococ formats a catalog's worth of prices with %.15g every
+       time it serializes models: the sim profile put mul_small at
+       the top of the request-assembly segment, and an isolated
+       %.15g cost 52 microseconds against stock's half. *) 
+    ("ocaml_sa_fmt_exact", ary 3 (fun f -> function
+         | [ dig; m; e ] ->
+             tag_int f
+               (call f "ocaml_fmt_exact_digits"
+                  [ dig; unbox_sized f m; untag f e ])
+         | _ -> assert false));
     ("ocaml_sa_gc_finalise", ary 3 (fun f -> function
          | [ kind; clos; v ] ->
              tag_int f
@@ -8981,6 +9037,18 @@ L_OK:
 @ocaml_gc_shadow_push(n: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    r = call @ocaml_gc_shadow_push_st(st, n)
+    return r
+
+// The push with the state in hand. Generated prologues load the
+// state pointer out of the shared buffer in one load, the way
+// allocation already did; going through ocaml_gc_state put a
+// modstate linear scan and two calls at the entry of every
+// generated function, and the sim profile put gc_state plus the
+// scan at a tenth of startup. Runtime helpers that hold no buffer
+// keep the wrapper above.
+@ocaml_gc_shadow_push_st(st: i64, n: i64) -> i64:
+L_ENTRY:
     top = load st+40 as i64
     bytes = mul n, 8
     nt = add top, bytes
@@ -9141,18 +9209,29 @@ L_1:
     store st+72, top as i64
     return
 
+// Roots, most of which are not pointers: a shadow stack is mostly
+// zeroed slots and immediates, and the globals are not much
+// better. The zero-and-odd test written out here is what keeps a
+// call per root word out of every pause; mark_value still makes
+// the real decision for the words that pass it.
 @ocaml_gc_mark_range(st: i64, p: i64, n: i64) -> void:
 L_ENTRY:
-    i = 0
+    nb = mul n, 8
+    fend = add p, nb
+    q = add p, 0
 L_C:
-    more = slt i, n
+    more = slt q, fend
     br more -> L_B, L_E
 L_B:
-    off = mul i, 8
-    q = add p, off
     v = load q+0 as i64
+    q = add q, 8
+    odd = and v, 1
+    br odd -> L_C, L_1
+L_1:
+    z = eq v, 0
+    br z -> L_C, L_2
+L_2:
     call @ocaml_gc_mark_value(st, v)
-    i = add i, 1
     jmp L_C
 L_E:
     return
@@ -11903,11 +11982,14 @@ L_2b:
     // The bucket pop and the carve, written out here: they answer
     // nearly every allocation, and the call to ocaml_gc_try was
     // most of what the fast path cost once the collector stopped
-    // collecting so often. A miss on both still goes to the full
-    // try, which rechecks them for a handful of instructions and
-    // then does the refills.
+    // collecting so often. A large request skips the buckets and
+    // still tries the carve block here, because try would ask it
+    // first anyway and a catalog parse makes thousands of strings
+    // past the bucket size. A miss still goes to the full try,
+    // which rechecks them for a handful of instructions and then
+    // does the refills.
     small = sle total, 128
-    br small -> L_FB, L_FT
+    br small -> L_FB, L_FC
 L_FB:
     idx = lshr total, 1
     offb = mul idx, 8
@@ -16030,23 +16112,25 @@ L_B:
 L_E:
     return pos
 
-// Little-endian base-10 digits times a small factor (2 or 5), so
-// the carry never reaches 10 and one pass settles everything.
-@ocaml_fmt_mul_small(dig: i64, nd: i64, k: i64) -> i64:
+// Base-1e9 limbs times a factor up to about 1.2e9: a limb times
+// the factor plus the carry stays inside i64 with room to spare,
+// and one pass covers nine decimal digits a limb.
+@ocaml_fmt_mul_limb(limbs: i64, nl: i64, k: i64) -> i64:
 L_ENTRY:
     carry = 0
     i = 0
 L_C:
-    more = slt i, nd
+    more = slt i, nl
     br more -> L_B, L_CARRY
 L_B:
-    p = add dig, i
-    d = load p+0 as u8
+    off = mul i, 8
+    p = add limbs, off
+    d = load p+0 as i64
     t = mul d, k
     t = add t, carry
-    q = sdiv t, 10
-    r = srem t, 10
-    store p+0, r as u8
+    q = sdiv t, 1000000000
+    r = srem t, 1000000000
+    store p+0, r as i64
     carry = add q, 0
     i = add i, 1
     jmp L_C
@@ -16054,12 +16138,113 @@ L_CARRY:
     some = sgt carry, 0
     br some -> L_CB, L_E
 L_CB:
-    p = add dig, nd
-    r = srem carry, 10
-    store p+0, r as u8
-    carry = sdiv carry, 10
-    nd = add nd, 1
+    off = mul nl, 8
+    p = add limbs, off
+    r = srem carry, 1000000000
+    store p+0, r as i64
+    carry = sdiv carry, 1000000000
+    nl = add nl, 1
     jmp L_CARRY
+L_E:
+    return nl
+
+// The exact decimal expansion of m * 2^e2 for a finite nonzero
+// double, as little-endian base-ten digits (values, not ASCII) in
+// dig, answering the digit count. m*5^1074 is the longest case at
+// well under 800 digits, so dig wants 1100 bytes and the limbs
+// never pass ninety. Chunked factors cut the passes by an order of
+// magnitude -- 5^13 and 2^30 both keep a limb times the factor
+// inside i64 -- and base 1e9 cuts what a pass touches by another,
+// which is the whole point: the shape this replaces multiplied
+// base-ten digits through OCaml refs for %.15g and unchunked SA
+// digits for string_of_float, and a program that serializes a
+// model catalog felt both. The value is digits * 10^q with q = e2
+// when e2 is negative and 0 otherwise, which the callers already
+// know, so it is not answered here.
+@ocaml_fmt_exact_digits(dig: i64, m0: i64, e2: i64) -> i64:
+L_ENTRY:
+    limbs = stack_alloc 1024
+    nl = 0
+    m = add m0, 0
+L_MDIG:
+    more = sgt m, 0
+    br more -> L_MDB, L_SCALE
+L_MDB:
+    off = mul nl, 8
+    p = add limbs, off
+    r = srem m, 1000000000
+    store p+0, r as i64
+    m = sdiv m, 1000000000
+    nl = add nl, 1
+    jmp L_MDIG
+L_SCALE:
+    neg = slt e2, 0
+    br neg -> L_NEG, L_POS
+L_NEG:
+    base = 5
+    chunk = 13
+    chunk_pow = 1220703125
+    n = sub 0, e2
+    jmp L_CHUNKS
+L_POS:
+    base = 2
+    chunk = 30
+    chunk_pow = 1073741824
+    n = add e2, 0
+L_CHUNKS:
+    big = sge n, chunk
+    br big -> L_CHUNK, L_REST
+L_CHUNK:
+    nl = call @ocaml_fmt_mul_limb(limbs, nl, chunk_pow)
+    n = sub n, chunk
+    jmp L_CHUNKS
+L_REST:
+    some = sgt n, 0
+    br some -> L_ONE, L_EXPAND
+L_ONE:
+    nl = call @ocaml_fmt_mul_limb(limbs, nl, base)
+    n = sub n, 1
+    jmp L_REST
+L_EXPAND:
+    nd = 0
+    i = 0
+    last = sub nl, 1
+L_LIMBS:
+    more = slt i, last
+    br more -> L_LIMB, L_TOP
+L_LIMB:
+    off = mul i, 8
+    p = add limbs, off
+    v = load p+0 as i64
+    j = 0
+L_NINE:
+    more9 = slt j, 9
+    br more9 -> L_DIGIT, L_NEXT
+L_DIGIT:
+    q = add dig, nd
+    r = srem v, 10
+    store q+0, r as u8
+    v = sdiv v, 10
+    nd = add nd, 1
+    j = add j, 1
+    jmp L_NINE
+L_NEXT:
+    i = add i, 1
+    jmp L_LIMBS
+L_TOP:
+    off = mul last, 8
+    p = add limbs, off
+    v = load p+0 as i64
+L_TOPC:
+    some = sgt v, 0
+    br some -> L_TOPD, L_E
+L_TOPD:
+    q = add dig, nd
+    r = srem v, 10
+    store q+0, r as u8
+    v = sdiv v, 10
+    nd = add nd, 1
+    jmp L_TOPC
 L_E:
     return nd
 
@@ -16111,37 +16296,14 @@ L_ISZERO:
     pos = call @ocaml_fmt_put(out, pos, 48)
     jmp L_FINISH
 L_DIGITS:
-    nd = 0
-L_MDIG:
-    more = sgt m, 0
-    br more -> L_MDB, L_SCALE
-L_MDB:
-    p = add dig, nd
-    r = srem m, 10
-    store p+0, r as u8
-    m = sdiv m, 10
-    nd = add nd, 1
-    jmp L_MDIG
-L_SCALE:
+    nd = call @ocaml_fmt_exact_digits(dig, m, e2)
     neg = slt e2, 0
-    br neg -> L_NEG, L_POS
-L_NEG:
-    k = 5
-    times = sub 0, e2
+    br neg -> L_QNEG, L_QPOS
+L_QNEG:
     q = add e2, 0
-    jmp L_MUL
-L_POS:
-    k = 2
-    times = add e2, 0
+    jmp L_EXACT
+L_QPOS:
     q = 0
-    jmp L_MUL
-L_MUL:
-    more = sgt times, 0
-    br more -> L_MULB, L_EXACT
-L_MULB:
-    nd = call @ocaml_fmt_mul_small(dig, nd, k)
-    times = sub times, 1
-    jmp L_MUL
 L_EXACT:
     a = sub nd, 1
     x = add a, q
@@ -17744,8 +17906,9 @@ let drain_bodies () =
     if g.max_args > 0 then
       Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
     if g.shadow_n > 0 then
-      Printf.bprintf bodies "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
-        g.shadow_n;
+      Printf.bprintf bodies
+        "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n"
+        bounce g.shadow_n;
     Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
     (* The emitter recorded this while the calls were written; asking
@@ -17793,8 +17956,9 @@ let print_init_func out (name, gb, carry_param, g) =
   if g.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
   if g.shadow_n > 0 then
-    Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
-      g.shadow_n;
+    Printf.bprintf out
+      "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n"
+      gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (func_text g)
 
@@ -20071,6 +20235,7 @@ let format_nativeint_rt fmt n = format_int_w 64 fmt (Int64.of_nativeint n)
    they are, and a string is the same word in its own clothing,
    rooted by the block for as long as the buffer can allocate. *)
 external fmt_as_string : int -> string = "%identity"
+external fmt_as_float : int -> float = "%identity"
 external fmt_arg : int array -> int -> int = "%array_unsafe_get"
 
 let fb_padded b padty width src off len =
@@ -20146,94 +20311,21 @@ let fmt_fast_int b conv signc hash padty width n =
   end;
   fb_padded b padty width dbuf !di (80 - !di)
 
-let fmt_fast spec args =
-  let b = fb_create () in
-  let len = string_length spec in
-  let i = ref 0 and ai = ref 0 in
-  let number () =
-    let n = ref 0 in
-    while string_unsafe_get spec !i <> ';' do
-      n := !n * 10 + (code (string_unsafe_get spec !i) - 48);
-      incr i
-    done;
-    incr i;
-    !n
-  in
-  while !i < len do
-    let c = string_unsafe_get spec !i in
-    incr i;
-    if c = 'L' then begin
-      let n = number () in
-      fb_ensure b n;
-      string_blit spec !i b.fb_bytes b.fb_len n;
-      b.fb_len <- b.fb_len + n;
-      i := !i + n
-    end else if c = 'C' then begin
-      fb_char b (chr (fmt_arg args !ai));
-      incr ai
-    end else if c = 'I' then begin
-      let conv = string_unsafe_get spec !i in
-      let signc = string_unsafe_get spec (!i + 1) in
-      let hash = string_unsafe_get spec (!i + 2) in
-      let padty = string_unsafe_get spec (!i + 3) in
-      i := !i + 4;
-      let width = number () in
-      fmt_fast_int b conv signc hash padty width (fmt_arg args !ai);
-      incr ai
-    end else begin
-      let padty = string_unsafe_get spec !i in
-      incr i;
-      let width = number () in
-      let text =
-        if c = 'S' then fmt_as_string (fmt_arg args !ai)
-        else if fmt_arg args !ai <> 0 then "true" else "false"
-      in
-      incr ai;
-      fb_padded b padty width (bytes_of_string text) 0 (string_length text)
-    end
-  done;
-  fb_contents b
-
 (* The exact decimal expansion of a finite nonzero double:
    little-endian base-ten digits in a bytes buffer, the digit count,
    and q with value = digits * 10^q. m*5^1074 is the longest case
-   at well under 800 digits, and a few hundred multiplications by a
-   small factor cost nothing next to the allocation they feed. *)
+   at well under 800 digits. The digits themselves are built in SA
+   (ocaml_fmt_exact_digits, base-1e9 limbs and chunked factors),
+   because the OCaml spelling multiplied one base-ten digit at a
+   time through refs and a %.15g cost 52 microseconds -- fine for a
+   program that prints a float, ruinous for one that serializes a
+   model catalog. *)
+external raw_fmt_exact : bytes -> int64 -> int -> int = "ocaml_sa_fmt_exact"
+
 let fmt_exact m0 e2 =
   let dig = bytes_create 1100 in
-  let nd = ref 0 in
-  let m = ref m0 in
-  while Int64.compare !m 0L > 0 do
-    bytes_unsafe_set dig !nd (chr (Int64.to_int (Int64.rem !m 10L)));
-    m := Int64.div !m 10L;
-    incr nd
-  done;
-  let mul_small k =
-    let carry = ref 0 in
-    for i = 0 to !nd - 1 do
-      let t = code (bytes_unsafe_get dig i) * k + !carry in
-      bytes_unsafe_set dig i (chr (t mod 10));
-      carry := t / 10
-    done;
-    while !carry > 0 do
-      bytes_unsafe_set dig !nd (chr (!carry mod 10));
-      carry := !carry / 10;
-      incr nd
-    done
-  in
-  (* Chunked factors: 5^13 and 2^30 both keep a digit times the
-     factor plus carry far inside a 63-bit int, and they cut the
-     number of passes over the digits by an order of magnitude,
-     which a program printing many floats would otherwise feel. *)
-  let rec power base chunk chunk_pow n =
-    if n >= chunk then begin mul_small chunk_pow; power base chunk chunk_pow (n - chunk) end
-    else for _ = 1 to n do mul_small base done
-  in
-  let q =
-    if e2 < 0 then begin power 5 13 1220703125 (-e2); e2 end
-    else begin power 2 30 1073741824 e2; 0 end
-  in
-  (dig, !nd, q)
+  let nd = raw_fmt_exact dig m0 e2 in
+  (dig, nd, if e2 < 0 then e2 else 0)
 
 (* Round the exact digits to [keep] significant digits, ties to
    even. The answer is big-endian digits, how many of them are real
@@ -20348,7 +20440,7 @@ let fmt_sci b rounded prec ec strip =
   end;
   fmt_exponent b ec x
 
-let format_float_rt fmt v =
+let rec format_float_rt fmt v =
   let len = string_length fmt in
   if len < 2 || string_unsafe_get fmt 0 <> '%' then fmt_bad "caml_format_float" fmt;
   let i = ref 1 in
@@ -20371,6 +20463,12 @@ let format_float_rt fmt v =
   (match conv with
    | 'f' | 'e' | 'E' | 'g' | 'G' -> ()
    | _ -> fmt_bad "caml_format_float" fmt);
+  fmt_float_c conv !fplus !fspace prec v
+
+(* One C float conversion, from the pieces rather than a spelling,
+   so fmt_fast -- whose specification the compiler already decoded
+   -- does not rebuild "%.15g" just to have it parsed back. *)
+and fmt_float_c conv fplus fspace prec v =
   let bits = Int64.bits_of_float v in
   let neg = Int64.compare bits 0L < 0 in
   let exp = Int64.to_int (Int64.logand (Int64.shift_right_logical bits 52) 2047L) in
@@ -20380,8 +20478,8 @@ let format_float_rt fmt v =
      %.0f of -0.4 is -0, and a negative NaN keeps its minus even
      under %+f, all probed against stock. *)
   if neg then fb_char b '-'
-  else if !fplus then fb_char b '+'
-  else if !fspace then fb_char b ' ';
+  else if fplus then fb_char b '+'
+  else if fspace then fb_char b ' ';
   let upper = conv = 'E' || conv = 'G' in
   if exp = 2047 then
     fb_string b
@@ -20432,6 +20530,67 @@ let format_float_rt fmt v =
                  fmt_sci b r (p - 1) (if upper then 'E' else 'e') true)
     end
   end;
+  fb_contents b
+
+let fmt_fast spec args =
+  let b = fb_create () in
+  let len = string_length spec in
+  let i = ref 0 and ai = ref 0 in
+  let number () =
+    let n = ref 0 in
+    while string_unsafe_get spec !i <> ';' do
+      n := !n * 10 + (code (string_unsafe_get spec !i) - 48);
+      incr i
+    done;
+    incr i;
+    !n
+  in
+  while !i < len do
+    let c = string_unsafe_get spec !i in
+    incr i;
+    if c = 'L' then begin
+      let n = number () in
+      fb_ensure b n;
+      string_blit spec !i b.fb_bytes b.fb_len n;
+      b.fb_len <- b.fb_len + n;
+      i := !i + n
+    end else if c = 'C' then begin
+      fb_char b (chr (fmt_arg args !ai));
+      incr ai
+    end else if c = 'I' then begin
+      let conv = string_unsafe_get spec !i in
+      let signc = string_unsafe_get spec (!i + 1) in
+      let hash = string_unsafe_get spec (!i + 2) in
+      let padty = string_unsafe_get spec (!i + 3) in
+      i := !i + 4;
+      let width = number () in
+      fmt_fast_int b conv signc hash padty width (fmt_arg args !ai);
+      incr ai
+    end else if c = 'F' then begin
+      let conv = string_unsafe_get spec !i in
+      let signc = string_unsafe_get spec (!i + 1) in
+      let padty = string_unsafe_get spec (!i + 2) in
+      i := !i + 3;
+      let width = number () in
+      let prec = number () in
+      let text =
+        fmt_float_c conv (signc = '+') (signc = 's') prec
+          (fmt_as_float (fmt_arg args !ai))
+      in
+      incr ai;
+      fb_padded b padty width (bytes_of_string text) 0 (string_length text)
+    end else begin
+      let padty = string_unsafe_get spec !i in
+      incr i;
+      let width = number () in
+      let text =
+        if c = 'S' then fmt_as_string (fmt_arg args !ai)
+        else if fmt_arg args !ai <> 0 then "true" else "false"
+      in
+      incr ai;
+      fb_padded b padty width (bytes_of_string text) 0 (string_length text)
+    end
+  done;
   fb_contents b
 
 (* caml_hexstring_of_float, straight from the bit pattern. A
