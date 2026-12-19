@@ -10,6 +10,12 @@ external spawn_native :
 external resize_native : Unix.file_descr -> int -> int -> unit
   = "ocaml_pty_resize"
 
+external term_restore_install : string -> unit
+  = "ocaml_term_restore_install"
+
+external term_restore_set_active : bool -> unit
+  = "ocaml_term_restore_set_active"
+
 let fails = ref 0
 
 let check name ok =
@@ -119,4 +125,21 @@ let () =
     (match resize_native master 80 24 with
      | () -> false
      | exception Unix.Unix_error _ -> true);
+  (* ococ 0.1.48's terminal-restore stubs. With the term_restore
+     exit capability on (bear a9b027e backend) install and
+     set_active answer unit; with it off they refuse by name
+     rather than faking an installed handler. Either way the
+     process must not die and set_active false leaves it
+     disarmed. *)
+  let restore_outcome =
+    match term_restore_install "\027[?25h\027[0m" with
+    | () ->
+        term_restore_set_active true;
+        term_restore_set_active false;
+        "installed"
+    | exception Failure msg -> msg
+  in
+  check "term_restore installs or refuses by name"
+    (restore_outcome = "installed"
+     || contains restore_outcome "term_restore");
   if !fails = 0 then print_endline "PTY OK" else exit 1

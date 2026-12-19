@@ -41,6 +41,8 @@
 @extern sys_exit(code: i32) -> void
 @extern sa_std_process_id() -> i64
 @extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+@extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32
+@extern sa_term_restore_set_active(active: i64) -> i32
 @extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
 @extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
 @extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
@@ -4149,6 +4151,24 @@ L_ENTRY:
     n = call @ocaml_str_len(name)
     m = call @ocaml_str_len(val)
     st = call @sa_env_set_var(&name, n, &val, m)
+    return st
+
+// Terminal restore on fatal signals (bear a9b027e). The backend
+// copies the sequence (255-byte cap), saves stdin's termios and
+// the owner pid at install, and its handler writes the sequence to
+// stdout and restores termios only while active and in the owner
+// process, then re-raises. Both exits answer 0 always; the
+// wrappers pass that through and unix.ml ignores it, matching the
+// C stubs, which return unit whatever sigaction did.
+@ocaml_u_term_restore_install(seq: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(seq)
+    st = call @sa_term_restore_install(&seq, n)
+    return st
+
+@ocaml_u_term_restore_set_active(active: i64) -> i64:
+L_ENTRY:
+    st = call @sa_term_restore_set_active(active)
     return st
 
 // spawn_command_ext is the process exit worth building on: the

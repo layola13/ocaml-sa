@@ -793,7 +793,7 @@ let vendored_included : string list ref = ref []
    the defaults flip here and nowhere else. *)
 let exit_capabilities =
   [ ("signals", 1); ("sigmask", 2); ("itimer", 4); ("ioctl", 8);
-    ("pty_fd", 16) ]
+    ("pty_fd", 16); ("term_restore", 32) ]
 
 let exits_enabled : string list ref =
   ref
@@ -804,6 +804,11 @@ let exits_enabled : string list ref =
             four are simply on. The itimer exits arrived under this
             pin (ba8dd15) but are not wired or verified yet, so that
             capability stays off and keeps refusing by name. *)
+         (* term_restore (bear a9b027e: sa_term_restore_install,
+            sa_term_restore_set_active) is not in the f4454a7 pin,
+            so it stays off until the pin raise; enabling it early
+            through OCAML_SA_EXITS against an a9b027e backend is
+            how the 0.1.48 retest runs before the pin moves. *)
          [ "signals"; "sigmask"; "ioctl"; "pty_fd" ]
      | Some v ->
          List.filter (fun x -> x <> "") (String.split_on_char ',' v))
@@ -5380,6 +5385,15 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_u_env_set", ary 2 (fun f -> function
          | [ a; b ] -> tag_int f (call f "ocaml_u_env_set" [ a; b ])
          | _ -> assert false));
+    ("ocaml_sa_u_term_restore_install", ary 1 (fun f -> function
+         | [ a ] ->
+             tag_int f (call f "ocaml_u_term_restore_install" [ a ])
+         | _ -> assert false));
+    ("ocaml_sa_u_term_restore_set_active", ary 1 (fun f -> function
+         | [ a ] ->
+             tag_int f
+               (call f "ocaml_u_term_restore_set_active" [ untag f a ])
+         | _ -> assert false));
     ("ocaml_sa_u_spawn", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_spawn" [ a; b; untag f c ]
          | _ -> assert false));
@@ -5510,6 +5524,24 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_pty_resize", { prim_arity = 3;
        prim_gen = (fun f _ loc rs ->
          apply_regs f (unit_value f loc "Unix" "pty_resize_stub") rs) });
+    (* ococ 0.1.48's terminal-restore C stubs (lib/term_stubs.c):
+       install takes the caller's restore escape sequence, set_active
+       flips the flag the signal handler consults. Both live in
+       unix.ml behind the term_restore exit capability, because a
+       backend before bear a9b027e answers the externs with its
+       exit-99 stub and the caller only ever wanted a best-effort
+       restore. Without the capability they raise by name, which
+       ococ's try wrappers swallow exactly as they swallow a
+       failed sigaction in the C. *)
+    ("ocaml_term_restore_install", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f
+           (unit_value f loc "Unix" "term_restore_install_stub") rs) });
+    ("ocaml_term_restore_set_active", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f
+           (unit_value f loc "Unix" "term_restore_set_active_stub")
+           rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
@@ -8081,6 +8113,8 @@ let runtime = {|
 @extern sys_exit(code: i32) -> void
 @extern sa_std_process_id() -> i64
 @extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
+@extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32
+@extern sa_term_restore_set_active(active: i64) -> i32
 @extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
 @extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
 @extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
@@ -12191,6 +12225,24 @@ L_ENTRY:
     n = call @ocaml_str_len(name)
     m = call @ocaml_str_len(val)
     st = call @sa_env_set_var(&name, n, &val, m)
+    return st
+
+// Terminal restore on fatal signals (bear a9b027e). The backend
+// copies the sequence (255-byte cap), saves stdin's termios and
+// the owner pid at install, and its handler writes the sequence to
+// stdout and restores termios only while active and in the owner
+// process, then re-raises. Both exits answer 0 always; the
+// wrappers pass that through and unix.ml ignores it, matching the
+// C stubs, which return unit whatever sigaction did.
+@ocaml_u_term_restore_install(seq: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(seq)
+    st = call @sa_term_restore_install(&seq, n)
+    return st
+
+@ocaml_u_term_restore_set_active(active: i64) -> i64:
+L_ENTRY:
+    st = call @sa_term_restore_set_active(active)
     return st
 
 // spawn_command_ext is the process exit worth building on: the
