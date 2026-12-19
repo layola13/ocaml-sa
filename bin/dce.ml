@@ -280,11 +280,11 @@ type offset = Num of int | Slot of string (* "key:index" *)
    decode sign-extends from that width. *)
 let pack_width signed a =
   let lo = ref 0 and hi = ref 0 in
-  Array.iter
-    (fun v ->
-      if v < !lo then lo := v;
-      if v > !hi then hi := v)
-    a;
+  for i = 0 to Array.length a - 1 do
+    let v = a.(i) in
+    if v < !lo then lo := v;
+    if v > !hi then hi := v
+  done;
   if (not signed && !lo < 0) || !lo < -0x80000000 || !hi > 0x7fffffff then
     invalid_arg
       (Printf.sprintf
@@ -301,14 +301,13 @@ let pack_ints_gen signed a =
   let w = pack_width signed a in
   let b = Bytes.create (1 + w * Array.length a) in
   Bytes.unsafe_set b 0 (Char.unsafe_chr w);
-  Array.iteri
-    (fun i v ->
-      let o = 1 + w * i in
-      for k = 0 to w - 1 do
-        Bytes.unsafe_set b (o + k)
-          (Char.unsafe_chr ((v lsr (8 * k)) land 0xff))
-      done)
-    a;
+  for i = 0 to Array.length a - 1 do
+    let v = a.(i) and o = 1 + w * i in
+    for k = 0 to w - 1 do
+      Bytes.unsafe_set b (o + k)
+        (Char.unsafe_chr ((v lsr (8 * k)) land 0xff))
+    done
+  done;
   b
 
 let pack_ints a = pack_ints_gen false a
@@ -1098,6 +1097,249 @@ let slot_name = function
   | Num off when off >= globals_base -> Some ("#" ^ string_of_int off)
   | Num _ -> None
 
+(* ---------- classification in place, by offset ----------
+ *
+ * The classifier used to be the cold build's largest single slice of
+ * frontend CPU after type-checking, and almost none of that time
+ * was classification. Measured on the big target (ococ 0.1.24, cold
+ * summaries, one job), it spent about 9s of CPU and allocated
+ * 7.2GB to describe about 170MB of text -- forty-two times the
+ * text. Reading the same text in place takes that segment to
+ * about 3.3s and 2.0GB in interleaved rounds against the old
+ * binary, with all 2394 summaries, the .sa and its index matching
+ * byte for byte; the evidence is in the frontend-cold readings.
+ * The
+ * shape of the waste is easy to see in hindsight. Each function
+ * first copied its body into an array of line strings, then
+ * [definition] and [store_shape] each walked that array cutting
+ * substrings out of every line, and the main loop cut each line
+ * again for [trim], [tokens], [refs_in] and [call_target], with
+ * [load_shape] re-derived up to four times for one instruction.
+ * The parse half shows what the same text should cost: it scans
+ * the fragment once for line offsets, hashes each function where
+ * it sits with [Digest.substring], and never re-derives a fact it
+ * already holds, so it does its half -- per-function MD5 and
+ * writing the summary included -- in under a third of the time,
+ * even though it still cuts a line string here and there. This
+ * section is the classifier brought to that discipline and a step
+ * past it, because classification asks so many more questions of
+ * each line that cutting the line out at all is what it cannot
+ * afford.
+ *
+ * Nothing about what the classifier decides changes here, and that
+ * is a constraint, not a hope. The summary format and
+ * [summary_version] stay exactly as they are, because a faster
+ * classifier that answers differently is a different pass, and
+ * the check that keeps this honest is that the summaries the new
+ * binary writes for the same corpus match the old binary's byte
+ * for byte, .sa included. That check reaches further than it
+ * sounds: Marshal preserves sharing, so the bytes also pin down
+ * things like a helper name in [c_pure_deps] being the same string
+ * object as the one in [c_pa], and a slot table numbered in the
+ * order the classifier first met each slot. The code below
+ * therefore keeps the old pass's order of discovery everywhere --
+ * registers numbered params first, then definitions in line order,
+ * then shadow mirrors as the main loop meets them; slot ids taken
+ * where the old code took them; edges by register filled in reverse
+ * line order, because the old code built them as a list and walked
+ * it as it stood.
+ *
+ * The mechanics, briefly. A line is a span of the fragment text,
+ * two offsets, and the shape readers below are [definition],
+ * [store_shape], [load_shape], [call_target], [tokens] and the
+ * rest spelled against spans instead of strings -- same shapes,
+ * same refusals (a subtracted symbolic slot is still unrecognised,
+ * a digit string that does not fit an OCaml int still makes the
+ * shape not match), with the string versions kept above for the
+ * cold paths that still want them, parse's init calls and the
+ * init-removal rewrite. One pass over the body reads every line's
+ * shapes into integer tables, so no later question re-reads a line
+ * to learn what it is. A string is cut out of the text only when
+ * the summary or a guard message actually keeps it: a distinct
+ * name the first time it matters, a symbolic slot that turned out
+ * to be a slot store or load, a vtable target, a line a guard is
+ * complaining about.
+ *
+ * Names need a table of their own, because the obvious move --
+ * hashing the span's substring -- is the allocation this section
+ * exists to remove. The table below hashes and compares the bytes
+ * where they sit, and an entry carries everything the classifier
+ * knows about one spelling: its register number if it has one, and
+ * its label's line in the helper check. Register numbers are
+ * assigned on demand rather than on insertion, since a name can
+ * enter the table long before anything makes it a register (the
+ * shadow stack is in there from the start, so a store through it
+ * compares as an integer), and the numbering has to follow the
+ * old pass's [reg_id] calls, not the table's. A lookup that misses
+ * stays a miss: most tokens are operators, types and function
+ * names, and interning them all would grow the table to no purpose. *)
+
+(* The byte readers below skip the bounds check, as the packed
+   table readers above do. Every span they are handed was cut from
+   line offsets the parse summary recorded for this same text, or
+   narrowed from one of those, so the check would only ever
+   re-prove what the offsets already say -- tens of millions of
+   times a cold build. *)
+let rec span_matches text i b s j =
+  i = b
+  || (String.unsafe_get text i = String.unsafe_get s j
+     && span_matches text (i + 1) b s (j + 1))
+
+let[@inline] span_eq text a b s =
+  b - a = String.length s && span_matches text a b s 0
+
+let[@inline] span_starts text a b s =
+  let m = String.length s in
+  b - a >= m && span_matches text a (a + m) s 0
+
+(* [is_ident] and [is_ident_start] as a table, because the token
+   scanner asks about every byte of every line and the predicates
+   are six comparisons each. 2 starts an identifier, 1 continues
+   one. *)
+let ident_class =
+  Bytes.init 256 (fun i ->
+      let c = Char.chr i in
+      if is_ident_start c then '\x02'
+      else if is_ident c then '\x01'
+      else '\x00')
+
+let rec ident_end text i b =
+  if
+    i < b
+    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
+       <> '\x00'
+  then ident_end text (i + 1) b
+  else i
+
+(* Where the identifier at [i] ends, or -1 when there is not one.
+   [ident_at] for spans, without the string. *)
+let[@inline] ident_span text i b =
+  if
+    i < b
+    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
+       = '\x02'
+  then ident_end text (i + 1) b
+  else -1
+
+let rec span_hash_from text i b h =
+  if i = b then h
+  else
+    span_hash_from text (i + 1) b
+      ((h lxor Char.code (String.unsafe_get text i)) * 1099511628211)
+
+let span_hash text a b =
+  (* FNV-1a over the bytes in place, with the high bits folded down
+     because the bucket index takes the low ones and register names
+     differ mostly in their last characters. *)
+  let h = span_hash_from text a b 1469598103934665603 in
+  h lxor (h lsr 29)
+
+type span_name = {
+  sn_name : string;
+  mutable sn_reg : int; (* register number, -1 until something assigns one *)
+  mutable sn_label : int; (* body line of this label, -1 for none *)
+}
+
+type name_table = {
+  mutable nt_buckets : int array; (* entry index + 1, 0 for empty *)
+  mutable nt_entries : span_name array;
+  mutable nt_count : int;
+  nt_first : bytes;
+    (* Which bytes any name in the table starts with. Most tokens
+       are not names at all -- operators, "as", "i64", "store",
+       labels, function names -- and a function's registers start
+       with two or three letters between them, so this one byte
+       read settles most lookups before the hash. It is the table's
+       own record, not an assumption about generated names: a
+       function whose registers start with every letter simply
+       stops benefiting. *)
+}
+
+let no_name = { sn_name = ""; sn_reg = -1; sn_label = -1 }
+
+let nt_create hint =
+  (* Sized from the body, because most functions are a few hundred
+     lines and a table that has to grow twice on the way there pays
+     for its own rehashing in the loop this section is trying to
+     make cheap. The growth path below is still there for the
+     functions whose name count the line count does not predict. *)
+  let rec pow2 c = if c >= hint then c else pow2 (2 * c) in
+  let cap = pow2 64 in
+  { nt_buckets = Array.make cap 0;
+    nt_entries = Array.make (max 16 (cap / 2)) no_name; nt_count = 0;
+    nt_first = Bytes.make 256 '\x00' }
+
+let rec nt_probe buckets entries mask text a b i =
+  let e = buckets.(i) in
+  if e = 0 then -1
+  else if span_eq text a b entries.(e - 1).sn_name then e - 1
+  else nt_probe buckets entries mask text a b ((i + 1) land mask)
+
+let[@inline] nt_find tbl text a b =
+  if
+    a < b
+    && Bytes.unsafe_get tbl.nt_first (Char.code (String.unsafe_get text a))
+       = '\x00'
+  then -1
+  else
+    let mask = Array.length tbl.nt_buckets - 1 in
+    nt_probe tbl.nt_buckets tbl.nt_entries mask text a b
+      (span_hash text a b land mask)
+
+let rec nt_place buckets mask i e =
+  if buckets.(i) = 0 then buckets.(i) <- e + 1
+  else nt_place buckets mask ((i + 1) land mask) e
+
+let nt_add tbl name =
+  if (tbl.nt_count + 1) * 2 > Array.length tbl.nt_buckets then begin
+    let buckets = Array.make (2 * Array.length tbl.nt_buckets) 0 in
+    let mask = Array.length buckets - 1 in
+    for e = 0 to tbl.nt_count - 1 do
+      let n = tbl.nt_entries.(e).sn_name in
+      nt_place buckets mask (span_hash n 0 (String.length n) land mask) e
+    done;
+    tbl.nt_buckets <- buckets
+  end;
+  if tbl.nt_count = Array.length tbl.nt_entries then begin
+    let bigger = Array.make (2 * tbl.nt_count) no_name in
+    Array.blit tbl.nt_entries 0 bigger 0 tbl.nt_count;
+    tbl.nt_entries <- bigger
+  end;
+  let e = tbl.nt_count in
+  tbl.nt_count <- e + 1;
+  tbl.nt_entries.(e) <- { sn_name = name; sn_reg = -1; sn_label = -1 };
+  if name <> "" then
+    Bytes.unsafe_set tbl.nt_first (Char.code name.[0]) '\x01';
+  let mask = Array.length tbl.nt_buckets - 1 in
+  nt_place tbl.nt_buckets mask
+    (span_hash name 0 (String.length name) land mask) e;
+  e
+
+let nt_intern_span tbl text a b =
+  match nt_find tbl text a b with
+  | -1 -> nt_add tbl (String.sub text a (b - a))
+  | e -> e
+
+let nt_intern_string tbl s =
+  match nt_find tbl s 0 (String.length s) with
+  | -1 -> nt_add tbl s
+  | e -> e
+
+(* The classifier's fixed vocabularies as span sets, built once.
+   Asking [pure_ops] as a list meant up to thirty-four comparisons
+   for every arithmetic line in the program, and the lines that
+   miss -- the roots, which are the ones that matter -- always paid
+   for all of them. The lists above stay the audited statement of
+   what is in each set; these are only how a span asks. *)
+let span_set words =
+  let tbl = nt_create (4 * List.length words) in
+  List.iter (fun w -> ignore (nt_intern_string tbl w)) words;
+  tbl
+
+let pure_ops_set = span_set pure_ops
+let pure_calls_set = span_set pure_calls
+let bounce_receivers_set = span_set bounce_receivers
+
 (* Classify one generated function. The context is exactly what the
    function cannot know from its own text and the cache key spells
    out: which chunk carries into it, if any, and whether its own
@@ -1107,68 +1349,253 @@ let slot_name = function
    top of the file. *)
 let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let nbody = it.i_end - it.i_head - 1 in
-  let body = Array.init nbody (fun k -> line_string text p (it.i_head + 1 + k)) in
-  let defs_of = Array.map definition body in
-  let stores_of = Array.map store_shape body in
-  let bounce_name = Option.value bounce ~default:"\000none" in
-  let reg_tbl = Hashtbl.create 64 in
-  let nregs = ref 0 in
-  let reg_id r =
-    match Hashtbl.find_opt reg_tbl r with
-    | Some i -> i
-    | None ->
-        let i = !nregs in
-        incr nregs;
-        Hashtbl.add reg_tbl r i;
-        i
+  (* The body's lines as offsets into the fragment. They are
+     contiguous, so one array of starts plus the last line's end
+     says where every line sits, which is what [line_range] answers
+     a line at a time from the parse summary's packed offsets. *)
+  let starts =
+    Array.init nbody (fun k -> packed_get p.p_off (it.i_head + 1 + k))
   in
-  List.iter (fun r -> ignore (reg_id r)) params;
-  let defs = Hashtbl.create 64 in
-  Array.iteri
-    (fun k _ ->
-      match defs_of.(k) with
-      | Some (r, _) ->
-          ignore (reg_id r);
-          Hashtbl.replace defs r
-            (k :: Option.value (Hashtbl.find_opt defs r) ~default:[])
-      | None -> ())
-    body;
+  let last_stop =
+    if nbody = 0 then 0 else snd (line_range text p (it.i_head + nbody))
+  in
+  let names = nt_create nbody in
+  let entry e = names.nt_entries.(e) in
+  (* Spellings the classifier compares against constantly go into
+     the table before anything else, register number or not, so
+     those comparisons are integer comparisons for the rest of the
+     function. A missing bounce stays -1: the old code compared
+     against "\000none", which no identifier can equal either. *)
+  let shadow_e = nt_intern_string names "v_shadow" in
+  let argbuf_e = nt_intern_string names "v_argbuf" in
+  let bounce_e =
+    match bounce with Some b -> nt_intern_string names b | None -> -1
+  in
+  let nregs = ref 0 in
+  let reg_of e =
+    let n = entry e in
+    if n.sn_reg < 0 then begin
+      n.sn_reg <- !nregs;
+      incr nregs
+    end;
+    n.sn_reg
+  in
+  List.iter (fun r -> ignore (reg_of (nt_intern_string names r))) params;
+  (* What each line is, read once. [ta]/[tb] bound the trimmed line,
+     and the rest are the old shape readers' answers in integers:
+     an entry index or -1 where a shape did not match, spans for the
+     names, and an offset as a number with [slot_b] -1, or as the
+     span of a symbolic slot's "key:index" with [slot_b] its end.
+     The slot's string is cut only if the line turns out to store or
+     load that slot, which most symbolic references -- a mirror's
+     base is never one, but a fresh block's offsets are numbers and
+     the buffer below the globals is a root -- never ask for. *)
+  let ta = Array.make nbody 0 and tb = Array.make nbody 0 in
+  let def_e = Array.make nbody (-1) and rhs_a = Array.make nbody 0 in
+  let st_a = Array.make nbody (-1) and st_b = Array.make nbody 0 in
+  let st_off = Array.make nbody 0 and st_slot_b = Array.make nbody (-1) in
+  let st_e = Array.make nbody (-1) in
+  let ld_a = Array.make nbody (-1) and ld_b = Array.make nbody 0 in
+  let ld_off = Array.make nbody 0 and ld_slot_b = Array.make nbody (-1) in
+  let ld_e = Array.make nbody (-1) in
+  let call_a = Array.make nbody (-1) and call_b = Array.make nbody 0 in
+  let trim_span a b =
+    let i = ref a and j = ref b in
+    while !i < b && (text.[!i] = ' ' || text.[!i] = '\t') do incr i done;
+    while !j > !i && (text.[!j - 1] = ' ' || text.[!j - 1] = '\t') do
+      decr j
+    done;
+    (!i, !j)
+  in
+  let offset_span j b =
+    (* [offset_at] against a span: just past a + or a -, at j - 1.
+       Answers the offset, the symbolic slot's end or -1, and where
+       the offset itself ends. The refusals are the string
+       version's, including the quiet one -- [int_of_string_opt]
+       said no to a digit string past an OCaml int, so a hash
+       constant spelled as an offset made the shape not match, and
+       it still does not. *)
+    if j < b && text.[j] = '\x01' then begin
+      let e = ref j in
+      while !e < b && text.[!e] <> '\x02' do incr e done;
+      if !e < b && text.[j - 1] = '+' then Some (j + 1, !e, !e + 1)
+      else None
+    end
+    else begin
+      let sign = if text.[j - 1] = '-' then -1 else 1 in
+      let k = ref j and v = ref 0 and bad = ref false in
+      while !k < b && text.[!k] >= '0' && text.[!k] <= '9' do
+        let d = Char.code text.[!k] - Char.code '0' in
+        if !v > (max_int - d) / 10 then bad := true else v := !v * 10 + d;
+        incr k
+      done;
+      if !k = j || !bad then None else Some (sign * !v, -1, !k)
+    end
+  in
+  for k = 0 to nbody - 1 do
+    let a0 = starts.(k) in
+    let b0 = if k + 1 < nbody then starts.(k + 1) - 1 else last_stop in
+    let a, b = trim_span a0 b0 in
+    ta.(k) <- a;
+    tb.(k) <- b;
+    (* "r = rhs". Registering the definition here, in line order
+       after the parameters, is what keeps the register numbering
+       the old pass's. *)
+    let j = ident_span text a b in
+    if
+      j >= 0 && j + 3 <= b && text.[j] = ' ' && text.[j + 1] = '='
+      && text.[j + 2] = ' '
+    then begin
+      let e = nt_intern_span names text a j in
+      def_e.(k) <- e;
+      ignore (reg_of e);
+      rhs_a.(k) <- j + 3
+    end;
+    (* "store base+off, value as ty", read whether or not the line
+       was a definition. No line is both -- a definition wants '='
+       where a store wants its base -- but the shape tables should
+       not have to know that. *)
+    if span_starts text a b "store " then begin
+      let j = ident_span text (a + 6) b in
+      if j >= 0 && j < b && (text.[j] = '+' || text.[j] = '-') then
+        match offset_span (j + 1) b with
+        | Some (off, slot_b, _) ->
+            st_a.(k) <- a + 6;
+            st_b.(k) <- j;
+            st_off.(k) <- off;
+            st_slot_b.(k) <- slot_b
+        | None -> ()
+    end;
+    (* The text the rest of the pass reads tokens and calls out of:
+       the right-hand side of a definition, the whole trimmed line
+       otherwise, exactly the old code's [text_rhs]. *)
+    let x = if def_e.(k) >= 0 then rhs_a.(k) else a in
+    if def_e.(k) >= 0 && span_starts text x b "load " then begin
+      let j = ident_span text (x + 5) b in
+      if j >= 0 && j < b && (text.[j] = '+' || text.[j] = '-') then
+        match offset_span (j + 1) b with
+        | Some (off, slot_b, e)
+          when e + 4 <= b && text.[e] = ' ' && text.[e + 1] = 'a'
+               && text.[e + 2] = 's' && text.[e + 3] = ' ' ->
+            ld_a.(k) <- x + 5;
+            ld_b.(k) <- j;
+            ld_off.(k) <- off;
+            ld_slot_b.(k) <- slot_b
+        | _ -> ()
+    end;
+    if span_starts text x b "call @" then begin
+      let j = ident_span text (x + 6) b in
+      if j >= 0 then begin
+        call_a.(k) <- x + 6;
+        call_b.(k) <- j
+      end
+    end
+  done;
+  let call_is k s = call_a.(k) >= 0 && span_eq text call_a.(k) call_b.(k) s in
+  let call_in k set =
+    call_a.(k) >= 0 && nt_find set text call_a.(k) call_b.(k) >= 0
+  in
   (* Registers the function really has. A mirror of an immediate
      names "as" where a register would sit, and that word gets a
      number below so the line can wait on it forever, exactly as it
      waited on the string; it must not join the operand sets, or
      every store in the function would need it. *)
   let nregs0 = !nregs in
-  let alloc_reg r =
-    match Hashtbl.find_opt defs r with
-    | Some [ k ] -> (
-        match defs_of.(k) with
-        | Some (_, rhs) -> call_target rhs = Some "ocaml_alloc"
-        | None -> false)
-    | _ -> false
+  (* The one definition of each register, -1 for none and -2 for
+     several, because "exactly one definition and it is ocaml_alloc"
+     is the only question anyone asks of the old definitions table.
+     Bases resolve to names in the same walk, and only now that
+     every definition is in the table, because a store may name a
+     register defined below it. A base nothing defined stays -1,
+     which compares unequal to everything the classifier asks
+     about, as an unknown string did. *)
+  let def_k = Array.make nregs0 (-1) in
+  for k = 0 to nbody - 1 do
+    if st_a.(k) >= 0 then st_e.(k) <- nt_find names text st_a.(k) st_b.(k);
+    if ld_a.(k) >= 0 then ld_e.(k) <- nt_find names text ld_a.(k) ld_b.(k);
+    if def_e.(k) >= 0 then begin
+      let r = (entry def_e.(k)).sn_reg in
+      def_k.(r) <- if def_k.(r) = -1 then k else -2
+    end
+  done;
+  let alloc_reg e =
+    if e < 0 then false
+    else
+      let r = (entry e).sn_reg in
+      r >= 0 && r < nregs0 && def_k.(r) >= 0
+      && call_is def_k.(r) "ocaml_alloc"
+  in
+  (* Tokens of one span, in buffers the function reuses. This is
+     [tokens] with the list and the strings left out: each token is
+     its span and the name it turned out to be, -1 for the
+     operators, types and function names that are nobody's
+     register. Symbolic slot references are stepped over whole, for
+     the reason [tokens] gives. *)
+  let tok_a = ref (Array.make 32 0) in
+  let tok_b = ref (Array.make 32 0) in
+  let tok_e = ref (Array.make 32 (-1)) in
+  let scan_tokens ?(limit = 0) a b =
+    let n = ref 0 and i = ref a in
+    while !i < b && (limit = 0 || !n < limit) do
+      if text.[!i] = '\x01' then begin
+        while !i < b && text.[!i] <> '\x02' do incr i done;
+        if !i < b then incr i
+      end
+      else if
+        Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text !i))
+        = '\x02'
+      then begin
+        let j = ident_end text (!i + 1) b in
+        if !n = Array.length !tok_a then begin
+          let grow arr v =
+            let bigger = Array.make (2 * !n) v in
+            Array.blit !arr 0 bigger 0 !n;
+            arr := bigger
+          in
+          grow tok_a 0;
+          grow tok_b 0;
+          grow tok_e (-1)
+        end;
+        !tok_a.(!n) <- !i;
+        !tok_b.(!n) <- j;
+        !tok_e.(!n) <- nt_find names text !i j;
+        incr n;
+        i := j
+      end
+      else incr i
+    done;
+    !n
   in
   (* The carry block this chunk answers with: the final return, when
      it returns a block this chunk allocated. Anything else and the
-     chunk simply has no carry stores to reason about. *)
-  let carry_out =
-    if not edge_out then None
+     chunk simply has no carry stores to reason about. The returned
+     spelling is looked up as it stands, spaces and all, so a return
+     of anything but a register's name finds nothing. *)
+  let carry_out_e =
+    if not edge_out then -1
     else
       let rec last k =
-        if k < 0 then None
-        else
-          let s = trim body.(k) in
-          if s = "" || starts_with body.(k) "//" then last (k - 1)
-          else if starts_with s "return " then
-            let r = trim (String.sub s 7 (String.length s - 7)) in
-            if alloc_reg r then Some r else None
-          else None
+        if k < 0 then -1
+        else if
+          ta.(k) = tb.(k)
+          || span_starts text starts.(k)
+               (if k + 1 < nbody then starts.(k + 1) - 1 else last_stop)
+               "//"
+        then last (k - 1)
+        else if span_starts text ta.(k) tb.(k) "return " then begin
+          let a, b = trim_span (ta.(k) + 7) tb.(k) in
+          let e = if a < b then nt_find names text a b else -1 in
+          if alloc_reg e then e else -1
+        end
+        else -1
       in
       last (nbody - 1)
   in
-  let carry_param =
+  let carry_param_e =
     match edge_in with
-    | Some _ -> ( match params with [ _; c ] -> Some c | _ -> None)
-    | None -> None
+    | Some _ -> (
+        match params with [ _; c ] -> nt_intern_string names c | _ -> -1)
+    | None -> -1
   in
   (* Closures this function builds, by register: the code pointer
      comes out of a vtable and lands in field 0, so a call through
@@ -1176,55 +1603,92 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      Only the outlined-helper question below uses this; an ordinary
      closure call stays a root whatever its target is. *)
   let closure_targets = Hashtbl.create 8 in
-  let code_regs = Hashtbl.create 8 in
-  Array.iteri
-    (fun k l ->
-      match defs_of.(k) with
-      | Some (r, rhs) when call_target rhs = Some "ocaml_code_of" ->
-          List.iter
-            (fun (kind, vt) ->
-              if kind = 2 && starts_with vt "VT_" then
-                Hashtbl.replace code_regs r
-                  (String.sub vt 3 (String.length vt - 3)))
-            (refs_in rhs)
-      | _ -> (
-          match stores_of.(k) with
-          | Some (base, Num 0) -> (
-              match tokens (trim l) with
-              | _ :: _ :: code :: _ ->
-                  Option.iter
-                    (Hashtbl.replace closure_targets base)
-                    (Hashtbl.find_opt code_regs code)
-              | _ -> ())
-          | _ -> ()))
-    body;
-  let outlined_apply rhs =
+  let code_regs = Array.make nregs0 None in
+  for k = 0 to nbody - 1 do
+    if def_e.(k) >= 0 && call_is k "ocaml_code_of" then begin
+      (* The &VT_ references of the right-hand side, which is all
+         [refs_in] was asked for here. The target string is one of
+         the few the summary keeps, and it is cut once and shared
+         by every closure and apply that names it, as it was when
+         it came out of a copied line. *)
+      for i = rhs_a.(k) to tb.(k) - 1 do
+        if text.[i] = '&' then begin
+          let j = ident_span text (i + 1) tb.(k) in
+          if j >= 0 && span_starts text (i + 1) j "VT_" then
+            code_regs.((entry def_e.(k)).sn_reg) <-
+              Some (String.sub text (i + 4) (j - i - 4))
+        end
+      done
+    end
+    else if st_a.(k) >= 0 && st_slot_b.(k) < 0 && st_off.(k) = 0 then begin
+      let n = scan_tokens ~limit:3 ta.(k) tb.(k) in
+      if n >= 3 && !tok_e.(2) >= 0 then begin
+        let r = (entry !tok_e.(2)).sn_reg in
+        if r >= 0 && r < nregs0 then
+          Option.iter
+            (fun target ->
+              let base =
+                if st_e.(k) >= 0 then st_e.(k)
+                else nt_intern_span names text st_a.(k) st_b.(k)
+              in
+              Hashtbl.replace closure_targets base target)
+            code_regs.(r)
+      end
+    end
+  done;
+  let outlined_apply k =
     (* call @ocaml_apply(clos, v_argbuf, n, bounce) on a closure
        built here, whose code is an outlined helper. Whether the
        helper only allocates is the program's question; the summary
        records which helper to ask about. *)
-    if call_target rhs <> Some "ocaml_apply" then None
-    else
-      match String.index_opt rhs '(' with
-      | Some i -> (
-          match ident_at rhs (i + 1) with
-          | Some (clos, _) -> (
-              match Hashtbl.find_opt closure_targets clos with
+    if not (call_is k "ocaml_apply") then None
+    else begin
+      let i = ref rhs_a.(k) in
+      while !i < tb.(k) && text.[!i] <> '(' do incr i done;
+      if !i >= tb.(k) then None
+      else
+        let j = ident_span text (!i + 1) tb.(k) in
+        if j < 0 then None
+        else
+          match nt_find names text (!i + 1) j with
+          | -1 -> None
+          | e -> (
+              match Hashtbl.find_opt closure_targets e with
               | Some target
                 when starts_with target "ocaml_fn_part_"
                      || starts_with target "ocaml_fn_array_fill_" ->
                   Some target
               | _ -> None)
-          | None -> None)
-      | None -> None
+    end
   in
   let slot_guard = ref None and carry_guards = ref [] in
   let trip_slot why =
-    if !slot_guard = None then slot_guard := Some why
+    if !slot_guard = None then slot_guard := Some (why ())
   in
   let trip_carry chunk why =
     if not (List.mem_assoc chunk !carry_guards) then
-      carry_guards := (chunk, why) :: !carry_guards
+      carry_guards := (chunk, why ()) :: !carry_guards
+  in
+  (* A line's text, for a guard message. Guards trip rarely and
+     their messages are the one place a whole line is worth cutting
+     out, which is also why the message is built behind a function
+     above: a second trip on a guard that already fired should not
+     pay for a message nobody will read. *)
+  let line_text k = String.sub text ta.(k) (tb.(k) - ta.(k)) in
+  (* "add cp, 0" and "return co", where the name in the middle is
+     one the table holds. *)
+  let span_is_name_between a b before e after =
+    let name = (entry e).sn_name in
+    let m = String.length before and n = String.length name in
+    b - a = m + n + String.length after
+    && span_matches text a (a + m) before 0
+    && span_eq text (a + m) (a + m + n) name
+    && span_eq text (a + m + n) b after
+  in
+  let slot_name_of off slot_b =
+    if slot_b >= 0 then Some (String.sub text off (slot_b - off))
+    else if off >= globals_base then Some ("#" ^ string_of_int off)
+    else None
   in
   let cls = Bytes.make nbody '\x01' in
   let arg = Array.make nbody 0 in
@@ -1232,162 +1696,193 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let carry_loads = ref [] in
   let pa = ref [] in
   let op_start = Array.make (nbody + 1) 0 in
-  let operands = ref [] and nop = ref 0 in
-  let by_reg = ref [] in (* (register, line) *)
+  let operands = ref (Array.make (max 16 (2 * nbody)) 0) and nop = ref 0 in
+  let by_r = Array.make nbody 0 and by_k = Array.make nbody 0 in
+  let nby = ref 0 in
   for k = 0 to nbody - 1 do
-    let l = body.(k) in
-    let s = trim l in
-    let def = defs_of.(k) in
-    let text_rhs = match def with Some (_, rhs) -> rhs | None -> s in
-    let text_toks = tokens text_rhs in
-    let toks = match def with Some (r, _) -> r :: text_toks | None -> text_toks in
+    let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
+    let ntok = scan_tokens x tb.(k) in
+    (* One walk over the tokens answers the guards and collects the
+       operands. The operands go in before the line's class is
+       known and trivia rolls the count back below, because the
+       alternative was walking the tokens again for the one line
+       in six that turns out to be a label. A register a shadow
+       mirror is about to number cannot be an operand either way:
+       its number is past [nregs0] by construction. *)
+    let flags = ref 0 in
+    op_start.(k) <- !nop;
+    for i = 0 to ntok - 1 do
+      let e = !tok_e.(i) in
+      if e >= 0 then begin
+        if e = bounce_e then flags := !flags lor 1;
+        if e = carry_param_e then flags := !flags lor 2;
+        if e = carry_out_e then flags := !flags lor 4;
+        let r = (entry e).sn_reg in
+        if r >= 0 && r < nregs0 then begin
+          if !nop = Array.length !operands then begin
+            let bigger = Array.make (2 * !nop) 0 in
+            Array.blit !operands 0 bigger 0 !nop;
+            operands := bigger
+          end;
+          !operands.(!nop) <- r;
+          incr nop
+        end
+      end
+    done;
     (* Guards first, while the line is in hand. The buffer may be
        loaded and stored at constant offsets, and it may be handed
        to an audited helper or an init chunk. Any other appearance
        -- arithmetic on it, a copy, a store of it into memory, a call
        this pass has not read -- means someone could reach a slot
-       this analysis cannot see. *)
-    (if bounce <> None && List.mem bounce_name toks then
+       this analysis cannot see. Membership in the line's tokens
+       includes the register a definition writes, as it did when
+       the tokens were a list with that register at its head. *)
+    (if
+       bounce_e >= 0
+       && (def_e.(k) = bounce_e || !flags land 1 <> 0)
+     then
        let allowed =
-         match stores_of.(k) with
-         | Some (b, _) when b = bounce_name -> true
-         | _ -> (
-             match def with
-             | Some (r, _) when r = bounce_name -> true (* main's make_bounce *)
-             | Some (_, rhs) -> (
-                 match load_shape rhs with
-                 | Some (b, _) when b = bounce_name -> true
-                 | _ -> (
-                     match call_target rhs with
-                     | Some c ->
-                         List.mem c bounce_receivers
-                         || starts_with c "ocaml_init_"
-                     | None -> false))
-             | None -> (
-                 match call_target s with
-                 | Some c ->
-                     List.mem c bounce_receivers || starts_with c "ocaml_init_"
-                 | None -> false))
+         st_e.(k) = bounce_e
+         || def_e.(k) = bounce_e (* main's make_bounce *)
+         || ld_e.(k) = bounce_e
+         || call_in k bounce_receivers_set
+         || (call_a.(k) >= 0
+             && span_starts text call_a.(k) call_b.(k) "ocaml_init_")
        in
        if not allowed then
-         trip_slot
-           (Printf.sprintf
-              "%s uses the shared buffer in a shape the pass has not \
-               audited (%s)"
-              it.i_name s));
+         trip_slot (fun () ->
+             Printf.sprintf
+               "%s uses the shared buffer in a shape the pass has not \
+                audited (%s)"
+               it.i_name (line_text k)));
     (* The carry guards are the same idea at a smaller scale: the
        incoming block is only loaded field by field, and the outgoing
        one is only filled, mirrored and returned. *)
-    (match (carry_param, edge_in) with
-     | Some cp, Some src when List.mem cp toks ->
+    (match edge_in with
+     | Some src
+       when carry_param_e >= 0
+            && (def_e.(k) = carry_param_e || !flags land 2 <> 0) ->
          let ok =
-           match def with
-           | Some (_, rhs) ->
-               rhs = "add " ^ cp ^ ", 0"
-               || (match load_shape rhs with
-                   | Some (b, Num _) -> b = cp
-                   | _ -> false)
-           | None -> false
+           def_e.(k) >= 0
+           && (span_is_name_between rhs_a.(k) tb.(k) "add " carry_param_e
+                 ", 0"
+              || (ld_e.(k) = carry_param_e && ld_slot_b.(k) < 0))
          in
          if not ok then
-           trip_carry src
-             (Printf.sprintf "%s uses its carry block as a whole (%s)"
-                it.i_name s)
+           trip_carry src (fun () ->
+               Printf.sprintf "%s uses its carry block as a whole (%s)"
+                 it.i_name (line_text k))
      | _ -> ());
-    (match carry_out with
-     | Some co when List.mem co text_toks ->
-         let ok =
-           match stores_of.(k) with
-           | Some (b, _) -> b = co || b = "v_shadow"
-           | None -> s = "return " ^ co
-         in
-         if not ok then
-           trip_carry it.i_name
-             (Printf.sprintf "its carry block escapes (%s)" s)
-     | _ -> ());
+    (if carry_out_e >= 0 && !flags land 4 <> 0 then
+       let ok =
+         if st_a.(k) >= 0 then st_e.(k) = carry_out_e || st_e.(k) = shadow_e
+         else
+           span_is_name_between ta.(k) tb.(k) "return " carry_out_e ""
+       in
+       if not ok then
+         trip_carry it.i_name (fun () ->
+             Printf.sprintf "its carry block escapes (%s)" (line_text k)));
     let tag, a =
-      if s = "" || starts_with l "//" then (cls_trivia, 0)
+      if
+        ta.(k) = tb.(k)
+        || span_starts text starts.(k)
+             (if k + 1 < nbody then starts.(k + 1) - 1 else last_stop)
+             "//"
+      then (cls_trivia, 0)
       else if
-        String.length s > 1
-        && s.[String.length s - 1] = ':'
-        && ident_at s 0 |> Option.map snd = Some (String.length s - 1)
+        tb.(k) - ta.(k) > 1
+        && text.[tb.(k) - 1] = ':'
+        && ident_span text ta.(k) tb.(k) = tb.(k) - 1
       then (cls_trivia, 0) (* labels always stay *)
-      else
-        match stores_of.(k) with
-        | Some ("v_shadow", _) -> (
-            match toks with
-            | _ :: _ :: r :: _ -> (cls_shadow, reg_id r)
-            | _ -> (cls_root, 0))
-        | Some (base, off) when base = bounce_name && slot_name off <> None ->
-            (cls_slot_store, slot_id (Option.get (slot_name off)))
-        | Some (base, Num off) when Some base = carry_out ->
-            (cls_carry_store, off)
-        | Some (base, _) when alloc_reg base -> (cls_fresh, reg_id base)
-        | Some _ -> (cls_root, 0)
-        | None -> (
-            match def with
-            | Some (r, rhs) -> (
-                match call_target rhs with
-                | Some c ->
-                    if List.mem c pure_calls then (cls_pure, reg_id r)
-                    else (
-                      match outlined_apply rhs with
-                      | Some target ->
-                          let i = List.length !pa in
-                          pa := (reg_id r, target) :: !pa;
-                          (cls_apply, i)
-                      | None -> (cls_root, 0))
-                | None ->
-                    if load_shape rhs <> None || is_integer rhs then
-                      (cls_pure, reg_id r)
-                    else
-                      let first =
-                        match String.index_opt rhs ' ' with
-                        | Some i -> String.sub rhs 0 i
-                        | None -> rhs
-                      in
-                      (* Division is on the pure list because the
-                         generator guards it: the branch that raises
-                         Division_by_zero is a root and stays, so
-                         dropping an unused quotient cannot drop the
-                         exception. Loads are pure for a related
-                         reason -- generated loads read blocks a test
-                         already validated, and a checked recursive-
-                         module field keeps its null test, which needs
-                         the loaded word. *)
-                      if List.mem first pure_ops then (cls_pure, reg_id r)
-                      else (cls_root, 0))
+      else if st_a.(k) >= 0 then
+        if st_e.(k) = shadow_e then
+          (* The third token of the line, the register a definition
+             would have put at the head counted if there were one. *)
+          let i = if def_e.(k) >= 0 then 1 else 2 in
+          if ntok > i then
+            ( cls_shadow,
+              reg_of
+                (if !tok_e.(i) >= 0 then !tok_e.(i)
+                 else nt_intern_span names text !tok_a.(i) !tok_b.(i)) )
+          else (cls_root, 0)
+        else if
+          st_e.(k) = bounce_e && bounce_e >= 0
+          && (st_slot_b.(k) >= 0 || st_off.(k) >= globals_base)
+        then
+          ( cls_slot_store,
+            slot_id (Option.get (slot_name_of st_off.(k) st_slot_b.(k))) )
+        else if
+          carry_out_e >= 0 && st_e.(k) = carry_out_e && st_slot_b.(k) < 0
+        then (cls_carry_store, st_off.(k))
+        else if alloc_reg st_e.(k) then (cls_fresh, reg_of st_e.(k))
+        else (cls_root, 0)
+      else if def_e.(k) >= 0 then
+        if call_a.(k) >= 0 then
+          if call_in k pure_calls_set then (cls_pure, reg_of def_e.(k))
+          else (
+            match outlined_apply k with
+            | Some target ->
+                let i = List.length !pa in
+                pa := (reg_of def_e.(k), target) :: !pa;
+                (cls_apply, i)
             | None -> (cls_root, 0))
+        else if ld_a.(k) >= 0 || begin
+                  (* [is_integer] on the right-hand side, trimmed
+                     again because a definition may spell extra
+                     spaces after its '='. *)
+                  let a, b = trim_span rhs_a.(k) tb.(k) in
+                  let i = if a < b && text.[a] = '-' then a + 1 else a in
+                  let rec digits j =
+                    j = b
+                    || (text.[j] >= '0' && text.[j] <= '9'
+                       && digits (j + 1))
+                  in
+                  i < b && digits i
+                end
+        then (cls_pure, reg_of def_e.(k))
+        else
+          let e = ref rhs_a.(k) in
+          while !e < tb.(k) && text.[!e] <> ' ' do incr e done;
+          (* Division is on the pure list because the generator
+             guards it: the branch that raises Division_by_zero is a
+             root and stays, so dropping an unused quotient cannot
+             drop the exception. Loads are pure for a related reason
+             -- generated loads read blocks a test already validated,
+             and a checked recursive-module field keeps its null
+             test, which needs the loaded word. *)
+          if nt_find pure_ops_set text rhs_a.(k) !e >= 0 then
+            (cls_pure, reg_of def_e.(k))
+          else (cls_root, 0)
+      else (cls_root, 0)
     in
     Bytes.set cls k (Char.chr tag);
     arg.(k) <- a;
-    op_start.(k) <- !nop;
-    if tag <> cls_trivia then
-      List.iter
-        (fun t ->
-          match Hashtbl.find_opt reg_tbl t with
-          | Some i when i < nregs0 -> operands := i :: !operands; incr nop
-          | _ -> ())
-        text_toks;
+    if tag = cls_trivia then nop := op_start.(k);
     (* The load this line makes, if it reads a slot or a carry field.
        Recorded whatever the class is, as the old pass did, though a
        load is a pure definition in every shape the generator emits. *)
-    (match def with
-     | Some (_, rhs) -> (
-         match load_shape rhs with
-         | Some (b, off) when b = bounce_name -> (
-             match slot_name off with
-             | Some name -> load.(k) <- slot_id name + 1
-             | None -> ())
-         | Some (b, Num off) when Some b = carry_param ->
-             let i = List.length !carry_loads in
-             carry_loads := off :: !carry_loads;
-             load.(k) <- -(i + 1)
-         | _ -> ())
-     | None -> ());
-    if tag = cls_pure || tag = cls_shadow || tag = cls_fresh then
-      by_reg := (a, k) :: !by_reg
-    else if tag = cls_apply then by_reg := (fst (List.hd !pa), k) :: !by_reg
+    (if ld_a.(k) >= 0 then
+       if bounce_e >= 0 && ld_e.(k) = bounce_e then
+         (match slot_name_of ld_off.(k) ld_slot_b.(k) with
+          | Some name -> load.(k) <- slot_id name + 1
+          | None -> ())
+       else if
+         carry_param_e >= 0 && ld_e.(k) = carry_param_e && ld_slot_b.(k) < 0
+       then begin
+         let i = List.length !carry_loads in
+         carry_loads := ld_off.(k) :: !carry_loads;
+         load.(k) <- -(i + 1)
+       end);
+    if tag = cls_pure || tag = cls_shadow || tag = cls_fresh then begin
+      by_r.(!nby) <- a;
+      by_k.(!nby) <- k;
+      incr nby
+    end
+    else if tag = cls_apply then begin
+      by_r.(!nby) <- fst (List.hd !pa);
+      by_k.(!nby) <- k;
+      incr nby
+    end
   done;
   op_start.(nbody) <- !nop;
   let pa = Array.of_list (List.rev !pa) in
@@ -1415,59 +1910,59 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         || starts_with it.i_name "ocaml_fn_array_fill_")
     then (false, [])
     else begin
-      let labels = Hashtbl.create 16 in
-      Array.iteri
-        (fun k l ->
-          let s = trim l in
-          if
-            String.length s > 1
-            && s.[String.length s - 1] = ':'
-            && Option.map snd (ident_at s 0) = Some (String.length s - 1)
-          then
-            Hashtbl.replace labels (String.sub s 0 (String.length s - 1)) k)
-        body;
-      let forward k l =
-        List.for_all
-          (fun t ->
-            match Hashtbl.find_opt labels t with Some j -> j > k | None -> true)
-          (tokens l)
+      for k = 0 to nbody - 1 do
+        if
+          tb.(k) - ta.(k) > 1
+          && text.[tb.(k) - 1] = ':'
+          && ident_span text ta.(k) tb.(k) = tb.(k) - 1
+        then
+          (entry (nt_intern_span names text ta.(k) (tb.(k) - 1))).sn_label <-
+            k
+      done;
+      let forward k =
+        let n = scan_tokens ta.(k) tb.(k) in
+        let ok = ref true in
+        for i = 0 to n - 1 do
+          if !tok_e.(i) >= 0 then begin
+            let j = (entry !tok_e.(i)).sn_label in
+            if j >= 0 && j <= k then ok := false
+          end
+        done;
+        !ok
       in
-      let array_regs =
-        if not (starts_with it.i_name "ocaml_fn_array_fill_") then []
-        else
-          let clos =
-            match params with [ c; _; _ ] -> Some c | _ -> None
-          in
-          Array.fold_left
-            (fun acc l ->
-              match definition l with
-              | Some (r, rhs) -> (
-                  match (load_shape rhs, clos) with
-                  | Some (b, Num 24), Some c when b = c -> r :: acc
-                  | _ ->
-                      if call_target rhs = Some "ocaml_apply" then r :: acc
-                      else acc)
-              | None -> acc)
-            [] body
-      in
+      let array_regs = Array.make nregs0 false in
+      if starts_with it.i_name "ocaml_fn_array_fill_" then begin
+        let clos_e =
+          match params with [ c; _; _ ] -> nt_intern_string names c | _ -> -1
+        in
+        for k = 0 to nbody - 1 do
+          if def_e.(k) >= 0 then
+            if
+              (clos_e >= 0 && ld_e.(k) = clos_e && ld_slot_b.(k) < 0
+              && ld_off.(k) = 24)
+              || call_is k "ocaml_apply"
+            then array_regs.((entry def_e.(k)).sn_reg) <- true
+        done
+      end;
       let ok = ref true in
       for k = 0 to nbody - 1 do
         let tag = Char.code (Bytes.get cls k) in
         if tag = cls_slot_store || tag = cls_carry_store then ok := false
         else if tag = cls_root then begin
-          let s = trim body.(k) in
           let allowed =
-            starts_with s "return"
-            || ((starts_with s "jmp " || starts_with s "br ") && forward k s)
-            || (match store_shape s with
-                | Some ("v_argbuf", _) -> true
-                | Some (base, _) -> List.mem base array_regs
-                | None -> false)
-            || (match definition s with
-                | Some ("v_shadow", rhs) ->
-                    call_target rhs = Some "ocaml_gc_shadow_push"
-                | Some ("v_argbuf", rhs) -> starts_with rhs "stack_alloc "
-                | _ -> false)
+            span_starts text ta.(k) tb.(k) "return"
+            || ((span_starts text ta.(k) tb.(k) "jmp "
+                || span_starts text ta.(k) tb.(k) "br ")
+               && forward k)
+            || (st_a.(k) >= 0
+               && (st_e.(k) = argbuf_e
+                  || (st_e.(k) >= 0
+                     &&
+                     let r = (entry st_e.(k)).sn_reg in
+                     r >= 0 && r < nregs0 && array_regs.(r))))
+            || (def_e.(k) = shadow_e && call_is k "ocaml_gc_shadow_push")
+            || (def_e.(k) = argbuf_e
+               && span_starts text rhs_a.(k) tb.(k) "stack_alloc ")
           in
           if not allowed then ok := false
         end
@@ -1476,21 +1971,27 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     end
   in
   let by_reg_start = Array.make (!nregs + 1) 0 in
-  List.iter (fun (r, _) -> by_reg_start.(r + 1) <- by_reg_start.(r + 1) + 1) !by_reg;
+  for i = 0 to !nby - 1 do
+    by_reg_start.(by_r.(i) + 1) <- by_reg_start.(by_r.(i) + 1) + 1
+  done;
   for i = 1 to !nregs do
     by_reg_start.(i) <- by_reg_start.(i) + by_reg_start.(i - 1)
   done;
   let by_reg_flat = Array.make by_reg_start.(!nregs) 0 in
   let cursor = Array.copy by_reg_start in
-  List.iter
-    (fun (r, k) ->
-      by_reg_flat.(cursor.(r)) <- k;
-      cursor.(r) <- cursor.(r) + 1)
-    !by_reg;
+  (* Reverse line order, because the old pass collected these edges
+     as a list and filled the table walking it as it stood. The
+     worklist does not care which of a register's lines it meets
+     first, but the summary's bytes do, and keeping them identical
+     is the check this whole section is held to. *)
+  for i = !nby - 1 downto 0 do
+    by_reg_flat.(cursor.(by_r.(i))) <- by_k.(i);
+    cursor.(by_r.(i)) <- cursor.(by_r.(i)) + 1
+  done;
   let c_blob, c_offsets =
     blob_of
       [ cls; pack_ints_signed arg; pack_ints op_start;
-        pack_ints (Array.of_list (List.rev !operands));
+        pack_ints (Array.sub !operands 0 !nop);
         pack_ints_signed load;
         pack_ints_signed (Array.of_list (List.rev !carry_loads));
         pack_ints by_reg_start; pack_ints by_reg_flat ]
