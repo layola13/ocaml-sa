@@ -805,11 +805,9 @@ let exits_enabled : string list ref =
             pin (ba8dd15) but are not wired or verified yet, so that
             capability stays off and keeps refusing by name. *)
          (* term_restore (bear a9b027e: sa_term_restore_install,
-            sa_term_restore_set_active) is not in the f4454a7 pin,
-            so it stays off until the pin raise; enabling it early
-            through OCAML_SA_EXITS against an a9b027e backend is
-            how the 0.1.48 retest runs before the pin moves. *)
-         [ "signals"; "sigmask"; "ioctl"; "pty_fd" ]
+            sa_term_restore_set_active) joined the pin at 5333edd,
+            so it is on like the other four. *)
+         [ "signals"; "sigmask"; "ioctl"; "pty_fd"; "term_restore" ]
      | Some v ->
          List.filter (fun x -> x <> "") (String.split_on_char ',' v))
 
@@ -5410,6 +5408,9 @@ and external_prims : (string * prim_entry) list =
              tag_int f
                (call f "ocaml_u_term_restore_set_active" [ untag f a ])
          | _ -> assert false));
+    ("ocaml_sa_u_env_unset", ary 1 (fun f -> function
+         | [ a ] -> tag_int f (call f "ocaml_u_env_unset" [ a ])
+         | _ -> assert false));
     ("ocaml_sa_u_spawn", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_spawn" [ a; b; untag f c ]
          | _ -> assert false));
@@ -5558,6 +5559,14 @@ and external_prims : (string * prim_entry) list =
          apply_regs f
            (unit_value f loc "Unix" "term_restore_set_active_stub")
            rs) });
+    (* ococ 0.1.42 added a third pty C stub, ocaml_unsetenv: a bare
+       unsetenv(3) whose result the C ignores. It lives in unix.ml
+       beside putenv, because that layer keeps the environment's
+       truth and a removal has to move both its list and the
+       backend table Sys.getenv reads. *)
+    ("ocaml_unsetenv", { prim_arity = 1;
+       prim_gen = (fun f _ loc rs ->
+         apply_regs f (unit_value f loc "Unix" "unsetenv_stub") rs) });
     ("ocaml_sa_u_epoll", ary 3 (fun f -> function
          | [ a; b; c ] -> call f "ocaml_u_epoll" [ a; b; untag f c ]
          | _ -> assert false));
@@ -8131,6 +8140,7 @@ let runtime = {|
 @extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
 @extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32
 @extern sa_term_restore_set_active(active: i64) -> i32
+@extern sa_env_remove_var(&name: ptr, nlen: u64) -> i64
 @extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
 @extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
 @extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
@@ -12259,6 +12269,12 @@ L_ENTRY:
 @ocaml_u_term_restore_set_active(active: i64) -> i64:
 L_ENTRY:
     st = call @sa_term_restore_set_active(active)
+    return st
+
+@ocaml_u_env_unset(name: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(name)
+    st = call @sa_env_remove_var(&name, n)
     return st
 
 // spawn_command_ext is the process exit worth building on: the

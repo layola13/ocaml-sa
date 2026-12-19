@@ -43,6 +43,7 @@
 @extern sa_env_set_var(&name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i64
 @extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32
 @extern sa_term_restore_set_active(active: i64) -> i32
+@extern sa_env_remove_var(&name: ptr, nlen: u64) -> i64
 @extern sa_fs_chown(&path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
 @extern sa_fs_chroot(&path: ptr, path_len: u64) -> i64
 @extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i64
@@ -4169,6 +4170,12 @@ L_ENTRY:
 @ocaml_u_term_restore_set_active(active: i64) -> i64:
 L_ENTRY:
     st = call @sa_term_restore_set_active(active)
+    return st
+
+@ocaml_u_env_unset(name: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(name)
+    st = call @sa_env_remove_var(&name, n)
     return st
 
 // spawn_command_ext is the process exit worth building on: the

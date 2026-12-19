@@ -19,17 +19,21 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm f4454a7, raised from f8a20a0
-# after the pin queue walked the chain segment by segment
-# (segments 0-31 in full, 32-65 for correctness, all green). The
-# chain brings the srem-by-a-power-of-two fix (5dd6ed3), direct
+# The backend pin is bear-ocaml-asm 5333edd, raised from f4454a7
+# (muse approved 2026-12-19 after the cache-key retest below).
+# The f4454a7-to-5333edd chain brings the cache_key single-file
+# fast path (5333edd), the double-take slot fix (7ea9b79), the
+# term_restore and unsetenv exits (a9b027e), the depth-2 frame
+# fix (26feb8c) and the http buffer work, on top of what the
+# f4454a7 raise brought: the srem-by-a-power-of-two fix
+# (5dd6ed3), direct
 # .o emission (7fc4ec6) with the movsx m32 shape (0c78d59) and
 # the encoder cuts after it, on top of everything f8a20a0 had:
 # batch build-asm with its content cache (9449e68), leaf inlining,
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-f44/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-533/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)
@@ -49,8 +53,10 @@ export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
 # (exit 139) at the f4454a7 pin, bisect puts 55's first bad at
 # 623d977 and 33's at b30fa90 (body 128 / multi 8 widening the
 # same shape), and SA_INLINE_DEPTH2=0 alone makes both match
-# stock again. Off until bear fixes it; the backend cache key
-# carries the switch. Dispatched to bear with the bisect.
+# stock again. Bear's frame fix 26feb8c is in the 5333edd pin;
+# the switch stays off until corpus 33/55 retest green with it
+# removed at this pin, because the raise itself is this
+# section's variable. The backend cache key carries it.
 export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
@@ -121,12 +127,13 @@ if [ "${1:-}" = "--project" ]; then
   BUILD="$DIR/_ocaml_sa_build"; mkdir -p "$BUILD"
   # bear's batch content cache lives with the project's other
   # caches, so deleting the units directory beside the binary
-  # doesn't throw it away. It is opt-in
-  # (OCAML_SA_BACKEND_CACHE=1) since its cold key computation
-  # was measured at about 109s of CPU on ococ's 321 chunks,
-  # three times the backend's real work; our own .o stamps
-  # cover the common rebuilds, and scripts/split_units.py says
-  # exactly which corner cases now recompile instead of hit.
+  # doesn't throw it away. It was opt-in while its cold key
+  # computation cost about 109s of CPU on ococ's 321 chunks;
+  # bear's 5333edd single-file fast path cut that to about
+  # 1.2s (cold cache 31.50s wall against 31.50s no cache on
+  # the same 320 chunks, hot 3.18s all hits), so at this pin
+  # the cache is back on by default. OCAML_SA_NO_CACHE=1
+  # turns it off; scripts/split_units.py carries the detail.
   BACKEND_CACHE_ARGS=(--backend-cache-dir "$BUILD/.backend-cache")
   cd "$DIR"
   shopt -s nullglob
@@ -242,14 +249,12 @@ if [ -n "$SEPARATE" ]; then
   python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT" \
     "${BACKEND_CACHE_ARGS[@]}"
 else
-  if [ -z "${OCAML_SA_BACKEND_CACHE:-}" ] || [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
-    # No backend cache by default, for the same measured reason
-    # as the project path: one 2MB chunk took 5.82s with a cold
-    # cache against 0.67s without, and the key is computed
-    # before anyone knows whether it will hit.
+  if [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
     "$SA" build-asm "$OUT.sa" -o "$OUT.s"
   else
-    # Opted in, one file goes through bear's batch cache: the key
+    # One file goes through bear's batch cache by default at
+    # the 5333edd pin, for the measured reason on the project
+    # path above: the key
     # digests the .sa and its dependency manifest plus the
     # backend's own fingerprint, so recompiling an unchanged
     # program copies the .s instead of re-emitting it. Batch

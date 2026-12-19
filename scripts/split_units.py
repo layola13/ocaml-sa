@@ -1326,8 +1326,8 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     pool takes them in order, so the scheduling this script used
     to do itself survives the move.
 
-    That backend cache is opt-in since 2026-12-19
-    (OCAML_SA_BACKEND_CACHE=1), because at the f4454a7 pin its
+    That backend cache was opt-in at the f4454a7 pin
+    (OCAML_SA_BACKEND_CACHE=1), because there its
     cold key computation costs far more than the work it can
     save: on ococ 0.1.24's 321 chunks, none of which imports
     anything, dependency_manifest plus digest plus the env scan
@@ -1337,20 +1337,17 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     cases before the backend runs at all -- a hot no-op never
     reaches the splitter, and an unchanged chunk keeps its .o
     on a digest of its content, the backend's identity, every
-    SA_* switch and the mode -- so turning the backend cache
-    off changes no output, only who recomputes what. The cases
-    it used to catch now simply recompile: a chunk reverted to
-    an earlier text goes through the backend again (its stamp
-    described the edited text), a deleted units directory
-    rebuilds every chunk, chunks two builds share are built by
-    each, and switching the asm mode back rebuilds instead of
-    hitting. Correctness never depended on it; a hit and a
-    recompile are the same object by construction of the key.
-    The switch stays so the two configurations can be compared
-    in one tree, and so the cache can come back by default once
-    bear's key computation is priced like the chunks it keys.
-    It is deliberately not in any stamp: stamps name outputs,
-    and this switch does not change one.
+    SA_* switch and the mode -- so the backend cache changes
+    no output, only who recomputes what. Bear's 5333edd
+    single-file fast path priced the key like the chunks it
+    keys (same 320 ococ 0.1.24 chunks: no cache 31.50s wall /
+    33.70s CPU, cold cache 31.50s / 34.85s, hot cache 3.18s /
+    1.26s with 320/320 hits), so at the 5333edd pin the cache
+    is back on by default and OCAML_SA_NO_CACHE=1 is the off
+    switch for comparison. Correctness never depended on it;
+    a hit and a recompile are the same object by construction
+    of the key. The switch is deliberately not in any stamp:
+    stamps name outputs, and this switch does not change one.
 
     --timing is on so the summary can say hits and misses instead
     of guessing, and the per-file totals sum to the backend work
@@ -1385,8 +1382,7 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
         cmd.append("--object")
         if mode == "object+direct-o":
             cmd.append("--emit-obj")
-    if (cache_dir and os.environ.get("OCAML_SA_BACKEND_CACHE")
-            and not os.environ.get("OCAML_SA_NO_CACHE")):
+    if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
         cmd += ["--cache-dir", cache_dir]
     cmd += paths
     t0 = time.time()
@@ -1712,8 +1708,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--dir")
     ap.add_argument("--backend-cache-dir",
-                    help="bear's batch content cache, used only with "
-                         "OCAML_SA_BACKEND_CACHE=1; defaults to "
+                    help="bear's batch content cache, on by default "
+                         "at the 5333edd pin (OCAML_SA_NO_CACHE=1 "
+                         "turns it off); defaults to "
                          "<units>/.backend-cache")
     ap.add_argument("--jobs", type=int,
                     default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
