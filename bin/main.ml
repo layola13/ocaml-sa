@@ -5275,6 +5275,11 @@ and external_prims : (string * prim_entry) list =
          tag_int f (call f "ocaml_raw_command" [ c ])));
     ("ocaml_sa_raw_argv", one (fun f _ _ _ -> call f "ocaml_raw_argv" []));
     ("ocaml_sa_raw_getcwd", one (fun f _ _ _ -> call f "ocaml_raw_getcwd" []));
+    (* ococ's own stub shape (lib/shell_select.ml): kind 0=sysname,
+       1=machine, 2=release, anything else or any failure is the
+       empty string, never an exception. *)
+    ("ocaml_uname_field", one (fun f _ _ k ->
+         call f "ocaml_uname_field" [ untag f k ]));
     ("ocaml_sa_raw_exe", one (fun f _ _ _ -> call f "ocaml_raw_exe" []));
     ("ocaml_sa_raw_exit", one (fun f _ _ c ->
          emit f "call @ocaml_thr_exit_process(%s)" (untag f c);
@@ -8528,6 +8533,9 @@ let runtime = {|
 @const OCAML_SH = utf8:"sh"
 @const OCAML_SH_C = utf8:"-c"
 @const OCAML_SH_DASH = utf8:"--"
+@const OCAML_UNAME_OSTYPE = utf8:"/proc/sys/kernel/ostype"
+@const OCAML_UNAME_OSRELEASE = utf8:"/proc/sys/kernel/osrelease"
+@const OCAML_UNAME_MACHINE = utf8:"x86_64"
 
 @const OCAML_GC_PREFIX = utf8:"ocaml-sa gc: "
 @const OCAML_GC_HEAP_KB = utf8:"OCAML_SA_GC_HEAP_KB"
@@ -12401,6 +12409,85 @@ L_ENTRY:
     d = call @sa_env_current_exe()
     s = call @ocaml_raw_desc(d)
     return s
+
+// uname(2) fields without forking: 0=sysname and 2=release come
+// from the /proc files the kernel fills from the same utsname,
+// 1=machine is the one architecture this backend emits, and every
+// other kind or any failure answers the empty string, matching
+// ococ's C stub. The trailing newline /proc adds is trimmed.
+@ocaml_uname_field(kind: i64) -> i64:
+L_ENTRY:
+    is_machine = eq kind, 1
+    br is_machine -> L_MACHINE, L_FILE
+L_MACHINE:
+    m = call @ocaml_str_of_const(&OCAML_UNAME_MACHINE, 6)
+    return m
+L_FILE:
+    is_sys = eq kind, 0
+    br is_sys -> L_SYS, L_REL_CHECK
+L_SYS:
+    path = call @ocaml_str_of_const(&OCAML_UNAME_OSTYPE, 23)
+    plen = 23
+    jmp L_OPEN
+L_REL_CHECK:
+    is_rel = eq kind, 2
+    br is_rel -> L_REL, L_EMPTY
+L_REL:
+    path = call @ocaml_str_of_const(&OCAML_UNAME_OSRELEASE, 26)
+    plen = 26
+    jmp L_OPEN
+L_OPEN:
+    out = stack_alloc 8
+    store out+0, 0 as i64
+    thr_tok = call @ocaml_thr_release()
+    st = call @sa_std_fs_open_options(&path, plen, 0, 0, 524288, &out)
+    call @ocaml_thr_acquire(thr_tok)
+    bad = ne st, 0
+    br bad -> L_OPEN_BAD, L_READ
+L_OPEN_BAD:
+    !out
+    jmp L_EMPTY
+L_READ:
+    h = load out+0 as i64
+    !out
+    fd = sub h, 1000000
+    fr = call @ocaml_gc_shadow_push(1)
+    buf = call @ocaml_bytes_alloc(256)
+    store fr+0, buf as i64
+    thr_tok2 = call @ocaml_thr_release()
+    n = call @sa_fd_read(fd, &buf, 256)
+    call @ocaml_thr_acquire(thr_tok2)
+    closed = call @sa_fd_close(fd)
+    got = sgt n, 0
+    br got -> L_SCAN, L_EMPTY_FR
+L_SCAN:
+    i = 0
+L_SCAN_C:
+    more = slt i, n
+    br more -> L_SCAN_B, L_CUT
+L_SCAN_B:
+    q = add buf, i
+    b = load q+0 as u8
+    is_nl = eq b, 10
+    br is_nl -> L_CUT, L_SCAN_N
+L_SCAN_N:
+    is_nul = eq b, 0
+    br is_nul -> L_CUT, L_SCAN_I
+L_SCAN_I:
+    i = add i, 1
+    jmp L_SCAN_C
+L_CUT:
+    s = call @ocaml_bytes_alloc(i)
+    buf2 = load fr+0 as i64
+    call @ocaml_copy_bytes(s, 0, buf2, 0, i)
+    call @ocaml_gc_shadow_restore(fr)
+    return s
+L_EMPTY_FR:
+    call @ocaml_gc_shadow_restore(fr)
+    jmp L_EMPTY
+L_EMPTY:
+    e = call @ocaml_bytes_alloc(0)
+    return e
 
 @ocaml_raw_cstr(p: i64) -> i64:
 L_ENTRY:
