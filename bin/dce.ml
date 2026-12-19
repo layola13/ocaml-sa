@@ -431,10 +431,13 @@ let blob_of parts =
      3 shadow mirror (arg: register) 4 slot store (arg: fragment slot)
      5 carry store (arg: field offset) 6 fresh-block store (arg: register)
      7 outlined apply (arg: index into c_pa; pure exactly when the
-       named helper is, which only the linked program can say) *)
+       named helper is, which only the linked program can say)
+     8 proved dead by classification itself (an exception check
+       the graph shows a later check, or the return, already makes;
+       the worklist never keeps it) *)
 let cls_trivia = 0 and cls_root = 1 and cls_pure = 2 and cls_shadow = 3
 and cls_slot_store = 4 and cls_carry_store = 5 and cls_fresh = 6
-and cls_apply = 7
+and cls_apply = 7 and cls_dead = 8
 
 type classification = {
   c_blob : bytes;
@@ -2286,6 +2289,411 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         end
       done;
       nby := !w
+    end
+  in
+  (* Exception checks a later check already makes. The generator
+     checks the pending flag after every call that can raise and,
+     with signals in the program, after every allocation too,
+     because a handler can raise inside the allocator; on ococ that
+     is 268,196 checks of three lines each, and most of them sit a
+     few instructions in front of the next one. Deleting one does
+     not make the exception go away -- the flag stays set and the
+     next check reads the same flag -- so the whole question is
+     what the program might do in between with an exception
+     pending, and this pass deletes a check only when every path
+     out of it reaches a kept check with the same destination, or
+     a return when the destination is the function's own exception
+     exit, before anything that could tell the difference. A check
+     whose destination is a handler never defers to a return,
+     because the handler has to run in this frame.
+
+     What can tell the difference was read out of the runtime, not
+     guessed. ocaml_alloc with the flag already set runs no user
+     code at all: the pending queue refuses while an exception is
+     waiting, so a signal that lands meanwhile only queues, and
+     the allocator still answers with a valid block and leaves the
+     flag alone. The literal builders, ocaml_code_of, the sa_math_
+     externs and the shadow pushes are the same audit the mirror
+     pass above made, plus bounded work and a valid answer; a
+     literal built a moment early is the block the handler would
+     have built itself, same slot and same bytes. Those calls are
+     the only ones a deferred region may contain, and the only
+     ones whose result the region may trust. A call that really
+     can raise answers with a dummy when it does -- the trampoline
+     and every generated exception exit return 1, a partial
+     application returns a closure -- so its result is tainted,
+     and so is anything computed from it or loaded out of a block
+     it was stored into. Tainted words may travel, be mirrored,
+     be stored into a block nobody else can see and be branched
+     on, since the walk explores both sides anyway; the moment
+     one would be dereferenced, handed to a call or fed to an
+     operation that can trap, the check stays.
+
+     Stores get the narrowest reading. A store into the shadow
+     frame or the argument buffer is scratch the next call owns,
+     and a store into a block allocated by the checked call itself
+     or inside the region is private: the block has one
+     definition, the transparent calls take no heap arguments, and
+     the region ends at a check that branches away or at the
+     return that hands the flag to the caller, so nothing outside
+     can have seen it. A block allocated earlier does not qualify
+     however fresh it looks, because an earlier call may have been
+     handed it, and a reference cell built at the top of the
+     function and mutated after an allocation is exactly the
+     shape that would make a handler see a write stock would not
+     have made. Every other store -- a global slot, the exception
+     channel a raise writes, the tick budget, the bounce area --
+     keeps the check, as does division, a back edge, and any line
+     shape this pass has not met. The back edge matters twice: a
+     loop of pure allocations is the reason allocation checks
+     exist, and a cycle in the region would let a check defer to
+     itself, so the walk refuses a region it cannot walk as a
+     tree of forward progress.
+
+     The return boundary rests on the calling convention. Every
+     caller of generated code either checks the flag before it
+     trusts the answer -- generated call sites, the trampoline,
+     lazy forcing, the pending queue, init segments -- or is
+     itself a generated call site whose check this pass deferred,
+     in which case the answer is tainted there and treated as
+     untrustworthy until a kept check. Returning the block an
+     allocation just built instead of the dummy 1 therefore
+     changes nothing anyone may look at.
+
+     Two interactions with the rest of this file were worth
+     checking. The mirror pass above runs on the original graph,
+     whose calls and uses are a superset of what survives here, so
+     a mirror it proved necessary stays and one it dropped was
+     dropped for every path including the ones this pass merges.
+     And the worklist only ever deletes more lines after this
+     point -- pure definitions, dead stores, an allocation nobody
+     reads -- while the kept check a region defers to is a root,
+     so deleting the region's contents cannot delete its exit.
+     The fact is about this function's own text alone, so the
+     summary may remember it. Checks are tried in text order and a
+     removed check is transparent to later walks, which keeps the
+     last check of a run; a region past a few hundred lines keeps
+     its check rather than making classification quadratic on a
+     function with one check and a long body. *)
+  let () =
+    if bounce_e >= 0 then begin
+      let is_label k =
+        tb.(k) - ta.(k) > 1
+        && text.[tb.(k) - 1] = ':'
+        && ident_span text ta.(k) tb.(k) = tb.(k) - 1
+      in
+      let ok = ref true in
+      for k = 0 to nbody - 1 do
+        if is_label k then begin
+          let e = nt_intern_span names text ta.(k) (tb.(k) - 1) in
+          if (entry e).sn_reg >= 0 then ok := false;
+          (entry e).sn_label <- k
+        end
+      done;
+      let term k =
+        if span_starts text ta.(k) tb.(k) "jmp " then 1
+        else if span_starts text ta.(k) tb.(k) "br " then 2
+        else if
+          span_starts text ta.(k) tb.(k) "return"
+          && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
+        then 3
+        else 0
+      in
+      (* Successors and label references, read once. A terminator
+         whose targets are not all labels in this function turns
+         the whole function back to keeping every check. *)
+      let succ_a = Array.make nbody (-1) and succ_b = Array.make nbody (-1) in
+      let refs = Array.make nbody 0 in
+      for k = 0 to nbody - 1 do
+        match term k with
+        | 1 | 2 as t ->
+            let n = scan_tokens ta.(k) tb.(k) in
+            let targets = ref [] in
+            for i = 0 to n - 1 do
+              if !tok_e.(i) >= 0 then begin
+                let j = (entry !tok_e.(i)).sn_label in
+                if j >= 0 then targets := j :: !targets
+              end
+            done;
+            (match List.rev !targets with
+             | [ a ] when t = 1 ->
+                 succ_a.(k) <- a;
+                 refs.(a) <- refs.(a) + 1
+             | [ a; b ] when t = 2 ->
+                 succ_a.(k) <- a;
+                 succ_b.(k) <- b;
+                 refs.(a) <- refs.(a) + 1;
+                 refs.(b) <- refs.(b) + 1
+             | _ -> ok := false)
+        | 3 -> ()
+        | _ -> if k + 1 < nbody then succ_a.(k) <- k + 1
+      done;
+      (* How often each register is read, so a flag register with a
+         second reader is not a check this pass recognises. *)
+      let uses = Array.make nregs0 0 in
+      for k = 0 to nbody - 1 do
+        for i = op_start.(k) to op_start.(k + 1) - 1 do
+          let r = !operands.(i) in
+          uses.(r) <- uses.(r) + 1
+        done
+      done;
+      let transparent k =
+        call_a.(k) >= 0
+        && (call_is k "ocaml_alloc"
+           || call_is k "ocaml_alloc_st"
+           || call_is k "ocaml_lit_string"
+           || call_is k "ocaml_lit_float"
+           || call_is k "ocaml_lit_sized"
+           || call_is k "ocaml_str_of_const"
+           || call_is k "ocaml_code_of"
+           || call_is k "ocaml_gc_shadow_push"
+           || call_is k "ocaml_gc_shadow_push_st"
+           || span_starts text call_a.(k) call_b.(k) "sa_math_")
+      in
+      let alloc_call k =
+        call_is k "ocaml_alloc" || call_is k "ocaml_alloc_st"
+      in
+      (* A register whose one definition is an allocation, answered
+         for a definition line rather than a name. *)
+      let fresh_def k =
+        def_e.(k) >= 0 && alloc_call k
+        &&
+        let r = (entry def_e.(k)).sn_reg in
+        r >= 0 && r < nregs0 && def_k.(r) = k
+      in
+      (* The checks: a load of the flag, a branch on exactly that
+         register, and the ok label the branch names sitting right
+         behind it with no other reference. [dest] is the label
+         line the branch takes when the flag is set, or -1. *)
+      let dest = Array.make nbody (-1) in
+      let ncheck = ref 0 in
+      for k = 0 to nbody - 3 do
+        if
+          def_e.(k) >= 0 && ld_e.(k) = bounce_e && ld_off.(k) = 24
+          && ld_slot_b.(k) < 0 && term (k + 1) = 2
+          && succ_b.(k + 1) = k + 2 && refs.(k + 2) = 1 && is_label (k + 2)
+          && uses.((entry def_e.(k)).sn_reg) = 1
+          && op_start.(k + 2) - op_start.(k + 1) = 1
+          && !operands.(op_start.(k + 1)) = (entry def_e.(k)).sn_reg
+        then begin
+          dest.(k) <- succ_a.(k + 1);
+          incr ncheck
+        end
+      done;
+      if !ok && !ncheck > 0 then begin
+        let removed = Bytes.make nbody '\x00' in
+        (* The function's exception exit, by the name the generator
+           always spells it with. Only a check aimed there may
+           defer to a return. *)
+        let exnret =
+          match nt_find names "L_EXNRET" 0 8 with
+          | -1 -> -1
+          | e -> (entry e).sn_label
+        in
+        for ci = 0 to nbody - 1 do
+          if dest.(ci) >= 0 then begin
+            (* The call being checked. Only stores may sit between
+               it and the check -- field stores, mirrors, the shadow
+               top a direct call puts back -- which is what proves
+               every path to the check came through that call, since
+               jumps land on labels and there is no label here. The
+               one labelled shape is the bounce test, read exactly:
+               the ok label of the test, mirrors, the trampoline
+               call, the bounce label, and the branch that names
+               both, each label referenced once. *)
+            let src = ref (-1) in
+            let j = ref (ci - 1) in
+            while !j >= 0 && st_a.(!j) >= 0 do decr j done;
+            if !j >= 0 && call_a.(!j) >= 0 then src := !j
+            else if
+              !j >= 0 && is_label !j && refs.(!j) = 1
+              && span_starts text ta.(!j) tb.(!j) "L_BOUNCEOK"
+            then begin
+              let lok = !j in
+              let j2 = ref (lok - 1) in
+              while !j2 >= 0 && st_a.(!j2) >= 0 do decr j2 done;
+              if
+                !j2 >= 2 && call_is !j2 "ocaml_run_bounce"
+                && is_label (!j2 - 1) && refs.(!j2 - 1) = 1
+                && term (!j2 - 2) = 2
+                && succ_a.(!j2 - 2) = !j2 - 1
+                && succ_b.(!j2 - 2) = lok
+              then src := !j2
+            end;
+            if !src >= 0 then begin
+              (* Walk the region: everything reachable from the ok
+                 label before a kept check or a return. A cycle, a
+                 check aimed elsewhere, a handler check meeting a
+                 return, falling off the end, or simply too much
+                 code all keep this check. *)
+              let region = ref [] and bad = ref false and nregion = ref 0 in
+              let color = Bytes.make nbody '\x00' in
+              let rec walk k =
+                if !bad then ()
+                else if k < 0 || k >= nbody then bad := true
+                else if dest.(k) >= 0 && k <> ci && Bytes.get removed k = '\x00'
+                then begin
+                  if dest.(k) <> dest.(ci) then bad := true
+                end
+                else if Bytes.get color k = '\x01' then bad := true
+                else if Bytes.get color k = '\x02' then ()
+                else begin
+                  Bytes.set color k '\x01';
+                  if dest.(k) >= 0 then walk (k + 2)
+                  else begin
+                    region := k :: !region;
+                    incr nregion;
+                    if !nregion > 512 then bad := true
+                    else if term k = 3 then begin
+                      if dest.(ci) <> exnret then bad := true
+                    end
+                    else begin
+                      if succ_a.(k) >= 0 then walk succ_a.(k)
+                      else bad := true;
+                      if succ_b.(k) >= 0 then walk succ_b.(k)
+                    end
+                  end;
+                  Bytes.set color k '\x02'
+                end
+              in
+              walk (ci + 2);
+              if not !bad then begin
+                (* Private blocks and tainted words, to a fixpoint
+                   over the region because branches merge and a
+                   store may sit below the load that reads it in
+                   text order. *)
+                let private_ = Bytes.make nregs0 '\x00' in
+                let tainted = Bytes.make nregs0 '\x00' in
+                let block_taint = Bytes.make nregs0 '\x00' in
+                let reg_of_line k =
+                  if def_e.(k) >= 0 then (entry def_e.(k)).sn_reg else -1
+                in
+                if fresh_def !src then
+                  Bytes.set private_ (reg_of_line !src) '\x01';
+                List.iter
+                  (fun k ->
+                    if fresh_def k then
+                      Bytes.set private_ (reg_of_line k) '\x01')
+                  !region;
+                if not (transparent !src) && reg_of_line !src >= 0 then
+                  Bytes.set tainted (reg_of_line !src) '\x01';
+                let changed = ref true in
+                while !changed do
+                  changed := false;
+                  List.iter
+                    (fun k ->
+                      let r = reg_of_line k in
+                      if
+                        r >= 0 && r < nregs0 && Bytes.get tainted r = '\x00'
+                        && call_a.(k) < 0
+                      then begin
+                        let t =
+                          if ld_a.(k) >= 0 then
+                            ld_e.(k) >= 0
+                            &&
+                            let b = (entry ld_e.(k)).sn_reg in
+                            b >= 0 && b < nregs0
+                            && Bytes.get block_taint b <> '\x00'
+                          else begin
+                            let any = ref false in
+                            for i = op_start.(k) to op_start.(k + 1) - 1 do
+                              if Bytes.get tainted !operands.(i) <> '\x00'
+                              then any := true
+                            done;
+                            !any
+                          end
+                        in
+                        if t then begin
+                          Bytes.set tainted r '\x01';
+                          changed := true
+                        end
+                      end;
+                      if st_a.(k) >= 0 && st_e.(k) >= 0 then begin
+                        let b = (entry st_e.(k)).sn_reg in
+                        if
+                          b >= 0 && b < nregs0
+                          && Bytes.get private_ b <> '\x00'
+                          && Bytes.get block_taint b = '\x00'
+                        then begin
+                          (* The base is an operand of its own store,
+                             so only the other operands can taint the
+                             contents. *)
+                          let any = ref false in
+                          for i = op_start.(k) to op_start.(k + 1) - 1 do
+                            let o = !operands.(i) in
+                            if o <> b && Bytes.get tainted o <> '\x00' then
+                              any := true
+                          done;
+                          if !any then begin
+                            Bytes.set block_taint b '\x01';
+                            changed := true
+                          end
+                        end
+                      end)
+                    !region
+                done;
+                let safe k =
+                  let tag = Char.code (Bytes.get cls k) in
+                  if tag = cls_trivia || term k <> 0 then true
+                  else if st_a.(k) >= 0 then
+                    st_e.(k) = shadow_e || st_e.(k) = argbuf_e
+                    || (st_e.(k) >= 0
+                       &&
+                       let b = (entry st_e.(k)).sn_reg in
+                       b >= 0 && b < nregs0 && Bytes.get private_ b <> '\x00')
+                  else if call_a.(k) >= 0 then
+                    transparent k
+                    && begin
+                         let clean = ref true in
+                         for i = op_start.(k) to op_start.(k + 1) - 1 do
+                           let o = !operands.(i) in
+                           if
+                             Bytes.get tainted o <> '\x00'
+                             || Bytes.get private_ o <> '\x00'
+                           then clean := false
+                         done;
+                         !clean
+                       end
+                  else if def_e.(k) >= 0 && tag = cls_pure then begin
+                    if ld_a.(k) >= 0 then
+                      ld_e.(k) >= 0
+                      &&
+                      let b = (entry ld_e.(k)).sn_reg in
+                      b >= 0 && (b >= nregs0 || Bytes.get tainted b = '\x00')
+                    else
+                      (* Division and remainder stay out even though
+                         the generator guards them, because the guard
+                         is a raise the region already refused; a
+                         float-to-int of a dummy word is the other
+                         operation whose trap behaviour nobody here
+                         has promised. *)
+                      not
+                        (span_starts text rhs_a.(k) tb.(k) "sdiv "
+                        || span_starts text rhs_a.(k) tb.(k) "udiv "
+                        || span_starts text rhs_a.(k) tb.(k) "srem "
+                        || span_starts text rhs_a.(k) tb.(k) "urem "
+                        || (span_starts text rhs_a.(k) tb.(k) "fptosi "
+                           &&
+                           let any = ref false in
+                           for i = op_start.(k) to op_start.(k + 1) - 1 do
+                             if Bytes.get tainted !operands.(i) <> '\x00'
+                             then any := true
+                           done;
+                           !any))
+                  end
+                  else false
+                in
+                if List.for_all safe !region then begin
+                  Bytes.set removed ci '\x01';
+                  Bytes.set cls ci (Char.chr cls_dead);
+                  Bytes.set cls (ci + 1) (Char.chr cls_dead);
+                  Bytes.set cls (ci + 2) (Char.chr cls_dead)
+                end
+              end
+            end
+          end
+        done
+      end
     end
   in
   let by_reg_start = Array.make (!nregs + 1) 0 in

@@ -3744,9 +3744,6 @@ L_TICKOK_7:
     t4 = call @ocaml_fn_strerror__Ocaml_sa_runtime_41(v_strerror_953, v_argbuf, v_bounce_952)
     store v_shadow+24, t4 as i64
     store v_gcstate+40, v_shadow_top as i64
-    t6 = load v_bounce_952+24 as i64
-    br t6 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t8 = call @ocaml_alloc_st(v_gcstate, 2, 0)
     store t8+0, t1 as i64
     store t8+8, t4 as i64
@@ -3843,15 +3840,9 @@ L_POK_5:
     t11 = call @ocaml_fn_thr_append__Ocaml_sa_runtime_56(v_thr_append_1025, v_argbuf, v_bounce_1024)
     store v_shadow+64, t11 as i64
     store v_gcstate+40, v_shadow_top as i64
-    t13 = load v_bounce_1024+24 as i64
-    br t13 -> L_EXNRET, L_EXNOK_8
-L_EXNOK_8:
     t15 = call @ocaml_alloc_st(v_gcstate, 2, 0)
     store t15+0, v_x_1028 as i64
     store t15+8, t11 as i64
-    t16 = load v_bounce_1024+24 as i64
-    br t16 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     return t15
 L_NEXT_3:
     t17 = call @ocaml_lit_string(v_bounce_1024, 19808, &OCAML_STR_Ocaml_sa_runtime_36, 19)
@@ -3861,9 +3852,6 @@ L_NEXT_3:
     store t21+0, t17 as i64
     store t21+8, v_k2 as i64
     store t21+16, v_k1 as i64
-    t22 = load v_bounce_1024+24 as i64
-    br t22 -> L_EXNRET, L_EXNOK_10
-L_EXNOK_10:
     t23 = load v_bounce_1024+48 as i64
     store v_shadow+96, t23 as i64
     t25 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -3901,17 +3889,11 @@ L_TICKOK_6:
     t7 = call @ocaml_fn_thr_token_raw__Ocaml_sa_runtime_52(v_thr_token_raw_1046, v_argbuf, v_bounce_1045)
     store v_shadow+16, t7 as i64
     store v_gcstate+40, v_shadow_top as i64
-    t9 = load v_bounce_1045+24 as i64
-    br t9 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t11 = call @ocaml_alloc_st(v_gcstate, 4, 0)
     store t11+0, t7 as i64
     store t11+8, v_k2 as i64
     store t11+16, v_k1 as i64
     store t11+24, v_k1 as i64
-    t12 = load v_bounce_1045+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_4
-L_EXNOK_4:
     return t11
 L_EXNRET:
     return 1
@@ -3965,9 +3947,6 @@ L_NEXT_3:
     store t22+0, t18 as i64
     store t22+8, v_k5 as i64
     store t22+16, v_k4 as i64
-    t23 = load v_bounce_1050+24 as i64
-    br t23 -> L_EXNRET, L_EXNOK_6
-L_EXNOK_6:
     t24 = load v_bounce_1050+48 as i64
     store v_shadow+80, t24 as i64
     t26 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -3996,9 +3975,6 @@ L_ENTRY:
     t2 = call @ocaml_code_of(&VT_ocaml_fn_go__Ocaml_sa_runtime_330)
     t4 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+16, t4 as i64
-    t5 = load v_bounce_1150+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t8+0, t2 as i64
     store t8+8, v_k2 as i64
@@ -4158,17 +4134,11 @@ L_EXNOK_25:
     store v_argbuf+0, v_k1 as i64
     t76 = call @ocaml_fn_thr_park_raw__Ocaml_sa_runtime_47(v_thr_park_raw_1294, v_argbuf, v_bounce_1290)
     store v_gcstate+40, v_shadow_top as i64
-    t78 = load v_bounce_1290+24 as i64
-    br t78 -> L_EXNRET, L_EXNOK_28
-L_EXNOK_28:
 L_JOIN_21:
 L_JOIN_18:
     t79 = call @ocaml_code_of(&VT_ocaml_fn_unlock__Ocaml_sa_runtime_344)
     t81 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+216, t81 as i64
-    t82 = load v_bounce_1290+24 as i64
-    br t82 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t85 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t85+0, t79 as i64
     store t85+8, v_k4 as i64
@@ -4195,9 +4165,6 @@ L_EXNOK_32:
 L_BOUNCE_34:
     t93 = call @ocaml_run_bounce(v_bounce_1290)
 L_BOUNCEOK_35:
-    t95 = load v_bounce_1290+24 as i64
-    br t95 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     return v_v_1301
 L_MHANDLER_31:
     store v_bounce_1290+24, 0 as i64
@@ -4272,9 +4239,6 @@ L_EXNOK_8:
     t21 = call @ocaml_fn_bytes_create__Ocaml_sa_runtime_1(v_bytes_create_1307, v_argbuf, v_bounce_1305)
     store v_shadow+80, t21 as i64
     store v_gcstate+40, v_shadow_top as i64
-    t23 = load v_bounce_1305+24 as i64
-    br t23 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t25 = call @ocaml_alloc_st(v_gcstate, 7, 0)
     store t25+0, v_fd_1310 as i64
     store t25+8, t21 as i64
@@ -4283,9 +4247,6 @@ L_EXNOK_11:
     store t25+32, v_k1 as i64
     store t25+40, v_k2 as i64
     store t25+48, t13 as i64
-    t26 = load v_bounce_1305+24 as i64
-    br t26 -> L_EXNRET, L_EXNOK_12
-L_EXNOK_12:
     return t25
 L_EXNRET:
     return 1
@@ -4431,9 +4392,6 @@ L_TELSE_5:
     t16 = call @ocaml_code_of(&VT_ocaml_fn_go__Ocaml_sa_runtime_345)
     t18 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+56, t18 as i64
-    t19 = load v_bounce_1336+24 as i64
-    br t19 -> L_EXNRET, L_EXNOK_6
-L_EXNOK_6:
     t22 = call @ocaml_alloc_st(v_gcstate, 8, 247)
     store t22+0, t16 as i64
     store t22+8, v_k2 as i64
@@ -4490,9 +4448,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_fun__Ocaml_sa_runtime_346)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+24, t3 as i64
-    t4 = load v_bounce_1344+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t7+0, t1 as i64
     store t7+8, v_k1 as i64
@@ -4533,9 +4488,6 @@ L_ENTRY:
     t2 = call @ocaml_code_of(&VT_ocaml_fn_go__Ocaml_sa_runtime_347)
     t4 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+48, t4 as i64
-    t5 = load v_bounce_1350+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = call @ocaml_alloc_st(v_gcstate, 10, 247)
     store t8+0, t2 as i64
     store t8+8, v_k2 as i64
@@ -4650,9 +4602,6 @@ L_TELSE_6:
     t32 = call @ocaml_code_of(&VT_ocaml_fn_go__Ocaml_sa_runtime_348)
     t34 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+104, t34 as i64
-    t35 = load v_bounce_1360+24 as i64
-    br t35 -> L_EXNRET, L_EXNOK_10
-L_EXNOK_10:
     t38 = call @ocaml_alloc_st(v_gcstate, 11, 247)
     store t38+0, t32 as i64
     store t38+8, v_k3 as i64
@@ -4699,9 +4648,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_fun__Ocaml_sa_runtime_349)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+48, t3 as i64
-    t4 = load v_bounce_1373+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 8, 247)
     store t7+0, t1 as i64
     store t7+8, v_k1 as i64
@@ -4879,9 +4825,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_fun__Ocaml_sa_runtime_350)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+32, t3 as i64
-    t4 = load v_bounce_1394+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 6, 247)
     store t7+0, t1 as i64
     store t7+8, v_k1 as i64
@@ -4976,26 +4919,17 @@ L_TICKOK_9:
     t2 = call @ocaml_code_of(&VT_ocaml_fn_rev__Ocaml_sa_runtime_364)
     t4 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+24, t4 as i64
-    t5 = load v_bounce_1756+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t8+0, t2 as i64
     store t8+8, v_k2 as i64
     store t8+16, t4 as i64
     store t8+24, v_k1 as i64
-    t9 = load v_bounce_1756+24 as i64
-    br t9 -> L_EXNRET, L_EXNOK_2
-L_EXNOK_2:
     store t8+24, t8 as i64
     v_rev_1760 = add t8, 0
     store v_shadow+40, v_rev_1760 as i64
     t11 = call @ocaml_code_of(&VT_ocaml_fn_go__Ocaml_sa_runtime_365)
     t13 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+48, t13 as i64
-    t14 = load v_bounce_1756+24 as i64
-    br t14 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t17 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t17+0, t11 as i64
     store t17+8, v_k3 as i64
@@ -5270,9 +5204,6 @@ L_RHS_6:
     store v_argbuf+0, v_r_3415 as i64
     t17 = call @ocaml_fn_go__Ocaml_sa_runtime_330(v_go_3412, v_argbuf, v_bounce_3410)
     store v_gcstate+40, v_shadow_top as i64
-    t19 = load v_bounce_3410+24 as i64
-    br t19 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t14 = add t17, 0
     jmp L_JOIN_8
 L_SHORT_7:
@@ -5287,9 +5218,6 @@ L_NEXT_3:
     store t24+0, t20 as i64
     store t24+8, v_k3 as i64
     store t24+16, v_k2 as i64
-    t25 = load v_bounce_3410+24 as i64
-    br t25 -> L_EXNRET, L_EXNOK_12
-L_EXNOK_12:
     t26 = load v_bounce_3410+48 as i64
     store v_shadow+96, t26 as i64
     t28 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -5842,9 +5770,6 @@ L_NEXT_3:
     store t20+0, t16 as i64
     store t20+8, v_k2 as i64
     store t20+16, v_k1 as i64
-    t21 = load v_bounce_3695+24 as i64
-    br t21 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t22 = load v_bounce_3695+48 as i64
     store v_shadow+104, t22 as i64
     t24 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -5957,9 +5882,6 @@ L_NEXT_3:
     store t34+0, t30 as i64
     store t34+8, v_k3 as i64
     store t34+16, v_k2 as i64
-    t35 = load v_bounce_3703+24 as i64
-    br t35 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t36 = load v_bounce_3703+48 as i64
     store v_shadow+144, t36 as i64
     t38 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -6275,9 +6197,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_bytes_create__Ocaml_sa_runtime_1)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+0, t3 as i64
-    t4 = load v_bounce_1+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+8, t7 as i64
     store t7+0, t1 as i64
@@ -6286,24 +6205,15 @@ L_EXNOK_1:
     t8 = load v_bounce_1+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_1+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_1+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_1+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_1+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
     t25 = call @ocaml_code_of(&VT_ocaml_fn_bytes_unsafe_set__Ocaml_sa_runtime_4)
     t27 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+48, t27 as i64
-    t28 = load v_bounce_1+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t31 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+56, t31 as i64
     store t31+0, t25 as i64
@@ -6315,9 +6225,6 @@ L_EXNOK_8:
     t33 = call @ocaml_code_of(&VT_ocaml_fn_bytes_blit__Ocaml_sa_runtime_5)
     t35 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+64, t35 as i64
-    t36 = load v_bounce_1+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t39 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+72, t39 as i64
     store t39+0, t33 as i64
@@ -6326,24 +6233,15 @@ L_EXNOK_9:
     t40 = load v_bounce_1+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_1+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_1+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_1+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_1+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
     t57 = call @ocaml_code_of(&VT_ocaml_fn_bytes_of_string__Ocaml_sa_runtime_8)
     t59 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+112, t59 as i64
-    t60 = load v_bounce_1+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t63 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+120, t63 as i64
     store t63+0, t57 as i64
@@ -6355,9 +6253,6 @@ L_EXNOK_16:
     t65 = call @ocaml_code_of(&VT_ocaml_fn_string_length__Ocaml_sa_runtime_9)
     t67 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+128, t67 as i64
-    t68 = load v_bounce_1+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t71 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+136, t71 as i64
     store t71+0, t65 as i64
@@ -6366,36 +6261,21 @@ L_EXNOK_17:
     t72 = load v_bounce_1+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_1+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_1+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_1+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_1+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_1+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_1+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t100 = load v_bounce_1+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t104 = load v_bounce_1+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
     t105 = call @ocaml_code_of(&VT_ocaml_fn_raw_write__Ocaml_sa_runtime_14)
     t107 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+208, t107 as i64
-    t108 = load v_bounce_1+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t111 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+216, t111 as i64
     store t111+0, t105 as i64
@@ -6404,24 +6284,15 @@ L_EXNOK_27:
     t112 = load v_bounce_1+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t116 = load v_bounce_1+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t120 = load v_bounce_1+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t124 = load v_bounce_1+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t128 = load v_bounce_1+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
     t129 = call @ocaml_code_of(&VT_ocaml_fn_raw_seek__Ocaml_sa_runtime_17)
     t131 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+256, t131 as i64
-    t132 = load v_bounce_1+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t135 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+264, t135 as i64
     store t135+0, t129 as i64
@@ -6430,60 +6301,33 @@ L_EXNOK_33:
     t136 = load v_bounce_1+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t140 = load v_bounce_1+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t144 = load v_bounce_1+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t148 = load v_bounce_1+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t152 = load v_bounce_1+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t156 = load v_bounce_1+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t160 = load v_bounce_1+24 as i64
     br t160 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t164 = load v_bounce_1+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t168 = load v_bounce_1+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t172 = load v_bounce_1+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t176 = load v_bounce_1+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t180 = load v_bounce_1+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t184 = load v_bounce_1+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t188 = load v_bounce_1+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t192 = load v_bounce_1+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t196 = load v_bounce_1+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t200 = load v_bounce_1+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
     t201 = call @ocaml_code_of(&VT_ocaml_fn_raw_argv__Ocaml_sa_runtime_26)
     t203 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+400, t203 as i64
-    t204 = load v_bounce_1+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t207 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+408, t207 as i64
     store t207+0, t201 as i64
@@ -6492,18 +6336,12 @@ L_EXNOK_51:
     t208 = load v_bounce_1+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t212 = load v_bounce_1+24 as i64
-    br t212 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t216 = load v_bounce_1+24 as i64
     br t216 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
     t217 = call @ocaml_code_of(&VT_ocaml_fn_raw_exe__Ocaml_sa_runtime_28)
     t219 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+432, t219 as i64
-    t220 = load v_bounce_1+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t223 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+440, t223 as i64
     store t223+0, t217 as i64
@@ -6512,69 +6350,36 @@ L_EXNOK_55:
     t224 = load v_bounce_1+24 as i64
     br t224 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t228 = load v_bounce_1+24 as i64
-    br t228 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t232 = load v_bounce_1+24 as i64
     br t232 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
-    t236 = load v_bounce_1+24 as i64
-    br t236 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     t240 = load v_bounce_1+24 as i64
     br t240 -> L_EXNRET, L_EXNOK_60
 L_EXNOK_60:
-    t244 = load v_bounce_1+24 as i64
-    br t244 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
     t248 = load v_bounce_1+24 as i64
     br t248 -> L_EXNRET, L_EXNOK_62
 L_EXNOK_62:
-    t252 = load v_bounce_1+24 as i64
-    br t252 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     t256 = load v_bounce_1+24 as i64
     br t256 -> L_EXNRET, L_EXNOK_64
 L_EXNOK_64:
-    t260 = load v_bounce_1+24 as i64
-    br t260 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     t264 = load v_bounce_1+24 as i64
     br t264 -> L_EXNRET, L_EXNOK_66
 L_EXNOK_66:
-    t268 = load v_bounce_1+24 as i64
-    br t268 -> L_EXNRET, L_EXNOK_67
-L_EXNOK_67:
     t272 = load v_bounce_1+24 as i64
     br t272 -> L_EXNRET, L_EXNOK_68
 L_EXNOK_68:
-    t276 = load v_bounce_1+24 as i64
-    br t276 -> L_EXNRET, L_EXNOK_69
-L_EXNOK_69:
     t280 = load v_bounce_1+24 as i64
     br t280 -> L_EXNRET, L_EXNOK_70
 L_EXNOK_70:
-    t284 = load v_bounce_1+24 as i64
-    br t284 -> L_EXNRET, L_EXNOK_71
-L_EXNOK_71:
     t288 = load v_bounce_1+24 as i64
     br t288 -> L_EXNRET, L_EXNOK_72
 L_EXNOK_72:
-    t292 = load v_bounce_1+24 as i64
-    br t292 -> L_EXNRET, L_EXNOK_73
-L_EXNOK_73:
     t296 = load v_bounce_1+24 as i64
     br t296 -> L_EXNRET, L_EXNOK_74
 L_EXNOK_74:
-    t300 = load v_bounce_1+24 as i64
-    br t300 -> L_EXNRET, L_EXNOK_75
-L_EXNOK_75:
     t304 = load v_bounce_1+24 as i64
     br t304 -> L_EXNRET, L_EXNOK_76
 L_EXNOK_76:
-    t308 = load v_bounce_1+24 as i64
-    br t308 -> L_EXNRET, L_EXNOK_77
-L_EXNOK_77:
     t312 = load v_bounce_1+24 as i64
     br t312 -> L_EXNRET, L_EXNOK_78
 L_EXNOK_78:
@@ -6588,9 +6393,6 @@ L_EXNOK_78:
     store t314+256, t39 as i64
     store t314+264, t31 as i64
     store t314+288, t7 as i64
-    t315 = load v_bounce_1+24 as i64
-    br t315 -> L_EXNRET, L_EXNOK_79
-L_EXNOK_79:
     jmp L_RET_80
 L_EXNRET:
     return 1
@@ -6619,9 +6421,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_signal_poll__Ocaml_sa_runtime_40)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+8, t3 as i64
-    t4 = load v_bounce_3+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+16, t7 as i64
     store t7+0, t1 as i64
@@ -6633,9 +6432,6 @@ L_EXNOK_2:
     t9 = call @ocaml_code_of(&VT_ocaml_fn_strerror__Ocaml_sa_runtime_41)
     t11 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+24, t11 as i64
-    t12 = load v_bounce_3+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t15 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store t15+0, t9 as i64
     store t15+8, v_k1 as i64
@@ -6648,9 +6444,6 @@ L_EXNOK_4:
     t17 = call @ocaml_code_of(&VT_ocaml_fn_sys_error__Ocaml_sa_runtime_42)
     t19 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+48, t19 as i64
-    t20 = load v_bounce_3+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t23 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t23+0, t17 as i64
     store t23+8, v_k1 as i64
@@ -6661,36 +6454,21 @@ L_EXNOK_5:
 L_EXNOK_6:
     v_sys_error_44 = add t23, 0
     store v_shadow+64, v_sys_error_44 as i64
-    t28 = load v_bounce_3+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_3+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_3+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_3+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_3+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_3+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_3+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_3+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
     t57 = call @ocaml_code_of(&VT_ocaml_fn_thr_park_raw__Ocaml_sa_runtime_47)
     t59 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+160, t59 as i64
-    t60 = load v_bounce_3+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t63 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+168, t63 as i64
     store t63+0, t57 as i64
@@ -6702,9 +6480,6 @@ L_EXNOK_16:
     t65 = call @ocaml_code_of(&VT_ocaml_fn_thr_wake_raw__Ocaml_sa_runtime_48)
     t67 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+176, t67 as i64
-    t68 = load v_bounce_3+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t71 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+184, t71 as i64
     store t71+0, t65 as i64
@@ -6716,9 +6491,6 @@ L_EXNOK_18:
     t73 = call @ocaml_code_of(&VT_ocaml_fn_thr_current_id__Ocaml_sa_runtime_49)
     t75 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+192, t75 as i64
-    t76 = load v_bounce_3+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t79 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+200, t79 as i64
     store t79+0, t73 as i64
@@ -6727,24 +6499,15 @@ L_EXNOK_19:
     t80 = load v_bounce_3+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_3+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_3+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_3+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_3+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
     t97 = call @ocaml_code_of(&VT_ocaml_fn_thr_token_raw__Ocaml_sa_runtime_52)
     t99 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+240, t99 as i64
-    t100 = load v_bounce_3+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t103 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+248, t103 as i64
     store t103+0, t97 as i64
@@ -6753,30 +6516,18 @@ L_EXNOK_25:
     t104 = load v_bounce_3+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t108 = load v_bounce_3+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t112 = load v_bounce_3+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t116 = load v_bounce_3+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t120 = load v_bounce_3+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t125 = load v_bounce_3+24 as i64
-    br t125 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t129 = load v_bounce_3+24 as i64
     br t129 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
     t131 = call @ocaml_code_of(&VT_ocaml_fn_thr_append__Ocaml_sa_runtime_56)
     t133 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+312, t133 as i64
-    t134 = load v_bounce_3+24 as i64
-    br t134 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t137 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t137+0, t131 as i64
     store t137+8, v_k2 as i64
@@ -6788,24 +6539,15 @@ L_EXNOK_34:
     store t137+24, t137 as i64
     v_thr_append_49 = add t137, 0
     store v_shadow+328, v_thr_append_49 as i64
-    t143 = load v_bounce_3+24 as i64
-    br t143 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t147 = load v_bounce_3+24 as i64
     br t147 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t151 = load v_bounce_3+24 as i64
-    br t151 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t155 = load v_bounce_3+24 as i64
     br t155 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
     t156 = call @ocaml_code_of(&VT_ocaml_fn_thr_mutex_create__Ocaml_sa_runtime_59)
     t158 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+384, t158 as i64
-    t159 = load v_bounce_3+24 as i64
-    br t159 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t162 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t162+0, t156 as i64
     store t162+8, v_k1 as i64
@@ -6819,9 +6561,6 @@ L_EXNOK_40:
     t164 = call @ocaml_code_of(&VT_ocaml_fn_thr_mutex_release__Ocaml_sa_runtime_60)
     t166 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+408, t166 as i64
-    t167 = load v_bounce_3+24 as i64
-    br t167 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t170 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t170+0, t164 as i64
     store t170+8, v_k1 as i64
@@ -6832,51 +6571,27 @@ L_EXNOK_41:
 L_EXNOK_42:
     v_thr_mutex_release_53 = add t170, 0
     store v_shadow+424, v_thr_mutex_release_53 as i64
-    t175 = load v_bounce_3+24 as i64
-    br t175 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t179 = load v_bounce_3+24 as i64
     br t179 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t183 = load v_bounce_3+24 as i64
-    br t183 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t187 = load v_bounce_3+24 as i64
     br t187 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t191 = load v_bounce_3+24 as i64
-    br t191 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t195 = load v_bounce_3+24 as i64
     br t195 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t199 = load v_bounce_3+24 as i64
-    br t199 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t203 = load v_bounce_3+24 as i64
     br t203 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t207 = load v_bounce_3+24 as i64
-    br t207 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t211 = load v_bounce_3+24 as i64
     br t211 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t215 = load v_bounce_3+24 as i64
-    br t215 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t219 = load v_bounce_3+24 as i64
     br t219 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t223 = load v_bounce_3+24 as i64
-    br t223 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t227 = load v_bounce_3+24 as i64
     br t227 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t231 = load v_bounce_3+24 as i64
-    br t231 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t235 = load v_bounce_3+24 as i64
     br t235 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
@@ -6891,17 +6606,11 @@ L_EXNOK_59:
     t246 = call @ocaml_fn_thr_token_raw__Ocaml_sa_runtime_52(t103, v_argbuf, v_bounce_3)
     store v_shadow+640, t246 as i64
     store v_gcstate+40, v_shadow_top as i64
-    t248 = load v_bounce_3+24 as i64
-    br t248 -> L_EXNRET, L_EXNOK_62
-L_EXNOK_62:
     t250 = call @ocaml_alloc_st(v_gcstate, 4, 0)
     store t250+0, t246 as i64
     store t250+8, v_k4 as i64
     store t250+16, v_k4 as i64
     store t250+24, v_k4 as i64
-    t251 = load v_bounce_3+24 as i64
-    br t251 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     v_r_63 = add t250, 0
     store v_shadow+656, v_r_63 as i64
     t254 = call @ocaml_alloc_st(v_gcstate, 2, 0)
@@ -6928,9 +6637,6 @@ L_EXNOK_64:
     store t258+432, v_bytes_blit_38 as i64
     store t258+440, v_bytes_unsafe_set_39 as i64
     store t258+464, v_bytes_create_42 as i64
-    t259 = load v_bounce_3+24 as i64
-    br t259 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     jmp L_RET_66
 L_EXNRET:
     return 1
@@ -6960,33 +6666,18 @@ L_ENTRY:
     v_bytes_blit_122 = load v_carry_66+432 as i64
     v_bytes_unsafe_set_123 = load v_carry_66+440 as i64
     v_bytes_create_126 = load v_carry_66+464 as i64
-    t4 = load v_bounce_65+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_65+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_65+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_65+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_65+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_65+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_65+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_65+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_65+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_65+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
@@ -7000,9 +6691,6 @@ L_EXNOK_11:
     t45 = call @ocaml_code_of(&VT_ocaml_fn_thr_is_vanished__Ocaml_sa_runtime_74)
     t47 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+144, t47 as i64
-    t48 = load v_bounce_65+24 as i64
-    br t48 -> L_EXNRET, L_EXNOK_12
-L_EXNOK_12:
     t51 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t51+0, t45 as i64
     store t51+8, v_k1 as i64
@@ -7013,129 +6701,66 @@ L_EXNOK_12:
 L_EXNOK_13:
     v_thr_is_vanished_133 = add t51, 0
     store v_shadow+160, v_thr_is_vanished_133 as i64
-    t56 = load v_bounce_65+24 as i64
-    br t56 -> L_EXNRET, L_EXNOK_14
-L_EXNOK_14:
     t60 = load v_bounce_65+24 as i64
     br t60 -> L_EXNRET, L_EXNOK_15
 L_EXNOK_15:
-    t64 = load v_bounce_65+24 as i64
-    br t64 -> L_EXNRET, L_EXNOK_16
-L_EXNOK_16:
     t68 = load v_bounce_65+24 as i64
     br t68 -> L_EXNRET, L_EXNOK_17
 L_EXNOK_17:
-    t72 = load v_bounce_65+24 as i64
-    br t72 -> L_EXNRET, L_EXNOK_18
-L_EXNOK_18:
     t76 = load v_bounce_65+24 as i64
     br t76 -> L_EXNRET, L_EXNOK_19
 L_EXNOK_19:
-    t80 = load v_bounce_65+24 as i64
-    br t80 -> L_EXNRET, L_EXNOK_20
-L_EXNOK_20:
     t84 = load v_bounce_65+24 as i64
     br t84 -> L_EXNRET, L_EXNOK_21
 L_EXNOK_21:
-    t88 = load v_bounce_65+24 as i64
-    br t88 -> L_EXNRET, L_EXNOK_22
-L_EXNOK_22:
     t92 = load v_bounce_65+24 as i64
     br t92 -> L_EXNRET, L_EXNOK_23
 L_EXNOK_23:
-    t96 = load v_bounce_65+24 as i64
-    br t96 -> L_EXNRET, L_EXNOK_24
-L_EXNOK_24:
     t100 = load v_bounce_65+24 as i64
     br t100 -> L_EXNRET, L_EXNOK_25
 L_EXNOK_25:
-    t104 = load v_bounce_65+24 as i64
-    br t104 -> L_EXNRET, L_EXNOK_26
-L_EXNOK_26:
     t108 = load v_bounce_65+24 as i64
     br t108 -> L_EXNRET, L_EXNOK_27
 L_EXNOK_27:
-    t112 = load v_bounce_65+24 as i64
-    br t112 -> L_EXNRET, L_EXNOK_28
-L_EXNOK_28:
     t116 = load v_bounce_65+24 as i64
     br t116 -> L_EXNRET, L_EXNOK_29
 L_EXNOK_29:
-    t120 = load v_bounce_65+24 as i64
-    br t120 -> L_EXNRET, L_EXNOK_30
-L_EXNOK_30:
     t124 = load v_bounce_65+24 as i64
     br t124 -> L_EXNRET, L_EXNOK_31
 L_EXNOK_31:
-    t128 = load v_bounce_65+24 as i64
-    br t128 -> L_EXNRET, L_EXNOK_32
-L_EXNOK_32:
     t132 = load v_bounce_65+24 as i64
     br t132 -> L_EXNRET, L_EXNOK_33
 L_EXNOK_33:
-    t136 = load v_bounce_65+24 as i64
-    br t136 -> L_EXNRET, L_EXNOK_34
-L_EXNOK_34:
     t140 = load v_bounce_65+24 as i64
     br t140 -> L_EXNRET, L_EXNOK_35
 L_EXNOK_35:
-    t144 = load v_bounce_65+24 as i64
-    br t144 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     t148 = load v_bounce_65+24 as i64
     br t148 -> L_EXNRET, L_EXNOK_37
 L_EXNOK_37:
-    t152 = load v_bounce_65+24 as i64
-    br t152 -> L_EXNRET, L_EXNOK_38
-L_EXNOK_38:
     t156 = load v_bounce_65+24 as i64
     br t156 -> L_EXNRET, L_EXNOK_39
 L_EXNOK_39:
-    t160 = load v_bounce_65+24 as i64
-    br t160 -> L_EXNRET, L_EXNOK_40
-L_EXNOK_40:
     t164 = load v_bounce_65+24 as i64
     br t164 -> L_EXNRET, L_EXNOK_41
 L_EXNOK_41:
-    t168 = load v_bounce_65+24 as i64
-    br t168 -> L_EXNRET, L_EXNOK_42
-L_EXNOK_42:
     t172 = load v_bounce_65+24 as i64
     br t172 -> L_EXNRET, L_EXNOK_43
 L_EXNOK_43:
-    t176 = load v_bounce_65+24 as i64
-    br t176 -> L_EXNRET, L_EXNOK_44
-L_EXNOK_44:
     t180 = load v_bounce_65+24 as i64
     br t180 -> L_EXNRET, L_EXNOK_45
 L_EXNOK_45:
-    t184 = load v_bounce_65+24 as i64
-    br t184 -> L_EXNRET, L_EXNOK_46
-L_EXNOK_46:
     t188 = load v_bounce_65+24 as i64
     br t188 -> L_EXNRET, L_EXNOK_47
 L_EXNOK_47:
-    t192 = load v_bounce_65+24 as i64
-    br t192 -> L_EXNRET, L_EXNOK_48
-L_EXNOK_48:
     t196 = load v_bounce_65+24 as i64
     br t196 -> L_EXNRET, L_EXNOK_49
 L_EXNOK_49:
-    t200 = load v_bounce_65+24 as i64
-    br t200 -> L_EXNRET, L_EXNOK_50
-L_EXNOK_50:
     t204 = load v_bounce_65+24 as i64
     br t204 -> L_EXNRET, L_EXNOK_51
 L_EXNOK_51:
-    t208 = load v_bounce_65+24 as i64
-    br t208 -> L_EXNRET, L_EXNOK_52
-L_EXNOK_52:
     t212 = load v_bounce_65+24 as i64
     br t212 -> L_EXNRET, L_EXNOK_53
 L_EXNOK_53:
-    t216 = load v_bounce_65+24 as i64
-    br t216 -> L_EXNRET, L_EXNOK_54
-L_EXNOK_54:
     t220 = load v_bounce_65+24 as i64
     br t220 -> L_EXNRET, L_EXNOK_55
 L_EXNOK_55:
@@ -7157,9 +6782,6 @@ L_EXNOK_55:
     store t222+344, v_bytes_blit_122 as i64
     store t222+352, v_bytes_unsafe_set_123 as i64
     store t222+376, v_bytes_create_126 as i64
-    t223 = load v_bounce_65+24 as i64
-    br t223 -> L_EXNRET, L_EXNOK_56
-L_EXNOK_56:
     jmp L_RET_57
 L_EXNRET:
     return 1
@@ -7200,9 +6822,6 @@ L_ENTRY:
     t1 = call @ocaml_code_of(&VT_ocaml_fn_with_chan__Ocaml_sa_runtime_96)
     t3 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+8, t3 as i64
-    t4 = load v_bounce_155+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t7 = call @ocaml_alloc_st(v_gcstate, 8, 247)
     store t7+0, t1 as i64
     store t7+8, v_k1 as i64
@@ -7229,9 +6848,6 @@ L_EXNOK_3:
     t14 = call @ocaml_code_of(&VT_ocaml_fn_make_chan__Ocaml_sa_runtime_97)
     t16 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+56, t16 as i64
-    t17 = load v_bounce_155+24 as i64
-    br t17 -> L_EXNRET, L_EXNOK_4
-L_EXNOK_4:
     t20 = call @ocaml_alloc_st(v_gcstate, 7, 247)
     store t20+0, t14 as i64
     store t20+8, v_k4 as i64
@@ -7271,9 +6887,6 @@ L_EXNOK_14:
     store v_shadow+128, t42 as i64
     store t42+0, v_stdout_211 as i64
     store t42+8, v_k3 as i64
-    t43 = load v_bounce_155+24 as i64
-    br t43 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t45 = call @ocaml_alloc_st(v_gcstate, 2, 0)
     store t45+0, v_stderr_212 as i64
     store t45+8, t42 as i64
@@ -7281,18 +6894,12 @@ L_EXNOK_15:
     br t46 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
     store v_out_channels_208+0, t45 as i64
-    t52 = load v_bounce_155+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t56 = load v_bounce_155+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
     t58 = call @ocaml_code_of(&VT_ocaml_fn_write_once__Ocaml_sa_runtime_99)
     t60 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+168, t60 as i64
-    t61 = load v_bounce_155+24 as i64
-    br t61 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t64 = call @ocaml_alloc_st(v_gcstate, 6, 247)
     store t64+0, t58 as i64
     store t64+8, v_k7 as i64
@@ -7309,9 +6916,6 @@ L_EXNOK_20:
     t66 = call @ocaml_code_of(&VT_ocaml_fn_flush_locked__Ocaml_sa_runtime_100)
     t68 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+192, t68 as i64
-    t69 = load v_bounce_155+24 as i64
-    br t69 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t72 = call @ocaml_alloc_st(v_gcstate, 6, 247)
     store t72+0, t66 as i64
     store t72+8, v_k4 as i64
@@ -7327,9 +6931,6 @@ L_EXNOK_22:
     t74 = call @ocaml_code_of(&VT_ocaml_fn_flush__Ocaml_sa_runtime_101)
     t76 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+216, t76 as i64
-    t77 = load v_bounce_155+24 as i64
-    br t77 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t80 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t80+0, t74 as i64
     store t80+8, v_k4 as i64
@@ -7344,9 +6945,6 @@ L_EXNOK_24:
     t82 = call @ocaml_code_of(&VT_ocaml_fn_write_all__Ocaml_sa_runtime_102)
     t84 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+240, t84 as i64
-    t85 = load v_bounce_155+24 as i64
-    br t85 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t88 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t88+0, t82 as i64
     store t88+8, v_k7 as i64
@@ -7361,9 +6959,6 @@ L_EXNOK_26:
     t90 = call @ocaml_code_of(&VT_ocaml_fn_putblock_locked__Ocaml_sa_runtime_103)
     t92 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+264, t92 as i64
-    t93 = load v_bounce_155+24 as i64
-    br t93 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t96 = call @ocaml_alloc_st(v_gcstate, 8, 247)
     store t96+0, t90 as i64
     store t96+8, v_k7 as i64
@@ -7381,9 +6976,6 @@ L_EXNOK_28:
     t98 = call @ocaml_code_of(&VT_ocaml_fn_putblock__Ocaml_sa_runtime_104)
     t100 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+288, t100 as i64
-    t101 = load v_bounce_155+24 as i64
-    br t101 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t104 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t104+0, t98 as i64
     store t104+8, v_k7 as i64
@@ -7398,9 +6990,6 @@ L_EXNOK_30:
     t106 = call @ocaml_code_of(&VT_ocaml_fn_output_char_locked__Ocaml_sa_runtime_105)
     t108 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+312, t108 as i64
-    t109 = load v_bounce_155+24 as i64
-    br t109 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t112 = call @ocaml_alloc_st(v_gcstate, 9, 247)
     store t112+0, t106 as i64
     store t112+8, v_k1 as i64
@@ -7419,9 +7008,6 @@ L_EXNOK_32:
     t114 = call @ocaml_code_of(&VT_ocaml_fn_output_char__Ocaml_sa_runtime_106)
     t116 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+336, t116 as i64
-    t117 = load v_bounce_155+24 as i64
-    br t117 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t120 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t120+0, t114 as i64
     store t120+8, v_k1 as i64
@@ -7433,18 +7019,12 @@ L_EXNOK_33:
 L_EXNOK_34:
     v_output_char_221 = add t120, 0
     store v_shadow+352, v_output_char_221 as i64
-    t125 = load v_bounce_155+24 as i64
-    br t125 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t129 = load v_bounce_155+24 as i64
     br t129 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
     t130 = call @ocaml_code_of(&VT_ocaml_fn_output_string__Ocaml_sa_runtime_108)
     t132 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+384, t132 as i64
-    t133 = load v_bounce_155+24 as i64
-    br t133 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t136 = call @ocaml_alloc_st(v_gcstate, 6, 247)
     store t136+0, t130 as i64
     store t136+8, v_k1 as i64
@@ -7457,63 +7037,33 @@ L_EXNOK_37:
 L_EXNOK_38:
     v_output_string_223 = add t136, 0
     store v_shadow+400, v_output_string_223 as i64
-    t141 = load v_bounce_155+24 as i64
-    br t141 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t145 = load v_bounce_155+24 as i64
     br t145 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t149 = load v_bounce_155+24 as i64
-    br t149 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t153 = load v_bounce_155+24 as i64
     br t153 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t157 = load v_bounce_155+24 as i64
-    br t157 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t161 = load v_bounce_155+24 as i64
     br t161 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t165 = load v_bounce_155+24 as i64
-    br t165 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t169 = load v_bounce_155+24 as i64
     br t169 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t173 = load v_bounce_155+24 as i64
-    br t173 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t177 = load v_bounce_155+24 as i64
     br t177 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t181 = load v_bounce_155+24 as i64
-    br t181 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t185 = load v_bounce_155+24 as i64
     br t185 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t189 = load v_bounce_155+24 as i64
-    br t189 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t193 = load v_bounce_155+24 as i64
     br t193 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t197 = load v_bounce_155+24 as i64
-    br t197 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t201 = load v_bounce_155+24 as i64
     br t201 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t205 = load v_bounce_155+24 as i64
-    br t205 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t209 = load v_bounce_155+24 as i64
     br t209 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t213 = load v_bounce_155+24 as i64
-    br t213 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t217 = load v_bounce_155+24 as i64
     br t217 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
@@ -7525,9 +7075,6 @@ L_EXNOK_58:
     store t219+88, v_out_channels_208 as i64
     store t219+216, v_raw_exe_178 as i64
     store t219+232, v_raw_argv_180 as i64
-    t220 = load v_bounce_155+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     jmp L_RET_60
 L_EXNRET:
     return 1
@@ -7546,165 +7093,84 @@ L_ENTRY:
     v_out_channels_248 = load v_carry_235+88 as i64
     v_raw_exe_264 = load v_carry_235+216 as i64
     v_raw_argv_266 = load v_carry_235+232 as i64
-    t5 = load v_bounce_234+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t9 = load v_bounce_234+24 as i64
     br t9 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t13 = load v_bounce_234+24 as i64
-    br t13 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t17 = load v_bounce_234+24 as i64
     br t17 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t21 = load v_bounce_234+24 as i64
-    br t21 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t25 = load v_bounce_234+24 as i64
     br t25 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t29 = load v_bounce_234+24 as i64
-    br t29 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t33 = load v_bounce_234+24 as i64
     br t33 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t37 = load v_bounce_234+24 as i64
-    br t37 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t41 = load v_bounce_234+24 as i64
     br t41 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t45 = load v_bounce_234+24 as i64
-    br t45 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t49 = load v_bounce_234+24 as i64
     br t49 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t53 = load v_bounce_234+24 as i64
-    br t53 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t57 = load v_bounce_234+24 as i64
     br t57 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t61 = load v_bounce_234+24 as i64
-    br t61 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t65 = load v_bounce_234+24 as i64
     br t65 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t69 = load v_bounce_234+24 as i64
-    br t69 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t73 = load v_bounce_234+24 as i64
     br t73 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t77 = load v_bounce_234+24 as i64
-    br t77 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t81 = load v_bounce_234+24 as i64
     br t81 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t85 = load v_bounce_234+24 as i64
-    br t85 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t89 = load v_bounce_234+24 as i64
     br t89 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t93 = load v_bounce_234+24 as i64
-    br t93 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t97 = load v_bounce_234+24 as i64
     br t97 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t101 = load v_bounce_234+24 as i64
-    br t101 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t105 = load v_bounce_234+24 as i64
     br t105 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t109 = load v_bounce_234+24 as i64
-    br t109 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t113 = load v_bounce_234+24 as i64
     br t113 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t117 = load v_bounce_234+24 as i64
-    br t117 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t121 = load v_bounce_234+24 as i64
     br t121 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t125 = load v_bounce_234+24 as i64
-    br t125 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t129 = load v_bounce_234+24 as i64
     br t129 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t133 = load v_bounce_234+24 as i64
-    br t133 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t137 = load v_bounce_234+24 as i64
     br t137 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t141 = load v_bounce_234+24 as i64
-    br t141 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t145 = load v_bounce_234+24 as i64
     br t145 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t149 = load v_bounce_234+24 as i64
-    br t149 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t153 = load v_bounce_234+24 as i64
     br t153 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t157 = load v_bounce_234+24 as i64
-    br t157 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t161 = load v_bounce_234+24 as i64
     br t161 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t165 = load v_bounce_234+24 as i64
-    br t165 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t169 = load v_bounce_234+24 as i64
     br t169 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t173 = load v_bounce_234+24 as i64
-    br t173 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t177 = load v_bounce_234+24 as i64
     br t177 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t181 = load v_bounce_234+24 as i64
-    br t181 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t185 = load v_bounce_234+24 as i64
     br t185 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t189 = load v_bounce_234+24 as i64
-    br t189 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t193 = load v_bounce_234+24 as i64
     br t193 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t197 = load v_bounce_234+24 as i64
-    br t197 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t201 = load v_bounce_234+24 as i64
     br t201 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t205 = load v_bounce_234+24 as i64
-    br t205 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t209 = load v_bounce_234+24 as i64
     br t209 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t213 = load v_bounce_234+24 as i64
-    br t213 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t217 = load v_bounce_234+24 as i64
     br t217 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
@@ -7716,9 +7182,6 @@ L_EXNOK_54:
     store t219+112, v_out_channels_248 as i64
     store t219+232, v_raw_exe_264 as i64
     store t219+248, v_raw_argv_266 as i64
-    t220 = load v_bounce_234+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     jmp L_RET_56
 L_EXNRET:
     return 1
@@ -7738,60 +7201,33 @@ L_ENTRY:
     v_out_channels_334 = load v_carry_318+112 as i64
     v_raw_exe_349 = load v_carry_318+232 as i64
     v_raw_argv_351 = load v_carry_318+248 as i64
-    t4 = load v_bounce_317+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_317+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_317+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_317+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_317+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_317+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_317+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_317+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_317+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_317+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_317+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_317+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_317+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_317+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_317+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_317+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
     t65 = call @ocaml_code_of(&VT_ocaml_fn_flush_all__Ocaml_sa_runtime_154)
     t67 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+200, t67 as i64
-    t68 = load v_bounce_317+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t71 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t71+0, t65 as i64
     store t71+8, v_k1 as i64
@@ -7803,30 +7239,18 @@ L_EXNOK_17:
 L_EXNOK_18:
     v_flush_all_382 = add t71, 0
     store v_shadow+216, v_flush_all_382 as i64
-    t76 = load v_bounce_317+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_317+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_317+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_317+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_317+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_317+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
     t97 = call @ocaml_code_of(&VT_ocaml_fn_print_int__Ocaml_sa_runtime_158)
     t99 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+296, t99 as i64
-    t100 = load v_bounce_317+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t103 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t103+0, t97 as i64
     store t103+8, v_k1 as i64
@@ -7838,18 +7262,12 @@ L_EXNOK_25:
 L_EXNOK_26:
     v_print_int_386 = add t103, 0
     store v_bounce_317+17904, v_print_int_386 as i64
-    t108 = load v_bounce_317+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t112 = load v_bounce_317+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
     t113 = call @ocaml_code_of(&VT_ocaml_fn_print_endline__Ocaml_sa_runtime_160)
     t115 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+344, t115 as i64
-    t116 = load v_bounce_317+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t119 = call @ocaml_alloc_st(v_gcstate, 7, 247)
     store t119+0, t113 as i64
     store t119+8, v_k1 as i64
@@ -7863,75 +7281,39 @@ L_EXNOK_29:
 L_EXNOK_30:
     v_print_endline_388 = add t119, 0
     store v_bounce_317+17920, v_print_endline_388 as i64
-    t124 = load v_bounce_317+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t128 = load v_bounce_317+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t132 = load v_bounce_317+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t136 = load v_bounce_317+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t140 = load v_bounce_317+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t144 = load v_bounce_317+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t148 = load v_bounce_317+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t152 = load v_bounce_317+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t156 = load v_bounce_317+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t160 = load v_bounce_317+24 as i64
     br t160 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t164 = load v_bounce_317+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t168 = load v_bounce_317+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t172 = load v_bounce_317+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t176 = load v_bounce_317+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t180 = load v_bounce_317+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t184 = load v_bounce_317+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t188 = load v_bounce_317+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t192 = load v_bounce_317+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t196 = load v_bounce_317+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t200 = load v_bounce_317+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t204 = load v_bounce_317+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t208 = load v_bounce_317+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t212 = load v_bounce_317+24 as i64
-    br t212 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t216 = load v_bounce_317+24 as i64
     br t216 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
@@ -7939,9 +7321,6 @@ L_EXNOK_54:
     store t218+32, v_flush_all_382 as i64
     store t218+232, v_raw_exe_349 as i64
     store t218+248, v_raw_argv_351 as i64
-    t219 = load v_bounce_317+24 as i64
-    br t219 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     jmp L_RET_56
 L_EXNRET:
     return 1
@@ -7957,63 +7336,33 @@ L_ENTRY:
     v_flush_all_408 = load v_carry_402+32 as i64
     v_raw_exe_433 = load v_carry_402+232 as i64
     v_raw_argv_435 = load v_carry_402+248 as i64
-    t4 = load v_bounce_401+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_401+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_401+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_401+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_401+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_401+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_401+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_401+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_401+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_401+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_401+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_401+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_401+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_401+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_401+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_401+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_401+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_401+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_401+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_401+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
@@ -8024,18 +7373,12 @@ L_EXNOK_20:
 L_EXNOK_21:
     v_exit_function_468 = add t82, 0
     store v_shadow+256, v_exit_function_468 as i64
-    t87 = load v_bounce_401+24 as i64
-    br t87 -> L_EXNRET, L_EXNOK_22
-L_EXNOK_22:
     t91 = load v_bounce_401+24 as i64
     br t91 -> L_EXNRET, L_EXNOK_23
 L_EXNOK_23:
     t92 = call @ocaml_code_of(&VT_ocaml_fn_do_at_exit__Ocaml_sa_runtime_184)
     t94 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+288, t94 as i64
-    t95 = load v_bounce_401+24 as i64
-    br t95 -> L_EXNRET, L_EXNOK_24
-L_EXNOK_24:
     t98 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t98+0, t92 as i64
     store t98+8, v_k1 as i64
@@ -8047,18 +7390,12 @@ L_EXNOK_25:
     v_do_at_exit_470 = add t98, 0
     store v_shadow+304, v_do_at_exit_470 as i64
     store v_bounce_401+18120, v_do_at_exit_470 as i64
-    t103 = load v_bounce_401+24 as i64
-    br t103 -> L_EXNRET, L_EXNOK_26
-L_EXNOK_26:
     t107 = load v_bounce_401+24 as i64
     br t107 -> L_EXNRET, L_EXNOK_27
 L_EXNOK_27:
     t108 = call @ocaml_code_of(&VT_ocaml_fn_uncaught_cleanup__Ocaml_sa_runtime_186)
     t110 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+336, t110 as i64
-    t111 = load v_bounce_401+24 as i64
-    br t111 -> L_EXNRET, L_EXNOK_28
-L_EXNOK_28:
     t114 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t114+0, t108 as i64
     store t114+8, v_k1 as i64
@@ -8069,159 +7406,45 @@ L_EXNOK_28:
 L_EXNOK_29:
     v_uncaught_cleanup_472 = add t114, 0
     store v_bounce_401+18136, v_uncaught_cleanup_472 as i64
-    t119 = load v_bounce_401+24 as i64
-    br t119 -> L_EXNRET, L_EXNOK_30
-L_EXNOK_30:
     t123 = load v_bounce_401+24 as i64
     br t123 -> L_EXNRET, L_EXNOK_31
 L_EXNOK_31:
-    t127 = load v_bounce_401+24 as i64
-    br t127 -> L_EXNRET, L_EXNOK_32
-L_EXNOK_32:
     t131 = load v_bounce_401+24 as i64
     br t131 -> L_EXNRET, L_EXNOK_33
 L_EXNOK_33:
-    t135 = load v_bounce_401+24 as i64
-    br t135 -> L_EXNRET, L_EXNOK_34
-L_EXNOK_34:
     t139 = load v_bounce_401+24 as i64
     br t139 -> L_EXNRET, L_EXNOK_35
 L_EXNOK_35:
-    t143 = load v_bounce_401+24 as i64
-    br t143 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     t147 = load v_bounce_401+24 as i64
     br t147 -> L_EXNRET, L_EXNOK_37
 L_EXNOK_37:
-    t151 = load v_bounce_401+24 as i64
-    br t151 -> L_EXNRET, L_EXNOK_38
-L_EXNOK_38:
     t155 = load v_bounce_401+24 as i64
     br t155 -> L_EXNRET, L_EXNOK_39
 L_EXNOK_39:
-    t159 = load v_bounce_401+24 as i64
-    br t159 -> L_EXNRET, L_EXNOK_40
-L_EXNOK_40:
     t163 = load v_bounce_401+24 as i64
     br t163 -> L_EXNRET, L_EXNOK_41
 L_EXNOK_41:
     t167 = load v_bounce_401+24 as i64
     br t167 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t172 = load v_bounce_401+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t176 = load v_bounce_401+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t180 = load v_bounce_401+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t184 = load v_bounce_401+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t188 = load v_bounce_401+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t192 = load v_bounce_401+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t196 = load v_bounce_401+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t200 = load v_bounce_401+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t205 = load v_bounce_401+24 as i64
-    br t205 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
-    t209 = load v_bounce_401+24 as i64
-    br t209 -> L_EXNRET, L_EXNOK_52
-L_EXNOK_52:
-    t213 = load v_bounce_401+24 as i64
-    br t213 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
-    t217 = load v_bounce_401+24 as i64
-    br t217 -> L_EXNRET, L_EXNOK_54
-L_EXNOK_54:
-    t221 = load v_bounce_401+24 as i64
-    br t221 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
-    t225 = load v_bounce_401+24 as i64
-    br t225 -> L_EXNRET, L_EXNOK_56
-L_EXNOK_56:
-    t229 = load v_bounce_401+24 as i64
-    br t229 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
-    t233 = load v_bounce_401+24 as i64
-    br t233 -> L_EXNRET, L_EXNOK_58
-L_EXNOK_58:
-    t237 = load v_bounce_401+24 as i64
-    br t237 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
-    t241 = load v_bounce_401+24 as i64
-    br t241 -> L_EXNRET, L_EXNOK_60
-L_EXNOK_60:
-    t245 = load v_bounce_401+24 as i64
-    br t245 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
-    t249 = load v_bounce_401+24 as i64
-    br t249 -> L_EXNRET, L_EXNOK_62
-L_EXNOK_62:
-    t253 = load v_bounce_401+24 as i64
-    br t253 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
-    t257 = load v_bounce_401+24 as i64
-    br t257 -> L_EXNRET, L_EXNOK_64
-L_EXNOK_64:
-    t261 = load v_bounce_401+24 as i64
-    br t261 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
-    t265 = load v_bounce_401+24 as i64
-    br t265 -> L_EXNRET, L_EXNOK_66
-L_EXNOK_66:
-    t269 = load v_bounce_401+24 as i64
-    br t269 -> L_EXNRET, L_EXNOK_67
-L_EXNOK_67:
-    t273 = load v_bounce_401+24 as i64
-    br t273 -> L_EXNRET, L_EXNOK_68
-L_EXNOK_68:
-    t277 = load v_bounce_401+24 as i64
-    br t277 -> L_EXNRET, L_EXNOK_69
-L_EXNOK_69:
-    t281 = load v_bounce_401+24 as i64
-    br t281 -> L_EXNRET, L_EXNOK_70
-L_EXNOK_70:
-    t285 = load v_bounce_401+24 as i64
-    br t285 -> L_EXNRET, L_EXNOK_71
-L_EXNOK_71:
-    t289 = load v_bounce_401+24 as i64
-    br t289 -> L_EXNRET, L_EXNOK_72
-L_EXNOK_72:
-    t293 = load v_bounce_401+24 as i64
-    br t293 -> L_EXNRET, L_EXNOK_73
-L_EXNOK_73:
-    t297 = load v_bounce_401+24 as i64
-    br t297 -> L_EXNRET, L_EXNOK_74
-L_EXNOK_74:
-    t301 = load v_bounce_401+24 as i64
-    br t301 -> L_EXNRET, L_EXNOK_75
-L_EXNOK_75:
-    t305 = load v_bounce_401+24 as i64
-    br t305 -> L_EXNRET, L_EXNOK_76
-L_EXNOK_76:
-    t309 = load v_bounce_401+24 as i64
-    br t309 -> L_EXNRET, L_EXNOK_77
-L_EXNOK_77:
     t313 = load v_bounce_401+24 as i64
     br t313 -> L_EXNRET, L_EXNOK_78
 L_EXNOK_78:
     t315 = call @ocaml_alloc_st(v_gcstate, 41, 0)
     store t315+128, v_raw_exe_433 as i64
     store t315+144, v_raw_argv_435 as i64
-    t316 = load v_bounce_401+24 as i64
-    br t316 -> L_EXNRET, L_EXNOK_79
-L_EXNOK_79:
     jmp L_RET_80
 L_EXNRET:
     return 1
@@ -8241,33 +7464,18 @@ L_ENTRY:
     t4 = load v_bounce_485+24 as i64
     br t4 -> L_EXNRET, L_EXNOK_1
 L_EXNOK_1:
-    t8 = load v_bounce_485+24 as i64
-    br t8 -> L_EXNRET, L_EXNOK_2
-L_EXNOK_2:
     t12 = load v_bounce_485+24 as i64
     br t12 -> L_EXNRET, L_EXNOK_3
 L_EXNOK_3:
-    t16 = load v_bounce_485+24 as i64
-    br t16 -> L_EXNRET, L_EXNOK_4
-L_EXNOK_4:
     t20 = load v_bounce_485+24 as i64
     br t20 -> L_EXNRET, L_EXNOK_5
 L_EXNOK_5:
-    t24 = load v_bounce_485+24 as i64
-    br t24 -> L_EXNRET, L_EXNOK_6
-L_EXNOK_6:
     t28 = load v_bounce_485+24 as i64
     br t28 -> L_EXNRET, L_EXNOK_7
 L_EXNOK_7:
-    t32 = load v_bounce_485+24 as i64
-    br t32 -> L_EXNRET, L_EXNOK_8
-L_EXNOK_8:
     t36 = load v_bounce_485+24 as i64
     br t36 -> L_EXNRET, L_EXNOK_9
 L_EXNOK_9:
-    t40 = load v_bounce_485+24 as i64
-    br t40 -> L_EXNRET, L_EXNOK_10
-L_EXNOK_10:
     t44 = load v_bounce_485+24 as i64
     br t44 -> L_EXNRET, L_EXNOK_11
 L_EXNOK_11:
@@ -8289,130 +7497,67 @@ L_EXNOK_18:
     t64 = load v_bounce_485+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_19
 L_EXNOK_19:
-    t68 = load v_bounce_485+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_20
-L_EXNOK_20:
     t72 = load v_bounce_485+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_21
 L_EXNOK_21:
-    t76 = load v_bounce_485+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_22
-L_EXNOK_22:
     t80 = load v_bounce_485+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_23
 L_EXNOK_23:
-    t84 = load v_bounce_485+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_24
-L_EXNOK_24:
     t88 = load v_bounce_485+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_25
 L_EXNOK_25:
-    t92 = load v_bounce_485+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_26
-L_EXNOK_26:
     t96 = load v_bounce_485+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_27
 L_EXNOK_27:
-    t100 = load v_bounce_485+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_28
-L_EXNOK_28:
     t104 = load v_bounce_485+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_29
 L_EXNOK_29:
-    t108 = load v_bounce_485+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_30
-L_EXNOK_30:
     t112 = load v_bounce_485+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_31
 L_EXNOK_31:
-    t116 = load v_bounce_485+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_32
-L_EXNOK_32:
     t120 = load v_bounce_485+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_33
 L_EXNOK_33:
-    t124 = load v_bounce_485+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_34
-L_EXNOK_34:
     t128 = load v_bounce_485+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_35
 L_EXNOK_35:
-    t132 = load v_bounce_485+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     t136 = load v_bounce_485+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_37
 L_EXNOK_37:
-    t140 = load v_bounce_485+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_38
-L_EXNOK_38:
     t144 = load v_bounce_485+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_39
 L_EXNOK_39:
-    t148 = load v_bounce_485+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_40
-L_EXNOK_40:
     t152 = load v_bounce_485+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_41
 L_EXNOK_41:
-    t156 = load v_bounce_485+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_42
-L_EXNOK_42:
     t160 = load v_bounce_485+24 as i64
     br t160 -> L_EXNRET, L_EXNOK_43
 L_EXNOK_43:
-    t164 = load v_bounce_485+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_44
-L_EXNOK_44:
     t168 = load v_bounce_485+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_45
 L_EXNOK_45:
-    t172 = load v_bounce_485+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_46
-L_EXNOK_46:
     t176 = load v_bounce_485+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_47
 L_EXNOK_47:
-    t180 = load v_bounce_485+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_48
-L_EXNOK_48:
     t184 = load v_bounce_485+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_49
 L_EXNOK_49:
-    t188 = load v_bounce_485+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_50
-L_EXNOK_50:
     t192 = load v_bounce_485+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_51
 L_EXNOK_51:
-    t196 = load v_bounce_485+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_52
-L_EXNOK_52:
     t200 = load v_bounce_485+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_53
 L_EXNOK_53:
-    t204 = load v_bounce_485+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_54
-L_EXNOK_54:
     t208 = load v_bounce_485+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_55
 L_EXNOK_55:
-    t212 = load v_bounce_485+24 as i64
-    br t212 -> L_EXNRET, L_EXNOK_56
-L_EXNOK_56:
     t216 = load v_bounce_485+24 as i64
     br t216 -> L_EXNRET, L_EXNOK_57
 L_EXNOK_57:
-    t220 = load v_bounce_485+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_58
-L_EXNOK_58:
     t224 = load v_bounce_485+24 as i64
     br t224 -> L_EXNRET, L_EXNOK_59
 L_EXNOK_59:
     t226 = call @ocaml_alloc_st(v_gcstate, 26, 0)
-    t227 = load v_bounce_485+24 as i64
-    br t227 -> L_EXNRET, L_EXNOK_60
-L_EXNOK_60:
     jmp L_RET_61
 L_EXNRET:
     return 1
@@ -8424,184 +7569,91 @@ L_ENTRY:
     v_shadow_st = load v_bounce_559+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 80)
     v_gcstate = load v_bounce_559+16576 as i64
-    t4 = load v_bounce_559+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_559+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_559+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_559+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_559+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_559+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_559+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_559+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_559+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_559+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_559+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_559+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_559+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_559+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_559+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_559+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_559+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_559+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_559+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_559+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_559+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_559+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_559+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_559+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t100 = load v_bounce_559+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t104 = load v_bounce_559+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t108 = load v_bounce_559+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t112 = load v_bounce_559+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t116 = load v_bounce_559+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t120 = load v_bounce_559+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t124 = load v_bounce_559+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t128 = load v_bounce_559+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t132 = load v_bounce_559+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t136 = load v_bounce_559+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t140 = load v_bounce_559+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t144 = load v_bounce_559+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t148 = load v_bounce_559+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t152 = load v_bounce_559+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t157 = load v_bounce_559+24 as i64
-    br t157 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
-    t161 = load v_bounce_559+24 as i64
-    br t161 -> L_EXNRET, L_EXNOK_40
-L_EXNOK_40:
-    t165 = load v_bounce_559+24 as i64
-    br t165 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t169 = load v_bounce_559+24 as i64
     br t169 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t173 = load v_bounce_559+24 as i64
-    br t173 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t177 = load v_bounce_559+24 as i64
     br t177 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t181 = load v_bounce_559+24 as i64
-    br t181 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t185 = load v_bounce_559+24 as i64
     br t185 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t189 = load v_bounce_559+24 as i64
-    br t189 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t193 = load v_bounce_559+24 as i64
     br t193 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t197 = load v_bounce_559+24 as i64
-    br t197 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t201 = load v_bounce_559+24 as i64
     br t201 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t205 = load v_bounce_559+24 as i64
-    br t205 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t209 = load v_bounce_559+24 as i64
     br t209 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t213 = load v_bounce_559+24 as i64
-    br t213 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t217 = load v_bounce_559+24 as i64
     br t217 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t221 = load v_bounce_559+24 as i64
-    br t221 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t225 = load v_bounce_559+24 as i64
     br t225 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t229 = load v_bounce_559+24 as i64
-    br t229 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t233 = load v_bounce_559+24 as i64
     br t233 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
     t235 = call @ocaml_alloc_st(v_gcstate, 21, 0)
-    t236 = load v_bounce_559+24 as i64
-    br t236 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     jmp L_RET_60
 L_EXNRET:
     return 1
@@ -8614,192 +7666,66 @@ L_ENTRY:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 92)
     v_gcstate = load v_bounce_608+16576 as i64
     v_k1 = 72057594037927943
-    t2 = load v_bounce_608+24 as i64
-    br t2 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
-    t4 = load v_bounce_608+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_2
-L_EXNOK_2:
-    t6 = load v_bounce_608+24 as i64
-    br t6 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
-    t8 = load v_bounce_608+24 as i64
-    br t8 -> L_EXNRET, L_EXNOK_4
-L_EXNOK_4:
-    t10 = load v_bounce_608+24 as i64
-    br t10 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
-    t12 = load v_bounce_608+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_6
-L_EXNOK_6:
-    t14 = load v_bounce_608+24 as i64
-    br t14 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
-    t16 = load v_bounce_608+24 as i64
-    br t16 -> L_EXNRET, L_EXNOK_8
-L_EXNOK_8:
-    t18 = load v_bounce_608+24 as i64
-    br t18 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
-    t20 = load v_bounce_608+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_10
-L_EXNOK_10:
-    t22 = load v_bounce_608+24 as i64
-    br t22 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
-    t24 = load v_bounce_608+24 as i64
-    br t24 -> L_EXNRET, L_EXNOK_12
-L_EXNOK_12:
-    t26 = load v_bounce_608+24 as i64
-    br t26 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
-    t28 = load v_bounce_608+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_14
-L_EXNOK_14:
-    t30 = load v_bounce_608+24 as i64
-    br t30 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
-    t32 = load v_bounce_608+24 as i64
-    br t32 -> L_EXNRET, L_EXNOK_16
-L_EXNOK_16:
-    t34 = load v_bounce_608+24 as i64
-    br t34 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
-    t36 = load v_bounce_608+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_18
-L_EXNOK_18:
-    t38 = load v_bounce_608+24 as i64
-    br t38 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
-    t40 = load v_bounce_608+24 as i64
-    br t40 -> L_EXNRET, L_EXNOK_20
-L_EXNOK_20:
-    t42 = load v_bounce_608+24 as i64
-    br t42 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
-    t44 = load v_bounce_608+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_22
-L_EXNOK_22:
-    t46 = load v_bounce_608+24 as i64
-    br t46 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t49 = load v_bounce_608+24 as i64
     br t49 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t54 = load v_bounce_608+24 as i64
-    br t54 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t58 = load v_bounce_608+24 as i64
     br t58 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t62 = load v_bounce_608+24 as i64
-    br t62 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t66 = load v_bounce_608+24 as i64
     br t66 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t70 = load v_bounce_608+24 as i64
-    br t70 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t74 = load v_bounce_608+24 as i64
     br t74 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t78 = load v_bounce_608+24 as i64
-    br t78 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t82 = load v_bounce_608+24 as i64
     br t82 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t86 = load v_bounce_608+24 as i64
-    br t86 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t90 = load v_bounce_608+24 as i64
     br t90 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t94 = load v_bounce_608+24 as i64
-    br t94 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t98 = load v_bounce_608+24 as i64
     br t98 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t102 = load v_bounce_608+24 as i64
-    br t102 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t106 = load v_bounce_608+24 as i64
     br t106 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t110 = load v_bounce_608+24 as i64
-    br t110 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t114 = load v_bounce_608+24 as i64
     br t114 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t118 = load v_bounce_608+24 as i64
-    br t118 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t122 = load v_bounce_608+24 as i64
     br t122 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t126 = load v_bounce_608+24 as i64
-    br t126 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t130 = load v_bounce_608+24 as i64
     br t130 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t134 = load v_bounce_608+24 as i64
-    br t134 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t138 = load v_bounce_608+24 as i64
     br t138 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t142 = load v_bounce_608+24 as i64
-    br t142 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t146 = load v_bounce_608+24 as i64
     br t146 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t150 = load v_bounce_608+24 as i64
-    br t150 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t154 = load v_bounce_608+24 as i64
     br t154 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t158 = load v_bounce_608+24 as i64
-    br t158 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t162 = load v_bounce_608+24 as i64
     br t162 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t166 = load v_bounce_608+24 as i64
-    br t166 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t170 = load v_bounce_608+24 as i64
     br t170 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t174 = load v_bounce_608+24 as i64
-    br t174 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t178 = load v_bounce_608+24 as i64
     br t178 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t182 = load v_bounce_608+24 as i64
-    br t182 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t186 = load v_bounce_608+24 as i64
     br t186 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
-    t190 = load v_bounce_608+24 as i64
-    br t190 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     t194 = load v_bounce_608+24 as i64
     br t194 -> L_EXNRET, L_EXNOK_60
 L_EXNOK_60:
     t195 = call @ocaml_code_of(&VT_ocaml_fn_raw_of__Ocaml_sa_runtime_269)
     t197 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+648, t197 as i64
-    t198 = load v_bounce_608+24 as i64
-    br t198 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
     t201 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+656, t201 as i64
     store t201+0, t195 as i64
@@ -8808,35 +7734,20 @@ L_EXNOK_61:
     t202 = load v_bounce_608+24 as i64
     br t202 -> L_EXNRET, L_EXNOK_62
 L_EXNOK_62:
-    t206 = load v_bounce_608+24 as i64
-    br t206 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     t210 = load v_bounce_608+24 as i64
     br t210 -> L_EXNRET, L_EXNOK_64
 L_EXNOK_64:
-    t214 = load v_bounce_608+24 as i64
-    br t214 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     t218 = load v_bounce_608+24 as i64
     br t218 -> L_EXNRET, L_EXNOK_66
 L_EXNOK_66:
-    t222 = load v_bounce_608+24 as i64
-    br t222 -> L_EXNRET, L_EXNOK_67
-L_EXNOK_67:
     t226 = load v_bounce_608+24 as i64
     br t226 -> L_EXNRET, L_EXNOK_68
 L_EXNOK_68:
-    t230 = load v_bounce_608+24 as i64
-    br t230 -> L_EXNRET, L_EXNOK_69
-L_EXNOK_69:
     t234 = load v_bounce_608+24 as i64
     br t234 -> L_EXNRET, L_EXNOK_70
 L_EXNOK_70:
     t236 = call @ocaml_alloc_st(v_gcstate, 19, 0)
     store t236+32, t201 as i64
-    t237 = load v_bounce_608+24 as i64
-    br t237 -> L_EXNRET, L_EXNOK_71
-L_EXNOK_71:
     jmp L_RET_72
 L_EXNRET:
     return 1
@@ -8856,54 +7767,30 @@ L_ENTRY:
     v_k4 = 1
     v_k5 = 513
     v_raw_of_658 = load v_carry_652+32 as i64
-    t4 = load v_bounce_651+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_651+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_651+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_651+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_651+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_651+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_651+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_651+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_651+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_651+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_651+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_651+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_651+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_651+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
     t57 = call @ocaml_code_of(&VT_ocaml_fn_val_of_int__Ocaml_sa_runtime_281)
     t59 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+120, t59 as i64
-    t60 = load v_bounce_651+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t63 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+128, t63 as i64
     store t63+0, t57 as i64
@@ -8912,18 +7799,12 @@ L_EXNOK_15:
     t64 = load v_bounce_651+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_651+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_651+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
     t73 = call @ocaml_code_of(&VT_ocaml_fn_arr_make__Ocaml_sa_runtime_283)
     t75 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+152, t75 as i64
-    t76 = load v_bounce_651+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t79 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+160, t79 as i64
     store t79+0, t73 as i64
@@ -8932,18 +7813,12 @@ L_EXNOK_19:
     t80 = load v_bounce_651+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_651+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_651+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
     t89 = call @ocaml_code_of(&VT_ocaml_fn_aset__Ocaml_sa_runtime_285)
     t91 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+184, t91 as i64
-    t92 = load v_bounce_651+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t95 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+192, t95 as i64
     store t95+0, t89 as i64
@@ -8982,109 +7857,55 @@ L_EXNOK_33:
     store v_argbuf+16, t112 as i64
     t118 = call @ocaml_fn_aset__Ocaml_sa_runtime_285(t95, v_argbuf, v_bounce_651)
     store v_gcstate+40, v_shadow_top as i64
-    t120 = load v_bounce_651+24 as i64
-    br t120 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
-    t124 = load v_bounce_651+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t128 = load v_bounce_651+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t132 = load v_bounce_651+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t136 = load v_bounce_651+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t140 = load v_bounce_651+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t144 = load v_bounce_651+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t148 = load v_bounce_651+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t152 = load v_bounce_651+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t156 = load v_bounce_651+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t160 = load v_bounce_651+24 as i64
     br t160 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t164 = load v_bounce_651+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t168 = load v_bounce_651+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t172 = load v_bounce_651+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t176 = load v_bounce_651+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t180 = load v_bounce_651+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t184 = load v_bounce_651+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t188 = load v_bounce_651+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t192 = load v_bounce_651+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t196 = load v_bounce_651+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t200 = load v_bounce_651+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t204 = load v_bounce_651+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t208 = load v_bounce_651+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
-    t212 = load v_bounce_651+24 as i64
-    br t212 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     t216 = load v_bounce_651+24 as i64
     br t216 -> L_EXNRET, L_EXNOK_60
 L_EXNOK_60:
-    t220 = load v_bounce_651+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
     t224 = load v_bounce_651+24 as i64
     br t224 -> L_EXNRET, L_EXNOK_62
 L_EXNOK_62:
-    t228 = load v_bounce_651+24 as i64
-    br t228 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     t232 = load v_bounce_651+24 as i64
     br t232 -> L_EXNRET, L_EXNOK_64
 L_EXNOK_64:
-    t236 = load v_bounce_651+24 as i64
-    br t236 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     t240 = load v_bounce_651+24 as i64
     br t240 -> L_EXNRET, L_EXNOK_66
 L_EXNOK_66:
-    t244 = load v_bounce_651+24 as i64
-    br t244 -> L_EXNRET, L_EXNOK_67
-L_EXNOK_67:
     t248 = load v_bounce_651+24 as i64
     br t248 -> L_EXNRET, L_EXNOK_68
 L_EXNOK_68:
     t250 = call @ocaml_alloc_st(v_gcstate, 32, 0)
-    t251 = load v_bounce_651+24 as i64
-    br t251 -> L_EXNRET, L_EXNOK_69
-L_EXNOK_69:
     jmp L_RET_70
 L_EXNRET:
     return 1
@@ -9096,147 +7917,75 @@ L_ENTRY:
     v_shadow_st = load v_bounce_690+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 72)
     v_k4 = 1
-    t4 = load v_bounce_690+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_690+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_690+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_690+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_690+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_690+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_690+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_690+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_690+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_690+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_690+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_690+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_690+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_690+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_690+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_690+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_690+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_690+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_690+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_690+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_690+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_690+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_690+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_690+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t100 = load v_bounce_690+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t104 = load v_bounce_690+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t108 = load v_bounce_690+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t112 = load v_bounce_690+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t116 = load v_bounce_690+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t120 = load v_bounce_690+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t124 = load v_bounce_690+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t128 = load v_bounce_690+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t132 = load v_bounce_690+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t136 = load v_bounce_690+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t140 = load v_bounce_690+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t144 = load v_bounce_690+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t148 = load v_bounce_690+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t152 = load v_bounce_690+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t156 = load v_bounce_690+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t160 = load v_bounce_690+24 as i64
     br t160 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t164 = load v_bounce_690+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t168 = load v_bounce_690+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t172 = load v_bounce_690+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t176 = load v_bounce_690+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t180 = load v_bounce_690+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t184 = load v_bounce_690+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t188 = load v_bounce_690+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t192 = load v_bounce_690+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
@@ -9251,69 +8000,36 @@ L_ENTRY:
     v_shadow_st = load v_bounce_1+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 30)
     v_k4 = 1
-    t4 = load v_bounce_1+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_1+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_1+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_1+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_1+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_1+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_1+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_1+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_1+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_1+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_1+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_1+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_1+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_1+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_1+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_1+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_1+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_1+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_1+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_1+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_1+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_1+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
@@ -9328,202 +8044,103 @@ L_ENTRY:
     v_shadow_st = load v_bounce_1+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 98)
     v_gcstate = load v_bounce_1+16576 as i64
-    t4 = load v_bounce_1+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_1+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_1+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_1+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_1+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_1+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t29 = load v_bounce_1+24 as i64
-    br t29 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t33 = load v_bounce_1+24 as i64
     br t33 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t38 = load v_bounce_1+24 as i64
-    br t38 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t42 = load v_bounce_1+24 as i64
     br t42 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t47 = load v_bounce_1+24 as i64
-    br t47 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t51 = load v_bounce_1+24 as i64
     br t51 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t56 = load v_bounce_1+24 as i64
-    br t56 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t60 = load v_bounce_1+24 as i64
     br t60 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t65 = load v_bounce_1+24 as i64
-    br t65 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t69 = load v_bounce_1+24 as i64
     br t69 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t74 = load v_bounce_1+24 as i64
-    br t74 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t78 = load v_bounce_1+24 as i64
     br t78 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t83 = load v_bounce_1+24 as i64
-    br t83 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t87 = load v_bounce_1+24 as i64
     br t87 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t92 = load v_bounce_1+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t96 = load v_bounce_1+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t101 = load v_bounce_1+24 as i64
-    br t101 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t105 = load v_bounce_1+24 as i64
     br t105 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t109 = load v_bounce_1+24 as i64
-    br t109 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t113 = load v_bounce_1+24 as i64
     br t113 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t117 = load v_bounce_1+24 as i64
-    br t117 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t121 = load v_bounce_1+24 as i64
     br t121 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t126 = load v_bounce_1+24 as i64
-    br t126 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t130 = load v_bounce_1+24 as i64
     br t130 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t134 = load v_bounce_1+24 as i64
-    br t134 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t138 = load v_bounce_1+24 as i64
     br t138 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t143 = load v_bounce_1+24 as i64
-    br t143 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t147 = load v_bounce_1+24 as i64
     br t147 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t151 = load v_bounce_1+24 as i64
-    br t151 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t155 = load v_bounce_1+24 as i64
     br t155 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t160 = load v_bounce_1+24 as i64
-    br t160 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t164 = load v_bounce_1+24 as i64
     br t164 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
-    t168 = load v_bounce_1+24 as i64
-    br t168 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t172 = load v_bounce_1+24 as i64
     br t172 -> L_EXNRET, L_EXNOK_40
 L_EXNOK_40:
-    t177 = load v_bounce_1+24 as i64
-    br t177 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t181 = load v_bounce_1+24 as i64
     br t181 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t186 = load v_bounce_1+24 as i64
-    br t186 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t190 = load v_bounce_1+24 as i64
     br t190 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t195 = load v_bounce_1+24 as i64
-    br t195 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t199 = load v_bounce_1+24 as i64
     br t199 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t204 = load v_bounce_1+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t208 = load v_bounce_1+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t213 = load v_bounce_1+24 as i64
-    br t213 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t217 = load v_bounce_1+24 as i64
     br t217 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t222 = load v_bounce_1+24 as i64
-    br t222 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t226 = load v_bounce_1+24 as i64
     br t226 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t231 = load v_bounce_1+24 as i64
-    br t231 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t235 = load v_bounce_1+24 as i64
     br t235 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t240 = load v_bounce_1+24 as i64
-    br t240 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t244 = load v_bounce_1+24 as i64
     br t244 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t249 = load v_bounce_1+24 as i64
-    br t249 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t253 = load v_bounce_1+24 as i64
     br t253 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
-    t258 = load v_bounce_1+24 as i64
-    br t258 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     t262 = load v_bounce_1+24 as i64
     br t262 -> L_EXNRET, L_EXNOK_60
 L_EXNOK_60:
-    t267 = load v_bounce_1+24 as i64
-    br t267 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
     t271 = load v_bounce_1+24 as i64
     br t271 -> L_EXNRET, L_EXNOK_62
 L_EXNOK_62:
-    t275 = load v_bounce_1+24 as i64
-    br t275 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     t279 = load v_bounce_1+24 as i64
     br t279 -> L_EXNRET, L_EXNOK_64
 L_EXNOK_64:
     t281 = call @ocaml_alloc_st(v_gcstate, 9, 0)
-    t282 = load v_bounce_1+24 as i64
-    br t282 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     jmp L_RET_66
 L_EXNRET:
     return 1
@@ -9535,105 +8152,54 @@ L_ENTRY:
     v_shadow_st = load v_bounce_36+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 95)
     v_gcstate = load v_bounce_36+16576 as i64
-    t5 = load v_bounce_36+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t9 = load v_bounce_36+24 as i64
     br t9 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t14 = load v_bounce_36+24 as i64
-    br t14 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t18 = load v_bounce_36+24 as i64
     br t18 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t23 = load v_bounce_36+24 as i64
-    br t23 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t27 = load v_bounce_36+24 as i64
     br t27 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t31 = load v_bounce_36+24 as i64
-    br t31 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t35 = load v_bounce_36+24 as i64
     br t35 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t40 = load v_bounce_36+24 as i64
-    br t40 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t44 = load v_bounce_36+24 as i64
     br t44 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t48 = load v_bounce_36+24 as i64
-    br t48 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t52 = load v_bounce_36+24 as i64
     br t52 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t57 = load v_bounce_36+24 as i64
-    br t57 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t61 = load v_bounce_36+24 as i64
     br t61 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t65 = load v_bounce_36+24 as i64
-    br t65 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t69 = load v_bounce_36+24 as i64
     br t69 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t74 = load v_bounce_36+24 as i64
-    br t74 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t78 = load v_bounce_36+24 as i64
     br t78 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t82 = load v_bounce_36+24 as i64
-    br t82 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t86 = load v_bounce_36+24 as i64
     br t86 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t91 = load v_bounce_36+24 as i64
-    br t91 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t95 = load v_bounce_36+24 as i64
     br t95 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t99 = load v_bounce_36+24 as i64
-    br t99 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t103 = load v_bounce_36+24 as i64
     br t103 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t108 = load v_bounce_36+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t112 = load v_bounce_36+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t116 = load v_bounce_36+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t120 = load v_bounce_36+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t125 = load v_bounce_36+24 as i64
-    br t125 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t129 = load v_bounce_36+24 as i64
     br t129 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t134 = load v_bounce_36+24 as i64
-    br t134 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t138 = load v_bounce_36+24 as i64
     br t138 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t143 = load v_bounce_36+24 as i64
-    br t143 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t147 = load v_bounce_36+24 as i64
     br t147 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
@@ -9643,88 +8209,40 @@ L_EXNOK_34:
     t155 = load v_bounce_36+24 as i64
     br t155 -> L_EXNRET, L_EXNOK_35
 L_EXNOK_35:
-    t159 = load v_bounce_36+24 as i64
-    br t159 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     t163 = load v_bounce_36+24 as i64
     br t163 -> L_EXNRET, L_EXNOK_37
 L_EXNOK_37:
-    t167 = load v_bounce_36+24 as i64
-    br t167 -> L_EXNRET, L_EXNOK_38
-L_EXNOK_38:
     t171 = load v_bounce_36+24 as i64
     br t171 -> L_EXNRET, L_EXNOK_39
 L_EXNOK_39:
-    t175 = load v_bounce_36+24 as i64
-    br t175 -> L_EXNRET, L_EXNOK_40
-L_EXNOK_40:
     t179 = load v_bounce_36+24 as i64
     br t179 -> L_EXNRET, L_EXNOK_41
 L_EXNOK_41:
-    t183 = load v_bounce_36+24 as i64
-    br t183 -> L_EXNRET, L_EXNOK_42
-L_EXNOK_42:
     t187 = load v_bounce_36+24 as i64
     br t187 -> L_EXNRET, L_EXNOK_43
 L_EXNOK_43:
-    t191 = load v_bounce_36+24 as i64
-    br t191 -> L_EXNRET, L_EXNOK_44
-L_EXNOK_44:
     t195 = load v_bounce_36+24 as i64
     br t195 -> L_EXNRET, L_EXNOK_45
 L_EXNOK_45:
-    t200 = load v_bounce_36+24 as i64
-    br t200 -> L_EXNRET, L_EXNOK_46
-L_EXNOK_46:
     t204 = load v_bounce_36+24 as i64
     br t204 -> L_EXNRET, L_EXNOK_47
 L_EXNOK_47:
-    t209 = load v_bounce_36+24 as i64
-    br t209 -> L_EXNRET, L_EXNOK_48
-L_EXNOK_48:
     t213 = load v_bounce_36+24 as i64
     br t213 -> L_EXNRET, L_EXNOK_49
 L_EXNOK_49:
-    t218 = load v_bounce_36+24 as i64
-    br t218 -> L_EXNRET, L_EXNOK_50
-L_EXNOK_50:
     t222 = load v_bounce_36+24 as i64
     br t222 -> L_EXNRET, L_EXNOK_51
 L_EXNOK_51:
-    t227 = load v_bounce_36+24 as i64
-    br t227 -> L_EXNRET, L_EXNOK_52
-L_EXNOK_52:
     t231 = load v_bounce_36+24 as i64
     br t231 -> L_EXNRET, L_EXNOK_53
 L_EXNOK_53:
-    t236 = load v_bounce_36+24 as i64
-    br t236 -> L_EXNRET, L_EXNOK_54
-L_EXNOK_54:
     t240 = load v_bounce_36+24 as i64
     br t240 -> L_EXNRET, L_EXNOK_55
 L_EXNOK_55:
-    t245 = load v_bounce_36+24 as i64
-    br t245 -> L_EXNRET, L_EXNOK_56
-L_EXNOK_56:
-    t249 = load v_bounce_36+24 as i64
-    br t249 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
-    t254 = load v_bounce_36+24 as i64
-    br t254 -> L_EXNRET, L_EXNOK_58
-L_EXNOK_58:
-    t258 = load v_bounce_36+24 as i64
-    br t258 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
-    t264 = load v_bounce_36+24 as i64
-    br t264 -> L_EXNRET, L_EXNOK_60
-L_EXNOK_60:
     t268 = load v_bounce_36+24 as i64
     br t268 -> L_EXNRET, L_EXNOK_61
 L_EXNOK_61:
     t270 = call @ocaml_alloc_st(v_gcstate, 9, 0)
-    t271 = load v_bounce_36+24 as i64
-    br t271 -> L_EXNRET, L_EXNOK_62
-L_EXNOK_62:
     jmp L_RET_63
 L_EXNRET:
     return 1
@@ -9736,105 +8254,54 @@ L_ENTRY:
     v_shadow_st = load v_bounce_79+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 53)
     v_k2 = 1
-    t4 = load v_bounce_79+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_79+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t13 = load v_bounce_79+24 as i64
-    br t13 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t17 = load v_bounce_79+24 as i64
     br t17 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t22 = load v_bounce_79+24 as i64
-    br t22 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t26 = load v_bounce_79+24 as i64
     br t26 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t30 = load v_bounce_79+24 as i64
-    br t30 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t34 = load v_bounce_79+24 as i64
     br t34 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t39 = load v_bounce_79+24 as i64
-    br t39 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t43 = load v_bounce_79+24 as i64
     br t43 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t48 = load v_bounce_79+24 as i64
-    br t48 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t52 = load v_bounce_79+24 as i64
     br t52 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t56 = load v_bounce_79+24 as i64
-    br t56 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t60 = load v_bounce_79+24 as i64
     br t60 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t64 = load v_bounce_79+24 as i64
-    br t64 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t68 = load v_bounce_79+24 as i64
     br t68 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t72 = load v_bounce_79+24 as i64
-    br t72 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t76 = load v_bounce_79+24 as i64
     br t76 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t81 = load v_bounce_79+24 as i64
-    br t81 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t85 = load v_bounce_79+24 as i64
     br t85 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t90 = load v_bounce_79+24 as i64
-    br t90 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t94 = load v_bounce_79+24 as i64
     br t94 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t98 = load v_bounce_79+24 as i64
-    br t98 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t102 = load v_bounce_79+24 as i64
     br t102 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t106 = load v_bounce_79+24 as i64
-    br t106 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t110 = load v_bounce_79+24 as i64
     br t110 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t114 = load v_bounce_79+24 as i64
-    br t114 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t118 = load v_bounce_79+24 as i64
     br t118 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t122 = load v_bounce_79+24 as i64
-    br t122 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t126 = load v_bounce_79+24 as i64
     br t126 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t130 = load v_bounce_79+24 as i64
-    br t130 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t134 = load v_bounce_79+24 as i64
     br t134 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t139 = load v_bounce_79+24 as i64
-    br t139 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t143 = load v_bounce_79+24 as i64
     br t143 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
@@ -9851,36 +8318,21 @@ L_ENTRY:
     v_gcstate = load v_bounce_1+16576 as i64
     v_k2 = 144115188075855879
     v_k3 = 216172782113783815
-    t4 = load v_bounce_1+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_1+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_1+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_1+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_1+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_1+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_1+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_1+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
     t33 = call @ocaml_code_of(&VT_ocaml_fn_unsafe_set__Array_5)
     t35 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+64, t35 as i64
-    t36 = load v_bounce_1+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t39 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+72, t39 as i64
     store t39+0, t33 as i64
@@ -9889,18 +8341,12 @@ L_EXNOK_9:
     t40 = load v_bounce_1+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_1+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_1+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
     t49 = call @ocaml_code_of(&VT_ocaml_fn_create__Array_7)
     t51 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+96, t51 as i64
-    t52 = load v_bounce_1+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t55 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+104, t55 as i64
     store t55+0, t49 as i64
@@ -9909,84 +8355,45 @@ L_EXNOK_13:
     t56 = load v_bounce_1+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_1+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_1+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_1+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_1+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_1+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_1+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_1+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_1+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_1+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_1+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t100 = load v_bounce_1+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t104 = load v_bounce_1+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
-    t108 = load v_bounce_1+24 as i64
-    br t108 -> L_EXNRET, L_EXNOK_27
-L_EXNOK_27:
     t112 = load v_bounce_1+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_28
 L_EXNOK_28:
-    t116 = load v_bounce_1+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_29
-L_EXNOK_29:
     t120 = load v_bounce_1+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_30
 L_EXNOK_30:
-    t124 = load v_bounce_1+24 as i64
-    br t124 -> L_EXNRET, L_EXNOK_31
-L_EXNOK_31:
     t128 = load v_bounce_1+24 as i64
     br t128 -> L_EXNRET, L_EXNOK_32
 L_EXNOK_32:
-    t132 = load v_bounce_1+24 as i64
-    br t132 -> L_EXNRET, L_EXNOK_33
-L_EXNOK_33:
     t136 = load v_bounce_1+24 as i64
     br t136 -> L_EXNRET, L_EXNOK_34
 L_EXNOK_34:
-    t140 = load v_bounce_1+24 as i64
-    br t140 -> L_EXNRET, L_EXNOK_35
-L_EXNOK_35:
     t144 = load v_bounce_1+24 as i64
     br t144 -> L_EXNRET, L_EXNOK_36
 L_EXNOK_36:
-    t148 = load v_bounce_1+24 as i64
-    br t148 -> L_EXNRET, L_EXNOK_37
-L_EXNOK_37:
     t152 = load v_bounce_1+24 as i64
     br t152 -> L_EXNRET, L_EXNOK_38
 L_EXNOK_38:
     t153 = call @ocaml_code_of(&VT_ocaml_fn_init__Array_20)
     t155 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+312, t155 as i64
-    t156 = load v_bounce_1+24 as i64
-    br t156 -> L_EXNRET, L_EXNOK_39
-L_EXNOK_39:
     t159 = call @ocaml_alloc_st(v_gcstate, 5, 247)
     store t159+0, t153 as i64
     store t159+8, v_k2 as i64
@@ -9998,100 +8405,52 @@ L_EXNOK_39:
 L_EXNOK_40:
     v_init_4 = add t159, 0
     store v_bounce_1+23984, v_init_4 as i64
-    t164 = load v_bounce_1+24 as i64
-    br t164 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     t168 = load v_bounce_1+24 as i64
     br t168 -> L_EXNRET, L_EXNOK_42
 L_EXNOK_42:
-    t172 = load v_bounce_1+24 as i64
-    br t172 -> L_EXNRET, L_EXNOK_43
-L_EXNOK_43:
     t176 = load v_bounce_1+24 as i64
     br t176 -> L_EXNRET, L_EXNOK_44
 L_EXNOK_44:
-    t180 = load v_bounce_1+24 as i64
-    br t180 -> L_EXNRET, L_EXNOK_45
-L_EXNOK_45:
     t184 = load v_bounce_1+24 as i64
     br t184 -> L_EXNRET, L_EXNOK_46
 L_EXNOK_46:
-    t188 = load v_bounce_1+24 as i64
-    br t188 -> L_EXNRET, L_EXNOK_47
-L_EXNOK_47:
     t192 = load v_bounce_1+24 as i64
     br t192 -> L_EXNRET, L_EXNOK_48
 L_EXNOK_48:
-    t196 = load v_bounce_1+24 as i64
-    br t196 -> L_EXNRET, L_EXNOK_49
-L_EXNOK_49:
     t200 = load v_bounce_1+24 as i64
     br t200 -> L_EXNRET, L_EXNOK_50
 L_EXNOK_50:
-    t204 = load v_bounce_1+24 as i64
-    br t204 -> L_EXNRET, L_EXNOK_51
-L_EXNOK_51:
     t208 = load v_bounce_1+24 as i64
     br t208 -> L_EXNRET, L_EXNOK_52
 L_EXNOK_52:
-    t212 = load v_bounce_1+24 as i64
-    br t212 -> L_EXNRET, L_EXNOK_53
-L_EXNOK_53:
     t216 = load v_bounce_1+24 as i64
     br t216 -> L_EXNRET, L_EXNOK_54
 L_EXNOK_54:
-    t220 = load v_bounce_1+24 as i64
-    br t220 -> L_EXNRET, L_EXNOK_55
-L_EXNOK_55:
     t224 = load v_bounce_1+24 as i64
     br t224 -> L_EXNRET, L_EXNOK_56
 L_EXNOK_56:
-    t228 = load v_bounce_1+24 as i64
-    br t228 -> L_EXNRET, L_EXNOK_57
-L_EXNOK_57:
     t232 = load v_bounce_1+24 as i64
     br t232 -> L_EXNRET, L_EXNOK_58
 L_EXNOK_58:
-    t236 = load v_bounce_1+24 as i64
-    br t236 -> L_EXNRET, L_EXNOK_59
-L_EXNOK_59:
     t240 = load v_bounce_1+24 as i64
     br t240 -> L_EXNRET, L_EXNOK_60
 L_EXNOK_60:
-    t244 = load v_bounce_1+24 as i64
-    br t244 -> L_EXNRET, L_EXNOK_61
-L_EXNOK_61:
     t248 = load v_bounce_1+24 as i64
     br t248 -> L_EXNRET, L_EXNOK_62
 L_EXNOK_62:
-    t252 = load v_bounce_1+24 as i64
-    br t252 -> L_EXNRET, L_EXNOK_63
-L_EXNOK_63:
     t256 = load v_bounce_1+24 as i64
     br t256 -> L_EXNRET, L_EXNOK_64
 L_EXNOK_64:
-    t260 = load v_bounce_1+24 as i64
-    br t260 -> L_EXNRET, L_EXNOK_65
-L_EXNOK_65:
     t264 = load v_bounce_1+24 as i64
     br t264 -> L_EXNRET, L_EXNOK_66
 L_EXNOK_66:
-    t269 = load v_bounce_1+24 as i64
-    br t269 -> L_EXNRET, L_EXNOK_67
-L_EXNOK_67:
     t273 = load v_bounce_1+24 as i64
     br t273 -> L_EXNRET, L_EXNOK_68
 L_EXNOK_68:
-    t277 = load v_bounce_1+24 as i64
-    br t277 -> L_EXNRET, L_EXNOK_69
-L_EXNOK_69:
     t281 = load v_bounce_1+24 as i64
     br t281 -> L_EXNRET, L_EXNOK_70
 L_EXNOK_70:
     t283 = call @ocaml_alloc_st(v_gcstate, 9, 0)
-    t284 = load v_bounce_1+24 as i64
-    br t284 -> L_EXNRET, L_EXNOK_71
-L_EXNOK_71:
     jmp L_RET_72
 L_EXNRET:
     return 1
@@ -10103,81 +8462,42 @@ L_ENTRY:
     v_shadow_st = load v_bounce_21+16576 as i64
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 63)
     v_k5 = 1
-    t4 = load v_bounce_21+24 as i64
-    br t4 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = load v_bounce_21+24 as i64
     br t8 -> L_EXNRET, L_EXNOK_2
 L_EXNOK_2:
-    t12 = load v_bounce_21+24 as i64
-    br t12 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = load v_bounce_21+24 as i64
     br t16 -> L_EXNRET, L_EXNOK_4
 L_EXNOK_4:
-    t20 = load v_bounce_21+24 as i64
-    br t20 -> L_EXNRET, L_EXNOK_5
-L_EXNOK_5:
     t24 = load v_bounce_21+24 as i64
     br t24 -> L_EXNRET, L_EXNOK_6
 L_EXNOK_6:
-    t28 = load v_bounce_21+24 as i64
-    br t28 -> L_EXNRET, L_EXNOK_7
-L_EXNOK_7:
     t32 = load v_bounce_21+24 as i64
     br t32 -> L_EXNRET, L_EXNOK_8
 L_EXNOK_8:
-    t36 = load v_bounce_21+24 as i64
-    br t36 -> L_EXNRET, L_EXNOK_9
-L_EXNOK_9:
     t40 = load v_bounce_21+24 as i64
     br t40 -> L_EXNRET, L_EXNOK_10
 L_EXNOK_10:
-    t44 = load v_bounce_21+24 as i64
-    br t44 -> L_EXNRET, L_EXNOK_11
-L_EXNOK_11:
     t48 = load v_bounce_21+24 as i64
     br t48 -> L_EXNRET, L_EXNOK_12
 L_EXNOK_12:
-    t52 = load v_bounce_21+24 as i64
-    br t52 -> L_EXNRET, L_EXNOK_13
-L_EXNOK_13:
     t56 = load v_bounce_21+24 as i64
     br t56 -> L_EXNRET, L_EXNOK_14
 L_EXNOK_14:
-    t60 = load v_bounce_21+24 as i64
-    br t60 -> L_EXNRET, L_EXNOK_15
-L_EXNOK_15:
     t64 = load v_bounce_21+24 as i64
     br t64 -> L_EXNRET, L_EXNOK_16
 L_EXNOK_16:
-    t68 = load v_bounce_21+24 as i64
-    br t68 -> L_EXNRET, L_EXNOK_17
-L_EXNOK_17:
     t72 = load v_bounce_21+24 as i64
     br t72 -> L_EXNRET, L_EXNOK_18
 L_EXNOK_18:
-    t76 = load v_bounce_21+24 as i64
-    br t76 -> L_EXNRET, L_EXNOK_19
-L_EXNOK_19:
     t80 = load v_bounce_21+24 as i64
     br t80 -> L_EXNRET, L_EXNOK_20
 L_EXNOK_20:
-    t84 = load v_bounce_21+24 as i64
-    br t84 -> L_EXNRET, L_EXNOK_21
-L_EXNOK_21:
     t88 = load v_bounce_21+24 as i64
     br t88 -> L_EXNRET, L_EXNOK_22
 L_EXNOK_22:
-    t92 = load v_bounce_21+24 as i64
-    br t92 -> L_EXNRET, L_EXNOK_23
-L_EXNOK_23:
     t96 = load v_bounce_21+24 as i64
     br t96 -> L_EXNRET, L_EXNOK_24
 L_EXNOK_24:
-    t100 = load v_bounce_21+24 as i64
-    br t100 -> L_EXNRET, L_EXNOK_25
-L_EXNOK_25:
     t104 = load v_bounce_21+24 as i64
     br t104 -> L_EXNRET, L_EXNOK_26
 L_EXNOK_26:
@@ -10187,39 +8507,21 @@ L_EXNOK_26:
     t112 = load v_bounce_21+24 as i64
     br t112 -> L_EXNRET, L_EXNOK_27
 L_EXNOK_27:
-    t116 = load v_bounce_21+24 as i64
-    br t116 -> L_EXNRET, L_EXNOK_28
-L_EXNOK_28:
     t120 = load v_bounce_21+24 as i64
     br t120 -> L_EXNRET, L_EXNOK_29
 L_EXNOK_29:
-    t125 = load v_bounce_21+24 as i64
-    br t125 -> L_EXNRET, L_EXNOK_30
-L_EXNOK_30:
     t129 = load v_bounce_21+24 as i64
     br t129 -> L_EXNRET, L_EXNOK_31
 L_EXNOK_31:
-    t133 = load v_bounce_21+24 as i64
-    br t133 -> L_EXNRET, L_EXNOK_32
-L_EXNOK_32:
     t137 = load v_bounce_21+24 as i64
     br t137 -> L_EXNRET, L_EXNOK_33
 L_EXNOK_33:
-    t141 = load v_bounce_21+24 as i64
-    br t141 -> L_EXNRET, L_EXNOK_34
-L_EXNOK_34:
     t145 = load v_bounce_21+24 as i64
     br t145 -> L_EXNRET, L_EXNOK_35
 L_EXNOK_35:
-    t149 = load v_bounce_21+24 as i64
-    br t149 -> L_EXNRET, L_EXNOK_36
-L_EXNOK_36:
     t153 = load v_bounce_21+24 as i64
     br t153 -> L_EXNRET, L_EXNOK_37
 L_EXNOK_37:
-    t157 = load v_bounce_21+24 as i64
-    br t157 -> L_EXNRET, L_EXNOK_38
-L_EXNOK_38:
     t161 = load v_bounce_21+24 as i64
     br t161 -> L_EXNRET, L_EXNOK_39
 L_EXNOK_39:
@@ -10245,9 +8547,6 @@ L_ENTRY:
     t2 = call @ocaml_code_of(&VT_ocaml_fn_sum__Prog_1)
     t4 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+0, t4 as i64
-    t5 = load v_bounce_1+24 as i64
-    br t5 -> L_EXNRET, L_EXNOK_1
-L_EXNOK_1:
     t8 = call @ocaml_alloc_st(v_gcstate, 4, 247)
     store t8+0, t2 as i64
     store t8+8, v_k2 as i64
@@ -10262,9 +8561,6 @@ L_EXNOK_2:
     t10 = call @ocaml_code_of(&VT_ocaml_fn_fun__Prog_2)
     t12 = call @ocaml_alloc_st(v_gcstate, 0, 0)
     store v_shadow+24, t12 as i64
-    t13 = load v_bounce_1+24 as i64
-    br t13 -> L_EXNRET, L_EXNOK_3
-L_EXNOK_3:
     t16 = call @ocaml_alloc_st(v_gcstate, 3, 247)
     store v_shadow+32, t16 as i64
     store t16+0, t10 as i64
@@ -10468,9 +8764,6 @@ L_MJOIN_35:
 L_BOUNCE_39:
     t126 = call @ocaml_run_bounce(v_bounce_1)
 L_BOUNCEOK_40:
-    t128 = load v_bounce_1+24 as i64
-    br t128 -> L_EXNRET, L_EXNOK_41
-L_EXNOK_41:
     jmp L_RET_42
 L_EXNRET:
     return 1
