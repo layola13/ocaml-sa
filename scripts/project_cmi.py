@@ -20,9 +20,14 @@ and says why below.
   test/compile_perf/ re-checks that on a real project.
 - A ready-queue scheduler over the dependency graph ocamldep
   -modules reports, instead of the sorted list. ocamldep -sort
-  still runs first, because its cycle diagnostic is the official
-  one and its order is what the frontend links in; the graph only
-  decides what may run at the same time.
+  used to run first, because its cycle diagnostic is the official
+  one and its order is what the frontend links in; the link order
+  now comes from the -modules graph itself (ocamldep_order below
+  reproduces -sort's algorithm, sweep for sweep), and -sort runs
+  only when that graph has a cycle to diagnose, which is the one
+  case where its text is the point. The pair of full parses cost
+  3.7s of serial CPU on ococ 0.1.24, in front of everything else,
+  and the second parse never learned anything the first had not.
 - A content cache with early cutoff. A unit's key is its source,
   the flags, the compiler version, and the digests of the .cmi
   files it depends on. If an edited unit recompiles to the same
@@ -99,6 +104,87 @@ def module_of(filename):
     return base[:1].upper() + base[1:]
 
 
+def ocamldep_order(rel, mod_deps):
+    """The order ocamldep -sort prints, from ocamldep -modules output.
+
+    This reproduces stock's algorithm rather than inventing a legal
+    topological order, because the order is observable: it is the
+    link order, so module initialisation runs in it, and the .sa
+    lays units out in it. Any legal order would be correct OCaml
+    and a different program text, which would also throw away every
+    cache keyed on the old one for nothing.
+
+    Nodes are files, keyed by module and kind, and the edges are
+    stock's, which are not the .cmi scheduler's edges below. An
+    implementation that names X waits for both of X's files, because
+    linking needs X initialised and not just described; an interface
+    that names X waits for X's .mli if there is one and its .ml
+    otherwise; every implementation also waits for its own .mli.
+    The distinction is what makes a cycle through two bodies behind
+    two interfaces a cycle here, exactly as -sort reports it, even
+    though type-checking those four files would have been fine. A
+    file that names its own module waits for itself, which -sort
+    likewise refuses.
+
+    The walk is repeated sweeps. A sweep goes down the list emitting
+    any file whose dependencies are all emitted, files emitted
+    earlier in the same sweep included, and the files left over come
+    back in reverse order for the next sweep -- that reversal is
+    visible in the output (an .mli and a neighbour's .ml freed by
+    the same sweep swap places), so a plain layered Kahn or a
+    restart-on-progress scan both disagree with stock on ordinary
+    projects. Verified against stock 4.14.1 on hundreds of random
+    graphs, .mli files, lone interfaces, capitalised filenames and
+    shuffled input included, and on ococ whole.
+
+    Returns None when a sweep makes no progress, and also when two
+    files claim the same module and kind (a.ml beside A.ml), where
+    the keying above has no honest answer. The caller runs the real
+    -sort in both cases: its cycle diagnostic is the official one,
+    and if this function and stock ever disagree about a cycle,
+    stock wins and its order is used.
+    """
+    by = {}
+    for f in rel:
+        key = (module_of(f), f.endswith(".mli"))
+        if key in by:
+            return None
+        by[key] = f
+    deps = {}
+    for f in rel:
+        d = set()
+        if f.endswith(".mli"):
+            for m in mod_deps.get(f, []):
+                t = by.get((m, True)) or by.get((m, False))
+                if t:
+                    d.add(t)
+        else:
+            for m in mod_deps.get(f, []):
+                for mli in (True, False):
+                    t = by.get((m, mli))
+                    if t:
+                        d.add(t)
+            own = by.get((module_of(f), True))
+            if own:
+                d.add(own)
+        deps[f] = d
+    order = []
+    done = set()
+    remaining = list(rel)
+    while remaining:
+        leftover = []
+        for f in remaining:
+            if deps[f] <= done:
+                order.append(f)
+                done.add(f)
+            else:
+                leftover.append(f)
+        if len(leftover) == len(remaining):
+            return None
+        remaining = leftover[::-1]
+    return order
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
@@ -136,78 +222,108 @@ def main():
         die("no .ml or .mli files in %s" % directory)
     rel = ["./" + f for f in files]
 
-    # The dependency graph, cached per file on source digests.
-    # ocamldep over 262 files cost about 5s of CPU for the pair of
-    # runs, more than every cache hit it guarded, while one file is
-    # milliseconds. So a changed file re-runs ocamldep -modules for
-    # itself alone; if its modules did not move and the file set is
-    # the same, the cached -sort order is still the order ocamldep
-    # would print, and only a real graph change pays for the full
-    # pair again (which is also where the official cycle diagnostic
-    # lives).
+    # The dependency graph, cached per file on source digests, and
+    # the link order computed from it rather than parsed for again.
+    # ocamldep used to run twice over every file here -- -sort for
+    # the order and the cycle diagnostic, -modules for the graph --
+    # which on ococ 0.1.24 was 1.93s plus 1.77s of serial CPU in
+    # front of a parallel build, two full parses of 11.8MB for one
+    # answer. -modules alone carries everything: ocamldep_order
+    # above reproduces -sort's order from it, and the real -sort
+    # still runs whenever the graph has a cycle, because then its
+    # diagnostic is the point and a second parse is cheap next to
+    # an error the user has to act on.
+    #
+    # The cache is per file now in the strong sense. A file whose
+    # digest has not moved keeps its cached module list whatever
+    # else happened -- an edit that really moves the graph, a file
+    # added or removed -- because -modules reports raw names for one
+    # file without consulting its neighbours, which the old code
+    # already relied on when it re-ran changed files alone. What it
+    # could not do was trust the result: a moved graph meant the
+    # cached -sort order was stale, so it threw the whole cache away
+    # and paid for the full pair again. With the order computed
+    # here, a graph-changing edit and an added file cost the parse
+    # of the files that actually changed, in one ocamldep process.
     src_digest = {f: digest_file(os.path.join(directory, f)) for f in files}
     flags_key = json.dumps([unix_inc, inc_flags])
     graph_path = os.path.join(build, ".cmi-graph.json")
-    graph = None
+    mod_deps = {}
+    cached_sorted = None
+    graph_dirty = True
     if not a.no_cache and os.path.exists(graph_path):
         try:
             g = json.load(open(graph_path))
-            if g.get("flags") == flags_key and set(g.get("digests", {})) == set(files):
-                graph = g
-        except (ValueError, OSError):
-            graph = None
-    if graph is not None:
-        changed = [f for f in files if graph["digests"][f] != src_digest[f]]
-        mod_deps = dict(graph["modules"])
-        graph_moved = False
-        for f in changed:
-            r = subprocess.run(["ocamldep"] + unix_inc + inc_flags
-                               + ["-modules", "./" + f],
-                               cwd=directory, capture_output=True, text=True)
-            if r.returncode != 0:
-                sys.stderr.write(r.stdout + r.stderr)
-                sys.exit(r.returncode)
-            fresh = {}
-            for line in r.stdout.splitlines():
-                if ":" in line:
-                    k, mods = line.split(":", 1)
-                    fresh[k.strip()] = mods.split()
-            for k, v in fresh.items():
-                if mod_deps.get(k) != v:
-                    graph_moved = True
-                mod_deps[k] = v
-        if graph_moved:
-            graph = None
-        else:
-            sorted_files = graph["sorted"]
-            t_dep_sort = time.time() - t0
-            if changed:
-                json.dump({"flags": flags_key, "digests": src_digest,
-                           "sorted": sorted_files, "modules": mod_deps},
-                          open(graph_path, "w"))
-    if graph is None:
-        # ocamldep -sort first: official cycle diagnostic, official
-        # order.
+            if g.get("flags") == flags_key:
+                cached_digests = g.get("digests", {})
+                cached_modules = g.get("modules", {})
+                for f in files:
+                    if (cached_digests.get(f) == src_digest[f]
+                            and isinstance(cached_modules.get("./" + f),
+                                           list)):
+                        mod_deps["./" + f] = cached_modules["./" + f]
+                graph_dirty = set(cached_digests) != set(files)
+                if (not graph_dirty
+                        and isinstance(g.get("sorted"), list)
+                        and set(g["sorted"]) == set(rel)):
+                    cached_sorted = g["sorted"]
+        except (ValueError, OSError, AttributeError):
+            mod_deps, cached_sorted = {}, None
+
+    def stock_sort():
+        """ocamldep -sort itself: its order, or its diagnostic.
+
+        The relay is what the old code did with a failing -sort --
+        stdout and stderr together, exit with ocamldep's code -- so
+        a cycle reads exactly as it always has, partial list
+        included.
+        """
         r = subprocess.run(["ocamldep"] + unix_inc + inc_flags
                            + ["-sort"] + rel,
                            cwd=directory, capture_output=True, text=True)
         if r.returncode != 0:
             sys.stderr.write(r.stdout + r.stderr)
             sys.exit(r.returncode)
-        sorted_files = r.stdout.split()
-        t_dep_sort = time.time() - t0
+        return r.stdout.split()
+
+    need = [f for f in files if "./" + f not in mod_deps]
+    if need:
+        graph_dirty = True
         r = subprocess.run(["ocamldep"] + unix_inc + inc_flags
-                           + ["-modules"] + rel,
+                           + ["-modules"] + ["./" + f for f in need],
                            cwd=directory, capture_output=True, text=True)
         if r.returncode != 0:
+            # A syntax error, usually. The old pipeline met it in
+            # -sort on a cold build and in a one-file -modules on a
+            # warm one, so the same broken file read differently
+            # depending on the cache. Asking -sort here makes it the
+            # cold text always, which is the official one; if -sort
+            # somehow succeeds where -modules failed, the -modules
+            # failure is still the one to report.
+            stock_sort()
             sys.stderr.write(r.stdout + r.stderr)
             sys.exit(r.returncode)
-        mod_deps = {}
         for line in r.stdout.splitlines():
-            if ":" not in line:
-                continue
-            f, mods = line.split(":", 1)
-            mod_deps[f.strip()] = mods.split()
+            if ":" in line:
+                f, mods = line.split(":", 1)
+                mod_deps[f.strip()] = mods.split()
+        missing = [f for f in need if "./" + f not in mod_deps]
+        if missing:
+            die("ocamldep -modules said nothing about %s"
+                % ", ".join(missing))
+    sorted_files = ocamldep_order(rel, mod_deps)
+    if sorted_files is None:
+        if not need and cached_sorted is not None:
+            # Nothing moved since a build that did get an order, so
+            # this is the two-files-one-module case stock already
+            # answered, not a cycle; a cycle never writes a cache.
+            sorted_files = cached_sorted
+        else:
+            # A cycle (or two files claiming one module): stock
+            # decides, and its diagnostic goes out unedited.
+            sorted_files = stock_sort()
+    t_dep = time.time() - t0
+    if graph_dirty:
         json.dump({"flags": flags_key, "digests": src_digest,
                    "sorted": sorted_files, "modules": mod_deps},
                   open(graph_path, "w"))
@@ -332,23 +448,24 @@ def main():
             if a.graph_only:
                 sys.stderr.write(
                     "ocaml-sa: graph: %d files, graph depth %d, "
-                    "ocamldep-sort %.2fs, wall %.2fs (no ocamlc phase; "
+                    "ocamldep %.2fs, wall %.2fs (no ocamlc phase; "
                     "the frontend checks each unit once)\n"
-                    % (len(sorted_files), layers, t_dep_sort,
+                    % (len(sorted_files), layers, t_dep,
                        time.time() - t0))
             else:
                 sys.stderr.write(
                     "ocaml-sa: cmi: %d files, graph depth %d, %d compiled, "
-                    "%d cached, ocamldep-sort %.2fs, ocamlc %.2fs of work, "
+                    "%d cached, ocamldep %.2fs, ocamlc %.2fs of work, "
                     "wall %.2fs on %d jobs\n"
                     % (len(sorted_files), layers, stats["compiled"],
-                       stats["cached"], t_dep_sort, stats["cpu"],
+                       stats["cached"], t_dep, stats["cpu"],
                        time.time() - t0, jobs))
 
     if a.graph_only:
         # The graph is all the frontend cannot cheaply learn for
-        # itself: ocamldep owns the cycle diagnostic and the link
-        # order. Everything below this line is the old second
+        # itself: ocamldep -modules owns the names, ocamldep_order
+        # turns them into -sort's link order, and -sort itself still
+        # owns the cycle diagnostic. Everything below this line is the old second
         # type-check, kept for comparison and for the day single
         # typing has to be bisected against it.
         write_outputs({}, {"compiled": 0, "cached": 0, "cpu": 0.0})
@@ -456,7 +573,7 @@ def main():
                 if errors or done >= len(sorted_files):
                     break
                 die("dependency graph has no ready file and %d remain; "
-                    "ocamldep -sort should have refused the cycle"
+                    "the graph order should have refused the cycle"
                     % (len(sorted_files) - done))
             fut = next(concurrent.futures.as_completed(inflight))
             f = inflight.pop(fut)

@@ -317,6 +317,17 @@ else
   echo "FAIL compile-perf"; sed 's/^/  /' "$WORK/compile_perf.log"
   fail=$((fail+1)); failed="$failed compile-perf"
 fi
+# The link order the graph script computes from ocamldep -modules,
+# against stock ocamldep -sort: the sweep reversal a textbook
+# topological sort would get wrong, interfaces and lone .mli files,
+# cycles, and seeded random graphs. The order is observable, so a
+# legal-but-different one would quietly throw every cache away.
+if python3 "$HERE/test/dep_order.py" > "$WORK/dep_order.log" 2>&1; then
+  echo "ok   dep-order: $(tail -n 1 "$WORK/dep_order.log")"; pass=$((pass+1))
+else
+  echo "FAIL dep-order"; sed 's/^/  /' "$WORK/dep_order.log"
+  fail=$((fail+1)); failed="$failed dep-order"
+fi
 # The unit cache: a body edit recompiles one unit, a table edit
 # reaches its consulters and no one else, an interface change under
 # a hidden body still lands, and the cached parallel .sa matches

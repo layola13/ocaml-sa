@@ -33,12 +33,16 @@ worker process that checked the unit.
 ## How the one graph works
 
 `scripts/project_cmi.py --graph-only` stops after ocamldep. The graph
-is the part the frontend can't cheaply learn for itself, and ocamldep
-still owns the cycle diagnostic and the link order. Its deps file now
-also carries each interface on its own line, path included, because
-interfaces are nodes and a lone `.mli` — module types other units
-share, with no `.ml` behind it — is not an input the driver could
-otherwise find.
+is the part the frontend can't cheaply learn for itself. The script
+runs `ocamldep -modules` once and computes the link order from that
+graph with stock's own algorithm, sweep for sweep, rather than
+parsing every file again for `-sort`; a cycle or a syntax error still
+goes to the real `-sort`, so ocamldep owns those diagnostics word for
+word. `test/dep_order.py` holds the algorithm against stock. Its deps
+file now also carries each interface on its own line, path included,
+because interfaces are nodes and a lone `.mli` — module types other
+units share, with no `.ml` behind it — is not an input the driver
+could otherwise find.
 
 The frontend (`--cmi-dir`, which compile.sh passes by default)
 schedules interfaces and implementations together. An interface

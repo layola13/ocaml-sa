@@ -124,8 +124,9 @@ if [ "${1:-}" = "--project" ]; then
   if [ -d "$(ocamlc -where)/threads" ]; then UNIX_INC+=(-I +threads); fi
   prepare_libraries "${FILES[@]}"
   # The .cmi phase and the frontend both go through their drivers
-  # now. scripts/project_cmi.py keeps ocamldep -sort as the authority
-  # on order and cycles, then schedules stock ocamlc by the real
+  # now. scripts/project_cmi.py reads the graph from one ocamldep
+  # -modules run, computes -sort's order from it and keeps -sort
+  # itself for cycle diagnostics, then schedules stock ocamlc by the real
   # dependency graph, stops implementations after typing (the .cmo
   # had no consumer), and caches each unit on its source plus its
   # dependencies' .cmi digests, which is what makes a comment-only
