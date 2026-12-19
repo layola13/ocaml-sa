@@ -19,8 +19,13 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm 5333edd, raised from f4454a7
-# (muse approved 2026-12-19 after the cache-key retest below).
+# The backend pin is bear-ocaml-asm 54dc542, raised from 5333edd
+# (muse set the target 2026-12-19). The one commit on top makes
+# a view Assign a move in the referee, rejecting mut-view
+# aliasing; the frontend only emits i64/ptr, and a scan of the
+# 336 .sa files from the ococ 0.1.48 build found view only in
+# string literals, so generated code has no view-copy pattern
+# for the change to bite on.
 # The f4454a7-to-5333edd chain brings the cache_key single-file
 # fast path (5333edd), the double-take slot fix (7ea9b79), the
 # term_restore and unsetenv exits (a9b027e), the depth-2 frame
@@ -33,7 +38,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-533/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-54d/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)
