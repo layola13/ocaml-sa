@@ -4,6 +4,39 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.46 — spawn 变换的禁用态：Typedtree 识别器、计划和诚实的零命中
+
+muse 裁这一节转 spawn 禁用态，其后才是 DCE 与 bundle 重叠。fork+exec
+变换的后端出口还没落地、没报 pin，所以这一版写到计划和 cfg 编码
+为止：开关是代码里的常量，没有环境变量能打开它，代码生成不读识别
+器的任何结果，生成的 SA 和二进制逐字节不变是构造保证的，门禁仍
+实测。设计、记号定义和读数在 docs/SPAWN-TRANSFORM.md。
+
+- 识别器在 Typedtree 上认精确形（规则 v2）。v1 是源码文本普查，能
+  数没编译过的树；v2 知道每条语句被哪个 try 盖着，于是 v1 的
+  handler-form 拆成 muse 真正要分别裁的几件事：静默 127、没保护
+  的 dup2（今天未捕获抛错退 2）、单句吞错的 chdir 和 setsid、只接
+  Unix_error 的窄 handler。close 变量 fd 按运行时守卫记账，不再
+  直接判死；同一守卫形盖内嵌 NUL 和空 argv。回退时计划照建，近失
+  形带着 stdio 编码、flags、close 表和守卫，放宽任何一条时看得见
+  会发什么。
+- ococ 0.1.42（2e7e077）冷编普查：21 处 fork，命中 0，18 处建了完
+  整计划。silent-127 16 处、p 形 11 处、shared-state 10 处。只差
+  静默一条的有一处（plugin_js）；要到十三处得把真语义差一并放宽。
+  命中为零不是失败，是计数：按清单 §7 只报数请 muse 再议，bear 的
+  意见是两类都不放宽、逐处改调用点或逐处带证据。继续跑 OCaml 的
+  两处（双 fork 迁移、pty daemon）在回退名单里，和 62841 对上了。
+- 门禁新增 spawn-disabled 51 项：命中形九种、回退形二十六种精确断
+  言原因集，代表形编译运行对原版逐字节，静默 127 保持静默。
+  F01–F12 的变换侧等后端 pin，不冒认。
+
+全量门禁单次全跑 229 过 / 0 败，这次 signals 也绿。ococ 0.1.42 冷
+编普查开和关一对：62.28s 对 65.05s 墙钟，后端活量本身飘了 10s，
+不冒认快慢；二进制逐字节相同。TUI 首帧 0.45s、settle 9.89s CPU
+后静默、15 键中位 16.4ms、退出码 0，sqlite3 子进程走真 fork。本
+地不外联；sqrequest TLS、decode_dl、真模型 API、models fetch、
+OAuth、upgrade、websearch 只点名。
+
 ## 0.1.45 — 关键路径调度、ocamldep 分片，生成扫描不再逐行复制
 
 muse 裁决这一节不碰类型检查本体，所以先重剖了现况。上一节账本里

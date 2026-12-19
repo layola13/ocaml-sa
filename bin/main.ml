@@ -22517,6 +22517,12 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
         | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit)
   in
   let impl = time_it (phase ^ ":type") (fun () -> Typemod.type_implementation input prefix unit env ast) in
+  (* The disabled spawn transform's census, and the only place the
+     compiler touches it. Without OCAML_SA_SPAWN_CENSUS this is one
+     environment lookup per unit; with it, the recognizer records
+     what it would do at each fork call site and code generation
+     proceeds exactly as it would have. See bin/spawn_plan.ml. *)
+  Spawn_plan.census ~unit impl.structure;
   impl.structure
 
 (* The interface half of single typing: parse and type-check a .mli

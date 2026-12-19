@@ -400,6 +400,16 @@ else
   echo "FAIL threads"; sed 's/^/  /' "$WORK/threads.log"
   fail=$((fail+1)); failed="$failed threads"
 fi
+# The spawn transform in its disabled state: the recognizer hits the
+# whitelist shapes with the right plan and refuses every ruled-out
+# shape by name, while the SA stays byte-identical with the census on
+# or off and the program still runs as stock runs it.
+if python3 "$HERE/test/spawn_disabled.py" > "$WORK/spawn_disabled.log" 2>&1; then
+  echo "ok   spawn-disabled: $(tail -n 1 "$WORK/spawn_disabled.log")"; pass=$((pass+1))
+else
+  echo "FAIL spawn-disabled"; sed 's/^/  /' "$WORK/spawn_disabled.log"
+  fail=$((fail+1)); failed="$failed spawn-disabled"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.
