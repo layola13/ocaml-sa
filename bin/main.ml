@@ -184,7 +184,14 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               refs : (string, unit) Hashtbl.t;
               mutable exn_ret : bool;
               mutable recur_at : int option;
-              mutable recur_used : bool }
+              mutable recur_used : bool;
+              (* Whether this body can return with the bounce flag
+                 set. Only [emit_bounce] writes that flag in
+                 generated code, so the emitter learns the fact
+                 exactly where it becomes true, and the group that
+                 drained the body uses it to take the flag test back
+                 out of call sites that never needed one. *)
+              mutable bounced : bool }
 
 let new_func bounce =
   { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
@@ -195,7 +202,7 @@ let new_func bounce =
       List.map (fun off -> "load " ^ bounce ^ off)
         [ "+24 as i64"; "+40 as i64"; "+16568 as i64"; "+16576 as i64" ];
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
-    exn_ret = false; recur_at = None; recur_used = false }
+    exn_ret = false; recur_at = None; recur_used = false; bounced = false }
 
 let label_referenced f l = Hashtbl.mem f.refs l
 
@@ -916,8 +923,21 @@ type functor_info = {
    block's fields carry None: a functor result's functions depend
    on the application, and a recursive module's fields may not
    exist yet, so neither is a code name this compiler can swear
-   to. *)
-type known_code = string * int
+   to.
+
+   The third field says whether the code can return with the bounce
+   flag set, which is what decides whether a direct call site owes
+   the flag test and the trampoline behind it. Registration answers
+   true, because the body does not exist yet and a caller in the
+   same group -- an init chunk, a recursive group's earlier member,
+   a vendored neighbour -- may well be generated first. The group
+   that drains the body then knows better: it patches the test out
+   of its own text and writes the real answer into the table, so a
+   later unit reads the fact from the entry beside the slot and
+   never emits the test at all. An alias or an include copies the
+   whole triple, so the bounce answer travels with the code name it
+   describes, exactly as the arity does. *)
+type known_code = string * int * bool
 
 type module_runtime = {
   mr_values : (string * locn * known_code option) list;
@@ -2548,7 +2568,7 @@ let register_code ~self ~display params body captures =
      pure-helper rule reads exactly that shape to learn that a dead
      data table is dead. *)
   Option.iter
-    (fun id -> note_known id (cd.cd_name, List.length params))
+    (fun id -> note_known id (cd.cd_name, List.length params, true))
     self;
   cd
 
@@ -4353,8 +4373,28 @@ and apply_regs f clos regs =
    -- a pending exception and a set bounce flag cannot coexist,
    since a raise never writes the flag. The preemption tick lives
    in the callee's entry now, once per function instead of once per
-   call site. *)
-and apply_known f (name, _arity) clos regs =
+   call site.
+
+   The trampoline duty is conditional, and the condition is a fact
+   about the callee's own text. Only [emit_bounce] sets the flag in
+   generated code, and every call a body makes settles the flag
+   before it returns -- ocaml_apply's loop clears it per turn, a
+   bouncing direct callee meets ocaml_run_bounce here, and a pending
+   exception means the flag was never set -- so a body with no
+   [emit_bounce] of its own returns with the flag clear however deep
+   its callees bounced, and testing it can only ever read zero.
+   That covers most of a program, self-tail loops included, since a
+   self tail call jumps to L_RECUR rather than bouncing. Six lines
+   go per site: the flag load, the branch, two labels the backend
+   would have verified as basic blocks, the trampoline call and its
+   shadow mirror, along with the flag variable's stack slot. A
+   callee from an earlier unit carries the answer in its table entry
+   and the test is never written; a callee in this group is assumed
+   to bounce here and the group patches the test out once the bodies
+   exist, which is [drop_settled_bounce_tests]. The shadow top stays
+   either way: the callee pushes a frame whether or not it bounces,
+   and nobody else puts the top back. *)
+and apply_known f (name, _arity, bounces) clos regs =
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
     (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
@@ -4368,15 +4408,28 @@ and apply_known f (name, _arity) clos regs =
   emit f "%s = call @%s(%s, v_argbuf, %s)" r name clos f.bounce;
   emit f "store %s+40, %s as i64" st top;
   let flag = fresh f in
-  f.shadow_on <- false;
-  emit f "%s = load %s+0 as i64" flag f.bounce;
-  f.shadow_on <- true;
   let lb = fresh_label f "BOUNCE" in
   let lo = fresh_label f "BOUNCEOK" in
-  emit f "br %s -> %s, %s" flag lb lo;
-  label f lb;
-  emit f "%s = call @ocaml_run_bounce(%s)" r f.bounce;
-  label f lo;
+  if bounces then begin
+    f.shadow_on <- false;
+    emit f "%s = load %s+0 as i64" flag f.bounce;
+    f.shadow_on <- true;
+    emit f "br %s -> %s, %s" flag lb lo;
+    label f lb;
+    emit f "%s = call @ocaml_run_bounce(%s)" r f.bounce;
+    label f lo
+  end
+  else
+    (* The names and the line count are spent either way. A callee
+       whose answer arrived in a table and a callee whose answer
+       the group patched in afterwards must leave the same text
+       behind -- the serial driver drains its user units together
+       and the parallel one does not, and their output agreeing is
+       a property worth more than dense numbering -- and the
+       outlining budget keeps reading the size the function had
+       before the test went, so no function changes shape because
+       its callees got slimmer. *)
+    f.lines <- f.lines + 6;
   check_exn f;
   r
 
@@ -4394,7 +4447,7 @@ and apply_table_entry f unit name clos regs =
     Option.bind (unit_table unit) (fun t ->
         Option.bind (find_value name t) snd)
   with
-  | Some (_, arity) as k when arity = List.length regs ->
+  | Some (_, arity, _) as k when arity = List.length regs ->
       apply_known f (Option.get k) clos regs
   | _ -> apply_regs f clos regs
 
@@ -4712,7 +4765,7 @@ and gen_apply f env loc fn args =
              match fn.exp_desc with
              | Texp_ident (path, _, _) -> (
                  match known_code_of_path env path with
-                 | Some (_, arity) as k when arity = List.length args -> k
+                 | Some (_, arity, _) as k when arity = List.length args -> k
                  | _ -> None)
              | _ -> None
            in
@@ -8164,6 +8217,7 @@ and gen_module_expr f env ~prefix ~mode me =
 let bounce_args_offset = 8 * 1047
 
 let emit_bounce f clos regs =
+  f.bounced <- true;
   List.iteri
     (fun i r ->
       emit f "store %s+%d, %s as i64" f.bounce
@@ -17207,6 +17261,233 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
   done;
   (List.rev !init_names, List.rev !init_funcs, root.fr_m)
 
+(* Which bodies in a group can return with the bounce flag set, and
+   what that answer is good for once the bodies exist.
+
+   A caller is often generated before its callee: init chunks run
+   before any body drains, a recursive group registers all its
+   members before generating one, a body registers the inner
+   function it is about to call, and the vendored bundle drains only
+   after every vendored init. Those sites therefore carry the flag
+   test on the assumption that the callee bounces, and this pass
+   takes the test back out where the drained body proves otherwise.
+   Generating the group twice would learn the same fact at the price
+   of the frontend's whole cold bill, and predicting it from the
+   Typedtree would have to re-derive the outlining budget, which
+   bounces a big tail expression for reasons no syntax walk can see;
+   the emitted text is the only exact witness, and [emit_bounce]
+   already marks it as it writes.
+
+   The shape removed is the one [apply_known] writes and nothing
+   looser: the direct call, its shadow mirror and the shadow-top
+   restore stay, and the six lines after them go only when they are
+   the flag load, the branch, both labels, the trampoline call on
+   the same buffer into the same register, and its mirror. A
+   L_BOUNCE_ branch in any other shape refuses loudly rather than
+   being kept quietly, because that would mean the emission moved
+   and this pass is reading a compiler that no longer exists. A
+   callee the group did not drain keeps its test: an earlier unit's
+   table already said whether it bounces, so a test still standing
+   for one is a test its body earned.
+
+   The table gets the same answers, which is what carries the fact
+   across units. Entries naming code this group drained take the
+   drained answer; entries naming an earlier unit's code -- an
+   alias, an include, a re-export -- keep the answer they arrived
+   with, because that unit's group already patched it. The digest
+   of the table therefore moves when a body starts or stops
+   bouncing, and a dependent unit's cache entry refuses the hit and
+   regenerates its sites, which is exactly the correctness the fact
+   needs: a site without a test is only right while the callee
+   really cannot bounce. *)
+let patch_bounce_facts facts table =
+  let rec go m =
+    { m with
+      mr_values =
+        List.map
+          (fun (n, l, c) ->
+            ( n, l,
+              Option.map
+                (fun (name, arity, bounces) ->
+                  ( name, arity,
+                    Option.value (Hashtbl.find_opt facts name)
+                      ~default:bounces ))
+                c ))
+          m.mr_values;
+      mr_modules = List.map (fun (n, sub) -> (n, go sub)) m.mr_modules }
+  in
+  go table
+
+let drop_settled_bounce_tests facts text =
+  let contains p =
+    let n = String.length p in
+    let rec go i =
+      match String.index_from_opt text i p.[0] with
+      | None -> false
+      | Some i -> (i + n <= String.length text && starts_at text i p) || go (i + 1)
+    in
+    go 0
+  in
+  if Hashtbl.length facts = 0 || not (contains "L_BOUNCE_") then text
+  else begin
+    let find s p =
+      let n = String.length p in
+      let rec go i =
+        match String.index_from_opt s i p.[0] with
+        | None -> None
+        | Some i when i + n <= String.length s && starts_at s i p -> Some i
+        | Some i -> if i + n > String.length s then None else go (i + 1)
+      in
+      go 0
+    in
+    let ends s p =
+      String.length s >= String.length p
+      && starts_at s (String.length s - String.length p) p
+    in
+    (* "    t4 = call @ocaml_fn_...(clos, v_argbuf, bounce)":
+       the register written and the code named. *)
+    let direct_call s =
+      match find s " = call @ocaml_fn_" with
+      | Some i when starts_at s 0 "    " -> (
+          let j = i + String.length " = call @" in
+          match String.index_from_opt s j '(' with
+          | Some k ->
+              Some (String.sub s 4 (i - 4), String.sub s j (k - j))
+          | None -> None)
+      | _ -> None
+    in
+    let flag_load s =
+      match find s " = load " with
+      | Some i when starts_at s 0 "    " && ends s "+0 as i64" ->
+          let j = i + String.length " = load " in
+          Some
+            ( String.sub s 4 (i - 4),
+              String.sub s j (String.length s - String.length "+0 as i64" - j) )
+      | _ -> None
+    in
+    let bounce_branch s =
+      match find s " -> L_BOUNCE_" with
+      | Some i when starts_at s 0 "    br " -> (
+          let j = i + String.length " -> " in
+          match String.index_from_opt s j ',' with
+          | Some k ->
+              Some
+                ( String.sub s 7 (i - 7), String.sub s j (k - j),
+                  String.sub s (k + 2) (String.length s - k - 2) )
+          | None -> None)
+      | _ -> None
+    in
+    let shadow s = starts_at s 0 "    store v_shadow+" in
+    (* The branches are found by offset and the text between the
+       deletions is copied in spans, because splitting a unit into
+       lines to delete a few hundred of them cost more frontend CPU
+       on ococ than the backend saved reading the shorter text:
+       the worker pool went from 31.9 to 35.1s, and a compile-time
+       section cannot pay that toll at the first gate it meets. *)
+    let n = String.length text in
+    let line_start i =
+      if i = 0 then 0
+      else
+        match String.rindex_from_opt text (i - 1) '\n' with
+        | Some j -> j + 1
+        | None -> 0
+    in
+    let line_end i =
+      match String.index_from_opt text i '\n' with Some j -> j | None -> n
+    in
+    let line a = String.sub text a (line_end a - a) in
+    let before a = if a = 0 then None else Some (line_start (a - 1)) in
+    let after a =
+      let e = line_end a in
+      if e >= n then None else Some (e + 1)
+    in
+    let deletions = ref [] in
+    let rec scan i =
+      if i >= n then ()
+      else
+      match String.index_from_opt text i 'L' with
+      | None -> ()
+      | Some i when not (starts_at text i "L_BOUNCE_") -> scan (i + 1)
+      | Some i ->
+          let br = line_start i in
+          (match bounce_branch (line br) with
+           | None -> scan (line_end br + 1)
+           | Some (tested, lb, lo) ->
+               let shape =
+                 match before br with
+                 | Some l3 -> (
+                     match before l3 with
+                     | Some l2 -> (
+                         match before l2 with
+                         | Some l1 -> (
+                             match before l1 with
+                             | Some l0 -> Some (l0, l1, l2, l3)
+                             | None -> None)
+                         | None -> None)
+                     | None -> None)
+                 | None -> None
+               in
+               let rest =
+                 match after br with
+                 | Some l5 -> (
+                     match after l5 with
+                     | Some l6 -> (
+                         match after l6 with
+                         | Some l7 -> (
+                             match after l7 with
+                             | Some l8 -> Some (l5, l6, l7, l8)
+                             | None -> None)
+                         | None -> None)
+                     | None -> None)
+                 | None -> None
+               in
+               (match (shape, rest) with
+                | Some (l0, l1, l2, l3), Some (l5, l6, l7, l8) -> (
+                    match (direct_call (line l0), flag_load (line l3)) with
+                    | Some (reg, callee), Some (flag, bounce)
+                      when shadow (line l1)
+                           && starts_at (line l2) 0 "    store "
+                           && find (line l2) "+40, " <> None
+                           && tested = flag && line l5 = lb ^ ":"
+                           && line l8 = lo ^ ":"
+                           && starts_at (line l6) 0
+                                (Printf.sprintf
+                                   "    %s = call @ocaml_run_bounce(%s)" reg
+                                   bounce)
+                           && shadow (line l7) ->
+                        if Hashtbl.find_opt facts callee = Some false then
+                          deletions :=
+                            (l3, min n (line_end l8 + 1)) :: !deletions;
+                        scan (line_end l8 + 1)
+                    | _ ->
+                        failwith
+                          ("ocaml-sa: a bounce branch stands in a shape \
+                            apply_known does not write (" ^ line br
+                           ^ "), so the settled-test pass refuses to \
+                              guess at it"))
+                | _ ->
+                    failwith
+                      ("ocaml-sa: a bounce branch stands where the text \
+                        around it runs out (" ^ line br
+                       ^ "), so the settled-test pass refuses to guess \
+                          at it")))
+    in
+    scan 0;
+    match List.rev !deletions with
+    | [] -> text
+    | deletions ->
+        let b = Buffer.create n in
+        let pos =
+          List.fold_left
+            (fun pos (a, z) ->
+              Buffer.add_substring b text pos (a - pos);
+              z)
+            0 deletions
+        in
+        Buffer.add_substring b text pos (n - pos);
+        Buffer.contents b
+  end
+
 (* Drain the code queue into one buffer per unit. A function body can
    register further functions, and they belong to the unit whose
    body found them, which the context on the code definition already
@@ -17217,6 +17498,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
    ocamldep's order means everything it can name is already done. *)
 let drain_bodies () =
   let bufs = ref [] in
+  let facts = Hashtbl.create 1024 in
   while not (Queue.is_empty code_queue) do
     let cd = Queue.pop code_queue in
     current_ctx := cd.cd_ctx;
@@ -17321,6 +17603,7 @@ let drain_bodies () =
        needs nothing after it. Only a body left standing on a label
        or an instruction gets the dummy return SA requires. *)
     finish_body g;
+    Hashtbl.replace facts cd.cd_name g.bounced;
     if g.lines > fn_limit then
       unsupported Location.none
         "generated function %s still has %d lines after outlining \
@@ -17371,7 +17654,7 @@ let drain_bodies () =
        end)
   done;
   current_ctx := main_ctx;
-  List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs
+  (List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs, facts)
 
 let print_init_func out (name, gb, carry_param, g) =
   if g.lines > fn_limit then
@@ -17393,7 +17676,7 @@ let print_init_func out (name, gb, carry_param, g) =
       g.shadow_n;
   Buffer.add_string out (func_text g)
 
-let finish_fragment ctx unit_name init_names init_funcs bodies table =
+let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
   let vt = Buffer.create 1024 and cs = Buffer.create 1024 in
   let it = Buffer.create 4096 in
   List.iter
@@ -17405,7 +17688,11 @@ let finish_fragment ctx unit_name init_names init_funcs bodies table =
     (List.rev ctx.uc_consts_rev);
   List.iter (print_init_func it) init_funcs;
   let vtables = Buffer.contents vt and consts = Buffer.contents cs in
-  let init_text = Buffer.contents it in
+  (* The digests below describe the patched text, because that is
+     the text DCE and the backend read; a digest of the unpatched
+     bodies would key their caches on a program nobody compiles. *)
+  let bodies = drop_settled_bounce_tests facts bodies in
+  let init_text = drop_settled_bounce_tests facts (Buffer.contents it) in
   let digest s = Digest.to_hex (Digest.string s) in
   { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
     uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
@@ -17731,12 +18018,11 @@ let link ~source_name ?layout_file fragments =
       f.lines;
   (* Main's own generation registers nothing today, but draining
      here keeps that an observation rather than an assumption. *)
-  let main_bodies =
-    match drain_bodies () with [] -> "" | (_, b) :: _ -> b
-  in
+  let drained, facts = drain_bodies () in
+  let main_bodies = match drained with [] -> "" | (_, b) :: _ -> b in
   let main_fr =
-    finish_fragment main_ctx "main" [] (List.rev !segment_funcs) main_bodies
-      empty_module
+    finish_fragment ~facts main_ctx "main" [] (List.rev !segment_funcs)
+      main_bodies empty_module
   in
   let regions, total_slots =
     assign_slots ?layout_file (fragments @ [ main_fr ]) in
@@ -21966,10 +22252,64 @@ let () =
             (ctx, name, init_names, init_funcs, table))
           units
       in
-      let bodies = drain_bodies () in
+      let bodies, facts = drain_bodies () in
+      (* The bodies have answered the bounce question the tables
+         could not when the inits installed them, so the tables take
+         the real answers before anything else reads them: the
+         fragments carry them to later units and to the cache, the
+         installed copies serve the next group in this process (the
+         serial driver's user units after its bundle), and the
+         consulted digests are rewritten to the patched tables,
+         because the patched text is what this group generated and a
+         digest of the table as first installed would refuse every
+         cache hit a unit that consulted itself or a neighbour ever
+         earned. A table that never took its name's place -- the
+         lone buffer.ml -- stays uninstalled. *)
+      let pending =
+        List.map
+          (fun (ctx, name, init_names, init_funcs, table) ->
+            let installed =
+              match List.assoc_opt name !unit_modules with
+              | Some t -> t == table
+              | None -> false
+            in
+            ( ctx, name, init_names, init_funcs,
+              patch_bounce_facts facts table, installed ))
+          pending
+      in
+      List.iter
+        (fun (_, name, _, _, table, installed) ->
+          if installed then begin
+            unit_modules :=
+              List.map
+                (fun (n, t) -> if n = name then (n, table) else (n, t))
+                !unit_modules;
+            Hashtbl.remove table_digests name
+          end)
+        pending;
+      List.iter
+        (fun (ctx, _, _, _, _, _) ->
+          ctx.uc_consulted <-
+            List.map
+              (fun (n, d) ->
+                match
+                  ( d,
+                    List.find_map
+                      (fun (_, name, _, _, table, installed) ->
+                        if installed && name = n then Some table else None)
+                      pending )
+                with
+                | Some _, Some table ->
+                    ( n,
+                      Some
+                        (Digest.to_hex
+                           (Digest.string (Marshal.to_string table []))) )
+                | _ -> (n, d))
+              ctx.uc_consulted)
+        pending;
       List.map
-        (fun (ctx, name, init_names, init_funcs, table) ->
-          finish_fragment ctx name init_names init_funcs
+        (fun (ctx, name, init_names, init_funcs, table, _) ->
+          finish_fragment ~facts ctx name init_names init_funcs
             (Option.value (List.assoc_opt ctx.uc_key bodies) ~default:"")
             table)
         pending

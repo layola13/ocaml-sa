@@ -136,6 +136,34 @@ def main():
     check("interface change output", run([out]).stdout == "43 a-b 6\ne7\n",
           repr(run([out]).stdout))
 
+    # A body edit that makes Base.f bounce. Its interface, slots
+    # and arity all stand still, but Stream's direct call site was
+    # generated without a bounce test on the table's word that f
+    # could not bounce, so the table has to move and Stream has to
+    # regenerate. A stale testless site would read the bounce dummy
+    # as the answer, which the output check catches outright.
+    write(os.path.join(proj, "base.ml"),
+          "let x = 40\n"
+          "let f n =\n"
+          "  let rec a k = if k = 0 then n + x else b (k - 1)\n"
+          "  and b k = a k in\n"
+          "  a 100000\n"
+          "let z = 1\nexception E of int\n")
+    r = build()
+    check("bounce flip reaches its consulters",
+          r.returncode == 0 and units_line(r.stderr) is not None
+          and units_line(r.stderr)[2] >= 2
+          and units_line(r.stderr)[1] >= 1,
+          str(units_line(r.stderr)))
+    check("bounce flip output", run([out]).stdout == "43 a-b 6\ne7\n",
+          repr(run([out]).stdout))
+    write(os.path.join(proj, "base.ml"),
+          "let x = 40\nlet f n = n + x\nlet z = 1\nexception E of int\n")
+    r = build()
+    check("bounce flip back output",
+          r.returncode == 0 and run([out]).stdout == "43 a-b 6\ne7\n",
+          repr(run([out]).stdout))
+
     # Torn cache entries. The reader decodes from a reused buffer,
     # so a truncated entry must be a miss, never a decode into the
     # previous fragment's bytes. Tear every unit and bundle entry,
