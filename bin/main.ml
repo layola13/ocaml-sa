@@ -191,7 +191,37 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
                  exactly where it becomes true, and the group that
                  drained the body uses it to take the flag test back
                  out of call sites that never needed one. *)
-              mutable bounced : bool }
+              mutable bounced : bool;
+              (* Entry invariants, recorded while the body generates
+                 and written once in the prologue. The GC state
+                 pointer belongs to the process and the shared buffer
+                 names it in a word nothing rewrites; the shadow top
+                 a direct call restores is the end of this function's
+                 own frame on every path that can reach the call,
+                 because the trampoline, the bounce loop and every
+                 runtime helper that pushes a frame put the top back
+                 before they return, and a thread switch saves and
+                 restores it whole; and a constant is a constant. A
+                 census of ococ's 5.50M lines found the state load
+                 249,631 times, a shadow-top load at all 67,880
+                 direct calls, and 170,501 constant definitions of
+                 which only 84,795 were the first of their value in
+                 their function -- unit alone 71,777 times. The
+                 prologue is the one place that dominates every use,
+                 which is what lazy emission at the first use could
+                 never promise: the first use often sits in a branch
+                 its siblings do not pass. [emit] refuses a later
+                 definition of any of these registers, so the
+                 sharing does not rest on every caller behaving.
+                 [calls_generated] is the same habit applied to a
+                 fact rather than a value: the tick used to ask the
+                 finished text four questions character by character,
+                 and a leaf answered no only after four whole scans. *)
+              mutable uses_gc_state : bool;
+              mutable uses_shadow_top : bool;
+              const_regs : (int64, string) Hashtbl.t;
+              mutable consts_rev : (string * int64) list;
+              mutable calls_generated : bool }
 
 let new_func bounce =
   { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
@@ -202,7 +232,10 @@ let new_func bounce =
       List.map (fun off -> "load " ^ bounce ^ off)
         [ "+24 as i64"; "+40 as i64"; "+16568 as i64"; "+16576 as i64" ];
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
-    exn_ret = false; recur_at = None; recur_used = false; bounced = false }
+    exn_ret = false; recur_at = None; recur_used = false; bounced = false;
+    uses_gc_state = false; uses_shadow_top = false;
+    const_regs = Hashtbl.create 8; consts_rev = [];
+    calls_generated = false }
 
 let label_referenced f l = Hashtbl.mem f.refs l
 
@@ -358,6 +391,47 @@ let label f l =
 let emit f fmt =
   Printf.ksprintf
     (fun s ->
+      (* An entry invariant may not be redefined. The prologue writes
+         these registers outside [emit], so a definition arriving
+         here is a caller treating a shared constant or the state
+         pointer as a scratch register of its own, and refusing
+         loudly is what makes the sharing a property rather than a
+         hope. The check is a prefix test on lines that start with
+         the one letter these names share. *)
+      (if String.length s > 2 && s.[0] = 'v' && s.[1] = '_' then begin
+         let redefined =
+           starts_at s 0 "v_gcstate =" || starts_at s 0 "v_shadow_top ="
+           || (starts_at s 0 "v_k"
+               && (let rec digits i =
+                     i < String.length s
+                     && ((s.[i] >= '0' && s.[i] <= '9' && digits (i + 1))
+                         || (i > 3 && starts_at s i " ="))
+                   in
+                   digits 3))
+         in
+         if redefined then
+           failwith
+             ("ocaml-sa: generated code redefines an entry invariant ("
+              ^ s ^ "); the register is shared by the whole function, \
+                 so the caller needs a fresh one of its own")
+       end);
+      (if not f.calls_generated then
+         (* The four shapes the tick cares about, found where they are
+            written. [String.index_from_opt] walks in C and the line
+            is short, so this costs a fraction of asking the finished
+            function the same question. *)
+         let rec find i =
+           match String.index_from_opt s i 'c' with
+           | None -> ()
+           | Some i ->
+               if starts_at s i "call @ocaml_fn_"
+                  || starts_at s i "call @ocaml_apply("
+                  || starts_at s i "call @ocaml_lazy_force"
+                  || starts_at s i "call @ocaml_run_bounce"
+               then f.calls_generated <- true
+               else find (i + 1)
+         in
+         find 0);
       if starts_at s 0 "jmp " then begin
         let t = String.sub s 4 (String.length s - 4) in
         Hashtbl.replace f.refs t ();
@@ -420,6 +494,36 @@ let func_text f =
       String.sub s 0 i ^ "L_RECUR:\n"
       ^ String.sub s i (String.length s - i)
   | _ -> s
+
+(* The entry invariants the body asked for, in the order the printer
+   writes them after the argument buffer and the shadow frame. Only
+   what the body uses lands here, so a leaf that allocates nothing
+   and calls nothing known carries no state load at all, exactly as
+   it carried none when every use wrote its own. The shadow top is
+   arithmetic on the frame rather than a load of the current top:
+   the frame's size is known by the time the function prints, the
+   same trick [max_args] and the shadow slots already use, and the
+   end of the frame is where every callee's discipline leaves the
+   top in any case. A function that wants the top has a frame,
+   because the direct call that asks for it mirrors its result; if
+   that ever stops being true the printer says so instead of naming
+   a [v_shadow] nobody pushed. *)
+let entry_invariants f =
+  let b = Buffer.create 128 in
+  if f.uses_gc_state then
+    Printf.bprintf b "    v_gcstate = load %s+16576 as i64\n" f.bounce;
+  if f.uses_shadow_top then begin
+    if f.shadow_n = 0 then
+      failwith
+        "ocaml-sa: a function restores the shadow top without a \
+         shadow frame of its own, so the end of its frame is not a \
+         place the prologue can name";
+    Printf.bprintf b "    v_shadow_top = add v_shadow, %d\n" (8 * f.shadow_n)
+  end;
+  List.iter
+    (fun (r, n) -> Printf.bprintf b "    %s = %Ld\n" r n)
+    (List.rev f.consts_rev);
+  Buffer.contents b
 
 (* One exception exit per function. [check_exn] used to build a
    two-line trampoline at every check -- a label and [return 1], or
@@ -1229,10 +1333,22 @@ let trunc63 f r =
   emit f "%s = ashr %s, 1" b a;
   b
 
+(* One register per value per function, defined in the prologue. The
+   temporary name and the line count are spent on every ask, the way
+   the settled bounce test spends its own: the outlining budget keeps
+   reading the size the function had before constants were shared, so
+   no function changes shape because its units got cheaper, and the
+   registers around a shared constant keep the numbers they had. *)
 let const_reg f n =
-  let r = fresh f in
-  emit f "%s = %Ld" r n;
-  r
+  ignore (fresh f);
+  f.lines <- f.lines + 1;
+  match Hashtbl.find_opt f.const_regs n with
+  | Some r -> r
+  | None ->
+      let r = Printf.sprintf "v_k%d" (Hashtbl.length f.const_regs + 1) in
+      Hashtbl.add f.const_regs n r;
+      f.consts_rev <- (r, n) :: f.consts_rev;
+      r
 
 (* The 4.14.1 uniform representation, from caml/mlvalues.h of the
    installed toolchain: Val_long(x) is 2x+1, Long_val is an arithmetic
@@ -1287,9 +1403,12 @@ let check_exn f =
    entry, which is the seam where a later GC replaces the arena
    without the frontend changing at all. *)
 let gc_state_reg f =
-  let st = fresh f in
-  emit f "%s = load %s+16576 as i64" st f.bounce;
-  st
+  (* The state pointer, loaded once in the prologue. Name and line
+     count spent per ask, for the reason [const_reg] spends its own. *)
+  ignore (fresh f);
+  f.lines <- f.lines + 1;
+  f.uses_gc_state <- true;
+  "v_gcstate"
 
 let alloc_raw f n tag =
   let st = gc_state_reg f in
@@ -4400,10 +4519,18 @@ and apply_known f (name, _arity, bounces) clos regs =
     (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
     regs;
   let st = gc_state_reg f in
-  let top = fresh f in
-  f.shadow_on <- false;
-  emit f "%s = load %s+40 as i64" top st;
-  f.shadow_on <- true;
+  (* The top to put back is the end of this frame, which the prologue
+     names once. Reloading the current top at every site only ever
+     read that same address back: the trampoline restores around its
+     indirect call, the bounce loop restores its own frame on every
+     exit, runtime helpers that push also restore, a signal handler
+     arrives through the trampoline, and a thread switch carries the
+     top in the descriptor. The store after the call stays, because
+     the callee really did move the top. *)
+  ignore (fresh f);
+  f.lines <- f.lines + 1;
+  f.uses_shadow_top <- true;
+  let top = "v_shadow_top" in
   let r = fresh f in
   emit f "%s = call @%s(%s, v_argbuf, %s)" r name clos f.bounce;
   emit f "store %s+40, %s as i64" st top;
@@ -17619,19 +17746,13 @@ let drain_bodies () =
     if g.shadow_n > 0 then
       Printf.bprintf bodies "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
         g.shadow_n;
+    Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
-    let calls_generated =
-      let has p =
-        let n = String.length p in
-        let rec go i =
-          i + n <= String.length text
-          && (starts_at text i p || go (i + 1))
-        in
-        go 0
-      in
-      has "call @ocaml_fn_" || has "call @ocaml_apply("
-      || has "call @ocaml_lazy_force" || has "call @ocaml_run_bounce"
-    in
+    (* The emitter recorded this while the calls were written; asking
+       the finished text meant four character-by-character scans of
+       every leaf, because a leaf is exactly the function that
+       answers no to all four. *)
+    let calls_generated = g.calls_generated in
     Buffer.add_string bodies
       (if not calls_generated then text
        else begin
@@ -17674,6 +17795,7 @@ let print_init_func out (name, gb, carry_param, g) =
   if g.shadow_n > 0 then
     Printf.bprintf out "    v_shadow = call @ocaml_gc_shadow_push(%d)\n"
       g.shadow_n;
+  Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (func_text g)
 
 let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
@@ -18066,8 +18188,21 @@ let link ~source_name ?layout_file fragments =
   let i = find 0 in
   Buffer.add_substring out body 0 i;
   Printf.bprintf out "%d" (max 1 f.shadow_n);
-  Buffer.add_substring out body (i + String.length needle)
-    (String.length body - i - String.length needle);
+  (* Main's invariants land after the push rather than in a prologue
+     of their own, because main is the one function whose shared
+     buffer does not exist when it starts: it builds the buffer, then
+     the frame, and only then is there a state word to load or a frame
+     whose end can be named. Nothing between the push and here uses
+     them, by construction -- this is the next line. *)
+  let rest = i + String.length needle in
+  let eol =
+    match String.index_from_opt body rest '\n' with
+    | Some j -> j + 1
+    | None -> String.length body
+  in
+  Buffer.add_substring out body rest (eol - rest);
+  Buffer.add_string out (entry_invariants f);
+  Buffer.add_substring out body eol (String.length body - eol);
   (* The sections stay apart, with the slot references still symbolic.
      Concatenating them here was a 170MB string the elimination then
      split back into lines, and numbering the slots first meant a

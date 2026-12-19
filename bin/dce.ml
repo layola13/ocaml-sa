@@ -3644,6 +3644,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                            && String.length rhs > 14
                            && String.sub rhs (String.length rhs - 14) 14
                               = "+16576 as i64")
+                       (* The end of the chunk's own shadow frame,
+                          which the prologue names for direct calls
+                          that may not have survived. Arithmetic on a
+                          frame the criteria already allow, so it
+                          cannot make an empty chunk mean anything. *)
+                       || starts_with rhs "add v_shadow, "
                    | None -> false)
                   || (match store_shape s with
                       | Some ("v_shadow", _) -> true
