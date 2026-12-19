@@ -110,6 +110,7 @@ def main():
     ap.add_argument("--mls-out")
     ap.add_argument("--deps-out")
     ap.add_argument("--digests-out")
+    ap.add_argument("--digests-tsv-out")
     ap.add_argument("--stats", action="store_true",
                     default=bool(os.environ.get("OCAML_SA_TIMING")))
     ap.add_argument("--no-cache", action="store_true",
@@ -380,6 +381,22 @@ def main():
         json.dump({"src": src_digest, "cmi": digests, "stamp": stamp,
                    "lib": lib_digest.hexdigest()},
                   open(a.digests_out, "w"), sort_keys=True)
+    if a.digests_tsv_out:
+        # The same answers keyed by the absolute paths the frontend
+        # asks about, one path and digest a line, so building the
+        # unit specs does not re-read and re-hash every source and
+        # .cmi this phase just hashed. Paths the frontend spells
+        # differently simply miss and hash as before.
+        with open(a.digests_tsv_out, "w") as out:
+            for f in files:
+                out.write("%s\t%s\n" % (os.path.join(directory, f),
+                                         src_digest[f]))
+            for f, d in digests.items():
+                # One line per .cmi path: an .ml and its .mli name
+                # the same file, and the producer's digest is the
+                # one that describes it.
+                if producer.get(module_of(f)) == f:
+                    out.write("%s\t%s\n" % (cmi_of[f], d))
 
     mls = [os.path.join(directory, f[2:] if f.startswith("./") else f)
            for f in sorted_files if f.endswith(".ml")]

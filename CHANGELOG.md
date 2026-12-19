@@ -4,6 +4,47 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.30 — worklist/emit/user-units 先剖后砍，摘要升 dce-summary-7
+
+- 剖了再定（v0.1.29 稳态 json 改，load 约 0.7-1.3：worklist
+  0.46-0.50 CPU、emit 0.35-0.58、user-units 0.42-0.63）：push census
+  是 function 435,308/激活 25,324、const 109,531/52,306、slot
+  38,811/3,636、register 4,803,462/1,727,515、instruction
+  4,027,472/4,026,779，约 3.5M/9.4M 栈三元组是重复；activate 扫描
+  4,993,182 行、emit 扫描 body 4,998,455 行保留 4,893,220（run
+  240,320、slot 行 42,447、digest 25,317、refs 520,813/distinct
+  188,658）；instruction/register pop 99.1% 与前一 pop 同函数，栈深
+  峰值 4,517。user-units 子计时 specs 0.060-0.072、cache-read
+  0.221-0.272、valid 0.010-0.012。消融（frontend-only）：emit 去
+  body scan 0.326->0.207、去 digest 0.312、去 refs 0.328；worklist
+  operand 读双倍 +0.20、load 读双倍 +0.06、activate scan 双倍
+  +0.01。砍法：事实 push 时标记去重；热表 width 提升到函数记录
+  （packed_get_w，逐读不再加载 width byte）；parse summary 存 emit
+  行（有 call/address ref 或 slot 的 body 行，约 0.45M/5.0M，摘要升
+  dce-summary-7），emit 走 kept bitmap word 扫描 + emit 行，rewrite
+  函数保留逐行走法；emit 预存 const/extern item id 不再逐 const
+  哈希；unit cache 脱 channel（Unix 整读复用 buffer +
+  Marshal.from_bytes + header 核文件大小，撕毁条目用例进
+  unit-cache，15 例）；specs 复用 cmi 阶段 digest（project_cmi 写
+  .digests.tsv，compile.sh --digests 交 frontend，缺失回退自哈希），
+  specs 段 0.060-0.072 降到 0.004-0.006。cache-read 脱 channel 后
+  仍在原带（0.219-0.245），fragment 以文本为主、解码占大头，如实记。
+  DCE 段计时加 alloc MB，user-units 分 specs/cache-read/valid 子计时。
+  bear 新头内容触发执行风险检查，未 checkout/构建/测试，pin 保持
+  f8a20a0，SA_NO_CONSTPROP=1 不动，等用户本人明确放行。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试，load 约 2.5-3.1、冷编降到 1.25）：编辑轮 worklist
+  0.413-0.452 CPU、emit 0.417-0.508、user-units 0.242-0.268，load
+  高于基线轮，墙钟不冒认同口径收益，收益在 census 计数、specs 段
+  与消融上认。冷编 159.2/205.4（仍是 bear 段）；热 0.26/0.26；main
+  真改两轮 9.65/3.59 与 6.41/3.19；json 变长两轮 10.71/3.86 与
+  7.82/3.60。编辑后 keep-sa 文件路径切的 326 个 chunk .sa 与
+  .stamp 共 652 文件与流式 v4 逐字节相同，manifest 记录除
+  cached/计时/asm_lines 外一致、notes 一致。细节在
+  docs/COMPILE-PERF.md，证据 komodo-evidence/ococ-compile-0.1.30/。
+- 全量门禁 216 passed/0 failed，19m37s（gates/gate-0.1.30.log）；
+  snapshot 与 snapshot-dce 逐字节未动，sweep 1344/1344 行对原版。
+
 ## 0.1.29 — summary 脱 channel、小块图瘦身，索引形状升 dce-summary-6
 
 - 剖了再定：稳态编辑读 2394 个 summary 文件（1197 parse 43.2MB +

@@ -138,7 +138,7 @@ if [ "${1:-}" = "--project" ]; then
   # the width. docs/COMPILE-PERF.md has the readings.
   CMI_ARGS=(python3 "$HERE/scripts/project_cmi.py" "$DIR" --build "$BUILD"
             --unix-inc "${UNIX_INC[*]:-}" --mls-out "$BUILD/.mls" --deps-out "$BUILD/.deps"
-            --digests-out "$BUILD/.digests.json")
+            --digests-out "$BUILD/.digests.json" --digests-tsv-out "$BUILD/.digests.tsv")
   INC_ARGS=(--include "$BUILD")
   if [ "${#LIB_INC[@]}" -gt 0 ]; then
     CMI_ARGS+=(--include "${LIB_INC[1]}")
@@ -168,6 +168,7 @@ if [ "${1:-}" = "--project" ]; then
     rm -f "$OUT.sa" "$OUT.sa.idx"
     FRONTEND_CMD=("$HERE/_build/default/bin/main.exe"
                   --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps"
+                  --digests "$BUILD/.digests.tsv"
                   -I "$BUILD" "${MLS[@]}" --split-stream)
     set +e
     python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
@@ -193,7 +194,7 @@ if [ "${1:-}" = "--project" ]; then
     --out "$OUT.sa" --cache-dir "$BUILD/.frontend-cache" \
     --digests "$BUILD/.digests.json" \
     "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- \
-    "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
+    "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" --digests "$BUILD/.digests.tsv" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
 else
   IN="$1"; shift || true
   OUT="${IN%.ml}"

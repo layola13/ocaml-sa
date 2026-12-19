@@ -877,3 +877,99 @@ summary reads at about 0.4 together, user-units about 0.6, and
 the frontend partition at about 0.37 -- the flat summary access
 layer is the next big shape, and it is still bigger than one
 section. Evidence is in komodo-evidence/ococ-compile-0.1.29/.
+
+## Worklist, emit and user-units, profiled and cut
+
+The three phases the last section left at about 0.6s of CPU each
+were profiled before they were cut. Census on a steady json edit
+(v0.1.29, load about 0.7-1.3; worklist 0.46-0.50s of CPU, emit
+0.35-0.58, user-units 0.42-0.63) counted the worklist's pushes:
+435,308 function pushes for 25,324 activations, 109,531 const
+pushes for 52,306 live consts, 38,811 slot pushes for 3,636 live
+slots, 4,803,462 register pushes for 1,727,515 needed registers,
+and 4,027,472 instruction pushes for 4,026,779 kept -- about
+3.5M of the 9.4M stack triples were duplicates, pushed, popped
+and checked to learn nothing. Activation scans 4,993,182 body
+lines by class (trivia 861,124, root 1,199,081, pure 1,612,901,
+shadow 817,748, fresh 475,246, slot and carry stores 25,741,
+apply 1,341); emit scanned 4,998,455 body lines to keep
+4,893,220, in 240,320 runs, with 42,447 slot lines, 25,317 kept
+digests and 520,813 reference occurrences for 188,658 distinct
+index entries. 99.1% of instruction/register pops are the same
+function as the pop before, and the stack peaks at 4,517 triples.
+Inside user-units, specs read 0.060-0.072s of CPU, the fragment
+cache reads 0.221-0.272 and validity 0.010-0.012. Ablations
+frontend-only (the splitter's share removed): emit without its
+body scan read 0.207s of CPU against 0.326, without kept digests
+0.312, without reference collection 0.328; doubling the
+worklist's operand reads cost about 0.20s of its 0.45, doubling
+the load reads about 0.06, and doubling the activation scan
+about 0.01 -- activation was never the problem, and the operand
+tables are.
+
+So the cuts are where the counts are. Facts are marked when they
+are queued, not when they are popped, so a known function, const,
+slot, register or instruction never enters the stack again; the
+closure is the same set of monotone facts, and only the order
+facts are first processed in can move. The hot tables' widths
+ride on the function record (`packed_get_w`), read once where the
+tables are built, instead of every packed read loading the width
+byte from the table's head -- tens of millions of reads a build
+on the big target, in bursts from one function at a time. The
+parse summary now carries each function's emit lines, the body
+lines carrying a call/address reference or a symbolic slot
+(about 0.45M of 5.0M), and emit walks kept segments out of the
+bitmap eight lines at a time and examines only those lines
+inside them; a function carrying a rewritten init call keeps the
+line-at-a-time walk, where the rewrite sits in line order. The
+summary version moved to `dce-summary-7`; the upgrade price is
+one summary recompute, chunk stamps hitting throughout. Emit
+also reads const and extern ids from arrays the table walk
+filled, instead of hashing 60k const names again. In user-units,
+the fragment cache reads whole with Unix into a reused buffer
+and decodes from the bytes, header length checked against the
+file's size first -- the shape the summary reader landed on, with
+a torn-entry case in the unit-cache corpus -- and building the
+unit specs no longer re-reads and re-hashes every source and
+.cmi: project_cmi.py writes the digests it already computed as a
+TSV keyed by absolute path, compile.sh hands it to the frontend
+with `--digests`, and a path it does not name falls back to
+hashing, so a partial file costs time rather than correctness.
+Specs read 0.004-0.006s of CPU in the edit rounds below, against
+0.060-0.072 in the census rounds; the fragment reads stayed in
+their band (0.219-0.245 against 0.221-0.272), because a fragment
+is mostly text and Marshal's decode of it is the cost the channel
+was hiding behind. Phase timing now also prints allocated
+megabytes per DCE phase, and user-units splits into specs,
+cache-read and valid under `OCAML_SA_TIMING=1`.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+content triggered an execution-risk check and was not checked out,
+built or tested; the pin stays f8a20a0 with `SA_NO_CONSTPROP=1`,
+pending the user's explicit go-ahead. Load ran about 2.5-3.1
+across these readings against 0.7-1.3 for this section's own
+baseline, so wall is reported as measured with its load and the
+census counts, the specs phase and the ablations above are the
+claim; the edit phases read worklist 0.413-0.452s of CPU, emit
+0.417-0.508 and user-units 0.242-0.268.
+
+| build | wall | CPU | v0.1.29 wall / CPU |
+|---|---|---|---|
+| cold | 159.2s | 205.4s | 298.8 / 401.0 (load to 5.75) |
+| hot, nothing moved | 0.26s | 0.26s | 0.53 / 0.52 |
+| main.ml, one real line | 9.65 / 6.41s | 3.59 / 3.19s | 12.88 / 6.96, 5.72 / 6.06 |
+| json.ml, length-changing body edit | 10.71 / 7.82s | 3.86 / 3.60s | 7.31 / 6.47, 6.26 / 6.48 |
+
+Cold is still bear's segment and is reported, not claimed. After
+the edits, a kept-.sa build through the file path and version 3
+index cuts 326 chunk `.sa` files and stamps byte-identical to
+the streamed partition build (652 files, 0 diff), manifest
+records agree apart from cached/timing/`asm_lines` fields, notes
+agree, and the binary answers `--version`/`--help` with rc=0.
+What is left in an edit is the operand and by-register table
+reads themselves, the summary reads at about 0.4s of CPU
+together, the fragment decode inside user-units, and the
+frontend partition at about 0.25 -- the flat summary access
+layer is still the next big shape behind them. Evidence is in
+komodo-evidence/ococ-compile-0.1.30/.

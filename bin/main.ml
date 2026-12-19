@@ -20130,6 +20130,7 @@ let () =
   let split_stream = ref false in
     let unit_cache = ref None in
     let deps_file = ref None in
+    let digests_file = ref None in
   let args = Array.to_list Sys.argv |> List.tl in
   let rec parse = function
     | [] -> ()
@@ -20142,6 +20143,7 @@ let () =
     | "--split-stream" :: rest -> split_stream := true; parse rest
     | "--unit-cache" :: d :: rest -> unit_cache := Some d; parse rest
     | "--deps" :: d :: rest -> deps_file := Some d; parse rest
+    | "--digests" :: d :: rest -> digests_file := Some d; parse rest
     | "--exits" :: v :: rest ->
         (* Backend exits this build may call, comma-separated:
            signals, sigmask, itimer, ioctl, pty_fd. See the
@@ -20171,7 +20173,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.29 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.30 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -20454,6 +20456,36 @@ let () =
        under it: the .cmi phase finished before it started, and the
        vendored sources are read-only inputs. *)
     let file_digests = Hashtbl.create 512 in
+    (* Digests the driver already computed this run, when it hands
+       them over (--digests, a TSV of path and sha256 that
+       scripts/project_cmi.py writes beside its JSON). Building the
+       unit specs used to re-read and re-hash every source and .cmi
+       -- 14.5MB on the big target, about 0.05s of the parent's
+       0.06s specs phase -- for answers the .cmi phase was holding.
+       The file is a driver contract like --deps: compile.sh
+       regenerates it in the same run, before this process starts,
+       and the frontend cache key already trusts the same digests
+       the same way. A path the file does not name, or a line that
+       does not spell a sha256, falls back to hashing the file, so
+       a stale or partial file costs time on the paths it misses
+       rather than correctness there; a path it names wrongly is
+       the driver's word, exactly as a wrong deps edge is. *)
+    (match !digests_file with
+     | Some f when Sys.file_exists f ->
+         (try
+            let ic = open_in f in
+            (try
+               while true do
+                 match String.split_on_char '\t' (input_line ic) with
+                 | [ path; digest ]
+                   when String.length digest = 64 ->
+                     Hashtbl.replace file_digests path digest
+                 | _ -> ()
+               done
+             with End_of_file -> ());
+            close_in ic
+          with _ -> ())
+     | _ -> ());
     let file_digest f =
       match Hashtbl.find_opt file_digests f with
       | Some d -> d
@@ -20479,18 +20511,52 @@ let () =
                     (List.sort compare (Array.to_list (Sys.readdir d))))
            | _ -> "-") ]
     in
+    (* Read whole with Unix into a reused buffer and decode from
+       the bytes, the shape bin/dce.ml's summary reader landed on:
+       on the big target's steady edit the parent reads 261 unit
+       fragments back, and Marshal.from_channel over a fresh
+       open_in_bin a file was 0.22-0.27s of its user-units CPU,
+       ahead of specs and validity together. The header length is
+       checked against the file's size before decoding, because
+       the reused buffer still holds the previous fragment past a
+       torn file's end and the decoder would otherwise read into
+       a neighbour's facts; a torn or missing entry is a miss and
+       a recompute, exactly as before. *)
+    let cache_read_buf = ref (Bytes.create 65536) in
     let cache_read name =
       match cache_dir with
       | None -> None
-      | Some d ->
-          let f = Filename.concat d name in
-          if not (Sys.file_exists f) then None
-          else
-            try
-              let ic = open_in_bin f in
-              let v = Marshal.from_channel ic in
-              close_in ic; Some v
-            with _ -> None
+      | Some d -> (
+          try
+            let fd =
+              Unix.openfile (Filename.concat d name) [ Unix.O_RDONLY ] 0
+            in
+            Fun.protect
+              ~finally:(fun () -> Unix.close fd)
+              (fun () ->
+                let size = (Unix.fstat fd).Unix.st_size in
+                if size < Marshal.header_size then None
+                else begin
+                  if Bytes.length !cache_read_buf < size then
+                    cache_read_buf := Bytes.create size;
+                  let rec fill off =
+                    if off < size then begin
+                      let r =
+                        Unix.read fd !cache_read_buf off (size - off)
+                      in
+                      if r = 0 then failwith "short unit cache entry";
+                      fill (off + r)
+                    end
+                  in
+                  fill 0;
+                  if
+                    Marshal.header_size
+                    + Marshal.data_size !cache_read_buf 0
+                    <> size
+                  then None
+                  else Some (Marshal.from_bytes !cache_read_buf 0)
+                end)
+          with _ -> None)
     in
     let cache_write name v =
       match cache_dir with
@@ -20673,7 +20739,7 @@ let () =
           inputs user_names;
         let user_names_arr = Array.of_list user_names in
         let specs =
-          List.mapi
+          time_it "user:specs" (fun () -> List.mapi
             (fun i input ->
               let name = user_names_arr.(i) in
               let cmi, _imports = Hashtbl.find cmi_of_tbl input in
@@ -20706,7 +20772,7 @@ let () =
                             (List.sort compare deps)) ])
               in
               (input, name, fresh_key taken name, deps, key1))
-            inputs
+            inputs)
         in
         let done_tbl = Hashtbl.create 512 in
         (* Every table finished so far, bundle first. A cache hit is
@@ -20744,10 +20810,12 @@ let () =
         in
         let cache_name (_, _, key, _, key1) = key ^ "-" ^ key1 ^ ".unit" in
         let try_cache spec =
-          match (cache_read (cache_name spec)
-                 : (unit_fragment * string list) option) with
+          match time_it "user:cache-read" (fun () ->
+                  (cache_read (cache_name spec)
+                   : (unit_fragment * string list) option)) with
           | Some (fr, referenced)
-            when fragment_valid ~tables:tables_tbl fr ->
+            when time_it "user:valid" (fun () ->
+                   fragment_valid ~tables:tables_tbl fr) ->
               Some (fr, referenced)
           | _ -> None
         in

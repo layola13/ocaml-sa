@@ -230,12 +230,15 @@ let int_of_digits s =
    works and one that only looks like it does. *)
 let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
 let dce_t0 = ref 0.
+let dce_a0 = ref 0.
 let dce_mark label =
   if dce_timing then begin
     let t = Sys.time () in
-    Printf.eprintf "ocaml-sa: dce-phase: %-14s %8.3fs cpu\n" label
-      (t -. !dce_t0);
-    dce_t0 := t
+    let a = Gc.allocated_bytes () in
+    Printf.eprintf "ocaml-sa: dce-phase: %-14s %8.3fs cpu alloc %.1fMB\n" label
+      (t -. !dce_t0) ((a -. !dce_a0) /. 1048576.);
+    dce_t0 := t;
+    dce_a0 := a
   end
 
 (* ---------- the summary: one fragment's own facts ---------- *)
@@ -367,6 +370,40 @@ let[@inline] packed_get_signed_at b base i =
   let v = packed_get_at b base i in
   if v >= 1 lsl (8 * w - 1) then v - (1 lsl (8 * w)) else v
 
+(* The same decode with the width already in hand. The worklist
+   reads a function's tables tens of millions of times on the big
+   target -- operand starts, operands, loads, ref starts, refs,
+   by-register starts and lines -- and every read used to load the
+   width byte from the table's head, in a cache line the burst of
+   instructions from that function had no other reason to touch.
+   Census put 99% of instruction/register pops in the same
+   function as the pop before, so the widths ride on the function
+   record the worklist already holds, read once where the tables
+   are built. Doubling the operand reads in an experiment cost
+   about 0.2s of the worklist's 0.45; this is the cheap half of
+   that loop. *)
+let[@inline] packed_width b base = Char.code (Bytes.unsafe_get b base)
+
+let[@inline] packed_get_w b base w i =
+  let o = base + 1 + i * w in
+  if w = 2 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+  else if w = 1 then Char.code (Bytes.unsafe_get b o)
+  else if w = 4 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+    lor (Char.code (Bytes.unsafe_get b (o + 3)) lsl 24)
+  else
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+
+let[@inline] packed_get_signed_w b base w i =
+  let v = packed_get_w b base w i in
+  if v >= 1 lsl (8 * w - 1) then v - (1 lsl (8 * w)) else v
+
 (* Concatenate table bytes into one blob, answering each part's
    offset. Parts are never empty: a packed table carries at least
    its width byte, and the raw class/kind tables are sized by the
@@ -454,6 +491,15 @@ type func_parse = {
        [bounce_of] re-derives them there. *)
   fp_refs_off : int;
   fp_kind_off : int;
+  fp_emit_off : int;
+    (* Body lines emit has to look at one by one: a line carrying a
+       call/address reference (kinds 1 and 2, the ones the index
+       collects) or a symbolic slot reference. Every other kept
+       line is copied as part of a run, and emit used to scan all
+       five million body lines of the big target to learn that,
+       about 0.12s of its 0.33 in a frontend-only round; the lines
+       it actually examines are about a tenth of that. Packed line
+       indexes in body order, at the end of [fp_blob]. *)
   fp_init_calls : (int * string * string * string) list;
     (* In main and its segments only: line, result, callee, carry. *)
   fp_return_reg : string option;
@@ -794,17 +840,23 @@ let parse_fragment ~first text =
         in
         let ref_start = Array.make (nbody + 1) 0 in
         let refs = ref [] and kinds = ref [] and total = ref 0 in
+        let emit_lines = ref [] in
         let globals_line = ref (-1) in
         let whole = not (generated_name name && bounce <> None) in
         for k = 0 to nbody - 1 do
           let s = line (head + 1 + k) in
           ref_start.(k) <- !total;
+          let interesting =
+            ref (Bytes.get p_slot_ref (head + 1 + k) <> '\x00')
+          in
           List.iter
             (fun (kind, r) ->
+              if kind = 1 || kind = 2 then interesting := true;
               refs := intern_id r :: !refs;
               kinds := kind :: !kinds;
               incr total)
             (refs_in s);
+          if !interesting then emit_lines := k :: !emit_lines;
           if whole && !globals_line < 0 && mentions_globals s then
             globals_line := k
         done;
@@ -858,11 +910,13 @@ let parse_fragment ~first text =
                List.iteri
                  (fun i k -> Bytes.set b i (Char.chr k))
                  (List.rev !kinds);
-               b) ]
+               b);
+              pack_ints (Array.of_list (List.rev !emit_lines)) ]
         in
         Some
           { fp_blob; fp_refs_off = fp_offsets.(1);
             fp_kind_off = fp_offsets.(2);
+            fp_emit_off = fp_offsets.(3);
             fp_init_calls = init_calls; fp_return_reg = return_reg;
             fp_globals_line = !globals_line }
       end
@@ -1522,7 +1576,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-6"
+let summary_version = "dce-summary-7"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -1694,6 +1748,15 @@ type gfunc = {
   g_needed : bytes;
   mutable g_pa_pure : bool array;
   mutable g_guards : bool;
+  (* Hot table widths, for packed_get_w; 0 where the function has
+     no classification and the worklist never asks. *)
+  g_op_w : int;
+  g_operands_w : int;
+  g_load_w : int;
+  g_byreg_start_w : int;
+  g_byreg_w : int;
+  g_refstart_w : int;
+  g_refs_w : int;
 }
 
 (* ---------- the partition, handed to the splitter ----------
@@ -2377,7 +2440,7 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
     eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
       [ String.concat "" texts ]
   else begin
-    dce_t0 := Sys.time ();
+    dce_t0 := Sys.time (); dce_a0 := Gc.allocated_bytes ();
     summary_hits := 0;
     summary_misses := 0;
     let texts = Array.of_list texts in
@@ -2435,6 +2498,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   let item_func =
     Array.map (fun p -> Array.make (Array.length p.p_items) (-1)) parsed
   in
+  (* Const and extern ids per item, filled where the tables are
+     built: emit used to hash every const's name again to learn the
+     id this pass had already assigned it, 60k hash lookups on the
+     big target to answer a question the table walk just answered. *)
+  let item_const =
+    Array.map (fun p -> Array.make (Array.length p.p_items) (-1)) parsed
+  in
+  let item_extern =
+    Array.map (fun p -> Array.make (Array.length p.p_items) (-1)) parsed
+  in
   Array.iteri
     (fun fi p ->
       Array.iteri
@@ -2457,17 +2530,21 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 func_list := (fi, ii) :: !func_list
               end
           | Const when it.i_end = it.i_head + 1 ->
-              if not (Hashtbl.mem const_id it.i_name) then begin
-                Hashtbl.add const_id it.i_name !nconsts;
-                incr nconsts;
-                const_list := (fi, ii) :: !const_list
-              end
+              (match Hashtbl.find_opt const_id it.i_name with
+               | Some id -> item_const.(fi).(ii) <- id
+               | None ->
+                   item_const.(fi).(ii) <- !nconsts;
+                   Hashtbl.add const_id it.i_name !nconsts;
+                   incr nconsts;
+                   const_list := (fi, ii) :: !const_list)
           | Extern when it.i_end = it.i_head + 1 ->
-              if not (Hashtbl.mem extern_id it.i_name) then begin
-                Hashtbl.add extern_id it.i_name !nexterns;
-                incr nexterns;
-                extern_list := (fi, ii) :: !extern_list
-              end
+              (match Hashtbl.find_opt extern_id it.i_name with
+               | Some id -> item_extern.(fi).(ii) <- id
+               | None ->
+                   item_extern.(fi).(ii) <- !nexterns;
+                   Hashtbl.add extern_id it.i_name !nexterns;
+                   incr nexterns;
+                   extern_list := (fi, ii) :: !extern_list)
           | _ -> unknowns := (fi, ii) :: !unknowns)
         p.p_items)
     parsed;
@@ -2652,14 +2729,25 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       (fun id (fi, ii) ->
         let it = parsed.(fi).p_items.(ii) in
         let cls = classification_of id in
+        let fp = Option.get it.i_func in
         { g_frag = fi; g_item = ii; g_cls = cls;
-          g_fp = Option.get it.i_func; g_live = false;
+          g_fp = fp; g_live = false;
           g_kept = Bytes.make (it.i_end - it.i_head - 1) '\x00';
           g_needed =
             Bytes.make
               (match cls with Some c -> c.c_nregs | None -> 0)
               '\x00';
-          g_pa_pure = [||]; g_guards = false })
+          g_pa_pure = [||]; g_guards = false;
+          g_op_w = (match cls with Some c -> packed_width c.c_blob c.c_op_start_off | None -> 0);
+          g_operands_w =
+            (match cls with Some c -> packed_width c.c_blob c.c_operands_off | None -> 0);
+          g_load_w = (match cls with Some c -> packed_width c.c_blob c.c_load_off | None -> 0);
+          g_byreg_start_w =
+            (match cls with Some c -> packed_width c.c_blob c.c_by_reg_start_off | None -> 0);
+          g_byreg_w =
+            (match cls with Some c -> packed_width c.c_blob c.c_by_reg_off | None -> 0);
+          g_refstart_w = packed_width fp.fp_blob 0;
+          g_refs_w = packed_width fp.fp_blob fp.fp_refs_off })
       funcs_at
   in
   let live_consts = Array.make (Array.length consts_at) false in
@@ -2687,7 +2775,52 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     !stack.(!sp) <- tag;
     !stack.(!sp + 1) <- a;
     !stack.(!sp + 2) <- b;
-    sp := !sp + 3
+    sp := !sp + 3;
+  in
+  (* Facts are marked when they are queued, not when they are
+     popped, so a fact already known never enters the stack again.
+     Census on the big target's steady edit: 435k function pushes
+     for 25k activations, 4.80M register pushes for 1.73M needed
+     registers, 110k const and 39k slot pushes for 52k and 3.6k --
+     the duplicates were about 3.5M of the 9.4M stack triples, each
+     pushed, popped and checked to learn nothing. Instruction
+     pushes were already almost all firsts (4,027,472 for
+     4,026,779 kept), and marking there too is what lets the pop
+     side process unconditionally. The closure is the same set of
+     monotone facts either way; only the order facts are first
+     processed in can move, because a duplicate used to pop ahead
+     of the first push it duplicated. *)
+  let[@inline] push_func id =
+    if not funcs.(id).g_live then begin
+      funcs.(id).g_live <- true;
+      push 0 id 0
+    end
+  in
+  let[@inline] push_const id =
+    if not live_consts.(id) then begin
+      live_consts.(id) <- true;
+      push 1 id 0
+    end
+  in
+  let[@inline] push_slot id =
+    if not live_slots.(id) then begin
+      live_slots.(id) <- true;
+      push 2 id 0
+    end
+  in
+  let[@inline] push_instr f k =
+    let g = funcs.(f) in
+    if Bytes.unsafe_get g.g_kept k = '\x00' then begin
+      Bytes.unsafe_set g.g_kept k '\x01';
+      push 4 f k
+    end
+  in
+  let[@inline] push_reg f r =
+    let g = funcs.(f) in
+    if Bytes.unsafe_get g.g_needed r = '\x00' then begin
+      Bytes.unsafe_set g.g_needed r '\x01';
+      push 5 f r
+    end
   in
   let trip_slots why =
     if not !slots_all then begin
@@ -2697,7 +2830,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        ^ " (unreachable functions still go; read the helper and add \
           it to the audited list in bin/dce.ml if it only touches the \
           buffer's own layout)");
-      Array.iter (List.iter (fun (f, k) -> push 4 f k)) slot_stores
+      Array.iter (List.iter (fun (f, k) -> push_instr f k)) slot_stores
     end
   in
   let trip_carry id why =
@@ -2708,7 +2841,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
            (item_of funcs_at.(id)).i_name why);
       Hashtbl.iter
         (fun (c, _) stores ->
-          if c = id then List.iter (fun (f, k) -> push 4 f k) stores)
+          if c = id then List.iter (fun (f, k) -> push_instr f k) stores)
         carry_stores
     end
   in
@@ -2759,26 +2892,26 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   in
   let push_ref name =
     match Hashtbl.find_opt func_id name with
-    | Some id -> push 0 id 0
+    | Some id -> push_func id
     | None ->
         Option.iter
           (fun e -> live_externs.(e) <- true)
           (Hashtbl.find_opt extern_id name)
   in
   let push_amp name =
-    Option.iter (fun c -> push 1 c 0) (Hashtbl.find_opt const_id name)
+    Option.iter push_const (Hashtbl.find_opt const_id name)
   in
   let push_ref_id fi rid =
     let v = ref_at.(fi).(rid) in
-    if v >= 0 then push 0 v 0
+    if v >= 0 then push_func v
     else if v <= -2 then live_externs.(-v - 2) <- true
   in
   let push_amp_id fi rid =
     let c = ref_amp.(fi).(rid) in
-    if c >= 0 then push 1 c 0
+    if c >= 0 then push_const c
   in
   let push_func_refs fi fp =
-    for i = 0 to Bytes.length fp.fp_blob - fp.fp_kind_off - 1 do
+    for i = 0 to fp.fp_emit_off - fp.fp_kind_off - 1 do
       let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
       if Char.code (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i)) = 2
       then push_amp_id fi rid
@@ -2787,65 +2920,62 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   in
   let activate id =
     let g = funcs.(id) in
-    if not g.g_live then begin
-      g.g_live <- true;
-      let fi = g.g_frag and it = item_of funcs_at.(id) in
-      match g.g_cls with
-      | Some c ->
-          apply_guards id;
-          g.g_pa_pure <-
-            Array.map
-              (fun (_, target) ->
-                match Hashtbl.find_opt func_id target with
-                | Some d -> pure_part d
-                | None -> false)
-              c.c_pa;
-          for k = 0 to c.c_arg_off - 1 do
-            let tag = Char.code (Bytes.unsafe_get c.c_blob k) in
-            (* Pure, shadow and fresh lines -- most of a generated
-               function -- wait on their register and need nothing
-               here; they fall through first so the scan does not
-               ask five questions of every line. *)
-            if tag >= cls_pure && tag <= cls_fresh
-               && tag <> cls_slot_store && tag <> cls_carry_store then ()
-            else if tag = cls_trivia then Bytes.unsafe_set g.g_kept k '\x01'
-            else if tag = cls_root then push 4 id k
-            else if tag = cls_apply
-                    && not g.g_pa_pure.(packed_get_signed_at c.c_blob c.c_arg_off k) then
-              push 4 id k
-            else if tag = cls_slot_store then begin
-              let s = slot_global.(fi).(packed_get_signed_at c.c_blob c.c_arg_off k) in
-              seen_slots.(s) <- true;
-              slot_stores.(s) <- (id, k) :: slot_stores.(s);
-              if !slots_all || live_slots.(s) then push 4 id k
-            end
-            else if tag = cls_carry_store then begin
-              let key = (id, packed_get_signed_at c.c_blob c.c_arg_off k) in
-              Hashtbl.replace carry_stores key
-                ((id, k)
-                 :: Option.value (Hashtbl.find_opt carry_stores key)
-                      ~default:[]);
-              if carry_all.(id) || Hashtbl.mem carry_live key then push 4 id k
-            end
-          done
-      | None ->
-          (* Hand-written runtime, or a generated function whose shape
-             changed: whole or not at all. A runtime function that
-             knows where the globals start and is not one of the two
-             audited ones trips the slot guard, because it may be
-             reading slots by a computed offset. *)
-          Bytes.fill g.g_kept 0 (Bytes.length g.g_kept) '\x01';
-          let fp = g.g_fp in
-          if fp.fp_globals_line >= 0 && not (List.mem it.i_name globals_aware)
-          then
-            trip_slots
-              (Printf.sprintf "runtime function %s mentions the global area (%s)"
-                 it.i_name
-                 (trim
-                    (line_string texts.(fi) parsed.(fi)
-                       (it.i_head + 1 + fp.fp_globals_line))));
-          push_func_refs fi fp
-    end
+    let fi = g.g_frag and it = item_of funcs_at.(id) in
+    match g.g_cls with
+    | Some c ->
+        apply_guards id;
+        g.g_pa_pure <-
+          Array.map
+            (fun (_, target) ->
+              match Hashtbl.find_opt func_id target with
+              | Some d -> pure_part d
+              | None -> false)
+            c.c_pa;
+        for k = 0 to c.c_arg_off - 1 do
+          let tag = Char.code (Bytes.unsafe_get c.c_blob k) in
+          (* Pure, shadow and fresh lines -- most of a generated
+             function -- wait on their register and need nothing
+             here; they fall through first so the scan does not
+             ask five questions of every line. *)
+          if tag >= cls_pure && tag <= cls_fresh
+             && tag <> cls_slot_store && tag <> cls_carry_store then ()
+          else if tag = cls_trivia then Bytes.unsafe_set g.g_kept k '\x01'
+          else if tag = cls_root then push_instr id k
+          else if tag = cls_apply
+                  && not g.g_pa_pure.(packed_get_signed_at c.c_blob c.c_arg_off k) then
+            push_instr id k
+          else if tag = cls_slot_store then begin
+            let s = slot_global.(fi).(packed_get_signed_at c.c_blob c.c_arg_off k) in
+            seen_slots.(s) <- true;
+            slot_stores.(s) <- (id, k) :: slot_stores.(s);
+            if !slots_all || live_slots.(s) then push_instr id k
+          end
+          else if tag = cls_carry_store then begin
+            let key = (id, packed_get_signed_at c.c_blob c.c_arg_off k) in
+            Hashtbl.replace carry_stores key
+              ((id, k)
+               :: Option.value (Hashtbl.find_opt carry_stores key)
+                    ~default:[]);
+            if carry_all.(id) || Hashtbl.mem carry_live key then push_instr id k
+          end
+        done
+    | None ->
+        (* Hand-written runtime, or a generated function whose shape
+           changed: whole or not at all. A runtime function that
+           knows where the globals start and is not one of the two
+           audited ones trips the slot guard, because it may be
+           reading slots by a computed offset. *)
+        Bytes.fill g.g_kept 0 (Bytes.length g.g_kept) '\x01';
+        let fp = g.g_fp in
+        if fp.fp_globals_line >= 0 && not (List.mem it.i_name globals_aware)
+        then
+          trip_slots
+            (Printf.sprintf "runtime function %s mentions the global area (%s)"
+               it.i_name
+               (trim
+                  (line_string texts.(fi) parsed.(fi)
+                     (it.i_head + 1 + fp.fp_globals_line))));
+        push_func_refs fi fp
   in
   (* Unknown items are roots with all their references, so a shape a
      later section adds -- a Marshal code table is the obvious one --
@@ -2869,7 +2999,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       Option.iter (push_func_refs fi) it.i_func)
     !unknowns;
   (match Hashtbl.find_opt func_id "main" with
-   | Some id -> push 0 id 0
+   | Some id -> push_func id
    | None -> warn "no main in the generated SA; nothing is removed");
   let edge_in_id =
     Array.map
@@ -2884,80 +3014,68 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     let tag = !stack.(!sp) and a = !stack.(!sp + 1) and b = !stack.(!sp + 2) in
     if tag = 0 then activate a
     else if tag = 1 then begin
-      if not live_consts.(a) then begin
-        live_consts.(a) <- true;
-        (* A vtable const is the only way code becomes a value, so
-           this edge is the whole closure story: partial application
-           copies a closure that already exists, the trampoline calls
-           through field 0, and a functor or a first-class package is
-           a block of words whose closures were built somewhere kept. *)
-        let fi, ii = consts_at.(a) in
-        let p = parsed.(fi) in
-        for i = packed_get p.p_head_ref_start ii
-            to packed_get p.p_head_ref_start (ii + 1) - 1 do
-          let v = packed_get p.p_head_refs i in
-          if v land 3 <> 2 then push_ref_id fi (v lsr 2)
-        done
-      end
+      (* A vtable const is the only way code becomes a value, so
+         this edge is the whole closure story: partial application
+         copies a closure that already exists, the trampoline calls
+         through field 0, and a functor or a first-class package is
+         a block of words whose closures were built somewhere kept. *)
+      let fi, ii = consts_at.(a) in
+      let p = parsed.(fi) in
+      for i = packed_get p.p_head_ref_start ii
+          to packed_get p.p_head_ref_start (ii + 1) - 1 do
+        let v = packed_get p.p_head_refs i in
+        if v land 3 <> 2 then push_ref_id fi (v lsr 2)
+      done
     end
     else if tag = 2 then begin
-      if not live_slots.(a) then begin
-        live_slots.(a) <- true;
-        List.iter (fun (f, k) -> push 4 f k) slot_stores.(a)
-      end
+      List.iter (fun (f, k) -> push_instr f k) slot_stores.(a)
     end
     else if tag = 3 then begin
       if not (Hashtbl.mem carry_live (a, b)) then begin
         Hashtbl.add carry_live (a, b) ();
         List.iter
-          (fun (f, k) -> push 4 f k)
+          (fun (f, k) -> push_instr f k)
           (Option.value (Hashtbl.find_opt carry_stores (a, b)) ~default:[])
       end
     end
     else if tag = 5 then begin
       let g = funcs.(a) in
-      if Bytes.unsafe_get g.g_needed b = '\x00' then begin
-        Bytes.unsafe_set g.g_needed b '\x01';
-        let c = Option.get g.g_cls in
-        for i = packed_get_at c.c_blob c.c_by_reg_start_off b
-            to packed_get_at c.c_blob c.c_by_reg_start_off (b + 1) - 1 do
-          push 4 a (packed_get_at c.c_blob c.c_by_reg_off i)
-        done
-      end
+      let c = Option.get g.g_cls in
+      for i = packed_get_w c.c_blob c.c_by_reg_start_off g.g_byreg_start_w b
+          to packed_get_w c.c_blob c.c_by_reg_start_off g.g_byreg_start_w (b + 1) - 1 do
+        push_instr a (packed_get_w c.c_blob c.c_by_reg_off g.g_byreg_w i)
+      done
     end
     else begin
       let g = funcs.(a) in
-      if Bytes.unsafe_get g.g_kept b = '\x00' then begin
-        Bytes.unsafe_set g.g_kept b '\x01';
-        let c = Option.get g.g_cls in
-        for i = packed_get_at c.c_blob c.c_op_start_off b
-            to packed_get_at c.c_blob c.c_op_start_off (b + 1) - 1 do
-          push 5 a (packed_get_at c.c_blob c.c_operands_off i)
-        done;
-        let fp = g.g_fp in
-        for i = packed_get_at fp.fp_blob 0 b
-            to packed_get_at fp.fp_blob 0 (b + 1) - 1 do
-          let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
-          if Char.code (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i)) = 2
-          then push_amp_id g.g_frag rid
-          else begin
-            let v = ref_at.(g.g_frag).(rid) in
-            if v >= 0 then begin
-              if is_init_func.(v) then
-                Hashtbl.replace init_refs v
-                  ((a, b)
-                   :: Option.value (Hashtbl.find_opt init_refs v) ~default:[]);
-              push 0 v 0
-            end
-            else if v <= -2 then live_externs.(-v - 2) <- true
+      let c = Option.get g.g_cls in
+      for i = packed_get_w c.c_blob c.c_op_start_off g.g_op_w b
+          to packed_get_w c.c_blob c.c_op_start_off g.g_op_w (b + 1) - 1 do
+        push_reg a (packed_get_w c.c_blob c.c_operands_off g.g_operands_w i)
+      done;
+      let fp = g.g_fp in
+      for i = packed_get_w fp.fp_blob 0 g.g_refstart_w b
+          to packed_get_w fp.fp_blob 0 g.g_refstart_w (b + 1) - 1 do
+        let rid = packed_get_w fp.fp_blob fp.fp_refs_off g.g_refs_w i in
+        if Char.code (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i)) = 2
+        then push_amp_id g.g_frag rid
+        else begin
+          let v = ref_at.(g.g_frag).(rid) in
+          if v >= 0 then begin
+            if is_init_func.(v) then
+              Hashtbl.replace init_refs v
+                ((a, b)
+                 :: Option.value (Hashtbl.find_opt init_refs v) ~default:[]);
+            push_func v
           end
-        done;
-        let load = packed_get_signed_at c.c_blob c.c_load_off b in
-        if load > 0 then push 2 slot_global.(g.g_frag).(load - 1) 0
-        else if load < 0 && edge_in_id.(a) >= 0 then
-          push 3 edge_in_id.(a)
-            (packed_get_signed_at c.c_blob c.c_carry_loads_off (-load - 1))
-      end
+          else if v <= -2 then live_externs.(-v - 2) <- true
+        end
+      done;
+      let load = packed_get_signed_w c.c_blob c.c_load_off g.g_load_w b in
+      if load > 0 then push_slot slot_global.(g.g_frag).(load - 1)
+      else if load < 0 && edge_in_id.(a) >= 0 then
+        push 3 edge_in_id.(a)
+          (packed_get_signed_at c.c_blob c.c_carry_loads_off (-load - 1))
     end
   done;
   dce_mark "worklist";
@@ -3095,7 +3213,6 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     incr lines_after
   in
   let emit_run fi a b =
-    (* Lines [a, b), all kept, none carrying a slot reference. *)
     if b > a then begin
       let p = parsed.(fi) in
       let start = packed_get p.p_off a in
@@ -3160,14 +3277,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      stale object -- is the one this composition is audited
      against, input by input, in test/chunk_identity.py. *)
   let digest_scratch = Buffer.create 160 in
+  let hex_scratch = Bytes.create 32 in
   let add_hex buf digest =
     let hex = "0123456789abcdef" in
-    String.iter
-      (fun c ->
-        let v = Char.code c in
-        Buffer.add_char buf hex.[v lsr 4];
-        Buffer.add_char buf hex.[v land 15])
-      digest
+    for i = 0 to String.length digest - 1 do
+      let v = Char.code digest.[i] in
+      Bytes.unsafe_set hex_scratch (2 * i) hex.[v lsr 4];
+      Bytes.unsafe_set hex_scratch (2 * i + 1) hex.[v land 15]
+    done;
+    Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
   in
   let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
@@ -3332,17 +3450,21 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   || funcs.(id).g_live,
                   id )
             | Const when it.i_end = it.i_head + 1 ->
-                let id = Hashtbl.find const_id it.i_name in
+                let id = item_const.(fi).(ii) in
                 (live_consts.(id), id)
             | Extern when it.i_end = it.i_head + 1 ->
-                let id = Hashtbl.find extern_id it.i_name in
+                let id = item_extern.(fi).(ii) in
                 (live_externs.(id), id)
             | _ -> (true, -1)
           in
           let pending_ranges = if ii = 0 then !pending else [] in
           let trivia_ranges =
             if ii = 0 then begin
-              let rs = !pending @ [ (fi, it.i_trivia, it.i_head) ] in
+              let rs =
+                match !pending with
+                | [] -> [ (fi, it.i_trivia, it.i_head) ]
+                | ps -> ps @ [ (fi, it.i_trivia, it.i_head) ]
+              in
               pending := [];
               rs
             end
@@ -3367,10 +3489,6 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
               let g = funcs.(id) in
               let fp = Option.get it.i_func in
               stamp := !stamp + 2;
-              (* The ref table's starts are walked in line order
-                 here, so each line's end is the next line's start
-                 and one packed read a line answers both. *)
-              let ref_next = ref (packed_get_at fp.fp_blob 0 0) in
               let run = ref (-1) in
               let flush upto =
                 if !run >= 0 then begin
@@ -3378,70 +3496,162 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   run := -1
                 end
               in
-              for b = 0 to Bytes.length g.g_kept - 1 do
-                if Bytes.get g.g_kept b = '\x00' then begin
-                  ref_next := packed_get_at fp.fp_blob 0 (b + 1);
-                  flush b
-                end
-                else begin
-                  incr nbody;
-                  let rewrite =
-                    if has_rewrite.(id) then
-                      Hashtbl.find_opt rewrites (id, b)
-                    else None
+              (* The index's calls and amps for one kept line, in
+                 reference order, deduplicated by stamp. *)
+              let collect b =
+                for i = packed_get_w fp.fp_blob 0 g.g_refstart_w b
+                    to packed_get_w fp.fp_blob 0 g.g_refstart_w (b + 1) - 1 do
+                  let kind =
+                    Char.code
+                      (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i))
                   in
-                  match rewrite with
-                  | Some res ->
-                      ref_next := packed_get_at fp.fp_blob 0 (b + 1);
-                      (* A rewritten line calls nothing any more: the
-                         chunk it named is gone, and an index that
-                         still named it would send the splitter
-                         looking for a function the program does not
-                         define. So no references are collected. *)
-                      flush b;
-                      note_extra 'R' (string_of_int b ^ ":" ^ res);
-                      Printf.bprintf out "    %s = 1\n" res;
-                      incr lines_after
-                  | None ->
-                      let ref_lo = !ref_next in
-                      let ref_hi = packed_get_at fp.fp_blob 0 (b + 1) in
-                      ref_next := ref_hi;
-                      for i = ref_lo to ref_hi - 1 do
-                        let kind =
-                          Char.code
-                            (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i))
-                        in
-                        if kind = 1 || kind = 2 then begin
-                          let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
-                          let mark = !stamp + (if kind = 2 then 1 else 0) in
-                          if ref_stamp.(rid) <> mark then begin
-                            ref_stamp.(rid) <- mark;
-                            if partitioning then begin
-                              (* Ids the worklist already resolved:
-                                 the partition never hashes a name
-                                 it can read as an integer. *)
-                              if kind = 1 then
-                                call_ids := ref_at.(fi).(rid) :: !call_ids
-                              else begin
-                                let cid = ref_amp.(fi).(rid) in
-                                if cid >= 0 then amp_ids := cid :: !amp_ids
-                              end
-                            end
-                            else if kind = 1 then
-                              calls := p.p_ref_names.(rid) :: !calls
-                            else amps := p.p_ref_names.(rid) :: !amps
-                          end
+                  if kind = 1 || kind = 2 then begin
+                    let rid =
+                      packed_get_w fp.fp_blob fp.fp_refs_off g.g_refs_w i
+                    in
+                    let mark = !stamp + (if kind = 2 then 1 else 0) in
+                    if ref_stamp.(rid) <> mark then begin
+                      ref_stamp.(rid) <- mark;
+                      if partitioning then begin
+                        (* Ids the worklist already resolved: the
+                           partition never hashes a name it can read
+                           as an integer. *)
+                        if kind = 1 then
+                          call_ids := ref_at.(fi).(rid) :: !call_ids
+                        else begin
+                          let cid = ref_amp.(fi).(rid) in
+                          if cid >= 0 then amp_ids := cid :: !amp_ids
                         end
-                      done;
-                      if Bytes.get p.p_slot_ref (it.i_head + 1 + b) <> '\x00'
+                      end
+                      else if kind = 1 then
+                        calls := p.p_ref_names.(rid) :: !calls
+                      else amps := p.p_ref_names.(rid) :: !amps
+                    end
+                  end
+                done
+              in
+              if has_rewrite.(id) then begin
+                (* A handful of functions carry a rewritten init
+                   call; they keep the line-at-a-time walk, where
+                   the rewrite sits in line order with everything
+                   else. *)
+                for b = 0 to Bytes.length g.g_kept - 1 do
+                  if Bytes.unsafe_get g.g_kept b = '\x00' then flush b
+                  else begin
+                    incr nbody;
+                    match Hashtbl.find_opt rewrites (id, b) with
+                    | Some res ->
+                        (* A rewritten line calls nothing any more:
+                           the chunk it named is gone, and an index
+                           that still named it would send the
+                           splitter looking for a function the
+                           program does not define. So no references
+                           are collected. *)
+                        flush b;
+                        note_extra 'R' (string_of_int b ^ ":" ^ res);
+                        Printf.bprintf out "    %s = 1\n" res;
+                        incr lines_after
+                    | None ->
+                        collect b;
+                        if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
+                           <> '\x00'
+                        then begin
+                          flush b;
+                          emit_line fi (it.i_head + 1 + b)
+                        end
+                        else if !run < 0 then run := b
+                  end
+                done;
+                flush (Bytes.length g.g_kept)
+              end
+              else begin
+                (* The ordinary walk: kept segments from the bitmap,
+                   eight lines at a time, and the summary's emit
+                   lines inside them. A line with neither a
+                   collectable reference nor a slot is only ever
+                   copied, as part of its segment's run, so it is
+                   never examined on its own; the old walk examined
+                   every body line to learn that, about 0.12s of
+                   emit on the big target. Segment, slot and
+                   reference order are the old walk's, so the bytes
+                   and the index lists are too. *)
+                let n = Bytes.length g.g_kept in
+                let emit_w = packed_width fp.fp_blob fp.fp_emit_off in
+                let nemit =
+                  (Bytes.length fp.fp_blob - fp.fp_emit_off - 1) / emit_w
+                in
+                let ej = ref 0 in
+                let prev_end = ref 0 in
+                let segment s e =
+                  nbody := !nbody + (e - s);
+                  if !run >= 0 && s > !prev_end then flush !prev_end;
+                  if !run < 0 then run := s;
+                  while
+                    !ej < nemit
+                    && packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej < e
+                  do
+                    let b =
+                      packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej
+                    in
+                    incr ej;
+                      if b >= s then begin
+                      collect b;
+                      if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
+                         <> '\x00'
                       then begin
                         flush b;
-                        emit_line fi (it.i_head + 1 + b)
+                        emit_line fi (it.i_head + 1 + b);
+                        run := b + 1
                       end
-                      else if !run < 0 then run := b
-                end
-              done;
-              flush (Bytes.length g.g_kept)
+                    end
+                  done;
+                  prev_end := e
+                in
+                let byte_scan lo hi =
+                  let b = ref lo in
+                  while !b < hi do
+                    if Bytes.unsafe_get g.g_kept !b = '\x00' then incr b
+                    else begin
+                      let s = !b in
+                      while
+                        !b < hi
+                        && Bytes.unsafe_get g.g_kept !b <> '\x00'
+                      do
+                        incr b
+                      done;
+                      segment s !b
+                    end
+                  done
+                in
+                let ones = 0x0101010101010101L in
+                let b = ref 0 in
+                while !b < n do
+                  if !b + 8 <= n then begin
+                    let w = Bytes.get_int64_le g.g_kept !b in
+                    if w = 0L then b := !b + 8
+                    else if w = ones then begin
+                      let s = !b in
+                      b := !b + 8;
+                      while
+                        !b + 8 <= n
+                        && Bytes.get_int64_le g.g_kept !b = ones
+                      do
+                        b := !b + 8
+                      done;
+                      segment s !b
+                    end
+                    else begin
+                      byte_scan !b (!b + 8);
+                      b := !b + 8
+                    end
+                  end
+                  else begin
+                    byte_scan !b n;
+                    b := n
+                  end
+                done;
+                if !run >= 0 then flush !prev_end
+              end
             end
             else begin
               if it.i_kind = Func then index_ok := false;

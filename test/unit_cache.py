@@ -136,6 +136,31 @@ def main():
     check("interface change output", run([out]).stdout == "43 a-b 6\ne7\n",
           repr(run([out]).stdout))
 
+    # Torn cache entries. The reader decodes from a reused buffer,
+    # so a truncated entry must be a miss, never a decode into the
+    # previous fragment's bytes. Tear every unit and bundle entry,
+    # drop the frontend cache so the frontend really reruns, and
+    # the program must come back byte for byte.
+    sa_before_tear = open(out + ".sa", "rb").read()
+    cache = os.path.join(proj, "_ocaml_sa_build", ".unit-cache")
+    torn = 0
+    for f in os.listdir(cache):
+        if f.endswith(".unit"):
+            path = os.path.join(cache, f)
+            data = open(path, "rb").read()
+            with open(path, "wb") as fh:
+                fh.write(data[:len(data) // 2] if torn else b"")
+            torn += 1
+    shutil.rmtree(os.path.join(proj, "_ocaml_sa_build", ".frontend-cache"),
+                  ignore_errors=True)
+    r = build()
+    check("torn unit cache recomputes", r.returncode == 0 and torn > 0,
+          r.stderr[-300:] if r.returncode else "%d torn" % torn)
+    check("torn unit cache output", run([out]).stdout == "43 a-b 6\ne7\n",
+          repr(run([out]).stdout))
+    check("torn unit cache .sa == before",
+          open(out + ".sa", "rb").read() == sa_before_tear)
+
     # A type error in a worker is still the official diagnostic.
     write(os.path.join(proj, "side.ml"), "let s = 1 + true\n")
     r = build()
