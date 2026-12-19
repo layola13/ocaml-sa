@@ -85,6 +85,15 @@ def compute_key(a, cmd):
     if digests.get("stamp"):
         h.update(("cmi-stamp " + digests["stamp"]).encode())
     src = digests.get("src", {})
+    # Every source the graph hashed, interfaces included. The inputs
+    # are the .ml files, and an .mli edit used to reach this key only
+    # through the .cmi the stock phase rebuilt from it; single typing
+    # has no .cmi to show before the frontend runs, and the derived
+    # .cmi directory is deliberately not an --include here any more,
+    # because keying on last build's outputs would miss every hot
+    # build that follows a cold one.
+    for name in sorted(src):
+        h.update(("src " + name + " " + src[name]).encode())
     for f in a.input:
         d = src.get(os.path.basename(f))
         if d:

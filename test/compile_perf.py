@@ -4,7 +4,11 @@
 Speed is not asserted here -- a shared machine makes thresholds
 flaky, and docs/COMPILE-PERF.md carries the readings. What is
 asserted is that the fast paths produce the slow paths' answers:
-the .cmi files are byte-identical to a serial full ocamlc run, a
+stock ocamlc type-checks happily against the .cmi files the
+frontend wrote in its one check of each unit (the bytes are not
+ocamlc's -- the processes mint different identifier stamps before
+they reach the unit -- and docs/SINGLE-TYPING.md says why that is
+safe), a
 comment-only edit recompiles one unit and nothing downstream, an
 interface change does reach downstream, a warm rebuild is served
 from cache and still runs, a separate project build writes no
@@ -78,29 +82,34 @@ def main():
     check("cold writes no whole .sa", not os.path.exists(out + ".sa"))
     chunks_cold = chunks()
 
-    # The .cmi bytes against the old serial full compile.
+    # The frontend's .cmi files, read by stock ocamlc. They are not
+    # byte-identical to ocamlc's own and cannot be: a .cmi records
+    # real identifier stamps, and the two processes mint different
+    # ones before they reach the unit. What has to hold is that the
+    # interfaces mean the same thing to the official checker, CRCs
+    # included, and that the bytes are stable across our own builds
+    # -- the comment and .mli cases below are where instability
+    # would show up as downstream work.
+    build = os.path.join(proj, "_ocaml_sa_build")
     ref = os.path.join(WORK, "ref")
     os.makedirs(ref)
     ok = True
-    for f in ("base.mli", "base.ml", "mid.ml", "main.ml"):
+    for f in ("mid.ml", "main.ml"):
         base = os.path.splitext(f)[0]
-        target = base + (".cmi" if f.endswith(".mli") else ".cmo")
-        rr = run(["ocamlc", "-c", "-no-keep-locs", "-I", ref,
-                  "-o", os.path.join(ref, target),
+        rr = run(["ocamlc", "-c", "-no-keep-locs", "-I", build,
+                  "-stop-after", "typing",
+                  "-o", os.path.join(ref, base + ".cmo"),
                   "./" + f], cwd=proj)
         ok = ok and rr.returncode == 0
-    build = os.path.join(proj, "_ocaml_sa_build")
-    same = ok and all(
-        open(os.path.join(ref, n + ".cmi"), "rb").read()
-        == open(os.path.join(build, n + ".cmi"), "rb").read()
-        for n in ("base", "mid", "main"))
-    check("cmi byte-identical to serial ocamlc -no-keep-locs -c", same)
+    check("stock ocamlc reads the frontend's .cmi files", ok)
 
     # Warm: nothing moved, so nothing should run.
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
     check("warm build", r.returncode == 0)
-    check("warm cmi all cached", "0 compiled" in r.stderr, r.stderr[:200])
+    check("warm runs no frontend at all",
+          "single typing" not in r.stderr and "cmi:" not in r.stderr,
+          r.stderr[:200])
     check("warm frontend hit", "cache hit" in r.stderr)
     check("warm skips frontend and splitter",
           "frontend and splitter skipped" in r.stderr, r.stderr[-200:])
@@ -114,7 +123,9 @@ def main():
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
     check("comment build", r.returncode == 0)
-    check("comment recompiles one cmi", "1 compiled" in r.stderr, r.stderr[:200])
+    check("comment recompiles one unit, no cmi",
+          "1 compiled" in r.stderr and "0 .cmi written" in r.stderr,
+          r.stderr[:200])
     check("comment chunks identical", chunks() == chunks_cold)
     check("comment backend and ld cutoff",
           "chunks unchanged" in r.stderr and "ld skipped" in r.stderr,
@@ -183,7 +194,7 @@ def main():
     # without proving anything.
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
-    n = int(re.search(r"cmi: [^\n]*?(\d+) compiled", r.stderr).group(1))
+    n = int(re.search(r"single typing: (\d+) \.cmi written", r.stderr).group(1))
     check("mli comment shifts no downstream cmi",
           r.returncode == 0 and n == 1, r.stderr[:200])
 
@@ -195,7 +206,7 @@ def main():
     r = run([os.path.join(HERE, "compile.sh"), "--separate",
              "--project", proj, "-o", out], env)
     # base.mli, base.ml and mid.ml at least; main depends on Mid.
-    n = int(re.search(r"cmi: [^\n]*?(\d+) compiled", r.stderr).group(1))
+    n = int(re.search(r"single typing: (\d+) \.cmi written", r.stderr).group(1))
     check("interface change reaches downstream",
           r.returncode == 0 and n >= 3, r.stderr[:200])
 
@@ -203,7 +214,7 @@ def main():
     # both A and B on purpose: that's the program a stale B .cmi
     # would break.
     def cmi_compiled(stderr):
-        m = re.search(r"cmi: [^\n]*?(\d+) compiled", stderr)
+        m = re.search(r"single typing: (\d+) \.cmi written", stderr)
         return int(m.group(1)) if m else -1
 
     def batch(stderr):

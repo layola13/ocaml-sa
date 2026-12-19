@@ -139,7 +139,23 @@ if [ "${1:-}" = "--project" ]; then
   CMI_ARGS=(python3 "$HERE/scripts/project_cmi.py" "$DIR" --build "$BUILD"
             --unix-inc "${UNIX_INC[*]:-}" --mls-out "$BUILD/.mls" --deps-out "$BUILD/.deps"
             --digests-out "$BUILD/.digests.json" --digests-tsv-out "$BUILD/.digests.tsv")
-  INC_ARGS=(--include "$BUILD")
+  # Single typing is the default: project_cmi.py stops after the
+  # graph, and the frontend worker that checks a unit for its
+  # Typedtree writes the unit's .cmi too, so no unit is checked
+  # twice and no ocamlc process starts per file. The build directory
+  # leaves the frontend cache's includes in this mode, because its
+  # .cmi files are this build's outputs, not its inputs.
+  # OCAML_SA_STOCK_CMI=1 restores the stock ocamlc phase whole, for
+  # bisection and for comparing the two in one tree.
+  # docs/SINGLE-TYPING.md has the design and the readings.
+  CMI_DIR_ARGS=()
+  INC_ARGS=()
+  if [ -n "${OCAML_SA_STOCK_CMI:-}" ]; then
+    INC_ARGS=(--include "$BUILD")
+  else
+    CMI_ARGS+=(--graph-only)
+    CMI_DIR_ARGS=(--cmi-dir "$BUILD")
+  fi
   if [ "${#LIB_INC[@]}" -gt 0 ]; then
     CMI_ARGS+=(--include "${LIB_INC[1]}")
     INC_ARGS+=(--include "${LIB_INC[1]}")
@@ -168,7 +184,7 @@ if [ "${1:-}" = "--project" ]; then
     rm -f "$OUT.sa" "$OUT.sa.idx"
     FRONTEND_CMD=("$HERE/_build/default/bin/main.exe"
                   --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps"
-                  --digests "$BUILD/.digests.tsv"
+                  --digests "$BUILD/.digests.tsv" "${CMI_DIR_ARGS[@]}"
                   -I "$BUILD" "${MLS[@]}" --split-stream)
     set +e
     python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
@@ -194,7 +210,7 @@ if [ "${1:-}" = "--project" ]; then
     --out "$OUT.sa" --cache-dir "$BUILD/.frontend-cache" \
     --digests "$BUILD/.digests.json" \
     "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- \
-    "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" --digests "$BUILD/.digests.tsv" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
+    "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" --digests "$BUILD/.digests.tsv" "${CMI_DIR_ARGS[@]}" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
 else
   IN="$1"; shift || true
   OUT="${IN%.ml}"

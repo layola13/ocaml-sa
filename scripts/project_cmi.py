@@ -113,6 +113,10 @@ def main():
     ap.add_argument("--digests-tsv-out")
     ap.add_argument("--stats", action="store_true",
                     default=bool(os.environ.get("OCAML_SA_TIMING")))
+    ap.add_argument("--graph-only", action="store_true",
+                    help="dependency graph and source digests only; "
+                         "the frontend type-checks each unit once "
+                         "and writes its own .cmi")
     ap.add_argument("--no-cache", action="store_true",
                     default=bool(os.environ.get("OCAML_SA_NO_CACHE")))
     a = ap.parse_args()
@@ -247,6 +251,108 @@ def main():
         ver, ocamlc_path, st.st_size if st else 0,
         int(st.st_mtime) if st else 0, " ".join(unix_inc),
         lib_digest.hexdigest())
+    cmi_of = {f: os.path.join(build,
+                              os.path.splitext(os.path.basename(f))[0] + ".cmi")
+              for f in sorted_files}
+    def write_outputs(digests, stats):
+        if a.digests_out:
+            # Every digest this phase already computed, for the frontend
+            # cache key downstream. It used to re-hash all 262 sources
+            # and .cmi files to build that key -- a second pass over
+            # 15MB in Python, on every build including the hot one,
+            # for answers this script was holding. Keys are basenames
+            # for sources and the sorted-file spelling for .cmi
+            # producers; the consumer falls back to hashing anything
+            # missing rather than trusting a gap.
+            json.dump({"src": src_digest, "cmi": digests, "stamp": stamp,
+                       "lib": lib_digest.hexdigest()},
+                      open(a.digests_out, "w"), sort_keys=True)
+        if a.digests_tsv_out:
+            # The same answers keyed by the absolute paths the frontend
+            # asks about, one path and digest a line, so building the
+            # unit specs does not re-read and re-hash every source and
+            # .cmi this phase just hashed. Paths the frontend spells
+            # differently simply miss and hash as before.
+            with open(a.digests_tsv_out, "w") as out:
+                for f in files:
+                    out.write("%s\t%s\n" % (os.path.join(directory, f),
+                                             src_digest[f]))
+                for f, d in digests.items():
+                    # One line per .cmi path: an .ml and its .mli name
+                    # the same file, and the producer's digest is the
+                    # one that describes it.
+                    if producer.get(module_of(f)) == f:
+                        out.write("%s\t%s\n" % (cmi_of[f], d))
+
+        mls = [os.path.join(directory, f[2:] if f.startswith("./") else f)
+               for f in sorted_files if f.endswith(".ml")]
+        out = open(a.mls_out, "w") if a.mls_out else sys.stdout
+        out.write("\n".join(mls) + "\n")
+        if a.mls_out:
+            out.close()
+        if a.deps_out:
+            # Implementation dependencies for the frontend's unit
+            # scheduler. The .cmi imports are not enough here: a unit
+            # with an interface records only what the interface loaded,
+            # so Stream, whose body forces Config.answer, imports no
+            # Config at all. ocamldep -modules sees the body, and this
+            # script already paid for the graph.
+            with open(a.deps_out, "w") as out:
+                for f in sorted_files:
+                    if not f.endswith(".ml"):
+                        continue
+                    mods = set(mod_deps.get(f, []))
+                    mli = f[:-3] + ".mli"
+                    mods |= set(mod_deps.get(mli, []))
+                    mods.discard(module_of(f))
+                    out.write("%s: %s\n" % (module_of(f),
+                                             " ".join(sorted(mods))))
+                # Each interface on its own line too, path included.
+                # Single typing schedules interfaces as nodes, and a
+                # lone .mli (module types other units share, no .ml
+                # behind it) appears in no other line here. The old
+                # frontend parser skips lines without a colon in the
+                # name position it expects... it splits on the first
+                # colon, so these lines carry tabs and no colon at all.
+                for f in sorted_files:
+                    if not f.endswith(".mli"):
+                        continue
+                    mods = set(mod_deps.get(f, []))
+                    mods.discard(module_of(f))
+                    out.write("@mli\t%s\t%s\t%s\n"
+                              % (module_of(f),
+                                 os.path.join(directory, f[2:] if f.startswith("./") else f),
+                                 " ".join(sorted(mods))))
+        if a.stats:
+            layers = 0
+            depth = {}
+            for f in sorted_files:
+                depth[f] = 1 + max([depth[d] for d in deps[f]], default=0)
+                layers = max(layers, depth[f])
+            if a.graph_only:
+                sys.stderr.write(
+                    "ocaml-sa: graph: %d files, graph depth %d, "
+                    "ocamldep-sort %.2fs, wall %.2fs (no ocamlc phase; "
+                    "the frontend checks each unit once)\n"
+                    % (len(sorted_files), layers, t_dep_sort,
+                       time.time() - t0))
+            else:
+                sys.stderr.write(
+                    "ocaml-sa: cmi: %d files, graph depth %d, %d compiled, "
+                    "%d cached, ocamldep-sort %.2fs, ocamlc %.2fs of work, "
+                    "wall %.2fs on %d jobs\n"
+                    % (len(sorted_files), layers, stats["compiled"],
+                       stats["cached"], t_dep_sort, stats["cpu"],
+                       time.time() - t0, jobs))
+
+    if a.graph_only:
+        # The graph is all the frontend cannot cheaply learn for
+        # itself: ocamldep owns the cycle diagnostic and the link
+        # order. Everything below this line is the old second
+        # type-check, kept for comparison and for the day single
+        # typing has to be bisected against it.
+        write_outputs({}, {"compiled": 0, "cached": 0, "cpu": 0.0})
+        return
     cache_path = os.path.join(build, ".cmi-cache.json")
     cache = {}
     if not a.no_cache and os.path.exists(cache_path):
@@ -255,9 +361,6 @@ def main():
         except (ValueError, OSError):
             cache = {}
 
-    cmi_of = {f: os.path.join(build,
-                              os.path.splitext(os.path.basename(f))[0] + ".cmi")
-              for f in sorted_files}
     digests = {}      # file -> digest of the .cmi it produced
     stats = {"compiled": 0, "cached": 0, "cpu": 0.0}
     errors = []
@@ -369,71 +472,7 @@ def main():
             sys.stderr.write(msg)
         sys.exit(1)
     json.dump(new_cache, open(cache_path, "w"), indent=0, sort_keys=True)
-    if a.digests_out:
-        # Every digest this phase already computed, for the frontend
-        # cache key downstream. It used to re-hash all 262 sources
-        # and .cmi files to build that key -- a second pass over
-        # 15MB in Python, on every build including the hot one,
-        # for answers this script was holding. Keys are basenames
-        # for sources and the sorted-file spelling for .cmi
-        # producers; the consumer falls back to hashing anything
-        # missing rather than trusting a gap.
-        json.dump({"src": src_digest, "cmi": digests, "stamp": stamp,
-                   "lib": lib_digest.hexdigest()},
-                  open(a.digests_out, "w"), sort_keys=True)
-    if a.digests_tsv_out:
-        # The same answers keyed by the absolute paths the frontend
-        # asks about, one path and digest a line, so building the
-        # unit specs does not re-read and re-hash every source and
-        # .cmi this phase just hashed. Paths the frontend spells
-        # differently simply miss and hash as before.
-        with open(a.digests_tsv_out, "w") as out:
-            for f in files:
-                out.write("%s\t%s\n" % (os.path.join(directory, f),
-                                         src_digest[f]))
-            for f, d in digests.items():
-                # One line per .cmi path: an .ml and its .mli name
-                # the same file, and the producer's digest is the
-                # one that describes it.
-                if producer.get(module_of(f)) == f:
-                    out.write("%s\t%s\n" % (cmi_of[f], d))
-
-    mls = [os.path.join(directory, f[2:] if f.startswith("./") else f)
-           for f in sorted_files if f.endswith(".ml")]
-    out = open(a.mls_out, "w") if a.mls_out else sys.stdout
-    out.write("\n".join(mls) + "\n")
-    if a.mls_out:
-        out.close()
-    if a.deps_out:
-        # Implementation dependencies for the frontend's unit
-        # scheduler. The .cmi imports are not enough here: a unit
-        # with an interface records only what the interface loaded,
-        # so Stream, whose body forces Config.answer, imports no
-        # Config at all. ocamldep -modules sees the body, and this
-        # script already paid for the graph.
-        with open(a.deps_out, "w") as out:
-            for f in sorted_files:
-                if not f.endswith(".ml"):
-                    continue
-                mods = set(mod_deps.get(f, []))
-                mli = f[:-3] + ".mli"
-                mods |= set(mod_deps.get(mli, []))
-                mods.discard(module_of(f))
-                out.write("%s: %s\n" % (module_of(f),
-                                         " ".join(sorted(mods))))
-    if a.stats:
-        layers = 0
-        depth = {}
-        for f in sorted_files:
-            depth[f] = 1 + max([depth[d] for d in deps[f]], default=0)
-            layers = max(layers, depth[f])
-        sys.stderr.write(
-            "ocaml-sa: cmi: %d files, graph depth %d, %d compiled, "
-            "%d cached, ocamldep-sort %.2fs, ocamlc %.2fs of work, "
-            "wall %.2fs on %d jobs\n"
-            % (len(sorted_files), layers, stats["compiled"], stats["cached"],
-               t_dep_sort, stats["cpu"], time.time() - t0, jobs))
-
+    write_outputs(digests, stats)
 
 if __name__ == "__main__":
     main()

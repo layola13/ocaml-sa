@@ -18,6 +18,11 @@ open Asttypes
 
 exception Unsupported of Location.t * string
 
+(* A single-typing worker found vendored units its Typedtree needs
+   and the bundle does not hold; the driver widens the bundle and
+   runs the pass again. *)
+exception Need_more_vendored of string list
+
 (* Phase timing, OCAML_SA_TIMING=1. Sys.time is CPU time, which is
    the honest number for a serial frontend on a shared machine:
    wall clock here mostly measures whoever else is compiling.
@@ -20065,7 +20070,8 @@ let unix_include_dirs () =
       Filename.concat (Filename.dirname std) "threads";
       Filename.concat std "../ocaml/threads" ]
 
-let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ~includes ~unit input =
+let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
+    ~includes ~unit input =
   time_it (phase ^ ":setup") (fun () ->
       Env.reset_cache ();
       Load_path.init
@@ -20084,6 +20090,12 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ~includes ~unit
         ignore ic; b
   in
   Location.init lexbuf input;
+  (* What stock's Compile_common sets around a unit, and the reason
+     its diagnostics carry the source line: Location.init alone
+     leaves both of these unset, and the printer then has no file to
+     quote. *)
+  Location.input_name := input;
+  Location.input_lexbuf := Some lexbuf;
   let ast = time_it (phase ^ ":parse") (fun () -> Parse.implementation lexbuf) in
   let env =
     time_it (phase ^ ":initial-env") (fun () ->
@@ -20096,14 +20108,48 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ~includes ~unit
      unit recorded the stock digest, and overwriting it makes the
      project inconsistent, which the functor project found. *)
   let prefix =
-    match includes with
-    | d :: _
-      when Sys.file_exists (Filename.remove_extension input ^ ".mli") ->
-        Filename.concat d (String.uncapitalize_ascii unit)
-    | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit
+    match cmi_prefix with
+    | Some prefix -> prefix
+    | None -> (
+        match includes with
+        | d :: _
+          when Sys.file_exists (Filename.remove_extension input ^ ".mli") ->
+            Filename.concat d (String.uncapitalize_ascii unit)
+        | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit)
   in
   let impl = time_it (phase ^ ":type") (fun () -> Typemod.type_implementation input prefix unit env ast) in
   impl.structure
+
+(* The interface half of single typing: parse and type-check a .mli
+   and save its .cmi, in the shape stock's Compile_common.interface
+   uses -- Typemod.type_interface, then Env.save_signature with the
+   alerts the signature itself declares, so a deprecated value in an
+   interface still warns at its use sites. Clflags.keep_locs is the
+   caller's to set; the single-typing worker clears it before it
+   checks anything, for the same reason project_cmi.py passed
+   -no-keep-locs: a .cmi that records source offsets moves under a
+   body edit of any length, and the cache cutoff downstream is
+   built on it not moving. *)
+let typecheck_interface ~includes ~unit ~cmi_path input =
+  Env.reset_cache ();
+  Load_path.init
+    (includes @ unix_include_dirs () @ [ Config.standard_library ]);
+  let ic = open_in_bin input in
+  let lexbuf = Lexing.from_channel ic in
+  Location.init lexbuf input;
+  Location.input_name := input;
+  Location.input_lexbuf := Some lexbuf;
+  let ast = time_it "interface:parse" (fun () -> Parse.interface lexbuf) in
+  Env.set_unit_name unit;
+  let env =
+    Typemod.initial_env ~loc:Location.none ~safe_string:true
+      ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
+  in
+  let sg =
+    time_it "interface:type" (fun () -> Typemod.type_interface env ast)
+  in
+  let alerts = Builtin_attributes.alerts_of_sig ast in
+  ignore (Env.save_signature ~alerts sg.sig_type unit cmi_path)
 
 (* Which vendored standard library units a program mentions. The
    scan is over paths in the Typedtrees, because that is where the
@@ -20347,6 +20393,17 @@ let () =
     let unit_cache = ref None in
     let deps_file = ref None in
     let digests_file = ref None in
+    (* Single typing. With --cmi-dir, no stock ocamlc phase ran
+       before this process: the driver schedules interfaces and
+       implementations on one graph, and the worker that type-checks
+       a unit for its Typedtree writes that unit's .cmi on the way
+       past, because Typemod.type_implementation always did -- the
+       old driver just pointed it at /tmp so it would not overwrite
+       the stock file a second type-check had already produced.
+       docs/SINGLE-TYPING.md has the design and the readings.
+       Without the flag the old path runs untouched, which is what
+       makes the two comparable in one tree. *)
+    let cmi_dir = ref None in
   let args = Array.to_list Sys.argv |> List.tl in
   let rec parse = function
     | [] -> ()
@@ -20360,6 +20417,7 @@ let () =
     | "--unit-cache" :: d :: rest -> unit_cache := Some d; parse rest
     | "--deps" :: d :: rest -> deps_file := Some d; parse rest
     | "--digests" :: d :: rest -> digests_file := Some d; parse rest
+    | "--cmi-dir" :: d :: rest -> cmi_dir := Some d; parse rest
     | "--exits" :: v :: rest ->
         (* Backend exits this build may call, comma-separated:
            signals, sigmask, itimer, ioctl, pty_fd. See the
@@ -20526,6 +20584,81 @@ let () =
         if !ok then
           Some (vendored_closure ~shadowed (List.rev !found), !cmi_of)
         else None
+    in
+    (* The dependency file, read once. Plain lines are what they
+       always were -- a unit and every module name ocamldep saw in
+       its body and its interface together. @mli lines carry each
+       interface on its own, path included, because single typing
+       schedules interfaces as nodes and a lone .mli with no .ml
+       behind it (a file of module types other units share) is not
+       an input the driver could otherwise find. *)
+    let deps_data =
+      lazy
+        (let mods = Hashtbl.create 512 and mlis = Hashtbl.create 64 in
+         (match !deps_file with
+          | Some f when Sys.file_exists f ->
+              let ic = open_in f in
+              (try
+                 while true do
+                   let line = input_line ic in
+                   match String.split_on_char '\t' line with
+                   | [ "@mli"; name; path; deps ] ->
+                       Hashtbl.replace mlis name
+                         (path,
+                          List.filter (fun x -> x <> "")
+                            (String.split_on_char ' ' deps))
+                   | _ -> (
+                       match String.index_opt line ':' with
+                       | Some i ->
+                           Hashtbl.replace mods (String.sub line 0 i)
+                             (List.filter (fun x -> x <> "")
+                                (String.split_on_char ' '
+                                   (String.sub line (i + 1)
+                                      (String.length line - i - 1))))
+                       | None -> ())
+                 done
+               with End_of_file -> ());
+              close_in ic
+          | _ -> ());
+         (mods, mlis))
+    in
+    (* Which vendored units to build before the user units, when no
+       .cmi files exist yet to ask. ocamldep's module names are the
+       hint this time: it sees List in [List.map], in [module L =
+       List] and in a type, and the union over every unit covers a
+       library reached only through a neighbour's alias. What it
+       cannot see is a name that never appears -- [Stdlib.List.map]
+       reports only Stdlib, and [(^^)] reports nothing at all, both
+       probed -- so this stays a hint in the same sense the .cmi
+       candidate was. The difference is where the correction
+       happens: a single-typing worker scans its own Typedtree
+       before it generates anything, and a unit that needs a
+       vendored unit the bundle does not hold asks the parent for a
+       wider bundle instead of generating against a missing table
+       and failing. The exact scan still has the last word. *)
+    let single_candidate () =
+      let mods, mlis = Lazy.force deps_data in
+      let found = ref [] in
+      let note name =
+        let name =
+          match name with
+          | "ListLabels" -> "List"
+          | "StringLabels" -> "String"
+          | "BytesLabels" -> "Bytes"
+          | "ArrayLabels" -> "Array"
+          | "UnixLabels" -> "Unix"
+          | n -> n
+        in
+        if List.mem_assoc name vendored_modules && not (List.mem name !found)
+        then found := name :: !found
+      in
+      List.iter
+        (fun name ->
+          List.iter note
+            (Option.value (Hashtbl.find_opt mods name) ~default:[]))
+        user_names;
+      Hashtbl.iter (fun _ (_, deps) -> List.iter note deps) mlis;
+      vendored_closure ~shadowed (List.rev !found)
     in
     let typecheck_vendored needed =
       match needed with
@@ -20716,7 +20849,13 @@ let () =
     let flags_key =
       String.concat "\n"
         [ file_digest Sys.executable_name; Config.version;
-          Config.standard_library; String.concat "," !exits_enabled;
+          Config.standard_library;
+          (* The stock interfaces on disk, by their hub: single
+             typing keys .cmi files on this string, and a stock
+             library swapped without a version change moves
+             stdlib.cmi if it moves anything a unit can read. *)
+          file_digest (Filename.concat Config.standard_library "stdlib.cmi");
+          String.concat "," !exits_enabled;
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
@@ -20834,6 +20973,7 @@ let () =
           fragments
       | None ->
           bundle_stats := "bundle miss";
+          let compute () =
           vendored_included := vendored;
           install_unit_modules [];
           (* Vendored first, runtime second, as the old driver had
@@ -20855,8 +20995,81 @@ let () =
                     (fun (m, st) -> (make_ctx (sanitize m), m, true, st))
                     stdlib_units)
           in
-          cache_write key fragments;
           fragments
+          in
+          if !cmi_dir = None then begin
+            let fragments = compute () in
+            cache_write key fragments;
+            fragments
+          end
+          else begin
+            (* Single typing asks the parent never to type-check
+               anything. A .cmi records real identifier stamps and
+               compiler-libs has no way to rewind the stamp counter
+               (Ident.reinit does not touch it, probed), so a unit
+               checked after the bundle would write different .cmi
+               bytes from the same unit checked on a bundle hit --
+               and a body-only edit, whose whole promise is that
+               the .cmi does not move, would rebuild every
+               downstream unit whenever the bundle's cache state
+               had changed since the last build. Forking the bundle
+               keeps the parent's counter where the process started,
+               and every unit worker then forks from the same place:
+               stamps become a function of the unit and the .cmi
+               files it reads, which is what a fresh ocamlc process
+               gave the old pipeline for free. *)
+            let result_file =
+              match cache_dir with
+              | Some _ -> None
+              | None -> Some (Filename.temp_file "ocaml_sa_bundle" ".marshal")
+            in
+            flush stderr;
+            match Unix.fork () with
+            | 0 ->
+                (try
+                   let fragments = compute () in
+                   (match result_file with
+                    | Some f ->
+                        let oc = open_out_bin f in
+                        Marshal.to_channel oc fragments [];
+                        close_out oc
+                    | None -> cache_write key fragments);
+                   exit 0
+                 with
+                 | Unsupported (loc, msg) ->
+                     let pos = loc.Location.loc_start in
+                     Printf.eprintf "%s:%d:%d: ocaml-sa: unsupported: %s\n"
+                       pos.Lexing.pos_fname pos.Lexing.pos_lnum
+                       (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1) msg;
+                     exit 1
+                 | exn ->
+                     Location.report_exception Format.err_formatter exn;
+                     exit 1)
+            | pid -> (
+                let _, status = Unix.waitpid [] pid in
+                match status with
+                | Unix.WEXITED 0 -> (
+                    match result_file with
+                    | Some f ->
+                        let ic = open_in_bin f in
+                        let fragments : unit_fragment list =
+                          Marshal.from_channel ic
+                        in
+                        close_in ic;
+                        (try Sys.remove f with _ -> ());
+                        fragments
+                    | None -> (
+                        match
+                          (cache_read key : unit_fragment list option)
+                        with
+                        | Some fragments -> fragments
+                        | None ->
+                            Printf.eprintf
+                              "ocaml-sa: the bundle worker finished but \
+                               its cache entry would not read back\n";
+                            exit 1))
+                | _ -> exit 1)
+          end
     in
     (* Does a cached fragment still describe this program? Its own
        source is in the cache key; this checks the rest of what its
@@ -20905,6 +21118,41 @@ let () =
          fork as plain data. Cache hits are checked in the parent
          as units become ready, because only then are the tables a
          hit has to match actually known. *)
+      (* The .cmi index lives across vendored attempts and across
+         builds: entry name to the key it was checked under and the
+         digest of the file that check wrote. A wider-bundle retry
+         keeps every .cmi the narrow pass already produced, which
+         is most of why the retry is cheap. *)
+      let cmi_index = Hashtbl.create 512 in
+      let cmi_compiled = ref 0 and cmi_cached = ref 0 in
+      let cmi_index_path =
+        Option.map (fun d -> Filename.concat d ".cmi-cache.marshal") !cmi_dir
+      in
+      (match cmi_index_path with
+       | Some f when Sys.file_exists f && not (env_on "OCAML_SA_NO_CACHE") ->
+           (try
+              let ic = open_in_bin f in
+              let entries : (string * (string * string)) list =
+                Marshal.from_channel ic
+              in
+              close_in ic;
+              List.iter
+                (fun (k, v) -> Hashtbl.replace cmi_index k v)
+                entries
+            with _ -> ())
+       | _ -> ());
+      let save_cmi_index () =
+        match cmi_index_path with
+        | None -> ()
+        | Some f ->
+            let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+            let oc = open_out_bin tmp in
+            Marshal.to_channel oc
+              (Hashtbl.fold (fun k v acc -> (k, v) :: acc) cmi_index [])
+              [];
+            close_out oc;
+            Sys.rename tmp f
+      in
       let run_user vendored bundle =
         vendored_included := vendored;
         let bundle_tables =
@@ -21215,6 +21463,869 @@ let () =
         end;
         List.map (fun name -> Hashtbl.find done_tbl name) user_names
       in
+      (* ---------- single typing: one graph, one check a unit ---------- *)
+
+      (* Interfaces and implementations on one graph, and the worker
+         that checks a unit for its Typedtree writes the unit's .cmi
+         in the same breath. This replaces two phases that each
+         type-checked every unit -- stock ocamlc for the .cmi,
+         because a .cmi holds no Typedtree, then this driver for the
+         Typedtree, throwing its own .cmi into /tmp. What the .cmi
+         phase knew has to live here now, and most of it is the
+         cache: a unit's .cmi key is its source plus the digests of
+         the .cmi files it reads, locations never go into a .cmi, and
+         a body-only edit therefore recompiles to the same .cmi
+         bytes and stops at the edited unit, exactly as it did when
+         scripts/project_cmi.py owned that argument.
+
+         Two things make the bytes reproducible. The parent never
+         type-checks (the bundle forks too), so every worker starts
+         from the stamp counter the process started with; and every
+         worker forks, a serial build included, because a unit
+         checked in the parent after its neighbours would carry
+         their stamps into its .cmi. The bytes are not stock
+         ocamlc's -- the two processes mint different stamps before
+         they reach the unit, and nothing normalises that away -- but
+         they are stable for a given frontend binary, stock ocamlc
+         reads them happily, and the frontend binary's digest is in
+         every key, so a new binary rechecks rather than mixing. *)
+      let run_user_single vendored bundle =
+        let dir = match !cmi_dir with Some d -> d | None -> assert false in
+        vendored_included := vendored;
+        let mods_tbl, mlis_tbl = Lazy.force deps_data in
+        let bundle_tables =
+          List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
+        in
+        let taken = List.map (fun fr -> fr.uf_key) bundle in
+        let user_name_set = Hashtbl.create 512 in
+        List.iter (fun n -> Hashtbl.replace user_name_set n ()) user_names;
+        let input_of = Hashtbl.create 512 in
+        List.iter2
+          (fun input name -> Hashtbl.replace input_of name input)
+          inputs user_names;
+        let base_of name =
+          match Hashtbl.find_opt input_of name with
+          | Some input -> Filename.remove_extension (Filename.basename input)
+          | None ->
+              let path, _ = Hashtbl.find mlis_tbl name in
+              Filename.remove_extension (Filename.basename path)
+        in
+        let cmi_path name = Filename.concat dir (base_of name ^ ".cmi") in
+        let fresh_digest f =
+          try Digest.to_hex (Digest.file f) with _ -> "missing"
+        in
+        (* Nodes are strings, I:Name for an interface and M:Name for
+           an implementation, because the scheduler only ever asks
+           who waits for whom. An interface waits for the .cmi files
+           it reads, whoever produces them. An implementation waits
+           for its own interface, for the implementations whose
+           tables its generation may consult (ocamldep's names for
+           body and interface together, as before), and for any lone
+           interface it names. *)
+        let producer_names names =
+          List.filter
+            (fun m -> Hashtbl.mem user_name_set m || Hashtbl.mem mlis_tbl m)
+            names
+        in
+        let iface_names =
+          Hashtbl.fold (fun n _ acc -> n :: acc) mlis_tbl []
+        in
+        let nodes =
+          List.map (fun n -> "I:" ^ n) iface_names
+          @ List.map (fun n -> "M:" ^ n) user_names
+        in
+        let impl_deps name =
+          List.filter
+            (fun d -> d <> name && Hashtbl.mem user_name_set d)
+            (Option.value (Hashtbl.find_opt mods_tbl name) ~default:[])
+        in
+        let node_deps node =
+          let name = String.sub node 2 (String.length node - 2) in
+          if node.[0] = 'I' then
+            let _, deps = Hashtbl.find mlis_tbl name in
+            List.filter_map
+              (fun m ->
+                if m = name then None
+                else if Hashtbl.mem mlis_tbl m then Some ("I:" ^ m)
+                else if Hashtbl.mem user_name_set m then Some ("M:" ^ m)
+                else None)
+              deps
+          else
+            (if Hashtbl.mem mlis_tbl name then [ "I:" ^ name ] else [])
+            @ List.map (fun d -> "M:" ^ d) (impl_deps name)
+            @ List.filter_map
+                (fun m ->
+                  if m <> name && not (Hashtbl.mem user_name_set m)
+                     && Hashtbl.mem mlis_tbl m
+                  then Some ("I:" ^ m)
+                  else None)
+                (Option.value (Hashtbl.find_opt mods_tbl name) ~default:[])
+        in
+        let sizes = Hashtbl.create 512 in
+        List.iter
+          (fun node ->
+            let name = String.sub node 2 (String.length node - 2) in
+            let path =
+              if node.[0] = 'I' then fst (Hashtbl.find mlis_tbl name)
+              else Hashtbl.find input_of name
+            in
+            Hashtbl.replace sizes node
+              (try (Unix.stat path).Unix.st_size with _ -> 0))
+          nodes;
+        let size_of node = Hashtbl.find sizes node in
+        let done_tbl = Hashtbl.create 512 in
+        let cmi_digests = Hashtbl.create 512 in
+        let tables_tbl = Hashtbl.create 512 in
+        List.iter
+          (fun (n, t) -> Hashtbl.replace tables_tbl n t)
+          bundle_tables;
+        (* Only the direct dependencies' tables travel with a task.
+           The bundle's tables are the same for every unit in the
+           pass, and a forkserver forked before the scheduling starts
+           already holds them by inheritance; sending them again a
+           task would be 89KB of Marshal a unit on the big target
+           against 9KB average for the dependencies themselves
+           (2.4MB for all 262 tasks, measured on the ococ cache,
+           about 0.03s of Marshal both ways). *)
+        let dep_tables_for deps =
+          List.filter_map
+            (fun d ->
+              Option.map
+                (fun (fr, _) -> (d, fr.uf_table))
+                (Hashtbl.find_opt done_tbl d))
+            deps
+        in
+        let dep_cmi_part names =
+          String.concat "\n"
+            (List.map
+               (fun n -> n ^ " " ^ Hashtbl.find cmi_digests n)
+               (List.sort compare names))
+        in
+        (* A .cmi cache hit is an index entry whose key matches and
+           whose file still hashes to the recorded digest, which is
+           what catches a worker killed mid-write and a build
+           directory someone pruned by hand. *)
+        let cmi_hit entry key name =
+          match Hashtbl.find_opt cmi_index entry with
+          | Some (k, d)
+            when k = key && Sys.file_exists (cmi_path name)
+                 && fresh_digest (cmi_path name) = d ->
+              incr cmi_cached;
+              Some d
+          | _ -> None
+        in
+        let record_cmi entry key name =
+          let d = fresh_digest (cmi_path name) in
+          Hashtbl.replace cmi_index entry (key, d);
+          Hashtbl.replace cmi_digests name d
+        in
+        (* What a ready node needs, decided when it becomes ready,
+           because only then are the .cmi digests its keys are built
+           from actually known. [Inline] is a cache answer, [Work]
+           is a worker: an interface to check, a unit whose .cmi
+           went missing under a good fragment (check it, generate
+           nothing), or the ordinary unit, checked and generated by
+           the one process that minted its stamps. *)
+        let plan node =
+          let name = String.sub node 2 (String.length node - 2) in
+          if node.[0] = 'I' then
+            let path, deps = Hashtbl.find mlis_tbl name in
+            let key =
+              digest_of_string
+                (String.concat "\n"
+                   [ flags_key; "mli"; path; file_digest path;
+                     dep_cmi_part
+                       (List.filter (fun m -> m <> name)
+                          (producer_names deps)) ])
+            in
+            match cmi_hit (name ^ ".mli") key name with
+            | Some d -> `Inline (fun () -> Hashtbl.replace cmi_digests name d)
+            | None -> `Work (`Iface (name, path, key))
+          else
+            let input = Hashtbl.find input_of name in
+            let deps = impl_deps name in
+            let producers =
+              List.filter (fun m -> m <> name)
+                (producer_names
+                   (Option.value (Hashtbl.find_opt mods_tbl name)
+                      ~default:[]))
+            in
+            let has_mli = Hashtbl.mem mlis_tbl name in
+            let cmi_key =
+              digest_of_string
+                (String.concat "\n"
+                   [ flags_key; "ml"; input; file_digest input;
+                     (if has_mli then Hashtbl.find cmi_digests name
+                      else "-");
+                     dep_cmi_part producers ])
+            in
+            (* The fragment key drops the unit's own .cmi digest the
+               old driver carried: with reproducible stamps that
+               digest is a function of the source, the dependency
+               .cmi files and the binary, and all three are already
+               here. An interface's .cmi stays, because the .mli
+               source alone does not say what its dependencies made
+               of it. *)
+            let key1 =
+              digest_of_string
+                (String.concat "\n"
+                   [ flags_key; input; file_digest input;
+                     (match Hashtbl.find_opt mlis_tbl name with
+                      | Some (path, _) ->
+                          file_digest path ^ " "
+                          ^ Hashtbl.find cmi_digests name
+                      | None -> "-");
+                     dep_cmi_part producers ])
+            in
+            let cache_name = fresh_key taken name ^ "-" ^ key1 ^ ".unit" in
+            let fragment =
+              match
+                (cache_read cache_name
+                 : (unit_fragment * string list) option)
+              with
+              | Some (fr, refs) when fragment_valid ~tables:tables_tbl fr ->
+                  Some (fr, refs)
+              | _ -> None
+            in
+            let cmi_ok =
+              if has_mli then Some (Hashtbl.find cmi_digests name)
+              else cmi_hit (name ^ ".ml") cmi_key name
+            in
+            match (fragment, cmi_ok) with
+            | Some result, Some d ->
+                `Inline
+                  (fun () ->
+                    incr stats_hits;
+                    Hashtbl.replace cmi_digests name d;
+                    Hashtbl.replace done_tbl name result;
+                    Hashtbl.replace tables_tbl name (fst result).uf_table)
+            | Some result, None ->
+                incr stats_hits;
+                `Work (`Type_only (name, input, deps, cmi_key, result))
+            | None, _ ->
+                incr stats_compiled;
+                `Work (`Full (name, input, deps, cmi_key, cache_name))
+        in
+        let run_worker job result_file need_file =
+          (* Stock's own settings for the check the user sees:
+             locations stay out of the .cmi, and a diagnostic carries
+             the source line ocamlc would have shown. Warnings print
+             once now; the two-phase pipeline printed each one twice
+             on a cold build, once a phase. *)
+          Clflags.keep_locs := false;
+          Clflags.error_style := Some Misc.Error_style.Contextual;
+          match job with
+          | `Iface (name, path) ->
+              typecheck_interface ~includes:user_includes ~unit:name
+                ~cmi_path:(cmi_path name) path;
+              exit 0
+          | `Type_only (name, input) ->
+              ignore
+                (typecheck ~phase:"user"
+                   ~cmi_prefix:(Filename.concat dir (base_of name))
+                   ~includes:user_includes ~unit:name input);
+              exit 0
+          | `Full (name, input, dep_tables, cache_name) ->
+              install_unit_modules (bundle_tables @ dep_tables);
+              let structure =
+                typecheck ~phase:"user"
+                  ~cmi_prefix:(Filename.concat dir (base_of name))
+                  ~includes:user_includes ~unit:name input
+              in
+              let referenced = referenced_vendored [ structure ] in
+              let missing =
+                List.filter
+                  (fun m -> not (List.mem m vendored))
+                  (vendored_closure ~shadowed referenced)
+              in
+              if missing <> [] then begin
+                (* ocamldep could not see a name that never appears
+                   -- [Stdlib.List], [(^^)] -- so the bundle is too
+                   narrow for this unit. The .cmi is already written
+                   and good; generation waits for a wider bundle
+                   rather than consulting a table that is not there. *)
+                let oc = open_out need_file in
+                List.iter (fun m -> output_string oc (m ^ "\n")) missing;
+                close_out oc;
+                exit 3
+              end;
+              let ctx = make_ctx (fresh_key taken name) in
+              let fr =
+                match gen_group [ (ctx, name, false, structure) ] with
+                | [ fr ] -> fr
+                | _ -> assert false
+              in
+              let result = (fr, referenced) in
+              (match result_file with
+               | Some f ->
+                   let oc = open_out_bin f in
+                   Marshal.to_channel oc result [];
+                   close_out oc
+               | None -> cache_write cache_name result);
+              exit 0
+        in
+        let dependents = Hashtbl.create 512 in
+        let remaining = Hashtbl.create 512 in
+        List.iter
+          (fun node ->
+            let deps = node_deps node in
+            Hashtbl.replace remaining node (List.length deps);
+            List.iter
+              (fun d ->
+                Hashtbl.replace dependents d
+                  (node
+                   :: Option.value (Hashtbl.find_opt dependents d)
+                        ~default:[]))
+              deps)
+          nodes;
+        let ready =
+          ref (List.filter (fun n -> Hashtbl.find remaining n = 0) nodes)
+        in
+        let queued = ref [] in
+        let running = ref [] in
+        let ndone = ref 0 in
+        let failed = ref false in
+        let missing_acc = ref [] in
+        let finish node =
+          incr ndone;
+          List.iter
+            (fun g ->
+              let r = Hashtbl.find remaining g - 1 in
+              Hashtbl.replace remaining g r;
+              if r = 0 then ready := g :: !ready)
+            (Option.value (Hashtbl.find_opt dependents node) ~default:[])
+        in
+        let slots = max 1 jobs in
+        (* ---- forkservers, or why the workers stop paying for the
+           parent's heap ----
+
+           A worker forked straight from the parent inherits every
+           fragment the parent has finished, and its major GC sweeps
+           them for the whole check. The first CPU account put
+           that tax at 9+-3s on ococ, about as much as code generation itself,
+           and the biggest units sit at the back of the dependency
+           graph, so they fork when the heap is fattest. How much
+           that actually cost is in docs/WORKER-POOL.md, and it
+           isn't what the first estimate said: the parent's fork
+           sys time is real, but a worker's GC mostly sweeps its
+           own Typedtree either way, because fragment text is a
+           few large no-scan strings rather than the million small
+           blocks the estimate pictured.
+
+           The obvious cure -- a few long-lived workers checking unit
+           after unit -- is the one shape stamps forbid. A .cmi
+           records real identifier stamps and compiler-libs cannot
+           rewind the counter (the probe is in docs/SINGLE-TYPING.md),
+           so the second unit a resident worker checked would carry
+           the first unit's stamps, and a body-only edit would
+           rebuild every downstream unit whenever the pairing of
+           units to workers had moved. What a resident process may
+           do is fork: the servers below start before the first
+           fragment is read or made, they never type-check anything
+           themselves, and each task runs in a one-shot child forked
+           from a small, stamp-clean heap. Stamps stay a function of
+           the unit and the .cmi files it reads, exactly as they
+           were when the parent did the forking, and the .cmi and
+           .sa bytes do not move.
+
+           A server forked here still holds the bundle: 12.2MiB of
+           fragment text and its tables, in a heap of 38MiB all in
+           on ococ, against the several hundred the parent reaches.
+           Forking before the bundle would shave that text and cost
+           a per-attempt config channel for the vendored set, the
+           keys and the bundle tables, because a widening retry
+           changes all three. The tables a task actually needs
+           beyond the bundle are its direct dependencies', 2.4MB of
+           Marshal for all 262 ococ tasks, so they ride the pipe
+           with the task and the pipe never gets near eating the
+           saving. The one big thing a server can simply drop is
+           the cache reader's reused buffer, 13MB of bytes the
+           bundle read left behind; a server clears it on arrival,
+           and compacts only when the heap it inherited is genuinely
+           fat, which on a first pass it isn't -- a widening retry,
+           where the parent is holding the previous pass's discarded
+           fragments as garbage, is the case that earns it.
+
+           OCAML_SA_NO_WORKER_POOL=1 goes back to forking each worker
+           from the parent, through the same task shape and the same
+           worker code, so an A/B or a bisection compares the fork
+           source and nothing else. *)
+        let pool_on = not (env_on "OCAML_SA_NO_WORKER_POOL") in
+        let pool_tasks = ref 0 in
+        let pool_bytes = ref 0 in
+        let pool_heap0 = ref 0 in
+        let pool_heap_max = ref 0 in
+        let worker_cpu = ref 0. in
+        let worker_majors = ref 0 in
+        let worker_heap_max = ref 0 in
+        (* Length-prefixed Marshal over the raw descriptor, never a
+           channel: the parent selects on these descriptors, and a
+           channel buffer holding a completion the descriptor no
+           longer shows would hang the scheduler on a worker that
+           had already finished. *)
+        let write_all fd b =
+          let n = Bytes.length b in
+          let rec go off =
+            if off < n then go (off + Unix.write fd b off (n - off))
+          in
+          go 0
+        in
+        let send_msg fd v =
+          let payload = Marshal.to_bytes v [] in
+          let header = Bytes.create 4 in
+          Bytes.set_int32_be header 0 (Int32.of_int (Bytes.length payload));
+          write_all fd header;
+          write_all fd payload;
+          Bytes.length payload + 4
+        in
+        let recv_msg fd =
+          let header = Bytes.create 4 in
+          let rec fill b off n =
+            if off = n then `Ok
+            else
+              let r = Unix.read fd b off (n - off) in
+              if r = 0 then if off = 0 then `Eof else `Torn
+              else fill b (off + r) n
+          in
+          match fill header 0 4 with
+          | `Eof -> None
+          | `Torn -> failwith "ocaml-sa: a forkserver message arrived torn"
+          | `Ok ->
+              let n = Int32.to_int (Bytes.get_int32_be header 0) in
+              let payload = Bytes.create n in
+              (match fill payload 0 n with
+               | `Ok -> Some (Marshal.from_bytes payload 0)
+               | `Eof | `Torn ->
+                   failwith "ocaml-sa: a forkserver message arrived torn")
+        in
+        let encode_status = function
+          | Unix.WEXITED n -> (0, n)
+          | Unix.WSIGNALED s -> (1, s)
+          | Unix.WSTOPPED s -> (2, s)
+        in
+        let decode_status = function
+          | 0, n -> Unix.WEXITED n
+          | 1, s -> Unix.WSIGNALED s
+          | _, s -> Unix.WSTOPPED s
+        in
+        (* The task as it travels. The scheduler's job also carries
+           cache keys and, for a missing .cmi under a good fragment,
+           the whole fragment; none of that is the worker's business,
+           and sending the fragment would hand the server exactly
+           the text this design keeps out of it. *)
+        let wire_of_job = function
+          | `Iface (name, path, _) -> `Iface (name, path)
+          | `Type_only (name, input, _, _, _) -> `Type_only (name, input)
+          | `Full (name, input, deps, _, cache_name) ->
+              `Full (name, input, dep_tables_for deps, cache_name)
+        in
+        let worker_entry node wire result_file need_file =
+          (* A worker lives for one unit and then exits, so most of
+             what its major GC collects is a Typedtree the exit was
+             about to throw away anyway. Letting the heap run looser
+             (space_overhead 1000 against the parent's 200) cut the
+             24 largest ococ units from 152 major collections to 105
+             and about 0.6s off their 11s of worker CPU in each of
+             three interleaved rounds, with the largest worker heap
+             at 223MiB -- still well under the 358MiB a worker forked
+             from the full parent started near. This, not the fork
+             source, turned out to be most of the GC money on the
+             table; docs/WORKER-POOL.md has the readings. An explicit
+             OCAMLRUNPARAM stays the user's word, as in the parent,
+             and OCAML_SA_WORKER_SPACE_OVERHEAD overrides the number
+             for a machine where memory is the tighter budget. *)
+          (match Sys.getenv_opt "OCAML_SA_WORKER_SPACE_OVERHEAD" with
+           | Some v -> (
+               match int_of_string_opt v with
+               | Some n -> Gc.set { (Gc.get ()) with Gc.space_overhead = n }
+               | None -> ())
+           | None ->
+               if Sys.getenv_opt "OCAMLRUNPARAM" = None then
+                 Gc.set { (Gc.get ()) with Gc.space_overhead = 1000 });
+          (* Under timing, the worker leaves its own CPU beside the
+             need file on the way out. The parent's Sys.time never
+             saw a worker's CPU, which is how the fork tax stayed out
+             of every profile until someone compared rusage; exit 3
+             and the diagnostics keep their shape because at_exit
+             runs on all of those paths alike. *)
+          if timing_on then
+            at_exit (fun () ->
+                try
+                  let oc = open_out (need_file ^ ".cpu") in
+                  let st = Gc.quick_stat () in
+                  Printf.fprintf oc "%.4f %d %d\n" (Sys.time ())
+                    st.Gc.major_collections st.Gc.top_heap_words;
+                  close_out oc
+                with _ -> ());
+          (* Diagnostics keep the shape the serial driver prints,
+             because a type error in a worker is still the user's
+             type error, and exit 3 still means the bundle was too
+             narrow. *)
+          try run_worker wire result_file need_file
+          with
+          | Unsupported (loc, msg) ->
+              let pos = loc.Location.loc_start in
+              Printf.eprintf "%s:%d:%d: ocaml-sa: unsupported: %s\n"
+                (if pos.Lexing.pos_fname = "" then
+                   let name =
+                     String.sub node 2 (String.length node - 2)
+                   in
+                   Option.value (Hashtbl.find_opt input_of name)
+                     ~default:node
+                 else pos.Lexing.pos_fname)
+                pos.Lexing.pos_lnum
+                (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
+                msg;
+              exit 1
+          | exn ->
+              Location.report_exception Format.err_formatter exn;
+              exit 1
+        in
+        (* One server a slot, one task a server at a time. A single
+           server forking every worker would save three forks at
+           startup and buy a SIGCHLD protocol; a server a slot lets
+           each one simply wait for its own child, and the parent's
+           select says which slot finished. The server answers a
+           task with the worker's pid before it waits, because the
+           failure path has to be able to kill workers in flight,
+           and they are the server's children now, not the parent's. *)
+        let servers =
+          if not pool_on then []
+          else
+            let n = min slots (max 1 (List.length nodes)) in
+            let rec spawn acc i =
+              if i = n then List.rev acc
+              else
+                let req_r, req_w = Unix.pipe () in
+                let resp_r, resp_w = Unix.pipe () in
+                flush stderr;
+                match Unix.fork () with
+                | 0 ->
+                    (* The server. It closes every pipe end that
+                       isn't its own pair -- its elder siblings'
+                       included, or a parent closing a request pipe
+                       would never read as end of file -- drops the
+                       cache buffer, and then does nothing but fork
+                       workers and report how they ended. It never
+                       type-checks, never generates, and never reads
+                       a fragment, which is the whole reason its
+                       stamps and its heap stay clean. *)
+                    Unix.close req_w;
+                    Unix.close resp_r;
+                    List.iter
+                      (fun (_, w, r) -> Unix.close w; Unix.close r)
+                      acc;
+                    cache_read_buf := Bytes.create 0;
+                    if (Gc.quick_stat ()).Gc.heap_words > 8_388_608 then
+                      Gc.compact ();
+                    ignore (send_msg resp_w (Gc.quick_stat ()).Gc.heap_words);
+                    let rec loop () =
+                      match recv_msg req_r with
+                      | None -> exit 0
+                      | Some (node, wire, result_file, need_file) ->
+                          flush stderr;
+                          (match Unix.fork () with
+                           | 0 ->
+                               Unix.close req_r;
+                               Unix.close resp_w;
+                               worker_entry node wire result_file need_file
+                           | pid ->
+                               ignore (send_msg resp_w pid);
+                               let _, status = Unix.waitpid [] pid in
+                               ignore
+                                 (send_msg resp_w
+                                    ( encode_status status,
+                                      (Gc.quick_stat ()).Gc.heap_words ));
+                               loop ())
+                    in
+                    loop ()
+                | pid ->
+                    Unix.close req_r;
+                    Unix.close resp_w;
+                    spawn ((pid, req_w, resp_r) :: acc) (i + 1)
+            in
+            let ss = spawn [] 0 in
+            (* The heap each server started with, read after they're
+               all forked so the startups overlap. *)
+            List.iter
+              (fun (_, _, resp_r) ->
+                match (recv_msg resp_r : int option) with
+                | Some w ->
+                    pool_heap0 := max !pool_heap0 w;
+                    pool_heap_max := max !pool_heap_max w
+                | None ->
+                    Printf.eprintf
+                      "ocaml-sa: a forkserver died before it was ready\n";
+                    exit 1)
+              ss;
+            ss
+        in
+        let idle = ref servers in
+        let shutdown_pool () =
+          List.iter
+            (fun (pid, req_w, resp_r) ->
+              (try Unix.close req_w with _ -> ());
+              (try ignore (Unix.waitpid [] pid) with _ -> ());
+              try Unix.close resp_r with _ -> ())
+            servers;
+          if timing_on then
+            if pool_on then
+              Printf.eprintf
+                "ocaml-sa: timing: worker pool: %d forkservers, %d tasks, %d bytes of tasks, server heap %.1fMiB at start and %.1fMiB at its largest, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
+                (List.length servers) !pool_tasks !pool_bytes
+                (float !pool_heap0 *. 8. /. 1048576.)
+                (float !pool_heap_max *. 8. /. 1048576.)
+                !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.)
+            else
+              Printf.eprintf
+                "ocaml-sa: timing: worker pool off, %d workers forked from the parent, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
+                !pool_tasks !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.)
+        in
+        let start_worker node job =
+          let result_file =
+            match (job, cache_dir) with
+            | `Full _, None ->
+                Some (Filename.temp_file "ocaml_sa_unit" ".marshal")
+            | _ -> None
+          in
+          let need_file = Filename.temp_file "ocaml_sa_need" ".txt" in
+          let wire = wire_of_job job in
+          incr pool_tasks;
+          flush stderr;
+          if pool_on then
+            match !idle with
+            | server :: rest ->
+                idle := rest;
+                let _, req_w, resp_r = server in
+                pool_bytes :=
+                  !pool_bytes
+                  + time_it "user:pool-send" (fun () ->
+                        send_msg req_w (node, wire, result_file, need_file));
+                (match (recv_msg resp_r : int option) with
+                 | Some pid ->
+                     running :=
+                       (pid, Some server, node, job, result_file, need_file)
+                       :: !running
+                 | None ->
+                     Printf.eprintf
+                       "ocaml-sa: a forkserver died taking the task for %s\n"
+                       node;
+                     exit 1)
+            | [] ->
+                (* Running below the slot count with no server idle
+                   means a server died without the scheduler noticing,
+                   and quietly forking from the fat parent would hide
+                   exactly the bug worth seeing. *)
+                Printf.eprintf
+                  "ocaml-sa: no forkserver idle for %s, though a slot was free\n"
+                  node;
+                exit 1
+          else
+            match Unix.fork () with
+            | 0 -> worker_entry node wire result_file need_file
+            | pid ->
+                running :=
+                  (pid, None, node, job, result_file, need_file)
+                  :: !running
+        in
+        (* The next worker to finish, whoever forked it. Direct
+           workers are the parent's children and wait says so; pooled
+           ones belong to their server, so the parent selects on the
+           servers' answer pipes and reads the status the server
+           reaped. A server that dies mid-task is a failure with the
+           unit named, and its worker gets killed rather than left
+           writing a cache entry nobody is waiting for. *)
+        let wait_one () =
+          if not pool_on then begin
+            let pid, status = Unix.wait () in
+            let entry =
+              List.find (fun (p, _, _, _, _, _) -> p = pid) !running
+            in
+            (entry, status)
+          end
+          else begin
+            let fds =
+              List.filter_map
+                (fun (_, s, _, _, _, _) ->
+                  Option.map (fun (_, _, r) -> r) s)
+                !running
+            in
+            let ready_fds, _, _ = Unix.select fds [] [] (-1.) in
+            let fd = List.hd ready_fds in
+            let entry =
+              List.find
+                (fun (_, s, _, _, _, _) ->
+                  match s with Some (_, _, r) -> r = fd | None -> false)
+                !running
+            in
+            let pid, server, node, _, _, _ = entry in
+            match (recv_msg fd : ((int * int) * int) option) with
+            | Some (enc, heap) ->
+                pool_heap_max := max !pool_heap_max heap;
+                Option.iter (fun s -> idle := s :: !idle) server;
+                (entry, decode_status enc)
+            | None ->
+                Printf.eprintf
+                  "ocaml-sa: the forkserver running %s died mid-task; killing its worker\n"
+                  node;
+                (try Unix.kill pid Sys.sigkill with _ -> ());
+                (entry, Unix.WEXITED 1)
+          end
+        in
+        while
+          (!ndone < List.length nodes || !running <> [])
+          && not !failed
+          && not (!missing_acc <> [] && !running = [])
+        do
+          (* Largest source first among those ready, the proxy the
+             .cmi phase used; cache answers stay inline however many
+             workers are busy. Once a worker has asked for a wider
+             bundle nothing new starts, but the workers in flight
+             finish and cache what they made, so the wider pass
+             recompiles only what actually disagrees. *)
+          if !missing_acc = [] then begin
+            ready :=
+              List.sort (fun a b -> compare (size_of b) (size_of a)) !ready;
+            let rec drain () =
+              match !ready with
+              | [] -> ()
+              | node :: rest ->
+                  ready := rest;
+                  (match plan node with
+                   | `Inline apply -> apply (); finish node
+                   | `Work job ->
+                       if List.length !running < slots then
+                         start_worker node job
+                       else queued := !queued @ [ (node, job) ]);
+                  drain ()
+            in
+            drain ();
+            while !queued <> [] && List.length !running < slots do
+              match !queued with
+              | (node, job) :: rest -> queued := rest; start_worker node job
+              | [] -> ()
+            done
+          end;
+          if !running <> [] then begin
+            let ((pid, _, _, _, _, _) as entry), status = wait_one () in
+            running :=
+              List.filter (fun (p, _, _, _, _, _) -> p <> pid) !running;
+            List.iter
+              (fun (_, _, node, job, result_file, need_file) ->
+                let name = String.sub node 2 (String.length node - 2) in
+                (match (status, job) with
+                 | Unix.WEXITED 0, `Iface (_, _, key) ->
+                     incr cmi_compiled;
+                     record_cmi (name ^ ".mli") key name;
+                     finish node
+                 | Unix.WEXITED 0, `Type_only (_, _, _, key, result) ->
+                     incr cmi_compiled;
+                     record_cmi (name ^ ".ml") key name;
+                     Hashtbl.replace done_tbl name result;
+                     Hashtbl.replace tables_tbl name (fst result).uf_table;
+                     finish node
+                 | Unix.WEXITED 0, `Full (_, _, _, key, cache_name) -> (
+                     if not (Hashtbl.mem mlis_tbl name) then begin
+                       incr cmi_compiled;
+                       record_cmi (name ^ ".ml") key name
+                     end;
+                     let result =
+                       match result_file with
+                       | Some f ->
+                           let ic = open_in_bin f in
+                           let r : unit_fragment * string list =
+                             Marshal.from_channel ic
+                           in
+                           close_in ic;
+                           Some r
+                       | None ->
+                           (cache_read cache_name
+                            : (unit_fragment * string list) option)
+                     in
+                     match result with
+                     | Some result ->
+                         Hashtbl.replace done_tbl name result;
+                         Hashtbl.replace tables_tbl name
+                           (fst result).uf_table;
+                         finish node
+                     | None ->
+                         Printf.eprintf
+                           "ocaml-sa: the worker for %s finished but its \
+                            cache entry would not read back\n"
+                           name;
+                         failed := true)
+                 | Unix.WEXITED 3, `Full (_, _, _, key, _) ->
+                     (* The .cmi is written and worth keeping; only
+                        generation is owed a wider bundle. *)
+                     if not (Hashtbl.mem mlis_tbl name) then
+                       record_cmi (name ^ ".ml") key name;
+                     let ic = open_in need_file in
+                     (try
+                        while true do
+                          let m = input_line ic in
+                          if m <> "" && not (List.mem m !missing_acc) then
+                            missing_acc := m :: !missing_acc
+                        done
+                      with End_of_file -> ());
+                     close_in ic
+                 | _ -> failed := true);
+                (if timing_on then begin
+                   let f = need_file ^ ".cpu" in
+                   (try
+                      let ic = open_in f in
+                      let line = input_line ic in
+                      close_in ic;
+                      match String.split_on_char ' ' line with
+                      | [ c; m; h ] ->
+                          worker_cpu := !worker_cpu +. float_of_string c;
+                          worker_majors := !worker_majors + int_of_string m;
+                          worker_heap_max :=
+                            max !worker_heap_max (int_of_string h)
+                      | _ -> ()
+                    with _ -> ());
+                   try Sys.remove f with _ -> ()
+                 end);
+                Option.iter (fun f -> try Sys.remove f with _ -> ()) result_file;
+                (try Sys.remove need_file with _ -> ()))
+              [ entry ]
+          end
+          else if !missing_acc = [] && !ndone < List.length nodes then begin
+            Printf.eprintf
+              "ocaml-sa: units %s never became ready (their interfaces \
+               and bodies name each other in a cycle ocamldep did not \
+               refuse, or a dependency is not an input)\n"
+              (String.concat ", "
+                 (List.filter
+                    (fun n -> Hashtbl.find remaining n > 0)
+                    nodes));
+            failed := true
+          end
+        done;
+        save_cmi_index ();
+        if !failed then begin
+          (* Workers in flight die first, whoever forked them; a
+             pooled worker's server then reports the kill, and that
+             answer gets read so the server is idle and can be shut
+             down by closing its request pipe rather than by signal. *)
+          List.iter
+            (fun (pid, _, _, _, _, _) ->
+              try Unix.kill pid Sys.sigkill with _ -> ())
+            !running;
+          List.iter
+            (fun (_, server, _, _, _, _) ->
+              Option.iter
+                (fun (_, _, resp_r) ->
+                  try ignore (recv_msg resp_r : ((int * int) * int) option)
+                  with _ -> ())
+                server)
+            !running;
+          shutdown_pool ();
+          exit 1
+        end;
+        shutdown_pool ();
+        if !missing_acc <> [] then raise (Need_more_vendored !missing_acc);
+        List.map (fun name -> Hashtbl.find done_tbl name) user_names
+      in
       (* The candidate set is a hint, never the authority. User units
          generate against it, each one scans its own Typedtree, and
          the exact set comes back with the fragments. If the scan
@@ -21231,7 +22342,24 @@ let () =
           Printf.eprintf "ocaml-sa: timing: vendored attempt %d: %s\n" n
             (String.concat "," vendored);
         let bundle = time_it "bundle" (fun () -> gen_bundle vendored) in
-        let user = time_it "user-units" (fun () -> run_user vendored bundle) in
+        match
+          try
+            `Ok
+              (time_it "user-units" (fun () ->
+                   if !cmi_dir <> None then run_user_single vendored bundle
+                   else run_user vendored bundle))
+          with Need_more_vendored missing -> `Narrow missing
+        with
+        | `Narrow missing ->
+            if timing_on then
+              Printf.eprintf
+                "ocaml-sa: timing: the bundle was too narrow (%s not in \
+                 it, and ocamldep could not see the names); widening \
+                 and running the pass again, .cmi files and cached \
+                 units kept\n"
+                (String.concat "," missing);
+            attempt n (vendored_closure ~shadowed (vendored @ missing))
+        | `Ok user ->
         let referenced =
           let seen = ref [] in
           List.iter
@@ -21294,9 +22422,24 @@ let () =
         end
       in
       let bundle, user, _exact = attempt 0 candidate0 in
+      if timing_on && !cmi_dir <> None then
+        Printf.eprintf
+          "ocaml-sa: timing: single typing: %d .cmi written, %d .cmi \
+           cache hits\n"
+          !cmi_compiled !cmi_cached;
       bundle @ List.map fst user
     in
     let fragments =
+      match !cmi_dir with
+      | Some _ when project ->
+          let mods_tbl, _ = Lazy.force deps_data in
+          if Hashtbl.length mods_tbl = 0 then begin
+            Printf.eprintf
+              "ocaml-sa: --cmi-dir needs the dependency graph                (--deps, which scripts/project_cmi.py --graph-only                writes); without it there is no honest order to check                the units in\n";
+            exit 2
+          end;
+          project_build (time_it "deps-candidate" single_candidate) []
+      | _ -> (
       match time_it "cmi-candidate" cmi_candidate with
       | Some (candidate, cmi_of) -> project_build candidate cmi_of
       | None ->
@@ -21331,7 +22474,7 @@ let () =
                    let k = fresh_key !taken name in
                    taken := k :: !taken;
                    (make_ctx k, name, false, st))
-                 user)
+                 user))
     in
     if timing_on then
       Printf.eprintf
