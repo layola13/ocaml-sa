@@ -4,6 +4,58 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.34 — ococ 深测修复收口：多线程 fork 不再挂死、pty 普通环境能开、listener 的 close-on-exec 保住，pin 抬到 6dfa456
+
+- ococ 0.1.42（2e7e077）正确性深测在 v0.1.33 上抓到三个红，
+  这节把三条并行修复线按序合回 main，外部联网仍一条没做。
+  fork：多线程进程 fork 后，孩子里调度器锁还记在不存在的
+  线程名下，第一次分配就 futex 挂死，shell 全灭；孩子现在
+  重置调度器、保留存活线程自己的描述符和影子栈（814eb99，
+  新 test/threads/24_fork_threads）。pty：bear 6dfa456 把
+  spawn 暂存改成按向量大小 mmap，前端预算对齐新上限
+  （总 4MB、4096 条、单串 1MB），超限仍响亮拒绝并报三数；
+  Sys.command 的 7000 守卫保留，因为 spawn_command_ext 没动
+  （7ec2293）。cloexec：bind 的 dup2 会清掉 listener 的
+  O_CLOEXEC、登记表也被顺手删掉，materialize 现在 dup 前
+  记下、dup 后重应用，socket/socketpair/pipe/accept 的
+  ?cloexec 也真去设内核标志（c74f0f5，新
+  test/unix/32_socket_cloexec 读 fdinfo 和 stock 逐字对拍）。
+- pin 链一并进来，不是单变量：term-restore 接线、5333edd
+  （后端缓存冷 key 短路，缓存恢复默认开）、54dc542、排队的
+  store/atomic_store ^reg move 和 direct-.o 编码器刀，最后
+  6dfa456。muse 在中继 67861 裁定 pin 正式抬 6dfa456 并合
+  pty-budget、全量门禁后推送。478bcf6 留下的三处过期门禁
+  期望（快照 exits mask、compile_perf/seplink 还断言缓存
+  opt-in）在 42cf897 修好，冷缓存覆盖保留：compile_perf 真
+  删 .backend-cache 并先查 misses=16/16。
+- 合并一节一门禁。pin54d+fork（7d68c2e）：snapshot 两份
+  逐字节、threads 28/1known/0、unix 32/0、signals 绿、
+  io 115/1known/0、compile_perf 44/0、seplink 47/0。
+  加 pty（9dd06e9）：dune 绿、snapshot 同、signals 绿。
+  加 cloexec（3ae5e7e）：unix 33/0 含新 cloexec 例。
+  全量门禁 test/run_tests.sh 在合并头上 219 过 / 0 败
+  （VM 重启在 signals 后杀掉进程，threads 28/1known/0 和
+  fn-size 74783 函数最大 1549 行是重启后补跑的，日志里
+  写明了，没冒认一次跑完）。
+- shell 和 pty 面回测 ococ 本体（0.1.42 2e7e077，271 个
+  .ml pristine 副本，合并树冷编 69.27s 墙钟/83.22s CPU、
+  335 块直出零回落、二进制 71,484,840 字节，load 起约
+  3.1；本地 serve 127.0.0.1，HOME 隔离，不外联）。会话
+  shell 过去 45s 超时不回，现在 0.31s 回 204，和原生一样
+  消息列表为空；/api/shell create 200、get exited、output
+  真拿到 via-handler；pty 在包装后正好 8720 字节环境下
+  create/list/token 200、websocket 101 收到 hi-pty 和
+  cursor 帧、delete 204，服务全程活着。delete 后 cat 僵尸
+  仍在，和深测时记录的现象一致，未归因。
+- 没做的点名：外部联网全欠（sqrequest TLS 证书校验和
+  decode_dl、真模型 API 一整轮、models fetch、OAuth、
+  upgrade、websearch），要做得先说清端点和凭证；agent
+  bash 工具回路、conformance 对原版 opencode、Str/
+  Bigarray/Dynlink/Graphics 也没做。lion 的 test_audit4
+  keybind count 原生也红，归 lion 更新测试。证据
+  komodo-evidence/merge-deep-test-2026-12-19/ 和
+  deep-test-0.1.42/READINGS.md。
+
 ## 0.1.33 — ococ 0.1.42 基线立住，冷编 60-64 秒，ocaml_unsetenv 接上
 
 - 0.1.42 在 lib/pty.ml 多了第三个 C 桩 ocaml_unsetenv，前端响亮
