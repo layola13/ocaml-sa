@@ -289,9 +289,47 @@ def main():
     need = [f for f in files if "./" + f not in mod_deps]
     if need:
         graph_dirty = True
-        r = subprocess.run(["ocamldep"] + unix_inc + inc_flags
-                           + ["-modules"] + ["./" + f for f in need],
-                           cwd=directory, capture_output=True, text=True)
+        # One ocamldep over every file is a full serial parse in
+        # front of a parallel build -- about 2.3s of wall on ococ,
+        # before the first worker can start, and the workers then
+        # parse the same files again for their Typedtrees. The
+        # -modules answer for a file does not consult its
+        # neighbours, which the per-file cache above already relies
+        # on, so the files shard across the jobs the build was
+        # given anyway. Shards balance by source size, largest
+        # first into the lightest shard, because ococ's files span
+        # three orders of magnitude and a round-robin by name puts
+        # the tail wherever the alphabet says. A handful of files
+        # stays one process: an edit build re-runs ocamldep for the
+        # files that moved, and process startup is the whole cost
+        # there. A failing shard still meets stock -sort below, so
+        # the diagnostic is the official one however the files were
+        # divided.
+        def dep_shard(shard):
+            return subprocess.run(["ocamldep"] + unix_inc + inc_flags
+                                  + ["-modules"] + ["./" + f for f in shard],
+                                  cwd=directory, capture_output=True,
+                                  text=True)
+        sizes = {}
+        for f in need:
+            try:
+                sizes[f] = os.path.getsize(os.path.join(directory, f))
+            except OSError:
+                sizes[f] = 0
+        if jobs > 1 and len(need) >= 16 and sum(sizes.values()) >= 262144:
+            shards = [[] for _ in range(min(jobs, len(need)))]
+            loads = [0] * len(shards)
+            for f in sorted(need, key=lambda f: -sizes[f]):
+                i = loads.index(min(loads))
+                shards[i].append(f)
+                loads[i] += sizes[f] + 8192
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(shards)) as pool:
+                results = list(pool.map(dep_shard,
+                                        [sh for sh in shards if sh]))
+        else:
+            results = [dep_shard(need)]
+        r = next((x for x in results if x.returncode != 0), results[0])
         if r.returncode != 0:
             # A syntax error, usually. The old pipeline met it in
             # -sort on a cold build and in a one-file -modules on a
@@ -303,10 +341,11 @@ def main():
             stock_sort()
             sys.stderr.write(r.stdout + r.stderr)
             sys.exit(r.returncode)
-        for line in r.stdout.splitlines():
-            if ":" in line:
-                f, mods = line.split(":", 1)
-                mod_deps[f.strip()] = mods.split()
+        for res in results:
+            for line in res.stdout.splitlines():
+                if ":" in line:
+                    f, mods = line.split(":", 1)
+                    mod_deps[f.strip()] = mods.split()
         missing = [f for f in need if "./" + f not in mod_deps]
         if missing:
             die("ocamldep -modules said nothing about %s"

@@ -338,6 +338,57 @@ def main():
           r.returncode == 0 and run([out2]).stdout == "12 6 102\n",
           r.stderr[-200:])
 
+    # Sharded ocamldep and critical-path scheduling, on a graph
+    # wide and heavy enough to take both paths: a chain of small
+    # units three large leaves wait for, plus large units nothing
+    # waits for. The sharded graph must give the serial build's
+    # program byte for byte in its chunks, and a syntax error in
+    # one shard must still meet stock's diagnostic rather than a
+    # shard's fragment of one. Padding is comment text, because
+    # the shard threshold reads source size and a test should not
+    # have to compile a quarter megabyte of real code to cross it.
+    proj3 = os.path.join(WORK, "shards")
+    os.makedirs(proj3)
+    pad = "(* " + "x" * 12000 + " *)\n"
+    write(os.path.join(proj3, "c0.ml"), pad + "let v = 1\n")
+    for i in range(1, 10):
+        write(os.path.join(proj3, "c%d.ml" % i),
+              pad + "let v = C%d.v + 1\n" % (i - 1))
+    for i in range(8):
+        write(os.path.join(proj3, "w%d.ml" % i),
+              pad * 2 + "let v = %d\n" % i)
+    write(os.path.join(proj3, "main.ml"),
+          'let () = Printf.printf "%d %d\\n" C9.v (W0.v + W7.v)\n')
+    out3 = os.path.join(WORK, "shardprog")
+
+    def build3(jobs):
+        shutil.rmtree(os.path.join(proj3, "_ocaml_sa_build"),
+                      ignore_errors=True)
+        shutil.rmtree(out3 + ".units", ignore_errors=True)
+        if os.path.exists(out3):
+            os.remove(out3)
+        e = dict(env)
+        e["OCAML_SA_JOBS"] = str(jobs)
+        return run([os.path.join(HERE, "compile.sh"), "--separate",
+                    "--project", proj3, "-o", out3], env=e)
+
+    r = build3(4)
+    check("sharded graph builds", r.returncode == 0
+          and run([out3]).stdout == "10 7\n", r.stderr[-300:])
+    d = out3 + ".units"
+    sharded = {f: open(os.path.join(d, f), "rb").read()
+               for f in sorted(os.listdir(d)) if f.endswith(".sa")}
+    r = build3(1)
+    serial = {f: open(os.path.join(d, f), "rb").read()
+              for f in sorted(os.listdir(d)) if f.endswith(".sa")}
+    check("sharded and serial chunks agree byte for byte",
+          r.returncode == 0 and sharded == serial)
+    write(os.path.join(proj3, "c5.ml"), pad + "let v = C4.v +\n")
+    r = build3(4)
+    check("syntax error in a shard keeps the stock diagnostic",
+          r.returncode != 0 and "Syntax error" in (r.stderr + r.stdout),
+          (r.stderr + r.stdout)[-300:])
+
     # The splitter's label guard, both directions.
     spec = importlib.util.spec_from_file_location(
         "split_units", os.path.join(HERE, "scripts", "split_units.py"))

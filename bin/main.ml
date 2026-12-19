@@ -305,7 +305,7 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               mutable calls_generated : bool }
 
 let new_func bounce =
-  { buf = Buffer.create 1024; tmp = 0; lab = 0; bounce; max_args = 0;
+  { buf = Buffer.create 8192; tmp = 0; lab = 0; bounce; max_args = 0;
     handler = None; lines = 0; fresh_root = true;
     shadow_slots = Hashtbl.create 32; shadow_n = 0;
     shadow_on = true;
@@ -362,13 +362,6 @@ let fresh_label f base =
    emits, and a function with a thousand registers made every new
    slot walk the thousand before it. The numbering is unchanged --
    first mirror, next number -- so this part moves no text. *)
-let scalar_op = function
-  | "sub" | "mul" | "sdiv" | "srem" | "udiv" | "urem" | "and" | "or"
-  | "xor" | "shl" | "ashr" | "lshr" | "eq" | "ne" | "slt" | "sle"
-  | "sgt" | "sge" | "ult" | "ule" | "ugt" | "uge" | "not" | "fadd"
-  | "fsub" | "fmul" | "fdiv" | "fneg" | "fptosi" | "sitofp"
-  | "stack_alloc" | "arena_alloc" | "alloc" -> true
-  | _ -> false
 
 let starts_at s i p =
   let n = String.length p in
@@ -410,12 +403,38 @@ let mirror f line =
                 (* The copy, and only the copy: add x, 0. *)
                 n - r0 > 3 && starts_at line (n - 3) ", 0"
             | _ ->
-                let first_word =
+                (* The operator is named by its extent, not copied
+                   out: this branch is every arithmetic line in the
+                   program, and a substring plus a match over
+                   thirty-odd spellings was an allocation a line for
+                   a word the line already holds. The table is the
+                   same table, asked by first letter and length. *)
+                let wlen =
                   match String.index_from_opt line r0 ' ' with
-                  | Some j -> String.sub line r0 (j - r0)
-                  | None -> String.sub line r0 (n - r0)
+                  | Some j -> j - r0
+                  | None -> n - r0
                 in
-                if scalar_op first_word then false
+                let op p = String.length p = wlen && starts p in
+                let scalar =
+                  match line.[r0] with
+                  | 's' -> op "sub" || op "sdiv" || op "srem" || op "shl"
+                           || op "slt" || op "sle" || op "sgt" || op "sge"
+                           || op "sitofp" || op "stack_alloc"
+                  | 'm' -> op "mul"
+                  | 'u' -> op "udiv" || op "urem" || op "ult" || op "ule"
+                           || op "ugt" || op "uge"
+                  | 'a' -> op "and" || op "ashr" || op "arena_alloc"
+                           || op "alloc"
+                  | 'o' -> op "or"
+                  | 'x' -> op "xor"
+                  | 'l' -> op "lshr"
+                  | 'e' -> op "eq"
+                  | 'n' -> op "ne" || op "not"
+                  | 'f' -> op "fadd" || op "fsub" || op "fmul" || op "fdiv"
+                           || op "fneg" || op "fptosi"
+                  | _ -> false
+                in
+                if scalar then false
                 else
                   (* A bare constant is scalar; anything else is a shape
                      this function has not met, and it mirrors. *)
@@ -517,14 +536,19 @@ let emit f fmt =
             written. [String.index_from_opt] walks in C and the line
             is short, so this costs a fraction of asking the finished
             function the same question. *)
+         (* Only a line naming a symbol can call generated code,
+            and the at-sign is one C scan against the old walk over
+            every 'c' in the line -- bounce registers alone gave
+            that walk two false starts a load. *)
          let rec find i =
-           match String.index_from_opt s i 'c' with
+           match String.index_from_opt s i '@' with
            | None -> ()
            | Some i ->
-               if starts_at s i "call @ocaml_fn_"
-                  || starts_at s i "call @ocaml_apply("
-                  || starts_at s i "call @ocaml_lazy_force"
-                  || starts_at s i "call @ocaml_run_bounce"
+               if i >= 5 && starts_at s (i - 5) "call "
+                  && (starts_at s i "@ocaml_fn_"
+                      || starts_at s i "@ocaml_apply("
+                      || starts_at s i "@ocaml_lazy_force"
+                      || starts_at s i "@ocaml_run_bounce")
                then f.calls_generated <- true
                else find (i + 1)
          in
@@ -17857,13 +17881,20 @@ let drop_settled_bounce_tests facts text =
       if e >= n then None else Some (e + 1)
     in
     let deletions = ref [] in
+    (* The B, not the L: labels are a sixth of the text and every
+       one starts with L_, while a capital B outside a bounce
+       branch is a module name in a function name. The same pass
+       over the same text, with an order of magnitude fewer false
+       starts for [starts_at] to refuse. *)
     let rec scan i =
       if i >= n then ()
       else
-      match String.index_from_opt text i 'L' with
+      match String.index_from_opt text i 'B' with
       | None -> ()
-      | Some i when not (starts_at text i "L_BOUNCE_") -> scan (i + 1)
-      | Some i ->
+      | Some j when j < 2 || not (starts_at text (j - 2) "L_BOUNCE_") ->
+          scan (j + 1)
+      | Some j ->
+          let i = j - 2 in
           let br = line_start i in
           (match bounce_branch (line br) with
            | None -> scan (line_end br + 1)
@@ -17961,7 +17992,7 @@ let drain_bodies () =
       match List.assoc_opt cd.cd_ctx.uc_key !bufs with
       | Some b -> b
       | None ->
-          let b = Buffer.create 4096 in
+          let b = Buffer.create 262144 in
           bufs := (cd.cd_ctx.uc_key, b) :: !bufs;
           b
     in
@@ -24361,6 +24392,49 @@ let () =
         let ready =
           ref (List.filter (fun n -> Hashtbl.find remaining n = 0) nodes)
         in
+        (* The longest chain behind a node, which is what a slot
+           should be spent on. Largest-ready-first sounds like the
+           same thing and is not: a small unit three large ones wait
+           for loses every slot to a large unit nothing waits for,
+           and the pool then drains its tail one worker at a time
+           with the other slots idle. On ococ's graph (271 units,
+           depth 26, the biggest files at the back) a simulation
+           over source sizes puts largest-first about 4% behind
+           critical-path at two jobs, 12% at four and 15-19% at
+           eight, and the gap grows exactly where the machine gets
+           better. A node's own cost is its source size plus a fixed
+           worker charge -- fork, setup, the stock interfaces every
+           worker inherits but still walks -- because 271 workers
+           are not free however small their files are; the ranking
+           barely moves over a wide range of that constant, which
+           the simulation checked before this shipped. Cycles cannot
+           reach here (ocamldep refused them), but a graph that
+           somehow carries one must not hang the scheduler before
+           the scheduler itself can name the units, so a node met
+           again on its own chain contributes nothing further. *)
+        let critical = Hashtbl.create 512 in
+        let rec critical_of seen node =
+          match Hashtbl.find_opt critical node with
+          | Some n -> n
+          | None ->
+              if List.mem node seen then 0
+              else begin
+                let behind =
+                  List.fold_left
+                    (fun a d -> max a (critical_of (node :: seen) d))
+                    0
+                    (Option.value (Hashtbl.find_opt dependents node)
+                       ~default:[])
+                in
+                let n = 20000 + size_of node + behind in
+                Hashtbl.replace critical node n;
+                n
+              end
+        in
+        List.iter (fun n -> ignore (critical_of [] n)) nodes;
+        let priority node =
+          Option.value (Hashtbl.find_opt critical node) ~default:0
+        in
         let queued = ref [] in
         let running = ref [] in
         let ndone = ref 0 in
@@ -24810,15 +24884,19 @@ let () =
           && not !failed
           && not (!missing_acc <> [] && !running = [])
         do
-          (* Largest source first among those ready, the proxy the
-             .cmi phase used; cache answers stay inline however many
-             workers are busy. Once a worker has asked for a wider
-             bundle nothing new starts, but the workers in flight
-             finish and cache what they made, so the wider pass
-             recompiles only what actually disagrees. *)
+          (* Cache answers stay inline however many workers are
+             busy, and every real compile goes through one queue
+             ranked by the chain behind it. The old shape drained
+             the newly ready straight into free slots and left the
+             queued in arrival order, so a unit freed a moment ago
+             jumped units that had been waiting with far more
+             behind them, and no ranking of the ready list alone
+             could fix a queue it never looked at. Once a worker
+             has asked for a wider bundle nothing new starts, but
+             the workers in flight finish and cache what they made,
+             so the wider pass recompiles only what actually
+             disagrees. *)
           if !missing_acc = [] then begin
-            ready :=
-              List.sort (fun a b -> compare (size_of b) (size_of a)) !ready;
             let rec drain () =
               match !ready with
               | [] -> ()
@@ -24826,13 +24904,14 @@ let () =
                   ready := rest;
                   (match plan node with
                    | `Inline apply -> apply (); finish node
-                   | `Work job ->
-                       if List.length !running < slots then
-                         start_worker node job
-                       else queued := !queued @ [ (node, job) ]);
+                   | `Work job -> queued := (node, job) :: !queued);
                   drain ()
             in
             drain ();
+            queued :=
+              List.sort
+                (fun (a, _) (b, _) -> compare (priority b) (priority a))
+                !queued;
             while !queued <> [] && List.length !running < slots do
               match !queued with
               | (node, job) :: rest -> queued := rest; start_worker node job

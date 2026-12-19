@@ -1150,3 +1150,79 @@ b30fa90 (body 128 / multi 8 widening the same shape), and
 `SA_INLINE_DEPTH2=0` alone makes both match stock at the pin.
 compile.sh therefore defaults depth-2 off, like constprop, until
 bear fixes it; the backend cache key carries the switch.
+
+## Critical path first, ocamldep in shards (0.1.45)
+
+This round stayed outside the type checker itself, and it started
+by re-measuring rather than trusting the last round's ledger. Two
+numbers from that ledger did not survive a quiet window. The
+backend's 88.50s was the sum of per-file wall times under load;
+the same 331 chunks (156.4MB of SA, pin cf62ab5, jobs=2) cost
+31.7-34.2s of real CPU, about 1.7s of it the cold cache. And the
+generated SA turned out leaner than the plan assumed: instructions
+are 87.5% of the bytes, comments 1.0%, externs 1.2%. The shapes
+that remain in bulk -- shadow mirrors, argument-buffer stores,
+exception tests, entry ticks -- are each load-bearing for roots,
+exceptions or thread preemption. Deleting every entry tick moved
+backend CPU by 0-1s of noise across repeats, so ticks stayed:
+a preemption argument is not worth a gain the machine cannot
+even resolve. Raising the outline budget was refused by the
+function-size guard itself, which is the guard working as
+intended.
+
+What the profile did show was scheduling. The single-typing
+scheduler started units largest-first, but a unit that had just
+unlocked went straight into a free slot ahead of units that had
+been waiting, and the queue kept arrival order. Size is also the
+wrong priority on its own: the build ends when the longest chain
+ends, and a small unit three large leaves wait for matters more
+than a large unit nothing waits for. The scheduler now prices
+each node by the longest chain behind it -- a fixed worker cost
+plus source size, plus the heaviest dependent -- and every real
+compile goes through one queue ordered by that price. On ococ's
+real graph the simulation puts the gain at about 4% of frontend
+wall at jobs=2, 12% at jobs=4 and 15-19% at jobs=8. This machine
+has roughly 1.5 CPUs and throttles hard, so only the jobs=2 end
+of that curve is measurable here; the multi-core claim rests on
+the simulation, and the readings below say so.
+
+ocamldep was the other serial segment worth cutting. It parses
+every source in one process, 1.8-2.9s on ococ before anything
+else can start. Above 16 files and 256KiB of source the driver
+now shards the file list by size across the jobs and runs
+`-modules` in parallel, since per-file module lists are
+independent by definition. A small edit still starts one process.
+Any shard failure falls back to stock `-sort` over the whole
+list, because the diagnostic a user sees for a syntax error
+should be stock's, not a shard's fragment of one -- the gate
+checks exactly that.
+
+The third cut is per-line scanning in generation, kept
+byte-identical. `emit` used to walk every 'c' in a line looking
+for a call to generated code; it now anchors on the at-sign.
+The shadow-mirror test copied the operator out of every
+arithmetic line and matched it against thirty-odd spellings; it
+now asks the same table by first letter and length, without the
+substring. The bounce-test drop scanned every 'L' in the function
+text, and labels are a sixth of that text; it anchors on the 'B'
+of `L_BOUNCE_` instead. Function and unit buffers start nearer
+the size they end at. None of this changes a byte of SA, which
+the A/B below checks directly rather than arguing.
+
+ococ 0.1.42 (2e7e077), cold, jobs=2, alternating rounds on the
+throttled local machine (load 1.6-2.7): wall 60.00/58.09/57.80s
+against v0.1.44's 60.62/60.28/57.48s, medians 58.09 against
+60.28, about 3.6%. Total CPU medians 81.90 against 83.07s.
+ocamldep itself read 1.33-1.48s against 1.84-2.52s. Worker CPU
+sits inside the machine's drift (27.39-28.99 against
+27.62-29.83s, 873 against 874 major collections), so the
+scanning cuts are claimed as removed work, not as a resolved
+wall gain. A jobs=4 pair read 63.24s wall against 67.10s, with
+the same caveat: four jobs on 1.5 CPUs mostly measures the
+throttle. The SA stream is byte-identical to v0.1.44's once the
+tree path is normalised (152,929,209 bytes, same md5), the binary
+is the same 77,028,824 bytes, and the TUI behaves as the identical
+program it is: first frame about 0.9s, settle about 10s of CPU,
+15 keys at 17.6ms median, slash menu, Ctrl-P, resize and idle
+unchanged, clean exit 0. Evidence is in
+komodo-evidence/cold-next-2026-12-20/.
