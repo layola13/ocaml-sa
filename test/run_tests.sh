@@ -317,6 +317,17 @@ else
   echo "FAIL compile-perf"; sed 's/^/  /' "$WORK/compile_perf.log"
   fail=$((fail+1)); failed="$failed compile-perf"
 fi
+# The forkservers' .cmi cache, held to byte reproducibility: the
+# same project at one job and at four, cache on, pool off, and
+# each hot layer deleted under the others writes the same .cmi
+# bytes and the same SA, and an unrelated interface edit leaves a
+# neighbour's .cmi alone.
+if python3 "$HERE/test/cmi_repro.py" > "$WORK/cmi_repro.log" 2>&1; then
+  echo "ok   cmi-repro: $(tail -n 1 "$WORK/cmi_repro.log")"; pass=$((pass+1))
+else
+  echo "FAIL cmi-repro"; sed 's/^/  /' "$WORK/cmi_repro.log"
+  fail=$((fail+1)); failed="$failed cmi-repro"
+fi
 # The link order the graph script computes from ocamldep -modules,
 # against stock ocamldep -sort: the sweep reversal a textbook
 # topological sort would get wrong, interfaces and lone .mli files,

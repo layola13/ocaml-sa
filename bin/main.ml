@@ -132,6 +132,21 @@ let profile_start () =
             close_out oc
           end)
 
+(* OCAML_SA_CMI_TRACE=path: each worker appends the persistent
+   units its check actually loaded, because the dependency graph
+   only bounds that set -- a direct dependency the checker never
+   looks inside is never read, and a transitive one behind a type
+   is. *)
+let cmi_trace name =
+  match Sys.getenv_opt "OCAML_SA_CMI_TRACE" with
+  | None | Some "" -> ()
+  | Some path ->
+      let oc = open_out_gen [ Open_append; Open_creat ] 0o644 path in
+      Printf.fprintf oc "%s: %s\n" name
+        (String.concat " "
+           (Misc.Stdlib.String.Set.elements (Env.used_persistent ())));
+      close_out oc
+
 let unsupported loc fmt =
   Printf.ksprintf (fun s -> raise (Unsupported (loc, s))) fmt
 
@@ -22066,6 +22081,363 @@ let preload_stock ~includes ~shadowed =
         "Semaphore.Binary.make"; "Notty.I.empty"; "Uutf.decoder" ]
   end
 
+(* Project .cmi files shared through a forkserver, and why the
+   bytes do not move when they are.
+
+   Every worker used to load its dependencies' .cmi files for
+   itself: on ococ 271 units made about 1,400 project loads of 271
+   files, Json alone 160 times, and the loading is not the
+   unmarshal -- Cmi_format.read_cmi over all 271 files is 0.05s,
+   while Env's refresh of the signature's identifiers and the
+   component substitution behind the first lookup inside a module
+   are the seconds. A forkserver can hold that work across the
+   tasks it serves, but only once reproducibility is settled,
+   because the history is in the bytes in three places, all of
+   them probed:
+
+   - Loading refreshes a signature's identifiers with fresh local
+     stamps, in signature order, so a cached signature carries the
+     stamps of whoever loaded it first and a unit that includes it
+     writes those stamps into its own .cmi. Aligning the stamp
+     counter before a check cannot fix that; the cached signature
+     itself is the history.
+   - cmi_crcs records every persistent unit loaded in the process
+     and the imports those units recorded, so an unrelated unit a
+     server happened to serve earlier appears in the .cmi of a
+     unit that never mentions it.
+   - Declaration uids come from a process counter, and lazy
+     component work during a check mints a few of them, so even a
+     worker that resets the counter writes different uids
+     depending on what its server had already touched. The ococ
+     matrix caught exactly four of those in Skill_discovery.
+
+   What does not move is just as important: Subst.for_saving
+   already renumbers type_expr ids when a signature is saved (they
+   land in the file as small negative numbers, a function of the
+   signature alone), levels are generic, and expansion scopes are
+   cleared. So the fix is three small pieces rather than a new
+   signature format. The worker resets the uid counter and names
+   its unit before it checks anything, which is what stock's
+   Compile_common does for a fresh process. After the check the
+   worker rewrites the .cmi it just wrote, renumbering local and
+   scoped identifier stamps by first occurrence in a typed
+   traversal of the signature and keeping exactly the imports
+   this build guarantees -- the stock universe the parent
+   preloaded and the unit's transitive dependencies in the graph,
+   all of which the worker loaded before checking, so every kept
+   name is present or the rewrite says so loudly. Cmi_format
+   recomputes the unit's own CRC over the canonical signature.
+
+   The result is that a .cmi is a function of the unit's source
+   and the .cmi files it depends on, and of nothing else: not the
+   pairing of tasks to servers, not the job count, not whether the
+   cache was cold or hot, and not an unrelated unit's interface
+   edit, which a stage-snapshot design would have let invalidate
+   every later stage. The cache keys downstream therefore do not
+   change at all. test/cmi_repro.py holds the property across job
+   counts, pool and cache switches, and cold against hot, with the
+   shapes that could tell the difference.
+
+   The traversal below has to see every identifier a saved
+   signature can hold, because a missed block would keep its
+   historical stamp and could even collide with a canonical one.
+   It walks Types.signature by hand for that reason: attributes
+   and locations carry no identifiers, and the abstract pieces
+   (row descriptions, field kinds, commutable flags) are reached
+   through their accessors. Canonical stamps start at 1000, clear
+   of the predef range. *)
+let canonicalise_cmi ~keep path =
+  let open Types in
+  let stamps : (int, int) Hashtbl.t = Hashtbl.create 256 in
+  let next = ref 1000 in
+  let ident id =
+    let o = Obj.repr id in
+    (* Ident.t in 4.14: tag 0 is a local (name, stamp), tag 1 a
+       scoped ident (name, stamp, scope), and the persistent and
+       predef tags carry no stamp this process chose. The stamp is
+       field 1 in both renumbered shapes, probed against the
+       installed compiler-libs; there is no API that mints an
+       ident with a chosen stamp, which is why this reaches in. *)
+    match Obj.tag o with
+    | 0 | 1 ->
+        let old : int = Obj.obj (Obj.field o 1) in
+        let n =
+          match Hashtbl.find_opt stamps old with
+          | Some n -> n
+          | None ->
+              let n = !next in
+              incr next;
+              Hashtbl.replace stamps old n;
+              n
+        in
+        Obj.set_field o 1 (Obj.repr n)
+    | _ -> ()
+  in
+  (* This unit's own declaration uids, renumbered by first
+     occurrence. A dependency's uids keep their values, because
+     cross-unit uid identity is the point of them and the
+     dependency's own .cmi already canonicalised them; the unit
+     name the worker set before checking is what tells the two
+     apart. *)
+  let uids : (int, int) Hashtbl.t = Hashtbl.create 64 in
+  let next_uid = ref 0 in
+  let own = ref "" in
+  let uid u =
+    match u with
+    | Shape.Uid.Item r when r.comp_unit = !own ->
+        let n =
+          match Hashtbl.find_opt uids r.id with
+          | Some n -> n
+          | None ->
+              let n = !next_uid in
+              incr next_uid;
+              Hashtbl.replace uids r.id n;
+              n
+        in
+        Obj.set_field (Obj.repr u) 1 (Obj.repr n)
+    | _ -> ()
+  in
+  let rec cpath = function
+    | Path.Pident id -> ident id
+    | Path.Pdot (p, _) -> cpath p
+    | Path.Papply (a, b) -> cpath a; cpath b
+  in
+  (* Type nodes are visited once by their saved id, which is unique
+     in the signature and is what keeps a recursive object or row
+     type from walking forever. *)
+  let seen_ty : (int, unit) Hashtbl.t = Hashtbl.create 1024 in
+  let rec ty t =
+    let id = get_id t in
+    if not (Hashtbl.mem seen_ty id) then begin
+      Hashtbl.replace seen_ty id ();
+      match get_desc t with
+      | Tvar _ | Tnil | Tunivar _ -> ()
+      | Tarrow (_, a, b, _) -> ty a; ty b
+      | Ttuple l -> List.iter ty l
+      | Tconstr (p, l, memo) -> cpath p; List.iter ty l; abbrev !memo
+      | Tobject (a, name) ->
+          ty a;
+          Option.iter (fun (p, l) -> cpath p; List.iter ty l) !name
+      | Tfield (_, _, a, b) -> ty a; ty b
+      | Tlink a -> ty a
+      | Tsubst (a, b) -> ty a; Option.iter ty b
+      | Tvariant row ->
+          List.iter
+            (fun (_, f) ->
+              match row_field_repr f with
+              | Rpresent a -> Option.iter ty a
+              | Reither (_, l, _) -> List.iter ty l
+              | Rabsent -> ())
+            (row_fields row);
+          ty (row_more row);
+          Option.iter (fun (p, l) -> cpath p; List.iter ty l) (row_name row);
+          (match row_fixed row with
+           | Some (Univar a) -> ty a
+           | Some (Reified p) -> cpath p
+           | _ -> ())
+      | Tpoly (a, l) -> ty a; List.iter ty l
+      | Tpackage (p, l) -> cpath p; List.iter (fun (_, a) -> ty a) l
+    end
+  and abbrev = function
+    | Mnil -> ()
+    | Mcons (_, p, a, b, r) -> cpath p; ty a; ty b; abbrev r
+    | Mlink r -> abbrev !r
+  in
+  let class_sig c =
+    ty c.csig_self;
+    ty c.csig_self_row;
+    Vars.iter (fun _ (_, _, t) -> ty t) c.csig_vars;
+    Meths.iter (fun _ (_, _, t) -> ty t) c.csig_meths
+  in
+  let rec class_type = function
+    | Cty_constr (p, l, c) -> cpath p; List.iter ty l; class_type c
+    | Cty_signature c -> class_sig c
+    | Cty_arrow (_, t, c) -> ty t; class_type c
+  in
+  let label_decl d = ident d.ld_id; uid d.ld_uid; ty d.ld_type in
+  let cstr_args = function
+    | Cstr_tuple l -> List.iter ty l
+    | Cstr_record l -> List.iter label_decl l
+  in
+  let rec signature sg = List.iter item sg
+  and item = function
+    | Sig_value (id, d, _) ->
+        ident id;
+        uid d.val_uid;
+        ty d.val_type;
+        (match d.val_kind with
+         | Val_reg | Val_prim _ | Val_ivar _ -> ()
+         | Val_self (c, meths, vars, _) ->
+             class_sig c;
+             (match meths with
+              | Self_concrete m | Self_virtual { contents = m } ->
+                  Meths.iter (fun _ i -> ident i) m);
+             Vars.iter (fun _ i -> ident i) vars
+         | Val_anc (c, meths, _) ->
+             class_sig c;
+             Meths.iter (fun _ i -> ident i) meths)
+    | Sig_type (id, d, _, _) ->
+        ident id;
+        uid d.type_uid;
+        List.iter ty d.type_params;
+        (match d.type_kind with
+         | Type_abstract | Type_open -> ()
+         | Type_record (l, r) ->
+             List.iter label_decl l;
+             (match r with Record_extension p -> cpath p | _ -> ())
+         | Type_variant (l, _) ->
+             List.iter
+               (fun c ->
+                 ident c.cd_id;
+                 uid c.cd_uid;
+                 cstr_args c.cd_args;
+                 Option.iter ty c.cd_res)
+               l);
+        Option.iter ty d.type_manifest
+    | Sig_typext (id, d, _, _) ->
+        ident id;
+        uid d.ext_uid;
+        cpath d.ext_type_path;
+        List.iter ty d.ext_type_params;
+        cstr_args d.ext_args;
+        Option.iter ty d.ext_ret_type
+    | Sig_module (id, _, d, _, _) -> ident id; uid d.md_uid; modtype d.md_type
+    | Sig_modtype (id, d, _) -> ident id; uid d.mtd_uid; Option.iter modtype d.mtd_type
+    | Sig_class (id, d, _, _) ->
+        ident id;
+        uid d.cty_uid;
+        List.iter ty d.cty_params;
+        class_type d.cty_type;
+        cpath d.cty_path;
+        Option.iter ty d.cty_new
+    | Sig_class_type (id, d, _, _) ->
+        ident id;
+        uid d.clty_uid;
+        List.iter ty d.clty_params;
+        class_type d.clty_type;
+        cpath d.clty_path
+  and modtype = function
+    | Mty_ident p -> cpath p
+    | Mty_signature sg -> signature sg
+    | Mty_functor (Named (id, a), b) ->
+        Option.iter ident id; modtype a; modtype b
+    | Mty_functor (Unit, b) -> modtype b
+    | Mty_alias p -> cpath p
+  in
+  let c = Cmi_format.read_cmi path in
+  own := c.Cmi_format.cmi_name;
+  signature c.Cmi_format.cmi_sign;
+  (* The kept imports, in the order the caller named them, each
+     with the CRC the check recorded. A missing name means the
+     preload did not happen, and quietly writing a shorter list
+     would make the bytes depend on exactly that accident. *)
+  let crcs =
+    List.map
+      (fun (n, fallback) ->
+        match List.assoc_opt n c.Cmi_format.cmi_crcs with
+        | Some crc -> (n, crc)
+        | None -> (
+            (* A dependency ocamldep named but the checker never
+               looked inside is not in the recorded union. Its CRC
+               still belongs in the list, because the list is a
+               function of the graph, and the dependency's own
+               .cmi carries it. Reading it here is what lets the
+               worker skip preloading anything itself: an earlier
+               version loaded and touched every direct dependency
+               in the worker to guarantee presence, which cost 3.3s
+               on ococ to save the checker 1.5s, since the touch
+               does component work the check often never needs. *)
+            match fallback with
+            | Some dep_path ->
+                let d = Cmi_format.read_cmi dep_path in
+                (match List.assoc_opt n d.Cmi_format.cmi_crcs with
+                 | Some crc -> (n, crc)
+                 | None ->
+                     failwith
+                       (Printf.sprintf
+                          "ocaml-sa: %s records no CRC for itself, so %s                            cannot name it as an import"
+                          dep_path c.Cmi_format.cmi_name))
+            | None ->
+                failwith
+                  (Printf.sprintf
+                     "ocaml-sa: %s was not loaded before %s was checked,                       so its .cmi imports cannot be canonical"
+                     n c.Cmi_format.cmi_name)))
+      keep
+  in
+  (* output_cmi digests the named file to make the unit's own CRC,
+     so the name has to be the temporary actually being written:
+     naming the original would digest the pre-canonical bytes and
+     put the history straight back into the one field that still
+     moved, which is exactly what the first ococ matrix caught. *)
+  let tmp = path ^ ".canon" in
+  let oc = open_out_bin tmp in
+  ignore (Cmi_format.output_cmi tmp oc { c with Cmi_format.cmi_crcs = crcs });
+  close_out oc;
+  Unix.rename tmp path
+
+(* Load the named project .cmi files into Env's cache and touch one
+   component of each, because the component substitution behind a
+   module waits for the first lookup inside it and that, not the
+   unmarshal, is most of the money. Names already loaded cost a
+   set lookup. Only a forkserver calls this, before the fork, and
+   only when the opt-in cache asked for it; the worker preloads
+   nothing itself, because touching every direct dependency there
+   cost more than the check saved. The load path
+   is re-inited first so a .cmi a neighbour just wrote is in the
+   directory listing. Lookups use use:false, so no alert or usage
+   warning thinks the program wrote these names; a module with no
+   values gets a type or a submodule touched instead. *)
+let preload_project ~includes names =
+  let loaded = Env.used_persistent () in
+  let missing =
+    List.filter
+      (fun n -> not (Misc.Stdlib.String.Set.mem n loaded))
+      names
+  in
+  if missing <> [] then begin
+    Load_path.init
+      (includes @ unix_include_dirs () @ [ Config.standard_library ]);
+    let env =
+      Typemod.initial_env ~loc:Location.none ~safe_string:true
+        ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
+    in
+    List.iter
+      (fun m ->
+        let dot s = Longident.Ldot (Longident.Lident m, s) in
+        try
+          let _, md =
+            Env.lookup_module ~use:false ~loc:Location.none
+              (Longident.Lident m) env
+          in
+          (match md.Types.md_type with
+           | Types.Mty_signature sg ->
+               let rec touch = function
+                 | [] -> ()
+                 | Types.Sig_value (id, _, _) :: _ ->
+                     ignore
+                       (Env.lookup_value ~use:false ~loc:Location.none
+                          (dot (Ident.name id)) env)
+                 | Types.Sig_type (id, _, _, _) :: _ ->
+                     ignore
+                       (Env.lookup_type ~use:false ~loc:Location.none
+                          (dot (Ident.name id)) env)
+                 | Types.Sig_module (id, _, _, _, _) :: _ ->
+                     ignore
+                       (Env.lookup_module ~use:false ~loc:Location.none
+                          (dot (Ident.name id)) env)
+                 | _ :: rest -> touch rest
+               in
+               (try touch sg with _ -> ())
+           | _ -> ())
+        with _ ->
+          (* A dependency the graph names but the load path cannot
+             find is the checker's diagnostic to make, in its own
+             words, when the unit actually mentions it. *)
+          ())
+      missing
+  end;
+  List.length missing
+
 let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
     ~includes ~unit input =
   time_it (phase ^ ":setup") (fun () ->
@@ -23639,6 +24011,100 @@ let () =
                   else None)
                 (Option.value (Hashtbl.find_opt mods_tbl name) ~default:[])
         in
+        (* The imports a canonical .cmi records: the stock universe
+           the parent preloaded, which is the same for every worker
+           because the parent loads it once and never loads a
+           project .cmi, and the node's transitive dependencies in
+           the graph. The transitive set rather than the direct one
+           is what a forkserver preloads, because the checker looks
+           inside a transitive dependency whenever a type leads it
+           there, and it is also what makes the kept list a function
+           of the graph alone. An implementation with an interface
+           names itself here through its own I node; the worker
+           preloads that .cmi and leaves its bytes to the interface
+           task that wrote them. *)
+        let stock_names =
+          Misc.Stdlib.String.Set.elements (Env.used_persistent ())
+        in
+        (* What the server actually loads is only the direct set.
+           The checker averages about five project loads a unit on
+           ococ, close to its direct degree and far from the 27
+           transitive names, and loading the transitive set grew
+           the server heap to 80MiB for the worker's major GC to
+           sweep. The kept list still names the transitive set,
+           because a direct dependency's canonical .cmi already
+           records its own transitive imports, so every kept name
+           is in the union the check recorded. *)
+        let direct_names node =
+          node_deps node
+          |> List.map (fun d -> String.sub d 2 (String.length d - 2))
+          |> List.sort_uniq compare
+        in
+        (* Only the hot dependencies earn a place in a server's
+           cache. The first version cached every direct dependency
+           and lost money: the server heap grew from 40 to 70MiB,
+           every worker inherited some twenty megabytes of live
+           Env cache for its major GC to sweep, and worker CPU rose
+           about 4s while the preload itself cost only 1.1s. The
+           duplicate work is concentrated, though -- on ococ the 43
+           units with eight or more dependents carry most of the
+           repeated .cmi bytes -- so the server keeps those and the
+           worker loads the rest itself, exactly as it did before.
+           Even the hottest threshold tried still lost to the GC
+           sweeping the inherited cache, which is why the cache is
+           opt-in; docs/CMI-REPRO.md has the table.
+           OCAML_SA_CMI_HOT moves the threshold for a machine or a
+           graph where the balance differs. *)
+        let dependent_count = Hashtbl.create 512 in
+        List.iter
+          (fun node ->
+            List.iter
+              (fun n ->
+                Hashtbl.replace dependent_count n
+                  (1
+                   + Option.value (Hashtbl.find_opt dependent_count n)
+                       ~default:0))
+              (direct_names node))
+          nodes;
+        let hot_threshold =
+          match Sys.getenv_opt "OCAML_SA_CMI_HOT" with
+          | Some v -> Option.value (int_of_string_opt v) ~default:8
+          | None -> 8
+        in
+        let hot_names node =
+          List.filter
+            (fun n ->
+              Option.value (Hashtbl.find_opt dependent_count n) ~default:0
+              >= hot_threshold)
+            (direct_names node)
+        in
+        let transitive_tbl = Hashtbl.create 512 in
+        let transitive_names node =
+          match Hashtbl.find_opt transitive_tbl node with
+          | Some names -> names
+          | None ->
+              let seen = Hashtbl.create 64 in
+              let rec visit n =
+                List.iter
+                  (fun d ->
+                    if not (Hashtbl.mem seen d) then begin
+                      Hashtbl.replace seen d ();
+                      visit d
+                    end)
+                  (node_deps n)
+              in
+              visit node;
+              let names =
+                Hashtbl.fold
+                  (fun d () acc ->
+                    let n = String.sub d 2 (String.length d - 2) in
+                    if List.mem n acc then acc else n :: acc)
+                  seen []
+                |> List.sort compare
+              in
+              Hashtbl.replace transitive_tbl node names;
+              names
+        in
         let sizes = Hashtbl.create 512 in
         List.iter
           (fun node ->
@@ -23784,7 +24250,7 @@ let () =
                 incr stats_compiled;
                 `Work (`Full (name, input, deps, cmi_key, cache_name))
         in
-        let run_worker job result_file need_file =
+        let run_worker (_, _, dep_names) job result_file need_file =
           (* Stock's own settings for the check the user sees:
              locations stay out of the .cmi, and a diagnostic carries
              the source line ocamlc would have shown. Warnings print
@@ -23792,24 +24258,57 @@ let () =
              on a cold build, once a phase. *)
           Clflags.keep_locs := false;
           Clflags.error_style := Some Misc.Error_style.Contextual;
+          (* The uid counter this check starts with. The worker
+             preloads nothing itself: a forkserver may have the hot
+             dependencies in cache, the checker loads whatever else
+             it actually looks inside, and canonicalise_cmi above
+             explains why the bytes do not depend on who loaded
+             what first. *)
+          Shape.Uid.reinit ();
+          let finish_cmi name =
+            (* An implementation with an interface names itself in
+               its dependencies, and its .cmi belongs to the
+               interface task; only the task that wrote a .cmi
+               canonicalises it. *)
+            if not (List.mem name dep_names) then
+              time_it "worker:cmi-canon" (fun () ->
+                  canonicalise_cmi
+                    ~keep:
+                      (List.map (fun n -> (n, None)) stock_names
+                       @ List.filter_map
+                           (fun n ->
+                             if List.mem n stock_names then None
+                             else Some (n, Some (cmi_path n)))
+                           dep_names)
+                    (cmi_path name))
+          in
           match job with
           | `Iface (name, path) ->
+              Env.set_unit_name name;
               typecheck_interface ~includes:user_includes ~unit:name
                 ~cmi_path:(cmi_path name) path;
+              cmi_trace ("I:" ^ name);
+              finish_cmi name;
               exit 0
           | `Type_only (name, input) ->
+              Env.set_unit_name name;
               ignore
                 (typecheck ~phase:"user"
                    ~cmi_prefix:(Filename.concat dir (base_of name))
                    ~includes:user_includes ~unit:name input);
+              cmi_trace name;
+              finish_cmi name;
               exit 0
           | `Full (name, input, dep_tables, cache_name) ->
+              Env.set_unit_name name;
               install_unit_modules (bundle_tables @ dep_tables);
               let structure =
                 typecheck ~phase:"user"
                   ~cmi_prefix:(Filename.concat dir (base_of name))
                   ~includes:user_includes ~unit:name input
               in
+              cmi_trace name;
+              finish_cmi name;
               let referenced =
                 time_it "worker:scan" (fun () -> referenced_vendored [ structure ])
               in
@@ -23939,6 +24438,8 @@ let () =
         let worker_cpu = ref 0. in
         let worker_majors = ref 0 in
         let worker_heap_max = ref 0 in
+        let server_cmi_cpu = ref 0. in
+        let server_cmi_loads = ref 0 in
         let worker_stages : (string, float ref * int ref) Hashtbl.t =
           Hashtbl.create 32
         in
@@ -24003,7 +24504,7 @@ let () =
           | `Full (name, input, deps, _, cache_name) ->
               `Full (name, input, dep_tables_for deps, cache_name)
         in
-        let worker_entry node wire result_file need_file =
+        let worker_entry node dep_names wire result_file need_file =
           timing_clear ();
           profile_start ();
           (* A worker lives for one unit and then exits, so most of
@@ -24048,7 +24549,7 @@ let () =
              because a type error in a worker is still the user's
              type error, and exit 3 still means the bundle was too
              narrow. *)
-          try run_worker wire result_file need_file
+          try run_worker dep_names wire result_file need_file
           with
           | Unsupported (loc, msg) ->
               let pos = loc.Location.loc_start in
@@ -24092,11 +24593,27 @@ let () =
                        isn't its own pair -- its elder siblings'
                        included, or a parent closing a request pipe
                        would never read as end of file -- drops the
-                       cache buffer, and then does nothing but fork
-                       workers and report how they ended. It never
-                       type-checks, never generates, and never reads
-                       a fragment, which is the whole reason its
-                       stamps and its heap stay clean. *)
+                       cache buffer, and then loads each task's
+                       project .cmi dependencies into Env's cache,
+                       forks the worker, and reports how it ended.
+                       It still never type-checks, never generates,
+                       and never reads a fragment. The .cmi cache is
+                       the one piece of history a server is allowed
+                       to accumulate, and only because the worker
+                       canonicalises what it writes, so the pairing
+                       of tasks to servers cannot reach the bytes;
+                       The sharing is off unless OCAML_SA_CMI_CACHE=1
+                       asks for it, because on ococ it measured as a
+                       loss at every threshold tried: the preload
+                       itself is cheap, but every worker inherits the
+                       live Env cache and its major GC sweeps it
+                       through parsing, checking and generation, and
+                       that cost more than the duplicate loads it
+                       saved (docs/CMI-REPRO.md has the readings).
+                       The canonical bytes are what this section
+                       ships; the cache stays as the lever the
+                       reproducibility test pulls, and for a graph
+                       or a GC where the balance differs. *)
                     Unix.close req_w;
                     Unix.close resp_r;
                     List.iter
@@ -24109,20 +24626,30 @@ let () =
                     let rec loop () =
                       match recv_msg req_r with
                       | None -> exit 0
-                      | Some (node, wire, result_file, need_file) ->
+                      | Some (node, dep_names, wire, result_file, need_file) ->
                           flush stderr;
+                          let t0 = Sys.time () in
+                          let loads =
+                            if not (env_on "OCAML_SA_CMI_CACHE") then 0
+                            else
+                              preload_project ~includes:user_includes
+                                (let h, _, _ = dep_names in h)
+                          in
+                          let preload_cpu = Sys.time () -. t0 in
                           (match Unix.fork () with
                            | 0 ->
                                Unix.close req_r;
                                Unix.close resp_w;
-                               worker_entry node wire result_file need_file
+                               worker_entry node dep_names wire result_file
+                                 need_file
                            | pid ->
                                ignore (send_msg resp_w pid);
                                let _, status = Unix.waitpid [] pid in
                                ignore
                                  (send_msg resp_w
                                     ( encode_status status,
-                                      (Gc.quick_stat ()).Gc.heap_words ));
+                                      (Gc.quick_stat ()).Gc.heap_words,
+                                      preload_cpu, loads ));
                                loop ())
                     in
                     loop ()
@@ -24158,11 +24685,12 @@ let () =
           if timing_on then
             if pool_on then
               Printf.eprintf
-                "ocaml-sa: timing: worker pool: %d forkservers, %d tasks, %d bytes of tasks, server heap %.1fMiB at start and %.1fMiB at its largest, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
+                "ocaml-sa: timing: worker pool: %d forkservers, %d tasks, %d bytes of tasks, server heap %.1fMiB at start and %.1fMiB at its largest, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB, server .cmi preload %.2fs CPU for %d loads\n"
                 (List.length servers) !pool_tasks !pool_bytes
                 (float !pool_heap0 *. 8. /. 1048576.)
                 (float !pool_heap_max *. 8. /. 1048576.)
                 !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.)
+                !server_cmi_cpu !server_cmi_loads
             else
               Printf.eprintf
                 "ocaml-sa: timing: worker pool off, %d workers forked from the parent, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
@@ -24197,7 +24725,9 @@ let () =
                 pool_bytes :=
                   !pool_bytes
                   + time_it "user:pool-send" (fun () ->
-                        send_msg req_w (node, wire, result_file, need_file));
+                        send_msg req_w
+                          ( node, (hot_names node, direct_names node, transitive_names node), wire, result_file,
+                            need_file ));
                 (match (recv_msg resp_r : int option) with
                  | Some pid ->
                      running :=
@@ -24219,7 +24749,9 @@ let () =
                 exit 1
           else
             match Unix.fork () with
-            | 0 -> worker_entry node wire result_file need_file
+            | 0 ->
+                worker_entry node (hot_names node, direct_names node, transitive_names node) wire result_file
+                  need_file
             | pid ->
                 running :=
                   (pid, None, node, job, result_file, need_file)
@@ -24256,9 +24788,13 @@ let () =
                 !running
             in
             let pid, server, node, _, _, _ = entry in
-            match (recv_msg fd : ((int * int) * int) option) with
-            | Some (enc, heap) ->
+            match
+              (recv_msg fd : ((int * int) * int * float * int) option)
+            with
+            | Some (enc, heap, preload_cpu, loads) ->
                 pool_heap_max := max !pool_heap_max heap;
+                server_cmi_cpu := !server_cmi_cpu +. preload_cpu;
+                server_cmi_loads := !server_cmi_loads + loads;
                 Option.iter (fun s -> idle := s :: !idle) server;
                 (entry, decode_status enc)
             | None ->
@@ -24428,7 +24964,7 @@ let () =
             (fun (_, server, _, _, _, _) ->
               Option.iter
                 (fun (_, _, resp_r) ->
-                  try ignore (recv_msg resp_r : ((int * int) * int) option)
+                  try ignore (recv_msg resp_r : ((int * int) * int * float * int) option)
                   with _ -> ())
                 server)
             !running;
