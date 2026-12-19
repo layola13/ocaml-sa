@@ -1397,6 +1397,15 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     seen_batch = False
     rest = []
     fallbacks = []
+    # OCAML_SA_BACKEND_PROFILE_LOG keeps the [timing]/[profile] lines
+    # this function otherwise swallows, so a SA_PROFILE=1 pin-raise
+    # reading can aggregate the backend's refusal buckets from the
+    # same cold build it timed instead of paying for a second pass
+    # over the chunks. Unset, nothing changes.
+    profile_log = os.environ.get("OCAML_SA_BACKEND_PROFILE_LOG")
+    if profile_log:
+        with open(profile_log, "a") as fh:
+            fh.write(r.stderr)
     for line in r.stderr.splitlines():
         m = BATCH_LINE.search(line)
         if m:

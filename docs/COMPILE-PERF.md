@@ -1080,3 +1080,73 @@ generated at all, so an unsupported shape hiding in a case the
 type checker already calls unused no longer refuses the program.
 The full gate belongs to the merge. Evidence is in
 komodo-evidence/frontend-cold-2026-12-19/sa-volume/.
+## Pin raise f8a20a0 to f4454a7, segment by segment (0.1.31)
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing, shipped
+configuration `SA_NO_CONSTPROP=1`. Each segment checked out the
+backend commit, rebuilt it, ran the srem corpus against stock
+OCaml 4.14.1, then a fresh cold build and a one-line real edit
+in main.ml (`Gc.space_overhead +1`). The splitter gained
+`OCAML_SA_BACKEND_PROFILE_LOG` so the batch backend's
+`[timing]`/`[profile]`/`[inline]` stderr survives for the same
+cold build that was timed.
+
+| segment | cold wall | cold CPU | backend work | edit wall / CPU |
+|---|---|---|---|---|
+| 0 f8a20a0 (baseline) | 152.0s | 200.8s | 88.4s | 11.3 / 3.2s |
+| 1 a44b7b8 | 153.1 | 200.0 | 79.3 | 11.5 / 4.0 |
+| 2 5311057 | 151.2 | 201.3 | 82.3 | 10.8 / 3.2 |
+| 3 658bbdc | 145.5 | 194.9 | 78.4 | 12.4 / 3.3 |
+| 4 9b97bbf | 153.9 | 202.6 | 83.2 | 11.0 / 3.0 |
+| 5 48a9ef0 | 148.3 | 201.7 | 81.7 | 12.2 / 3.5 |
+| 6 2c74dac | 150.7 | 200.9 | 82.5 | 11.3 / 3.1 |
+| 7 623d977 | 147.3 | 198.6 | 83.3 | 14.2 / 3.5 |
+| 8 b30fa90 | 148.8 | 201.9 | 83.3 | 11.2 / 3.3 |
+| 9 11f00d9 | 147.3 | 196.7 | 77.2 | 11.9 / 3.0 |
+| 10 3472557 | 145.2 | 195.4 | 76.4 | 13.2 / 3.5 |
+| 11 035b11e | 146.9 | 198.1 | 80.5 | 11.4 / 3.2 |
+| 12 d8da015 | 151.6 | 198.4 | 78.4 | 9.7 / 3.0 |
+| 13 aec16ec | 153.6 | 197.1 | 79.0 | 11.3 / 3.2 |
+
+Segment 1 is a fourteen-commit bundle (verify row-direct, raw
+templates, the srem power-of-two fix 5dd6ed3, inline reject
+counters, wider multi-call inline): backend work drops 9.0s,
+verify 24.0 to 16.0 and its process phase 13.7 to 6.4, but cold
+wall does not move because `as` (about 79s) and the frontend
+dominate. Segments 2-13 are flat as predicted. Inline refusal
+buckets at segment 1: 411,159 sites, 1,492 expanded, sig_kind
+408,868 (99.4%), site_budget 593, body_gt64 84, multi_call_gt4
+49 -- widening inline has a low ceiling on ococ. Constprop at
+segment 1: srem matches stock on and off (5dd6ed3 fixed it), but
+backend work is 91.3s on against 79.3s off, about 12s of cold
+compile for an 81KB smaller binary, so `SA_NO_CONSTPROP=1`
+stays, now for cost rather than correctness.
+
+From segment 14 (398220b, cache key once + manifest single-read)
+cold CPU jumps to the 250-303 band and batch wall goes 51.9 to
+132.3s while the per-chunk timing sum only moves 79 to 86s --
+the parent computing 326 cache keys/manifests serially before
+fork, outside per-file timing, is the standing hypothesis
+(relay 66491 to bear); 77e88e4's child-side cache keying is the
+fix for exactly that shape. Parallel load from other agents
+polluted wall and CPU from segment 14 on, so per-segment
+performance attribution past 13 is void and only correctness is
+claimed: segments 0-31 each passed srem and ococ
+`--version`/`--help`, and segments 32-65 (the rest of the queue
+plus the extension through direct .o, the movsx fix 0c78d59 and
+bear's head f4454a7) each rebuilt the backend and matched stock
+on srem, hello and maps_sets, 34 of 34. The pin is f4454a7;
+direct .o is ready in the backend behind `--emit-obj` with `as`
+fallback, and the splitter still takes the `.s` path until
+object mode lands. Evidence is in
+komodo-evidence/pin-raise-0.1.31/.
+
+The gate at f4454a7 with defaults is 213 passed / 3 failed:
+`33_exn_control` and `55_polyvariant_basic` segfault and the gc
+stress fails on the same program. Bisect over the 78 commits:
+55 first breaks at 623d977 (depth-2 transitive inlining), 33 at
+b30fa90 (body 128 / multi 8 widening the same shape), and
+`SA_INLINE_DEPTH2=0` alone makes both match stock at the pin.
+compile.sh therefore defaults depth-2 off, like constprop, until
+bear fixes it; the backend cache key carries the switch.
