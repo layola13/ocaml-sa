@@ -19,13 +19,22 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm 54dc542, raised from 5333edd
-# (muse set the target 2026-12-19). The one commit on top makes
-# a view Assign a move in the referee, rejecting mut-view
-# aliasing; the frontend only emits i64/ptr, and a scan of the
-# 336 .sa files from the ococ 0.1.48 build found view only in
-# string literals, so generated code has no view-copy pattern
-# for the change to bite on.
+# The backend pin is bear-ocaml-asm 6dfa456, raised from 54dc542
+# for the pty retest (bear 67809): sa_pty_spawn and
+# sa_pty_spawn_cwd stage argv in an mmap sized to the vector
+# (4096 entries, 1MiB one string, 4MiB total, ERR_NOMEM past
+# that) instead of the unchecked 7.9KB area an ordinary server
+# environment overflowed, and stdlib/unix.ml's spawn budget now
+# mirrors those caps. The chain from 54dc542 also brings the
+# store ^reg move (947c9d5), the atomic_store ^reg move
+# (051aef8) and the direct-.o encoder cuts (504a75f, 5ab3af2,
+# d7068cf); those were queued pin raises, so this raise carries
+# them together and the acceptance readings say so. Below that,
+# 54dc542 made a view Assign a move in the referee, rejecting
+# mut-view aliasing; the frontend only emits i64/ptr, and a scan
+# of the 336 .sa files from the ococ 0.1.48 build found view
+# only in string literals, so generated code has no view-copy
+# pattern for that change to bite on.
 # The f4454a7-to-5333edd chain brings the cache_key single-file
 # fast path (5333edd), the double-take slot fix (7ea9b79), the
 # term_restore and unsetenv exits (a9b027e), the depth-2 frame
@@ -38,7 +47,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-54d/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-6df/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)
