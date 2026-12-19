@@ -531,6 +531,16 @@ let clear_close_on_exec fd =
   if r < 0 then fail (-r) "set_close_on_exec" "";
   cloexec_set fd false
 
+(* Kernel flag and registry together, for descriptors this layer
+   just created. The registry alone was enough for our own spawn
+   and exec routes, which close by number, but the flag itself
+   stayed clear, so /proc/self/fdinfo disagreed with stock and any
+   descriptor that reached a real execve another way leaked.
+   ococ 0.1.42's test_cloexec caught the listener this way. *)
+let apply_cloexec fd b =
+  ignore (u_fcntl fd 2 (if b then 1 else 0));
+  cloexec_set fd b
+
 let in_channel_of_descr fd = chan_in fd
 let out_channel_of_descr fd = chan_out fd
 let descr_of_in_channel ic = fd_of_chan_in ic
@@ -1832,7 +1842,7 @@ let pipe ?cloexec () =
   let r = u_pipe (if cloexec = Some true then 524288 else 0) in
   if r.(2) < 0 then fail (-r.(2)) "pipe" "";
   (match cloexec with
-   | Some b -> cloexec_set r.(0) b; cloexec_set r.(1) b
+   | Some b -> apply_cloexec r.(0) b; apply_cloexec r.(1) b
    | None -> ());
   (r.(0), r.(1))
 
@@ -2901,7 +2911,7 @@ let socket ?cloexec domain kind _protocol =
   if r.(2) <> 0 then fail 24 "socket" "";
   ignore (raw_close r.(1));
   remember_sock r.(0) (fresh_state domain);
-  (match cloexec with Some b -> cloexec_set r.(0) b | None -> ());
+  (match cloexec with Some b -> apply_cloexec r.(0) b | None -> ());
   r.(0)
 
 let socketpair ?cloexec domain kind _protocol =
@@ -2916,7 +2926,7 @@ let socketpair ?cloexec domain kind _protocol =
       remember_sock fd st)
     [ r.(0); r.(1) ];
   (match cloexec with
-   | Some b -> cloexec_set r.(0) b; cloexec_set r.(1) b
+   | Some b -> apply_cloexec r.(0) b; apply_cloexec r.(1) b
    | None -> ());
   (r.(0), r.(1))
 
@@ -2945,10 +2955,18 @@ let apply_pending fd st =
   if st.sk_nonblock || List.mem fd !nonblock_fds then ignore (u_nonblock fd 1)
 
 let materialize fn fd st real_fd =
+  (* dup2 clears close-on-exec on the target, and dup_to drops the
+     registry entry to match, so a flag set on the placeholder
+     (set_close_on_exec before bind, the ordinary listener shape)
+     has to be carried across by hand, like nonblock in
+     apply_pending. Without this the listener leaked into every
+     child the kernel exec'd and fdinfo showed no O_CLOEXEC. *)
+  let clo = List.mem fd (cloexec_list ()) in
   if real_fd <> fd then begin
     dup_to fn real_fd fd;
     ignore (raw_close real_fd)
   end;
+  if clo then apply_cloexec fd true;
   st.sk_real <- true;
   apply_pending fd st
 
@@ -3043,7 +3061,7 @@ let accept ?cloexec fd =
       cst.sk_peer <- Some addr;
       cst.sk_bound <- st.sk_bound;
       remember_sock r.(0) cst;
-      (match cloexec with Some b -> cloexec_set r.(0) b | None -> ());
+      (match cloexec with Some b -> apply_cloexec r.(0) b | None -> ());
       (r.(0), addr)
 
 let shutdown fd cmd =
