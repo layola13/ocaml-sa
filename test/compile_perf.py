@@ -218,9 +218,13 @@ def main():
         return int(m.group(1)) if m else -1
 
     def batch(stderr):
+        # The stats line grew a direct-o fallback count when
+        # direct .o became the default; parse it rather than
+        # letting the old shape silently read as no batch at all.
         m = re.search(r"backend batch [^\n]*?\((\d+) files, "
-                      r"(\d+) cache hits, (\d+) misses\)", stderr)
-        return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1)
+                      r"(\d+) cache hits, (\d+) misses, "
+                      r"(\d+) direct-o fallbacks\)", stderr)
+        return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1, -1)
 
     proj2 = os.path.join(WORK, "locs")
     os.makedirs(proj2)
@@ -241,8 +245,8 @@ def main():
     r = build2()
     check("locs cold build", r.returncode == 0, r.stderr[-300:])
     check("locs cold output", run([out2]).stdout == "11 6 101\n")
-    files, hits, misses = batch(r.stderr)
-    check("backend batch ran cold", files > 0 and misses == files,
+    files, hits, misses, fallbacks = batch(r.stderr)
+    check("backend batch ran cold", files > 0 and misses == files and fallbacks == 0,
           r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "")
 
     a_src("2")                      # same length: the old cache coped
@@ -263,20 +267,22 @@ def main():
     # Only bear's content cache can see that.
     a_src("2")
     r = build2()
-    files, hits, misses = batch(r.stderr)
+    files, hits, misses, fallbacks = batch(r.stderr)
     check("reverted chunk hits the backend cache",
-          r.returncode == 0 and hits >= 1,
-          "files=%d hits=%d misses=%d" % (files, hits, misses))
+          r.returncode == 0 and hits >= 1 and fallbacks == 0,
+          "files=%d hits=%d misses=%d fallbacks=%d"
+          % (files, hits, misses, fallbacks))
     check("reverted output", run([out2]).stdout == "12 6 102\n")
 
     # Deleting the units directory throws away every .o and stamp,
     # and the project build directory still has the backend cache.
     shutil.rmtree(out2 + ".units")
     r = build2()
-    files, hits, misses = batch(r.stderr)
+    files, hits, misses, fallbacks = batch(r.stderr)
     check("deleted units, backend cache serves every chunk",
-          r.returncode == 0 and files > 0 and misses == 0,
-          "files=%d hits=%d misses=%d" % (files, hits, misses))
+          r.returncode == 0 and files > 0 and misses == 0 and fallbacks == 0,
+          "files=%d hits=%d misses=%d fallbacks=%d"
+          % (files, hits, misses, fallbacks))
     check("rebuilt output", run([out2]).stdout == "12 6 102\n")
 
     # A real interface change: a new exported value. B and Main
