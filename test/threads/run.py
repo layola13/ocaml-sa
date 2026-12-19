@@ -9,7 +9,14 @@ process with its code, at_exit and all -- that was the known-fail
 this case was written for, so the variants run for real now."""
 import os, subprocess, sys, shutil
 HERE=os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.dirname(os.path.dirname(HERE))
-WORK=os.path.join(ROOT,"test/_work/threads"); KNOWN={"19_churn_stack":"churn and 128 parked pass; 100000 non-tail frames segfault on the 8MiB machine stack (10000 fine, 20000 not), a frame-size reading for the performance section, not a silent pass"}
+WORK=os.path.join(ROOT,"test/_work/threads")
+# 19_churn_stack was the known-fail here for a long time: churn and
+# 128 parked passed, and 100000 non-tail frames segfaulted on the
+# 8MiB stack main inherited from ulimit. Main now runs on a thread
+# with a stack of its own and workers get the same size, so the
+# case matches stock whole and the entry is gone rather than
+# narrowed.
+KNOWN={}
 def run(cmd,cwd,t=60):
     try: return subprocess.run(cmd,cwd=cwd,capture_output=True,timeout=t)
     except subprocess.TimeoutExpired as e: return subprocess.CompletedProcess(cmd,-99,e.stdout or b"",(e.stderr or b"")+b"TIMEOUT")
