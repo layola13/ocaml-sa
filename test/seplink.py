@@ -197,11 +197,19 @@ def main():
         # The heap and the sa_std tables exist in exactly one object.
         # This is the check that catches the failure mode which runs.
         holders = []
-        for c in man["chunks"]:
-            s = open(os.path.join(out + ".units", c["name"] + ".s")).read()
+        objects = [c["name"] for c in man["chunks"]]
+        if man.get("runtime_prelude"):
+            objects.append("runtime-prelude")
+        for name in objects:
+            s = open(os.path.join(out + ".units", name + ".s")).read()
             if "\nsa_heap:" in s or "\nsa_modstate_tab:" in s or "\n_start:" in s:
-                holders.append(c["name"])
-        check("one_heap_one_start", holders == ["runtime"], "(%s)" % holders)
+                holders.append(name)
+        # Object mode puts the prelude in its own --runtime object;
+        # the legacy strip kept it inside the runtime chunk. Either
+        # way exactly one object holds the heap and _start.
+        want = (["runtime-prelude"] if man.get("asm_mode") == "object"
+                else ["runtime"])
+        check("one_heap_one_start", holders == want, "(%s)" % holders)
         # A second build with nothing moved reuses every object.
         if build(proj, out):
             man2 = json.load(open(out + ".units/manifest.json"))
@@ -358,6 +366,32 @@ sa_heap_cursor: .quad 0
           removed == ["ocaml_init_X_1"]
           and not any("ocaml_init_X_1:" in l for l in lines)
           and any("sa_f_ocaml_fn_x_1:" in l for l in lines))
+
+    # The object path's own guards. A unit that comes back carrying
+    # a prelude or a stub means the backend ignored --object, and
+    # linking it would give the unit a private heap; the prelude
+    # checks are the same two the strip always ran, now shared.
+    for label, data in (("start", b"    .text\n_start:\n    ret\n"),
+                        ("stub", b"# ocaml-sci stub for extern x: exits 99\n"),
+                        ("heap_equ", b".equ SA_HEAP_BYTES, 1\n")):
+        try:
+            su.check_object_asm("X", data)
+            check("guard_object_" + label, False, "(accepted)")
+        except SystemExit:
+            check("guard_object_" + label, True)
+    # String data is not a prelude: .ascii is indented and escaped.
+    su.check_object_asm("X", b'    .ascii "_start: stub"\n')
+    check("guard_object_string_data", True)
+    try:
+        su.check_prelude_asm("_start:\n    lea rax, [rip + sa_text_end]\n", [])
+        check("guard_prelude_bounds", False, "(accepted)")
+    except SystemExit:
+        check("guard_prelude_bounds", True)
+    try:
+        su.check_prelude_asm("_start:\n    ret\n", ["sa_nosuch_builtin"])
+        check("guard_prelude_missing", False, "(accepted)")
+    except SystemExit:
+        check("guard_prelude_missing", True)
 
     print("\n%d passed, %d failed%s" % (passed, len(failed),
           (" (" + " ".join(failed) + ")") if failed else ""))

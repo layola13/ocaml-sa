@@ -156,11 +156,13 @@ def check(a, cmd, t0):
         sa_env = hashlib.sha256(json.dumps(sorted(
             (k, v) for k, v in os.environ.items()
             if k.startswith("SA_"))).encode()).hexdigest()
-        tail = "%s %s %s constprop=%s saenv=%s ld=%s" % (
+        tail = "%s %s %s constprop=%s saenv=%s ld=%s mode=%s" % (
             backend_id,
             os.environ.get("OCAML_SA_UNIT_LINES", "60000"),
             os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
-            os.environ.get("SA_NO_CONSTPROP", ""), sa_env, linker)
+            os.environ.get("SA_NO_CONSTPROP", ""), sa_env, linker,
+            "legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
+            else "object")
         stamp = open(a.stamp).read().strip()
     except OSError:
         return 3

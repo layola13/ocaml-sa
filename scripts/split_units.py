@@ -56,8 +56,24 @@ safe to cut a large unit further by size, and safe to keep going
 when a function turns out to be shared or orphaned. Those cases
 are recorded in the manifest instead of being silently absorbed.
 
-The one place this has to know about the backend's output is the
-prelude. build-asm has no object mode: every .s carries the heap
+The backend's object mode (docs/OBJECT_MODE.md in ocaml-sci, in
+the f8a20a0 pin) is the default path now. Every chunk goes
+through build-asm --object, which emits only its functions and
+read-only consts, exports the bare-name alias beside each
+sa_f_ definition, and leaves declared externs and the heap
+helpers as undefined symbols; one extra --runtime invocation,
+fed nothing but the extern heads the program declared, produces
+the prelude object that defines the builtins, the runtime state,
+sa_heap_alloc and _start exactly once. The chunk .sa files did
+not change shape for this -- the runtime chunk still declares
+every extern, which an object unit simply leaves undefined --
+so the partition, the identities (past the mode in the stamp
+inputs) and bear's batch cache all carry over, and direct .o
+emission will land behind the same invocation with no text for
+this script to touch.
+
+OCAML_SA_LEGACY_STRIP=1 keeps the path this replaced, for
+bisection against a backend or a mode regression. There, every .s carries the heap
 allocator, _start when main is present, an implementation for each
 declared builtin extern, a loud exit-99 stub for each extern it does
 not know, and .data/.bss for the heap and every sa_std table, almost
@@ -75,14 +91,22 @@ defines a function as sa_f_<name>, so each object aliases the bare
 name of every function it defines.
 
 Every assumption above is guarded at build time rather than
-trusted. A chunk whose kept assembly references a local label the
-strip removed (SA `alloc` would do it, by reaching for the heap
-allocator), a builtin extern the runtime prelude did not define, a
-prelude that validates code pointers against its own text bounds,
-or a partition that loses a function all stop the build with the
-name that tripped them. The proper fix is an object mode in the
-backend, and docs/SEPLINK.md writes that ask down; until it exists,
-loud and checked beats waiting.
+trusted, in both modes, though the object path needs far less
+guarding because there is no strip to get wrong. A builtin extern
+the runtime prelude did not define and a prelude that validates
+code pointers against its own text bounds stop the build by name
+either way (check_prelude_asm). An object unit that comes back
+carrying a prelude or an exit-99 stub -- a backend that ignored
+--object would do exactly that, and linking it would give the
+unit a private heap -- dies here too. A reference to a local
+label nobody defined needs no Python guard any more: --object
+turns the heap helpers into real symbols, `as` carries an
+undefined .L name into the object rather than dropping it, and
+the linker stops with the symbol and the object that named it
+(measured, not assumed). That guard was about four seconds of
+CPU on the big target's text, and the linker does it for free. The legacy path
+keeps its local-label guard, because there the strip is what
+could have removed the label.
 
 DCE hands this script an index of the items it kept
 (docs/DCE-INCREMENTAL.md), so the usual build slices chunk text out
@@ -180,6 +204,17 @@ AMP_REF = re.compile(r"&(%s)" % IDENT)
 def die(msg):
     sys.stderr.write("ocaml-sa: separate: %s\n" % msg)
     sys.exit(1)
+
+
+def asm_mode():
+    # "object" drives bear's --object/--runtime; "legacy-strip"
+    # is the text surgery it replaced, kept behind an environment
+    # switch for bisection. The mode rides in the stamp inputs and
+    # the build stamp's tail, so switching rebuilds instead of
+    # serving the other path's objects. scripts/frontend_cache.py
+    # spells the tail the same way; keep them in step.
+    return ("legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
+            else "object")
 
 
 # ---------- the items: DCE's index, or the text itself ----------
@@ -1045,29 +1080,62 @@ def check_local_refs(name, lines):
     check_local_refs_text(name, "\n".join(lines))
 
 
+def check_prelude_asm(text, extern_names):
+    """The two prelude checks, shared by --runtime and the strip.
+
+    The prelude must define every builtin the program declared --
+    --runtime emits no stub for a name it does not know, and the
+    linker would eventually say so, but by then the name is one
+    undefined symbol among thousands of lines of build output --
+    and it must not validate code pointers against its own text,
+    because a unit's functions are not inside those bounds.
+    sa_task_spawn is the backend helper that did that in whole-
+    program mode; --runtime drops the range check and keeps the
+    null check, and threads are the reason to keep watching it
+    rather than trusting the mode's promise.
+    """
+    if "sa_text_end]" in text or "sa_text_begin]" in text:
+        die("the runtime prelude checks code pointers against "
+            "sa_text_begin/sa_text_end, which cover only the runtime "
+            "object once units link separately. That check needs "
+            "linker-provided bounds or none at all; see "
+            "docs/SEPLINK.md.")
+    defined = set(LABEL_TEXT.findall(text))
+    missing = [n for n in extern_names if n not in defined]
+    if missing:
+        die("the backend defines no builtin for %s, so the single "
+            "file would have carried an exit-99 stub. Separate "
+            "linking refuses to invent one."
+            % ", ".join(sorted(missing)))
+
+
+# What an object unit must never carry. A backend that ignored
+# --object, or a regression in the mode itself, would hand back
+# the whole-program shape: _start, the heap's .equ and state, and
+# exit-99 stubs that shadow real definitions in other objects.
+# Linking that runs and is wrong, which is the one outcome the
+# guards exist to refuse. Three anchored byte searches in C, on
+# text already in hand for the line count, is the whole price.
+OBJECT_FORBIDDEN = re.compile(
+    rb"(?m)^(_start:|# ocaml-sci stub for extern |\.equ SA_HEAP_BYTES)")
+
+
+def check_object_asm(name, data):
+    m = OBJECT_FORBIDDEN.search(data)
+    if m:
+        die("%s came back from --object carrying %r, which belongs "
+            "to the runtime prelude or to no object at all. The "
+            "backend ignored the mode or regressed in it; refusing "
+            "to link a unit with a private heap or a stub shadowing "
+            "a real definition." % (name, m.group(1).decode()))
+
+
 def finish_asm(chunk, text, extern_names):
     text, stubs = strip_stubs_text(text)
     glue = []
     if chunk["runtime"]:
-        # The prelude stays whole. Two checks before it does: it must
-        # define every builtin the program declared, and it must not
-        # validate code pointers against its own text, because a
-        # unit's functions are not inside those bounds. sa_task_spawn
-        # is the backend helper that does that today, and threads are
-        # the reason to keep watching it.
-        if "sa_text_end]" in text or "sa_text_begin]" in text:
-            die("the runtime prelude checks code pointers against "
-                "sa_text_begin/sa_text_end, which cover only the runtime "
-                "object once units link separately. That check needs "
-                "linker-provided bounds or none at all; see "
-                "docs/SEPLINK.md.")
-        defined = set(LABEL_TEXT.findall(text))
-        missing = [n for n in extern_names if n not in defined]
-        if missing:
-            die("the backend defines no builtin for %s, so the single "
-                "file would have carried an exit-99 stub. Separate "
-                "linking refuses to invent one."
-                % ", ".join(sorted(missing)))
+        # The prelude stays whole, after the checks both modes share.
+        check_prelude_asm(text, extern_names)
         glue.append("# builtins the units call by bare name")
         for n in sorted(extern_names):
             glue.append("    .globl %s" % n)
@@ -1122,7 +1190,7 @@ BATCH_LINE = re.compile(
 FILE_LINE = re.compile(r"^\[timing\] build-asm load_parse=.* total=([0-9.]+)s")
 
 
-def run_backend_batch(backend, paths, jobs, cache_dir):
+def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     """Every stale chunk through one backend invocation.
 
     bear's batch mode (9449e68, in the f8a20a0 pin) forks its own
@@ -1150,16 +1218,22 @@ def run_backend_batch(backend, paths, jobs, cache_dir):
 
     Direct .o emission is U1 in this pin (25bb4f0): a parser, an
     instruction ADT and shape classification behind SA_OBJ_STATS,
-    observation only, and only in --object mode. There's nothing
-    to switch on here yet, and this script doesn't pretend
-    otherwise; the batch pool and the cache are the parts bear
-    has shipped that a build can use, and the encoder will land
-    behind the same invocation.
+    observation only, and only in --object mode. Object mode is
+    what this script drives by default now, so the encoder lands
+    behind this same invocation as one more flag; the runtime
+    prelude stays on as either way, because x87, lock, rep and
+    syscall live there and nowhere else.
     """
     if not paths:
         return {"wall_s": 0.0, "work_s": 0.0, "hits": 0, "misses": 0,
                 "files": 0}
     cmd = [backend, "build-asm", "--timing", "--jobs", str(jobs)]
+    if mode == "object":
+        # The mode is in bear's cache key (the flags string), so a
+        # cache shared with legacy builds cannot serve a
+        # whole-program .s to an object build or the reverse
+        # (measured: switching modes misses, switching back hits).
+        cmd.append("--object")
     if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
         cmd += ["--cache-dir", cache_dir]
     cmd += paths
@@ -1198,22 +1272,37 @@ def run_backend_batch(backend, paths, jobs, cache_dir):
 
 
 def finish_chunk(job):
-    # The backend already ran, in one batch; this is the Python
-    # half -- the prelude strip, the guards, the glue -- plus as.
+    # The backend already ran, in one batch; this is what remains
+    # on the Python side -- a guard in object mode, the whole
+    # strip and glue in legacy mode -- plus as.
     # The job is plain data so it can cross to a process worker.
-    name, runtime, func_names, sa_path, extern_names, digest = job
+    name, runtime, func_names, sa_path, extern_names, digest, mode = job
     chunk = {"name": name, "runtime": runtime, "funcs": func_names}
     s_path = sa_path[:-3] + ".s"
     o_path = sa_path[:-3] + ".o"
     stamp_path = sa_path[:-3] + ".stamp"
     t0 = time.time()
-    text = open(s_path).read()
-    finished, stubs = finish_asm(chunk, text, extern_names)
-    finish_s = time.time() - t0
-    open(s_path, "w").write(finished)
+    if mode == "object":
+        # No surgery: the backend emitted this unit's functions,
+        # its consts and its bare-name aliases, and left the rest
+        # undefined for the linker. What remains is the forbidden-
+        # shape check and the line count, both over bytes, and
+        # then as. An undefined local label survives into the
+        # object and the linker names it, which is the loud guard
+        # the strip used to need Python for.
+        data = open(s_path, "rb").read()
+        check_object_asm(name, data)
+        finish_s = time.time() - t0
+        stubs, asm_lines = [], data.count(b"\n")
+    else:
+        text = open(s_path).read()
+        finished, stubs = finish_asm(chunk, text, extern_names)
+        finish_s = time.time() - t0
+        open(s_path, "w").write(finished)
+        asm_lines = finished.count("\n")
     t_as = run(["as", "-o", o_path, s_path])
     open(stamp_path, "w").write(digest + "\n")
-    return name, t_as, False, finish_s, stubs, finished.count("\n")
+    return name, t_as, False, finish_s, stubs, asm_lines
 
 
 def choose_linker():
@@ -1258,8 +1347,69 @@ def sa_env_digest():
         json.dumps(sa_env_items()).encode()).hexdigest()
 
 
+def build_runtime_prelude(a, directory, pieces, extern_names,
+                          stamp_inputs):
+    """The one --runtime object: builtins, state, heap, _start.
+
+    Its .sa is nothing but the preamble and the extern heads the
+    program declared, because --runtime suppresses user functions
+    and consts by design and emits a builtin because it was
+    declared. The hand-written runtime and main are an ordinary
+    --object chunk beside it, which is the split the legacy path
+    could not make: there the runtime chunk had to carry the
+    prelude and the functions together, since the strip kept or
+    dropped the prelude whole.
+
+    The stamp is the heads under the same stamp inputs the chunks
+    carry, so a program that starts calling a new builtin, a
+    rebuilt backend or an emission switch all rebuild it, and an
+    edit that touches none of those does not. The runtime chunk's
+    own identity already includes these heads, so the build stamp
+    needs no separate term for the prelude. The object stays on
+    `as` permanently, direct .o or not: the prelude is where x87,
+    lock, rep, syscall and the .equ heap sizing live, a few
+    percent of the instructions and nearly all of the shapes.
+    """
+    sa_path = os.path.join(directory, "runtime-prelude.sa")
+    s_path = os.path.join(directory, "runtime-prelude.s")
+    o_path = os.path.join(directory, "runtime-prelude.o")
+    stamp_file = os.path.join(directory, "runtime-prelude.stamp")
+    h = hashlib.sha256()
+    h.update(b"ocaml-sa-runtime-prelude-1\n")
+    h.update(stamp_inputs)
+    for piece in pieces:
+        h.update(b"\n")
+        h.update(piece)
+    digest = h.hexdigest()
+    info = {"name": "runtime-prelude", "cached": False,
+            "backend_s": 0.0, "as_s": 0.0, "asm_lines": None}
+    if (not os.environ.get("OCAML_SA_NO_CACHE")
+            and os.path.exists(sa_path) and os.path.exists(o_path)
+            and os.path.exists(stamp_file)
+            and open(stamp_file).read().strip() == digest):
+        info["cached"] = True
+        return o_path, info
+    with open(sa_path, "wb") as f:
+        for piece in pieces:
+            f.write(piece)
+            f.write(b"\n")
+    info["backend_s"] = round(run(
+        [a.backend, "build-asm", "--runtime", sa_path, "-o", s_path]), 3)
+    text = open(s_path).read()
+    check_prelude_asm(text, extern_names)
+    if not re.search(r"(?m)^_start:", text):
+        die("the --runtime prelude defines no _start, so nothing "
+            "would enter the program. The backend ignored the mode "
+            "or regressed in it.")
+    info["asm_lines"] = text.count("\n")
+    info["as_s"] = round(run(["as", "-o", o_path, s_path]), 3)
+    open(stamp_file, "w").write(digest + "\n")
+    return o_path, info
+
+
 def build_chunks(a, chunks, work, jobs, directory, build_stamp,
-                 stamp_path, results, linker):
+                 stamp_path, results, linker, mode="object",
+                 prelude=None):
     # Longest first. Chunk order is unit order, and the biggest
     # chunks (Cli, Tui_app, Server_handlers) sit at the end of it,
     # so the old schedule saved its longest jobs for the tail. The
@@ -1270,9 +1420,19 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
     # parallel phase, which the cold readings showed as backend work
     # that would not divide by the job count.
     work.sort(key=lambda w: -w[0])
+    prelude_info, prelude_o = None, None
+    if mode == "object":
+        # First, so a builtin the backend cannot define stops the
+        # build before hundreds of chunks compile for a program
+        # that will not link, and even when no chunk was stale:
+        # the binary may be what went missing, and the prelude's
+        # own stamp decides whether that costs a backend run or a
+        # stat.
+        prelude_o, prelude_info = prelude()
     backend_batch = run_backend_batch(
         a.backend, [w[1][3] for w in work], jobs,
-        a.backend_cache_dir or os.path.join(directory, ".backend-cache"))
+        a.backend_cache_dir or os.path.join(directory, ".backend-cache"),
+        mode)
     if work:
         if jobs > 1 and len(work) > 1:
             with concurrent.futures.ProcessPoolExecutor(
@@ -1284,13 +1444,16 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
                 r = finish_chunk(job)
                 results[r[0]] = r[1:]
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
+    if prelude_o:
+        objects = [prelude_o] + objects
     t_ld = run([linker, "-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
-    return backend_batch, t_ld
+    return backend_batch, t_ld, prelude_info
 
 
 def write_manifest(a, chunks, results, notes, source, jobs, t_split,
-                   t_ld, backend_batch, directory, t0, linker):
+                   t_ld, backend_batch, directory, t0, linker,
+                   mode="object", prelude_info=None):
     manifest = []
     for ch in chunks:
         ta, cached, finish_s, stubs, asm_lines = results[ch["name"]]
@@ -1328,7 +1491,8 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
         })
     doc = {"source": "<stream>" if a.sa == "-" else os.path.basename(a.sa), "items_from": source,
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
-           "jobs": jobs, "linker": linker,
+           "jobs": jobs, "linker": linker, "asm_mode": mode,
+           "runtime_prelude": prelude_info,
            "notes": notes, "chunks": manifest,
            "split_s": round(t_split, 3), "ld_s": round(t_ld, 3),
            "backend_batch": {k: (round(v, 3) if isinstance(v, float) else v)
@@ -1388,19 +1552,21 @@ def main():
     # bear's batch cache serving the .s; the alternative is objects
     # quietly outliving the setting that built them.
     constprop = os.environ.get("SA_NO_CONSTPROP", "")
+    mode = asm_mode()
     linker = choose_linker()
     st0 = os.stat(a.backend)
     stamp_inputs = json.dumps(
-        [backend_identity(a.backend, st0), sa_env_items()]).encode()
+        [backend_identity(a.backend, st0), sa_env_items(),
+         mode]).encode()
     # The linker is in the build stamp's tail, not in chunk
     # identities: switching it must relink, not rebuild objects
     # that did not change, and not reuse the other linker's binary
     # under a stamp that cannot tell them apart. The tail is
     # spelled the same in scripts/frontend_cache.py's hot cutoff.
-    stamp_tail = "%s %d %d constprop=%s saenv=%s ld=%s" % (
+    stamp_tail = "%s %d %d constprop=%s saenv=%s ld=%s mode=%s" % (
         backend_identity(a.backend, st0),
         a.budget_lines, a.budget_funcs, constprop, sa_env_digest(),
-        linker)
+        linker, mode)
     stamp_path = os.path.join(directory, ".build-stamp")
     streamed = a.sa == "-"
     drain = None
@@ -1592,6 +1758,27 @@ def main():
             else:
                 extern_names_all = [n.decode() for n in externs]
         return extern_names_all
+
+    def prelude_pieces():
+        # The --runtime .sa: a comment, the preamble, and every
+        # extern head the program declared, in program order. A
+        # partition record spells the heads as the runtime chunk's
+        # extern spans -- foreign function declarations are their
+        # own list there, which is exactly the distinction the
+        # prelude needs, since an init chunk declared to --runtime
+        # would be a builtin it cannot define.
+        out = [b"// runtime prelude, the externs the program "
+               b"declared, for build-asm --runtime"]
+        out.extend(preamble)
+        if partitioned:
+            runtime = next(ch for ch in chunks if ch["runtime"])
+            spans = runtime["extern_spans"]
+            for i in range(0, len(spans), 2):
+                out.append(view[spans[i]:spans[i + 1]])
+        else:
+            for name in sorted(externs, key=orders.__getitem__):
+                out.append(externs[name].head_piece(view))
+        return out
     manifest, work, results = [], [], {}
     chunk_digests = []
     for ch in chunks:
@@ -1660,7 +1847,7 @@ def main():
                 f.write(b"\n")
         work.append((ch["sa_lines"],
                      (ch["name"], ch["runtime"], func_names, path,
-                      all_extern_names(), digest)))
+                      all_extern_names(), digest, mode)))
     mark("chunks")
     if split_timing:
         for (l0, t_a), (l1, t_b) in zip(marks, marks[1:]):
@@ -1686,17 +1873,21 @@ def main():
             and not os.environ.get("OCAML_SA_NO_CACHE")):
         backend_batch = {"wall_s": 0.0, "work_s": 0.0, "hits": 0,
                          "misses": 0, "files": 0}
-        t_ld = 0.0
+        t_ld, prelude_info = 0.0, None
         if a.stats:
             sys.stderr.write(
                 "ocaml-sa: separate: chunks unchanged; %s is already "
                 "this build, ld skipped\n" % a.out)
     else:
-        backend_batch, t_ld = build_chunks(
+        backend_batch, t_ld, prelude_info = build_chunks(
             a, chunks, work, jobs, directory, build_stamp, stamp_path,
-            results, linker)
+            results, linker, mode,
+            prelude=lambda: build_runtime_prelude(
+                a, directory, prelude_pieces(), all_extern_names(),
+                stamp_inputs))
     write_manifest(a, chunks, results, notes, source, jobs, t_split,
-                   t_ld, backend_batch, directory, t0, linker)
+                   t_ld, backend_batch, directory, t0, linker, mode,
+                   prelude_info)
 
 
 if __name__ == "__main__":
