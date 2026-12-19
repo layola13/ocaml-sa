@@ -228,7 +228,7 @@ def main():
           r.stderr[-300:])
 
     # Summary tables pack at the width their values need
-    # (dce-summary-5): one byte for a small function's counts, two
+    # (dce-summary-6): one byte for a small function's counts, two
     # or three where registers, references, operands or line
     # offsets outgrow it, sign-extended where the table is signed.
     # A width chosen or decoded wrong truncates a value the
@@ -255,6 +255,31 @@ def main():
           r.returncode == 0 and run([out]).stdout == want,
           repr(run([out]).stdout) + " want " + repr(want))
     same_without_summary_cache("packed widths")
+
+    # A torn summary is a miss, not a failure and not a wrong
+    # answer: summaries are read whole and decoded from the bytes
+    # (dce-summary-6), so a truncated file raises in the decoder,
+    # the fragment is recomputed, and the output is the cached
+    # build's output byte for byte. Truncate the largest few
+    # summaries and empty one outright.
+    dce_dir = os.path.join(proj, "_ocaml_sa_build", ".unit-cache", "dce")
+    summaries = sorted(
+        (os.path.join(dce_dir, f) for f in os.listdir(dce_dir)
+         if f.endswith(".dce")),
+        key=os.path.getsize, reverse=True)
+    check("summaries on disk to tear", len(summaries) >= 4,
+          "%d files" % len(summaries))
+    for f in summaries[:3]:
+        with open(f, "r+b") as fh:
+            fh.truncate(10)
+    with open(summaries[3], "wb"):
+        pass
+    r = build()
+    check("torn summaries recompute and answer",
+          r.returncode == 0 and run([out]).stdout == want,
+          repr(run([out]).stdout) + " want " + repr(want)
+          + r.stderr[-300:])
+    same_without_summary_cache("torn summaries")
 
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0

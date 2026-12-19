@@ -336,6 +336,54 @@ let[@inline] packed_get_signed b i =
 let packed_len b =
   (Bytes.length b - 1) / Char.code (Bytes.unsafe_get b 0)
 
+(* The same packed table at an offset inside a larger blob. A
+   classification's eight tables and a function parse's three used
+   to be eight and three separate bytes blocks; on the big target
+   that was about 270k small blocks for the summary reader to
+   allocate and the collector to scan on every edit, for tables
+   that are always read together. They now travel concatenated in
+   one blob per function, offsets in the record, and these
+   accessors read a table where it sits. The width byte is at the
+   table's own start, exactly as before. *)
+let[@inline] packed_get_at b base i =
+  let w = Char.code (Bytes.unsafe_get b base) in
+  let o = base + 1 + i * w in
+  if w = 2 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+  else if w = 1 then Char.code (Bytes.unsafe_get b o)
+  else if w = 4 then
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+    lor (Char.code (Bytes.unsafe_get b (o + 3)) lsl 24)
+  else
+    Char.code (Bytes.unsafe_get b o)
+    lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+    lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+
+let[@inline] packed_get_signed_at b base i =
+  let w = Char.code (Bytes.unsafe_get b base) in
+  let v = packed_get_at b base i in
+  if v >= 1 lsl (8 * w - 1) then v - (1 lsl (8 * w)) else v
+
+(* Concatenate table bytes into one blob, answering each part's
+   offset. Parts are never empty: a packed table carries at least
+   its width byte, and the raw class/kind tables are sized by the
+   body, so an offset always names a table start. *)
+let blob_of parts =
+  let total = List.fold_left (fun a b -> a + Bytes.length b) 0 parts in
+  let blob = Bytes.create total in
+  let offsets = Array.make (List.length parts) 0 in
+  let pos = ref 0 in
+  List.iteri
+    (fun i part ->
+      offsets.(i) <- !pos;
+      Bytes.blit part 0 blob !pos (Bytes.length part);
+      pos := !pos + Bytes.length part)
+    parts;
+  (blob, offsets)
+
 (* Instruction classes, as tags in a bytes so a summary stays small
    on disk and the worklist stays in integers.
      0 trivia       1 root          2 pure definition (arg: register)
@@ -348,19 +396,26 @@ and cls_slot_store = 4 and cls_carry_store = 5 and cls_fresh = 6
 and cls_apply = 7
 
 type classification = {
-  c_cls : bytes;
-  c_arg : bytes; (* packed, signed: a carry store's offset *)
-  c_op_start : bytes; (* packed; body lines + 1 *)
-  c_operands : bytes; (* packed register numbers, flat *)
-  c_load : bytes; (* packed, signed *)
-    (* Per line: 0, or a fragment slot + 1, or -(carry index + 1).
-       A load reads the shared buffer or the carry block, never
-       both, because the two are different parameters. *)
-  c_carry_loads : bytes; (* packed, signed field offsets *)
+  c_blob : bytes;
+    (* The eight tables below, concatenated: class tags first
+       (raw, one byte a body line, so its length is [c_arg_off]),
+       then arg, op_start, operands, load, carry_loads,
+       by_reg_start and by_reg, each packed at its own width.
+       arg is signed (a carry store's offset), op_start has body
+       lines + 1 entries, operands are register numbers flat,
+       load is signed -- per line 0, or a fragment slot + 1, or
+       -(carry index + 1), because a load reads the shared buffer
+       or the carry block, never both -- and carry_loads are
+       signed field offsets. *)
+  c_arg_off : int;
+  c_op_start_off : int;
+  c_operands_off : int;
+  c_load_off : int;
+  c_carry_loads_off : int;
+  c_by_reg_start_off : int;
+  c_by_reg_off : int;
   c_pa : (int * string) array; (* register, outlined helper *)
   c_nregs : int;
-  c_by_reg_start : bytes; (* packed *)
-  c_by_reg : bytes; (* packed *)
     (* Edges out of a register: the pure definitions, mirrors and
        fresh-block stores that wake up when it becomes needed. An
        outlined apply sits here too; if its helper turns out not to
@@ -381,20 +436,29 @@ type classification = {
 }
 
 type func_parse = {
-  fp_params : string list;
-  fp_bounce : string option;
-  fp_ref_start : bytes; (* packed; body lines + 1 *)
-  fp_refs : bytes; (* packed *)
-    (* Indexes into the fragment's [p_ref_names]. A name like
-       ocaml_alloc occurs hundreds of thousands of times and the
-       worklist used to hash the string at every occurrence to learn
-       which function, extern or const it meant; the fragment's
-       distinct names are resolved once per build instead, and an
-       occurrence is an array read. *)
-  fp_ref_kind : bytes;
+  fp_blob : bytes;
+    (* Ref starts (packed, body lines + 1), refs (packed) and ref
+       kinds (raw), concatenated like a classification's tables.
+       Refs are indexes into the fragment's [p_ref_names]: a name
+       like ocaml_alloc occurs hundreds of thousands of times and
+       the worklist used to hash the string at every occurrence to
+       learn which function, extern or const it meant; the
+       fragment's distinct names are resolved once per build
+       instead, and an occurrence is an array read. The parameter
+       names and the bounce register are not stored at all: they
+       are spelled in the head line (and, for main, found by one
+       scan), and storing them cost about 270k small blocks of
+       cons cells and register-name strings on the big target,
+       read back on every edit to answer questions only the
+       classifier asks, on the build that computes the summary.
+       [bounce_of] re-derives them there. *)
+  fp_refs_off : int;
+  fp_kind_off : int;
   fp_init_calls : (int * string * string * string) list;
     (* In main and its segments only: line, result, callee, carry. *)
   fp_return_reg : string option;
+    (* Segments only: the carry chain follows a segment's return
+       register, and nobody else's is ever asked. *)
   fp_globals_line : int;
     (* First body line mentioning where the globals start, for the
        runtime guard, or -1. *)
@@ -406,24 +470,17 @@ type item = {
   i_trivia : int; (* first trivia line *)
   i_head : int;
   i_end : int; (* one past the last body line *)
-  i_head_refs : (int * string) list;
   i_body_refs : (int * string) list; (* unknown items only *)
-  i_vtable : string option; (* consts: the splitter's regex, answered *)
+  i_vtable : int;
+    (* Consts: the splitter's regex, answered as an index into
+       [p_ref_names], or -1. The name is already interned there --
+       the head spells it after an @ -- so the option and the
+       second copy of the string were two blocks a const for a
+       fact the fragment already held. Head references travel the
+       same way, packed at fragment level in [p_head_refs]: 120k
+       (kind, name) tuples and cons cells on the big target, for
+       lists only const activation and unknown items ever read. *)
   i_func : func_parse option;
-  i_digest : string;
-    (* Functions only: the digest of the item's whole original span
-       in its fragment, trivia through last body line, symbolic
-       slots still symbolic. It is computed where the summary is,
-       in a worker on the build that generates the unit, and carried
-       in the summary, so an edit build never re-hashes unchanged
-       text to name it. The emit loop combines it with the kept
-       bitmap and everything emission changed -- resolved slot
-       lines, a rewritten init call, trivia inherited from an
-       earlier fragment -- into the kept digest the split index
-       carries, which is what lets a chunk's identity be composed
-       from its items instead of hashed out of 150MB of text.
-       Empty for consts and externs: the splitter places only
-       their head line, short enough to hash where it stands. *)
 }
 
 (* Lines are offsets into the fragment text, which the caller keeps.
@@ -438,6 +495,26 @@ type parsed = {
   p_slot_ref : bytes; (* per line: contains a symbolic slot reference *)
   p_preamble : int * int;
   p_items : item array;
+  p_head_ref_start : bytes; (* packed; items + 1 *)
+  p_head_refs : bytes;
+    (* Packed, one entry a head reference: ref-name index * 4 +
+       kind, the kinds [refs_in] spells. *)
+  p_digests : bytes;
+    (* Functions only, 32 hex chars each in item order: the digest
+       of the item's whole original span in its fragment, trivia
+       through last body line, symbolic slots still symbolic. It is
+       computed where the summary is, in a worker on the build that
+       generates the unit, and carried in the summary, so an edit
+       build never re-hashes unchanged text to name it. The emit
+       loop combines it with the kept bitmap and everything
+       emission changed -- resolved slot lines, a rewritten init
+       call, trivia inherited from an earlier fragment -- into the
+       kept digest the split index carries, which is what lets a
+       chunk's identity be composed from its items instead of
+       hashed out of 150MB of text. Consts and externs have no
+       entry: the splitter places only their head line, short
+       enough to hash where it stands. One blob rather than a
+       string a function, for the block-count reasons above. *)
   p_ref_names : string array; (* the fragment's distinct @/& names *)
   p_tail : int * int;
   p_lead_body : bool;
@@ -503,6 +580,34 @@ let generated_name n =
   n = "main" || starts_with n "ocaml_fn_" || starts_with n "ocaml_init_"
 
 let is_segment name = starts_with name "ocaml_init_segment_"
+
+(* Where the shared buffer sits in a generated function. A closure
+   body takes (closure, args, bounce), an init chunk takes (bounce,
+   carry), and main is the one that allocates it, found by scanning
+   its body for the allocation. A generated function whose head
+   does not match answers None and is kept whole, because a changed
+   calling convention is not something to guess at. Derived from
+   the head line wherever it is asked -- parse, to decide whether
+   the globals guard applies, and classification, which is the
+   only other reader -- rather than stored in the summary; see
+   [func_parse]. [body_line] answers body line k. *)
+let bounce_of name params body_line nbody =
+  if starts_with name "ocaml_fn_" then
+    match params with [ _; _; b ] -> Some b | _ -> None
+  else if starts_with name "ocaml_init_" then
+    match params with [ b; _ ] -> Some b | _ -> None
+  else if name = "main" then begin
+    let found = ref None in
+    for k = 0 to nbody - 1 do
+      if !found = None then
+        match definition (body_line k) with
+        | Some (r, rhs) when rhs = "call @ocaml_make_bounce()" ->
+            found := Some r
+        | _ -> ()
+    done;
+    !found
+  end
+  else None
 
 (* Word 2072 of the shared buffer, in bytes: globals_base_off in
    main.ml. The buffer's own layout (bounce, exception channel,
@@ -677,36 +782,15 @@ let parse_fragment ~first text =
   let build_item (kind, name, trivia, head, upto) =
     let head_text = line head in
     let head_refs =
-      List.map (fun (k, s) -> (k, intern s)) (refs_in head_text)
+      List.map (fun (k, s) -> intern_id s * 4 + k) (refs_in head_text)
     in
     let nbody = upto - head - 1 in
     let func =
       if kind <> Func then None
       else begin
         let params = params_of head_text in
-        (* Where the shared buffer sits in a generated function. A
-           closure body takes (closure, args, bounce), an init chunk
-           takes (bounce, carry), and main is the one that allocates
-           it. A generated function whose head does not match is kept
-           whole, because a changed calling convention is not
-           something to guess at. *)
         let bounce =
-          if starts_with name "ocaml_fn_" then
-            match params with [ _; _; b ] -> Some b | _ -> None
-          else if starts_with name "ocaml_init_" then
-            match params with [ b; _ ] -> Some b | _ -> None
-          else if name = "main" then begin
-            let found = ref None in
-            for k = 0 to nbody - 1 do
-              if !found = None then
-                match definition (line (head + 1 + k)) with
-                | Some (r, rhs) when rhs = "call @ocaml_make_bounce()" ->
-                    found := Some r
-                | _ -> ()
-            done;
-            !found
-          end
-          else None
+          bounce_of name params (fun k -> line (head + 1 + k)) nbody
         in
         let ref_start = Array.make (nbody + 1) 0 in
         let refs = ref [] and kinds = ref [] and total = ref 0 in
@@ -754,25 +838,31 @@ let parse_fragment ~first text =
           end
         in
         let return_reg =
-          let found = ref None and k = ref (nbody - 1) in
-          while !found = None && !k >= 0 do
-            let s = trim (line (head + 1 + !k)) in
-            if starts_with s "return " then
-              found := Some (trim (String.sub s 7 (String.length s - 7)));
-            decr k
-          done;
-          !found
+          if not (is_segment name) then None
+          else begin
+            let found = ref None and k = ref (nbody - 1) in
+            while !found = None && !k >= 0 do
+              let s = trim (line (head + 1 + !k)) in
+              if starts_with s "return " then
+                found := Some (trim (String.sub s 7 (String.length s - 7)));
+              decr k
+            done;
+            !found
+          end
         in
-        Some
-          { fp_params = params; fp_bounce = bounce;
-            fp_ref_start = pack_ints ref_start;
-            fp_refs = pack_ints (Array.of_list (List.rev !refs));
-            fp_ref_kind =
+        let fp_blob, fp_offsets =
+          blob_of
+            [ pack_ints ref_start;
+              pack_ints (Array.of_list (List.rev !refs));
               (let b = Bytes.make !total '\x00' in
                List.iteri
                  (fun i k -> Bytes.set b i (Char.chr k))
                  (List.rev !kinds);
-               b);
+               b) ]
+        in
+        Some
+          { fp_blob; fp_refs_off = fp_offsets.(1);
+            fp_kind_off = fp_offsets.(2);
             fp_init_calls = init_calls; fp_return_reg = return_reg;
             fp_globals_line = !globals_line }
       end
@@ -789,7 +879,7 @@ let parse_fragment ~first text =
         List.rev !acc
       end
     in
-    let i_digest =
+    let digest =
       if kind <> Func then ""
       else begin
         let start = p_off.(trivia) in
@@ -797,15 +887,46 @@ let parse_fragment ~first text =
         Digest.to_hex (Digest.substring text start (stop - start))
       end
     in
-    { i_kind = kind; i_name = name; i_trivia = trivia; i_head = head;
-      i_end = upto; i_head_refs = head_refs; i_body_refs = body_refs;
-      i_vtable = (if kind = Const then vtable_target head_text else None);
-      i_func = func; i_digest }
+    let vtable =
+      if kind <> Const then -1
+      else
+        match vtable_target head_text with
+        | Some target -> intern_id target
+        | None -> -1
+    in
+    ( { i_kind = kind; i_name = name; i_trivia = trivia; i_head = head;
+        i_end = upto; i_body_refs = body_refs; i_vtable = vtable;
+        i_func = func },
+      head_refs, digest )
   in
-  let p_items = Array.of_list (List.rev_map build_item !items) in
+  (* [items] is newest first; rev_map builds in that order and
+     answers oldest first, which is item order. The interned names
+     are numbered in build order either way, and every reader
+     resolves them through [p_ref_names], so the numbering itself
+     is not a fact anything downstream can see. *)
+  let built = List.rev_map build_item !items in
+  let p_items = Array.of_list (List.map (fun (it, _, _) -> it) built) in
+  let head_ref_start = Array.make (List.length built + 1) 0 in
+  let head_refs_all = ref [] and head_refs_total = ref 0 in
+  List.iteri
+    (fun i (_, refs, _) ->
+      head_ref_start.(i) <- !head_refs_total;
+      head_refs_all := List.rev_append refs !head_refs_all;
+      head_refs_total := !head_refs_total + List.length refs)
+    built;
+  head_ref_start.(List.length built) <- !head_refs_total;
+  let digests = Buffer.create 1024 in
+  List.iter
+    (fun (it, _, digest) ->
+      if it.i_kind = Func then Buffer.add_string digests digest)
+    built;
   { p_off = pack_ints p_off; p_nlines = !count;
     p_ends_nl = ends_nl; p_slot_ref;
     p_preamble = (0, !preamble_end); p_items;
+    p_head_ref_start = pack_ints head_ref_start;
+    p_head_refs =
+      pack_ints (Array.of_list (List.rev !head_refs_all));
+    p_digests = Buffer.to_bytes digests;
     p_ref_names = Array.of_list (List.rev !intern_names);
     p_tail = tail; p_lead_body = !lead_body }
 
@@ -930,12 +1051,12 @@ let slot_name = function
    program -- is this const defined, is that helper pure -- became
    data the worklist resolves, for the invalidation reasons at the
    top of the file. *)
-let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
+let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let nbody = it.i_end - it.i_head - 1 in
   let body = Array.init nbody (fun k -> line_string text p (it.i_head + 1 + k)) in
   let defs_of = Array.map definition body in
   let stores_of = Array.map store_shape body in
-  let bounce = Option.value fp.fp_bounce ~default:"\000none" in
+  let bounce_name = Option.value bounce ~default:"\000none" in
   let reg_tbl = Hashtbl.create 64 in
   let nregs = ref 0 in
   let reg_id r =
@@ -947,7 +1068,7 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
         Hashtbl.add reg_tbl r i;
         i
   in
-  List.iter (fun r -> ignore (reg_id r)) fp.fp_params;
+  List.iter (fun r -> ignore (reg_id r)) params;
   let defs = Hashtbl.create 64 in
   Array.iteri
     (fun k _ ->
@@ -992,7 +1113,7 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
   in
   let carry_param =
     match edge_in with
-    | Some _ -> ( match fp.fp_params with [ _; c ] -> Some c | _ -> None)
+    | Some _ -> ( match params with [ _; c ] -> Some c | _ -> None)
     | None -> None
   in
   (* Closures this function builds, by register: the code pointer
@@ -1072,16 +1193,16 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
        -- arithmetic on it, a copy, a store of it into memory, a call
        this pass has not read -- means someone could reach a slot
        this analysis cannot see. *)
-    (if fp.fp_bounce <> None && List.mem bounce toks then
+    (if bounce <> None && List.mem bounce_name toks then
        let allowed =
          match stores_of.(k) with
-         | Some (b, _) when b = bounce -> true
+         | Some (b, _) when b = bounce_name -> true
          | _ -> (
              match def with
-             | Some (r, _) when r = bounce -> true (* main's make_bounce *)
+             | Some (r, _) when r = bounce_name -> true (* main's make_bounce *)
              | Some (_, rhs) -> (
                  match load_shape rhs with
-                 | Some (b, _) when b = bounce -> true
+                 | Some (b, _) when b = bounce_name -> true
                  | _ -> (
                      match call_target rhs with
                      | Some c ->
@@ -1143,7 +1264,7 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
             match toks with
             | _ :: _ :: r :: _ -> (cls_shadow, reg_id r)
             | _ -> (cls_root, 0))
-        | Some (base, off) when base = bounce && slot_name off <> None ->
+        | Some (base, off) when base = bounce_name && slot_name off <> None ->
             (cls_slot_store, slot_id (Option.get (slot_name off)))
         | Some (base, Num off) when Some base = carry_out ->
             (cls_carry_store, off)
@@ -1200,7 +1321,7 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
     (match def with
      | Some (_, rhs) -> (
          match load_shape rhs with
-         | Some (b, off) when b = bounce -> (
+         | Some (b, off) when b = bounce_name -> (
              match slot_name off with
              | Some name -> load.(k) <- slot_id name + 1
              | None -> ())
@@ -1261,7 +1382,7 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
         if not (starts_with it.i_name "ocaml_fn_array_fill_") then []
         else
           let clos =
-            match fp.fp_params with [ c; _; _ ] -> Some c | _ -> None
+            match params with [ c; _; _ ] -> Some c | _ -> None
           in
           Array.fold_left
             (fun acc l ->
@@ -1312,13 +1433,18 @@ let classify_function text p it fp ~edge_in ~edge_out ~slot_id =
       by_reg_flat.(cursor.(r)) <- k;
       cursor.(r) <- cursor.(r) + 1)
     !by_reg;
-  { c_cls = cls; c_arg = pack_ints_signed arg; c_op_start = pack_ints op_start;
-    c_operands = pack_ints (Array.of_list (List.rev !operands));
-    c_load = pack_ints_signed load;
-    c_carry_loads = pack_ints_signed (Array.of_list (List.rev !carry_loads));
-    c_pa = pa;
-    c_nregs = !nregs; c_by_reg_start = pack_ints by_reg_start;
-    c_by_reg = pack_ints by_reg_flat;
+  let c_blob, c_offsets =
+    blob_of
+      [ cls; pack_ints_signed arg; pack_ints op_start;
+        pack_ints (Array.of_list (List.rev !operands));
+        pack_ints_signed load;
+        pack_ints_signed (Array.of_list (List.rev !carry_loads));
+        pack_ints by_reg_start; pack_ints by_reg_flat ]
+  in
+  { c_blob; c_arg_off = c_offsets.(1); c_op_start_off = c_offsets.(2);
+    c_operands_off = c_offsets.(3); c_load_off = c_offsets.(4);
+    c_carry_loads_off = c_offsets.(5); c_by_reg_start_off = c_offsets.(6);
+    c_by_reg_off = c_offsets.(7); c_pa = pa; c_nregs = !nregs;
     c_slot_guard = !slot_guard; c_carry_guards = List.rev !carry_guards;
     c_pure_base = pure_base; c_pure_deps = pure_deps }
 
@@ -1339,11 +1465,23 @@ let classify_fragment text p ~edges =
     Array.map
       (fun it ->
         match it.i_func with
-        | Some fp when generated_name it.i_name && fp.fp_bounce <> None ->
-            let edge_in, edge_out =
-              Option.value (List.assoc_opt it.i_name edges) ~default:(None, false)
+        | Some _ when generated_name it.i_name ->
+            let params = params_of (line_string text p it.i_head) in
+            let bounce =
+              bounce_of it.i_name params
+                (fun k -> line_string text p (it.i_head + 1 + k))
+                (it.i_end - it.i_head - 1)
             in
-            Some (classify_function text p it fp ~edge_in ~edge_out ~slot_id)
+            if bounce = None then None
+            else begin
+              let edge_in, edge_out =
+                Option.value (List.assoc_opt it.i_name edges)
+                  ~default:(None, false)
+              in
+              Some
+                (classify_function text p it ~params ~bounce ~edge_in
+                   ~edge_out ~slot_id)
+            end
         | _ -> None)
       p.p_items
   in
@@ -1384,7 +1522,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-5"
+let summary_version = "dce-summary-6"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -1394,15 +1532,47 @@ let cache_key parts =
     (Digest.string
        (String.concat "\n" (summary_version :: Lazy.force binary_digest :: parts)))
 
-let cache_read dir name =
-  (* No existence check first: an edit build reads a few thousand
-     summaries, and a stat per file to learn what the open would
-     have said is a syscall spent on nothing. *)
+(* Reading a summary off a channel was the expensive way to do it:
+   profiling the big target's 2394 summaries (89.9MB) put raw file
+   reads at about 0.09-0.13s of CPU and Marshal's decode of the
+   bytes at about 0.08, but [Marshal.from_channel] over an
+   [open_in_bin] a file at 0.28 -- a channel buffer allocated and
+   refilled in pieces for every one of a few thousand files, most
+   of them a few tens of kilobytes. So the file is read whole with
+   Unix into a buffer the fetch reuses across entries (Marshal
+   copies what it keeps out of it), sized by fstat on the open
+   descriptor, and decoded from the bytes. No existence check
+   first: a stat per file to learn what the open would have said
+   is a syscall spent on nothing. A short or torn file decodes as
+   an exception and answers None, which is a miss and a recompute,
+   exactly as a missing file is. *)
+let cache_read buf dir name =
   try
-    let ic = open_in_bin (Filename.concat dir name) in
-    let v = Marshal.from_channel ic in
-    close_in ic;
-    Some v
+    let fd = Unix.openfile (Filename.concat dir name) [ Unix.O_RDONLY ] 0 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        let size = (Unix.fstat fd).Unix.st_size in
+        if size < Marshal.header_size then None
+        else begin
+          if Bytes.length !buf < size then buf := Bytes.create size;
+          let rec fill off =
+            if off < size then begin
+              let r = Unix.read fd !buf off (size - off) in
+              if r = 0 then failwith "short summary";
+              fill (off + r)
+            end
+          in
+          fill 0;
+          (* The buffer is reused, so past [size] it still holds the
+             previous summary's bytes, and a torn file would decode
+             into a neighbour's facts if the decoder were allowed
+             to read into them. The header says how long the value
+             is; anything but exactly the file's size is a miss. *)
+          if Marshal.header_size + Marshal.data_size !buf 0 <> size then
+            None
+          else Some (Marshal.from_bytes !buf 0)
+        end)
   with _ -> None
 
 let cache_write dir name v =
@@ -1428,11 +1598,12 @@ let fetch ~cache_dir ~jobs entries =
   let n = Array.length entries in
   let out = Array.make n None in
   let misses = ref [] in
+  let read_buf = ref (Bytes.create 65536) in
   Array.iteri
     (fun i (key, size, compute) ->
       match cache_dir with
       | Some dir -> (
-          match cache_read dir key with
+          match cache_read read_buf dir key with
           | Some v -> out.(i) <- Some v; incr summary_hits
           | None -> misses := (i, key, size, compute) :: !misses)
       | None -> misses := (i, key, size, compute) :: !misses)
@@ -1491,7 +1662,7 @@ let fetch ~cache_dir ~jobs entries =
          pids;
        List.iter
          (fun (i, key, _, _) ->
-           match cache_read dir key with
+           match cache_read read_buf dir key with
            | Some v -> out.(i) <- Some v
            | None -> ())
          !misses
@@ -2348,6 +2519,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   let func_item name =
     Option.map (fun id -> item_of funcs_at.(id)) (Hashtbl.find_opt func_id name)
   in
+  let func_head_params name =
+    (* The carry parameter is the second parameter spelled in the
+       head line; summaries do not store parameter names. *)
+    Option.bind (Hashtbl.find_opt func_id name) (fun id ->
+        let fi, ii = funcs_at.(id) in
+        let it = parsed.(fi).p_items.(ii) in
+        match params_of (line_string texts.(fi) parsed.(fi) it.i_head) with
+        | [ _; c ] -> Some c
+        | _ -> None)
+  in
   let rec carry_source fuel caller reg =
     if fuel <= 0 then None
     else
@@ -2359,12 +2540,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             (carry_source (fuel - 1) callee)
       | Some callee -> Some callee
       | None ->
-          let carry_param =
-            Option.bind (func_item caller) (fun it ->
-                match (Option.get it.i_func).fp_params with
-                | [ _; c ] -> Some c
-                | _ -> None)
-          in
+          let carry_param = func_head_params caller in
           if is_segment caller && carry_param = Some reg then
             Option.bind (Hashtbl.find_opt site_of caller) (fun (c, carry) ->
                 carry_source (fuel - 1) c carry)
@@ -2602,10 +2778,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     if c >= 0 then push 1 c 0
   in
   let push_func_refs fi fp =
-    for i = 0 to packed_len fp.fp_refs - 1 do
-      let rid = packed_get fp.fp_refs i in
-      if Char.code (Bytes.unsafe_get fp.fp_ref_kind i) = 2 then
-        push_amp_id fi rid
+    for i = 0 to Bytes.length fp.fp_blob - fp.fp_kind_off - 1 do
+      let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
+      if Char.code (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i)) = 2
+      then push_amp_id fi rid
       else push_ref_id fi rid
     done
   in
@@ -2624,8 +2800,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 | Some d -> pure_part d
                 | None -> false)
               c.c_pa;
-          for k = 0 to Bytes.length c.c_cls - 1 do
-            let tag = Char.code (Bytes.unsafe_get c.c_cls k) in
+          for k = 0 to c.c_arg_off - 1 do
+            let tag = Char.code (Bytes.unsafe_get c.c_blob k) in
             (* Pure, shadow and fresh lines -- most of a generated
                function -- wait on their register and need nothing
                here; they fall through first so the scan does not
@@ -2635,16 +2811,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             else if tag = cls_trivia then Bytes.unsafe_set g.g_kept k '\x01'
             else if tag = cls_root then push 4 id k
             else if tag = cls_apply
-                    && not g.g_pa_pure.(packed_get_signed c.c_arg k) then
+                    && not g.g_pa_pure.(packed_get_signed_at c.c_blob c.c_arg_off k) then
               push 4 id k
             else if tag = cls_slot_store then begin
-              let s = slot_global.(fi).(packed_get_signed c.c_arg k) in
+              let s = slot_global.(fi).(packed_get_signed_at c.c_blob c.c_arg_off k) in
               seen_slots.(s) <- true;
               slot_stores.(s) <- (id, k) :: slot_stores.(s);
               if !slots_all || live_slots.(s) then push 4 id k
             end
             else if tag = cls_carry_store then begin
-              let key = (id, packed_get_signed c.c_arg k) in
+              let key = (id, packed_get_signed_at c.c_blob c.c_arg_off k) in
               Hashtbl.replace carry_stores key
                 ((id, k)
                  :: Option.value (Hashtbl.find_opt carry_stores key)
@@ -2676,11 +2852,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      keeps whatever it names until someone teaches this pass what it
      is. *)
   List.iter
-    (fun ((fi, _) as at) ->
+    (fun ((fi, ii) as at) ->
       let it = item_of at in
+      let p = parsed.(fi) in
+      for i = packed_get p.p_head_ref_start ii
+          to packed_get p.p_head_ref_start (ii + 1) - 1 do
+        let v = packed_get p.p_head_refs i in
+        if v land 3 = 2 then push_amp_id fi (v lsr 2)
+        else push_ref_id fi (v lsr 2)
+      done;
       List.iter
         (fun (kind, name) -> if kind = 2 then push_amp name else push_ref name)
-        (it.i_head_refs @ it.i_body_refs);
+        it.i_body_refs;
       (* A duplicate function is an unknown item with a function body,
          and its references live in the function summary. *)
       Option.iter (push_func_refs fi) it.i_func)
@@ -2708,9 +2891,13 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
            copies a closure that already exists, the trampoline calls
            through field 0, and a functor or a first-class package is
            a block of words whose closures were built somewhere kept. *)
-        List.iter
-          (fun (kind, name) -> if kind <> 2 then push_ref name)
-          (item_of consts_at.(a)).i_head_refs
+        let fi, ii = consts_at.(a) in
+        let p = parsed.(fi) in
+        for i = packed_get p.p_head_ref_start ii
+            to packed_get p.p_head_ref_start (ii + 1) - 1 do
+          let v = packed_get p.p_head_refs i in
+          if v land 3 <> 2 then push_ref_id fi (v lsr 2)
+        done
       end
     end
     else if tag = 2 then begin
@@ -2732,9 +2919,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       if Bytes.unsafe_get g.g_needed b = '\x00' then begin
         Bytes.unsafe_set g.g_needed b '\x01';
         let c = Option.get g.g_cls in
-        for i = packed_get c.c_by_reg_start b
-            to packed_get c.c_by_reg_start (b + 1) - 1 do
-          push 4 a (packed_get c.c_by_reg i)
+        for i = packed_get_at c.c_blob c.c_by_reg_start_off b
+            to packed_get_at c.c_blob c.c_by_reg_start_off (b + 1) - 1 do
+          push 4 a (packed_get_at c.c_blob c.c_by_reg_off i)
         done
       end
     end
@@ -2743,16 +2930,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       if Bytes.unsafe_get g.g_kept b = '\x00' then begin
         Bytes.unsafe_set g.g_kept b '\x01';
         let c = Option.get g.g_cls in
-        for i = packed_get c.c_op_start b
-            to packed_get c.c_op_start (b + 1) - 1 do
-          push 5 a (packed_get c.c_operands i)
+        for i = packed_get_at c.c_blob c.c_op_start_off b
+            to packed_get_at c.c_blob c.c_op_start_off (b + 1) - 1 do
+          push 5 a (packed_get_at c.c_blob c.c_operands_off i)
         done;
         let fp = g.g_fp in
-        for i = packed_get fp.fp_ref_start b
-            to packed_get fp.fp_ref_start (b + 1) - 1 do
-          let rid = packed_get fp.fp_refs i in
-          if Char.code (Bytes.unsafe_get fp.fp_ref_kind i) = 2 then
-            push_amp_id g.g_frag rid
+        for i = packed_get_at fp.fp_blob 0 b
+            to packed_get_at fp.fp_blob 0 (b + 1) - 1 do
+          let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
+          if Char.code (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i)) = 2
+          then push_amp_id g.g_frag rid
           else begin
             let v = ref_at.(g.g_frag).(rid) in
             if v >= 0 then begin
@@ -2765,10 +2952,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             else if v <= -2 then live_externs.(-v - 2) <- true
           end
         done;
-        let load = packed_get_signed c.c_load b in
+        let load = packed_get_signed_at c.c_blob c.c_load_off b in
         if load > 0 then push 2 slot_global.(g.g_frag).(load - 1) 0
         else if load < 0 && edge_in_id.(a) >= 0 then
-          push 3 edge_in_id.(a) (packed_get_signed c.c_carry_loads (-load - 1))
+          push 3 edge_in_id.(a)
+            (packed_get_signed_at c.c_blob c.c_carry_loads_off (-load - 1))
       end
     end
   done;
@@ -2981,7 +3169,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
         Buffer.add_char buf hex.[v land 15])
       digest
   in
-  let kept_digest it g pending_ranges extras =
+  let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
        and extras: Digest.bytes hashes the bitmap where it stands,
        and emit's heap is already carrying the summaries, so
@@ -2992,7 +3180,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     let b = digest_scratch in
     Buffer.clear b;
     Buffer.add_string b "ocaml-sa-kept-1\n";
-    Buffer.add_string b it.i_digest;
+    Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
     List.iter
       (fun (f, a, bb) ->
@@ -3022,7 +3210,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      into the tables this pass already has. *)
   let emitted_items = ref [] in
   let emitted_order = ref 0 in
-  let index_item it id start head_start head_end nbody item_lines calls amps
+  let index_item it vt id start head_start head_end nbody item_lines calls amps
       call_ids amp_ids digest =
     let kind =
       match it.i_kind with
@@ -3051,7 +3239,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
           e_nlines = item_lines;
           e_calls = call_ids;
           e_amps = List.rev amp_ids;
-          e_vt = it.i_vtable;
+          e_vt = vt;
           e_digest = digest;
         }
         :: !emitted_items;
@@ -3095,7 +3283,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       add_int head_end;
       add_int (Buffer.length out - 1);
       add_int nbody;
-      Buffer.add_string index (Option.value it.i_vtable ~default:"-");
+      Buffer.add_string index (Option.value vt ~default:"-");
       Buffer.add_char index ' ';
       add_names calls;
       add_names amps;
@@ -3117,6 +3305,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   for fi = 0 to nfrag - 1 do
     let p = parsed.(fi) in
     let ref_stamp = Array.make (Array.length p.p_ref_names) 0 in
+    (* Digests sit in [p_digests] in item order, functions only, so
+       the emit walk counts functions as it passes them, kept or
+       not, to know where this one's digest sits. *)
+    let func_seen = ref 0 in
     if Array.length p.p_items = 0 then begin
       let a, b = p.p_tail in
       if b > a then pending := !pending @ [ (fi, a, b) ]
@@ -3124,6 +3316,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     else begin
       Array.iteri
         (fun ii it ->
+          let digest_off =
+            if it.i_kind = Func then begin
+              let off = !func_seen * 32 in
+              incr func_seen;
+              off
+            end
+            else -1
+          in
           let keep, item_id =
             match it.i_kind with
             | Func ->
@@ -3170,7 +3370,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
               (* The ref table's starts are walked in line order
                  here, so each line's end is the next line's start
                  and one packed read a line answers both. *)
-              let ref_next = ref (packed_get fp.fp_ref_start 0) in
+              let ref_next = ref (packed_get_at fp.fp_blob 0 0) in
               let run = ref (-1) in
               let flush upto =
                 if !run >= 0 then begin
@@ -3180,7 +3380,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
               in
               for b = 0 to Bytes.length g.g_kept - 1 do
                 if Bytes.get g.g_kept b = '\x00' then begin
-                  ref_next := packed_get fp.fp_ref_start (b + 1);
+                  ref_next := packed_get_at fp.fp_blob 0 (b + 1);
                   flush b
                 end
                 else begin
@@ -3192,7 +3392,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   in
                   match rewrite with
                   | Some res ->
-                      ref_next := packed_get fp.fp_ref_start (b + 1);
+                      ref_next := packed_get_at fp.fp_blob 0 (b + 1);
                       (* A rewritten line calls nothing any more: the
                          chunk it named is gone, and an index that
                          still named it would send the splitter
@@ -3204,14 +3404,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                       incr lines_after
                   | None ->
                       let ref_lo = !ref_next in
-                      let ref_hi = packed_get fp.fp_ref_start (b + 1) in
+                      let ref_hi = packed_get_at fp.fp_blob 0 (b + 1) in
                       ref_next := ref_hi;
                       for i = ref_lo to ref_hi - 1 do
                         let kind =
-                          Char.code (Bytes.unsafe_get fp.fp_ref_kind i)
+                          Char.code
+                            (Bytes.unsafe_get fp.fp_blob (fp.fp_kind_off + i))
                         in
                         if kind = 1 || kind = 2 then begin
-                          let rid = packed_get fp.fp_refs i in
+                          let rid = packed_get_at fp.fp_blob fp.fp_refs_off i in
                           let mark = !stamp + (if kind = 2 then 1 else 0) in
                           if ref_stamp.(rid) <> mark then begin
                             ref_stamp.(rid) <- mark;
@@ -3253,10 +3454,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             in
             let digest =
               if it.i_kind = Func && id >= 0 then
-                kept_digest it funcs.(id) pending_ranges extras
+                kept_digest p digest_off funcs.(id) pending_ranges extras
               else "-"
             in
-            index_item it item_id start head_start head_end !nbody
+            let vt =
+              if it.i_vtable >= 0 then Some p.p_ref_names.(it.i_vtable)
+              else None
+            in
+            index_item it vt item_id start head_start head_end !nbody
               (trivia_lines + 1 + !nbody) !calls !amps !call_ids !amp_ids
               digest
           end)

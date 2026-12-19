@@ -4,6 +4,47 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.29 — summary 脱 channel、小块图瘦身，索引形状升 dce-summary-6
+
+- 剖了再定：稳态编辑读 2394 个 summary 文件（1197 parse 43.2MB +
+  1197 cls 46.6MB = 89.9MB），原始读文件 0.09-0.13 CPU、Marshal
+  解码本身约 0.08，但 Marshal.from_channel 逐文件 open_in_bin
+  隔离测 0.28、在位 parse+classify 两段 0.50-0.86。手写解码器
+  建同样的图赢不了 C 解码；成本在 channel 路径和图本身约 0.9M
+  小块（head_refs 120k 元组、params 89k 字符串+cons、bounce 与
+  return_reg 各约 30k option、classification 8 张表与 func_parse
+  3 张表的独立 bytes、digest 字符串、vtable option）。形状升
+  dce-summary-6：params/bounce 不存（head 行派生 bounce_of，carry
+  链读 head 第二参数）、return_reg 只存 segment、两类表各拼一个
+  blob 偏移读、head_refs 按 fragment 打包、digest 32 hex 一函数
+  进 fragment blob、vtable 存 ref-name 下标；读取改 Unix 整读进
+  复用 buffer + Marshal.from_bytes，解码前 header 长度核文件
+  大小（复用 buffer 躺着上一个 summary 的字节，截断文件不核会
+  解成邻居的事实，dce-cache 新增撕毁用例当场抓到）。summary
+  总量 86.9MB，隔离读 0.16 CPU（旧文件同路 0.22、channel
+  0.28）；升级首编 unit cache 与 summary 因 binary digest 全失效
+  重算，chunk 身份不变（325/326 stamp 命中）。全扁平访问层仍是
+  下一大形状。bear 新头内容触发执行风险检查，未 checkout/
+  构建/测试，pin 保持 f8a20a0，SA_NO_CONSTPROP=1 不动，等用户
+  本人明确放行。
+- 读数（ococ 0.1.24 ff080bf，四 job，只编译加 --version/--help，
+  未联网测试，load 约 1.6-2.8、冷编升到 5.75）：parse+classify
+  summaries 最好一轮 0.39 CPU（0.19+0.19），其余编辑轮
+  0.57-0.76，v0.1.28 稳态 0.50-0.80、本轮基线 0.86；worklist/
+  emit 本轮 0.83-0.99/0.80-0.90 随 load 膨胀，墙钟不冒认。
+  冷编 298.8/401.0（仍是 bear 段）；热 0.53/0.52；main 真改
+  两轮 12.88/6.96 与 5.72/6.06；json 变长两轮 7.31/6.47 与
+  6.26/6.48。编辑后 keep-sa 文件路径切的 326 个 chunk .sa 与
+  .stamp 共 652 文件与流式 v4 逐字节相同，manifest 记录除
+  cached/计时/asm_lines 外一致、notes 一致。细节在
+  docs/COMPILE-PERF.md，证据 komodo-evidence/ococ-compile-0.1.29/。
+- 门禁：全量 216 passed / 0 failed（19m33s；首轮 VM 替换中断、
+  二轮参考侧 ocaml 环境失效作废，整轮重跑为准），chunk-identity
+  45、compile-perf 41、seplink 26、unit-cache 12、dce-cache 23
+  （新增撕毁 summary 3 例）同绿，sweep 1344/1344，snapshot 与
+  snapshot-dce 逐字节未动。证据
+  komodo-evidence/gates/gate-0.1.29.log。
+
 ## 0.1.28 — frontend 交 partition 给 splitter，索引升 v4
 
 - 两候选剖后选一：v0.1.27 稳态 json 改 frontend 3.19 CPU（DCE 2.15：

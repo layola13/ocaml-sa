@@ -794,3 +794,86 @@ about 0.6 together, user-units about 0.6, and now the frontend
 partition at about 0.37 -- the summary format is the next big
 shape, and it is still bigger than one section. Evidence is in
 komodo-evidence/ococ-compile-0.1.28/.
+
+## Summaries off the channel, and out of the small-block graph
+
+The next named shape was summaries that are not Marshal at all.
+Profiling said to cut it differently. A steady edit reads 2394
+summary files, 1197 parse and 1197 classify, 89.9MB. Reading those
+files raw is about 0.09-0.13s of CPU and Marshal's decode of the
+bytes about 0.08; what an edit actually paid was
+`Marshal.from_channel` over a fresh `open_in_bin` a file, 0.28s of
+CPU in isolation and 0.5-0.86 for the parse and classify phases
+together in situ, where the heap already carries the unit
+fragments. A hand-written decoder building the same graph in
+OCaml cannot beat the C decoder's 0.08; the cost is the channel
+path and the graph itself, some 0.9M small blocks -- 120k
+(kind, name) head-reference tuples, 89k parameter strings and
+their cons cells, 30k bounce options, 30k return-register
+options, eight packed-table bytes blocks a classification and
+three a function parse, a digest string and a vtable option a
+function or const -- allocated on every edit and scanned by the
+collector through the worklist and emit that follow.
+
+So the summary shape changed (dce-summary-6) where the blocks
+were, and the read path changed with it. Parameter names and the
+bounce register are not stored: they are spelled in the head
+line, `bounce_of` re-derives them where classification asks, and
+the carry chain reads the second parameter off the head line the
+same way; a return register is stored for segments only, the
+only functions anyone asks. A classification's eight tables and
+a function parse's three travel concatenated in one blob each,
+offsets in the record, read where they sit. Head references are
+packed at fragment level as ref-name index and kind, function
+digests sit 32 hex chars each in one fragment blob, and a const's
+vtable target is the ref-name index it already was in the
+fragment's interned names. The file is read whole with Unix into
+a buffer the fetch reuses and decoded from the bytes, with the
+header's own length checked against the file's size first: the
+reused buffer still holds the previous summary past a torn
+file's end, and without the check a truncated summary decodes
+into a neighbour's facts -- the dce-cache corpus now tears
+summaries and holds the build to the uncached output byte for
+byte, which is how that was caught. Summaries are 86.9MB now;
+in isolation the read is 0.16s of CPU against 0.22 for the old
+files through the same path and 0.28 through the channel. The
+full flat access layer -- summaries as one blob the worklist
+reads by offset, no records at all -- is still the bigger shape
+behind this: what is left of the read is the 0.08 decode, the
+records that remain, and the payload itself, and that rewrite
+touches every worklist and emit access for it.
+
+ococ 0.1.24 (`ff080bf`), `--separate`, four jobs, compile plus
+`--version`/`--help` only, no network testing. Bear's new head
+content triggered an execution-risk check and was not checked out,
+built or tested; the pin stays f8a20a0 with `SA_NO_CONSTPROP=1`,
+pending the user's explicit go-ahead. Load ran about 1.6-2.8
+across these readings and every phase's CPU inflated with the
+neighbours -- worklist and emit read 0.83-0.99 and 0.80-0.90
+against 0.58 and 0.60 last round, on code this section did not
+touch -- so wall is reported as measured with its load and the
+summary phases and the isolated read above are the claim: parse
+plus classify summaries read 0.39s of CPU in the best edit round
+(0.19 + 0.19) against 0.50-0.80 in v0.1.28's rounds and 0.86 in
+this round's own baseline at load 0.6.
+
+| build | wall | CPU | v0.1.28 wall / CPU |
+|---|---|---|---|
+| cold | 298.8s | 401.0s | 205.7 / 273.3 (load 1.4-3.3) |
+| hot, nothing moved | 0.53s | 0.52s | 0.37 / 0.36 |
+| main.ml, one real line | 12.88 / 5.72s | 6.96 / 6.06s | 12.21 / 4.58, 6.08 / 4.92 |
+| json.ml, length-changing body edit | 7.31 / 6.26s | 6.47 / 6.48s | 6.02 / 4.82, 5.37 / 5.24 |
+
+Cold is still bear's segment and this round's cold ran under a
+load that rose to 5.75, so it is reported and not claimed either
+way. After the edits, a kept-.sa build through the file path and
+version 3 index cuts 326 chunk `.sa` files and stamps
+byte-identical to the streamed partition build (652 files, 0
+diff), manifest records agree apart from `asm_lines` being None
+on cached chunks, notes agree, and the binary answers
+`--version`/`--help` with rc=0. What is left in an edit is the
+worklist and emit at about 0.6s of CPU each on a quiet round, the
+summary reads at about 0.4 together, user-units about 0.6, and
+the frontend partition at about 0.37 -- the flat summary access
+layer is the next big shape, and it is still bigger than one
+section. Evidence is in komodo-evidence/ococ-compile-0.1.29/.
