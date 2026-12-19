@@ -121,8 +121,12 @@ if [ "${1:-}" = "--project" ]; then
   BUILD="$DIR/_ocaml_sa_build"; mkdir -p "$BUILD"
   # bear's batch content cache lives with the project's other
   # caches, so deleting the units directory beside the binary
-  # doesn't throw it away. scripts/split_units.py says what it
-  # catches that the .o stamp can't.
+  # doesn't throw it away. It is opt-in
+  # (OCAML_SA_BACKEND_CACHE=1) since its cold key computation
+  # was measured at about 109s of CPU on ococ's 321 chunks,
+  # three times the backend's real work; our own .o stamps
+  # cover the common rebuilds, and scripts/split_units.py says
+  # exactly which corner cases now recompile instead of hit.
   BACKEND_CACHE_ARGS=(--backend-cache-dir "$BUILD/.backend-cache")
   cd "$DIR"
   shopt -s nullglob
@@ -238,15 +242,19 @@ if [ -n "$SEPARATE" ]; then
   python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT" \
     "${BACKEND_CACHE_ARGS[@]}"
 else
-  if [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
+  if [ -z "${OCAML_SA_BACKEND_CACHE:-}" ] || [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
+    # No backend cache by default, for the same measured reason
+    # as the project path: one 2MB chunk took 5.82s with a cold
+    # cache against 0.67s without, and the key is computed
+    # before anyone knows whether it will hit.
     "$SA" build-asm "$OUT.sa" -o "$OUT.s"
   else
-    # One file, still through bear's batch cache: the key digests
-    # the .sa and its dependency manifest plus the backend's own
-    # fingerprint, so recompiling an unchanged program (the gate
-    # does this constantly) copies the .s instead of re-emitting
-    # it. Batch mode names the output after the input, which is
-    # $OUT.s by construction, and refuses -o for that reason.
+    # Opted in, one file goes through bear's batch cache: the key
+    # digests the .sa and its dependency manifest plus the
+    # backend's own fingerprint, so recompiling an unchanged
+    # program copies the .s instead of re-emitting it. Batch
+    # mode names the output after the input, which is $OUT.s by
+    # construction, and refuses -o for that reason.
     "$SA" build-asm --jobs 1 --cache-dir "$HERE/_build/backend-cache" "$OUT.sa"
   fi
   as -o "$OUT.o" "$OUT.s"

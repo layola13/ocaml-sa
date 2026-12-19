@@ -1326,6 +1326,32 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     pool takes them in order, so the scheduling this script used
     to do itself survives the move.
 
+    That backend cache is opt-in since 2026-12-19
+    (OCAML_SA_BACKEND_CACHE=1), because at the f4454a7 pin its
+    cold key computation costs far more than the work it can
+    save: on ococ 0.1.24's 321 chunks, none of which imports
+    anything, dependency_manifest plus digest plus the env scan
+    took about 109s of CPU against 33.6s for the backend's real
+    work, and the end-to-end cold build fell from 123-160s to
+    65.5s with it off. Our own stamps already cover the common
+    cases before the backend runs at all -- a hot no-op never
+    reaches the splitter, and an unchanged chunk keeps its .o
+    on a digest of its content, the backend's identity, every
+    SA_* switch and the mode -- so turning the backend cache
+    off changes no output, only who recomputes what. The cases
+    it used to catch now simply recompile: a chunk reverted to
+    an earlier text goes through the backend again (its stamp
+    described the edited text), a deleted units directory
+    rebuilds every chunk, chunks two builds share are built by
+    each, and switching the asm mode back rebuilds instead of
+    hitting. Correctness never depended on it; a hit and a
+    recompile are the same object by construction of the key.
+    The switch stays so the two configurations can be compared
+    in one tree, and so the cache can come back by default once
+    bear's key computation is priced like the chunks it keys.
+    It is deliberately not in any stamp: stamps name outputs,
+    and this switch does not change one.
+
     --timing is on so the summary can say hits and misses instead
     of guessing, and the per-file totals sum to the backend work
     the batch wall hides. Profile and timing lines don't reach
@@ -1359,7 +1385,8 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
         cmd.append("--object")
         if mode == "object+direct-o":
             cmd.append("--emit-obj")
-    if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
+    if (cache_dir and os.environ.get("OCAML_SA_BACKEND_CACHE")
+            and not os.environ.get("OCAML_SA_NO_CACHE")):
         cmd += ["--cache-dir", cache_dir]
     cmd += paths
     t0 = time.time()
@@ -1676,7 +1703,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--dir")
     ap.add_argument("--backend-cache-dir",
-                    help="bear's batch content cache; defaults to "
+                    help="bear's batch content cache, used only with "
+                         "OCAML_SA_BACKEND_CACHE=1; defaults to "
                          "<units>/.backend-cache")
     ap.add_argument("--jobs", type=int,
                     default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)

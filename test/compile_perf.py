@@ -264,26 +264,55 @@ def main():
 
     # Reverting returns A's chunk to a text the backend has already
     # emitted, while its .o stamp describes the edited version.
-    # Only bear's content cache can see that.
+    # The backend cache is opt-in now (its cold key computation
+    # cost about 109s of CPU on ococ, three times the backend's
+    # real work), so the default recompiles that one chunk; the
+    # output must be the restored program either way.
     a_src("2")
     r = build2()
     files, hits, misses, fallbacks = batch(r.stderr)
-    check("reverted chunk hits the backend cache",
-          r.returncode == 0 and hits >= 1 and fallbacks == 0,
+    check("reverted chunk recompiles without backend cache",
+          r.returncode == 0 and files > 0 and hits == 0
+          and misses == files and fallbacks == 0,
           "files=%d hits=%d misses=%d fallbacks=%d"
           % (files, hits, misses, fallbacks))
     check("reverted output", run([out2]).stdout == "12 6 102\n")
 
     # Deleting the units directory throws away every .o and stamp,
-    # and the project build directory still has the backend cache.
+    # so the default rebuilds every chunk through the backend.
     shutil.rmtree(out2 + ".units")
     r = build2()
     files, hits, misses, fallbacks = batch(r.stderr)
-    check("deleted units, backend cache serves every chunk",
-          r.returncode == 0 and files > 0 and misses == 0 and fallbacks == 0,
+    check("deleted units, every chunk recompiles by default",
+          r.returncode == 0 and files > 0 and hits == 0
+          and misses == files and fallbacks == 0,
           "files=%d hits=%d misses=%d fallbacks=%d"
           % (files, hits, misses, fallbacks))
     check("rebuilt output", run([out2]).stdout == "12 6 102\n")
+
+    # The opt-in still works and still catches exactly those two
+    # cases, so the switch is a real comparison and not a dead
+    # flag: one cold cached build, then a deleted units directory
+    # served whole from the project build directory's cache.
+    def build2_cached():
+        return run([os.path.join(HERE, "compile.sh"), "--separate",
+                    "--project", proj2, "-o", out2],
+                   dict(env, OCAML_SA_BACKEND_CACHE="1"))
+    shutil.rmtree(out2 + ".units")
+    r = build2_cached()
+    files, hits, misses, fallbacks = batch(r.stderr)
+    check("opt-in backend cache cold build",
+          r.returncode == 0 and files > 0 and misses == files,
+          "files=%d hits=%d misses=%d" % (files, hits, misses))
+    shutil.rmtree(out2 + ".units")
+    r = build2_cached()
+    files, hits, misses, fallbacks = batch(r.stderr)
+    check("opt-in backend cache serves deleted units",
+          r.returncode == 0 and files > 0 and misses == 0
+          and hits == files and fallbacks == 0,
+          "files=%d hits=%d misses=%d fallbacks=%d"
+          % (files, hits, misses, fallbacks))
+    check("opt-in rebuilt output", run([out2]).stdout == "12 6 102\n")
 
     # A real interface change: a new exported value. B and Main
     # both import A, so all three .cmi files have to move.

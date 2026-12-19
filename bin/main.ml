@@ -2730,6 +2730,22 @@ let expr_weight e =
              code definition; only building the closure lands here. *)
           | Texp_function _ | Texp_lazy _ -> ()
           | Texp_letmodule _ | Texp_pack _ -> unsafe := true
+          | Texp_record { fields; _ } ->
+              (* Kept fields are not expressions, so the iterator
+                 cannot see them, but generation pays for every
+                 one: a load from the base, a store into the new
+                 block, and the shadow mirrors around both. ococ's
+                 Tui_app updates a state record over a hundred
+                 fields wide inside match cases, each update
+                 costing some four hundred lines while weighing
+                 like the handful of overrides it spells, and the
+                 cases helper came back at 2,011 instructions on
+                 0.1.24 and a part helper at 2,353 on 0.1.48. The
+                 field count is the weight the budget was missing;
+                 overridden expressions still count through the
+                 walk below. *)
+              n := !n + Array.length fields;
+              Tast_iterator.default_iterator.Tast_iterator.expr it e
           | Texp_open (od, _) ->
               (match od.open_expr.mod_desc with
                | Tmod_ident _ ->
