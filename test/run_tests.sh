@@ -421,6 +421,15 @@ else
   echo "FAIL prefix-scope"; sed 's/^/  /' "$WORK/prefix_scope.log"
   fail=$((fail+1)); failed="$failed prefix-scope"
 fi
+# The bundle as a job: a miss keeps one slot while typing runs around
+# it, waiters hand their slot back until the tables land, and the
+# .cmi and SA bytes match the serial build of the same binary.
+if python3 "$HERE/test/bundle_overlap.py" > "$WORK/bundle_overlap.log" 2>&1; then
+  echo "ok   bundle-overlap: $(tail -n 1 "$WORK/bundle_overlap.log")"; pass=$((pass+1))
+else
+  echo "FAIL bundle-overlap"; sed 's/^/  /' "$WORK/bundle_overlap.log"
+  fail=$((fail+1)); failed="$failed bundle-overlap"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

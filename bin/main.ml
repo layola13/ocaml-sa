@@ -17629,6 +17629,20 @@ type unit_fragment = {
   uf_vqueries : (string * bool) list;
 }
 
+(* A bundle child still running while the user phase type-checks
+   around it. The scheduler in the driver owns the protocol; this is
+   only the handle, at top level because OCaml has no local record
+   types. *)
+type bundle_job = {
+  bj_pid : int;
+  bj_key : string;
+  bj_result : string option;
+  bj_tables_file : string;
+  bj_started : float;
+  mutable bj_status : Unix.process_status option;
+  mutable bj_fragments : unit_fragment list option;
+}
+
 (* Each unit initializes in its own functions, never in main. That is
    the size fix that mattered most: every vendored unit used to land
    in one main, and the sweep's main had reached 8896 lines against
@@ -23105,7 +23119,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.50 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.51 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -23850,6 +23864,101 @@ let () =
        Fragments inside the bundle are still per unit, which is what
        lets the driver drop a unit the exact scan did not need. *)
     let bundle_stats = ref "no bundle" in
+    (* ---- the bundle as a job, not a serial segment ----
+
+       On a bundle miss the parent used to sit in waitpid for about
+       2.2s of ococ's cold build while one core worked and the rest
+       of the budget idled, and nothing in that wait was load-bearing:
+       user type-checking reads stock and project .cmi files and
+       never touches the bundle, which only generation and cache
+       validation consult. So a miss now returns a handle with the
+       child still running, and the scheduler in [run_user_single]
+       spends the remaining slots on type-checking. The child keeps
+       a job slot while it runs (muse's ruling, and the honest
+       budget: jobs is what the build may spend, not what the user
+       phase alone may spend), so jobs=1 has nothing to overlap with
+       and stays serial, as do bundle hits, which are a cache read,
+       and the old no-cmi-dir path.
+
+       What crosses to a worker that forked too early to inherit the
+       bundle is the tables alone. Measured on ococ's bundle before
+       any of this was written: 13.6MB of fragments, almost all SA
+       text, against 174KB of tables that marshal in about 0.7ms and
+       read back in 0.6ms. The alternative shape -- splitting typing
+       from generation into separate nodes -- would have had to move
+       a Typedtree between them or type-check twice, and typing is
+       the expensive half; a table is not a discussion in that
+       league. The child writes the tables to a temporary file by
+       rename, so the file existing means the tables are whole, and
+       the taken keys need no channel at all: they are the sanitized
+       runtime name and the vendored order, known before the fork,
+       and the join checks the fragments agree.
+
+       OCAML_SA_NO_BUNDLE_OVERLAP=1 joins in [gen_bundle] exactly as
+       the old driver did, so an A/B runs one binary against itself. *)
+    let bundle_tables_of fragments =
+      List.map (fun fr -> (fr.uf_name, fr.uf_table)) fragments
+    in
+    let bundle_load_fragments job =
+      match job.bj_fragments with
+      | Some fragments -> fragments
+      | None ->
+          let fragments =
+            match job.bj_result with
+            | Some f ->
+                let ic = open_in_bin f in
+                let fragments : unit_fragment list = Marshal.from_channel ic in
+                close_in ic;
+                (try Sys.remove f with _ -> ());
+                fragments
+            | None -> (
+                match (cache_read job.bj_key : unit_fragment list option) with
+                | Some fragments -> fragments
+                | None ->
+                    Printf.eprintf
+                      "ocaml-sa: the bundle worker finished but its cache \
+                       entry would not read back\n";
+                    exit 1)
+          in
+          job.bj_fragments <- Some fragments;
+          fragments
+    in
+    (* One poll of the child. [Failed] is the caller's to act on,
+       because the scheduler has workers in flight to kill before it
+       exits and a serial join has nobody. *)
+    let bundle_poll job =
+      match job.bj_status with
+      | Some (Unix.WEXITED 0) -> `Ready
+      | Some _ -> `Failed
+      | None -> (
+          match Unix.waitpid [ Unix.WNOHANG ] job.bj_pid with
+          | 0, _ -> `Running
+          | _, status ->
+              job.bj_status <- Some status;
+              if status = Unix.WEXITED 0 then `Ready else `Failed
+          | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
+              (* A bare [Unix.wait] in the unpooled scheduler may have
+                 reaped it first; that path records the status
+                 itself, so arriving here with none recorded means
+                 the child is gone in a way nobody can account for. *)
+              job.bj_status <- Some (Unix.WEXITED 1);
+              `Failed)
+    in
+    let bundle_wait job =
+      (match job.bj_status with
+       | Some _ -> ()
+       | None -> (
+           try
+             let _, status = Unix.waitpid [] job.bj_pid in
+             job.bj_status <- Some status
+           with Unix.Unix_error (Unix.ECHILD, _, _) ->
+             if job.bj_status = None then
+               job.bj_status <- Some (Unix.WEXITED 1)));
+      job.bj_status = Some (Unix.WEXITED 0)
+    in
+    let bundle_join job =
+      if bundle_wait job then bundle_load_fragments job else exit 1
+    in
     let gen_bundle vendored =
       let sources =
         let files = ref [] in
@@ -23887,7 +23996,7 @@ let () =
       match (cache_read key : unit_fragment list option) with
       | Some fragments ->
           bundle_stats := "bundle hit";
-          fragments
+          `Ready fragments
       | None ->
           bundle_stats := "bundle miss";
           let compute () =
@@ -23917,7 +24026,7 @@ let () =
           if !cmi_dir = None then begin
             let fragments = compute () in
             cache_write key fragments;
-            fragments
+            `Ready fragments
           end
           else begin
             (* Single typing asks the parent never to type-check
@@ -23940,6 +24049,22 @@ let () =
               | Some _ -> None
               | None -> Some (Filename.temp_file "ocaml_sa_bundle" ".marshal")
             in
+            let overlap =
+              jobs >= 2 && not (env_on "OCAML_SA_NO_BUNDLE_OVERLAP")
+            in
+            let tables_file =
+              if not overlap then ""
+              else begin
+                let f =
+                  Filename.temp_file "ocaml_sa_bundle_tables" ".marshal"
+                in
+                (* The name is ours; the file must not exist until
+                   the child's rename puts the whole tables there. *)
+                Sys.remove f;
+                f
+              end
+            in
+            let started = Unix.gettimeofday () in
             flush stderr;
             match Unix.fork () with
             | 0 ->
@@ -23973,6 +24098,15 @@ let () =
                       sub_report "bundle");
                 (try
                    let fragments = compute () in
+                   if tables_file <> "" then begin
+                     let tmp =
+                       Printf.sprintf "%s.tmp%d" tables_file (Unix.getpid ())
+                     in
+                     let oc = open_out_bin tmp in
+                     Marshal.to_channel oc (bundle_tables_of fragments) [];
+                     close_out oc;
+                     Sys.rename tmp tables_file
+                   end;
                    (match result_file with
                     | Some f ->
                         let oc = open_out_bin f in
@@ -23990,30 +24124,14 @@ let () =
                  | exn ->
                      Location.report_exception Format.err_formatter exn;
                      exit 1)
-            | pid -> (
-                let _, status = Unix.waitpid [] pid in
-                match status with
-                | Unix.WEXITED 0 -> (
-                    match result_file with
-                    | Some f ->
-                        let ic = open_in_bin f in
-                        let fragments : unit_fragment list =
-                          Marshal.from_channel ic
-                        in
-                        close_in ic;
-                        (try Sys.remove f with _ -> ());
-                        fragments
-                    | None -> (
-                        match
-                          (cache_read key : unit_fragment list option)
-                        with
-                        | Some fragments -> fragments
-                        | None ->
-                            Printf.eprintf
-                              "ocaml-sa: the bundle worker finished but \
-                               its cache entry would not read back\n";
-                            exit 1))
-                | _ -> exit 1)
+            | pid ->
+                let job =
+                  { bj_pid = pid; bj_key = key; bj_result = result_file;
+                    bj_tables_file = tables_file; bj_started = started;
+                    bj_status = None; bj_fragments = None }
+                in
+                if overlap then `Running job
+                else `Ready (bundle_join job)
           end
     in
     (* Does a cached fragment still describe this program? Its own
@@ -24451,10 +24569,45 @@ let () =
                   ~shadowed:(shadowed
                              @ Hashtbl.fold (fun n _ acc -> n :: acc)
                                  mlis_tbl [])));
-        let bundle_tables =
-          List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
+        (* The bundle may still be running. Its tables arrive in a
+           ref the scheduler fills at the join -- a forkserver's copy
+           of that ref is its own, which is why the server also knows
+           the tables file and loads it once itself -- and its keys
+           are known already, because the bundle's contexts are the
+           sanitized runtime name and the vendored order and nothing
+           the child computes can move them. The join checks that
+           claim against the fragments rather than trusting it. *)
+        let bundle_job =
+          match bundle with `Ready _ -> None | `Running job -> Some job
         in
-        let taken = List.map (fun fr -> fr.uf_key) bundle in
+        let bundle_tables =
+          ref
+            (match bundle with
+             | `Ready fragments -> bundle_tables_of fragments
+             | `Running _ -> [])
+        in
+        let bundle_ready = ref (bundle_job = None) in
+        let bundle_tables_file =
+          Option.map (fun job -> job.bj_tables_file) bundle_job
+        in
+        let load_bundle_tables () =
+          match bundle_tables_file with
+          | Some f when !bundle_tables = [] && Sys.file_exists f ->
+              let ic = open_in_bin f in
+              let tables : (string * module_runtime) list =
+                Marshal.from_channel ic
+              in
+              close_in ic;
+              bundle_tables := tables
+          | _ -> ()
+        in
+        let taken =
+          match bundle with
+          | `Ready fragments -> List.map (fun fr -> fr.uf_key) fragments
+          | `Running _ ->
+              sanitize runtime_unit_name
+              :: List.map sanitize (vendored_order vendored)
+        in
         let user_name_set = Hashtbl.create 512 in
         List.iter (fun n -> Hashtbl.replace user_name_set n ()) user_names;
         let input_of = Hashtbl.create 512 in
@@ -24630,7 +24783,7 @@ let () =
         let tables_tbl = Hashtbl.create 512 in
         List.iter
           (fun (n, t) -> Hashtbl.replace tables_tbl n t)
-          bundle_tables;
+          !bundle_tables;
         (* Only the direct dependencies' tables travel with a task.
            The bundle's tables are the same for every unit in the
            pass, and a forkserver forked before the scheduling starts
@@ -24730,6 +24883,21 @@ let () =
                      dep_cmi_part producers ])
             in
             let cache_name = fresh_key taken name ^ "-" ^ key1 ^ ".unit" in
+            (* Cache validation consults the bundle's tables by
+               digest, so a unit with an entry on disk cannot be
+               planned until the bundle lands; planning it against
+               an empty table set would refuse every hit and quietly
+               recompile the world. A cold build has no entries and
+               defers nothing. The entry is not even read here, and
+               no counter moves, so the deferred plan is the same
+               plan the serial driver would have made. *)
+            if
+              (not !bundle_ready)
+              && (match cache_dir with
+                  | Some d -> Sys.file_exists (Filename.concat d cache_name)
+                  | None -> false)
+            then `Defer
+            else
             let fragment =
               match
                 (cache_read cache_name
@@ -24808,9 +24976,16 @@ let () =
               cmi_trace name;
               finish_cmi name;
               exit 0
-          | `Full (name, input, dep_tables, cache_name) ->
+          | `Full (name, input, dep_tables, cache_name, gated) ->
               Env.set_unit_name name;
-              install_unit_modules (bundle_tables @ dep_tables);
+              (* Typing, the vendored scan and the missing-bundle
+                 check consult no unit table at all -- compiler-libs
+                 reads .cmi files, and the scan walks the Typedtree
+                 -- so a gated worker installs its dependencies'
+                 tables alone and does the expensive half of its
+                 unit while the bundle is still running. *)
+              install_unit_modules
+                ((if gated then [] else !bundle_tables) @ dep_tables);
               let structure =
                 typecheck ~phase:"user"
                   ~cmi_prefix:(Filename.concat dir (base_of name))
@@ -24836,6 +25011,34 @@ let () =
                 List.iter (fun m -> output_string oc (m ^ "\n")) missing;
                 close_out oc;
                 exit 3
+              end;
+              if gated then begin
+                (* Typed, and holding the one Typedtree generation
+                   needs. The marker tells the scheduler this worker
+                   stopped spending CPU, so its slot goes to the next
+                   unit's typing instead of to a sleeping process;
+                   the scheduler, not the tables file, decides when
+                   generation may start, because ten waiters waking
+                   on the file at once would spend a budget nobody
+                   granted. A marker file rather than a pipe because
+                   the worker is a forkserver's child and OCaml's
+                   Unix has no descriptor passing; a 2ms poll on a
+                   process that is waiting anyway costs nothing the
+                   build can measure. *)
+                let oc = open_out (need_file ^ ".typed") in
+                close_out oc;
+                while not (Sys.file_exists (need_file ^ ".go")) do
+                  Unix.sleepf 0.002
+                done;
+                load_bundle_tables ();
+                if !bundle_tables = [] then begin
+                  Printf.eprintf
+                    "ocaml-sa: the worker for %s was released to \
+                     generate but the bundle tables would not read\n"
+                    name;
+                  exit 1
+                end;
+                install_unit_modules (!bundle_tables @ dep_tables)
               end;
               let ctx = make_ctx (fresh_key taken name) in
               let fr =
@@ -25050,11 +25253,11 @@ let () =
            the whole fragment; none of that is the worker's business,
            and sending the fragment would hand the server exactly
            the text this design keeps out of it. *)
-        let wire_of_job = function
+        let wire_of_job gated = function
           | `Iface (name, path, _) -> `Iface (name, path)
           | `Type_only (name, input, _, _, _) -> `Type_only (name, input)
           | `Full (name, input, deps, _, cache_name) ->
-              `Full (name, input, dep_tables_for deps, cache_name)
+              `Full (name, input, dep_tables_for deps, cache_name, gated)
         in
         let worker_entry node dep_names wire result_file need_file =
           timing_clear ();
@@ -25129,18 +25332,13 @@ let () =
            task with the worker's pid before it waits, because the
            failure path has to be able to kill workers in flight,
            and they are the server's children now, not the parent's. *)
-        let servers =
-          if not pool_on then []
-          else
-            let n = min slots (max 1 (List.length nodes)) in
-            let rec spawn acc i =
-              if i = n then List.rev acc
-              else
-                let req_r, req_w = Unix.pipe () in
-                let resp_r, resp_w = Unix.pipe () in
-                flush stderr;
-                match Unix.fork () with
-                | 0 ->
+        let servers = ref [] in
+        let spawn_server () =
+          let req_r, req_w = Unix.pipe () in
+          let resp_r, resp_w = Unix.pipe () in
+          flush stderr;
+          match Unix.fork () with
+          | 0 ->
                     (* The server. It closes every pipe end that
                        isn't its own pair -- its elder siblings'
                        included, or a parent closing a request pipe
@@ -25170,7 +25368,7 @@ let () =
                     Unix.close resp_r;
                     List.iter
                       (fun (_, w, r) -> Unix.close w; Unix.close r)
-                      acc;
+                      !servers;
                     cache_read_buf := Bytes.create 0;
                     if (Gc.quick_stat ()).Gc.heap_words > 8_388_608 then
                       Gc.compact ();
@@ -25188,6 +25386,12 @@ let () =
                                 (let h, _, _ = dep_names in h)
                           in
                           let preload_cpu = Sys.time () -. t0 in
+                          (* The bundle tables, once, when the file
+                             appears: workers forked after this
+                             inherit them exactly as they used to
+                             inherit the whole bundle, minus its
+                             text. *)
+                          load_bundle_tables ();
                           (match Unix.fork () with
                            | 0 ->
                                Unix.close req_r;
@@ -25205,40 +25409,46 @@ let () =
                                loop ())
                     in
                     loop ()
-                | pid ->
-                    Unix.close req_r;
-                    Unix.close resp_w;
-                    spawn ((pid, req_w, resp_r) :: acc) (i + 1)
-            in
-            let ss = spawn [] 0 in
-            (* The heap each server started with, read after they're
-               all forked so the startups overlap. *)
-            List.iter
-              (fun (_, _, resp_r) ->
-                match (recv_msg resp_r : int option) with
-                | Some w ->
-                    pool_heap0 := max !pool_heap0 w;
-                    pool_heap_max := max !pool_heap_max w
-                | None ->
-                    Printf.eprintf
-                      "ocaml-sa: a forkserver died before it was ready\n";
-                    exit 1)
-              ss;
-            ss
+          | pid ->
+              Unix.close req_r;
+              Unix.close resp_w;
+              let server = (pid, req_w, resp_r) in
+              servers := server :: !servers;
+              (match (recv_msg resp_r : int option) with
+               | Some w ->
+                   pool_heap0 := max !pool_heap0 w;
+                   pool_heap_max := max !pool_heap_max w
+               | None ->
+                   Printf.eprintf
+                     "ocaml-sa: a forkserver died before it was ready\n";
+                   exit 1);
+              server
         in
-        let idle = ref servers in
+        (* One server a slot to start. A worker waiting for the
+           bundle holds its server while spending no CPU, so the
+           scheduler forks another server only when waiters actually
+           pile up -- early, while the parent is still small -- and
+           the cap keeps a pathological graph from turning waiting
+           Typedtrees into a memory problem: past it, a free slot
+           simply stays free until a waiter is released. *)
+        let server_cap = slots + 32 in
+        if pool_on then
+          for _ = 1 to min slots (max 1 (List.length nodes)) do
+            ignore (spawn_server ())
+          done;
+        let idle = ref !servers in
         let shutdown_pool () =
           List.iter
             (fun (pid, req_w, resp_r) ->
               (try Unix.close req_w with _ -> ());
               (try ignore (Unix.waitpid [] pid) with _ -> ());
               try Unix.close resp_r with _ -> ())
-            servers;
+            !servers;
           if timing_on then
             if pool_on then
               Printf.eprintf
                 "ocaml-sa: timing: worker pool: %d forkservers, %d tasks, %d bytes of tasks, server heap %.1fMiB at start and %.1fMiB at its largest, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB, server .cmi preload %.2fs CPU for %d loads\n"
-                (List.length servers) !pool_tasks !pool_bytes
+                (List.length !servers) !pool_tasks !pool_bytes
                 (float !pool_heap0 *. 8. /. 1048576.)
                 (float !pool_heap_max *. 8. /. 1048576.)
                 !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.)
@@ -25258,6 +25468,22 @@ let () =
                   l t w n)
               (List.sort (fun (_, a, _, _) (_, b, _, _) -> compare b a) rows)
         in
+        (* Workers dispatched before the bundle landed, and the
+           subset that has typed and is waiting for a generation
+           slot. A waiter is in [running] -- its server is busy, its
+           Typedtree is alive -- but it spends no CPU, so the budget
+           counts active workers plus the bundle child, never
+           waiters. *)
+        let gated_pids = ref [] in
+        let waiting = ref [] in
+        let deferred = ref [] in
+        let overlap_typed = ref 0 in
+        let overlap_waited = ref 0 in
+        let bundle_wall = ref 0. in
+        let active () =
+          List.length !running - List.length !waiting
+          + (if !bundle_ready then 0 else 1)
+        in
         let start_worker node job =
           let result_file =
             match (job, cache_dir) with
@@ -25266,10 +25492,22 @@ let () =
             | _ -> None
           in
           let need_file = Filename.temp_file "ocaml_sa_need" ".txt" in
-          let wire = wire_of_job job in
+          let gated =
+            (match job with `Full _ -> true | _ -> false)
+            && not !bundle_ready
+          in
+          let wire = wire_of_job gated job in
+          let note pid =
+            if gated then begin
+              gated_pids := pid :: !gated_pids;
+              incr overlap_typed
+            end
+          in
           incr pool_tasks;
           flush stderr;
-          if pool_on then
+          if pool_on then begin
+            if !idle = [] && List.length !servers < server_cap then
+              idle := [ spawn_server () ];
             match !idle with
             | server :: rest ->
                 idle := rest;
@@ -25282,32 +25520,44 @@ let () =
                             need_file ));
                 (match (recv_msg resp_r : int option) with
                  | Some pid ->
+                     note pid;
                      running :=
                        (pid, Some server, node, job, result_file, need_file)
-                       :: !running
+                       :: !running;
+                     true
                  | None ->
                      Printf.eprintf
                        "ocaml-sa: a forkserver died taking the task for %s\n"
                        node;
                      exit 1)
             | [] ->
-                (* Running below the slot count with no server idle
-                   means a server died without the scheduler noticing,
-                   and quietly forking from the fat parent would hide
-                   exactly the bug worth seeing. *)
-                Printf.eprintf
-                  "ocaml-sa: no forkserver idle for %s, though a slot was free\n"
-                  node;
-                exit 1
+                (* Every server holds a waiter and the cap says no
+                   more. The slot stays free until a waiter is
+                   released, which is a bounded loss; the old code
+                   called this a dead server, and it was right to,
+                   because waiters are the only new way to get here
+                   and they are counted. *)
+                if !waiting = [] then begin
+                  Printf.eprintf
+                    "ocaml-sa: no forkserver idle for %s, though a slot was free\n"
+                    node;
+                  exit 1
+                end;
+                (try Sys.remove need_file with _ -> ());
+                decr pool_tasks;
+                false
+          end
           else
             match Unix.fork () with
             | 0 ->
                 worker_entry node (hot_names node, direct_names node, transitive_names node) wire result_file
                   need_file
             | pid ->
+                note pid;
                 running :=
                   (pid, None, node, job, result_file, need_file)
-                  :: !running
+                  :: !running;
+                true
         in
         (* The next worker to finish, whoever forked it. Direct
            workers are the parent's children and wait says so; pooled
@@ -25316,18 +25566,57 @@ let () =
            reaped. A server that dies mid-task is a failure with the
            unit named, and its worker gets killed rather than left
            writing a cache entry nobody is waiting for. *)
-        let wait_one () =
+        (* [timeout] is finite while the bundle runs or a gated
+           worker has yet to type, because the scheduler has markers
+           and a child to poll; it is infinite again the moment
+           neither can change anything, so an ordinary build never
+           pays a poll. *)
+        let wait_one timeout =
           if not pool_on then begin
-            (* Warmers are the parent's children too, so a bare wait
-               can answer with one of them; keep waiting for a unit. *)
-            let rec go () =
-              let pid, status = Unix.wait () in
-              if warm_reaped pid then begin warm_poll (); go () end
-              else
-                ( List.find (fun (p, _, _, _, _, _) -> p = pid) !running,
-                  status )
+            (* Warmers and the bundle child are the parent's children
+               too, so a bare wait can answer with one of them; the
+               bundle's status gets recorded where [bundle_poll]
+               looks for it, and the wait keeps looking for a unit. *)
+            let bundle_reaped pid status =
+              match bundle_job with
+              | Some job when job.bj_pid = pid ->
+                  job.bj_status <- Some status;
+                  true
+              | _ -> false
             in
-            go ()
+            if timeout < 0. then begin
+              let rec go () =
+                let pid, status = Unix.wait () in
+                if warm_reaped pid then begin warm_poll (); go () end
+                else if bundle_reaped pid status then go ()
+                else
+                  Some
+                    ( List.find (fun (p, _, _, _, _, _) -> p = pid) !running,
+                      status )
+              in
+              go ()
+            end
+            else begin
+              let rec poll () =
+                match Unix.waitpid [ Unix.WNOHANG ] (-1) with
+                | 0, _ -> None
+                | pid, status ->
+                    if warm_reaped pid then begin warm_poll (); poll () end
+                    else if bundle_reaped pid status then poll ()
+                    else
+                      Some
+                        ( List.find
+                            (fun (p, _, _, _, _, _) -> p = pid)
+                            !running,
+                          status )
+                | exception Unix.Unix_error (Unix.ECHILD, _, _) -> None
+              in
+              match poll () with
+              | Some _ as r -> r
+              | None ->
+                  Unix.sleepf timeout;
+                  poll ()
+            end
           end
           else begin
             let fds =
@@ -25336,8 +25625,10 @@ let () =
                   Option.map (fun (_, _, r) -> r) s)
                 !running
             in
-            let ready_fds, _, _ = Unix.select fds [] [] (-1.) in
-            let fd = List.hd ready_fds in
+            let ready_fds, _, _ = Unix.select fds [] [] timeout in
+            match ready_fds with
+            | [] -> None
+            | fd :: _ ->
             let entry =
               List.find
                 (fun (_, s, _, _, _, _) ->
@@ -25353,13 +25644,13 @@ let () =
                 server_cmi_cpu := !server_cmi_cpu +. preload_cpu;
                 server_cmi_loads := !server_cmi_loads + loads;
                 Option.iter (fun s -> idle := s :: !idle) server;
-                (entry, decode_status enc)
+                Some (entry, decode_status enc)
             | None ->
                 Printf.eprintf
                   "ocaml-sa: the forkserver running %s died mid-task; killing its worker\n"
                   node;
                 (try Unix.kill pid Sys.sigkill with _ -> ());
-                (entry, Unix.WEXITED 1)
+                Some (entry, Unix.WEXITED 1)
           end
         in
         while
@@ -25379,13 +25670,81 @@ let () =
              the workers in flight finish and cache what they made,
              so the wider pass recompiles only what actually
              disagrees. *)
-          if !missing_acc = [] then begin
+          (* The bundle first: its arrival un-defers the units whose
+             cache entries need its tables and lets waiters generate.
+             A failure sets [failed] rather than exiting here, so the
+             workers in flight get killed by the path that already
+             knows how. *)
+          if not !bundle_ready then
+            (match bundle_job with
+             | None -> bundle_ready := true
+             | Some job -> (
+                 match bundle_poll job with
+                 | `Running -> ()
+                 | `Failed -> failed := true
+                 | `Ready ->
+                     load_bundle_tables ();
+                     if !bundle_tables = [] then begin
+                       Printf.eprintf
+                         "ocaml-sa: the bundle worker finished but its \
+                          tables would not read back\n";
+                       failed := true
+                     end
+                     else begin
+                       bundle_ready := true;
+                       bundle_wall :=
+                         Unix.gettimeofday () -. job.bj_started;
+                       List.iter
+                         (fun (n, t) -> Hashtbl.replace tables_tbl n t)
+                         !bundle_tables;
+                       ready := !deferred @ !ready;
+                       deferred := []
+                     end));
+          (* Typed markers: a gated worker that stopped spending CPU
+             hands its slot back. *)
+          List.iter
+            (fun (pid, _, _, _, _, need_file) ->
+              if
+                List.mem pid !gated_pids
+                && (not (List.mem pid !waiting))
+                && Sys.file_exists (need_file ^ ".typed")
+              then begin
+                waiting := pid :: !waiting;
+                incr overlap_waited
+              end)
+            !running;
+          (* Waiters generate before anything new types, in critical
+             order: their dependents are the ones actually blocked,
+             and a fresh unit's typing can always wait a slot. This
+             runs even after a missing-bundle report, because the
+             work in flight still belongs in the cache. *)
+          if !bundle_ready && !waiting <> [] then
+            List.iter
+              (fun (pid, _, _, _, _, need_file) ->
+                if active () < slots then begin
+                  waiting := List.filter (fun p -> p <> pid) !waiting;
+                  (* No longer gated, or the typed marker still on
+                     disk would hand its slot back a second time
+                     while it generates. *)
+                  gated_pids :=
+                    List.filter (fun p -> p <> pid) !gated_pids;
+                  let oc = open_out (need_file ^ ".go") in
+                  close_out oc
+                end)
+              (List.sort
+                 (fun (_, _, a, _, _, _) (_, _, b, _, _, _) ->
+                   compare (priority b) (priority a))
+                 (List.filter
+                    (fun (pid, _, _, _, _, _) -> List.mem pid !waiting)
+                    !running));
+          if !missing_acc = [] && not !failed then begin
             let rec drain () =
               match !ready with
               | [] -> ()
               | node :: rest ->
                   ready := rest;
                   (match plan node with
+                   | `Defer -> deferred := node :: !deferred
                    | `Inline apply -> apply (); finish node
                    | `Work job -> queued := (node, job) :: !queued);
                   drain ()
@@ -25395,18 +25754,37 @@ let () =
               List.sort
                 (fun (a, _) (b, _) -> compare (priority b) (priority a))
                 !queued;
-            while !queued <> [] && List.length !running < slots do
+            let blocked = ref false in
+            while !queued <> [] && active () < slots && not !blocked do
               match !queued with
-              | (node, job) :: rest -> queued := rest; start_worker node job
+              | (node, job) :: rest ->
+                  queued := rest;
+                  if not (start_worker node job) then begin
+                    queued := (node, job) :: !queued;
+                    blocked := true
+                  end
               | [] -> ()
             done
           end;
           (* Slots the graph could not fill go to DCE summaries. *)
-          warm_free := slots - List.length !running;
+          warm_free := max 0 (slots - active ());
           warm_poll ();
           if !running <> [] then begin
             let wait_t0 = Unix.gettimeofday () in
-            let ((pid, _, _, _, _, _) as entry), status = wait_one () in
+            let timeout =
+              if
+                (not !bundle_ready)
+                || List.exists
+                     (fun (pid, _, _, _, _, need_file) ->
+                       List.mem pid !gated_pids
+                       && not (Sys.file_exists (need_file ^ ".typed")))
+                     !running
+              then 0.005
+              else -1.
+            in
+            match wait_one timeout with
+            | None -> ()
+            | Some (((pid, _, _, _, _, _) as entry), status) ->
             idle_slot_seconds :=
               !idle_slot_seconds
               +. float !warm_free *. (Unix.gettimeofday () -. wait_t0);
@@ -25508,9 +25886,20 @@ let () =
                    try Sys.remove f with _ -> ()
                  end);
                 Option.iter (fun f -> try Sys.remove f with _ -> ()) result_file;
-                (try Sys.remove need_file with _ -> ()))
-              [ entry ]
+                List.iter
+                  (fun suffix ->
+                    try Sys.remove (need_file ^ suffix) with _ -> ())
+                  [ ""; ".typed"; ".go" ])
+              [ entry ];
+            gated_pids := List.filter (fun p -> p <> pid) !gated_pids;
+            waiting := List.filter (fun p -> p <> pid) !waiting
           end
+          else if not !bundle_ready then
+            (* Nothing running and nothing dispatchable: every ready
+               unit has a cache entry the bundle's tables have to
+               validate. Wait for the child rather than calling the
+               graph a cycle. *)
+            Unix.sleepf 0.005
           else if !missing_acc = [] && !ndone < List.length nodes then begin
             Printf.eprintf
               "ocaml-sa: units %s never became ready (their interfaces \
@@ -25541,10 +25930,37 @@ let () =
                   with _ -> ())
                 server)
             !running;
+          (* The bundle child dies with the build too: a failure
+             must not leave it writing a cache entry for a build that
+             already exited. *)
+          Option.iter
+            (fun job ->
+              if job.bj_status = None then begin
+                (try Unix.kill job.bj_pid Sys.sigkill with _ -> ());
+                ignore (bundle_wait job)
+              end;
+              try Sys.remove job.bj_tables_file with _ -> ())
+            bundle_job;
           shutdown_pool ();
           exit 1
         end;
         shutdown_pool ();
+        (* Collect the child before any retry, however the pass
+           ended: a wider attempt must not race the narrow bundle's
+           cache write, and an orphaned child would hold its slot
+           against nobody's budget. *)
+        Option.iter
+          (fun job ->
+            if not (bundle_wait job) then exit 1;
+            if !bundle_wall = 0. then
+              bundle_wall := Unix.gettimeofday () -. job.bj_started;
+            (try Sys.remove job.bj_tables_file with _ -> ());
+            if timing_on then
+              Printf.eprintf
+                "ocaml-sa: timing: bundle overlap: child %.2fs wall holding one of %d slots, %d units typed before it landed, %d waited for a generation slot, %d forkservers at the end\n"
+                !bundle_wall slots !overlap_typed !overlap_waited
+                (List.length !servers))
+          bundle_job;
         if !missing_acc <> [] then raise (Need_more_vendored !missing_acc);
         List.map (fun name -> Hashtbl.find done_tbl name) user_names
       in
@@ -25564,15 +25980,46 @@ let () =
           Printf.eprintf "ocaml-sa: timing: vendored attempt %d: %s\n" n
             (String.concat "," vendored);
         let bundle = time_it "bundle" (fun () -> gen_bundle vendored) in
-        (* The bundle's summaries have the whole user phase to hide
-           in, so they are queued before a single user unit starts. *)
-        List.iter warm_fragment bundle;
+        (* A ready bundle's summaries have the whole user phase to
+           hide in, so they are queued before a single user unit
+           starts. A running bundle's fragments are not read into
+           the parent until the user phase is done -- 13MB of text
+           the scheduler has no use for, and forkservers forked
+           under it would inherit it -- so an opted-in warmer gets
+           the bundle's summaries late on a miss. The warmer is off
+           by default, and the trade is stated rather than hidden. *)
+        (match bundle with
+         | `Ready fragments -> List.iter warm_fragment fragments
+         | `Running _ -> ());
+        let bundle_fragments () =
+          match bundle with
+          | `Ready fragments -> fragments
+          | `Running job ->
+              let fragments = bundle_join job in
+              let expected =
+                sanitize runtime_unit_name
+                :: List.map sanitize (vendored_order vendored)
+              in
+              if List.map (fun fr -> fr.uf_key) fragments <> expected
+              then begin
+                Printf.eprintf
+                  "ocaml-sa: the bundle's keys are not the ones the \
+                   user phase planned against\n";
+                exit 1
+              end;
+              List.iter warm_fragment fragments;
+              fragments
+        in
         match
           try
             `Ok
               (time_it "user-units" (fun () ->
                    if !cmi_dir <> None then run_user_single vendored bundle
-                   else run_user vendored bundle))
+                   else
+                     run_user vendored
+                       (match bundle with
+                        | `Ready fragments -> fragments
+                        | `Running job -> bundle_join job)))
           with Need_more_vendored missing -> `Narrow missing
         with
         | `Narrow missing ->
@@ -25585,6 +26032,7 @@ let () =
                 (String.concat "," missing);
             attempt n (vendored_closure ~shadowed (vendored @ missing))
         | `Ok user ->
+        let bundle = bundle_fragments () in
         let referenced =
           let seen = ref [] in
           List.iter

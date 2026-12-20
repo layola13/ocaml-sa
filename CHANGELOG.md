@@ -4,6 +4,44 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.51 — bundle 重叠：类型围着 bundle 跑，字节没动
+
+bundle miss 时父进程过去坐在 waitpid 里等约 2.2s，一个核在跑、其余
+预算闲着，而用户类型检查根本不碰 bundle（生成和缓存校验才咨询它）。
+动手前先量了表：ococ 的 bundle 是 13.6MB fragment，生成真正咨询的表
+marshal 只有 174KB、往返约 1.3ms。拆类型和生成要搬 Typedtree 或重查
+一遍类型，类型又是贵的那一半，所以选工人类型完等一份 marshal 过来的
+表，不拆。bundle 子进程照 muse 71233 占一个 job 槽，预算诚实。
+
+调度上真正要做的是等待者让槽：堵在表文件上睡觉的 Full 工人会让整段
+bundle 时间只推进一个单位。现在工人类型完（.cmi 已写、scan 和
+missing 判定都做完）落一个 typed 标记就停住，父进程把 CPU 槽还给下
+一个单位，bundle 落地后按关键路径优先级逐个放行生成——放行权不在
+文件手里，三十几个等待者看到文件一起醒就没预算了。forkserver 按需补
+fork（上限 slots+32），懒加载一次表，之后的工人从 fork 继承，和过去
+继承整个 bundle 同形，少 13MB 文本；fragment 本体推迟到用户段结束才
+读进父进程。有缓存条目的单位在表到前搁置规划（拿空表校验会把命中
+全拒掉），Need_more_vendored 抛异常前收齐子进程，bundle 失败杀在飞
+工人再退。jobs=1、bundle hit、旧路径照旧串行，OCAML_SA_NO_BUNDLE_OVERLAP=1
+回旧形状。stamp 保证没碰：父进程等待期间只调度，类型段不碰
+unit_modules。
+
+同场交替 A/B（同一二进制，冷编 ococ 0.1.42 三轮，jobs=2）：前端
+bundle+user-units 串行 23.07/23.60/23.39s 对重叠 22.30/22.19/21.93s，
+中位快约 1.2s，逐轮同向，比定价的 0.5-1s 好一点，因为 bundle 本身在
+限流下被拉长、可回收的闲置更多；多核上限仍是 bundle 段本身约 2.2s。
+整编墙钟原样报（串行 61.59/65.10/63.40 对 61.76/62.03/62.16），第一轮
+后端漂移盖过了前端收益，所以整编不拿来当收益证据。CPU 总量没多付。
+六轮的 271 个 .cmi 清单、整份 SA 和最终二进制 sha256 全同，330 块零
+fallback；TUI 全阶段走完，机器那轮只给约 46% 一个核，墙钟难看是环境
+不是产物（二进制和串行逐字节相同）。
+
+test/bundle_overlap.py 进门禁，12 项：五种形状字节全同、只删 bundle
+条目时单位命中照样被取、窄 bundle 重试、gated 类型错误响亮失败，
+timing 行证明真有单位在 bundle 前类型完。门禁单次全跑 231 过 / 0 败。
+GC 候选按裁决不取，spawn 继续等 bear pin。证据在
+komodo-evidence/bundle-overlap-body-2026-12-20/。
+
 ## 0.1.50 — .cmi 作用域：一次构建一个目录，不再共用 /tmp 的名字
 
 bundle 重叠定价（muse 71230/71233）抓到的真风险之一，动重叠本体前先关
