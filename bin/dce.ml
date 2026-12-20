@@ -280,6 +280,14 @@ let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
    one binary; the kept digest carries the switch, because the two
    settings emit different text from the same span and bitmap. *)
 let shadow_shrink = Sys.getenv_opt "OCAML_SA_NO_SHADOW_SHRINK" = None
+
+(* Slots whose lifetimes never overlap share one slot, on top of the
+   shrink. The classifier colours them where the danger sets are
+   already in hand and the summary carries the colouring;
+   OCAML_SA_NO_SHADOW_REUSE=1 makes emission ignore it and compact
+   alone, which is how the two sides of that measurement ran out of
+   one binary with the same summaries. *)
+let shadow_reuse = Sys.getenv_opt "OCAML_SA_NO_SHADOW_REUSE" = None
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -527,10 +535,11 @@ and cls_apply = 7 and cls_dead = 8
 
 type classification = {
   c_blob : bytes;
-    (* The eight tables below, concatenated: class tags first
+    (* The nine tables below, concatenated: class tags first
        (raw, one byte a body line, so its length is [c_arg_off]),
        then arg, op_start, operands, load, carry_loads,
-       by_reg_start and by_reg, each packed at its own width.
+       by_reg_start, by_reg and the shadow colouring, each
+       packed at its own width.
        arg is signed (a carry store's offset), op_start has body
        lines + 1 entries, operands are register numbers flat,
        load is signed -- per line 0, or a fragment slot + 1, or
@@ -544,6 +553,15 @@ type classification = {
   c_carry_loads_off : int;
   c_by_reg_start_off : int;
   c_by_reg_off : int;
+  c_shadow_off : int;
+    (* The shadow colouring, last in the blob so its length is
+       where the blob ends: one entry an original slot up to the
+       largest mirrored one, the slot's colour plus one, or zero
+       for a slot no surviving mirror uses. Empty when the
+       classifier could not colour the frame -- no collection
+       point, a graph it cannot spell, a mirror shape outside the
+       licence -- and emission then compacts alone, which is what
+       it did before the colouring existed. *)
   c_pa : (int * string) array; (* register, outlined helper *)
   c_nregs : int;
     (* Edges out of a register: the pure definitions, mirrors and
@@ -2324,7 +2342,52 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      guess. The fact is about this function's own text alone, so
      the summary may remember it; DCE only ever deletes lines after
      this point, and deleting a use or a call cannot make a proved
-     mirror necessary again. *)
+     mirror necessary again.
+
+     The same walk colours the slots for reuse, because it is the
+     one place the danger sets exist and emission would have to
+     re-derive the whole graph to ask again. Compaction alone left
+     most of the width on the table: on ococ 0.1.42 the shrunk
+     frames still pushed 552,748 slots, and pricing this analysis
+     on the emitted text put the coloured width at 219,193, with
+     Json's loop going from 30 slots to 10 and scan_spans from 24
+     to 11. A frame is sized for every value a collection can
+     catch somewhere in the function, while any one collection
+     catches only the handful in danger at that call, and the gap
+     between those two numbers is the whole cut. It is not just
+     memset bytes either: the collector marks the shadow stack
+     word by word at every pause, so a narrower frame is a shorter
+     stack to walk, and a reused slot also stops rooting the value
+     it overwrote, which compaction never did.
+
+     The licence, stated as narrowly as the shrink's. Two slots
+     interfere when a mirror store to one of them can land while
+     the other's register is in danger just after the store. If
+     two slots never interfere, neither store can clobber a value
+     a future collection still needs: danger propagates backward
+     until a definition clears it, so a value some call ahead
+     needs is in danger at every store before that call, and a
+     redefinition gets a fresh mirror of its own. That is the
+     whole argument, and it leans on nothing the mirror analysis
+     has not already proved -- call operands and argument-buffer
+     stores are in danger for exactly the reasons above, back
+     edges and handler branches are ordinary edges of the graph,
+     and the exception-check pass and the worklist only ever
+     delete lines afterwards, which cannot create a path or a
+     need this walk did not see. What the walk cannot spell keeps
+     its frame uncoloured: a graph [cfg_ok] refused, a mirror of
+     a register past the numbered ones, a mirror that is not a
+     whole slot at a constant offset, a slot two registers share
+     or a register with two slots. The generator writes one slot
+     a register name, so those shapes should not occur; if one
+     does, the answer is compaction alone, not a guess, because a
+     missed root is silent corruption.
+
+     Colouring is greedy in degree order. The pricing replay found
+     the greedy width equal to the widest danger set at a store in
+     every one of ococ's 24,999 frames, so a cleverer colouring
+     has nothing left to win here. *)
+  let shadow_colors = ref [||] in
   let () =
     let nmirror = ref 0 and ncall = ref 0 in
     for k = 0 to nbody - 1 do
@@ -2499,11 +2562,124 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                     preds.(b)
             | [] -> ()
           done;
+          (* The slot a register mirrors to, when the frame is one
+             the licence above covers. Read off the mirror lines
+             themselves rather than trusted from the generator. *)
+          let reuse_ok = ref true in
+          let slot_of_reg = Array.make nregs0 (-1) in
+          let max_slot = ref (-1) in
+          for k = 0 to nbody - 1 do
+            if Char.code (Bytes.get cls k) = cls_shadow then
+              if
+                arg.(k) >= nregs0 || st_off.(k) < 0
+                || st_off.(k) mod 8 <> 0 || st_slot_b.(k) >= 0
+              then reuse_ok := false
+              else begin
+                let sl = st_off.(k) / 8 in
+                if sl > !max_slot then max_slot := sl;
+                if slot_of_reg.(arg.(k)) >= 0 && slot_of_reg.(arg.(k)) <> sl
+                then reuse_ok := false;
+                slot_of_reg.(arg.(k)) <- sl
+              end
+          done;
+          let nslots = !max_slot + 1 in
+          let reg_of_slot = Array.make nslots (-1) in
+          for r = 0 to nregs0 - 1 do
+            let sl = slot_of_reg.(r) in
+            if sl >= 0 then begin
+              if reg_of_slot.(sl) >= 0 then reuse_ok := false;
+              reg_of_slot.(sl) <- r
+            end
+          done;
+          (* The adjacency is a matrix, so a frame past what the
+             generator writes -- ococ's widest is under 400 slots --
+             keeps compaction alone rather than a quadratic
+             allocation in a summary worker. *)
+          if nslots > 2048 then reuse_ok := false;
+          let adj =
+            Bytes.make (if !reuse_ok then nslots * nslots else 0) '\x00'
+          in
+          let active = Bytes.make nslots '\x00' in
           for b = 0 to nblocks - 1 do
             walk b (fun k ->
                 if arg.(k) < nregs0 && not (has danger arg.(k)) then
-                  Bytes.set dead k '\x01')
-          done
+                  Bytes.set dead k '\x01'
+                else if !reuse_ok && arg.(k) < nregs0 then begin
+                  (* A surviving mirror: its slot is a node, and it
+                     interferes with the slot of every register in
+                     danger just after the store. A danger register
+                     with no mirror is not rooted by this frame at
+                     all, so there is no slot to protect. *)
+                  let sl = slot_of_reg.(arg.(k)) in
+                  if sl >= 0 then begin
+                    Bytes.set active sl '\x01';
+                    for w = 0 to words - 1 do
+                      let rec bits x bit =
+                        if x <> 0 then begin
+                          if x land 1 <> 0 then begin
+                            let r = (w * 60) + bit in
+                            if r < nregs0 then begin
+                              let o = slot_of_reg.(r) in
+                              if o >= 0 && o <> sl then begin
+                                Bytes.set adj ((sl * nslots) + o) '\x01';
+                                Bytes.set adj ((o * nslots) + sl) '\x01'
+                              end
+                            end
+                          end;
+                          bits (x lsr 1) (bit + 1)
+                        end
+                      in
+                      bits danger.(w) 0
+                    done
+                  end
+                end)
+          done;
+          if !reuse_ok && nslots > 0 then begin
+            let nodes = ref [] in
+            for sl = nslots - 1 downto 0 do
+              if Bytes.get active sl <> '\x00' then nodes := sl :: !nodes
+            done;
+            match !nodes with
+            | [] -> ()
+            | nodes ->
+                let deg = Array.make nslots 0 in
+                List.iter
+                  (fun sl ->
+                    List.iter
+                      (fun o ->
+                        if Bytes.get adj ((sl * nslots) + o) <> '\x00' then
+                          deg.(sl) <- deg.(sl) + 1)
+                      nodes)
+                  nodes;
+                (* Degree order, the slot itself breaking ties, so
+                   the colouring is a function of the text alone and
+                   two workers colouring the same fragment agree. *)
+                let order =
+                  List.sort
+                    (fun a b ->
+                      if deg.(a) <> deg.(b) then compare deg.(b) deg.(a)
+                      else compare a b)
+                    nodes
+                in
+                let table = Array.make nslots 0 in
+                let used = Array.make (List.length nodes + 1) 0 in
+                let stamp = ref 0 in
+                List.iter
+                  (fun sl ->
+                    incr stamp;
+                    List.iter
+                      (fun o ->
+                        if
+                          Bytes.get adj ((sl * nslots) + o) <> '\x00'
+                          && table.(o) > 0
+                        then used.(table.(o) - 1) <- !stamp)
+                      nodes;
+                    let c = ref 0 in
+                    while used.(!c) = !stamp do incr c done;
+                    table.(sl) <- !c + 1)
+                  order;
+                shadow_colors := table
+          end
         end
       end;
       (* Drop the proved mirrors' edges, keep every other edge in
@@ -2901,13 +3077,15 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         pack_ints (Array.sub !operands 0 !nop);
         pack_ints_signed load;
         pack_ints_signed (Array.of_list (List.rev !carry_loads));
-        pack_ints by_reg_start; pack_ints by_reg_flat ]
+        pack_ints by_reg_start; pack_ints by_reg_flat;
+        pack_ints !shadow_colors ]
   in
   dce_lap __t 11;
   { c_blob; c_arg_off = c_offsets.(1); c_op_start_off = c_offsets.(2);
     c_operands_off = c_offsets.(3); c_load_off = c_offsets.(4);
     c_carry_loads_off = c_offsets.(5); c_by_reg_start_off = c_offsets.(6);
-    c_by_reg_off = c_offsets.(7); c_pa = pa; c_nregs = !nregs;
+    c_by_reg_off = c_offsets.(7); c_shadow_off = c_offsets.(8);
+    c_pa = pa; c_nregs = !nregs;
     c_slot_guard = !slot_guard; c_carry_guards = List.rev !carry_guards;
     c_pure_base = pure_base; c_pure_deps = pure_deps }
 
@@ -2985,7 +3163,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-7"
+let summary_version = "dce-summary-8"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -4970,12 +5148,65 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 else begin
                   let mapping = Array.make size (-1) in
                   let next = ref 0 in
-                  for slot = 0 to size - 1 do
-                    if Bytes.unsafe_get present slot <> '\x00' then begin
-                      mapping.(slot) <- !next;
-                      incr next
+                  (* Reuse, when the classifier coloured this frame
+                     and the colouring covers every slot that
+                     survived. The worklist only deleted mirrors
+                     since the colouring, so the survivors are a
+                     subset of its nodes and their colours still
+                     keep interfering slots apart; the colours that
+                     remain get recompacted, because a colour whose
+                     slots all died would otherwise leave a hole in
+                     the frame. A surviving slot the table does not
+                     cover -- an empty table, a zero entry -- turns
+                     the whole frame back to compaction alone. The
+                     licence and the pricing live with the walk that
+                     coloured it. *)
+                  let coloured =
+                    if not shadow_reuse then false
+                    else begin
+                      let off = c.c_shadow_off in
+                      let w = packed_width c.c_blob off in
+                      let len = (Bytes.length c.c_blob - off - 1) / w in
+                      let ok = ref (len > 0) and top_c = ref 0 in
+                      for slot = 0 to size - 1 do
+                        if Bytes.unsafe_get present slot <> '\x00' then
+                          if slot >= len then ok := false
+                          else begin
+                            let col = packed_get_w c.c_blob off w slot in
+                            if col = 0 then ok := false
+                            else if col > !top_c then top_c := col
+                          end
+                      done;
+                      if not !ok then false
+                      else begin
+                        let colour_map = Array.make (!top_c + 1) (-1) in
+                        for slot = 0 to size - 1 do
+                          if Bytes.unsafe_get present slot <> '\x00' then
+                            colour_map.(packed_get_w c.c_blob off w slot) <-
+                              0
+                        done;
+                        for col = 1 to !top_c do
+                          if colour_map.(col) = 0 then begin
+                            colour_map.(col) <- !next;
+                            incr next
+                          end
+                        done;
+                        for slot = 0 to size - 1 do
+                          if Bytes.unsafe_get present slot <> '\x00' then
+                            mapping.(slot) <-
+                              colour_map.(packed_get_w c.c_blob off w slot)
+                        done;
+                        true
+                      end
                     end
-                  done;
+                  in
+                  if not coloured then
+                    for slot = 0 to size - 1 do
+                      if Bytes.unsafe_get present slot <> '\x00' then begin
+                        mapping.(slot) <- !next;
+                        incr next
+                      end
+                    done;
                   if !next = size then [||]
                   else if !next = 0 && !top = None then begin
                     (* A negative number is the deletion: no prefix
@@ -5117,13 +5348,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        unambiguous. *)
     let b = digest_scratch in
     Buffer.clear b;
-    (* Version 2 is the shadow shrink: the same span and bitmap
-       emit a smaller frame now, and the switch that keeps the old
-       frame has to say so here or the two settings would share
-       chunk stamps. *)
+    (* Version 2 was the shadow shrink and version 3 adds slot
+       reuse: the same span and bitmap emit a narrower frame now,
+       because the colouring is a function of the function's own
+       text, and each switch that keeps an older frame has to say
+       so here or the settings would share chunk stamps. *)
     Buffer.add_string b
-      (if shadow_shrink then "ocaml-sa-kept-2\n"
-       else "ocaml-sa-kept-2-noshadow\n");
+      (if not shadow_shrink then "ocaml-sa-kept-3-noshadow\n"
+       else if not shadow_reuse then "ocaml-sa-kept-3-noreuse\n"
+       else "ocaml-sa-kept-3\n");
     Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
     List.iter

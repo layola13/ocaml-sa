@@ -237,6 +237,176 @@ MIRROR = re.compile(r"^    store v_shadow\+(\d+), ")
 TOP = re.compile(r"^    v_shadow_top = add v_shadow, (\d+)$")
 
 
+DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.*)$")
+CALL = re.compile(r"call @([A-Za-z0-9_]+)")
+REG = re.compile(r"\b(v_[A-Za-z0-9_]+|t\d+)\b")
+MIRROR_REG = re.compile(r"^store v_shadow\+(\d+), ([A-Za-z_][A-Za-z0-9_]*) as i64$")
+
+
+def check_shadow_reuse(name, func, body, fails):
+    """No mirror store lands on a root a collection still needs.
+
+    Slot reuse lets registers whose lifetimes never overlap share a
+    slot, and a colouring bug there does not crash -- it quietly
+    stops rooting a live value, which only shows once the collector
+    reuses the block. So this replays the classifier's own question
+    on the emitted text, independently: one backward walk of the
+    control-flow graph carrying live and danger sets, where danger
+    means a call ahead can still catch the register mattering (live
+    after the call, an operand of it, or stored into v_argbuf with
+    a call ahead; shadow pushes and sa_math_ externs do not
+    collect). At every mirror store, no other register in danger
+    just after the store may mirror to the same slot. The emitted
+    danger sets can only be smaller than the classifier's, since
+    everything after the colouring deletes lines, so a correct
+    colouring passes and a clobbered root fails here rather than
+    under a collection. Returns how many slots several registers
+    share, so the caller can insist reuse actually happened."""
+    n = len(body)
+    labels = {}
+    kind = [None] * n
+    mslot = [-1] * n
+    mreg = [None] * n
+    defn = [None] * n
+    ops = [()] * n
+    collects = [False] * n
+    argbuf = [False] * n
+    targets = [()] * n
+    slot_of = {}
+    regs_of = {}
+    for k, line in enumerate(body):
+        if line.endswith(":") and " " not in line:
+            kind[k] = "label"
+            labels[line[:-1]] = k
+            continue
+        m = MIRROR_REG.match(line)
+        if m:
+            kind[k] = "mirror"
+            mslot[k] = int(m.group(1)) // 8
+            mreg[k] = m.group(2)
+            if slot_of.setdefault(mreg[k], mslot[k]) != mslot[k]:
+                fails.append(f"{name}: {func} mirrors {mreg[k]} to two slots")
+            regs_of.setdefault(mslot[k], set()).add(mreg[k])
+            continue
+        if line.startswith("jmp "):
+            kind[k] = "jmp"
+            targets[k] = (line[4:].strip(),)
+            continue
+        if line.startswith("br "):
+            kind[k] = "br"
+            cond, _, tg = line[3:].partition("->")
+            targets[k] = tuple(t.strip() for t in tg.split(","))
+            ops[k] = tuple(REG.findall(cond))
+            continue
+        if line == "return" or line.startswith("return "):
+            kind[k] = "return"
+            ops[k] = tuple(REG.findall(line))
+            continue
+        kind[k] = "op"
+        rhs = line
+        m = DEF.match(line)
+        if m:
+            defn[k], rhs = m.group(1), m.group(2)
+        ops[k] = tuple(set(REG.findall(rhs)))
+        cm = CALL.search(line)
+        if cm:
+            fn = cm.group(1)
+            collects[k] = fn not in ("ocaml_gc_shadow_push",
+                                     "ocaml_gc_shadow_push_st") \
+                and not fn.startswith("sa_math_")
+        elif "call_indirect " in line or rhs.startswith("call "):
+            collects[k] = True
+        argbuf[k] = line.startswith("store v_argbuf+")
+    shared = sum(1 for rs in regs_of.values() if len(rs) > 1)
+    if not slot_of:
+        return shared
+    for k in range(n):
+        if kind[k] in ("jmp", "br") and any(t not in labels for t in targets[k]):
+            return shared  # a graph this check cannot spell; the
+            # classifier refused it too and kept the frame uncoloured
+    starts = [0] + [k for k in range(1, n)
+                    if kind[k] == "label" or kind[k - 1] in ("jmp", "br", "return")]
+    nb = len(starts)
+    block_of = [0] * n
+    for b, s in enumerate(starts):
+        for k in range(s, starts[b + 1] if b + 1 < nb else n):
+            block_of[k] = b
+    succ = []
+    for b in range(nb):
+        last = (starts[b + 1] if b + 1 < nb else n) - 1
+        if kind[last] in ("jmp", "br"):
+            succ.append([block_of[labels[t]] for t in targets[last]])
+        elif kind[last] == "return":
+            succ.append([])
+        else:
+            succ.append([b + 1] if b + 1 < nb else [])
+    preds = [[] for _ in range(nb)]
+    for b, ss in enumerate(succ):
+        for s in ss:
+            preds[s].append(b)
+    call_in = [any(collects[k] for k in range(
+        starts[b], starts[b + 1] if b + 1 < nb else n)) for b in range(nb)]
+    q = [b for b in range(nb) if call_in[b]]
+    while q:
+        b = q.pop()
+        for p in preds[b]:
+            if not call_in[p]:
+                call_in[p] = True
+                q.append(p)
+    live_in = [frozenset()] * nb
+    danger_in = [frozenset()] * nb
+
+    def walk(b, note=None):
+        live, danger = set(), set()
+        for s in succ[b]:
+            live |= live_in[s]
+            danger |= danger_in[s]
+        call_ahead = any(call_in[s] for s in succ[b])
+        for k in range((starts[b + 1] if b + 1 < nb else n) - 1, starts[b] - 1, -1):
+            if kind[k] == "mirror":
+                if note:
+                    note(k, danger)
+                continue
+            if kind[k] == "label":
+                continue
+            if defn[k]:
+                live.discard(defn[k])
+                danger.discard(defn[k])
+            if collects[k]:
+                call_ahead = True
+                danger |= live
+            ab = argbuf[k] and call_ahead and not collects[k]
+            for r in ops[k]:
+                live.add(r)
+                if collects[k] or (ab and r != "v_argbuf"):
+                    danger.add(r)
+        return frozenset(live), frozenset(danger)
+
+    q = list(range(nb - 1, -1, -1))
+    inq = [True] * nb
+    while q:
+        b = q.pop()
+        inq[b] = False
+        live, danger = walk(b)
+        if live != live_in[b] or danger != danger_in[b]:
+            live_in[b], danger_in[b] = live, danger
+            for p in preds[b]:
+                if not inq[p]:
+                    inq[p] = True
+                    q.append(p)
+
+    def note(k, danger):
+        for r in danger:
+            if r != mreg[k] and slot_of.get(r) == mslot[k]:
+                fails.append(
+                    f"{name}: {func} mirrors {mreg[k]} into slot "
+                    f"{mslot[k]} while {r} is still in danger there")
+
+    for b in range(nb):
+        walk(b, note)
+    return shared
+
+
 def check_shadow_frames(name, sa, fails):
     """Every generated frame is exactly its surviving mirrors.
 
@@ -250,9 +420,13 @@ def check_shadow_frames(name, sa, fails):
     did not push. A hole means the shrink missed a frame, a slot
     past the end means it shrank one it should not have, and both
     would otherwise wait for a collection at the wrong moment to
-    say anything."""
-    func, push, slots, top = None, None, set(), None
-    seen = [0, 0]
+    say anything. Reuse narrows the frame further without moving
+    that invariant -- the colours that survive get recompacted, so
+    the slots are still exactly 0..n-1 -- and check_shadow_reuse
+    holds the part width alone cannot say, that no store clobbers
+    a root still in danger."""
+    func, push, slots, top, body = None, None, set(), None, []
+    seen = [0, 0, 0]
 
     def flush():
         if func is None:
@@ -271,12 +445,17 @@ def check_shadow_frames(name, sa, fails):
             fails.append(f"{name}: {func} top {top} for {push} slots")
         if push == 0:
             seen[1] += 1
+        seen[2] += check_shadow_reuse(name, func, body, fails)
 
     for line in sa.splitlines():
         if line.startswith("@") and "(" in line and line.endswith(":"):
             flush()
-            func, push, slots, top = line[1:line.index("(")], None, set(), None
+            func, push, slots, top, body = \
+                line[1:line.index("(")], None, set(), None, []
             continue
+        stripped = line.strip()
+        if stripped and not stripped.startswith("//"):
+            body.append(stripped)
         m = PUSH.match(line)
         if m:
             if push is not None:
@@ -330,9 +509,11 @@ def main():
         for needle in present:
             if needle not in sa:
                 fails.append(f"{name}: {needle!r} missing from the .sa")
-        frames, _zero = check_shadow_frames(name, sa, fails)
+        frames, _zero, shared = check_shadow_frames(name, sa, fails)
         if frames == 0:
             fails.append(f"{name}: no shadow frames to check")
+        if shared == 0:
+            fails.append(f"{name}: no slot is shared, so reuse did not run")
     # The guard, exercised directly: a runtime helper that reaches
     # into the global area must turn slot elimination off loudly,
     # not quietly delete slots it might read. Splice one into a real
