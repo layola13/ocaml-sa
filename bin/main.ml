@@ -6309,6 +6309,18 @@ and external_prims : (string * prim_entry) list =
                (call f "ocaml_fmt_exact_digits"
                   [ dig; unbox_sized f m; untag f e ])
          | _ -> assert false));
+    (* Marshal's walk, in the SA runtime (ocaml_marshal_out/in).
+       The OCaml wrapper packs the flag list into a mask and turns
+       error codes back into the stock exceptions; the bytes and
+       the value never pass through an OCaml data structure. *)
+    ("ocaml_sa_marshal_out", two (fun f _ _ v flags ->
+         call f "ocaml_marshal_out" [ v; untag f flags ]));
+    ("ocaml_sa_marshal_in", ary 6 (fun f -> function
+         | [ buf; start; len; nobjs; atoms; errb ] ->
+             call f "ocaml_marshal_in"
+               [ buf; untag f start; untag f len; untag f nobjs;
+                 atoms; errb ]
+         | _ -> assert false));
     ("ocaml_sa_gc_finalise", ary 3 (fun f -> function
          | [ kind; clos; v ] ->
              tag_int f
@@ -9618,6 +9630,7 @@ let runtime = {|
 @const OCAML_GC_V2 = utf8:": live words "
 @const OCAML_GC_V3 = utf8:", heap words "
 @const OCAML_GC_V4 = utf8:", pause ns "
+@const OCAML_M_BIG = utf8:"marshal scratch past its reservation (a value this size is past the small marshal model itself)"
 
 // ---------- the garbage collector ----------
 //
@@ -12391,7 +12404,9 @@ L_ENTRY:
 // 2 heap words, 3 live words, 4 live blocks, 5 free words, 6 free
 // blocks, 7 largest free, 8 total pause ns, 9 longest pause ns,
 // 10 allocations, 11 collector cpu ns, 12 verbose.
-// The control record, words st+1120..1200, zero until first set.
+// The control record, words st+1120..1200 plus the seen flag at
+// st+1208, zero until first set. The marshal scratch pool sits
+// at st+1216, one word past it.
 // ococ tunes space_overhead at startup, and refusing that refused
 // the whole program over a hint. The record is stored and reported
 // faithfully; what this collector cannot honor (a minor heap size,
@@ -18034,6 +18049,1602 @@ L_DONE:
     !q
     return r
 
+// ---------- Marshal, in the runtime ----------
+//
+// The stock 4.14.1 wire format, walked here instead of in the OCaml
+// runtime unit. The OCaml spelling allocated a list node per field
+// still to visit, a pair and a cons per sharing-table entry, and a
+// function call per byte, so reading ococ's 2.76MB catalog cache
+// (514,430 objects) cost 1.0-1.15 CPU seconds and writing it 2.5-2.7,
+// against stock's few tens of milliseconds for the whole segment.
+// Nothing about the bytes changed in the move: every boundary the
+// OCaml code had probed against stock (small ints at 63, INT32
+// exactly the 31-bit range, small blocks under size 8 and tag 16,
+// atoms uncounted, strings switching shape at 32 and 256, double
+// arrays at 256, shared offsets in one, two, four or eight bytes,
+// BLOCK64 past 32 bits, the sized-int custom blocks, our own code
+// digest for closures) is the same test in the same order here, and
+// the interop harness still has each side read what the other wrote.
+//
+// Scratch -- output buffer, explicit stack, sharing table, the
+// reader's object table -- lives in virtual reservations committed
+// on demand with mprotect, the same shape as the heap itself, so
+// growth never copies. A scratch is popped from a pool in GC state
+// (st+1216) and pushed back when the call ends. The pool is not an
+// optimisation detail: the backend's munmap is an empty stub, so a
+// fresh mmap per call would leak committed pages for the life of the
+// program, and a single shared scratch would corrupt itself when a
+// finaliser marshals during a reader allocation. Pop and push give
+// reentrancy a second scratch and steady state none at all.
+//
+// Root discipline is the part worth reading twice. The writer
+// allocates no OCaml block until the finished bytes at the end, so
+// the value in its frame is the only root it needs. The reader keeps
+// the root, the input bytes and the atom table in its frame, and
+// every block it allocates is stored into its parent (or becomes the
+// root, or lands in the atom table) before the next allocation can
+// run the collector; the object table in scratch is only an index
+// for sharing, never the thing keeping a block alive. Unfilled
+// fields are the zeros ocaml_alloc hands back, which the marker
+// already reads as the null sentinel, so a collection in the middle
+// of a cycle marks a half-built structure correctly.
+//
+// Errors come back as codes and the OCaml wrapper raises the stock
+// exceptions with the stock messages, the way ocaml_compare returns
+// its sentinel. Writer: 1 compat-32 integer, 2 abstract custom,
+// 3 abstract block, 4 functional value, 5 past the small model.
+// Reader: 1 ill-formed, 2 unknown custom identifier, 3 unknown
+// code module.
+//
+// Scratch layout: +0 pool next; regions at +8 (buffer/objects),
+// +32 (stack), +56 and +80 (sharing table, ping-pong on rehash),
+// each base, committed, reserved. Work words: +104 buffer length
+// or read position, +112 stack entries, +120 objects counted or
+// registered, +128 size32 or read end, +136 size64 or object
+// capacity, +144 flags, +152 error, +160 table base, +168 table
+// capacity in entries, +176 table entries used, +184 table region
+// offset, +192 frame, +200 input bytes, +208 atoms, +216 have-root,
+// +224 head kind, +232 head size, +256 custom identifier bytes.
+
+// Pop a scratch, or build one: a page of state plus four PROT_NONE
+// reservations. The sizes are address space, not memory -- nothing
+// is committed until ocaml_m_ensure asks -- and they are sized so
+// the loud failure below means a value past the small marshal model
+// itself, not a big ordinary one.
+@ocaml_m_scratch() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    s = load st+1216 as i64
+    z = eq s, 0
+    br z -> L_NEW, L_POP
+L_POP:
+    nxt = load s+0 as i64
+    store st+1216, nxt as i64
+    return s
+L_NEW:
+    s = call @ocaml_gc_mmap(4096, 3)
+    b8 = call @ocaml_gc_mmap(8589934592, 0)
+    store s+8, b8 as i64
+    store s+24, 8589934592 as i64
+    b32 = call @ocaml_gc_mmap(2147483648, 0)
+    store s+32, b32 as i64
+    store s+48, 2147483648 as i64
+    b56 = call @ocaml_gc_mmap(2147483648, 0)
+    store s+56, b56 as i64
+    store s+72, 2147483648 as i64
+    b80 = call @ocaml_gc_mmap(2147483648, 0)
+    store s+80, b80 as i64
+    store s+96, 2147483648 as i64
+    return s
+
+@ocaml_m_release(s: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    h = load st+1216 as i64
+    store s+0, h as i64
+    store st+1216, s as i64
+    return
+
+// Commit a region up to need bytes, doubling from 64KiB, and answer
+// its base. Past the reservation this dies loudly: the alternative
+// is truncating somebody's data and calling it a value.
+@ocaml_m_ensure(s: i64, off: i64, need: i64) -> i64:
+L_ENTRY:
+    r = add s, off
+    base = load r+0 as i64
+    com = load r+8 as i64
+    ok = sge com, need
+    br ok -> L_OK, L_GROW
+L_GROW:
+    res = load r+16 as i64
+    over = sgt need, res
+    br over -> L_OVER, L_1
+L_OVER:
+    x = call @ocaml_gc_fatal(&OCAML_M_BIG, 95)
+    return 0
+L_1:
+    z = eq com, 0
+    br z -> L_SEED, L_C
+L_SEED:
+    com = 65536
+L_C:
+    more = slt com, need
+    br more -> L_D, L_CAP
+L_D:
+    com = shl com, 1
+    jmp L_C
+L_CAP:
+    big = sgt com, res
+    br big -> L_CLAMP, L_DO
+L_CLAMP:
+    com = add res, 0
+L_DO:
+    p = call @mprotect(base, com, 3)
+    bad = slt p, 0
+    br bad -> L_BADP, L_ST
+L_BADP:
+    e = sub 0, p
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
+    return 0
+L_ST:
+    store r+8, com as i64
+L_OK:
+    return base
+
+// One byte into the output buffer. The fast path is a bound check
+// against the committed size and a store; growth is the rare call.
+@ocaml_m_byte(s: i64, c: i64) -> void:
+L_ENTRY:
+    len = load s+104 as i64
+    com = load s+16 as i64
+    ok = slt len, com
+    br ok -> L_OK, L_GROW
+L_GROW:
+    need = add len, 1
+    b = call @ocaml_m_ensure(s, 8, need)
+L_OK:
+    base = load s+8 as i64
+    p = add base, len
+    store p+0, c as u8
+    len = add len, 1
+    store s+104, len as i64
+    return
+
+// Big-endian, the way every multi-byte number in the format goes out except the doubles themselves.
+@ocaml_m_be(s: i64, nbytes: i64, n: i64) -> void:
+L_ENTRY:
+    i = sub nbytes, 1
+L_C:
+    more = sge i, 0
+    br more -> L_B, L_DONE
+L_B:
+    sh = mul i, 8
+    t = lshr n, sh
+    t = and t, 255
+    call @ocaml_m_byte(s, t)
+    i = sub i, 1
+    jmp L_C
+L_DONE:
+    return
+
+// Push (value, kind) on the writer stack; kind 1 is a raw code address, not a value.
+@ocaml_m_push(s: i64, v: i64, kind: i64) -> void:
+L_ENTRY:
+    sp = load s+112 as i64
+    need = add sp, 1
+    need = shl need, 4
+    com = load s+40 as i64
+    ok = sge com, need
+    br ok -> L_OK, L_GROW
+L_GROW:
+    b = call @ocaml_m_ensure(s, 32, need)
+L_OK:
+    base = load s+32 as i64
+    off = shl sp, 4
+    p = add base, off
+    store p+0, v as i64
+    store p+8, kind as i64
+    sp = add sp, 1
+    store s+112, sp as i64
+    return
+
+// The sharing table: open addressing on the address itself, which
+// is an identity for the whole walk because the collector does not
+// move anything. One probe answers both questions the writer asks
+// -- have I seen this block, and if not, remember it at the current
+// object count -- because the OCaml code remembered before it
+// emitted, raises included, and splitting the two would probe
+// twice per block. Answers the old position, or -1 when the block
+// is new. Rehashing ping-pongs between the two table regions, so
+// the old table stays readable while the new one fills.
+@ocaml_m_seen(s: i64, addr: i64) -> i64:
+L_ENTRY:
+    used = load s+176 as i64
+    cap = load s+168 as i64
+    a = add used, 1
+    a = mul a, 10
+    b = mul cap, 7
+    full = sgt a, b
+    br full -> L_REHASH, L_PROBE
+L_REHASH:
+    old = load s+160 as i64
+    oldcap = add cap, 0
+    off = load s+184 as i64
+    is56 = eq off, 56
+    br is56 -> L_TO80, L_TO56
+L_TO80:
+    off = 80
+    jmp L_NEW
+L_TO56:
+    off = 56
+L_NEW:
+    store s+184, off as i64
+    cap = shl cap, 1
+    store s+168, cap as i64
+    need = shl cap, 4
+    base = call @ocaml_m_ensure(s, off, need)
+    store s+160, base as i64
+    m = call @memset(&base, 0, need)
+    i = 0
+L_RC:
+    more = slt i, oldcap
+    br more -> L_RB, L_PROBE
+L_RB:
+    o = shl i, 4
+    p = add old, o
+    k = load p+0 as i64
+    i = add i, 1
+    z = eq k, 0
+    br z -> L_RC, L_RPUT
+L_RPUT:
+    pos = load p+8 as i64
+    h = call @ocaml_m_hash(k, cap)
+L_RP:
+    o = shl h, 4
+    q = add base, o
+    kk = load q+0 as i64
+    z = eq kk, 0
+    br z -> L_RSTORE, L_RNEXT
+L_RNEXT:
+    h = add h, 1
+    mask = sub cap, 1
+    h = and h, mask
+    jmp L_RP
+L_RSTORE:
+    store q+0, k as i64
+    store q+8, pos as i64
+    jmp L_RC
+L_PROBE:
+    base = load s+160 as i64
+    cap = load s+168 as i64
+    h = call @ocaml_m_hash(addr, cap)
+L_P:
+    o = shl h, 4
+    q = add base, o
+    k = load q+0 as i64
+    z = eq k, 0
+    br z -> L_NEW2, L_CHK
+L_CHK:
+    same = eq k, addr
+    br same -> L_HIT, L_NEXT
+L_NEXT:
+    h = add h, 1
+    mask = sub cap, 1
+    h = and h, mask
+    jmp L_P
+L_HIT:
+    pos = load q+8 as i64
+    return pos
+L_NEW2:
+    store q+0, addr as i64
+    objs = load s+120 as i64
+    store q+8, objs as i64
+    used = load s+176 as i64
+    used = add used, 1
+    store s+176, used as i64
+    return -1
+
+// Addresses are 16-aligned and clustered, so the hash drops the
+// alignment bits and multiplies by the golden-ratio odd number
+// before masking; the table would otherwise inherit the heap's
+// own clumping.
+@ocaml_m_hash(addr: i64, cap: i64) -> i64:
+L_ENTRY:
+    h = lshr addr, 4
+    h = mul h, -7046029254386353131
+    h = lshr h, 32
+    mask = sub cap, 1
+    h = and h, mask
+    return h
+
+// A double, little-endian, which is CODE_DOUBLE_LITTLE's payload and what stock on x86-64 writes.
+@ocaml_m_double(s: i64, bits: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    more = slt i, 8
+    br more -> L_B, L_DONE
+L_B:
+    sh = mul i, 8
+    t = lshr bits, sh
+    t = and t, 255
+    call @ocaml_m_byte(s, t)
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return
+
+// A block header: one byte while size and tag are both small, the
+// 32-bit shape while the size fits 22 bits, BLOCK64 past that.
+// Atoms come through here too, with size zero, whatever their tag.
+@ocaml_m_header(s: i64, tag: i64, size: i64) -> void:
+L_ENTRY:
+    a = slt size, 8
+    br a -> L_1, L_BIG
+L_1:
+    b = slt tag, 16
+    br b -> L_SMALL, L_BIG
+L_SMALL:
+    c = shl size, 4
+    c = or c, 128
+    c = or c, tag
+    call @ocaml_m_byte(s, c)
+    return
+L_BIG:
+    a = slt size, 4194304
+    br a -> L_32, L_64
+L_32:
+    call @ocaml_m_byte(s, 8)
+    h = shl size, 10
+    h = or h, tag
+    call @ocaml_m_be(s, 4, h)
+    return
+L_64:
+    call @ocaml_m_byte(s, 19)
+    h = shl size, 10
+    h = or h, tag
+    call @ocaml_m_be(s, 8, h)
+    return
+
+// An integer, in the smallest shape stock uses for it. Answers 1
+// for the compat-32 refusal, 0 when the bytes went out.
+@ocaml_m_int(s: i64, n: i64) -> i64:
+L_ENTRY:
+    flags = load s+144 as i64
+    compat = and flags, 4
+    br compat -> L_CHK, L_GO
+L_CHK:
+    a = slt n, -1073741824
+    br a -> L_BAD, L_1
+L_1:
+    a = sgt n, 1073741823
+    br a -> L_BAD, L_GO
+L_BAD:
+    return 1
+L_GO:
+    a = sge n, 0
+    br a -> L_2, L_S1
+L_2:
+    a = slt n, 64
+    br a -> L_SMALL, L_S1
+L_SMALL:
+    c = or n, 64
+    call @ocaml_m_byte(s, c)
+    return 0
+L_S1:
+    a = sge n, -128
+    br a -> L_3, L_S2
+L_3:
+    a = slt n, 128
+    br a -> L_I8, L_S2
+L_I8:
+    call @ocaml_m_byte(s, 0)
+    c = and n, 255
+    call @ocaml_m_byte(s, c)
+    return 0
+L_S2:
+    a = sge n, -32768
+    br a -> L_4, L_S4
+L_4:
+    a = slt n, 32768
+    br a -> L_I16, L_S4
+L_I16:
+    call @ocaml_m_byte(s, 1)
+    call @ocaml_m_be(s, 2, n)
+    return 0
+L_S4:
+    a = sge n, -1073741824
+    br a -> L_5, L_I64
+L_5:
+    a = slt n, 1073741824
+    br a -> L_I32, L_I64
+L_I32:
+    call @ocaml_m_byte(s, 2)
+    call @ocaml_m_be(s, 4, n)
+    return 0
+L_I64:
+    call @ocaml_m_byte(s, 3)
+    call @ocaml_m_be(s, 8, n)
+    return 0
+
+// The writer. Flags arrive as a mask the wrapper built from the
+// flag list: 1 sharing, 2 closures, 4 compat-32. Forwards are
+// shortcut before anything else, sharing included, so a forced lazy
+// marshals as what it forced to and the lazy block itself never goes
+// out; an unforced one still holds a closure and fails as a
+// functional value. Closures with the flag write stock's code
+// pointer shape (code 0x10, a four-byte offset, a sixteen-byte
+// digest) with our own code address in the digest, so the same
+// program reads its closure back while stock refuses it by name as
+// an unknown code module -- also what stock does with a closure
+// from a different program. Answers the finished bytes, or a tagged
+// error code.
+@ocaml_marshal_out(v0: i64, flags: i64) -> i64:
+L_ENTRY:
+    s = call @ocaml_m_scratch()
+    fr = call @ocaml_gc_shadow_push(2)
+    store fr+0, v0 as i64
+    store s+192, fr as i64
+    store s+144, flags as i64
+    store s+104, 20 as i64
+    store s+112, 0 as i64
+    store s+120, 0 as i64
+    store s+128, 0 as i64
+    store s+136, 0 as i64
+    store s+152, 0 as i64
+    store s+176, 0 as i64
+    store s+168, 1024 as i64
+    store s+184, 56 as i64
+    bb = call @ocaml_m_ensure(s, 8, 65536)
+    tb = call @ocaml_m_ensure(s, 56, 16384)
+    store s+160, tb as i64
+    m = call @memset(&tb, 0, 16384)
+    call @ocaml_m_push(s, v0, 0)
+L_LOOP:
+    sp = load s+112 as i64
+    z = eq sp, 0
+    br z -> L_FINISH, L_POP
+L_POP:
+    sp = sub sp, 1
+    store s+112, sp as i64
+    base = load s+32 as i64
+    off = shl sp, 4
+    p = add base, off
+    v = load p+0 as i64
+    kind = load p+8 as i64
+    br kind -> L_CODE, L_FWD
+L_CODE:
+    call @ocaml_m_byte(s, 16)
+    call @ocaml_m_be(s, 4, 0)
+    call @ocaml_m_be(s, 8, v)
+    call @ocaml_m_be(s, 8, 8026366083498603361)
+    jmp L_LOOP
+L_FWD:
+    a = and v, 1
+    br a -> L_INT, L_F1
+L_F1:
+    z = eq v, 0
+    br z -> L_INT, L_F2
+L_F2:
+    h = load v-8 as i64
+    tag = and h, 255
+    f = eq tag, 250
+    br f -> L_F3, L_BLOCK
+L_F3:
+    size = lshr h, 10
+    a = sge size, 1
+    br a -> L_F4, L_BLOCK
+L_F4:
+    v = load v+0 as i64
+    jmp L_FWD
+L_INT:
+    n = ashr v, 1
+    e = call @ocaml_m_int(s, n)
+    br e -> L_ERR1, L_LOOP
+L_ERR1:
+    store s+152, 1 as i64
+    jmp L_FAIL
+L_BLOCK:
+    h = load v-8 as i64
+    tag = and h, 255
+    size = lshr h, 10
+    z = eq size, 0
+    br z -> L_ATOM, L_SHARE
+L_ATOM:
+    call @ocaml_m_header(s, tag, 0)
+    jmp L_LOOP
+L_SHARE:
+    flags = load s+144 as i64
+    sharing = and flags, 1
+    br sharing -> L_SEEN, L_EMIT
+L_SEEN:
+    pos = call @ocaml_m_seen(s, v)
+    a = sge pos, 0
+    br a -> L_SHARED, L_EMIT
+L_SHARED:
+    objs = load s+120 as i64
+    d = sub objs, pos
+    a = slt d, 256
+    br a -> L_SH1, L_SH2C
+L_SH1:
+    call @ocaml_m_byte(s, 4)
+    call @ocaml_m_byte(s, d)
+    jmp L_LOOP
+L_SH2C:
+    a = slt d, 65536
+    br a -> L_SH2, L_SH4C
+L_SH2:
+    call @ocaml_m_byte(s, 5)
+    call @ocaml_m_be(s, 2, d)
+    jmp L_LOOP
+L_SH4C:
+    a = sle d, 4294967295
+    br a -> L_SH4, L_SH8
+L_SH4:
+    call @ocaml_m_byte(s, 6)
+    call @ocaml_m_be(s, 4, d)
+    jmp L_LOOP
+L_SH8:
+    call @ocaml_m_byte(s, 20)
+    call @ocaml_m_be(s, 8, d)
+    jmp L_LOOP
+L_EMIT:
+    a = eq tag, 252
+    br a -> L_STR, L_N1
+L_N1:
+    a = eq tag, 253
+    br a -> L_DBL, L_N2
+L_N2:
+    a = eq tag, 254
+    br a -> L_DARR, L_N3
+L_N3:
+    a = eq tag, 255
+    br a -> L_CUSTOM, L_N4
+L_N4:
+    a = eq tag, 251
+    br a -> L_ABS, L_N5
+L_N5:
+    a = eq tag, 247
+    br a -> L_CLOS, L_N6
+L_N6:
+    a = eq tag, 249
+    br a -> L_CLOS, L_N7
+L_N7:
+    c1 = add size, 1
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, c1
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, c1
+    store s+136, t64 as i64
+    call @ocaml_m_header(s, tag, size)
+    i = sub size, 1
+L_PF:
+    more = sge i, 0
+    br more -> L_PFB, L_LOOP
+L_PFB:
+    o = shl i, 3
+    q = add v, o
+    fv = load q+0 as i64
+    call @ocaml_m_push(s, fv, 0)
+    i = sub i, 1
+    jmp L_PF
+L_STR:
+    len = call @ocaml_str_len(v)
+    a32 = add len, 4
+    a32 = lshr a32, 2
+    a32 = add a32, 1
+    a64 = add len, 8
+    a64 = lshr a64, 3
+    a64 = add a64, 1
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, a32
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, a64
+    store s+136, t64 as i64
+    a = slt len, 32
+    br a -> L_STR1, L_STR2C
+L_STR1:
+    c = or len, 32
+    call @ocaml_m_byte(s, c)
+    jmp L_STRCOPY
+L_STR2C:
+    a = slt len, 256
+    br a -> L_STR2, L_STR4
+L_STR2:
+    call @ocaml_m_byte(s, 9)
+    call @ocaml_m_byte(s, len)
+    jmp L_STRCOPY
+L_STR4:
+    call @ocaml_m_byte(s, 10)
+    call @ocaml_m_be(s, 4, len)
+L_STRCOPY:
+    blen = load s+104 as i64
+    need = add blen, len
+    com = load s+16 as i64
+    ok = sge com, need
+    br ok -> L_SC1, L_SCG
+L_SCG:
+    bb = call @ocaml_m_ensure(s, 8, need)
+L_SC1:
+    bb = load s+8 as i64
+    dst = add bb, blen
+    r = call @memmove(&dst, &v, len)
+    store s+104, need as i64
+    jmp L_LOOP
+L_DBL:
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, 3
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, 2
+    store s+136, t64 as i64
+    call @ocaml_m_byte(s, 12)
+    bits = load v+0 as i64
+    call @ocaml_m_double(s, bits)
+    jmp L_LOOP
+L_DARR:
+    a32 = shl size, 1
+    a32 = add a32, 1
+    a64 = add size, 1
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, a32
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, a64
+    store s+136, t64 as i64
+    a = slt size, 256
+    br a -> L_DA1, L_DA4
+L_DA1:
+    call @ocaml_m_byte(s, 14)
+    call @ocaml_m_byte(s, size)
+    jmp L_DAGO
+L_DA4:
+    call @ocaml_m_byte(s, 7)
+    call @ocaml_m_be(s, 4, size)
+L_DAGO:
+    i = 0
+L_DAC:
+    more = slt i, size
+    br more -> L_DAB, L_LOOP
+L_DAB:
+    o = shl i, 3
+    q = add v, o
+    bits = load q+0 as i64
+    call @ocaml_m_double(s, bits)
+    i = add i, 1
+    jmp L_DAC
+L_CUSTOM:
+    ckind = load v+0 as i64
+    n = load v+8 as i64
+    call @ocaml_m_byte(s, 25)
+    a = eq ckind, 32
+    br a -> L_C32, L_C2
+L_C2:
+    a = eq ckind, 64
+    br a -> L_C64, L_C3
+L_C3:
+    a = eq ckind, 65
+    br a -> L_C65, L_CBAD
+L_CBAD:
+    store s+152, 2 as i64
+    jmp L_FAIL
+L_C32:
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, 3
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, 3
+    store s+136, t64 as i64
+    call @ocaml_m_byte(s, 95)
+    call @ocaml_m_byte(s, 105)
+    call @ocaml_m_byte(s, 0)
+    call @ocaml_m_be(s, 4, n)
+    jmp L_LOOP
+L_C64:
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, 4
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, 3
+    store s+136, t64 as i64
+    call @ocaml_m_byte(s, 95)
+    call @ocaml_m_byte(s, 106)
+    call @ocaml_m_byte(s, 0)
+    call @ocaml_m_be(s, 8, n)
+    jmp L_LOOP
+L_C65:
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, 3
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, 3
+    store s+136, t64 as i64
+    call @ocaml_m_byte(s, 95)
+    call @ocaml_m_byte(s, 110)
+    call @ocaml_m_byte(s, 0)
+    a = sge n, -2147483648
+    br a -> L_C65A, L_C65L
+L_C65A:
+    a = sle n, 2147483647
+    br a -> L_C65S, L_C65L
+L_C65S:
+    call @ocaml_m_byte(s, 1)
+    call @ocaml_m_be(s, 4, n)
+    jmp L_LOOP
+L_C65L:
+    call @ocaml_m_byte(s, 2)
+    call @ocaml_m_be(s, 8, n)
+    jmp L_LOOP
+L_ABS:
+    store s+152, 3 as i64
+    jmp L_FAIL
+L_CLOS:
+    flags = load s+144 as i64
+    a = and flags, 2
+    br a -> L_CLOSGO, L_CLOSBAD
+L_CLOSBAD:
+    store s+152, 4 as i64
+    jmp L_FAIL
+L_CLOSGO:
+    c1 = add size, 1
+    objs = load s+120 as i64
+    objs = add objs, 1
+    store s+120, objs as i64
+    t32 = load s+128 as i64
+    t32 = add t32, c1
+    store s+128, t32 as i64
+    t64 = load s+136 as i64
+    t64 = add t64, c1
+    store s+136, t64 as i64
+    call @ocaml_m_header(s, tag, size)
+    i = sub size, 1
+L_CF:
+    more = sge i, 1
+    br more -> L_CFB, L_CFDONE
+L_CFB:
+    o = shl i, 3
+    q = add v, o
+    fv = load q+0 as i64
+    call @ocaml_m_push(s, fv, 0)
+    i = sub i, 1
+    jmp L_CF
+L_CFDONE:
+    code = load v+0 as i64
+    call @ocaml_m_push(s, code, 1)
+    jmp L_LOOP
+L_FINISH:
+    blen = load s+104 as i64
+    dlen = sub blen, 20
+    objs = load s+120 as i64
+    t32 = load s+128 as i64
+    t64 = load s+136 as i64
+    a = sgt dlen, 4294967295
+    br a -> L_TOOBIG, L_F8
+L_F8:
+    a = sgt objs, 4294967295
+    br a -> L_TOOBIG, L_F9
+L_F9:
+    a = sgt t32, 4294967295
+    br a -> L_TOOBIG, L_F10
+L_F10:
+    a = sgt t64, 4294967295
+    br a -> L_TOOBIG, L_F11
+L_F11:
+    jmp L_HDR
+L_TOOBIG:
+    store s+152, 5 as i64
+    jmp L_FAIL
+L_HDR:
+    bb = load s+8 as i64
+    t = lshr 2224400062, 24
+    t = and t, 255
+    store bb+0, t as u8
+    t = lshr 2224400062, 16
+    t = and t, 255
+    store bb+1, t as u8
+    t = lshr 2224400062, 8
+    t = and t, 255
+    store bb+2, t as u8
+    t = lshr 2224400062, 0
+    t = and t, 255
+    store bb+3, t as u8
+    t = lshr dlen, 24
+    t = and t, 255
+    store bb+4, t as u8
+    t = lshr dlen, 16
+    t = and t, 255
+    store bb+5, t as u8
+    t = lshr dlen, 8
+    t = and t, 255
+    store bb+6, t as u8
+    t = lshr dlen, 0
+    t = and t, 255
+    store bb+7, t as u8
+    flags = load s+144 as i64
+    sharing = and flags, 1
+    br sharing -> L_H1, L_H0
+L_H0:
+    objs = 0
+L_H1:
+    t = lshr objs, 24
+    t = and t, 255
+    store bb+8, t as u8
+    t = lshr objs, 16
+    t = and t, 255
+    store bb+9, t as u8
+    t = lshr objs, 8
+    t = and t, 255
+    store bb+10, t as u8
+    t = lshr objs, 0
+    t = and t, 255
+    store bb+11, t as u8
+    t = lshr t32, 24
+    t = and t, 255
+    store bb+12, t as u8
+    t = lshr t32, 16
+    t = and t, 255
+    store bb+13, t as u8
+    t = lshr t32, 8
+    t = and t, 255
+    store bb+14, t as u8
+    t = lshr t32, 0
+    t = and t, 255
+    store bb+15, t as u8
+    t = lshr t64, 24
+    t = and t, 255
+    store bb+16, t as u8
+    t = lshr t64, 16
+    t = and t, 255
+    store bb+17, t as u8
+    t = lshr t64, 8
+    t = and t, 255
+    store bb+18, t as u8
+    t = lshr t64, 0
+    t = and t, 255
+    store bb+19, t as u8
+    outb = call @ocaml_bytes_alloc(blen)
+    store fr+8, outb as i64
+    r = call @memmove(&outb, &bb, blen)
+    call @ocaml_m_release(s)
+    call @ocaml_gc_shadow_restore(fr)
+    return outb
+L_FAIL:
+    e = load s+152 as i64
+    call @ocaml_m_release(s)
+    call @ocaml_gc_shadow_restore(fr)
+    e = shl e, 1
+    e = or e, 1
+    return e
+
+// One input byte. Running off the end records the ill-formed error
+// and answers zero, and the reader checks the error before it
+// delivers anything, so a truncated number can never pass as a
+// small one; the size checks in between keep a garbage length from
+// reaching an allocation.
+@ocaml_mi_byte(s: i64) -> i64:
+L_ENTRY:
+    pos = load s+104 as i64
+    end = load s+128 as i64
+    a = sge pos, end
+    br a -> L_BAD, L_OK
+L_BAD:
+    store s+152, 1 as i64
+    return 0
+L_OK:
+    bb = load s+200 as i64
+    p = add bb, pos
+    c = load p+0 as u8
+    pos = add pos, 1
+    store s+104, pos as i64
+    return c
+
+@ocaml_mi_be(s: i64, nbytes: i64) -> i64:
+L_ENTRY:
+    n = 0
+    i = 0
+L_C:
+    more = slt i, nbytes
+    br more -> L_B, L_DONE
+L_B:
+    c = call @ocaml_mi_byte(s)
+    n = shl n, 8
+    n = or n, c
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return n
+
+// A double's bits, in whichever order the code byte promised.
+@ocaml_mi_double(s: i64, little: i64) -> i64:
+L_ENTRY:
+    br little -> L_LE, L_BE
+L_BE:
+    n = call @ocaml_mi_be(s, 8)
+    return n
+L_LE:
+    n = 0
+    i = 0
+L_C:
+    more = slt i, 8
+    br more -> L_B, L_DONE
+L_B:
+    c = call @ocaml_mi_byte(s)
+    sh = mul i, 8
+    c = shl c, sh
+    n = or n, c
+    i = add i, 1
+    jmp L_C
+L_DONE:
+    return n
+
+// The reader, over bytes the wrapper has already bounds-checked
+// against the header. Blocks are registered and delivered to their
+// parent before their fields are read, which is the whole reason
+// cycles work, and also the whole root story: by the time the next
+// allocation can collect, everything built so far hangs off the
+// root in the frame. Trailing bytes after a complete root are
+// ignored, as they were in the OCaml spelling. The error code goes
+// into the first byte of errb, because the result itself can be any
+// value at all and no sentinel exists.
+@ocaml_marshal_in(buf: i64, start: i64, dlen: i64, nobjs: i64, atoms: i64, errb: i64) -> i64:
+L_ENTRY:
+    s = call @ocaml_m_scratch()
+    fr = call @ocaml_gc_shadow_push(4)
+    store fr+8, buf as i64
+    store fr+16, atoms as i64
+    store fr+24, errb as i64
+    store s+192, fr as i64
+    store s+200, buf as i64
+    store s+208, atoms as i64
+    store s+104, start as i64
+    end = add start, dlen
+    store s+128, end as i64
+    store s+136, nobjs as i64
+    store s+120, 0 as i64
+    store s+112, 0 as i64
+    store s+152, 0 as i64
+    store s+216, 0 as i64
+    need = shl nobjs, 3
+    a = slt need, 4096
+    br a -> L_N1, L_N2
+L_N1:
+    need = 4096
+L_N2:
+    ob = call @ocaml_m_ensure(s, 8, need)
+    sb = call @ocaml_m_ensure(s, 32, 65536)
+L_LOOP:
+    have = load s+216 as i64
+    z = eq have, 0
+    br z -> L_HEAD, L_L1
+L_L1:
+    sp = load s+112 as i64
+    z = eq sp, 0
+    br z -> L_DONE, L_HEAD
+L_HEAD:
+    c = call @ocaml_mi_byte(s)
+    e = load s+152 as i64
+    br e -> L_FAIL, L_H1
+L_H1:
+    a = sge c, 128
+    br a -> L_SMALLBLK, L_H2
+L_H2:
+    a = sge c, 64
+    br a -> L_SMALLINT, L_H3
+L_H3:
+    a = sge c, 32
+    br a -> L_SMALLSTR, L_H4
+L_H4:
+    a = eq c, 0
+    br a -> L_I8, L_D12
+L_D12:
+    a = eq c, 1
+    br a -> L_I16, L_D13
+L_D13:
+    a = eq c, 2
+    br a -> L_I32, L_D14
+L_D14:
+    a = eq c, 3
+    br a -> L_I64, L_D15
+L_D15:
+    a = eq c, 4
+    br a -> L_SH1, L_D16
+L_D16:
+    a = eq c, 5
+    br a -> L_SH2, L_D17
+L_D17:
+    a = eq c, 6
+    br a -> L_SH4, L_D18
+L_D18:
+    a = eq c, 20
+    br a -> L_SH8, L_D19
+L_D19:
+    a = eq c, 8
+    br a -> L_BLK32, L_D20
+L_D20:
+    a = eq c, 19
+    br a -> L_BLK64, L_D21
+L_D21:
+    a = eq c, 9
+    br a -> L_STR1, L_D22
+L_D22:
+    a = eq c, 10
+    br a -> L_STR4, L_D23
+L_D23:
+    a = eq c, 21
+    br a -> L_STR8, L_D24
+L_D24:
+    a = eq c, 11
+    br a -> L_DBLB, L_D25
+L_D25:
+    a = eq c, 12
+    br a -> L_DBLL, L_D26
+L_D26:
+    a = eq c, 13
+    br a -> L_DA, L_D27
+L_D27:
+    a = eq c, 14
+    br a -> L_DA, L_D28
+L_D28:
+    a = eq c, 15
+    br a -> L_DA, L_D29
+L_D29:
+    a = eq c, 7
+    br a -> L_DA, L_D30
+L_D30:
+    a = eq c, 22
+    br a -> L_DA, L_D31
+L_D31:
+    a = eq c, 23
+    br a -> L_DA, L_D32
+L_D32:
+    a = eq c, 16
+    br a -> L_CODE, L_D33
+L_D33:
+    a = eq c, 17
+    br a -> L_BAD, L_D34
+L_D34:
+    a = eq c, 25
+    br a -> L_CUSTF, L_D35
+L_D35:
+    a = eq c, 24
+    br a -> L_CUST, L_D36
+L_D36:
+    a = eq c, 18
+    br a -> L_CUST, L_D37
+L_D37:
+L_BAD:
+    store s+152, 1 as i64
+    jmp L_FAIL
+L_SMALLBLK:
+    tag = and c, 15
+    size = lshr c, 4
+    size = and size, 7
+    z = eq size, 0
+    br z -> L_SB0, L_SB1
+L_SB0:
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    hv = load q+0 as i64
+    a = and hv, 1
+    br a -> L_AT38, L_ATM40
+L_ATM40:
+    z = eq hv, 0
+    br z -> L_AT38, L_ATD39
+L_AT38:
+    hv = call @ocaml_alloc(0, tag)
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    store q+0, hv as i64
+L_ATD39:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_SB1:
+    hv = call @ocaml_alloc(size, tag)
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG41, L_REGD42
+L_REG41:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD42:
+    store s+224, 2 as i64
+    store s+232, size as i64
+    jmp L_DELIVER
+L_SMALLINT:
+    n = and c, 63
+    hv = shl n, 1
+    hv = or hv, 1
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_SMALLSTR:
+    len = and c, 31
+    jmp L_STRING
+L_I8:
+    n = call @ocaml_mi_be(s, 1)
+    n = shl n, 56
+    n = ashr n, 56
+    hv = shl n, 1
+    hv = or hv, 1
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_I16:
+    n = call @ocaml_mi_be(s, 2)
+    n = shl n, 48
+    n = ashr n, 48
+    hv = shl n, 1
+    hv = or hv, 1
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_I32:
+    n = call @ocaml_mi_be(s, 4)
+    n = shl n, 32
+    n = ashr n, 32
+    hv = shl n, 1
+    hv = or hv, 1
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_I64:
+    n = call @ocaml_mi_be(s, 8)
+    n = shl n, 1
+    n = ashr n, 1
+    hv = shl n, 1
+    hv = or hv, 1
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_SH1:
+    d = call @ocaml_mi_byte(s)
+    jmp L_SHARED
+L_SH2:
+    d = call @ocaml_mi_be(s, 2)
+    jmp L_SHARED
+L_SH4:
+    d = call @ocaml_mi_be(s, 4)
+    jmp L_SHARED
+L_SH8:
+    d = call @ocaml_mi_be(s, 8)
+    d = shl d, 1
+    d = ashr d, 1
+    jmp L_SHARED
+L_SHARED:
+    nreg = load s+120 as i64
+    a = sle d, 0
+    br a -> L_BAD, L_SHC1
+L_SHC1:
+    pos2 = sub nreg, d
+    a = slt pos2, 0
+    br a -> L_BAD, L_SHC2
+L_SHC2:
+    ob = load s+8 as i64
+    o = shl pos2, 3
+    q = add ob, o
+    hv = load q+0 as i64
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_BLK32:
+    hh = call @ocaml_mi_be(s, 4)
+    jmp L_BLK
+L_BLK64:
+    hh = call @ocaml_mi_be(s, 8)
+L_BLK:
+    tag = and hh, 255
+    size = lshr hh, 10
+    size = shl size, 1
+    size = ashr size, 1
+    a = slt size, 0
+    br a -> L_BAD, L_B1
+L_B1:
+    pos = load s+104 as i64
+    end = load s+128 as i64
+    rem = sub end, pos
+    a = sgt size, rem
+    br a -> L_BAD, L_B2
+L_B2:
+    z = eq size, 0
+    br z -> L_B0, L_B3
+L_B0:
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    hv = load q+0 as i64
+    a = and hv, 1
+    br a -> L_AT43, L_ATM45
+L_ATM45:
+    z = eq hv, 0
+    br z -> L_AT43, L_ATD44
+L_AT43:
+    hv = call @ocaml_alloc(0, tag)
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    store q+0, hv as i64
+L_ATD44:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_B3:
+    a = sge tag, 251
+    br a -> L_BAD, L_B4
+L_B4:
+    hv = call @ocaml_alloc(size, tag)
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG46, L_REGD47
+L_REG46:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD47:
+    store s+224, 2 as i64
+    store s+232, size as i64
+    jmp L_DELIVER
+L_STR1:
+    len = call @ocaml_mi_byte(s)
+    jmp L_STRING
+L_STR4:
+    len = call @ocaml_mi_be(s, 4)
+    jmp L_STRING
+L_STR8:
+    len = call @ocaml_mi_be(s, 8)
+    len = shl len, 1
+    len = ashr len, 1
+L_STRING:
+    a = slt len, 0
+    br a -> L_BAD, L_ST1
+L_ST1:
+    pos = load s+104 as i64
+    end = load s+128 as i64
+    rem = sub end, pos
+    a = sgt len, rem
+    br a -> L_BAD, L_ST2
+L_ST2:
+    e = load s+152 as i64
+    br e -> L_FAIL, L_ST3
+L_ST3:
+    hv = call @ocaml_bytes_alloc(len)
+    bb = load s+200 as i64
+    pos = load s+104 as i64
+    src = add bb, pos
+    r = call @memmove(&hv, &src, len)
+    pos = add pos, len
+    store s+104, pos as i64
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG48, L_REGD49
+L_REG48:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD49:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_DBLB:
+    bits = call @ocaml_mi_double(s, 0)
+    jmp L_DBL
+L_DBLL:
+    bits = call @ocaml_mi_double(s, 1)
+L_DBL:
+    hv = call @ocaml_alloc(1, 253)
+    store hv+0, bits as i64
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG50, L_REGD51
+L_REG50:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD51:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_DA:
+    little = 0
+    a = eq c, 14
+    br a -> L_DA52S, L_DA52
+L_DA52S:
+    little = 1
+L_DA52:
+    a = eq c, 7
+    br a -> L_DA53S, L_DA53
+L_DA53S:
+    little = 1
+L_DA53:
+    a = eq c, 23
+    br a -> L_DA54S, L_DA54
+L_DA54S:
+    little = 1
+L_DA54:
+    a = eq c, 13
+    br a -> L_DA1, L_DAC1
+L_DAC1:
+    a = eq c, 14
+    br a -> L_DA1, L_DAC2
+L_DAC2:
+    a = eq c, 22
+    br a -> L_DA8, L_DAC3
+L_DAC3:
+    a = eq c, 23
+    br a -> L_DA8, L_DA4
+L_DA1:
+    n = call @ocaml_mi_byte(s)
+    jmp L_DAGO
+L_DA8:
+    n = call @ocaml_mi_be(s, 8)
+    n = shl n, 1
+    n = ashr n, 1
+    jmp L_DAGO
+L_DA4:
+    n = call @ocaml_mi_be(s, 4)
+L_DAGO:
+    a = slt n, 0
+    br a -> L_BAD, L_DAG1
+L_DAG1:
+    pos = load s+104 as i64
+    end = load s+128 as i64
+    rem = sub end, pos
+    rem = lshr rem, 3
+    a = sgt n, rem
+    br a -> L_BAD, L_DAG2
+L_DAG2:
+    z = eq n, 0
+    br z -> L_DA0, L_DAG3
+L_DA0:
+    tag = 0
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    hv = load q+0 as i64
+    a = and hv, 1
+    br a -> L_AT55, L_ATM57
+L_ATM57:
+    z = eq hv, 0
+    br z -> L_AT55, L_ATD56
+L_AT55:
+    hv = call @ocaml_alloc(0, tag)
+    at = load s+208 as i64
+    o = shl tag, 3
+    q = add at, o
+    store q+0, hv as i64
+L_ATD56:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_DAG3:
+    hv = call @ocaml_alloc(n, 254)
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG58, L_REGD59
+L_REG58:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD59:
+    i = 0
+L_DAF:
+    more = slt i, n
+    br more -> L_DAFB, L_DAFD
+L_DAFB:
+    bits = call @ocaml_mi_double(s, little)
+    o = shl i, 3
+    q = add hv, o
+    store q+0, bits as i64
+    i = add i, 1
+    jmp L_DAF
+L_DAFD:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_CODE:
+    x = call @ocaml_mi_be(s, 4)
+    hv = call @ocaml_mi_be(s, 8)
+    marker = call @ocaml_mi_be(s, 8)
+    a = eq marker, 8026366083498603361
+    br a -> L_CODEOK, L_CODEBAD
+L_CODEBAD:
+    store s+152, 3 as i64
+    jmp L_FAIL
+L_CODEOK:
+    store s+224, 1 as i64
+    jmp L_DELIVER
+L_CUSTF:
+    fixed = 1
+    jmp L_CUSTOM
+L_CUST:
+    fixed = 0
+L_CUSTOM:
+    idlen = 0
+    ch = call @ocaml_mi_byte(s)
+L_CID:
+    z = eq ch, 0
+    br z -> L_CIDDONE, L_CID1
+L_CID1:
+    q = add s, 256
+    q = add q, idlen
+    store q+0, ch as u8
+    idlen = add idlen, 1
+    a = sgt idlen, 64
+    br a -> L_BAD, L_CID2
+L_CID2:
+    ch = call @ocaml_mi_byte(s)
+    jmp L_CID
+L_CIDDONE:
+    br fixed -> L_CK, L_CSKIP
+L_CSKIP:
+    x = call @ocaml_mi_be(s, 4)
+L_CK:
+    a = eq idlen, 2
+    br a -> L_CK1, L_CUNKNOWN
+L_CK1:
+    ch0 = load s+256 as u8
+    a = eq ch0, 95
+    br a -> L_CK2, L_CUNKNOWN
+L_CK2:
+    ch1 = load s+257 as u8
+    a = eq ch1, 105
+    br a -> L_CI, L_CK3
+L_CK3:
+    a = eq ch1, 106
+    br a -> L_CJ, L_CK4
+L_CK4:
+    a = eq ch1, 110
+    br a -> L_CN, L_CUNKNOWN
+L_CUNKNOWN:
+    store s+152, 2 as i64
+    jmp L_FAIL
+L_CI:
+    n = call @ocaml_mi_be(s, 4)
+    n = shl n, 32
+    n = ashr n, 32
+    ckind = 32
+    jmp L_CMAKE
+L_CJ:
+    n = call @ocaml_mi_be(s, 8)
+    ckind = 64
+    jmp L_CMAKE
+L_CN:
+    k = call @ocaml_mi_byte(s)
+    a = eq k, 1
+    br a -> L_CN1, L_CNC
+L_CNC:
+    a = eq k, 2
+    br a -> L_CN2, L_BAD
+L_CN1:
+    n = call @ocaml_mi_be(s, 4)
+    n = shl n, 32
+    n = ashr n, 32
+    ckind = 65
+    jmp L_CMAKE
+L_CN2:
+    n = call @ocaml_mi_be(s, 8)
+    ckind = 65
+L_CMAKE:
+    hv = call @ocaml_alloc(2, 255)
+    store hv+0, ckind as i64
+    store hv+8, n as i64
+    nreg = load s+120 as i64
+    ocap = load s+136 as i64
+    a = slt nreg, ocap
+    br a -> L_REG60, L_REGD61
+L_REG60:
+    ob = load s+8 as i64
+    o = shl nreg, 3
+    q = add ob, o
+    store q+0, hv as i64
+    nreg = add nreg, 1
+    store s+120, nreg as i64
+L_REGD61:
+    store s+224, 0 as i64
+    jmp L_DELIVER
+L_DELIVER:
+    e = load s+152 as i64
+    br e -> L_FAIL, L_DV1
+L_DV1:
+    hkind = load s+224 as i64
+    sp = load s+112 as i64
+    z = eq sp, 0
+    br z -> L_ROOT, L_PARENT
+L_ROOT:
+    a = eq hkind, 1
+    br a -> L_BAD, L_ROOT1
+L_ROOT1:
+    store fr+0, hv as i64
+    store s+216, 1 as i64
+    jmp L_AFTER
+L_PARENT:
+    top = sub sp, 1
+    sb = load s+32 as i64
+    o = shl top, 5
+    p = add sb, o
+    b = load p+0 as i64
+    k = load p+8 as i64
+    fsize = load p+16 as i64
+    o = shl k, 3
+    q = add b, o
+    store q+0, hv as i64
+    k = add k, 1
+    a = sge k, fsize
+    br a -> L_POPF, L_KEEPF
+L_POPF:
+    store s+112, top as i64
+    jmp L_AFTER
+L_KEEPF:
+    store p+8, k as i64
+L_AFTER:
+    a = eq hkind, 2
+    br a -> L_PUSHF, L_LOOP
+L_PUSHF:
+    sp = load s+112 as i64
+    need = add sp, 1
+    need = shl need, 5
+    com = load s+40 as i64
+    ok = sge com, need
+    br ok -> L_PF1, L_PFG
+L_PFG:
+    sb = call @ocaml_m_ensure(s, 32, need)
+L_PF1:
+    sb = load s+32 as i64
+    o = shl sp, 5
+    p = add sb, o
+    store p+0, hv as i64
+    store p+8, 0 as i64
+    hsize = load s+232 as i64
+    store p+16, hsize as i64
+    sp = add sp, 1
+    store s+112, sp as i64
+    jmp L_LOOP
+L_DONE:
+    root = load fr+0 as i64
+    call @ocaml_m_release(s)
+    call @ocaml_gc_shadow_restore(fr)
+    return root
+L_FAIL:
+    e = load s+152 as i64
+    store errb+0, e as u8
+    call @ocaml_m_release(s)
+    call @ocaml_gc_shadow_restore(fr)
+    return 1
+
 |}
 
 (* Exits that do not exist yet must not even be declared: separate
@@ -21945,7 +23556,7 @@ let read_float_opt () = float_of_string_opt (read_line ())
 (* ---------- Marshal: the stock 4.14.1 wire format ----------
 
    The format is the one in caml/intext.h (small model: a 20-byte
-   header, then compact codes), and every boundary below was probed
+   header, then compact codes), and every boundary was probed
    against the installed 4.14.1 before it was written down here:
    small ints stop at 63, INT32 covers exactly the 31-bit range,
    small blocks need size < 8 and tag < 16, atoms are not counted
@@ -21959,9 +23570,12 @@ let read_float_opt () = float_of_string_opt (read_line ())
 
    The traversal is an explicit stack on both sides, because a deep
    list is ordinary data and recursion over it would eat the machine
-   stack. Sharing uses a hash table keyed by address (the collector
-   does not move anything, so an address is an identity for the
-   whole walk, allocations for the output buffer included). A
+   stack, and it lives in the SA runtime now: the OCaml spelling
+   allocated a list node per pending field and a cons per sharing
+   entry, which put ococ's catalog cache at over a second to read
+   and two and a half to write. Sharing still hashes on the address
+   (the collector does not move anything, so an address is an
+   identity for the whole walk). A
    forward block is shortcut to its value, exactly as stock does, so
    a forced lazy marshals as what it forced to; an unforced one
    still holds a closure and fails as a functional value.
@@ -22016,261 +23630,41 @@ let m_atom tag =
     a
   end
 
-type mout = {
-  mutable mo_buf : bytes;
-  mutable mo_len : int;
-  mo_sharing : bool;
-  mo_closures : bool;
-  mo_compat32 : bool;
-  mutable mo_objs : int;
-  mutable mo_size32 : int;
-  mutable mo_size64 : int;
-  mutable mo_table : (int * int) list array;
-  mutable mo_entries : int;
-}
-
-let mo_byte o n =
-  if o.mo_len >= bytes_length o.mo_buf then begin
-    let bigger = bytes_create (2 * bytes_length o.mo_buf) in
-    bytes_blit o.mo_buf 0 bigger 0 o.mo_len;
-    o.mo_buf <- bigger
-  end;
-  bytes_unsafe_set o.mo_buf o.mo_len (chr (n land 255));
-  o.mo_len <- o.mo_len + 1
-
-let mo_bytes o b ofs len =
-  for i = 0 to len - 1 do
-    mo_byte o (code (bytes_unsafe_get b (ofs + i)))
-  done
-
-(* Big-endian, the way every multi-byte number in the format goes
-   out except the doubles themselves. *)
-let mo_be o nbytes (n : int64) =
-  for i = nbytes - 1 downto 0 do
-    mo_byte o
-      (Int64.to_int
-         (Int64.logand (Int64.shift_right_logical n (8 * i)) 255L))
-  done
-
-let mo_int o n =
-  if o.mo_compat32 && (n < -1073741824 || n > 1073741823) then
-    failwith "output_value: integer cannot be read back on 32-bit platform";
-  if 0 <= n && n < 64 then mo_byte o (0x40 lor n)
-  else if -128 <= n && n < 128 then begin
-    mo_byte o 0x00; mo_byte o n
-  end else if -32768 <= n && n < 32768 then begin
-    mo_byte o 0x01; mo_be o 2 (Int64.of_int n)
-  end else if -1073741824 <= n && n < 1073741824 then begin
-    mo_byte o 0x02; mo_be o 4 (Int64.of_int n)
-  end else begin
-    mo_byte o 0x03; mo_be o 8 (Int64.of_int n)
-  end
-
-let mo_lookup o addr =
-  let t = o.mo_table in
-  let i = (addr lsr 4) land (arr_length t - 1) in
-  let rec go = function
-    | [] -> -1
-    | (a, pos) :: _ when a = addr -> pos
-    | _ :: r -> go r
-  in
-  go (aget t i)
-
-let mo_remember o addr pos =
-  o.mo_entries <- o.mo_entries + 1;
-  if o.mo_entries > 2 * arr_length o.mo_table then begin
-    let old = o.mo_table in
-    let t = arr_make (2 * arr_length old) [] in
-    for i = 0 to arr_length old - 1 do
-      let rec put = function
-        | [] -> ()
-        | (a, p) :: r ->
-            let j = (a lsr 4) land (arr_length t - 1) in
-            aset t j ((a, p) :: aget t j);
-            put r
-      in
-      put (aget old i)
-    done;
-    o.mo_table <- t
-  end;
-  let t = o.mo_table in
-  let i = (addr lsr 4) land (arr_length t - 1) in
-  aset t i ((addr, pos) :: aget t i)
-
-let mo_shared o pos =
-  let d = o.mo_objs - pos in
-  if d < 256 then begin mo_byte o 0x04; mo_byte o d end
-  else if d < 65536 then begin mo_byte o 0x05; mo_be o 2 (Int64.of_int d) end
-  else if d <= 0xffffffff then begin
-    mo_byte o 0x06; mo_be o 4 (Int64.of_int d)
-  end else begin mo_byte o 0x14; mo_be o 8 (Int64.of_int d) end
-
-let mo_count o s32 s64 =
-  o.mo_objs <- o.mo_objs + 1;
-  o.mo_size32 <- o.mo_size32 + s32;
-  o.mo_size64 <- o.mo_size64 + s64
-
-let mo_double o (bits : int64) =
-  (* Little-endian, CODE_DOUBLE_LITTLE's payload, which is what
-     stock on x86-64 writes. *)
-  for i = 0 to 7 do
-    mo_byte o
-      (Int64.to_int
-         (Int64.logand (Int64.shift_right_logical bits (8 * i)) 255L))
-  done
-
-let mo_block_header o tag size =
-  if size < 8 && tag < 16 then mo_byte o (0x80 lor (size lsl 4) lor tag)
-  else if size < 4194304 then begin
-    mo_byte o 0x08;
-    mo_be o 4 (Int64.of_int ((size lsl 10) lor tag))
-  end else begin
-    mo_byte o 0x13;
-    mo_be o 8
-      (Int64.logor (Int64.shift_left (Int64.of_int size) 10)
-         (Int64.of_int tag))
-  end
-
-type mwork = MW_val of rawv | MW_code of int64
+(* The walk itself is SA now (ocaml_marshal_out in the runtime,
+   where the scratch and root story is written down). What stays
+   here is the shape OCaml owns: the flag list becomes a mask --
+   1 sharing, 2 closures, 4 compat-32 -- and an error code becomes
+   the stock exception with the stock message. *)
+external m_out_sa : rawv -> int -> rawv = "ocaml_sa_marshal_out"
+external m_in_sa : bytes -> int -> int -> int -> rawv array -> bytes -> rawv
+  = "ocaml_sa_marshal_in"
 
 let marshal_to_bytes v flags =
   let has n =
     let rec go = function [] -> false | x :: r -> x = n || go r in
     go flags
   in
-  let o =
-    { mo_buf = bytes_create 256; mo_len = 20;
-      mo_sharing = not (has 0); mo_closures = has 1;
-      mo_compat32 = has 2; mo_objs = 0; mo_size32 = 0; mo_size64 = 0;
-      mo_table = arr_make 64 []; mo_entries = 0 }
+  let mask =
+    (if has 0 then 0 else 1) lor (if has 1 then 2 else 0)
+    lor (if has 2 then 4 else 0)
   in
-  let stack = ref [ MW_val (raw_of v) ] in
-  let push_fields b size =
-    for i = size - 1 downto 0 do
-      stack := MW_val (val_field b i) :: !stack
-    done
-  in
-  while (match !stack with [] -> false | _ -> true) do
-    let item = match !stack with x :: r -> stack := r; x | [] -> assert false in
-    match item with
-    | MW_code addr ->
-        (* Stock's code-pointer shape with our own digest: the code
-           address in the first eight bytes, a marker after it. *)
-        mo_byte o 0x10;
-        mo_be o 4 0L;
-        mo_be o 8 addr;
-        mo_be o 8 0x6f63616d6c2d7361L (* "ocaml-sa" *)
-    | MW_val v0 ->
-        (* Shortcut forwards before anything else, sharing included:
-           the lazy block itself never goes out. *)
-        let v = ref v0 in
-        while val_is_block !v && val_tag !v = 250 && val_size !v >= 1 do
-          v := val_field !v 0
-        done;
-        let v = !v in
-        if not (val_is_block v) then mo_int o (val_int v)
-        else begin
-          let tag = val_tag v in
-          let size = val_size v in
-          if size = 0 then
-            (* Atoms are not objects and carry no size, whatever
-               their tag. *)
-            mo_block_header o tag 0
-          else begin
-            let addr = val_addr v in
-            let seen = if o.mo_sharing then mo_lookup o addr else -1 in
-            if seen >= 0 then mo_shared o seen
-            else begin
-              if o.mo_sharing then mo_remember o addr o.mo_objs;
-              if tag = 252 then begin
-                let b : bytes = raw_to v in
-                let len = bytes_length b in
-                mo_count o (1 + ((len + 4) / 4)) (1 + ((len + 8) / 8));
-                if len < 32 then mo_byte o (0x20 lor len)
-                else if len < 256 then begin mo_byte o 0x09; mo_byte o len end
-                else begin mo_byte o 0x0a; mo_be o 4 (Int64.of_int len) end;
-                mo_bytes o b 0 len
-              end else if tag = 253 then begin
-                mo_count o 3 2;
-                mo_byte o 0x0c;
-                mo_double o (val_raw_word v 0)
-              end else if tag = 254 then begin
-                mo_count o (1 + (2 * size)) (1 + size);
-                if size < 256 then begin mo_byte o 0x0e; mo_byte o size end
-                else begin mo_byte o 0x07; mo_be o 4 (Int64.of_int size) end;
-                for i = 0 to size - 1 do mo_double o (val_raw_word v i) done
-              end else if tag = 255 then begin
-                (* The sized ints, in stock's custom-fixed shape.
-                   Our kind word (32, 64, 65) is where stock keeps
-                   its operations pointer. *)
-                let kind = Int64.to_int (val_raw_word v 0) in
-                let n = val_raw_word v 1 in
-                mo_byte o 0x19;
-                if kind = 32 then begin
-                  mo_count o 3 3;
-                  mo_byte o (code '_'); mo_byte o (code 'i'); mo_byte o 0;
-                  mo_be o 4 n
-                end else if kind = 64 then begin
-                  mo_count o 4 3;
-                  mo_byte o (code '_'); mo_byte o (code 'j'); mo_byte o 0;
-                  mo_be o 8 n
-                end else if kind = 65 then begin
-                  mo_count o 3 3;
-                  mo_byte o (code '_'); mo_byte o (code 'n'); mo_byte o 0;
-                  if -2147483648L <= n && n <= 2147483647L then begin
-                    mo_byte o 1; mo_be o 4 n
-                  end else begin
-                    mo_byte o 2; mo_be o 8 n
-                  end
-                end else
-                  invalid_arg "output_value: abstract value (Custom)"
-              end else if tag = 251 then
-                invalid_arg "output_value: abstract value (Abstract)"
-              else if tag = 247 || tag = 249 then begin
-                if not o.mo_closures then
-                  invalid_arg "output_value: functional value";
-                mo_count o (1 + size) (1 + size);
-                mo_block_header o tag size;
-                (* Field 0 is a code address, not a value; the rest
-                   (closinfo looks like an immediate, then supplied
-                   arguments and captures) walks normally. *)
-                for i = size - 1 downto 1 do
-                  stack := MW_val (val_field v i) :: !stack
-                done;
-                stack := MW_code (val_raw_word v 0) :: !stack
-              end else begin
-                mo_count o (1 + size) (1 + size);
-                mo_block_header o tag size;
-                push_fields v size
-              end
-            end
-          end
-        end
-  done;
-  (* The small-model header. A value whose data or counts pass 32
-     bits wants the big model; that is past anything this heap can
-     hold today, so it refuses by name instead of truncating. *)
-  let data_len = o.mo_len - 20 in
-  if data_len > 0xffffffff || o.mo_objs > 0xffffffff
-     || o.mo_size32 > 0xffffffff || o.mo_size64 > 0xffffffff
-  then
-    failwith
-      "output_value: value too large for the small marshal model \
-       (ocaml-sa does not write the big model yet)";
-  let put32 ofs n =
-    for i = 0 to 3 do
-      bytes_unsafe_set o.mo_buf (ofs + i)
-        (chr ((n lsr (8 * (3 - i))) land 255))
-    done
-  in
-  put32 0 0x8495a6be;
-  put32 4 data_len;
-  put32 8 (if o.mo_sharing then o.mo_objs else 0);
-  put32 12 o.mo_size32;
-  put32 16 o.mo_size64;
-  let out = bytes_create o.mo_len in
-  bytes_blit o.mo_buf 0 out 0 o.mo_len;
-  out
+  let r = m_out_sa (raw_of v) mask in
+  if val_is_block r then raw_to r
+  else
+    match val_int r with
+    | 1 ->
+        failwith
+          "output_value: integer cannot be read back on 32-bit platform"
+    | 2 -> invalid_arg "output_value: abstract value (Custom)"
+    | 3 -> invalid_arg "output_value: abstract value (Abstract)"
+    | 4 -> invalid_arg "output_value: functional value"
+    | _ ->
+        (* A value whose data or counts pass 32 bits wants the big
+           model; that is past anything this heap can hold today,
+           so it refuses by name instead of truncating. *)
+        failwith
+          "output_value: value too large for the small marshal model \
+           (ocaml-sa does not write the big model yet)"
 
 let marshal_to_string v flags = bytes_to_string (marshal_to_bytes v flags)
 
@@ -22287,214 +23681,19 @@ let marshal_to_channel oc v flags = output_bytes oc (marshal_to_bytes v flags)
 
 let mi_bad () = failwith "input_value: ill-formed message"
 
-type min_ = {
-  mi_buf : bytes;
-  mutable mi_pos : int;
-  mi_end : int;
-  mi_objs : rawv array;
-  mutable mi_nobjs : int;
-}
-
-let mi_byte i =
-  if i.mi_pos >= i.mi_end then mi_bad ();
-  let c = code (bytes_unsafe_get i.mi_buf i.mi_pos) in
-  i.mi_pos <- i.mi_pos + 1;
-  c
-
-let mi_be i nbytes =
-  let n = ref 0L in
-  for _ = 1 to nbytes do
-    n := Int64.logor (Int64.shift_left !n 8) (Int64.of_int (mi_byte i))
-  done;
-  !n
-
-let mi_be_signed i nbytes =
-  let n = mi_be i nbytes in
-  let sh = 64 - (8 * nbytes) in
-  Int64.shift_right (Int64.shift_left n sh) sh
-
-let mi_double i little =
-  let n = ref 0L in
-  if little then
-    for k = 0 to 7 do
-      n := Int64.logor !n
-             (Int64.shift_left (Int64.of_int (mi_byte i)) (8 * k))
-    done
-  else n := mi_be i 8;
-  !n
-
-let mi_register i v =
-  if i.mi_nobjs < arr_length i.mi_objs then begin
-    aset i.mi_objs i.mi_nobjs v;
-    i.mi_nobjs <- i.mi_nobjs + 1
-  end
-
-let mi_shared i d =
-  let pos = i.mi_nobjs - d in
-  if d <= 0 || pos < 0 || pos >= i.mi_nobjs then mi_bad ();
-  aget i.mi_objs pos
-
-let mi_string i len =
-  if len < 0 || len > i.mi_end - i.mi_pos then mi_bad ();
-  let b = bytes_create len in
-  bytes_blit i.mi_buf i.mi_pos b 0 len;
-  i.mi_pos <- i.mi_pos + len;
-  let v = raw_of b in
-  mi_register i v;
-  v
-
-let mi_custom i fixed =
-  (* The identifier, NUL-terminated. *)
-  let id = ref "" in
-  let c = ref (mi_byte i) in
-  while !c <> 0 do
-    id := !id ^ bytes_to_string (let b = bytes_create 1 in
-                                 bytes_unsafe_set b 0 (chr !c); b);
-    if string_length !id > 64 then mi_bad ();
-    c := mi_byte i
-  done;
-  if not fixed then ignore (mi_be i 4);
-  let make kind n =
-    let v = val_new_block 255 2 in
-    val_set_raw_word v 0 (Int64.of_int kind);
-    val_set_raw_word v 1 n;
-    mi_register i v;
-    v
-  in
-  if !id = "_i" then make 32 (mi_be_signed i 4)
-  else if !id = "_j" then make 64 (mi_be i 8)
-  else if !id = "_n" then begin
-    let k = mi_byte i in
-    if k = 1 then make 65 (mi_be_signed i 4)
-    else if k = 2 then make 65 (mi_be i 8)
-    else mi_bad ()
-  end else
-    failwith "input_value: unknown custom block identifier"
-
-(* One value's head: either a finished value (or a raw code word),
-   or a fresh block whose fields still have to arrive. The block is
-   registered and delivered to its parent before its fields are
-   read, which is the whole reason cycles work. *)
-type mhead = MH_val of rawv | MH_raw of int64 | MH_block of rawv * int
-
-let mi_head i =
-  let c = mi_byte i in
-  if c >= 0x80 then begin
-    let tag = c land 15 in
-    let size = (c lsr 4) land 7 in
-    if size = 0 then MH_val (m_atom tag)
-    else begin
-      let v = val_new_block tag size in
-      mi_register i v;
-      MH_block (v, size)
-    end
-  end else if c >= 0x40 then MH_val (val_of_int (c land 63))
-  else if c >= 0x20 then MH_val (mi_string i (c land 31))
-  else if c = 0x00 then
-    MH_val (val_of_int (Int64.to_int (mi_be_signed i 1)))
-  else if c = 0x01 then
-    MH_val (val_of_int (Int64.to_int (mi_be_signed i 2)))
-  else if c = 0x02 then
-    MH_val (val_of_int (Int64.to_int (mi_be_signed i 4)))
-  else if c = 0x03 then begin
-    (* Stock truncates an out-of-range 64-bit integer to the int it
-       can hold, probed: 2^62 and friends come back wrapped, not
-       refused. The shift pair does the same 63-bit truncation. *)
-    let n = mi_be i 8 in
-    MH_val (val_of_int (Int64.to_int (Int64.shift_right (Int64.shift_left n 1) 1)))
-  end
-  else if c = 0x04 then MH_val (mi_shared i (mi_byte i))
-  else if c = 0x05 then MH_val (mi_shared i (Int64.to_int (mi_be i 2)))
-  else if c = 0x06 then MH_val (mi_shared i (Int64.to_int (mi_be i 4)))
-  else if c = 0x14 then MH_val (mi_shared i (Int64.to_int (mi_be i 8)))
-  else if c = 0x08 || c = 0x13 then begin
-    let h = if c = 0x08 then mi_be i 4 else mi_be i 8 in
-    let tag = Int64.to_int (Int64.logand h 255L) in
-    let size = Int64.to_int (Int64.shift_right_logical h 10) in
-    if size < 0 || size > i.mi_end - i.mi_pos then mi_bad ();
-    if size = 0 then MH_val (m_atom tag)
-    else if tag >= 251 then mi_bad ()
-    else begin
-      let v = val_new_block tag size in
-      mi_register i v;
-      MH_block (v, size)
-    end
-  end else if c = 0x09 then MH_val (mi_string i (mi_byte i))
-  else if c = 0x0a then MH_val (mi_string i (Int64.to_int (mi_be i 4)))
-  else if c = 0x15 then MH_val (mi_string i (Int64.to_int (mi_be i 8)))
-  else if c = 0x0b || c = 0x0c then begin
-    let bits = mi_double i (c = 0x0c) in
-    let v = val_new_block 253 1 in
-    val_set_raw_word v 0 bits;
-    mi_register i v;
-    MH_val v
-  end else if c = 0x0d || c = 0x0e || c = 0x0f || c = 0x07
-              || c = 0x16 || c = 0x17 then begin
-    let little = c = 0x0e || c = 0x07 || c = 0x17 in
-    let n =
-      if c = 0x0d || c = 0x0e then mi_byte i
-      else if c = 0x16 || c = 0x17 then Int64.to_int (mi_be i 8)
-      else Int64.to_int (mi_be i 4)
-    in
-    if n < 0 || n > (i.mi_end - i.mi_pos) / 8 then mi_bad ();
-    if n = 0 then MH_val (m_atom 0)
-    else begin
-      let v = val_new_block 254 n in
-      mi_register i v;
-      for k = 0 to n - 1 do val_set_raw_word v k (mi_double i little) done;
-      MH_val v
-    end
-  end else if c = 0x10 then begin
-    ignore (mi_be i 4);
-    let addr = mi_be i 8 in
-    let marker = mi_be i 8 in
-    if marker <> 0x6f63616d6c2d7361L then
+let mi_parse buf start data_len nobjs =
+  (* The error travels in a byte of its own, because the result can
+     be any value at all and no sentinel exists. *)
+  let errb = bytes_create 1 in
+  let v = m_in_sa buf start data_len nobjs m_atoms errb in
+  match code (bytes_unsafe_get errb 0) with
+  | 0 -> v
+  | 2 -> failwith "input_value: unknown custom block identifier"
+  | 3 ->
       failwith
         "input_value: unknown code module (a closure marshalled by \
-         another program, or by stock OCaml, cannot run here)";
-    MH_raw addr
-  end else if c = 0x11 then begin
-    (* An infix pointer points inside a closure we already read.
-       Stock programs produce these for mutual recursion; ours never
-       does, and the closure under it would have been refused above,
-       so this is ill-formed here rather than something to guess. *)
-    mi_bad ()
-  end else if c = 0x19 then MH_val (mi_custom i true)
-  else if c = 0x18 || c = 0x12 then MH_val (mi_custom i false)
-  else mi_bad ()
-
-let mi_parse buf start data_len nobjs =
-  let i =
-    { mi_buf = buf; mi_pos = start; mi_end = start + data_len;
-      mi_objs = arr_make nobjs (val_of_int 0); mi_nobjs = 0 }
-  in
-  let root = ref (val_of_int 0) in
-  let have_root = ref false in
-  (* Frames awaiting fields: block, next index, size. *)
-  let stack : (rawv * int * int) list ref = ref [] in
-  let deliver_val v =
-    match !stack with
-    | [] -> root := v; have_root := true
-    | (b, k, size) :: r ->
-        val_set_field b k v;
-        stack := if k + 1 >= size then r else (b, k + 1, size) :: r
-  in
-  let deliver_raw n =
-    match !stack with
-    | [] -> mi_bad ()
-    | (b, k, size) :: r ->
-        val_set_raw_word b k n;
-        stack := if k + 1 >= size then r else (b, k + 1, size) :: r
-  in
-  while not !have_root || (match !stack with [] -> false | _ -> true) do
-    match mi_head i with
-    | MH_val v -> deliver_val v
-    | MH_raw n -> deliver_raw n
-    | MH_block (v, size) ->
-        deliver_val v;
-        stack := (v, 0, size) :: !stack
-  done;
-  !root
+         another program, or by stock OCaml, cannot run here)"
+  | _ -> mi_bad ()
 
 let mi_u32 buf ofs =
   let n = ref 0 in
@@ -23659,7 +24858,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.54 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.55 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
