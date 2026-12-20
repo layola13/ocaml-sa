@@ -5556,6 +5556,414 @@ and direct_prim fn nargs =
       | None -> None)
   | _ -> None
 
+(* The Json printing chain, and the two shapes under it. The
+   2026-12-20 conversation profile put the pain plainly: the
+   background discovery poll re-serializes the whole catalog twice
+   every half minute, Json.to_string was 53% of that poll and
+   String.iter 34%, because an escape paid a generic ocaml_apply
+   for the callback and a cross-unit function frame for
+   Buffer.add_char on every character of every key. Neither call
+   does much work. add_char is a bounds test and a byte store when
+   the buffer has room, which is nearly always, and String.iter is
+   a for loop whose callback the caller usually spells out right
+   there. So the call site writes those shapes itself, the way the
+   primitive table already writes an array read, and the vendored
+   functions stay exactly where they were for everything this
+   section does not claim.
+
+   The licence is narrow on purpose. A name qualifies only as
+   Stdlib.<Module>.<name> with that module vendored in this
+   compilation, at exactly the arity below, with no labelled hole;
+   a user's own Buffer, a partial application and a value used as
+   a value all keep the ordinary closure. Arguments evaluate right
+   to left as everywhere, and the function position these shapes
+   replace was a slot load with no effect. The tail generator asks
+   the same predicate before it bounces, so a shape this section
+   declines still bounces rather than becoming a nested call.
+
+   Buffer's record is the vendored buffer.ml one, in declaration
+   order: buffer, position, length, initial_buffer, one word each.
+   The fast path takes only the case where the addition fits (and,
+   for a substring, where the slice is in bounds); growth, the
+   cannot-grow failure and every Invalid_argument stay in the
+   vendored function, which the slow arm calls by its ordinary
+   name. That split is what keeps this honest: resize's races with
+   preemptive threads, its assertions and its message are not
+   re-derived here. Between the room test and the store nothing
+   allocates, calls generated code or ticks, so no thread switch
+   or finalizer can move the buffer under the fast path; the byte
+   copy is the same ocaml_copy_bytes the vendored blit calls, and
+   it runs no OCaml either. The loads are scalars or a bytes block
+   already reachable from the rooted buffer, so they take no
+   shadow slot.
+
+   An iter loop written here keeps the vendored loop's facts: the
+   length is read once, elements load one at a time (a body that
+   mutates the bytes or the array sees what stock shows it), a list
+   binds its tail before the body runs, and the preemption tick
+   stays once a turn, because a long loop with no call left in it
+   still owes the scheduler its budget. A literal callback's body
+   generates in the loop, parameters and pattern failures included,
+   which removes the closure allocation as well as the call; its
+   captures are registers this function already holds, so nothing
+   the closure would have evaluated goes missing. A callback that
+   is not a literal evaluates once, after the container, in the
+   ordinary right-to-left order, and the loop calls it directly
+   when its code is known and through ocaml_apply when it is not.
+   The size guard matters because the weight of a function
+   expression is one node: a big literal in a function already
+   past its budget would land whole in that function, so it
+   declines and keeps its own code definition instead. *)
+and stdlib_call_name fn =
+  match fn.exp_desc with
+  | Texp_ident (path, _, _) -> (
+      match stdlib_module path with
+      | Some (m, name) ->
+          let m =
+            match m with
+            | "ArrayLabels" -> "Array"
+            | "StringLabels" -> "String"
+            | "BytesLabels" -> "Bytes"
+            | "ListLabels" -> "List"
+            | _ -> m
+          in
+          if vendored_unit_name m <> None && unit_table m <> None then
+            Some (m, name)
+          else None
+      | None -> None)
+  | _ -> None
+
+and iter_arity = function
+  | ("String" | "Bytes" | "Array" | "List"), "iter" -> Some 1
+  | ("String" | "Bytes" | "Array" | "List"), "iteri" -> Some 2
+  | _ -> None
+
+(* What a literal callback would cost this function, in the same
+   rough nodes the outlining budget reads. Zero from expr_weight
+   means a shape outlining refuses to move, a let-module and its
+   kin, and it refuses here too. *)
+and callback_weight cb =
+  let _, body = collect_params [] cb in
+  match body with
+  | Expr e -> expr_weight e
+  | Match_param (_, _, cases) ->
+      List.fold_left
+        (fun a c ->
+          let w =
+            expr_weight c.c_rhs
+            + (match c.c_guard with Some g -> expr_weight g | None -> 0)
+          in
+          if a = 0 || w = 0 then 0 else a + w + 4)
+        1 cases
+  | Apply_row _ | Custom _ -> 0
+
+and inline_stdlib_call f fn args =
+  match (stdlib_call_name fn, args) with
+  | Some (("Buffer", ("add_char" | "add_string" | "add_bytes")) as c),
+    [ _; _ ] ->
+      Some c
+  | Some (("Buffer", ("add_substring" | "add_subbytes")) as c),
+    [ _; _; _; _ ] ->
+      Some c
+  | Some (("Buffer", "length") as c), [ _ ] -> Some c
+  | Some c, [ cb; _ ] when iter_arity c <> None ->
+      let arity = Option.get (iter_arity c) in
+      (match cb.exp_desc with
+       | Texp_function _ ->
+           let params, _ = collect_params [] cb in
+           let w = callback_weight cb in
+           if List.length params = arity
+              && List.for_all (fun p -> p.p_default = None) params
+              && w > 0 && w <= 160 && f.lines <= line_budget
+              && f.lines + (w * 6) <= 1500
+           then Some c
+           else None
+       | _ -> Some c)
+  | _ -> None
+
+and without_mirror f k =
+  let saved = f.shadow_on in
+  f.shadow_on <- false;
+  let r = k () in
+  f.shadow_on <- saved;
+  r
+
+(* The primitive table's string length, raw: header words, the
+   padding byte in the last one. A second copy rather than a
+   tagged detour through the table, because add_string on a
+   four-byte piece is the hot case and the tagging was a third of
+   what was left. *)
+and str_len_raw f x =
+  without_mirror f (fun () ->
+      let hdr = fresh f in
+      emit f "%s = load %s-8 as i64" hdr x;
+      let w = fresh f in
+      emit f "%s = lshr %s, 10" w hdr;
+      let nb = fresh f in
+      emit f "%s = mul %s, 8" nb w;
+      let last = fresh f in
+      emit f "%s = sub %s, 1" last nb;
+      let pp = fresh f in
+      emit f "%s = add %s, %s" pp x last;
+      let pad = fresh f in
+      emit f "%s = load %s+0 as u8" pad pp;
+      let t = fresh f in
+      emit f "%s = sub %s, %s" t nb pad;
+      let r = fresh f in
+      emit f "%s = sub %s, 1" r t;
+      r)
+
+and buffer_field f b off =
+  without_mirror f (fun () ->
+      let r = fresh f in
+      emit f "%s = load %s+%d as i64" r b off;
+      r)
+
+(* One addition, fast arm written here and slow arm the vendored
+   function by name. [fits] is a raw 0/1, [store] writes the bytes
+   and the new position, and neither may allocate or call OCaml. *)
+and buffer_add f loc name regs fits store =
+  let lfast = fresh_label f "BUFFAST" in
+  let lslow = fresh_label f "BUFFSLOW" in
+  let ljoin = fresh_label f "BUFFJOIN" in
+  emit f "br %s -> %s, %s" fits lfast lslow;
+  label f lfast;
+  store ();
+  emit f "jmp %s" ljoin;
+  label f lslow;
+  let _ = apply_unit f loc "Buffer" name regs in
+  label f ljoin;
+  unit_reg f
+
+(* A whole string or bytes, from registers: the call site below and
+   Printf's bprintf, which already holds both words and used to pay
+   the cross-unit frame for every formatted piece. *)
+and buffer_add_string f loc name b s =
+  let len = str_len_raw f s in
+  let pos = untag f (buffer_field f b 8) in
+  let cap = untag f (buffer_field f b 16) in
+  let new_pos = fresh f in
+  emit f "%s = add %s, %s" new_pos pos len;
+  let fits = fresh f in
+  emit f "%s = sle %s, %s" fits new_pos cap;
+  buffer_add f loc name [ b; s ] fits (fun () ->
+      let buf = buffer_field f b 0 in
+      emit f "call @ocaml_copy_bytes(%s, %s, %s, 0, %s)" buf pos s len;
+      emit f "store %s+8, %s as i64" b (tag_int f new_pos))
+
+and gen_buffer_call f env loc name args =
+  let regs = gen_right_to_left gen f env args in
+  match (name, regs) with
+  | "length", [ b ] -> buffer_field f b 8
+  | "add_char", [ b; c ] ->
+      (* The vendored body when there is room: unsafe_set at the
+         position, then the position moves by one. Tagged words
+         compare in their own order, so the room test needs no
+         untagging, and one more character is two more on the
+         tagged position. *)
+      let pos = buffer_field f b 8 in
+      let cap = buffer_field f b 16 in
+      let fits = fresh f in
+      emit f "%s = slt %s, %s" fits pos cap;
+      buffer_add f loc name regs fits (fun () ->
+          let buf = buffer_field f b 0 in
+          let pp = fresh f in
+          emit f "%s = add %s, %s" pp buf (untag f pos);
+          emit f "store %s+0, %s as u8" pp (untag f c);
+          let n = fresh f in
+          emit f "%s = add %s, 2" n pos;
+          emit f "store %s+8, %s as i64" b n)
+  | ("add_string" | "add_bytes"), [ b; s ] ->
+      buffer_add_string f loc name b s
+  | ("add_substring" | "add_subbytes"), [ b; s; off; len ] ->
+      (* The vendored guard is offset < 0 || len < 0 ||
+         offset > String.length s - len, raising
+         Buffer.add_substring/add_subbytes. Anything it would
+         refuse, and anything that does not fit, goes to the
+         vendored function, so the message and the growth are
+         still its own. *)
+      let off = untag f off and len = untag f len in
+      let slen = str_len_raw f s in
+      let pos = untag f (buffer_field f b 8) in
+      let cap = untag f (buffer_field f b 16) in
+      let new_pos = fresh f in
+      emit f "%s = add %s, %s" new_pos pos len;
+      let room = fresh f in
+      emit f "%s = sub %s, %s" room slen len;
+      let test op x y =
+        let r = fresh f in
+        emit f "%s = %s %s, %s" r op x y;
+        r
+      in
+      let both x y =
+        let r = fresh f in
+        emit f "%s = and %s, %s" r x y;
+        r
+      in
+      let fits =
+        both
+          (both (test "sge" off "0") (test "sge" len "0"))
+          (both (test "sle" off room) (test "sle" new_pos cap))
+      in
+      buffer_add f loc name regs fits (fun () ->
+          let buf = buffer_field f b 0 in
+          emit f "call @ocaml_copy_bytes(%s, %s, %s, %s, %s)" buf pos s off
+            len;
+          emit f "store %s+8, %s as i64" b (tag_int f new_pos))
+  | _ -> assert false
+
+(* The callback, once per turn. A literal generates here, in the
+   loop, with its parameters bound to the loop's own registers and
+   its pattern parameters run in order exactly as a function entry
+   runs them; anything else was evaluated before the loop and
+   travels as a closure, direct when its code is known. *)
+and iter_callback f env cb arity =
+  match cb.exp_desc with
+  | Texp_function _ ->
+      let params, body = collect_params [] cb in
+      fun regs ->
+        let env =
+          List.filter_map
+            (fun (p, r) -> Option.map (fun i -> (i, Reg r)) p.p_id)
+            (List.combine params regs)
+          @ env
+        in
+        let env =
+          List.fold_left2
+            (fun env p r ->
+              match p.p_pat with
+              | None -> env
+              | Some pat ->
+                  let lp = fresh_label f "PARAMFAIL" in
+                  let lo = fresh_label f "PARAMOK" in
+                  let bs = gen_pat f env r pat ~lfail:lp in
+                  let env = bind_pat f env bs in
+                  if label_referenced f lp then begin
+                    emit f "jmp %s" lo;
+                    label f lp;
+                    raise_loc_exn f "Match_failure" pat.pat_loc;
+                    label f lo
+                  end;
+                  env)
+            env params regs
+        in
+        (match body with
+         | Expr e -> ignore (gen f env e)
+         | Match_param (pid, mloc, cases) ->
+             let s =
+               match lookup env pid with
+               | Some (Reg r) -> r
+               | _ -> failwith "iter match parameter not bound"
+             in
+             let r = fresh f in
+             let lj = fresh_label f "ITERJOIN" in
+             gen_cases f env s (fst (split_cases cases))
+               ~cont:(value_cont f r lj)
+               ~fallthrough:(fun g _ -> raise_loc_exn g "Match_failure" mloc);
+             label f lj
+         | Apply_row _ | Custom _ -> assert false)
+  | _ ->
+      let known =
+        match cb.exp_desc with
+        | Texp_ident (path, _, _) -> (
+            match known_code_of_path env path with
+            | Some (_, a, _) as k when a = arity -> k
+            | _ -> None)
+        | _ -> None
+      in
+      let clos = gen f env cb in
+      fun regs ->
+        ignore
+          (match known with
+           | Some k -> apply_known f k clos regs
+           | None -> apply_regs f clos regs)
+
+and gen_iter_call f env loc m name args =
+  let cb, cont = match args with [ a; b ] -> (a, b) | _ -> assert false in
+  let arity = Option.get (iter_arity (m, name)) in
+  (* Right to left: the container first, then a callback that is
+     not a literal. A literal evaluated to a closure and nothing
+     else, and its captures are registers already. *)
+  let cont = gen f env cont in
+  let call = iter_callback f env cb arity in
+  let lcond = fresh_label f "ITERCOND" in
+  let lbody = fresh_label f "ITERBODY" in
+  let lend = fresh_label f "ITEREND" in
+  (match m with
+   | "List" ->
+       let cur = rename "iter_list" in
+       emit f "%s = add %s, 0" cur cont;
+       let idx = rename "iter_i" in
+       if arity = 2 then emit f "%s = 0" idx;
+       emit f "jmp %s" lcond;
+       label f lcond;
+       (* The empty list is an immediate and a cons is a block, so
+          bit 0 is the whole test the vendored match makes. *)
+       let imm = fresh f in
+       emit f "%s = and %s, 1" imm cur;
+       emit f "br %s -> %s, %s" imm lend lbody;
+       label f lbody;
+       let head = fresh f in
+       emit f "%s = load %s+0 as i64" head cur;
+       let tail = fresh f in
+       emit f "%s = load %s+8 as i64" tail cur;
+       call (if arity = 2 then [ tag_int f idx; head ] else [ head ]);
+       emit f "%s = add %s, 0" cur tail;
+       if arity = 2 then emit f "%s = add %s, 1" idx idx;
+       emit_tick f;
+       emit f "jmp %s" lcond;
+       label f lend
+   | _ ->
+       let len =
+         if m = "Array" then
+           without_mirror f (fun () ->
+               let hdr = fresh f in
+               emit f "%s = load %s-8 as i64" hdr cont;
+               let r = fresh f in
+               emit f "%s = lshr %s, 10" r hdr;
+               r)
+         else str_len_raw f cont
+       in
+       let idx = rename "iter_i" in
+       emit f "%s = 0" idx;
+       emit f "jmp %s" lcond;
+       label f lcond;
+       let more = fresh f in
+       emit f "%s = slt %s, %s" more idx len;
+       emit f "br %s -> %s, %s" more lbody lend;
+       label f lbody;
+       let elem =
+         if m = "Array" then
+           (* The unsafe read the vendored loop makes, float box
+              included, from the primitive table itself. *)
+           (List.assoc "%array_unsafe_get" external_prims).prim_gen f env
+             loc [ cont; tag_int f idx ]
+         else begin
+           let pp = fresh f in
+           emit f "%s = add %s, %s" pp cont idx;
+           let v = fresh f in
+           emit f "%s = load %s+0 as u8" v pp;
+           (* Widened before it becomes an OCaml word, for the
+              reason the int64 line found in get_byte: the backend
+              carries a load's narrow type through operations whose
+              left operand descends from it, so a tagged byte later
+              shifted right would lose its high bit. *)
+           let w = fresh f in
+           emit f "%s = add 0, %s" w v;
+           tag_int f w
+         end
+       in
+       call (if arity = 2 then [ tag_int f idx; elem ] else [ elem ]);
+       emit f "%s = add %s, 1" idx idx;
+       emit_tick f;
+       emit f "jmp %s" lcond;
+       label f lend);
+  unit_reg f
+
+and gen_inline_stdlib f env loc (m, name) args =
+  if m = "Buffer" then gen_buffer_call f env loc name args
+  else gen_iter_call f env loc m name args
+
 and gen_apply f env loc fn args =
   let args = supplied_args args in
   match List.find_opt (fun a -> a = None) args with
@@ -5580,12 +5988,7 @@ and gen_apply f env loc fn args =
            in
            (match (plan.fp_kind, target) with
             | "sprintf", _ -> text
-            | "bprintf", Some b ->
-                let _ =
-                  apply_unit f loc "Buffer" "add_string"
-                    [ b; text ]
-                in
-                unit_reg f
+            | "bprintf", Some b -> buffer_add_string f loc "add_string" b text
             | _, _ ->
                 let oc =
                   match (plan.fp_kind, target) with
@@ -5604,6 +6007,9 @@ and gen_apply f env loc fn args =
       match direct_prim fn (List.length args) with
        | Some entry ->
            entry.prim_gen f env loc (gen_right_to_left gen f env args)
+       | None -> (
+      match inline_stdlib_call f fn args with
+       | Some c -> gen_inline_stdlib f env loc c args
        | None -> (
       match fn.exp_desc with
        | Texp_ident (path, _, _) when is_exact_stdlib fn (List.length args) -> (
@@ -5630,7 +6036,7 @@ and gen_apply f env loc fn args =
            let clos = gen f env fn in
            (match known with
             | Some k -> apply_known f k clos regs
-            | None -> apply_regs f clos regs))))
+            | None -> apply_regs f clos regs)))))
   | Some _ ->
       (* Holes, which is what f ~c:3 leaves when a and b come first.
          Stock does not eta-expand the whole application, and the
@@ -9399,6 +9805,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
       end
       else if
         direct_prim fn (List.length args) <> None
+        || inline_stdlib_call f fn args <> None
         || fast_printf_plan fn args <> None
         || is_exact_stdlib fn (List.length args) || qualified_unknown
       then begin
@@ -24858,7 +25265,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.55 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.56 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

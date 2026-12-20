@@ -4,6 +4,46 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.56 — Json 打印链没了逐字符闭包，Buffer 快臂和 iter 循环写在调用点
+
+对话剖账的结论是对话本身不离谱，慢的是它撞上的后台 discovery poll：每约
+33 秒把全 catalog 序列化两遍比字符串，一趟约 3s CPU、整整 3 秒墙钟占满一
+核，Json.to_string 占 53%、String.iter 34%，因为 escape 对每个 key 的每
+个字符付一次通用 ocaml_apply 和一次跨单元 Buffer.add_char 帧。这一节做
+调用点特化，vendored 源码一字没动。资格很窄：只有 Stdlib.<Module>.<name>
+且该模块在这次编译里 vendored、元数精确、没有标签洞；用户的同名模块、部
+分应用、当值用全走原闭包。参数照旧右到左，尾位置问同一个谓词，被拒的形
+状照旧 bounce。
+
+Buffer 的 add_char/add_string/add_bytes/add_substring/add_subbytes 只认
+「放得下」（子串再加「切片合法」）那一种情况，写成房间测试加字节存或
+ocaml_copy_bytes；扩容、扩不动的失败、每个 Invalid_argument 全留在
+vendored 函数里，慢臂按原名调它，resize 和抢占线程的竞态一件没重推。房间
+测试到存之间不分配、不调 OCaml、不 tick，所以线程切换和终结器挪不动缓冲。
+iter 循环写在调用点（String/Bytes/Array/List 的 iter 和 iteri）：长度读一
+次，元素逐个加载，正文改自己走的 bytes 看得见自己的写，列表先绑尾巴再跑
+正文，抢占 tick 每圈留着。字面回调的正文直接生成在循环里，闭包分配一起消
+失；体积守卫自己算正文权重，权重超过 160、函数已过行预算或落进去会过
+1500 行预测的一律拒绝。字节加载先加宽再打标，用的是定宽拆箱那节找到的后
+端窄类型坑的绕法。
+
+真 json.ml 加真 11MB catalog，cpu.lock 里交错三轮，CPU 中位数：to_string
+整份 2.000 到 0.586s，escape 链 7.3 倍，List.iteri 加 escape 4.8 倍，
+Buffer.add_char 500 万次 3.6 倍，没瞄的 Json.parse 也顺带 4.624 到
+4.212s。ococ 0.1.48 空闲实测（冷编两边都过、函数体积警告零、交错两轮）：
+poll 的 CPU 3.78/4.46s 到 1.91/2.31/2.01s，大约砍半，墙钟占满从五秒级回
+到两三秒级。没到派单时预估的 0.8–1.2s，原因照实：snapshot_to_json 的分
+配、json_number 的 %.15g（约 20%）和 GC 扫堆（约 13%）本来就不在这刀
+里。一个难看的数原样：新版 RSS 高了约 50MiB，两轮都一样，活集没理由变大，
+更像分配节奏变了、pacing 停在另一个台阶上；这节没调 pacing 掩盖它，GC 缩
+堆那节要治的正是这个形状，消不掉再回头查。
+
+语料 114 对 stock 4.14.1 逐字节一致，危险形状逐件在里头；线程探针里
+30MB 无调用正文的 String.iter 期间主线程 tick 了 17 次，预算没丢。这节在
+fd00a95（0.1.52）上写，集成时 Char.code/unsafe_chr 两行和定宽拆箱那节重
+复，取了含 chr 的超集版本，语料号让给影子帧的 113 顺延 114，两份 snapshot
+逐字节没动（prog.ml 不走 Buffer 和 iter）。
+
 ## 0.1.55 — Marshal 进手写 SA 运行时，catalog 缓存读 0.07s、写 0.12s
 
 启动账说热启动那一秒大半是读 Marshal 缓存（2,760,862 字节、514,430 个
