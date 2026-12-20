@@ -361,7 +361,7 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               shadow_slots : (string, int) Hashtbl.t;
               mutable shadow_n : int;
               mutable shadow_on : bool;
-              scalar_loads : string list;
+              mutable scalar_loads : string list;
               (* What the emitter knows about the shape of the function
                  so far, which is what lets it not write control flow
                  that says nothing. A census of ococ's chunks put
@@ -460,7 +460,11 @@ let fresh_label f base =
    toward losing one.
 
    The exceptions are few and named. A code pointer must never look
-   like a root, the float math externs answer in f64 registers the
+   like a root -- [emit_closure] names its one vtable load in
+   [scalar_loads] before it writes it, because the address-of line
+   is already scalar here and the load is the line that would
+   otherwise mirror a code address into the frame -- the float
+   math externs answer in f64 registers the
    backend will not store as i64, the bounce flag and identifier
    counter are plain integers read on every call, and the shadow
    stack's own bookkeeping is not heap. Scalar calls that do get
@@ -515,7 +519,7 @@ let mirror f line =
                           String.length p = n - r0 && starts_at line r0 p)
                         f.scalar_loads)
             | 'c' when starts "call @" ->
-                not (starts "call @ocaml_code_of" || starts "call @sa_math_"
+                not (starts "call @sa_math_"
                      || starts "call @ocaml_gc_shadow"
                      || starts "call @ocaml_gc_stat_word")
             | 'a' when starts "add " ->
@@ -1667,10 +1671,44 @@ let gc_state_reg f =
   f.uses_gc_state <- true;
   "v_gcstate"
 
+(* The no-zero entry, and the only caller shape that may use it is
+   [alloc_block] below (plus the float-array box, which is the same
+   shape spelled by hand). The allocator used to zero every field
+   it handed out, because a half-built block that meets a
+   collection has to be a legal shape; the TUI profile charged
+   that loop on every tuple, variant and closure in the program,
+   and reading the emitter showed most of it was bought for
+   nothing. [alloc_block] stores every field in the instructions
+   immediately after the call returns, and nothing between the
+   header landing and the last store can collect, switch threads
+   or run a handler: the allocator polls signals and collects
+   before it carves, not after, the field stores are plain stores,
+   the mirror the emitter splices in is a plain store too, and the
+   exception check that may follow only reads a flag. By the time
+   anything can collect, every word the header claims holds the
+   value the program chose, so the zeros were overwritten before
+   anyone could meet them. The padding word past an even field
+   count keeps whatever the free block held; the marker scans the
+   header's word count, the sweep recomputes the block's extent
+   from the same header, and nothing else reads past the fields.
+
+   What keeps the zeros is everything filled in pieces, and those
+   paths never come through here: [ocaml_alloc] still promises
+   zeroed fields, so bytes and strings (padding included), the
+   non-leaf array literal whose later elements can allocate and
+   collect while the early fields sit empty, the cyclic
+   placeholders, ephemerons and weak arrays, Array.make and every
+   other runtime helper that fills a block across a call all keep
+   the legal shape they had. The hand-written runtime sites that
+   do skip the zeroing were read one by one for the same property
+   -- the literal float and sized boxes, the apply loop's copies
+   (copy_words neither allocates nor polls, and the copies cover
+   every field before the next call), and the lazy closure -- and
+   each says so where it stands. *)
 let alloc_raw f n tag =
   let st = gc_state_reg f in
   let r = fresh f in
-  emit f "%s = call @ocaml_alloc_st(%s, %s, %d)" r st n tag;
+  emit f "%s = call @ocaml_alloc_st(%s, %s, %d, 0)" r st n tag;
   r
 
 let alloc_block f tag fields =
@@ -2960,10 +2998,48 @@ let register_code ~self ~display params body captures =
 let closinfo arity =
   Int64.add (Int64.shift_left (Int64.of_int arity) 56) 7L
 
+(* A closure, in three lines of plumbing instead of five and one
+   allocation instead of two. The profile that started this
+   section was Tui_util.decode, which builds its [byte] and [cont]
+   closures on every call: five allocations a call, two of them
+   empty supplied blocks, and two calls to a helper whose whole
+   body was one load.
+
+   Nothing supplied yet is the shared empty array in the buffer at
+   +176, the same block [||] loads. Sharing it rests on the apply
+   loop never writing into a supplied block, and that was read
+   rather than assumed: the fast path only reads its header, the
+   general loop copies out of it into a fresh block for a partial
+   application, copies out of it again to complete an exact call,
+   and backpatching a recursive group writes capture fields of
+   the closure, never field 2. A partial application therefore
+   gets its own supplied block the moment it has anything to put
+   in it, and two partials of one closure cannot see each other.
+   The buffer roots the shared block by layout for the life of the
+   program, so a closure naming it adds no rooting question.
+   Obj can see the sharing -- field 2 of two fresh closures is
+   physically one block, and it is [||] -- but the closure layout
+   itself is already ours rather than stock's (stock keeps no
+   supplied block at all), so nothing that could compare against
+   stock changed its answer.
+
+   The code pointer is the vtable load written out. The
+   address-of line is scalar to the mirror rule already; the load
+   is not, so its exact spelling joins [scalar_loads] first,
+   because a code address mirrored into the shadow frame is a
+   word the marker would have to reject by range on every
+   collection and a slot the frame would carry for nothing. DCE
+   learned the same two lines: an address-of right-hand side is
+   pure, and the closure-target walk follows the vtable register
+   through its load, so a dead closure still dies whole and an
+   outlined helper is still recognised. *)
 let emit_closure f cd capture_regs =
+  let vt = fresh f in
+  emit f "%s = &VT_%s" vt cd.cd_name;
+  f.scalar_loads <- ("load " ^ vt ^ "+0 as i64") :: f.scalar_loads;
   let code = fresh f in
-  emit f "%s = call @ocaml_code_of(&VT_%s)" code cd.cd_name;
-  let supplied = alloc_block f 0 [] in
+  emit f "%s = load %s+0 as i64" code vt;
+  let supplied = empty_array_reg f in
   alloc_block f 247
     (code :: const_reg f (closinfo (List.length cd.cd_params))
      :: supplied :: capture_regs)
@@ -5463,8 +5539,11 @@ and external_prims : (string * prim_entry) list =
     let ljoin = fresh_label f "ARRJOIN" in
     emit f "br %s -> %s, %s" isf lbox lplain;
     label f lbox;
-    let b = fresh f in
-    emit f "%s = call @ocaml_alloc(1, 253)" b;
+    (* One field, stored in the next instruction: the alloc_block
+       shape spelled by hand, so it takes the no-zero entry for
+       the same reason. No exception check rides it, exactly as
+       the ocaml_alloc spelling had none. *)
+    let b = alloc_raw f "1" 253 in
     emit f "store %s+0, %s as i64" b v;
     emit f "%s = add %s, 0" r b;
     emit f "jmp %s" ljoin;
@@ -12234,16 +12313,23 @@ L_ENTRY:
 // collector's own heap. The fast path is a bucket pop or a carve;
 // failure collects, grows when the live set is most of the heap or
 // the request still does not fit, and only then gives up, loudly.
-// Fields arrive zeroed, which the arena never promised and the
-// marker depends on: a half-built block that meets a collection
-// has to be a legal shape, and zero is a word the marker skips.
+// ocaml_alloc hands back zeroed fields, which the arena never
+// promised and the marker depends on wherever a block is filled
+// in pieces: a half-built block that meets a collection has to be
+// a legal shape, and zero is a word the marker skips. The zero
+// argument of ocaml_alloc_st is the caller's claim about itself,
+// and only a caller that stores every field before anything can
+// collect may pass 0 -- alloc_block in the emitter, which carries
+// the full argument, and the handful of runtime sites read for the
+// same property where they stand. Everyone else keeps the zeros
+// by coming through ocaml_alloc.
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    r = call @ocaml_alloc_st(st, n, tag)
+    r = call @ocaml_alloc_st(st, n, tag, 1)
     return r
 
-@ocaml_alloc_st(st: i64, n: i64, tag: i64) -> i64:
+@ocaml_alloc_st(st: i64, n: i64, tag: i64, zero: i64) -> i64:
 L_ENTRY:
     wm = load st+1104 as i64
     br wm -> L_SIGC, L_PQ
@@ -12428,6 +12514,8 @@ L_HAVE:
     bv = or bv, bone
     store bq+0, bv as u8
     fields = add p, 8
+    br zero -> L_ZCHK, L_COUNT
+L_ZCHK:
     zsmall = sle total, 64
     br zsmall -> L_Z, L_ZBIG
 L_ZBIG:
@@ -12540,6 +12628,9 @@ L_CMP:
 // exactly "not built yet"; the marker roots the slot by layout.
 // These allocate at most once and run no user code, and their
 // arguments are a buffer, an offset and constants, so no frame.
+// The float and sized boxes store every field in the instructions
+// after the allocation, so they take the no-zero entry; the string
+// comes through ocaml_bytes_alloc and keeps its zeroed padding.
 @ocaml_lit_string(bounce: i64, off: i64, src: ptr, n: i64) -> i64:
 L_ENTRY:
     p = add bounce, off
@@ -12563,7 +12654,7 @@ L_OK:
     return v
 L_MK:
     st = load bounce+16576 as i64
-    v = call @ocaml_alloc_st(st, 1, 253)
+    v = call @ocaml_alloc_st(st, 1, 253, 0)
     store v+0, bits as i64
     store p+0, v as i64
     return v
@@ -12578,7 +12669,7 @@ L_OK:
     return v
 L_MK:
     st = load bounce+16576 as i64
-    v = call @ocaml_alloc_st(st, 2, 255)
+    v = call @ocaml_alloc_st(st, 2, 255, 0)
     store v+0, kind as i64
     store v+8, n as i64
     store p+0, v as i64
@@ -14849,11 +14940,12 @@ L_E:
 
 // Closures are tag-247 blocks: code, closinfo, a block of arguments
 // supplied so far, then captures. SA names a function as a value
-// only through a @const vtable, so this loads the code pointer out.
-@ocaml_code_of(vt: ptr) -> i64:
-L_ENTRY:
-    fn = load vt+0 as i64
-    return fn
+// only through a @const vtable; emit_closure writes the address-of
+// and the one load out at the site, because a helper whose whole
+// body was that load cost a call per closure built. A closure with
+// nothing supplied names the shared empty array at bounce+176, and
+// the loop below is why that is safe: it reads a supplied block's
+// header and copies out of it, and it never stores into one.
 
 // The whole block starts as immediate 1s. It used to keep arena
 // garbage in most words, which was fine while nothing scanned it;
@@ -15020,7 +15112,15 @@ L_ENTRY:
 // The general loop in its own function, so the fast path above
 // does not carry this one's frame: the backend gives every
 // variable a stack slot, and one function holding both shapes
-// paid the loop's prologue on every ordinary call.
+// paid the loop's prologue on every ordinary call. Its four
+// allocations take the no-zero entry, each read for the property:
+// the new supplied block, the copied closure, the leftover
+// arguments and the completed arguments are every one of them
+// filled to the last field by copy_words, which neither allocates
+// nor polls, before the next call that could collect -- the
+// closure copy's field 2 included, since the copy covers the
+// whole block and the store after it only replaces a legal word
+// with another one.
 @ocaml_apply_general(clos: i64, args: i64, n: i64, bounce: i64, head: i64, st: i64) -> i64:
 L_ENTRY:
 L_FRAME:
@@ -15069,7 +15169,7 @@ L_NOTPART:
     br gt -> L_OVER, L_EXACT
 L_PARTIAL:
     total = add s, n
-    newsup = call @ocaml_alloc_st(st, total, 0)
+    newsup = call @ocaml_alloc_st(st, total, 0, 0)
     store fr+32, newsup as i64
     call @ocaml_copy_words(newsup, supplied, s)
     off = mul s, 8
@@ -15077,7 +15177,7 @@ L_PARTIAL:
     call @ocaml_copy_words(dst, args, n)
     hdr = load clos-8 as i64
     size = lshr hdr, 10
-    newclos = call @ocaml_alloc_st(st, size, 247)
+    newclos = call @ocaml_alloc_st(st, size, 247, 0)
     call @ocaml_copy_words(newclos, clos, size)
     store newclos+16, newsup as i64
     store bounce+16, 0 as i64
@@ -15085,7 +15185,7 @@ L_PARTIAL:
     return newclos
 L_OVER:
     remn = sub n, want
-    rem = call @ocaml_alloc_st(st, remn, 0)
+    rem = call @ocaml_alloc_st(st, remn, 0, 0)
     store fr+16, rem as i64
     off = mul want, 8
     src = add args, off
@@ -15115,7 +15215,7 @@ L_INPLACE:
     call @ocaml_copy_words(complete, supplied, s)
     jmp L_CALL
 L_ALLOCC:
-    complete = call @ocaml_alloc_st(st, arity, 0)
+    complete = call @ocaml_alloc_st(st, arity, 0, 0)
     store fr+24, complete as i64
     call @ocaml_copy_words(complete, supplied, s)
     off = mul s, 8
@@ -15216,15 +15316,21 @@ L_OK:
 
 // A runtime closure of arity one: code, closinfo(1, 3), nothing
 // supplied, then two capture words whether both are used or not.
+// Nothing supplied is the shared empty array, as it is for a
+// generated closure and for the same read of the apply loop, and
+// the five fields land in the instructions after the allocation,
+// so the block needs no zeroing either. The frame shrinks to the
+// two captures, which are all that still has to survive a call.
 @ocaml_lazy_closure(vt: ptr, a: i64, b: i64) -> i64:
 L_ENTRY:
-    fr = call @ocaml_gc_shadow_push(3)
+    fr = call @ocaml_gc_shadow_push(2)
     store fr+0, a as i64
     store fr+8, b as i64
     code = load vt+0 as i64
-    supplied = call @ocaml_alloc(0, 0)
-    store fr+16, supplied as i64
-    c = call @ocaml_alloc(5, 247)
+    st = call @ocaml_gc_state()
+    bounce = load st+24 as i64
+    supplied = load bounce+176 as i64
+    c = call @ocaml_alloc_st(st, 5, 247, 0)
     store c+0, code as i64
     store c+8, 72057594037927943 as i64
     store c+16, supplied as i64
@@ -23119,7 +23225,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.51 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.52 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest

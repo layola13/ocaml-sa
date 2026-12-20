@@ -42,9 +42,9 @@ unit file therefore needs extern declarations for the runtime
 helpers it calls, for the init chunks main calls, and for vtable
 targets that landed in another chunk. Consts travel with whichever
 chunk references them and may repeat across objects: a string const
-is copied into the heap on every use and a vtable is only ever read
-through ocaml_code_of, so neither address escapes and duplicates
-cannot be observed.
+is copied into the heap on every use and a vtable's address only
+ever reaches the one load that takes the code pointer out of it,
+so neither address escapes and duplicates cannot be observed.
 
 Ownership comes from the init chunks. Each unit's inits reach their
 own closures through vtables, and those closures reach the ones

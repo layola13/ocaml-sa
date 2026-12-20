@@ -1096,10 +1096,12 @@ let parse_fragment ~first text =
 
 (* ---------- classification: what each instruction is ---------- *)
 
-(* The only calls a generated function may lose. All three allocate
-   and do nothing else observable to the program: ocaml_alloc zeroes
-   a fresh block, ocaml_code_of loads a code pointer out of a vtable,
-   ocaml_str_of_const copies a const into a fresh string. Removing a
+(* The only calls a generated function may lose. They allocate and
+   do nothing else observable to the program: ocaml_alloc zeroes a
+   fresh block, ocaml_alloc_st is the same allocator with the state
+   in hand and, where the emitter proves the fields land before
+   anything can collect, without the zeroing, and ocaml_str_of_const
+   copies a const into a fresh string. Removing a
    dead one does move the collector's own readings -- allocated
    words, collection counts, the verbose log -- and RESULT says so
    plainly, because a program printing Gc.allocated_bytes can see
@@ -1117,7 +1119,7 @@ let parse_fragment ~first text =
    dead call means nobody reads the block, so the slot staying an
    immediate is exactly what an unevaluated literal looks like. *)
 let pure_calls =
-  [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_code_of"; "ocaml_str_of_const";
+  [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_str_of_const";
     "ocaml_array_maybe_float"; "ocaml_lit_string"; "ocaml_lit_float";
     "ocaml_lit_sized" ]
 
@@ -1735,24 +1737,52 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      ocaml_apply on that register has a known target after all.
      Only the outlined-helper question below uses this; an ordinary
      closure call stays a root whatever its target is. *)
+  (* A definition whose whole right-hand side is [&name], answered
+     as the name's span. emit_closure is the only site that writes
+     one in generated code -- the vtable whose code pointer the next
+     line loads -- and the shape is kept exact (one address-of, one
+     identifier, nothing after it) so a future spelling this pass
+     has not read stays a root instead of borrowing the proof. The
+     line is pure where the classifier asks below: taking a const's
+     address allocates nothing, reads no memory and cannot trap,
+     and the reference it carries keeps the const, and through it
+     the code, exactly as long as some kept line needs the register.
+     That last part is why the pass had to learn it before the
+     emitter could write it. As a root it would have survived every
+     dead closure in the program and held each one's function
+     alive behind it, which is the opposite of what the cheaper
+     closure was for. *)
+  let addr_of k =
+    if def_e.(k) < 0 then None
+    else begin
+      let a, b = trim_span rhs_a.(k) tb.(k) in
+      if a < b && text.[a] = '&' && ident_span text (a + 1) b = b then
+        Some (a + 1, b)
+      else None
+    end
+  in
   let closure_targets = Hashtbl.create 8 in
+  let vt_regs = Array.make nregs0 None in
   let code_regs = Array.make nregs0 None in
   for k = 0 to nbody - 1 do
-    if def_e.(k) >= 0 && call_is k "ocaml_code_of" then begin
-      (* The &VT_ references of the right-hand side, which is all
-         [refs_in] was asked for here. The target string is one of
-         the few the summary keeps, and it is cut once and shared
-         by every closure and apply that names it, as it was when
-         it came out of a copied line. *)
-      for i = rhs_a.(k) to tb.(k) - 1 do
-        if text.[i] = '&' then begin
-          let j = ident_span text (i + 1) tb.(k) in
-          if j >= 0 && span_starts text (i + 1) j "VT_" then
-            code_regs.((entry def_e.(k)).sn_reg) <-
-              Some (String.sub text (i + 4) (j - i - 4))
-        end
-      done
-    end
+    match addr_of k with
+    | Some (a, b) when span_starts text a b "VT_" ->
+        (* The target string is one of the few the summary keeps,
+           and it is cut once and shared by every closure and apply
+           that names it, as it was when it came out of a copied
+           line. *)
+        vt_regs.((entry def_e.(k)).sn_reg) <-
+          Some (String.sub text (a + 3) (b - a - 3))
+    | _ ->
+    if
+      def_e.(k) >= 0 && ld_a.(k) >= 0 && ld_e.(k) >= 0 && ld_off.(k) = 0
+      && ld_slot_b.(k) < 0
+      &&
+      let r = (entry ld_e.(k)).sn_reg in
+      r >= 0 && r < nregs0 && vt_regs.(r) <> None
+    then
+      code_regs.((entry def_e.(k)).sn_reg) <-
+        vt_regs.((entry ld_e.(k)).sn_reg)
     else if st_a.(k) >= 0 && st_slot_b.(k) < 0 && st_off.(k) = 0 then begin
       let n = scan_tokens ~limit:3 ta.(k) tb.(k) in
       if n >= 3 && !tok_e.(2) >= 0 then begin
@@ -1969,7 +1999,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 pa := (reg_of def_e.(k), target) :: !pa;
                 (cls_apply, i)
             | None -> (cls_root, 0))
-        else if ld_a.(k) >= 0 || begin
+        else if ld_a.(k) >= 0 || addr_of k <> None || begin
                   (* [is_integer] on the right-hand side, trimmed
                      again because a definition may spell extra
                      spaces after its '='. *)
@@ -2174,8 +2204,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     if
       if call_a.(k) >= 0 then
         not
-          (call_is k "ocaml_code_of"
-          || call_is k "ocaml_gc_shadow_push"
+          (call_is k "ocaml_gc_shadow_push"
           || call_is k "ocaml_gc_shadow_push_st"
           || span_starts text call_a.(k) call_b.(k) "sa_math_")
       else
@@ -2238,9 +2267,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      signals wait for the tick, so between two calls in generated
      code nothing can collect and nobody else can run. A call is
      therefore the only collection point this analysis needs, and
-     it counts every call as one except three shapes that were read
-     and cannot allocate, switch or poll: ocaml_code_of is one
-     load, the sa_math_ externs compute on f64 words while this
+     it counts every call as one except the shapes that were read
+     and cannot allocate, switch or poll: the sa_math_ externs
+     compute on f64 words while this
      thread holds the lock, and the shadow pushes bump a
      pointer and memsets. A value needs its mirror exactly when a
      collection point can meet it still mattering:
@@ -2501,8 +2530,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      code at all: the pending queue refuses while an exception is
      waiting, so a signal that lands meanwhile only queues, and
      the allocator still answers with a valid block and leaves the
-     flag alone. The literal builders, ocaml_code_of, the sa_math_
-     externs and the shadow pushes are the same audit the mirror
+     flag alone. The literal builders, the sa_math_ externs and
+     the shadow pushes are the same audit the mirror
      pass above made, plus bounded work and a valid answer; a
      literal built a moment early is the block the handler would
      have built itself, same slot and same bytes. Those calls are
@@ -2584,7 +2613,6 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
            || call_is k "ocaml_lit_float"
            || call_is k "ocaml_lit_sized"
            || call_is k "ocaml_str_of_const"
-           || call_is k "ocaml_code_of"
            || call_is k "ocaml_gc_shadow_push"
            || call_is k "ocaml_gc_shadow_push_st"
            || span_starts text call_a.(k) call_b.(k) "sa_math_")

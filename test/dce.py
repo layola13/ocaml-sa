@@ -191,6 +191,30 @@ let () =
   Printf.printf "keep=%b drop=%b len=%d\n"
     (Weak.check w 0) (Weak.check w 1) (String.length keep)
 """, ["dead_weak_helper"], []),
+    # A closure is an address-of, one vtable load and a block now,
+    # with no helper call between them. The address-of line had to
+    # become pure before the emitter could write it: as a root it
+    # would have survived a dead closure and held the dead function
+    # alive behind its vtable, so a dead local closure and a dead
+    # recursive pair have to vanish with their code here. (A dead
+    # table large enough to outline was the other shape I wanted,
+    # and it survives on the old compiler too -- the tick's store
+    # and call keep a part helper from counting as pure -- so it
+    # cannot lock this change and is not claimed for it. The
+    # closure-target walk that follows the vtable register through
+    # its load is held instead by the ococ census in the evidence:
+    # the same functions survive elimination as before, bar the
+    # helper that no longer exists.)
+    "dead_closure_local": ("""
+let live x =
+  let dead_local_closure y = y * 31337 + x in
+  let also_dead = (fun y -> dead_local_closure y + 1) in
+  let _ = also_dead in
+  x + 1
+let rec dead_rec_a n = if n = 0 then 0 else dead_rec_b (n - 1)
+and dead_rec_b n = if n = 0 then 1 else dead_rec_a (n - 1)
+let () = print_int (live 41); print_newline ()
+""", ["dead_local_closure", "dead_rec_a", "dead_rec_b"], ["&VT_"]),
     "unix_roots": ("""
 let dead_unix_helper x = x - 7777
 let () =
