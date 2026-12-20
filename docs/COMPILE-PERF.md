@@ -1352,3 +1352,64 @@ by bytes for offsets and references and hashes each function with MD5,
 and muse's next section is the type segment's own accounting, which is
 the larger bill. Evidence is in
 komodo-evidence/summary-workers-2026-12-20/.
+
+## Inside the type segment (0.1.49)
+
+`user:type` is the frontend's largest single bill, about thirteen
+seconds of worker CPU on ococ 0.1.42, and almost all of it is
+compiler-libs, which this driver may not rewrite. This section split
+the bill anyway, because the useful question is narrower: how much is
+the checker itself, and how much is work around it that a driver could
+move, share or skip. The answer is that the checker is four fifths of
+it, and nothing outside the checker clears the bar for a cut. The
+section ships the ledger and the accounting that produced it, not a
+speedup.
+
+compiler-libs exposes only a few seams a driver may wrap -- the
+persistent-signature loader, module strengthening, functor application
+and well-formedness checks, all forward references meant to be filled
+in -- so under timing those seams time themselves, charged to the
+section that was running, with a nested seam's time coming off its
+caller's row. What has no seam is priced from SIGPROF samples that now
+carry their section and forty frames instead of fourteen, because
+fourteen cut the identifying frames off the deep checker stacks they
+were meant to name; the bundle child samples too, worker dumps carry
+wall beside CPU, the interface save and the parent's preload time
+directly. Off, none of it exists: the wrappers install only under
+timing, and a section change is one boolean read.
+
+On ococ 0.1.42 at jobs=2, `user:type` reads 12.6-13.2s of worker CPU
+and 17.2-18.0s of wall across 271 units. Two sampling rounds of about
+4,500 type samples each barely move: the checker itself is 80.6%
+(unification the largest line, then Env lookups), Env's refresh of
+loaded signatures and the lazy component substitution behind a first
+lookup are 8.7% between them, the annotation walk is 5.0%, saving the
+signature is 2.7%, and loading .cmi files -- the one row timed
+directly, 1,412 loads -- is 0.26-0.29s, about 2%. The samples put
+loading at 3.0%, a small I/O bucket SIGPROF overstates, so the ledger
+takes the direct row and the rest reconciles inside five percent.
+Around the segment: load-path setup 0.22s, initial environments 0.19s,
+.cmi canonicalisation 0.24s, the bundle's own type work about 1.0s in
+the same shape, and the parent's stock preload 0.02s.
+
+Each outside row is closed for its own reason. Sharing the Env state
+across workers was measured as a net loss in 0.1.44, because every
+worker then sweeps the inherited cache through its whole check. The
+annotation walk runs even with annotations off -- probed, and no
+`.annot` lands -- because the unused warnings live in that walk, and
+stock ocamlc pays it too; cutting it means copying
+`type_implementation` and dropping warnings, which is touching the
+checker by another name. The major GC inside the segment is worth
+about 0.7-1.0s by the space_overhead variant, at a largest worker heap
+of 3.2GiB against 376MiB, so that stays a priced candidate with an RSS
+bill rather than a change made quietly; a larger minor heap bought
+nothing.
+
+With accounting off, alternating frontend rounds against v0.1.48 read
+43.38/43.10/43.09s of CPU against 42.82/43.50/42.90s, inside this
+machine's drift in both directions. The generated SA is the same
+program: zero differing lines timing on against off in one tree, and
+against v0.1.48 only the 625 lines the tree path explains. A full cold
+build runs 330 blocks with no fallback, the gate is 229/0, and the TUI
+settles at 9.7s of CPU with 15 keys at a 17.8ms median and a clean
+exit. Evidence is in komodo-evidence/type-internal-2026-12-20/.

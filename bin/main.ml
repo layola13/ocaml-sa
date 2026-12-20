@@ -88,28 +88,134 @@ let count_add label n =
       | None -> let c = ref 0 in Hashtbl.add timing_counters label c; c
     in
     c := !c + n
+(* Inside a stage, where the time went -- the type segment first.
+   [user:type] is the frontend's largest single bill and almost all
+   of it is compiler-libs, which this driver may not rewrite, so the
+   useful question is narrower: how much of the bill is the checker
+   itself, and how much is the work around it that a driver could
+   in principle move, share or skip. compiler-libs exposes exactly
+   a few seams a driver may wrap without touching the checker --
+   the persistent-signature loader, module strengthening, functor
+   application and well-formedness checks, all forward references
+   meant to be filled in -- so under timing those seams time
+   themselves here, charged to the section that was running. The
+   seams nest (strengthening loads a .cmi), so a row is exclusive:
+   a nested seam's time comes off its caller's row, and the rows of
+   one section plus everything unseamed add up to the section.
+   What has no seam -- Env's refresh of a loaded signature, the
+   lazy component substitution behind a first lookup, saving the
+   signature, the annotation walk -- is priced from the SIGPROF
+   samples below, which carry their section for exactly this; the
+   direct rows here are the anchor that says whether the samples
+   can be trusted. Off, none of this exists: the wrappers install
+   only under timing, and a section change is one boolean read. *)
+let accounting_on =
+  timing_on || Sys.getenv_opt "OCAML_SA_PROFILE" <> None
+let type_section = ref "other"
+let with_section label f =
+  if not accounting_on then f ()
+  else begin
+    let old = !type_section in
+    type_section := label;
+    match f () with
+    | r -> type_section := old; r
+    | exception e -> type_section := old; raise e
+  end
+let sub_tbl : (string, float ref * float ref * int ref) Hashtbl.t =
+  Hashtbl.create 16
+let sub_stack : (float ref * float ref) list ref = ref []
+let sub_time name f =
+  let label = !type_section ^ "/" ^ name in
+  let mine = (ref 0., ref 0.) in
+  sub_stack := mine :: !sub_stack;
+  let t0 = Sys.time () and w0 = Unix.gettimeofday () in
+  let finish () =
+    let dt = Sys.time () -. t0 and dw = Unix.gettimeofday () -. w0 in
+    sub_stack := List.tl !sub_stack;
+    (match !sub_stack with
+     | (ct, cw) :: _ -> ct := !ct +. dt; cw := !cw +. dw
+     | [] -> ());
+    let cell =
+      match Hashtbl.find_opt sub_tbl label with
+      | Some c -> c
+      | None ->
+          let c = (ref 0., ref 0., ref 0) in
+          Hashtbl.add sub_tbl label c; c
+    in
+    let t, w, n = cell in
+    t := !t +. (dt -. !(fst mine));
+    w := !w +. (dw -. !(snd mine));
+    incr n
+  in
+  match f () with
+  | r -> finish (); r
+  | exception e -> finish (); raise e
+let () =
+  if timing_on then begin
+    let load = !Persistent_env.Persistent_signature.load in
+    Persistent_env.Persistent_signature.load :=
+      (fun ~unit_name ->
+        sub_time "cmi-load" (fun () -> load ~unit_name));
+    let strengthen = !Env.strengthen in
+    Env.strengthen :=
+      (fun ~aliasable env mty path ->
+        sub_time "strengthen" (fun () -> strengthen ~aliasable env mty path));
+    let functor_app = !Env.check_functor_application in
+    Env.check_functor_application :=
+      (fun ~errors ~loc ~lid_whole_app ~f0_path ~args ~arg_path ~arg_mty
+           ~param_mty env ->
+        sub_time "functor-app" (fun () ->
+            functor_app ~errors ~loc ~lid_whole_app ~f0_path ~args
+              ~arg_path ~arg_mty ~param_mty env));
+    let well_formed = !Env.check_well_formed_module in
+    Env.check_well_formed_module :=
+      (fun env loc name mty ->
+        sub_time "well-formed" (fun () -> well_formed env loc name mty))
+  end
 let timing_clear () =
   Hashtbl.clear timing_tbl;
   Hashtbl.clear timing_counters;
+  Hashtbl.clear sub_tbl;
   timing_order := []
+
+let sub_report prefix =
+  if timing_on then
+    Hashtbl.iter
+      (fun l (t, w, n) ->
+        Printf.eprintf
+          "ocaml-sa: timing: %s sub:%-28s %8.3fs cpu %8.3fs wall  (%d calls)\n"
+          prefix l !t !w !n)
+      sub_tbl
 
 (* A worker's timing table as lines, for the file it leaves on the
    way out: the parent's table never saw a worker's stages, so the
    worker CPU total stood in every profile with nothing inside it. *)
 let timing_dump oc =
   Hashtbl.iter
-    (fun label (t, _, n) -> Printf.fprintf oc "%s %.4f %d\n" label !t !n)
+    (fun label (t, w, n) ->
+      Printf.fprintf oc "%s %.4f %.4f %d\n" label !t !w !n)
     timing_tbl;
   Hashtbl.iter
-    (fun label n -> Printf.fprintf oc "count:%s %d.0 1\n" label !n)
+    (fun label (t, w, n) ->
+      Printf.fprintf oc "sub:%s %.4f %.4f %d\n" label !t !w !n)
+    sub_tbl;
+  Hashtbl.iter
+    (fun label n -> Printf.fprintf oc "count:%s %d.0 0.0 1\n" label !n)
     timing_counters
 
 (* OCAML_SA_PROFILE=path: SIGPROF sampling inside a worker, because
    stage timers say which stage and only a stack says what in it.
    The handler keeps raw callstacks; printing them in the handler
    would allocate in signal context and skew what it measures. Each
-   worker appends its stacks to the path on the way out. *)
-let profile_samples : Printexc.raw_backtrace list ref = ref []
+   worker appends its stacks to the path on the way out. A sample
+   carries the section that was running, because a stack alone
+   cannot say whether Env was refreshing a signature for the
+   checker or for code generation, and pricing the unseamed part
+   of one section needs exactly that split; forty frames because
+   fourteen cut the seam frames -- gen_annot, save_signature,
+   find_pers_struct -- off the deep checker stacks they were meant
+   to identify. OCAML_SA_PROFILE_MS sets the interval. *)
+let profile_samples : (string * Printexc.raw_backtrace) list ref = ref []
 let profile_start () =
   match Sys.getenv_opt "OCAML_SA_PROFILE" with
   | None | Some "" -> ()
@@ -119,10 +225,16 @@ let profile_start () =
         (Sys.Signal_handle
            (fun _ ->
              profile_samples :=
-               Printexc.get_callstack 14 :: !profile_samples));
+               (!type_section, Printexc.get_callstack 40)
+               :: !profile_samples));
+      let iv =
+        match Sys.getenv_opt "OCAML_SA_PROFILE_MS" with
+        | Some v -> (try float_of_string v /. 1000. with _ -> 0.004)
+        | None -> 0.004
+      in
       ignore
         (Unix.setitimer Unix.ITIMER_PROF
-           { Unix.it_interval = 0.004; Unix.it_value = 0.004 });
+           { Unix.it_interval = iv; Unix.it_value = iv });
       at_exit (fun () ->
           ignore
             (Unix.setitimer Unix.ITIMER_PROF
@@ -132,8 +244,8 @@ let profile_start () =
               open_out_gen [ Open_append; Open_creat ] 0o644 path
             in
             List.iter
-              (fun bt ->
-                output_string oc "===\n";
+              (fun (section, bt) ->
+                Printf.fprintf oc "=== %s\n" section;
                 output_string oc (Printexc.raw_backtrace_to_string bt))
               !profile_samples;
             close_out oc
@@ -22502,11 +22614,15 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
      quote. *)
   Location.input_name := input;
   Location.input_lexbuf := Some lexbuf;
-  let ast = time_it (phase ^ ":parse") (fun () -> Parse.implementation lexbuf) in
+  let ast =
+    with_section (phase ^ ":parse") (fun () ->
+        time_it (phase ^ ":parse") (fun () -> Parse.implementation lexbuf))
+  in
   let env =
+    with_section (phase ^ ":initial-env") (fun () ->
     time_it (phase ^ ":initial-env") (fun () ->
         Typemod.initial_env ~loc:Location.none ~safe_string:true
-          ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[])
+          ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]))
   in
   (* A unit with an interface type-checks against the stock .cmi
      in the build directory. A unit without one must not write its
@@ -22523,7 +22639,43 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
             Filename.concat d (String.uncapitalize_ascii unit)
         | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit)
   in
-  let impl = time_it (phase ^ ":type") (fun () -> Typemod.type_implementation input prefix unit env ast) in
+  (* Type-segment internal accounting, timing runs only: what the
+     checker allocated and collected while it ran, and how many
+     persistent units it pulled in (.cmi loads the initial env had
+     not already made). Sampling stacks cannot see GC time -- it
+     lands on the allocating frame -- so the GC share is priced
+     from these counters against space_overhead variants, and the
+     .cmi share from the load count against the sampled
+     Cmi_format/Persistent_env frames. Counters ride the existing
+     count: dump; words are counted in thousands. *)
+  let gc0 = if timing_on then Some (Gc.quick_stat ()) else None in
+  let cmi0 =
+    if timing_on then Misc.Stdlib.String.Set.cardinal (Env.used_persistent ())
+    else 0
+  in
+  let impl =
+    with_section (phase ^ ":type") (fun () ->
+        time_it (phase ^ ":type") (fun () ->
+            Typemod.type_implementation input prefix unit env ast))
+  in
+  (match gc0 with
+   | None -> ()
+   | Some a -> begin
+       let b = Gc.quick_stat () in
+       let kwords x y = int_of_float ((y -. x) /. 1000.) in
+       count_add (phase ^ ":type-minor-kwords")
+         (kwords a.Gc.minor_words b.Gc.minor_words);
+       count_add (phase ^ ":type-promoted-kwords")
+         (kwords a.Gc.promoted_words b.Gc.promoted_words);
+       count_add (phase ^ ":type-major-kwords")
+         (kwords a.Gc.major_words b.Gc.major_words);
+       count_add (phase ^ ":type-minor-colls")
+         (b.Gc.minor_collections - a.Gc.minor_collections);
+       count_add (phase ^ ":type-major-colls")
+         (b.Gc.major_collections - a.Gc.major_collections);
+       count_add (phase ^ ":type-cmi-new")
+         (Misc.Stdlib.String.Set.cardinal (Env.used_persistent ()) - cmi0)
+     end);
   (* The disabled spawn transform's census, and the only place the
      compiler touches it. Without OCAML_SA_SPAWN_CENSUS this is one
      environment lookup per unit; with it, the recognizer records
@@ -22551,17 +22703,29 @@ let typecheck_interface ~includes ~unit ~cmi_path input =
   Location.init lexbuf input;
   Location.input_name := input;
   Location.input_lexbuf := Some lexbuf;
-  let ast = time_it "interface:parse" (fun () -> Parse.interface lexbuf) in
+  let ast =
+    with_section "interface:parse" (fun () ->
+        time_it "interface:parse" (fun () -> Parse.interface lexbuf))
+  in
   Env.set_unit_name unit;
   let env =
-    Typemod.initial_env ~loc:Location.none ~safe_string:true
-      ~initially_opened_module:(Some "Stdlib") ~open_implicit_modules:[]
+    with_section "interface:initial-env" (fun () ->
+        time_it "interface:initial-env" (fun () ->
+            Typemod.initial_env ~loc:Location.none ~safe_string:true
+              ~initially_opened_module:(Some "Stdlib")
+              ~open_implicit_modules:[]))
   in
   let sg =
-    time_it "interface:type" (fun () -> Typemod.type_interface env ast)
+    with_section "interface:type" (fun () ->
+        time_it "interface:type" (fun () -> Typemod.type_interface env ast))
   in
-  let alerts = Builtin_attributes.alerts_of_sig ast in
-  ignore (Env.save_signature ~alerts sg.sig_type unit cmi_path)
+  (* The one signature save the driver makes itself, so it times
+     directly; the implementation's save hides inside
+     type_implementation and the samples price it. *)
+  with_section "interface:save" (fun () ->
+      time_it "interface:save" (fun () ->
+          let alerts = Builtin_attributes.alerts_of_sig ast in
+          ignore (Env.save_signature ~alerts sg.sig_type unit cmi_path)))
 
 (* Which vendored standard library units a program mentions. The
    scan is over paths in the Typedtrees, because that is where the
@@ -23691,6 +23855,7 @@ let () =
             match Unix.fork () with
             | 0 ->
                 timing_clear ();
+                profile_start ();
                 (* The bundle child is a worker too -- one bundle,
                    then exit -- so it gets the worker's heap setting
                    rather than the parent's, which docs/WORKER-POOL.md
@@ -23715,7 +23880,8 @@ let () =
                           Printf.eprintf
                             "ocaml-sa: timing: bundle stage %-24s %8.3fs cpu %8.3fs wall  (%d calls)\n"
                             l !t !w !n)
-                        timing_tbl);
+                        timing_tbl;
+                      sub_report "bundle");
                 (try
                    let fragments = compute () in
                    (match result_file with
@@ -24190,8 +24356,12 @@ let () =
         let dir = match !cmi_dir with Some d -> d | None -> assert false in
         vendored_included := vendored;
         let mods_tbl, mlis_tbl = Lazy.force deps_data in
-        preload_stock ~includes:user_includes
-          ~shadowed:(shadowed @ Hashtbl.fold (fun n _ acc -> n :: acc) mlis_tbl []);
+        with_section "parent:preload" (fun () ->
+            time_it "parent:preload" (fun () ->
+                preload_stock ~includes:user_includes
+                  ~shadowed:(shadowed
+                             @ Hashtbl.fold (fun n _ acc -> n :: acc)
+                                 mlis_tbl [])));
         let bundle_tables =
           List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
         in
@@ -24733,7 +24903,7 @@ let () =
         let worker_heap_max = ref 0 in
         let server_cmi_cpu = ref 0. in
         let server_cmi_loads = ref 0 in
-        let worker_stages : (string, float ref * int ref) Hashtbl.t =
+        let worker_stages : (string, float ref * float ref * int ref) Hashtbl.t =
           Hashtbl.create 32
         in
         (* Length-prefixed Marshal over the raw descriptor, never a
@@ -24989,15 +25159,15 @@ let () =
                 "ocaml-sa: timing: worker pool off, %d workers forked from the parent, worker CPU %.2fs in %d major collections, largest worker heap %.0fMiB\n"
                 !pool_tasks !worker_cpu !worker_majors (float !worker_heap_max *. 8. /. 1048576.);
             let rows =
-              Hashtbl.fold (fun l (t, n) acc -> (l, !t, !n) :: acc)
+              Hashtbl.fold (fun l (t, w, n) acc -> (l, !t, !w, !n) :: acc)
                 worker_stages []
             in
             List.iter
-              (fun (l, t, n) ->
+              (fun (l, t, w, n) ->
                 Printf.eprintf
-                  "ocaml-sa: timing: worker stage %-24s %8.3fs cpu  (%d calls)\n"
-                  l t n)
-              (List.sort (fun (_, a, _) (_, b, _) -> compare b a) rows)
+                  "ocaml-sa: timing: worker stage %-32s %8.3fs cpu %8.3fs wall  (%d calls)\n"
+                  l t w n)
+              (List.sort (fun (_, a, _, _) (_, b, _, _) -> compare b a) rows)
         in
         let start_worker node job =
           let result_file =
@@ -25229,16 +25399,18 @@ let () =
                       (try
                          while true do
                            match String.split_on_char ' ' (input_line ic) with
-                           | [ label; t; n ] ->
+                           | [ label; t; w; n ] ->
                                let cell =
                                  match Hashtbl.find_opt worker_stages label with
                                  | Some c -> c
                                  | None ->
-                                     let c = (ref 0., ref 0) in
+                                     let c = (ref 0., ref 0., ref 0) in
                                      Hashtbl.add worker_stages label c; c
                                in
-                               (fst cell) := !(fst cell) +. float_of_string t;
-                               (snd cell) := !(snd cell) + int_of_string n
+                               let ct, cw, cn = cell in
+                               ct := !ct +. float_of_string t;
+                               cw := !cw +. float_of_string w;
+                               cn := !cn + int_of_string n
                            | _ -> ()
                          done
                        with End_of_file -> ());
@@ -25521,7 +25693,8 @@ let () =
               output_string oc index;
               close_out oc
           | None -> (try Sys.remove idx with _ -> ()));
-    timing_report ()
+    timing_report ();
+    sub_report "parent"
   with
   | Unsupported (loc, msg) ->
       let pos = loc.Location.loc_start in

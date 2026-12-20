@@ -4,6 +4,35 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.49 — 类型段内部分账：本体占五分之四，本体外没有够格的一刀
+
+muse 71047 定的一节。`user:type` 是前端最大一笔账，ococ 0.1.42 上
+约 12.6–13.2s 工人 CPU / 17.2–18.0s 墙（271 单元），这一节把账分清，
+结论直说：类型检查本体占 80.6%（约 10.5s，统一化一线最大），本体外
+没有一刀够 15% 关节，所以这一节交账本和记账本身，不冒认提速，也没
+为了有刀去动本体。
+
+本体外的账：Env 刷新和懒组件替换合计 8.7%（约 1.1s，strengthen 直接
+计时几乎为零，钱在 Subst 里），但跨工人共享这份状态 0.1.44 已实测净
+亏；注释遍历 5.0%，annotations 关着也走，因为未用警告住在那趟遍历里，
+stock 同样付，砍它等于复制 type_implementation 丢警告；存签名 2.7%；
+加载 .cmi 直接计时 0.26–0.29s（1412 次，约 2%），采样给它 3.0%，小
+I/O 桶被 SIGPROF 高估，账本用直接计时校准。段外 setup 0.22s、
+initial-env 0.19s、cmi-canon 0.24s，bundle 类型段约 1.0s 同形状，父
+进程 preload 0.02s。段内 major GC 按 space_overhead 变体约 0.7–1.0s，
+代价最大工人堆 376MiB 到 3.2GiB，留作带 RSS 价的候选，没悄悄改。
+
+记账的做法：compiler-libs 给驱动的几个接缝（.cmi 加载器、strengthen、
+函子应用、良构检查）计时开时才包，按段记账、嵌套扣账；没接缝的用带段
+标签、40 帧的 SIGPROF 采样定价，bundle 子进程也采。工人 dump 现在带墙
+钟，接口 save 和父进程 preload 直接计时。关时包装不装，段切换读一次
+布尔：同场交替三对前端 CPU 43.38/43.10/43.09 对 v0.1.48 的
+42.82/43.50/42.90，漂移之内。SA 计时开对关零差异行，对 v0.1.48 只有
+树路径能解释的 625 行，未解释零处。冷编 330 块零 fallback，门禁
+229/0，TUI settle 9.7s CPU、15 键中位 17.8ms、退出 0。本地不外联；
+sqrequest TLS、decode_dl、真模型 API、models fetch、OAuth、upgrade、
+websearch 只点名。证据在 komodo-evidence/type-internal-2026-12-20/。
+
 ## 0.1.48 — 摘要工人本身：内部分账，mirror 和异常检查共用一张 CFG
 
 上一节把摘要工人约十秒 CPU 现形，这一节剖它花在哪、砍最大的一刀。
