@@ -931,7 +931,14 @@ let rename name =
 
 (* ---------- environment ---------- *)
 
-type binding = Reg of string
+(* A binding is an ordinary OCaml word, or -- only for a local let
+   the sized analysis below proved never escapes -- the raw bits of
+   an Int32/Int64/Nativeint, tagged with its kind (32, 64 or 65).
+   The raw form never reaches a slot, a closure field or an argument
+   buffer: [binding_reg] boxes it at every boundary that asks for a
+   word, so the representation contract the rest of the compiler
+   (and ruili's and xiaohuoche's .sa readers) rely on is unchanged. *)
+type binding = Reg of string | Sized_raw of int * string
 type env = (Ident.t * binding) list
 
 let lookup env id =
@@ -1826,6 +1833,15 @@ let float_bits_reg f x = const_reg f (Int64.bits_of_float x)
 
 let box_sized f kind raw = alloc_block f 255 [ const_reg f (Int64.of_int kind); raw ]
 
+(* The OCaml word for a binding. A raw sized binding boxes here,
+   which is the escape hatch for boundaries (captures, outlines,
+   module slots); the analysis that created it already proved no
+   in-place use can see the box's identity, so a fresh box per
+   boundary is invisible except to the collector's counters. *)
+let binding_reg f = function
+  | Reg r -> r
+  | Sized_raw (kind, r) -> box_sized f kind r
+
 let unbox_sized f r =
   let v = fresh f in
   emit f "%s = load %s+8 as i64" v r;
@@ -2027,6 +2043,10 @@ let load_locn f env loc = function
         | BIdent id -> (
             match lookup env id with
             | Some (Reg r) -> r
+            | Some (Sized_raw _) ->
+                unsupported loc
+                  "runtime module %s (a sized integer cannot be a module)"
+                  (Ident.name id)
             | None ->
                 unsupported loc
                   "runtime module %s that is not in scope here"
@@ -2147,6 +2167,9 @@ let exn_id_of_path f env loc path =
   | Path.Pident id -> (
       match lookup env id with
       | Some (Reg r) -> r
+      | Some (Sized_raw _) ->
+          unsupported loc "exception %s (a sized integer cannot be one)"
+            (Ident.name id)
       | None ->
           unsupported loc "exception %s whose declaration is not in scope here"
             (Ident.name id))
@@ -2489,12 +2512,42 @@ type body =
    shape by shape (an alias of a variable is not simple, a nested
    tuple is). Our earlier code collected every parameter into one
    arity, which deferred that Match_failure, and the corpus now
-   locks the stock timing. *)
+   locks the stock timing.
+
+   One shape that probe missed, and the TLS profile paid for: a
+   type-annotated variable (m : mont) arrives as Tpat_alias over
+   Tpat_any with a constraint in pat_extra, and (_ as x) is the
+   same alias without the constraint. Neither can fail to match,
+   so grouping them changes no Match_failure timing -- a following
+   non-simple pattern still ends the group and raises exactly when
+   stock raises. What it would change is a default's timing, which
+   I probed before touching this: on ?(x=(incr c;5)) (y:int) z,
+   stock runs the effect as soon as y arrives and does not rerun it
+   for a reused partial application, because its own grouping ends
+   at the annotated parameter. So [collect_params] treats the
+   alias as simple only while no parameter of the group so far (or
+   this one) carries a default; with a default in play the old cut
+   stands and the effect keeps stock's timing and count. An alias
+   of a variable ((x as y), alias over Tpat_var) and an alias of a
+   real pattern ((0|1) as x) are not this shape and stay
+   non-simple. Before this, mont_mul (m:mont) (a:bn) (b:bn) was
+   three curried groups, and every call allocated two intermediate
+   closures on its way through apply_general. *)
 let rec simple_pat pat =
   match pat.pat_desc with
   | Tpat_var _ | Tpat_any -> true
+  | Tpat_alias ({ pat_desc = Tpat_any; _ }, _, _) -> true
   | Tpat_tuple ps -> List.for_all simple_pat ps
   | _ -> unit_pat pat
+
+(* Whether the pattern is simple only thanks to the alias-over-
+   wildcard arm above, which is the case whose grouping a pending
+   default vetoes. *)
+let rec pat_has_alias_any pat =
+  match pat.pat_desc with
+  | Tpat_alias ({ pat_desc = Tpat_any; _ }, _, _) -> true
+  | Tpat_tuple ps -> List.exists pat_has_alias_any ps
+  | _ -> false
 
 let is_default_let e =
   List.exists
@@ -2517,6 +2570,12 @@ let rec collect_params acc e =
             | Tpat_var (id, _) ->
                 { p_id = Some id; p_name = Ident.name id; p_loc = c_lhs.pat_loc;
                   p_pat = None; p_default = default }
+            | Tpat_alias ({ pat_desc = Tpat_any; _ }, id, _) ->
+                (* (m : mont) or (_ as m): the parameter itself, with
+                   no pattern to run at group entry. *)
+                { p_id = Some id; p_name = Ident.name id;
+                  p_loc = c_lhs.pat_loc; p_pat = None;
+                  p_default = default }
             | Tpat_any ->
                 { p_id = None; p_name = "unit"; p_loc = c_lhs.pat_loc;
                   p_pat = None; p_default = default }
@@ -2530,7 +2589,17 @@ let rec collect_params acc e =
                 { p_id = Some param; p_name = "arg"; p_loc = c_lhs.pat_loc;
                   p_pat = Some c_lhs; p_default = default }
           in
-          if simple_pat c_lhs then collect_params (acc @ [ p ]) rest
+          (* The alias-over-wildcard grouping is vetoed by a default
+             anywhere in the group so far, this parameter included:
+             stock ends the group there, and the default's effect
+             timing and rerun count are observable. *)
+          let default_veto =
+            pat_has_alias_any c_lhs
+            && (default <> None
+                || List.exists (fun q -> q.p_default <> None) acc)
+          in
+          if simple_pat c_lhs && not default_veto then
+            collect_params (acc @ [ p ]) rest
           else (acc @ [ p ], Expr rest)
       | _ ->
           let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc;
@@ -3071,9 +3140,9 @@ let prepare_function ~self ~display e =
   validate_function_types ~display e params;
   register_code ~self ~display params body (free_of_function params body)
 
-let capture_reg loc env id =
+let capture_reg f loc env id =
   match lookup env id with
-  | Some (Reg r) -> r
+  | Some b -> binding_reg f b
   | None ->
       unsupported loc
         "value %s from an outer scope that is not in scope here"
@@ -3081,7 +3150,7 @@ let capture_reg loc env id =
 
 let make_closure f env ~self ~display e =
   let cd = prepare_function ~self ~display e in
-  emit_closure f cd (List.map (capture_reg e.exp_loc env) cd.cd_captures)
+  emit_closure f cd (List.map (capture_reg f e.exp_loc env) cd.cd_captures)
 
 (* ---------- lazy: the three probed shapes ---------- *)
 
@@ -3717,6 +3786,200 @@ let fast_printf_plan fn args =
       | _ -> None)
   | _ -> None
 
+(* ---------- sized ints without the box ---------- *)
+
+(* Every Int64 operation used to allocate a two-word custom block,
+   and the TLS profile is what that costs at scale: mont_mul's inner
+   loop allocated seven boxes a limb (two of_int, mul, two add,
+   logand, shift) plus a lit_sized call for the mask, a P-384 verify
+   ran 88x stock, and the allocator and collector owned seven
+   tenths of the leaf samples. Stock keeps sized arithmetic in
+   registers, and this is the first step of the same thing here:
+   expressions and local lets.
+
+   The signature table below is the audit. A row says which
+   arguments are sized bits (and at which kind -- of_int32 takes
+   32-bit bits whatever module it sits in) and whether the result
+   is sized bits or an ordinary word. Generation asks it twice:
+   a primitive's sized arguments always generate raw, so a chain
+   like logand (add (mul a b) c) mask allocates nothing until
+   somebody needs the final word, and a literal in a raw position
+   is a plain constant rather than a literal-site call. Anything
+   the table does not name -- of_string, a user call, a field, an
+   array read -- generates ordinarily and unboxes once, which is
+   what keeps the mechanism small: producers I know, a load for
+   the rest.
+
+   The let layer is an escape analysis, deliberately syntactic.
+   A local let of sized type binds raw only when every use of the
+   name in the body sits in a position generation will fill with
+   bits: a sized argument of a table primitive, or the result
+   position of a let, sequence or if that is itself in such a
+   position. Storing it, returning it, matching on it, comparing
+   it with (=) or (==), passing it to a user function, capturing
+   it in a closure whose body does any of those -- each one is an
+   ordinary use and vetoes the raw binding, so the name boxes
+   once at the binding exactly as before and Obj, Marshal and
+   physical equality only ever see boxes. A closure or an outline
+   that captures a raw name whose uses inside are all raw still
+   works: the capture boxes a copy at the boundary, and no use
+   inside can see that box's identity.
+
+   What this step does not do, named so nobody reads more into the
+   readings: a ref cell still holds a box (carry in mont_mul, the
+   a..hh words in SHA -- one box per inner iteration remains
+   there, and local non-escaping refs are the second step),
+   function parameters and results still travel boxed, arrays and
+   records of Int64 still hold boxes, and Bytes.get_int64 and its
+   kin still go through the vendored closure. *)
+type sized_arg = Sraw of int | Sord
+
+let sized_prim_sig m name =
+  match (m, name) with
+  | "Float", "to_bits" -> Some ([ Sord ], Some 64)
+  | "Float", "of_bits" -> Some ([ Sraw 64 ], None)
+  | ("Int32" | "Int64" | "Nativeint"), _ ->
+      let k = match m with "Int32" -> 32 | "Int64" -> 64 | _ -> 65 in
+      (match name with
+       | "add" | "sub" | "mul" | "div" | "rem" | "unsigned_div"
+       | "unsigned_rem" | "logand" | "logor" | "logxor" | "min" | "max" ->
+           Some ([ Sraw k; Sraw k ], Some k)
+       | "shift_left" | "shift_right" | "shift_right_logical" ->
+           Some ([ Sraw k; Sord ], Some k)
+       | "lognot" | "neg" | "succ" | "pred" | "abs" ->
+           Some ([ Sraw k ], Some k)
+       | "of_int" | "of_float" | "bits_of_float" ->
+           Some ([ Sord ], Some k)
+       | "to_int" | "to_float" | "to_string" | "float_of_bits" ->
+           Some ([ Sraw k ], None)
+       | "to_int32" -> Some ([ Sraw k ], Some 32)
+       | "to_int64" -> Some ([ Sraw k ], Some 64)
+       | "to_nativeint" -> Some ([ Sraw k ], Some 65)
+       | "of_int32" -> Some ([ Sraw 32 ], Some k)
+       | "of_int64" -> Some ([ Sraw 64 ], Some k)
+       | "of_nativeint" -> Some ([ Sraw 65 ], Some k)
+       | "compare" | "unsigned_compare" | "equal" ->
+           Some ([ Sraw k; Sraw k ], None)
+       | _ -> None)
+  | _ -> None
+
+(* An exact-arity application of a table primitive, spelled the way
+   gen_apply will dispatch it: canonicalized path, no holes, and
+   the argument count gen_stdlib_module expects. A partial
+   application, a labelled hole or the name used as a value is not
+   this shape and keeps the wrapper closure, boxes and all. *)
+let sized_prim_app e =
+  match e.exp_desc with
+  | Texp_apply (fn, args) -> (
+      let fn = canon_ident fn in
+      let args = List.map (fun (_, a) -> a) args in
+      if List.exists (fun a -> a = None) args then None
+      else
+        let args = List.map Option.get args in
+        match fn.exp_desc with
+        | Texp_ident (path, _, _) -> (
+            match stdlib_module path with
+            | Some (m, name) -> (
+                match sized_prim_sig m name with
+                | Some (sigs, result)
+                  when List.length sigs = List.length args
+                       && stdlib_arity fn = List.length args ->
+                    Some (m, name, args, sigs, result)
+                | _ -> None)
+            | None -> None)
+        | _ -> None)
+  | _ -> None
+
+let rec sized_kind_of_type env t =
+  match Types.get_desc (Ctype.expand_head env t) with
+  | Types.Tpoly (t, _) -> sized_kind_of_type env t
+  | Types.Tconstr (p, _, _) when Path.same p Predef.path_int32 -> Some 32
+  | Types.Tconstr (p, _, _) when Path.same p Predef.path_int64 -> Some 64
+  | Types.Tconstr (p, _, _) when Path.same p Predef.path_nativeint -> Some 65
+  | _ -> None
+
+(* Which bindings of a non-recursive let may bind raw, decided by
+   one walk of the body for the whole group. The walk has two
+   contexts. Ordinary is the default iterator, except that a table
+   primitive's sized arguments switch to raw and a candidate's
+   name here is an escape. Raw admits the name itself, a producer
+   primitive, and the result positions of let, sequence, a local open and if --
+   exactly the shapes [gen_sized_raw] fills with bits, so the two
+   cannot disagree about a use without one of them being edited
+   alone, which this comment exists to prevent. A candidate needs
+   at least one use: an unused sized let keeps its ordinary
+   generation, effects and all. Very large bodies decline the
+   analysis rather than paying a walk per nested let at compile
+   time; the loops this exists for are nowhere near the cap. *)
+let sized_raw_let_plan bindings body =
+  let cands =
+    List.filter_map
+      (fun vb ->
+        match vb.vb_pat.pat_desc with
+        | Tpat_var (id, _) ->
+            Option.map
+              (fun k -> (id, k))
+              (sized_kind_of_type vb.vb_expr.exp_env vb.vb_expr.exp_type)
+        | _ -> None)
+      bindings
+  in
+  if cands = [] || fst (expr_weight_pair body) > 6000 then []
+  else begin
+    let state =
+      List.map (fun (id, k) -> (id, k, ref 0, ref false)) cands
+    in
+    let find id =
+      List.find_opt (fun (i, _, _, _) -> Ident.same i id) state
+    in
+    let rec ordinary e =
+      let it =
+        { Tast_iterator.default_iterator with
+          Tast_iterator.expr =
+            (fun it x ->
+              match sized_prim_app x with
+              | Some (_, _, args, sigs, _) -> prim_args args sigs
+              | None -> (
+                  match x.exp_desc with
+                  | Texp_ident (Path.Pident id, _, _) -> (
+                      match find id with
+                      | Some (_, _, _, bad) -> bad := true
+                      | None -> ())
+                  | _ ->
+                      Tast_iterator.default_iterator.Tast_iterator.expr
+                        it x)) }
+      in
+      it.Tast_iterator.expr it e
+    and prim_args args sigs =
+      List.iter2
+        (fun a -> function Sraw _ -> raw a | Sord -> ordinary a)
+        args sigs
+    and raw e =
+      match sized_prim_app e with
+      | Some (_, _, args, sigs, Some _) -> prim_args args sigs
+      | _ -> (
+          match e.exp_desc with
+          | Texp_ident (Path.Pident id, _, _) -> (
+              match find id with
+              | Some (_, _, uses, _) -> incr uses
+              | None -> ())
+          | Texp_ident _ | Texp_constant _ -> ()
+          | Texp_let (_, bindings, body) ->
+              List.iter (fun vb -> ordinary vb.vb_expr) bindings;
+              raw body
+          | Texp_sequence (a, b) -> ordinary a; raw b
+          | Texp_open ({ open_expr = { mod_desc = Tmod_ident _; _ }; _ }, e) ->
+              raw e
+          | Texp_ifthenelse (c, a, Some b) ->
+              ordinary c; raw a; raw b
+          | _ -> ordinary e)
+    in
+    ordinary body;
+    List.filter_map
+      (fun (id, k, uses, bad) ->
+        if !uses > 0 && not !bad then Some (id, k) else None)
+      state
+  end
+
 let rec gen f (env : env) e : string =
   match folded_string e with
   | Some s ->
@@ -3821,7 +4084,7 @@ and gen_here f (env : env) e : string =
       match path with
       | Path.Pident id -> (
           match lookup env id with
-          | Some (Reg r) -> r
+          | Some b -> binding_reg f b
           | None ->
               unsupported loc
                 "value %s from an outer scope that is not in scope here"
@@ -3951,7 +4214,7 @@ and gen_here f (env : env) e : string =
                              are not linked yet)"
                             (Path.name path))))))
   | Texp_let (rec_flag, bindings, body) ->
-      gen f (gen_bindings f env rec_flag bindings) body
+      gen f (gen_let_env f env rec_flag bindings body) body
   | Texp_ifthenelse (cond, then_e, else_e) ->
       let c = untag f (gen f env cond) in
       let r = fresh f in
@@ -4202,7 +4465,7 @@ and gen_here f (env : env) e : string =
       end else begin
         let cd = prepare_lazy_thunk inner in
         let clos =
-          emit_closure f cd (List.map (capture_reg loc env) cd.cd_captures)
+          emit_closure f cd (List.map (capture_reg f loc env) cd.cd_captures)
         in
         alloc_block f 246 [ clos ]
       end
@@ -4363,7 +4626,7 @@ and gen_cases f env scrut cases ~cont ~fallthrough =
         in
         cont.cc_call
           (emit_closure f cd
-             (List.map (capture_reg (let pat, _, _ = List.hd cases in pat.pat_loc) env) caps))
+             (List.map (capture_reg f (let pat, _, _ = List.hd cases in pat.pat_loc) env) caps))
           scrut)
   | _ -> gen_cases_here f env scrut cases ~cont ~fallthrough
 
@@ -4433,9 +4696,34 @@ and gen_exception_decl ?display f env ec =
   emit f "%s = add %s, 0" v r;
   (ec.ext_id, Reg v) :: env
 
-and gen_binding f rhs_env acc vb =
+(* A local let's environment: the sized plan runs only here, never
+   for structure bindings (a top-level name owes its slot a word)
+   and never for a recursive group (its names are addresses before
+   they are values). *)
+and gen_let_env f env rec_flag bindings body =
+  let raw =
+    match rec_flag with
+    | Nonrecursive -> sized_raw_let_plan bindings body
+    | Recursive -> []
+  in
+  gen_bindings ~raw f env rec_flag bindings
+
+and gen_binding ?(raw = []) f rhs_env acc vb =
   let pat = vb.vb_pat in
   match pat.pat_desc with
+  | Tpat_var (id, _) when List.exists (fun (i, _) -> Ident.same i id) raw ->
+      (* The sized analysis proved every use takes bits, so the
+         right-hand side generates raw and the name is those bits.
+         No add-x-0 copy: the copy is what the shadow mirror reads
+         as a possible root, and sized bits in a root slot would at
+         best retain an object the conservative marker happened to
+         recognise. *)
+      let kind = snd (List.find (fun (i, _) -> Ident.same i id) raw) in
+      let r = gen_sized_raw f rhs_env vb.vb_expr in
+      let _ =
+        require_value pat.pat_loc "a let binding" pat.pat_env pat.pat_type
+      in
+      (id, Sized_raw (kind, r)) :: acc
   | Tpat_var (id, _) ->
       (* A named syntactic function keeps its name and identity, so
          the code generator can still recognise a self tail call. *)
@@ -4589,14 +4877,14 @@ and rec_block_size locals e =
       | _ -> None)
   | _ -> None
 
-and gen_bindings f env rec_flag bindings =
+and gen_bindings ?(raw = []) f env rec_flag bindings =
   match rec_flag with
   | Nonrecursive ->
       (* Every right-hand side sees the original environment, in
          source order. The old sequential fold let a later binding
          in a let/and group shadow names for its siblings, which
          stock OCaml does not do. *)
-      List.fold_left (fun acc vb -> gen_binding f env acc vb) env bindings
+      List.fold_left (fun acc vb -> gen_binding ~raw f env acc vb) env bindings
   | Recursive ->
       let rec_ids = List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings in
       let is_function vb =
@@ -4716,7 +5004,7 @@ and gen_bindings f env rec_flag bindings =
           List.map
             (fun cap ->
               if List.exists (Ident.same cap) group_ids then imm_reg f 0L
-              else capture_reg loc env cap)
+              else capture_reg f loc env cap)
             cd.cd_captures
         in
         let clos = emit_closure f cd regs in
@@ -5030,7 +5318,7 @@ and outline_closure f env e =
           p_default = None } ]
     in
     let cd = register_code ~self:None ~display:"part" params (Expr e) caps in
-    Some (emit_closure f cd (List.map (capture_reg e.exp_loc env) caps))
+    Some (emit_closure f cd (List.map (capture_reg f e.exp_loc env) caps))
 
 and outline_expr f env e =
   Option.map (fun clos -> apply_regs f clos [ unit_reg f ])
@@ -5133,7 +5421,7 @@ and gen_array_fill f env a items =
             let a =
               match lookup genv arr_id with
               | Some (Reg r) -> r
-              | None -> failwith "array_fill lost its block"
+              | _ -> failwith "array_fill lost its block"
             in
             emit g "return %s" (gen_array_fill g genv a chunk)
           in
@@ -5144,7 +5432,7 @@ and gen_array_fill f env a items =
           let clos =
             emit_closure f cd
               (a
-              :: List.map (capture_reg (snd (List.hd chunk)).exp_loc env) caps)
+              :: List.map (capture_reg f (snd (List.hd chunk)).exp_loc env) caps)
           in
           apply_regs f clos [ unit_reg f ]
         end)
@@ -5192,7 +5480,9 @@ and is_exact_stdlib fn nargs =
    load, which is most of why x25519 ran 158x stock. The table is
    the audit: a name belongs here only while its vendored definition
    is the external named beside it, which the comment on each row
-   group records. Partial application, a labelled hole, or the value
+   group records. Char.chr is the one named exception, a range
+   test around %identity whose whole body the row group below
+   spells out. Partial application, a labelled hole, or the value
    used as a value all keep the ordinary closure path, as does a
    user's own Array module, whose path is not Stdlib.Array. Arguments
    still evaluate right to left, and the function position it
@@ -5232,7 +5522,18 @@ and direct_prims =
     (("Bytes", "set_int8"), "%bytes_safe_set");
     (* set_uint8 is a plain alias of set_int8 in the vendored source. *)
     (("Bytes", "set_uint8"), "%bytes_safe_set");
-    (("Bytes", "unsafe_set_uint8"), "%bytes_unsafe_set") ]
+    (("Bytes", "unsafe_set_uint8"), "%bytes_unsafe_set");
+    (* stdlib/char.ml: code and unsafe_chr are %identity there,
+       because a char is the same tagged word as its code. chr is
+       the one plain function admitted, and the row beside the
+       primitive table is its whole body -- the range test and
+       invalid_arg "Char.chr" -- because the TLS profile charged
+       the cross-unit closure call per byte of GHASH, and JSON,
+       UTF-8 and Buffer code pay the same toll. The exception's
+       message and the argument's evaluation do not move. *)
+    (("Char", "code"), "%identity");
+    (("Char", "unsafe_chr"), "%identity");
+    (("Char", "chr"), "ocaml-sa:Char.chr") ]
 
 and direct_prim fn nargs =
   match fn.exp_desc with
@@ -5490,7 +5791,20 @@ and external_prims : (string * prim_entry) list =
     emit f "%s = add %s, %s" pp x i;
     let v = fresh f in
     emit f "%s = load %s+0 as u8" v pp;
-    tag_int f v
+    (* Widen before the value becomes an OCaml word.  The backend
+       carries a load's narrow type through every operation whose
+       left operand descends from it, and masks a logical shift's
+       input back to that width, so a byte that was tagged (shl 1)
+       and later shifted right lost its high bit: bn_of_bytes_be
+       dropped every spill past bit 22, on the shipping compiler
+       too wherever String.get_uint8 fed the shift without a call
+       in between.  An immediate on the left is an i64 operation,
+       which is what the word always was.  Sent to bear as a
+       backend typing bug; this keeps the frontend correct either
+       way. *)
+    let w = fresh f in
+    emit f "%s = add 0, %s" w v;
+    tag_int f w
   in
   let set_byte f safe x i c =
     let i = untag f i in
@@ -5584,6 +5898,21 @@ and external_prims : (string * prim_entry) list =
     unit_reg f
   in
   [ ("%identity", one (fun _ _ _ x -> x));
+    (* Char.chr's vendored body inlined: if n < 0 || n > 255 then
+       invalid_arg "Char.chr" else unsafe_chr n, where unsafe_chr
+       is the identity on the tagged word. The internal name keeps
+       a user external from spelling its way to this row. *)
+    ("ocaml-sa:Char.chr", one (fun f _ _ x ->
+         let n = untag f x in
+         let lo = fresh f in
+         emit f "%s = slt %s, 0" lo n;
+         let hi = fresh f in
+         emit f "%s = sgt %s, 255" hi n;
+         let bad = fresh f in
+         emit f "%s = or %s, %s" bad lo hi;
+         raise_if f (test_eq f bad 1L)
+           (fun () -> raise_invalid f "Char.chr");
+         x));
     ("%ignore", one (fun f _ _ _ -> unit_reg f));
     ("%eq", two (fun f _ _ x y ->
          let r = fresh f in emit f "%s = eq %s, %s" r x y; bool_reg f r));
@@ -5654,7 +5983,10 @@ and external_prims : (string * prim_entry) list =
          emit f "%s = add %s, %s" p s (untag f i);
          let v = fresh f in
          emit f "%s = load %s+0 as u8" v p;
-         tag_int f v));
+         (* widened, for get_byte's reason above *)
+         let w = fresh f in
+         emit f "%s = add 0, %s" w v;
+         tag_int f w));
     (* The C-shaped conversions CamlinternalFormat leans on, in the
        OCaml runtime unit beside the channels: width and padding
        already happened in the official OCaml layer, so these take
@@ -7531,6 +7863,329 @@ and gen_stdlib f env loc name args =
   | s -> unsupported loc "Stdlib.%s (not in this slice; the standard library comes after basic syntax)" s
 
 
+(* Float and the sized ints. One shared lowering per family, keyed
+   by module, because Int32 differs from Int64 only in the 32-bit
+   truncation after each operation and Nativeint is the whole word
+   on this target. Division keeps stock's corners: zero raises
+   Division_by_zero, and min_int / -1 wraps back to min_int, which
+   needs a guard because the hardware would trap. Shifts mask the
+   count the way the hardware does, which is also what stock does,
+   probed with counts past the width. *)
+(* [raw_result] is the only difference between a sized operation
+   somebody needs as a word and one feeding another operation:
+   the bits, the truncation, the division guards and the
+   evaluation order are this one lowering either way. *)
+and gen_float_sized f env loc m name args ~raw_result =
+  let call fn rs =
+    let r = fresh f in
+    emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
+    r
+  in
+  let arity n =
+    if List.length args <> n then
+      unsupported loc "%s.%s applied to %d arguments (partial application needs closures)"
+        m name (List.length args)
+  in
+  let kind = match m with "Int32" -> 32 | "Int64" -> 64 | _ -> 65 in
+  let fin r = if kind = 32 then trunc32 f r else r in
+  (* Arguments still evaluate right to left, sized ones as bits.
+     The signature table decides per position; a name it does not
+     carry (the Float family, of_string) keeps ordinary words. *)
+  let regs () =
+    match sized_prim_sig m name with
+    | Some (sigs, _) when List.length sigs = List.length args ->
+        List.rev
+          (List.map2
+             (fun a -> function
+               | Sraw _ -> gen_sized_raw f env a
+               | Sord -> gen f env a)
+             (List.rev args) (List.rev sigs))
+    | _ -> gen_right_to_left gen f env args
+  in
+  let one k =
+    arity 1; match regs () with [ x ] -> k x | _ -> assert false
+  in
+  let two k =
+    arity 2; match regs () with [ x; y ] -> k x y | _ -> assert false
+  in
+  let f1 fn = one (fun x -> box_float f (call fn [ unbox_float f x ])) in
+  (* Sized arguments already arrived as bits, so this is the
+     identity it looks like; it stays spelled out because the
+     operations below read as operations on bits. *)
+  let sbits x = x in
+  let sized_out kind r = if raw_result then r else box_sized f kind r in
+  let sbin op =
+    two (fun x y ->
+        let r = fresh f in
+        emit f "%s = %s %s, %s" r op (sbits x) (sbits y);
+        sized_out kind (fin r))
+  in
+  let divrem op unsigned =
+    two (fun x y ->
+        let x = sbits x and y = sbits y in
+        raise_if f (test_eq f y 0L)
+          (fun () -> raise_builtin f "Division_by_zero" []);
+        if unsigned then begin
+          let r = fresh f in
+          let x = if kind = 32 then begin
+              let a = fresh f in
+              emit f "%s = and %s, 4294967295" a x; a
+            end else x in
+          let y = if kind = 32 then begin
+              let a = fresh f in
+              emit f "%s = and %s, 4294967295" a y; a
+            end else y in
+          emit f "%s = %s %s, %s" r op x y;
+          sized_out kind (fin r)
+        end else begin
+          let r = fresh f in
+          let minv = if kind = 32 then -2147483648L else Int64.min_int in
+          let a = test_eq f x minv in
+          let b = test_eq f y (-1L) in
+          let both = fresh f in
+          emit f "%s = and %s, %s" both a b;
+          let lw = fresh_label f "DIVWRAP" in
+          let lo = fresh_label f "DIVOK" in
+          let lj = fresh_label f "DIVJOIN" in
+          emit f "br %s -> %s, %s" both lw lo;
+          label f lw;
+          emit f "%s = %Ld" r (if op = "sdiv" then minv else 0L);
+          emit f "jmp %s" lj;
+          label f lo;
+          let q = fresh f in
+          emit f "%s = %s %s, %s" q op x y;
+          emit f "%s = or %s, 0" r (fin q);
+          label f lj;
+          sized_out kind r
+        end)
+  in
+  let shift op =
+    two (fun x y ->
+        let x = sbits x in
+        let n = fresh f in
+        emit f "%s = and %s, %d" n (untag f y) (if kind = 32 then 31 else 63);
+        let x =
+          if op = "lshr" && kind = 32 then begin
+            let a = fresh f in
+            emit f "%s = and %s, 4294967295" a x; a
+          end else x
+        in
+        let r = fresh f in
+        emit f "%s = %s %s, %s" r op x n;
+        sized_out kind (fin r))
+  in
+  if m = "Float" then
+    (match name with
+     | "add" -> two (fun x y -> let r = fresh f in
+           emit f "%s = fadd %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+     | "sub" -> two (fun x y -> let r = fresh f in
+           emit f "%s = fsub %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+     | "mul" -> two (fun x y -> let r = fresh f in
+           emit f "%s = fmul %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+     | "div" -> two (fun x y -> let r = fresh f in
+           emit f "%s = fdiv %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+     | "neg" -> one (fun x -> let r = fresh f in
+           emit f "%s = fneg %s" r (unbox_float f x); box_float f r)
+     | "abs" -> f1 "ocaml_fabs"
+     | "trunc" -> f1 "ocaml_trunc"
+     | "round" -> f1 "ocaml_round"
+     | "succ" -> f1 "ocaml_fsucc"
+     | "pred" -> f1 "ocaml_fpred"
+     | ("sqrt"|"exp"|"log"|"log10"|"expm1"|"log1p"|"cos"|"sin"|"tan"
+        |"acos"|"asin"|"atan"|"cosh"|"sinh"|"tanh"|"ceil"|"floor") ->
+         f1 ("sa_math_" ^ name)
+     | "log2" -> f1 "sa_math_log2"
+     | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ unbox_float f x; unbox_float f y ]))
+     | ("fmod" | "rem") -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
+     | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ unbox_float f x; unbox_float f y ]))
+     | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ unbox_float f x; unbox_float f y ]))
+     | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ unbox_float f x; unbox_float f y ]))
+     | "ldexp" -> two (fun x y -> box_float f (call "ocaml_ldexp" [ unbox_float f x; untag f y ]))
+     | "of_int" -> one (fun x -> let r = fresh f in
+           emit f "%s = sitofp %s" r (untag f x); box_float f r)
+     | "to_int" -> one (fun x -> let r = fresh f in
+           emit f "%s = fptosi %s" r (unbox_float f x); tag_int f (trunc63 f r))
+     | "to_string" -> one (fun x -> call "ocaml_string_of_float_bits" [ unbox_float f x ])
+     | "classify" -> one (fun x -> tag_int f (call "ocaml_classify_float" [ unbox_float f x ]))
+     | ("is_nan"|"is_infinite"|"is_finite"|"is_integer"|"sign_bit") ->
+         one (fun x ->
+             bool_reg f
+               (call "ocaml_float_pred"
+                  [ unbox_float f x;
+                    string_of_int
+                      (match name with
+                       | "is_nan" -> 0 | "is_infinite" -> 1
+                       | "is_finite" -> 2 | "is_integer" -> 3 | _ -> 4) ]))
+     | "compare" -> two (fun x y ->
+           tag_int f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "1" ]))
+     | "equal" -> two (fun x y ->
+           bool_reg f (test_eq f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "0" ]) 0L))
+     | ("min"|"max"|"min_num"|"max_num") ->
+         two (fun x y ->
+             let code = match name with
+               | "min" -> 0 | "max" -> 1 | "min_num" -> 2 | _ -> 3 in
+             box_float f (call "ocaml_float_minmax"
+                            [ unbox_float f x; unbox_float f y; string_of_int code ]))
+     | "frexp" -> one (fun x ->
+           let b = unbox_float f x in
+           alloc_block f 0 [ box_float f (call "ocaml_frexp_mant" [ b ]);
+                             tag_int f (call "ocaml_frexp_exp" [ b ]) ])
+     | "modf" -> one (fun x ->
+           let b = unbox_float f x in
+           let i = call "ocaml_trunc" [ b ] in
+           alloc_block f 0 [ box_float f (call "ocaml_modf_frac" [ b; i ]);
+                             box_float f i ])
+     | "to_bits" -> one (fun x -> sized_out 64 (unbox_float f x))
+     | "of_bits" -> one (fun x -> box_float f (sbits x))
+     | "of_string" ->
+         one (fun x ->
+             apply_runtime f loc "float_of_string_rt" [ x ])
+     | "of_string_opt" ->
+         one (fun x ->
+             apply_runtime f loc "float_of_string_opt" [ x ])
+     | _ ->
+         unsupported loc
+           "Stdlib.Float.%s (the standard library comes after basic syntax; \
+            the float primitives in this slice are arithmetic, math, \
+            conversions, compare and classification)"
+           name)
+  else
+    (match name with
+     | "add" -> sbin "add"
+     | "sub" -> sbin "sub"
+     | "mul" -> sbin "mul"
+     | "logand" -> sbin "and"
+     | "logor" -> sbin "or"
+     | "logxor" -> sbin "xor"
+     | "div" -> divrem "sdiv" false
+     | "rem" -> divrem "srem" false
+     | "unsigned_div" -> divrem "udiv" true
+     | "unsigned_rem" -> divrem "urem" true
+     | "shift_left" -> shift "shl"
+     | "shift_right" -> shift "ashr"
+     | "shift_right_logical" -> shift "lshr"
+     | "lognot" -> one (fun x -> let r = fresh f in
+           emit f "%s = not %s" r (sbits x); sized_out kind (fin r))
+     | "neg" -> one (fun x -> let r = fresh f in
+           emit f "%s = sub 0, %s" r (sbits x); sized_out kind (fin r))
+     | "succ" -> one (fun x -> let r = fresh f in
+           emit f "%s = add %s, 1" r (sbits x); sized_out kind (fin r))
+     | "pred" -> one (fun x -> let r = fresh f in
+           emit f "%s = sub %s, 1" r (sbits x); sized_out kind (fin r))
+     | "abs" -> one (fun x -> sized_out kind (fin (call "ocaml_i64_abs" [ sbits x ])))
+     | "of_int" -> one (fun x -> sized_out kind (fin (untag f x)))
+     | "to_int" -> one (fun x -> tag_int f (trunc63 f (sbits x)))
+     | "of_float" -> one (fun x ->
+           sized_out kind (call "ocaml_sized_of_float" [ unbox_float f x; string_of_int kind ]))
+     | "to_float" -> one (fun x -> let r = fresh f in
+           emit f "%s = sitofp %s" r (sbits x); box_float f r)
+     | "to_string" -> one (fun x -> call "ocaml_i64_to_string" [ sbits x ])
+     | "to_int32" -> one (fun x -> sized_out 32 (trunc32 f (sbits x)))
+     | "to_int64" -> one (fun x -> sized_out 64 (sbits x))
+     | "to_nativeint" -> one (fun x -> sized_out 65 (sbits x))
+     | "of_int32" -> one (fun x -> sized_out kind (sbits x))
+     | "of_int64" | "of_nativeint" -> one (fun x -> sized_out kind (fin (sbits x)))
+     | "bits_of_float" -> one (fun x -> sized_out kind (unbox_float f x))
+     | "float_of_bits" -> one (fun x -> box_float f (sbits x))
+     | "compare" -> two (fun x y -> tag_int f (call "ocaml_i64_compare" [ sbits x; sbits y ]))
+     | "unsigned_compare" -> two (fun x y ->
+           tag_int f (call "ocaml_sized_ucompare" [ sbits x; sbits y; string_of_int kind ]))
+     | "equal" -> two (fun x y ->
+           let r = fresh f in
+           emit f "%s = eq %s, %s" r (sbits x) (sbits y); bool_reg f r)
+     | ("min"|"max") -> two (fun x y ->
+           sized_out kind (call "ocaml_i64_minmax"
+                               [ sbits x; sbits y; if name = "min" then "0" else "1" ]))
+     | ("of_string" | "of_string_opt") ->
+         (* The runtime parser the vendored scanf.ml brought in
+            through the primitive table; the module name reaches
+            the same function, so %Ld and Int64.of_string cannot
+            disagree about a range. *)
+         one (fun x ->
+             let base =
+               match m with
+               | "Int32" -> "int32"
+               | "Int64" -> "int64"
+               | _ -> "nativeint"
+             in
+             apply_regs f
+               (runtime_value f loc
+                  (base
+                   ^ (if name = "of_string" then "_of_string_rt"
+                      else "_of_string_opt")))
+               [ x ])
+     | _ ->
+         unsupported loc
+           "Stdlib.%s.%s (the standard library comes after basic syntax; \
+            sized-int primitives in this slice are arithmetic, shifts, \
+            conversions and compare)"
+           m name)
+
+(* Sized bits for an expression in a raw position. The shapes here
+   are exactly the raw context of [sized_raw_let_plan]: a producer
+   primitive, a literal or module constant as a plain constant (no
+   literal-site call a loop iteration), a name (raw bits as they
+   are, a boxed word unboxed once), and the result positions of
+   let, sequence, a local open and if. Everything else -- a call, a field, an
+   array read, a match, of_string -- generates ordinarily and
+   unboxes, which is also what a producer chain does once the
+   function is past its line budget, so outlining keeps its say
+   over pathological chains. *)
+and gen_sized_raw f env e =
+  let fallback () = unbox_sized f (gen f env e) in
+  match sized_prim_app e with
+  | Some (m, name, args, _, Some _)
+    when not (f.lines > line_budget && expr_weight e >= 16) ->
+      gen_float_sized f env e.exp_loc m name args ~raw_result:true
+  | Some _ -> fallback ()
+  | None -> (
+      match e.exp_desc with
+      | Texp_constant (Const_int32 n) -> const_reg f (Int64.of_int32 n)
+      | Texp_constant (Const_int64 n) -> const_reg f n
+      | Texp_constant (Const_nativeint n) ->
+          const_reg f (Int64.of_nativeint n)
+      | Texp_ident (path, _, _) -> (
+          let path = canon_path path in
+          match path with
+          | Path.Pident id -> (
+              match lookup env id with
+              | Some (Sized_raw (_, r)) -> r
+              | Some (Reg r) -> unbox_sized f r
+              | None -> fallback ())
+          | _ -> (
+              match stdlib_module path with
+              | Some (m, c) -> (
+                  match stdlib_const m c with
+                  | Some (`Sized (_, n)) -> const_reg f n
+                  | _ -> fallback ())
+              | None -> fallback ()))
+      | Texp_let (rec_flag, bindings, body) ->
+          gen_sized_raw f (gen_let_env f env rec_flag bindings body) body
+      | Texp_sequence (a, b) ->
+          let _ = gen f env a in
+          gen_sized_raw f env b
+      | Texp_open ({ open_expr = { mod_desc = Tmod_ident _; _ }; _ }, e) ->
+          gen_sized_raw f env e
+      | Texp_ifthenelse (cond, then_e, Some else_e) ->
+          let c = untag f (gen f env cond) in
+          let r = fresh f in
+          let lt = fresh_label f "THEN" in
+          let le = fresh_label f "ELSE" in
+          let lj = fresh_label f "JOIN" in
+          emit f "br %s -> %s, %s" c lt le;
+          label f lt;
+          let a = gen_sized_raw f env then_e in
+          (* or-x-0, not the add-x-0 copy: bits are not a root. *)
+          emit f "%s = or %s, 0" r a;
+          emit f "jmp %s" lj;
+          label f le;
+          let b = gen_sized_raw f env else_e in
+          emit f "%s = or %s, 0" r b;
+          emit f "jmp %s" lj;
+          label f lj;
+          r
+      | _ -> fallback ())
+
 and gen_stdlib_module f env loc m name args =
   (* Module primitives that are neither vendored nor table rows yet:
      Fun, Float, the sized ints and Lazy. String, Bytes, Array,
@@ -7621,231 +8276,8 @@ and gen_stdlib_module f env loc m name args =
       unsupported loc
         "Stdlib.Fun.%s (not in the primitive table, and the vendored          Fun unit is not in this compilation)"
         name
-  (* Float and the sized ints. One shared lowering per family, keyed
-     by module, because Int32 differs from Int64 only in the 32-bit
-     truncation after each operation and Nativeint is the whole word
-     on this target. Division keeps stock's corners: zero raises
-     Division_by_zero, and min_int / -1 wraps back to min_int, which
-     needs a guard because the hardware would trap. Shifts mask the
-     count the way the hardware does, which is also what stock does,
-     probed with counts past the width. *)
   | (("Float" | "Int32" | "Int64" | "Nativeint"), _) ->
-      let kind = match m with "Int32" -> 32 | "Int64" -> 64 | _ -> 65 in
-      let fin r = if kind = 32 then trunc32 f r else r in
-      let one k =
-        arity 1; match regs () with [ x ] -> k x | _ -> assert false
-      in
-      let two k =
-        arity 2; match regs () with [ x; y ] -> k x y | _ -> assert false
-      in
-      let f1 fn = one (fun x -> box_float f (call fn [ unbox_float f x ])) in
-      let sbits x = unbox_sized f x in
-      let sbin op =
-        two (fun x y ->
-            let r = fresh f in
-            emit f "%s = %s %s, %s" r op (sbits x) (sbits y);
-            box_sized f kind (fin r))
-      in
-      let divrem op unsigned =
-        two (fun x y ->
-            let x = sbits x and y = sbits y in
-            raise_if f (test_eq f y 0L)
-              (fun () -> raise_builtin f "Division_by_zero" []);
-            if unsigned then begin
-              let r = fresh f in
-              let x = if kind = 32 then begin
-                  let a = fresh f in
-                  emit f "%s = and %s, 4294967295" a x; a
-                end else x in
-              let y = if kind = 32 then begin
-                  let a = fresh f in
-                  emit f "%s = and %s, 4294967295" a y; a
-                end else y in
-              emit f "%s = %s %s, %s" r op x y;
-              box_sized f kind (fin r)
-            end else begin
-              let r = fresh f in
-              let minv = if kind = 32 then -2147483648L else Int64.min_int in
-              let a = test_eq f x minv in
-              let b = test_eq f y (-1L) in
-              let both = fresh f in
-              emit f "%s = and %s, %s" both a b;
-              let lw = fresh_label f "DIVWRAP" in
-              let lo = fresh_label f "DIVOK" in
-              let lj = fresh_label f "DIVJOIN" in
-              emit f "br %s -> %s, %s" both lw lo;
-              label f lw;
-              emit f "%s = %Ld" r (if op = "sdiv" then minv else 0L);
-              emit f "jmp %s" lj;
-              label f lo;
-              let q = fresh f in
-              emit f "%s = %s %s, %s" q op x y;
-              emit f "%s = add %s, 0" r (fin q);
-              label f lj;
-              box_sized f kind r
-            end)
-      in
-      let shift op =
-        two (fun x y ->
-            let x = sbits x in
-            let n = fresh f in
-            emit f "%s = and %s, %d" n (untag f y) (if kind = 32 then 31 else 63);
-            let x =
-              if op = "lshr" && kind = 32 then begin
-                let a = fresh f in
-                emit f "%s = and %s, 4294967295" a x; a
-              end else x
-            in
-            let r = fresh f in
-            emit f "%s = %s %s, %s" r op x n;
-            box_sized f kind (fin r))
-      in
-      if m = "Float" then
-        (match name with
-         | "add" -> two (fun x y -> let r = fresh f in
-               emit f "%s = fadd %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
-         | "sub" -> two (fun x y -> let r = fresh f in
-               emit f "%s = fsub %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
-         | "mul" -> two (fun x y -> let r = fresh f in
-               emit f "%s = fmul %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
-         | "div" -> two (fun x y -> let r = fresh f in
-               emit f "%s = fdiv %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
-         | "neg" -> one (fun x -> let r = fresh f in
-               emit f "%s = fneg %s" r (unbox_float f x); box_float f r)
-         | "abs" -> f1 "ocaml_fabs"
-         | "trunc" -> f1 "ocaml_trunc"
-         | "round" -> f1 "ocaml_round"
-         | "succ" -> f1 "ocaml_fsucc"
-         | "pred" -> f1 "ocaml_fpred"
-         | ("sqrt"|"exp"|"log"|"log10"|"expm1"|"log1p"|"cos"|"sin"|"tan"
-            |"acos"|"asin"|"atan"|"cosh"|"sinh"|"tanh"|"ceil"|"floor") ->
-             f1 ("sa_math_" ^ name)
-         | "log2" -> f1 "sa_math_log2"
-         | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ unbox_float f x; unbox_float f y ]))
-         | ("fmod" | "rem") -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
-         | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ unbox_float f x; unbox_float f y ]))
-         | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ unbox_float f x; unbox_float f y ]))
-         | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ unbox_float f x; unbox_float f y ]))
-         | "ldexp" -> two (fun x y -> box_float f (call "ocaml_ldexp" [ unbox_float f x; untag f y ]))
-         | "of_int" -> one (fun x -> let r = fresh f in
-               emit f "%s = sitofp %s" r (untag f x); box_float f r)
-         | "to_int" -> one (fun x -> let r = fresh f in
-               emit f "%s = fptosi %s" r (unbox_float f x); tag_int f (trunc63 f r))
-         | "to_string" -> one (fun x -> call "ocaml_string_of_float_bits" [ unbox_float f x ])
-         | "classify" -> one (fun x -> tag_int f (call "ocaml_classify_float" [ unbox_float f x ]))
-         | ("is_nan"|"is_infinite"|"is_finite"|"is_integer"|"sign_bit") ->
-             one (fun x ->
-                 bool_reg f
-                   (call "ocaml_float_pred"
-                      [ unbox_float f x;
-                        string_of_int
-                          (match name with
-                           | "is_nan" -> 0 | "is_infinite" -> 1
-                           | "is_finite" -> 2 | "is_integer" -> 3 | _ -> 4) ]))
-         | "compare" -> two (fun x y ->
-               tag_int f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "1" ]))
-         | "equal" -> two (fun x y ->
-               bool_reg f (test_eq f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "0" ]) 0L))
-         | ("min"|"max"|"min_num"|"max_num") ->
-             two (fun x y ->
-                 let code = match name with
-                   | "min" -> 0 | "max" -> 1 | "min_num" -> 2 | _ -> 3 in
-                 box_float f (call "ocaml_float_minmax"
-                                [ unbox_float f x; unbox_float f y; string_of_int code ]))
-         | "frexp" -> one (fun x ->
-               let b = unbox_float f x in
-               alloc_block f 0 [ box_float f (call "ocaml_frexp_mant" [ b ]);
-                                 tag_int f (call "ocaml_frexp_exp" [ b ]) ])
-         | "modf" -> one (fun x ->
-               let b = unbox_float f x in
-               let i = call "ocaml_trunc" [ b ] in
-               alloc_block f 0 [ box_float f (call "ocaml_modf_frac" [ b; i ]);
-                                 box_float f i ])
-         | "to_bits" -> one (fun x -> box_sized f 64 (unbox_float f x))
-         | "of_bits" -> one (fun x -> box_float f (unbox_sized f x))
-         | "of_string" ->
-             one (fun x ->
-                 apply_runtime f loc "float_of_string_rt" [ x ])
-         | "of_string_opt" ->
-             one (fun x ->
-                 apply_runtime f loc "float_of_string_opt" [ x ])
-         | _ ->
-             unsupported loc
-               "Stdlib.Float.%s (the standard library comes after basic syntax; \
-                the float primitives in this slice are arithmetic, math, \
-                conversions, compare and classification)"
-               name)
-      else
-        (match name with
-         | "add" -> sbin "add"
-         | "sub" -> sbin "sub"
-         | "mul" -> sbin "mul"
-         | "logand" -> sbin "and"
-         | "logor" -> sbin "or"
-         | "logxor" -> sbin "xor"
-         | "div" -> divrem "sdiv" false
-         | "rem" -> divrem "srem" false
-         | "unsigned_div" -> divrem "udiv" true
-         | "unsigned_rem" -> divrem "urem" true
-         | "shift_left" -> shift "shl"
-         | "shift_right" -> shift "ashr"
-         | "shift_right_logical" -> shift "lshr"
-         | "lognot" -> one (fun x -> let r = fresh f in
-               emit f "%s = not %s" r (sbits x); box_sized f kind (fin r))
-         | "neg" -> one (fun x -> let r = fresh f in
-               emit f "%s = sub 0, %s" r (sbits x); box_sized f kind (fin r))
-         | "succ" -> one (fun x -> let r = fresh f in
-               emit f "%s = add %s, 1" r (sbits x); box_sized f kind (fin r))
-         | "pred" -> one (fun x -> let r = fresh f in
-               emit f "%s = sub %s, 1" r (sbits x); box_sized f kind (fin r))
-         | "abs" -> one (fun x -> box_sized f kind (fin (call "ocaml_i64_abs" [ sbits x ])))
-         | "of_int" -> one (fun x -> box_sized f kind (fin (untag f x)))
-         | "to_int" -> one (fun x -> tag_int f (trunc63 f (sbits x)))
-         | "of_float" -> one (fun x ->
-               box_sized f kind (call "ocaml_sized_of_float" [ unbox_float f x; string_of_int kind ]))
-         | "to_float" -> one (fun x -> let r = fresh f in
-               emit f "%s = sitofp %s" r (sbits x); box_float f r)
-         | "to_string" -> one (fun x -> call "ocaml_i64_to_string" [ sbits x ])
-         | "to_int32" -> one (fun x -> box_sized f 32 (trunc32 f (sbits x)))
-         | "to_int64" -> one (fun x -> box_sized f 64 (sbits x))
-         | "to_nativeint" -> one (fun x -> box_sized f 65 (sbits x))
-         | "of_int32" -> one (fun x -> box_sized f kind (sbits x))
-         | "of_int64" | "of_nativeint" -> one (fun x -> box_sized f kind (fin (sbits x)))
-         | "bits_of_float" -> one (fun x -> box_sized f kind (unbox_float f x))
-         | "float_of_bits" -> one (fun x -> box_float f (sbits x))
-         | "compare" -> two (fun x y -> tag_int f (call "ocaml_i64_compare" [ sbits x; sbits y ]))
-         | "unsigned_compare" -> two (fun x y ->
-               tag_int f (call "ocaml_sized_ucompare" [ sbits x; sbits y; string_of_int kind ]))
-         | "equal" -> two (fun x y ->
-               let r = fresh f in
-               emit f "%s = eq %s, %s" r (sbits x) (sbits y); bool_reg f r)
-         | ("min"|"max") -> two (fun x y ->
-               box_sized f kind (call "ocaml_i64_minmax"
-                                   [ sbits x; sbits y; if name = "min" then "0" else "1" ]))
-         | ("of_string" | "of_string_opt") ->
-             (* The runtime parser the vendored scanf.ml brought in
-                through the primitive table; the module name reaches
-                the same function, so %Ld and Int64.of_string cannot
-                disagree about a range. *)
-             one (fun x ->
-                 let base =
-                   match m with
-                   | "Int32" -> "int32"
-                   | "Int64" -> "int64"
-                   | _ -> "nativeint"
-                 in
-                 apply_regs f
-                   (runtime_value f loc
-                      (base
-                       ^ (if name = "of_string" then "_of_string_rt"
-                          else "_of_string_opt")))
-                   [ x ])
-         | _ ->
-             unsupported loc
-               "Stdlib.%s.%s (the standard library comes after basic syntax; \
-                sized-int primitives in this slice are arithmetic, shifts, \
-                conversions and compare)"
-               m name)
+      gen_float_sized f env loc m name args ~raw_result:false
   (* The whole Lazy module of 4.14.1, because it is small and the
      keyword is unusable without it. Lazy.from_exception is not in
      4.14.1 at all; the official type checker calls it unbound, and a
@@ -8171,7 +8603,7 @@ and wrap_functor f env loc info p r =
     let clos =
       match lookup env clos_id with
       | Some (Reg r) -> r
-      | None -> failwith "functor wrapper lost its closure"
+      | _ -> failwith "functor wrapper lost its closure"
     in
     let result = apply_regs g clos [ arg ] in
     let result = convert env result (Some info.fn_result) (Some r) in
@@ -8344,7 +8776,8 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
             List.fold_left
               (fun m id ->
                 match lookup env id with
-                | Some (Reg r) ->
+                | Some b ->
+                    let r = binding_reg f b in
                     (* A flattened unit stores every value in its slot
                        as it initializes. A runtime structure keeps
                        the register, because the same body will run
@@ -8668,7 +9101,7 @@ and gen_exn_item f env m ~prefix ~mode ec =
         | Runtime -> LReg r
       in
       (env, { m with mr_exns = (ec.ext_name.txt, l) :: m.mr_exns })
-  | None -> (env, m)
+  | _ -> (env, m)
 
 and gen_module_expr f env ~prefix ~mode me =
   match me.mod_desc with
@@ -8729,7 +9162,7 @@ and gen_module_expr f env ~prefix ~mode me =
           [ param_rec ] (Custom gen_body) captures
       in
       let clos =
-        emit_closure f cd (List.map (capture_reg me.mod_loc env) captures)
+        emit_closure f cd (List.map (capture_reg f me.mod_loc env) captures)
       in
       ( env,
         { empty_module with
@@ -8884,7 +9317,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
       let _ = gen f env a in
       gen_tail f env self b
   | Texp_let (rec_flag, bindings, body) ->
-      gen_tail f (gen_bindings f env rec_flag bindings) self body
+      gen_tail f (gen_let_env f env rec_flag bindings body) self body
   | Texp_open (od, e) -> (
       match od.open_expr.mod_desc with
       | Tmod_ident _ -> gen_tail f env self e
@@ -17969,7 +18402,8 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
         alloc_block g 0
           (List.map
              (fun id ->
-               match lookup !env id with Some (Reg r) -> r | None -> assert false)
+               match lookup !env id with
+               | Some b -> binding_reg g b | None -> assert false)
              ids)
       end
     in
@@ -18311,7 +18745,7 @@ let drain_bodies () =
          let reg_of id =
            match lookup env id with
            | Some (Reg r) -> r
-           | None -> failwith "label wrapper word not bound"
+           | _ -> failwith "label wrapper word not bound"
          in
          emit_bounce g (reg_of fn_id) (List.map reg_of row)
      | Match_param (pid, mloc, cases) ->

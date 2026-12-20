@@ -4,6 +4,55 @@
 GitHub release tag。读数都来自 test/run_tests.sh 的差分门禁，
 裁判是原版 OCaml 4.14.1，细节见 docs/RESULT.md。
 
+## 0.1.53 — TLS 账本的三刀：标注参数归组，Char 站内，定宽整数拆箱第一步
+
+TLS 剖面说握手约 4.2s CPU 对官方 0.074s，八成在 ECDSA 的 Int64 装箱，
+mont_mul 内层每 limb 七次两词盒子分配，外加每轮一次 ocaml_lit_sized。
+这一节落前端能落的三刀；逐位 GHASH 是源码和后端的份，已带读数派给 bear，
+CA 包缓存提了 lion/bear，ococ 和 sqrequest 源码没动。
+
+第一刀是个生成 bug。(m : mont) 在 Typedtree 里是 alias over any，
+simple_pat 不认，于是 mont_mul 编成三层柯里化，每次调用两个中间闭包。
+现在 alias-any 就是普通参数，元组里带标注的也算。但无条件归组会改
+可观察语义，我拿 stock 探过：默认值在标注参数前面时，原版在标注参数
+到达那一刻就跑默认值，部分应用重用也不重跑；归成一组会把时机和次数
+都改掉。所以组里或当前参数带默认值时保留旧的断组，后面的真模式照常
+结束组，Match_failure 的时机不动。生成 SA 里 mont_mul 从 26 行的柯里化
+外壳变成一个三元组函数。
+
+第二刀，Char.code 和 unsafe_chr 进原语表，它们在 vendored char.ml 里
+本来就是 %identity；Char.chr 是普通函数，作为具名例外内联，范围检查
+和 Invalid_argument "Char.chr" 都照原样。这一刀顺手抓出一只后端误编译：
+u8 load 的窄类型沿运算链传播，lsr 发射时先 and 255，bn_of_bytes_be
+每轮的溢出位全丢。现行编译器上 String.get_uint8 直接喂 lsr 就能触发，
+以前只是被 Char.code 的调用挡住了。前端在字节 load 后补一条 i64 拓宽，
+根子已派 bear。
+
+第三刀是定宽整数拆箱第一步，表达式和 let 层，表示契约不动。原语签名表
+逐项声明 Int32/Int64/Nativeint 和 Float bits 原语的每个参数是定宽 bits
+还是普通词，链中间不落盒，字面量和模块常量直接成常数，未知生产者
+（用户调用、字段、数组读）普通生成后只拆一次。局部 let 只有在 body 里
+每次使用都落在 bits 位置时才绑裸值；存储、返回、匹配、物理相等、
+Obj/Marshal、用户调用、闭包逃逸，任何一次普通使用都否决，绑定处照常
+只装一个盒。覆盖面照实说：本地 ref 还持盒子，所以 mont_mul 的 carry
+和 SHA 的 a..hh 每轮还剩约一个盒子；函数参数和返回值、Int64 数组和
+记录、Bytes.get_int64 一类 vendored 闭包、顶层和递归绑定，都没覆盖。
+
+读数是 TLS harness 在 cpu.lock 里交替两轮的 CPU 时间，基线 4ca8205，
+同源同 scale 0.5，两边 sink 和原生逐项一致；墙钟被并行门禁污染了，
+不拿来比。mont_mul 100 次 5.8/5.2ms 到 1.4/1.4ms，X25519 169/171ms
+到 51/49ms，P-384 验签 1481/1511ms 到 401/423ms，P-256 524/488ms
+到 149/160ms。AES-128-GCM 16KB 420/416ms 到 140/132ms，拆箱把
+GHASH 的 Int64 链也便宜了，但原生是 18ms，逐位算法的量级还在，
+那一刀仍然等 bear。Char.chr 加 Bytes.set 十万次 7/6ms 到 1/1ms，
+和 unsafe 版打平。int64_ops 十万次约 12ms 到约 4.5ms。
+
+corpus 110/111/112 分别守参数组（含四种默认值位置）、Char 原语和
+u8 溢出形状、拆箱的链与逃逸，裁判都是 stock 4.14.1。全量门禁
+233 绿加两份 snapshot 有意漂移，快照重新生成后逐字节复核过，
+合起来 235/0。功劳算团队的：TLS 账本把刀口指出来，bear 的后端和
+lion 的 ococ 形状让读数有意义。
+
 ## 0.1.52 — 分配三刀：闭包少一次分配，存满的块不再清零，代码指针站内读
 
 编译账走完之后转运行，靶子是 TUI 剖出来的现况：Tui_util.decode 每次调用
