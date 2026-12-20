@@ -231,8 +231,6 @@ let () =
 }
 
 
-PUSH = re.compile(
-    r"^    v_shadow = call @ocaml_gc_shadow_push(?:_st\(v_shadow_st, |\()(\d+)\)$")
 MIRROR = re.compile(r"^    store v_shadow\+(\d+), ")
 TOP = re.compile(r"^    v_shadow_top = add v_shadow, (\d+)$")
 
@@ -407,6 +405,86 @@ def check_shadow_reuse(name, func, body, fails):
     return shared
 
 
+ENTRY_LOAD = "v_shadow = load v_shadow_st+40 as i64"
+PUSH_STRIPPED = re.compile(
+    r"^v_shadow = call @ocaml_gc_shadow_push(?:_st\(v_shadow_st, |\()(\d+)\)$")
+ZERO_STORE = re.compile(r"^store v_shadow\+(\d+), 0 as i64$")
+
+
+def check_shadow_entry(name, func, body, fails):
+    """One function's frame entry, read exactly, and its width.
+
+    A frame now arrives three ways: the call it always made, the
+    bump and bound check written out at the entry with a store per
+    slot to zero it, or -- for a frame of no slots kept only
+    because the function names a top -- the top load alone. The
+    inlined shape has to be checked line for line rather than
+    recognised loosely, because every way it can be wrong is
+    quiet: a bump that does not match the width hands the next
+    frame the tail of this one, a missing bound check writes past
+    the reservation on deep recursion, a slot nobody zeroed roots
+    whatever the last frame left there, and an overflow branch
+    that calls with a different width is a second frame nobody
+    audited. So the whole sequence must be the runtime push's own
+    shape at one width, the only push call in the function must be
+    the overflow branch's, and no zeroing store may sit outside
+    the entry. Returns (width, kind), with width None when the
+    function has no frame at all."""
+    loads = [k for k, line in enumerate(body) if line == ENTRY_LOAD]
+    calls = [(k, int(m.group(1))) for k, line in enumerate(body)
+             for m in [PUSH_STRIPPED.match(line)] if m]
+    zeros = [k for k, line in enumerate(body) if ZERO_STORE.match(line)]
+    if len(loads) > 1 or len(calls) > 1:
+        fails.append(f"{name}: {func} enters its frame twice")
+        return None, None
+    if not loads:
+        if zeros:
+            fails.append(f"{name}: {func} zeroes a frame it did not inline")
+        return (calls[0][1], "call") if calls else (None, None)
+    i = loads[0]
+    if not any(line.startswith("v_shadow_st = load ") for line in body[:i]):
+        fails.append(f"{name}: {func} inlines without a state pointer")
+    if i + 1 >= len(body) or not body[i + 1].startswith("v_shadow_nt = "):
+        # No slots: the load is the whole entry, and nothing else
+        # may push or zero.
+        if calls or zeros:
+            fails.append(
+                f"{name}: {func} loads a top and also pushes or zeroes")
+        return 0, "inline"
+    m = re.match(r"^v_shadow_nt = add v_shadow, (\d+)$", body[i + 1])
+    if not m or int(m.group(1)) % 8 or int(m.group(1)) == 0:
+        fails.append(f"{name}: {func} bumps by {body[i + 1]!r}")
+        return None, None
+    n = int(m.group(1)) // 8
+    want = [ENTRY_LOAD,
+            f"v_shadow_nt = add v_shadow, {8 * n}",
+            "v_shadow_end = load v_shadow_st+48 as i64",
+            "v_shadow_over = sgt v_shadow_nt, v_shadow_end",
+            "br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK",
+            "L_SHADOW_OVER:",
+            f"v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, {n})",
+            "jmp L_SHADOW_DONE",
+            "L_SHADOW_OK:",
+            "store v_shadow_st+40, v_shadow_nt as i64",
+            ] + [f"store v_shadow+{8 * slot}, 0 as i64"
+                 for slot in range(n)] + ["L_SHADOW_DONE:"]
+    if body[i:i + len(want)] != want:
+        got = body[i:i + len(want)]
+        at = next((k for k in range(max(len(got), len(want)))
+                   if k >= len(got) or k >= len(want)
+                   or got[k] != want[k]), 0)
+        fails.append(
+            f"{name}: {func} entry of {n} slots breaks at "
+            f"{got[at] if at < len(got) else 'end of body'!r}, "
+            f"wanted {want[at] if at < len(want) else 'nothing'!r}")
+        return n, "inline"
+    if calls != [(i + 6, n)]:
+        fails.append(f"{name}: {func} pushes outside its overflow branch")
+    if zeros != list(range(i + 10, i + 10 + n)):
+        fails.append(f"{name}: {func} zeroes outside its entry")
+    return n, "inline"
+
+
 def check_shadow_frames(name, sa, fails):
     """Every generated frame is exactly its surviving mirrors.
 
@@ -424,13 +502,18 @@ def check_shadow_frames(name, sa, fails):
     that invariant -- the colours that survive get recompacted, so
     the slots are still exactly 0..n-1 -- and check_shadow_reuse
     holds the part width alone cannot say, that no store clobbers
-    a root still in danger."""
-    func, push, slots, top, body = None, None, set(), None, []
-    seen = [0, 0, 0]
+    a root still in danger. The entry itself is
+    check_shadow_entry's: a small frame's bump, bound check and
+    zeroing now sit in the function, and the zeroing stores are
+    deliberately not mirrors here -- counting them would make the
+    slots check pass on a frame nobody mirrors into."""
+    func, slots, top, body = None, set(), None, []
+    seen = [0, 0, 0, 0]
 
     def flush():
         if func is None:
             return
+        push, kind = check_shadow_entry(name, func, body, fails)
         if push is None:
             if slots or top is not None:
                 fails.append(
@@ -445,22 +528,20 @@ def check_shadow_frames(name, sa, fails):
             fails.append(f"{name}: {func} top {top} for {push} slots")
         if push == 0:
             seen[1] += 1
+        if kind == "inline":
+            seen[3] += 1
         seen[2] += check_shadow_reuse(name, func, body, fails)
 
     for line in sa.splitlines():
         if line.startswith("@") and "(" in line and line.endswith(":"):
             flush()
-            func, push, slots, top, body = \
-                line[1:line.index("(")], None, set(), None, []
+            func, slots, top, body = \
+                line[1:line.index("(")], set(), None, []
             continue
         stripped = line.strip()
         if stripped and not stripped.startswith("//"):
             body.append(stripped)
-        m = PUSH.match(line)
-        if m:
-            if push is not None:
-                fails.append(f"{name}: {func} pushes twice")
-            push = int(m.group(1))
+        if ZERO_STORE.match(stripped):
             continue
         m = MIRROR.match(line)
         if m:
@@ -509,11 +590,54 @@ def main():
         for needle in present:
             if needle not in sa:
                 fails.append(f"{name}: {needle!r} missing from the .sa")
-        frames, _zero, shared = check_shadow_frames(name, sa, fails)
+        frames, _zero, shared, inlined = check_shadow_frames(name, sa, fails)
         if frames == 0:
             fails.append(f"{name}: no shadow frames to check")
+        if inlined == 0:
+            fails.append(f"{name}: no entry is inlined, so the shape "
+                         "this file checks never ran")
         if shared == 0:
             fails.append(f"{name}: no slot is shared, so reuse did not run")
+    # The bound check, exercised rather than only read. An inlined
+    # entry that forgot it would write past the reservation on deep
+    # recursion and say nothing, so recurse past 32 MiB of roots
+    # with the machine stack raised out of the way -- at the default
+    # size the native stack dies first, which is the known
+    # Stack_overflow debt and not this check's -- and insist on the
+    # runtime's own fatal, because the overflow branch is supposed
+    # to call the push that owns that message.
+    over = os.path.join(WORK, "shadow_overflow.ml")
+    with open(over, "w") as fh:
+        fh.write("""
+let rec deep n =
+  let a1=string_of_int n and a2=string_of_int (n+1)
+  and a3=string_of_int (n+2) and a4=string_of_int (n+3)
+  and a5=string_of_int (n+4) and a6=string_of_int (n+5)
+  and a7=string_of_int (n+6) and a8=string_of_int (n+7)
+  and a9=string_of_int (n+8) and a10=string_of_int (n+9) in
+  if n = 0 then 0 else deep (n-1) + String.length a1
+    + String.length a2 + String.length a3 + String.length a4
+    + String.length a5 + String.length a6 + String.length a7
+    + String.length a8 + String.length a9 + String.length a10
+let () = print_int (deep 2000000); print_newline ()
+""")
+    build = run([os.path.join(HERE, "compile.sh"), over, "-o",
+                 os.path.join(WORK, "shadow_overflow")])
+    if build.returncode != 0:
+        fails.append("overflow: build failed\n"
+                     + build.stderr.decode()[-500:])
+    else:
+        sa = open(os.path.join(WORK, "shadow_overflow.sa")).read()
+        deep = sa[sa.index("\n@ocaml_fn_deep__"):]
+        if "L_SHADOW_OVER:" not in deep[:2000]:
+            fails.append("overflow: deep's entry is not inlined, so "
+                         "this run would test the call instead")
+        env = dict(os.environ, OCAML_SA_STACK_KB="1048576")
+        got = subprocess.run([os.path.join(WORK, "shadow_overflow")],
+                             capture_output=True, timeout=120, env=env)
+        if got.returncode != 2 or b"shadow stack overflow" not in got.stderr:
+            fails.append(f"overflow: exit {got.returncode}, "
+                         f"stderr {got.stderr[-300:]!r}")
     # The guard, exercised directly: a runtime helper that reaches
     # into the global area must turn slot elimination off loudly,
     # not quietly delete slots it might read. Splice one into a real

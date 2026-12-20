@@ -288,6 +288,33 @@ let shadow_shrink = Sys.getenv_opt "OCAML_SA_NO_SHADOW_SHRINK" = None
    alone, which is how the two sides of that measurement ran out of
    one binary with the same summaries. *)
 let shadow_reuse = Sys.getenv_opt "OCAML_SA_NO_SHADOW_REUSE" = None
+
+(* The push itself, written out at the entry for frames up to a
+   threshold. Compaction and reuse narrowed ococ's frames 60% and
+   settle only moved about 5%, which priced what was left plainly:
+   the call is the bill, not the scan or the zeroed bytes. Every
+   generated entry paid a call to ocaml_gc_shadow_push_st -- a
+   backend frame of its own, every variable round-tripping a stack
+   slot -- and inside it a memset call for what is now usually
+   five words. Emission is the one place that knows the final
+   width, so emission writes the bump, the bound check and the
+   zeroing out where the width is small enough for fixed stores to
+   beat memset, and leaves wider frames on the call they always
+   made. OCAML_SA_NO_SHADOW_INLINE=1 keeps the call everywhere,
+   which is how the two sides of the measurement ran out of one
+   binary; OCAML_SA_SHADOW_INLINE_MAX moves the threshold for the
+   same reason, and the kept digest carries both. *)
+let shadow_inline = Sys.getenv_opt "OCAML_SA_NO_SHADOW_INLINE" = None
+
+let shadow_inline_max =
+  match Sys.getenv_opt "OCAML_SA_SHADOW_INLINE_MAX" with
+  | None -> 16
+  | Some v -> (
+      match int_of_string_opt v with
+      | Some n when n >= 0 -> n
+      | _ ->
+          failwith
+            ("OCAML_SA_SHADOW_INLINE_MAX is not a frame width: " ^ v))
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -5027,7 +5054,46 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      the line. A deleted push must not name
      ocaml_gc_shadow_push_st in the index, or the splitter would
      declare a call the chunk does not make; a resized push calls
-     exactly what it called before. The pre-scan reads the kept
+     exactly what it called before.
+
+     A small frame's push is then written out at the entry, for the
+     reason priced with the switch: the call and the memset inside
+     it are the bill, and this is the one place that knows the
+     final width. The shape is ocaml_gc_shadow_push_st's own --
+     load the top, bump it by the frame, compare against the end
+     of the reservation, store the new top, zero the frame -- with
+     the width a constant and the zeroing as one store per slot,
+     the way the general apply loop already spells its eight
+     words. Overflow keeps the original call, which is not a
+     courtesy to the index alone: the runtime's push is the one
+     place that knows the fatal message and its length, so the
+     cold branch calls it and it never returns, and if it ever
+     learned to grow the reservation instead, the frame it
+     answered with would already be bumped and zeroed and the
+     jump past the fast path would still be right. That call is
+     also why the index needs nothing new: an inlined entry names
+     exactly the references the line it replaced named. A frame
+     of no slots, kept only because the function names a top, is
+     the top load alone -- pushing nothing cannot pass the end,
+     and the call it replaces would have stored the top it read
+     and memset no bytes. Wider frames keep the call, because
+     memset's wide stores beat a store per slot once the frame is
+     a cache line or two, and so does a function already near
+     the 2,000-line rule, whose size the generator checked before
+     this pass could add lines to it; the bound here counts the
+     whole original body, dead lines included, so it can only
+     refuse an entry it might have allowed. Main's plain push
+     stays a call too: it runs once, and it holds no state pointer
+     this pass can name. The names the shape introduces --
+     v_shadow_nt and its kin, the L_SHADOW labels -- are reserved
+     the way v_shadow is, since a user binding always carries its
+     unique suffix and a fresh label always carries its number.
+
+     Identity needs no record here either. The inlined text is a
+     function of the final width, which the span and the kept
+     bitmap already pin, so the digest version and the two
+     switches say everything; spelling 25,000 entries into the
+     extras would pay again for a fact the bitmap holds. The pre-scan reads the kept
      and class bytes for every body line and touches the text only
      for mirrors and the prologue window, because emission had
      stopped examining ordinary lines on purpose and this change
@@ -5079,12 +5145,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 if span_starts a z st_pat then begin
                   let v, e = digits (a + String.length st_pat) z in
                   if v >= 0 && e + 1 = z && text.[e] = ')' then
-                    push := Some (b, v, st_pat, e, z)
+                    push := Some (b, v, st_pat, e, z, true)
                 end
                 else if span_starts a z plain_pat then begin
                   let v, e = digits (a + String.length plain_pat) z in
                   if v >= 0 && e + 1 = z && text.[e] = ')' then
-                    push := Some (b, v, plain_pat, e, z)
+                    push := Some (b, v, plain_pat, e, z, false)
                 end
                 else if span_starts a z "    v_shadow_st = load " then
                   state_load := b
@@ -5100,7 +5166,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
           done;
           match !push with
           | None -> [||]
-          | Some (push_b, size, push_pat, push_e, push_z) ->
+          | Some (push_b, size, push_pat, push_e, push_z, is_st) ->
               if
                 (match !top with
                  | Some (_, bytes, _) -> bytes <> 8 * size
@@ -5207,42 +5273,95 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         incr next
                       end
                     done;
-                  if !next = size then [||]
+                  (* The inlined entry, when this frame earns one.
+                     [extra] is what it adds past the line it
+                     replaces, which is what the size rule has to
+                     afford. *)
+                  let extra = if !next = 0 then 0 else 10 + !next in
+                  let inline =
+                    shadow_inline && is_st && !state_load >= 0
+                    && !next <= shadow_inline_max
+                    && n + extra + 2 <= 2000
+                  in
+                  let inline_text () =
+                    if !next = 0 then
+                      ("    v_shadow = load v_shadow_st+40 as i64\n", 1)
+                    else begin
+                      let b = Buffer.create 512 in
+                      Printf.bprintf b
+                        "    v_shadow = load v_shadow_st+40 as i64\n\
+                         \    v_shadow_nt = add v_shadow, %d\n\
+                         \    v_shadow_end = load v_shadow_st+48 as i64\n\
+                         \    v_shadow_over = sgt v_shadow_nt, v_shadow_end\n\
+                         \    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK\n\
+                         L_SHADOW_OVER:\n\
+                         \    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n\
+                         \    jmp L_SHADOW_DONE\n\
+                         L_SHADOW_OK:\n\
+                         \    store v_shadow_st+40, v_shadow_nt as i64\n"
+                        (8 * !next) !next;
+                      for slot = 0 to !next - 1 do
+                        Printf.bprintf b
+                          "    store v_shadow+%d, 0 as i64\n" (8 * slot)
+                      done;
+                      Buffer.add_string b "L_SHADOW_DONE:\n";
+                      (Buffer.contents b, 11 + !next)
+                    end
+                  in
+                  if !next = size && not inline then [||]
                   else if !next = 0 && !top = None then begin
-                    (* A negative number is the deletion: no prefix
-                       is printed and no suffix is read. *)
-                    let rs = ref [ (push_b, false, "", -1, 0, 0) ] in
+                    let rs = ref [ (push_b, false, `Delete) ] in
                     if !state_load >= 0 then
-                      rs := (!state_load, false, "", -1, 0, 0) :: !rs;
+                      rs := (!state_load, false, `Delete) :: !rs;
                     let a = Array.of_list !rs in
                     Array.sort
-                      (fun (x, _, _, _, _, _) (y, _, _, _, _, _) ->
-                        compare x y)
+                      (fun (x, _, _) (y, _, _) -> compare x y)
                       a;
                     a
                   end
                   else begin
                     let rs =
-                      ref [ (push_b, true, push_pat, !next, push_e, push_z) ]
+                      ref
+                        [
+                          (if inline then
+                             (* References follow the shape: the
+                                overflow branch still calls the push,
+                                a frame of no slots calls nothing. *)
+                             ( push_b, !next > 0,
+                               `Text (inline_text ()) )
+                           else
+                             ( push_b, true,
+                               `Pieces (push_pat, !next, push_e, push_z)
+                             ));
+                        ]
                     in
-                    (match !top with
-                     | Some (top_b, _, z) ->
-                         rs :=
-                           ( top_b, false,
-                             "    v_shadow_top = add v_shadow, ",
-                             8 * !next, z, z )
-                           :: !rs
-                     | None -> ());
-                    scan_mirrors (fun b slot e z ->
-                        if mapping.(slot) <> slot then
-                          rs :=
-                            ( b, false, "    store v_shadow+",
-                              8 * mapping.(slot), e, z )
-                            :: !rs);
+                    (* A frame that kept its width keeps its top
+                       and its mirrors exactly as written -- the
+                       colouring may have permuted slots it did not
+                       narrow, and the original numbering is as
+                       correct as the permutation. *)
+                    if !next <> size then begin
+                      (match !top with
+                       | Some (top_b, _, z) ->
+                           rs :=
+                             ( top_b, false,
+                               `Pieces
+                                 ( "    v_shadow_top = add v_shadow, ",
+                                   8 * !next, z, z ) )
+                             :: !rs
+                       | None -> ());
+                      scan_mirrors (fun b slot e z ->
+                          if mapping.(slot) <> slot then
+                            rs :=
+                              ( b, false,
+                                `Pieces
+                                  ( "    store v_shadow+",
+                                    8 * mapping.(slot), e, z ) )
+                              :: !rs)
+                    end;
                     let a = Array.of_list !rs in
                     Array.sort
-                      (fun (x, _, _, _, _, _) (y, _, _, _, _, _) ->
-                        compare x y)
+                      (fun (x, _, _) (y, _, _) -> compare x y)
                       a;
                     a
                   end
@@ -5348,15 +5467,23 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        unambiguous. *)
     let b = digest_scratch in
     Buffer.clear b;
-    (* Version 2 was the shadow shrink and version 3 adds slot
-       reuse: the same span and bitmap emit a narrower frame now,
-       because the colouring is a function of the function's own
-       text, and each switch that keeps an older frame has to say
-       so here or the settings would share chunk stamps. *)
+    (* Version 2 was the shadow shrink, version 3 slot reuse and
+       version 4 the inlined entry: the same span and bitmap emit
+       different text now, because the colouring and the entry are
+       functions of the function's own text, and each switch that
+       keeps an older frame has to say so here or the settings
+       would share chunk stamps. The threshold is spelled out
+       rather than implied by the version, since it is a knob and
+       not a shape. *)
     Buffer.add_string b
-      (if not shadow_shrink then "ocaml-sa-kept-3-noshadow\n"
-       else if not shadow_reuse then "ocaml-sa-kept-3-noreuse\n"
-       else "ocaml-sa-kept-3\n");
+      (if not shadow_shrink then "ocaml-sa-kept-4-noshadow\n"
+       else
+         "ocaml-sa-kept-4"
+         ^ (if shadow_reuse then "" else "-noreuse")
+         ^ (if shadow_inline then
+              "-inl" ^ string_of_int shadow_inline_max
+            else "-noinl")
+         ^ "\n");
     Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
     List.iter
@@ -5597,17 +5724,25 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                  shorter. References follow the rewrite's own flag,
                  so a deleted push names no call and a resized one
                  keeps the call it always made. *)
-              let emit_shadow (b, refs, prefix, number, ea, ez) =
+              let emit_shadow (b, refs, repl) =
                 if refs then collect b;
                 flush b;
-                if number < 0 then decr nbody
-                else begin
-                  Buffer.add_string out prefix;
-                  add_int out number;
-                  Buffer.add_substring out texts.(fi) ea (ez - ea);
-                  Buffer.add_char out '\n';
-                  incr lines_after
-                end;
+                (match repl with
+                 | `Delete -> decr nbody
+                 | `Pieces (prefix, number, ea, ez) ->
+                     Buffer.add_string out prefix;
+                     add_int out number;
+                     Buffer.add_substring out texts.(fi) ea (ez - ea);
+                     Buffer.add_char out '\n';
+                     incr lines_after
+                 | `Text (text, lines) ->
+                     (* The walk counted the push as one body line;
+                        the entry that replaces it is several, and
+                        the index's body and item counts have to
+                        describe the text the splitter will read. *)
+                     Buffer.add_string out text;
+                     nbody := !nbody + lines - 1;
+                     lines_after := !lines_after + lines);
                 run := b + 1
               in
               if has_rewrite.(id) then begin
@@ -5624,7 +5759,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   else begin
                     incr nbody;
                     if !sj < Array.length shadow
-                       && (let x, _, _, _, _, _ = shadow.(!sj) in x = b)
+                       && (let x, _, _ = shadow.(!sj) in x = b)
                     then begin
                       let r = shadow.(!sj) in
                       incr sj;
@@ -5706,7 +5841,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                     in
                     let bs =
                       if !sj < Array.length shadow then
-                        let x, _, _, _, _, _ = shadow.(!sj) in
+                        let x, _, _ = shadow.(!sj) in
                         x
                       else max_int
                     in

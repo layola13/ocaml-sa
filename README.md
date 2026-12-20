@@ -6,7 +6,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 定位和路线图见 docs/DESIGN.md，SA 语法笔记见 docs/SA-NOTES.md，
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
-当前版本 0.1.57（VERSION 文件为准）。已经能把 lion 的 ococ
+当前版本 0.1.58（VERSION 文件为准）。已经能把 lion 的 ococ
 （0.1.48 约 33 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；

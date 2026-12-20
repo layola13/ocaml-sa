@@ -3387,7 +3387,19 @@ L_ENTRY:
 @ocaml_fn_bytes_create__Ocaml_sa_runtime_1(v_clos_655: i64, v_args_656: i64, v_bounce_657: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_657+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_657+16576 as i64
     v_a0_658 = load v_args_656+0 as i64
     t2 = ashr v_a0_658, 1
@@ -3428,7 +3440,19 @@ L_ENTRY:
 @ocaml_fn_bytes_blit__Ocaml_sa_runtime_5(v_clos_674: i64, v_args_675: i64, v_bounce_676: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_676+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_k1 = 1
     v_a0_677 = load v_args_675+0 as i64
     store v_shadow+0, v_a0_677 as i64
@@ -3466,7 +3490,18 @@ L_ENTRY:
 @ocaml_fn_raw_write__Ocaml_sa_runtime_14(v_clos_722: i64, v_args_723: i64, v_bounce_724: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_724+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 8
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 1)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+L_SHADOW_DONE:
     v_a0_725 = load v_args_723+0 as i64
     v_a1_726 = load v_args_723+8 as i64
     store v_shadow+0, v_a1_726 as i64
@@ -3516,7 +3551,19 @@ L_EXNRET:
 @ocaml_fn_strerror__Ocaml_sa_runtime_41(v_clos_852: i64, v_args_853: i64, v_bounce_854: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_854+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_arg_855 = load v_args_853+0 as i64
     t1 = eq v_arg_855, 3
     br t1 -> L_POK_2, L_NEXT_1
@@ -3729,7 +3776,20 @@ L_NEXT_65:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_859+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_859+16576 as i64
     v_shadow_top = add v_shadow, 24
     v_k1 = 1
@@ -3795,7 +3855,21 @@ L_ENTRY:
 L_ENTRY:
     v_argbuf = stack_alloc 16
     v_shadow_st = load v_bounce_931+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 32
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 4)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_931+16576 as i64
     v_shadow_top = add v_shadow, 32
     v_k1 = 51
@@ -3869,7 +3943,18 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_952+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 8
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 1)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_952+16576 as i64
     v_shadow_top = add v_shadow, 8
     v_k1 = 1
@@ -3900,7 +3985,19 @@ L_EXNRET:
 @ocaml_fn_thr_mutex_release__Ocaml_sa_runtime_60(v_clos_955: i64, v_args_956: i64, v_bounce_957: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_957+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_957+16576 as i64
     v_k1 = -1
     v_k2 = 1
@@ -3963,7 +4060,20 @@ L_EXNRET:
 @ocaml_fn_thr_is_vanished__Ocaml_sa_runtime_74(v_clos_1055: i64, v_args_1056: i64, v_bounce_1057: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1057+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1057+16576 as i64
     v_k1 = 1
     v_k2 = 72057594037927943
@@ -3999,7 +4109,25 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 16
     v_shadow_st = load v_bounce_1197+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 64
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 8)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1197+16576 as i64
     v_shadow_top = add v_shadow, 64
     v_k1 = 1
@@ -4195,7 +4323,22 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 24
     v_shadow_st = load v_bounce_1212+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1212+16576 as i64
     v_shadow_top = add v_shadow, 40
     v_k1 = 1
@@ -4256,7 +4399,23 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 32
     v_shadow_st = load v_bounce_1232+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 48
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 6)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1232+16576 as i64
     v_shadow_top = add v_shadow, 48
     v_k1 = -7
@@ -4348,7 +4507,22 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_1243+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1243+16576 as i64
     v_shadow_top = add v_shadow, 40
     v_k1 = 1
@@ -4438,7 +4612,21 @@ L_EXNRET:
 @ocaml_fn_flush__Ocaml_sa_runtime_101(v_clos_1249: i64, v_args_1250: i64, v_bounce_1251: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1251+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 32
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 4)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1251+16576 as i64
     v_k1 = 72057594037927943
     v_with_chan_1252 = load v_clos_1249+24 as i64
@@ -4472,7 +4660,24 @@ L_EXNRET:
 @ocaml_fn_write_all__Ocaml_sa_runtime_102(v_clos_1255: i64, v_args_1256: i64, v_bounce_1257: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1257+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 56
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 7)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1257+16576 as i64
     v_k1 = 1
     v_k2 = 72057594037927943
@@ -4520,7 +4725,26 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 32
     v_shadow_st = load v_bounce_1267+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 72
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 9)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+    store v_shadow+64, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1267+16576 as i64
     v_shadow_top = add v_shadow, 72
     v_k1 = 1
@@ -4635,7 +4859,24 @@ L_EXNRET:
 @ocaml_fn_putblock__Ocaml_sa_runtime_104(v_clos_1278: i64, v_args_1279: i64, v_bounce_1280: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1280+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 56
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 7)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1280+16576 as i64
     v_k1 = 72057594037927943
     v_with_chan_1281 = load v_clos_1278+24 as i64
@@ -4679,7 +4920,25 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 32
     v_shadow_st = load v_bounce_1289+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 64
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 8)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1289+16576 as i64
     v_shadow_top = add v_shadow, 64
     v_k1 = 1
@@ -4817,7 +5076,22 @@ L_EXNRET:
 @ocaml_fn_output_char__Ocaml_sa_runtime_106(v_clos_1299: i64, v_args_1300: i64, v_bounce_1301: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1301+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1301+16576 as i64
     v_k1 = 72057594037927943
     v_with_chan_1302 = load v_clos_1299+24 as i64
@@ -4855,7 +5129,22 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_1315+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1315+16576 as i64
     v_shadow_top = add v_shadow, 40
     v_k1 = 1
@@ -4905,7 +5194,21 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 16
     v_shadow_st = load v_bounce_1663+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 32
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 4)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1663+16576 as i64
     v_shadow_top = add v_shadow, 32
     v_k1 = 1
@@ -4971,7 +5274,19 @@ L_EXNRET:
 @ocaml_fn_print_int__Ocaml_sa_runtime_158(v_clos_1687: i64, v_args_1688: i64, v_bounce_1689: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1689+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_output_string_1690 = load v_clos_1687+24 as i64
     store v_shadow+0, v_output_string_1690 as i64
     v_stdout_1691 = load v_clos_1687+32 as i64
@@ -4990,7 +5305,22 @@ L_ENTRY:
 L_ENTRY:
     v_argbuf = stack_alloc 16
     v_shadow_st = load v_bounce_1701+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1701+16576 as i64
     v_shadow_top = add v_shadow, 40
     v_k1 = 21
@@ -5059,7 +5389,18 @@ L_ENTRY:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_1879+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 8
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 1)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1879+16576 as i64
     v_shadow_top = add v_shadow, 8
     v_k1 = 1
@@ -5102,7 +5443,19 @@ L_ENTRY:
 @ocaml_fn_arr_make__Ocaml_sa_runtime_283(v_clos_2810: i64, v_args_2811: i64, v_bounce_2812: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_2812+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_2812+16576 as i64
     v_a0_2813 = load v_args_2811+0 as i64
     v_a1_2814 = load v_args_2811+8 as i64
@@ -5157,7 +5510,20 @@ L_ARRSTORE_3:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_3097+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3097+16576 as i64
     v_shadow_top = add v_shadow, 24
     v_k1 = 1
@@ -5267,7 +5633,24 @@ L_TELSE_2:
 L_ENTRY:
     v_argbuf = stack_alloc 40
     v_shadow_st = load v_bounce_3215+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 56
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 7)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3215+16576 as i64
     v_shadow_top = add v_shadow, 56
     v_k1 = 1
@@ -5425,7 +5808,25 @@ L_ENTRY:
 L_ENTRY:
     v_argbuf = stack_alloc 32
     v_shadow_st = load v_bounce_3231+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 64
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 8)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3231+16576 as i64
     v_shadow_top = add v_shadow, 64
     v_k1 = 1
@@ -5530,7 +5931,28 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 40
     v_shadow_st = load v_bounce_3243+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 88
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 11)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+    store v_shadow+64, 0 as i64
+    store v_shadow+72, 0 as i64
+    store v_shadow+80, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3243+16576 as i64
     v_shadow_top = add v_shadow, 88
     v_n_3244 = load v_clos_3241+24 as i64
@@ -5706,7 +6128,20 @@ L_ENTRY:
 @ocaml_fn_rev__Ocaml_sa_runtime_347(v_clos_3380: i64, v_args_3381: i64, v_bounce_3382: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_3382+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3382+16576 as i64
     v_k1 = 41
     v_k2 = 2107
@@ -5781,7 +6216,20 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_3390+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_3390+16576 as i64
     v_shadow_top = add v_shadow, 24
     v_k1 = 1
@@ -5915,7 +6363,19 @@ L_ARRSTORE_3:
 @ocaml_fn_create__Array_7(v_clos_86: i64, v_args_87: i64, v_bounce_88: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_88+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_88+16576 as i64
     v_a0_89 = load v_args_87+0 as i64
     v_a1_90 = load v_args_87+8 as i64
@@ -5947,7 +6407,23 @@ L_EXNRET:
 L_ENTRY:
     v_argbuf = stack_alloc 24
     v_shadow_st = load v_bounce_157+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 48
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 6)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_157+16576 as i64
     v_shadow_top = add v_shadow, 48
     v_k1 = 1
@@ -6065,7 +6541,21 @@ L_EXNRET:
 @ocaml_fn_sum__Prog_1(v_clos_8: i64, v_args_9: i64, v_bounce_10: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_10+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 32
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 4)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_10+16576 as i64
     v_k1 = 3
     v_a_12 = load v_args_9+0 as i64
@@ -6177,7 +6667,29 @@ L_ENTRY:
 @ocaml_init_Ocaml_sa_runtime_1(v_bounce_1: i64, v_carry_2: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 96
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 12)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+    store v_shadow+64, 0 as i64
+    store v_shadow+72, 0 as i64
+    store v_shadow+80, 0 as i64
+    store v_shadow+88, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1+16576 as i64
     v_k1 = 72057594037927943
     v_k3 = 216172782113783815
@@ -6454,7 +6966,28 @@ L_RET_48:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_8+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 88
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 11)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+    store v_shadow+64, 0 as i64
+    store v_shadow+72, 0 as i64
+    store v_shadow+80, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_8+16576 as i64
     v_shadow_top = add v_shadow, 88
     v_k1 = 72057594037927943
@@ -6702,7 +7235,27 @@ L_RET_39:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_81+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 80
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 10)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+    store v_shadow+40, 0 as i64
+    store v_shadow+48, 0 as i64
+    store v_shadow+56, 0 as i64
+    store v_shadow+64, 0 as i64
+    store v_shadow+72, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_81+16576 as i64
     v_shadow_top = add v_shadow, 80
     v_k1 = 72057594037927943
@@ -6971,7 +7524,20 @@ L_RET_41:
 @ocaml_init_Ocaml_sa_runtime_4(v_bounce_171: i64, v_carry_172: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_171+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_171+16576 as i64
     v_k1 = 288230376151711751
     v_k2 = 144115188075855879
@@ -7152,7 +7718,19 @@ L_RET_33:
 @ocaml_init_Ocaml_sa_runtime_5(v_bounce_255: i64, v_carry_256: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_255+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_255+16576 as i64
     v_k2 = 72057594037927943
     v_output_string_263 = load v_carry_256+40 as i64
@@ -7309,7 +7887,19 @@ L_RET_34:
 @ocaml_init_Ocaml_sa_runtime_6(v_bounce_343: i64, v_carry_344: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_343+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 16
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 2)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_343+16576 as i64
     v_k1 = 72057594037927943
     v_flush_all_346 = load v_carry_344+0 as i64
@@ -7454,7 +8044,7 @@ L_RET_62:
 L_ENTRY:
     v_argbuf = stack_alloc 8
     v_shadow_st = load v_bounce_433+16576 as i64
-    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 0)
+    v_shadow = load v_shadow_st+40 as i64
     v_gcstate = load v_bounce_433+16576 as i64
     v_shadow_top = add v_shadow, 0
     v_k1 = 1
@@ -7664,7 +8254,22 @@ L_RET_52:
 L_ENTRY:
     v_argbuf = stack_alloc 16
     v_shadow_st = load v_bounce_558+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 40
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 5)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+    store v_shadow+24, 0 as i64
+    store v_shadow+32, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_558+16576 as i64
     v_shadow_top = add v_shadow, 40
     v_k1 = 72057594037927943
@@ -7843,7 +8448,18 @@ L_RET_43:
 L_ENTRY:
     v_argbuf = stack_alloc 24
     v_shadow_st = load v_bounce_602+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 8
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 1)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_602+16576 as i64
     v_shadow_top = add v_shadow, 8
     v_k1 = 1
@@ -8250,7 +8866,20 @@ L_RET_10:
 @ocaml_init_Array_1(v_bounce_1: i64, v_carry_2: i64) -> i64:
 L_ENTRY:
     v_shadow_st = load v_bounce_1+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1+16576 as i64
     v_k2 = 144115188075855879
     v_k3 = 216172782113783815
@@ -8472,7 +9101,20 @@ L_RET_16:
 L_ENTRY:
     v_argbuf = stack_alloc 24
     v_shadow_st = load v_bounce_1+16576 as i64
+    v_shadow = load v_shadow_st+40 as i64
+    v_shadow_nt = add v_shadow, 24
+    v_shadow_end = load v_shadow_st+48 as i64
+    v_shadow_over = sgt v_shadow_nt, v_shadow_end
+    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK
+L_SHADOW_OVER:
     v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, 3)
+    jmp L_SHADOW_DONE
+L_SHADOW_OK:
+    store v_shadow_st+40, v_shadow_nt as i64
+    store v_shadow+0, 0 as i64
+    store v_shadow+8, 0 as i64
+    store v_shadow+16, 0 as i64
+L_SHADOW_DONE:
     v_gcstate = load v_bounce_1+16576 as i64
     v_shadow_top = add v_shadow, 24
     v_k1 = 1
