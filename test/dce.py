@@ -18,6 +18,7 @@ names the source chose, since generated function names carry the
 display name of the binding they came from.
 """
 import os
+import re
 import subprocess
 import sys
 
@@ -230,6 +231,72 @@ let () =
 }
 
 
+PUSH = re.compile(
+    r"^    v_shadow = call @ocaml_gc_shadow_push(?:_st\(v_shadow_st, |\()(\d+)\)$")
+MIRROR = re.compile(r"^    store v_shadow\+(\d+), ")
+TOP = re.compile(r"^    v_shadow_top = add v_shadow, (\d+)$")
+
+
+def check_shadow_frames(name, sa, fails):
+    """Every generated frame is exactly its surviving mirrors.
+
+    The generator sizes a frame for every register a function
+    touches; emission renumbers the slots the mirror analysis and
+    the worklist left behind, and a function with no mirror and no
+    shadow top pushes nothing at all. The invariant that makes the
+    renumbering checkable from the text: a pushed frame of n slots
+    has mirrors in exactly slots 0..n-1, its top (when it names
+    one) is 8n, and no mirror or top appears in a function that
+    did not push. A hole means the shrink missed a frame, a slot
+    past the end means it shrank one it should not have, and both
+    would otherwise wait for a collection at the wrong moment to
+    say anything."""
+    func, push, slots, top = None, None, set(), None
+    seen = [0, 0]
+
+    def flush():
+        if func is None:
+            return
+        if push is None:
+            if slots or top is not None:
+                fails.append(
+                    f"{name}: {func} mirrors or names a top without a frame")
+            return
+        seen[0] += 1
+        if slots != set(range(push)):
+            fails.append(
+                f"{name}: {func} pushes {push} slots for "
+                f"{len(slots)} mirrored {sorted(slots)[:8]}")
+        if top is not None and top != 8 * push:
+            fails.append(f"{name}: {func} top {top} for {push} slots")
+        if push == 0:
+            seen[1] += 1
+
+    for line in sa.splitlines():
+        if line.startswith("@") and "(" in line and line.endswith(":"):
+            flush()
+            func, push, slots, top = line[1:line.index("(")], None, set(), None
+            continue
+        m = PUSH.match(line)
+        if m:
+            if push is not None:
+                fails.append(f"{name}: {func} pushes twice")
+            push = int(m.group(1))
+            continue
+        m = MIRROR.match(line)
+        if m:
+            off = int(m.group(1))
+            if off % 8:
+                fails.append(f"{name}: {func} mirror at byte {off}")
+            slots.add(off // 8)
+            continue
+        m = TOP.match(line)
+        if m:
+            top = int(m.group(1))
+    flush()
+    return seen
+
+
 def run(cmd, timeout=180):
     return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
@@ -263,6 +330,9 @@ def main():
         for needle in present:
             if needle not in sa:
                 fails.append(f"{name}: {needle!r} missing from the .sa")
+        frames, _zero = check_shadow_frames(name, sa, fails)
+        if frames == 0:
+            fails.append(f"{name}: no shadow frames to check")
     # The guard, exercised directly: a runtime helper that reaches
     # into the global area must turn slot elimination off loudly,
     # not quietly delete slots it might read. Splice one into a real

@@ -82,9 +82,14 @@
  * call, so a value that dies before the next call, on every path
  * including the back edges, was never in danger. That analysis
  * lives beside the classifier, with the call-argument and
- * argument-buffer cases it has to respect. Frame sizes are not
- * renumbered. A smaller frame is a separate, riskier change, and
- * the lines are the problem here.
+ * argument-buffer cases it has to respect. Emission then shrinks
+ * each frame to the mirrors that actually survived: the frame was
+ * sized for every register the function touched before this pass
+ * ran, and on ococ 0.1.42 only 556,522 of its 875,821 slots still
+ * had a mirror, while 2,927 functions had none and still paid a
+ * push call and a memset at every entry. The shrink is described
+ * where it happens, including why the kept digest needs a version
+ * bump rather than a record of every rewritten line.
  *
  * Scale, because the target is millions of lines. The analysis is a
  * worklist over monotone facts, not rounds to a fixpoint: each
@@ -268,6 +273,13 @@ let int_of_digits s =
    actually paid for, which is the difference between a cache that
    works and one that only looks like it does. *)
 let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
+
+(* Shadow frames shrink to their surviving mirrors at emission,
+   below. OCAML_SA_NO_SHADOW_SHRINK=1 keeps the frame the generator
+   sized, which is how the two sides of the measurement ran out of
+   one binary; the kept digest carries the switch, because the two
+   settings emit different text from the same span and bitmap. *)
+let shadow_shrink = Sys.getenv_opt "OCAML_SA_NO_SHADOW_SHRINK" = None
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -4725,13 +4737,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     init_calls;
   dce_mark "init-removal";
   (* Printing preserves the original order and the original lines.
-     The pass deletes; it does not renumber slots, shadow frames,
-     registers or consts, because every renumbering is a chance to
-     introduce the bug this pass exists to not have, and the backend
-     does not care that the numbers have holes in them. Contiguous
-     kept lines copy straight out of the fragment text in one piece;
-     a line carrying a symbolic slot, and the one rewrite an emptied
-     init chunk leaves behind, are the only lines printed alone. *)
+     The pass deletes, and it renumbers exactly one thing: a shadow
+     frame's slots, for the reasons and under the checks
+     [shadow_rewrites] carries below. Global slots, registers and
+     consts keep their numbers, because every other renumbering is
+     a chance to introduce the bug this pass exists to not have,
+     and the backend does not care that those numbers have holes in
+     them. Contiguous kept lines copy straight out of the fragment
+     text in one piece; a line carrying a symbolic slot, a shrunk
+     frame's moved lines, and the one rewrite an emptied init chunk
+     leaves behind are the only lines printed alone. *)
   let total_text =
     Array.fold_left (fun a t -> a + String.length t) 0 texts
   in
@@ -4776,6 +4791,232 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
         add_int b (String.length s);
         Buffer.add_char b ':';
         Buffer.add_string b s
+  in
+
+  (* Shadow frames, shrunk to the mirrors that survived.
+
+     The generator sizes a frame for every register a function
+     touches, because it writes the prologue before anyone knows
+     which values a collection can catch. This pass is the one
+     place that knows: the mirror analysis in the classifier and
+     the worklist between them decide exactly which mirror lines
+     stay, and on ococ 0.1.42 that left 556,522 distinct slots
+     inside 875,821 pushed ones, with 2,927 functions keeping no
+     mirror at all. A frame that wide is not just memset bytes.
+     The push is a call at every entry, the collector walks the
+     whole shadow stack word by word at every pause, and the hot
+     functions are the wide ones -- Tui_util.decode pushed 46
+     slots to use 9, is_control pushed 20 to use none, Char.code
+     pushed one slot to return its argument. Truncating to the
+     largest surviving slot was priced first and is not worth
+     doing alone: the holes are spread through the frame, so the
+     tail is only about 6% of the slots against compaction's 36%.
+
+     Compaction is a renumbering, and the comment above this emit
+     says the pass does not renumber, so the licence has to be
+     exact. [v_shadow] is a reserved name in generated code: the
+     generator writes it in the prologue (the state load, the push,
+     and the end of the frame named as [v_shadow_top]) and in
+     mirror stores, and nowhere else -- a direct call restores
+     [v_shadow_top], never the frame itself, and hand-written
+     runtime functions are not classified and never reach here.
+     This function still checks every shape it touches rather than
+     trusting that: the push must be one of the two spellings the
+     printers write, with an integer size, the top must be exactly
+     that size in bytes, and every surviving mirror must store a
+     whole slot inside the frame. Anything else keeps its frame
+     whole. A function left with no mirror and no top loses the
+     push and its state load outright, which is safe for the same
+     reason a leaf never had one: the trampoline restores the top
+     around an indirect call, a direct callee's caller is the one
+     that names a top, and this function names none. A function
+     with a top but no mirror pushes zero slots instead, so the
+     top it restores after a direct call is still the address the
+     push answered with.
+
+     Identity needs no record of the rewritten lines. The shrink
+     is a function of the original span and the kept bitmap alone
+     -- slot lines never carry a symbolic slot, and a rewritten
+     init call is not a mirror -- so the digest that already pins
+     those two pins the shrunk text as well, once its version says
+     which emission it describes. Spelling 450,000 moved mirrors
+     into the extras would have paid a second time for a fact the
+     bitmap already holds.
+
+     The answer is the rewrites in line order: the body line,
+     whether its references still count, and the pieces its
+     replacement prints from, with a negative number deleting
+     the line. A deleted push must not name
+     ocaml_gc_shadow_push_st in the index, or the splitter would
+     declare a call the chunk does not make; a resized push calls
+     exactly what it called before. The pre-scan reads the kept
+     and class bytes for every body line and touches the text only
+     for mirrors and the prologue window, because emission had
+     stopped examining ordinary lines on purpose and this change
+     should give back as little of that as it can. *)
+  let shadow_rewrites fi it g =
+    if not shadow_shrink then [||]
+    else
+      match g.g_cls with
+      | None -> [||]
+      | Some c ->
+          let text = texts.(fi) and p = parsed.(fi) in
+          let n = Bytes.length g.g_kept in
+          let span_starts a b pat =
+            let m = String.length pat in
+            b - a >= m
+            && (let rec go k =
+                  k = m || (text.[a + k] = pat.[k] && go (k + 1))
+                in
+                go 0)
+          in
+          let digits a b =
+            (* An integer at [a], and where it ends; [(-1, a)] when
+               there is not one. *)
+            let rec go i v =
+              if i < b && text.[i] >= '0' && text.[i] <= '9' then
+                go (i + 1) ((v * 10) + Char.code text.[i] - 48)
+              else (v, i)
+            in
+            if a < b && text.[a] >= '0' && text.[a] <= '9' then go a 0
+            else (-1, a)
+          in
+          let push = ref None and state_load = ref (-1) in
+          let top = ref None in
+          (* The prologue sits at the head of the body in every
+             printer: entry label, argument buffer, state load,
+             push, then the invariants, whose shadow top comes
+             before any constant. Main puts the bootstrap and the
+             bounce buffer first and still lands inside this
+             window. A push past it is a shape this pass has not
+             audited, and the frame stays whole. *)
+          for b = 0 to min n 16 - 1 do
+            if Bytes.unsafe_get g.g_kept b <> '\x00' then begin
+              let a, z = line_range text p (it.i_head + 1 + b) in
+              if span_starts a z "    v_shadow" then begin
+                let st_pat =
+                  "    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, "
+                in
+                let plain_pat = "    v_shadow = call @ocaml_gc_shadow_push(" in
+                if span_starts a z st_pat then begin
+                  let v, e = digits (a + String.length st_pat) z in
+                  if v >= 0 && e + 1 = z && text.[e] = ')' then
+                    push := Some (b, v, st_pat, e, z)
+                end
+                else if span_starts a z plain_pat then begin
+                  let v, e = digits (a + String.length plain_pat) z in
+                  if v >= 0 && e + 1 = z && text.[e] = ')' then
+                    push := Some (b, v, plain_pat, e, z)
+                end
+                else if span_starts a z "    v_shadow_st = load " then
+                  state_load := b
+                else if
+                  span_starts a z "    v_shadow_top = add v_shadow, "
+                then begin
+                  let pat = "    v_shadow_top = add v_shadow, " in
+                  let v, e = digits (a + String.length pat) z in
+                  if v >= 0 && e = z then top := Some (b, v, z)
+                end
+              end
+            end
+          done;
+          match !push with
+          | None -> [||]
+          | Some (push_b, size, push_pat, push_e, push_z) ->
+              if
+                (match !top with
+                 | Some (_, bytes, _) -> bytes <> 8 * size
+                 | None -> false)
+                || size = 0
+              then [||]
+              else begin
+                let present = Bytes.make size '\x00' in
+                let ok = ref true in
+                (* Two scans of the kept and class bytes rather than
+                   a list of every mirror: ococ has 576,691 of them,
+                   and holding a tuple and a finished replacement
+                   string for each one that moves was most of what
+                   the shrink added to emission's allocation. A
+                   rewrite now carries only what printing it needs
+                   -- the line, whether its references count, the
+                   prefix up to the number, the number, and where
+                   the rest of the original line sits -- and the
+                   second scan builds rewrites for moved mirrors
+                   alone. *)
+                let scan_mirrors f =
+                  for b = 0 to n - 1 do
+                    if
+                      Bytes.unsafe_get g.g_kept b <> '\x00'
+                      && Char.code (Bytes.unsafe_get c.c_blob b)
+                         = cls_shadow
+                    then begin
+                      let a, z = line_range text p (it.i_head + 1 + b) in
+                      let pat = "    store v_shadow+" in
+                      if not (span_starts a z pat) then ok := false
+                      else begin
+                        let off, e = digits (a + String.length pat) z in
+                        if
+                          off < 0 || off mod 8 <> 0 || off / 8 >= size
+                          || e >= z || text.[e] <> ','
+                        then ok := false
+                        else f b (off / 8) e z
+                      end
+                    end
+                  done
+                in
+                scan_mirrors (fun _ slot _ _ ->
+                    Bytes.unsafe_set present slot '\x01');
+                if not !ok then [||]
+                else begin
+                  let mapping = Array.make size (-1) in
+                  let next = ref 0 in
+                  for slot = 0 to size - 1 do
+                    if Bytes.unsafe_get present slot <> '\x00' then begin
+                      mapping.(slot) <- !next;
+                      incr next
+                    end
+                  done;
+                  if !next = size then [||]
+                  else if !next = 0 && !top = None then begin
+                    (* A negative number is the deletion: no prefix
+                       is printed and no suffix is read. *)
+                    let rs = ref [ (push_b, false, "", -1, 0, 0) ] in
+                    if !state_load >= 0 then
+                      rs := (!state_load, false, "", -1, 0, 0) :: !rs;
+                    let a = Array.of_list !rs in
+                    Array.sort
+                      (fun (x, _, _, _, _, _) (y, _, _, _, _, _) ->
+                        compare x y)
+                      a;
+                    a
+                  end
+                  else begin
+                    let rs =
+                      ref [ (push_b, true, push_pat, !next, push_e, push_z) ]
+                    in
+                    (match !top with
+                     | Some (top_b, _, z) ->
+                         rs :=
+                           ( top_b, false,
+                             "    v_shadow_top = add v_shadow, ",
+                             8 * !next, z, z )
+                           :: !rs
+                     | None -> ());
+                    scan_mirrors (fun b slot e z ->
+                        if mapping.(slot) <> slot then
+                          rs :=
+                            ( b, false, "    store v_shadow+",
+                              8 * mapping.(slot), e, z )
+                            :: !rs);
+                    let a = Array.of_list !rs in
+                    Array.sort
+                      (fun (x, _, _, _, _, _) (y, _, _, _, _, _) ->
+                        compare x y)
+                      a;
+                    a
+                  end
+                end
+              end
   in
   let emit_line fi i =
     let p = parsed.(fi) in
@@ -4876,7 +5117,13 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        unambiguous. *)
     let b = digest_scratch in
     Buffer.clear b;
-    Buffer.add_string b "ocaml-sa-kept-1\n";
+    (* Version 2 is the shadow shrink: the same span and bitmap
+       emit a smaller frame now, and the switch that keeps the old
+       frame has to say so here or the two settings would share
+       chunk stamps. *)
+    Buffer.add_string b
+      (if shadow_shrink then "ocaml-sa-kept-2\n"
+       else "ocaml-sa-kept-2-noshadow\n");
     Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
     List.iter
@@ -5109,36 +5356,73 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   end
                 done
               in
+              let shadow = shadow_rewrites fi it g in
+              let sj = ref 0 in
+              (* One shrunk line, wherever the walk meets it: the run
+                 ends before it, a replacement prints alone, a
+                 deletion prints nothing and the body is a line
+                 shorter. References follow the rewrite's own flag,
+                 so a deleted push names no call and a resized one
+                 keeps the call it always made. *)
+              let emit_shadow (b, refs, prefix, number, ea, ez) =
+                if refs then collect b;
+                flush b;
+                if number < 0 then decr nbody
+                else begin
+                  Buffer.add_string out prefix;
+                  add_int out number;
+                  Buffer.add_substring out texts.(fi) ea (ez - ea);
+                  Buffer.add_char out '\n';
+                  incr lines_after
+                end;
+                run := b + 1
+              in
               if has_rewrite.(id) then begin
                 (* A handful of functions carry a rewritten init
                    call; they keep the line-at-a-time walk, where
                    the rewrite sits in line order with everything
-                   else. *)
+                   else. Main is one of them and its frame shrinks
+                   like any other, so the shadow rewrites ride the
+                   same walk by pointer. The two never name the
+                   same line: an init call is neither a prologue
+                   line nor a mirror. *)
                 for b = 0 to Bytes.length g.g_kept - 1 do
                   if Bytes.unsafe_get g.g_kept b = '\x00' then flush b
                   else begin
                     incr nbody;
-                    match Hashtbl.find_opt rewrites (id, b) with
-                    | Some res ->
-                        (* A rewritten line calls nothing any more:
-                           the chunk it named is gone, and an index
-                           that still named it would send the
-                           splitter looking for a function the
-                           program does not define. So no references
-                           are collected. *)
-                        flush b;
-                        note_extra 'R' (string_of_int b ^ ":" ^ res);
-                        Printf.bprintf out "    %s = 1\n" res;
-                        incr lines_after
-                    | None ->
-                        collect b;
-                        if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
-                           <> '\x00'
-                        then begin
+                    if !sj < Array.length shadow
+                       && (let x, _, _, _, _, _ = shadow.(!sj) in x = b)
+                    then begin
+                      let r = shadow.(!sj) in
+                      incr sj;
+                      emit_shadow r;
+                      (* [emit_shadow] left the run open past this
+                         line; the line-at-a-time walk opens runs
+                         itself, so close it again. *)
+                      run := -1
+                    end
+                    else
+                      match Hashtbl.find_opt rewrites (id, b) with
+                      | Some res ->
+                          (* A rewritten line calls nothing any more:
+                             the chunk it named is gone, and an index
+                             that still named it would send the
+                             splitter looking for a function the
+                             program does not define. So no references
+                             are collected. *)
                           flush b;
-                          emit_line fi (it.i_head + 1 + b)
-                        end
-                        else if !run < 0 then run := b
+                          note_extra 'R' (string_of_int b ^ ":" ^ res);
+                          Printf.bprintf out "    %s = 1\n" res;
+                          incr lines_after
+                      | None ->
+                          collect b;
+                          if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
+                             <> '\x00'
+                          then begin
+                            flush b;
+                            emit_line fi (it.i_head + 1 + b)
+                          end
+                          else if !run < 0 then run := b
                   end
                 done;
                 flush (Bytes.length g.g_kept)
@@ -5165,25 +5449,55 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   nbody := !nbody + (e - s);
                   if !run >= 0 && s > !prev_end then flush !prev_end;
                   if !run < 0 then run := s;
+                  (* Two sorted streams of lines that cannot just be
+                     copied: the summary's emit lines and this
+                     frame's shrunk lines. Merging them keeps
+                     references in line order, and a line in both --
+                     the push, which calls the runtime -- is handled
+                     once, by the rewrite. Everything between events
+                     still copies as one run, which is the property
+                     that made emission cheap in the first place; a
+                     moved mirror breaks a run, it does not turn the
+                     function line-at-a-time. *)
                   while
                     !ej < nemit
-                    && packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej < e
+                    && packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej < s
                   do
-                    let b =
-                      packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej
+                    incr ej
+                  done;
+                  let rec events () =
+                    let be =
+                      if !ej < nemit then
+                        packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej
+                      else max_int
                     in
-                    incr ej;
-                      if b >= s then begin
-                      collect b;
-                      if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
+                    let bs =
+                      if !sj < Array.length shadow then
+                        let x, _, _, _, _, _ = shadow.(!sj) in
+                        x
+                      else max_int
+                    in
+                    if bs < e && bs <= be then begin
+                      if bs = be then incr ej;
+                      let r = shadow.(!sj) in
+                      incr sj;
+                      emit_shadow r;
+                      events ()
+                    end
+                    else if be < e then begin
+                      incr ej;
+                      collect be;
+                      if Bytes.get p.p_slot_ref (it.i_head + 1 + be)
                          <> '\x00'
                       then begin
-                        flush b;
-                        emit_line fi (it.i_head + 1 + b);
-                        run := b + 1
-                      end
+                        flush be;
+                        emit_line fi (it.i_head + 1 + be);
+                        run := be + 1
+                      end;
+                      events ()
                     end
-                  done;
+                  in
+                  events ();
                   prev_end := e
                 in
                 let byte_scan lo hi =
