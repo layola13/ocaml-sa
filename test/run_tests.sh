@@ -410,6 +410,17 @@ else
   echo "FAIL spawn-disabled"; sed 's/^/  /' "$WORK/spawn_disabled.log"
   fail=$((fail+1)); failed="$failed spawn-disabled"
 fi
+# The .cmi scope: one build, one directory the parent creates before
+# anything forks and removes on the way out, instead of the shared
+# /tmp/ocaml_sa_<unit> names concurrent builds truncated for each
+# other. Poison at the old names goes unread and untouched, and a
+# kept scope's bytes do not depend on where it sits.
+if python3 "$HERE/test/prefix_scope.py" > "$WORK/prefix_scope.log" 2>&1; then
+  echo "ok   prefix-scope: $(tail -n 1 "$WORK/prefix_scope.log")"; pass=$((pass+1))
+else
+  echo "FAIL prefix-scope"; sed 's/^/  /' "$WORK/prefix_scope.log"
+  fail=$((fail+1)); failed="$failed prefix-scope"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

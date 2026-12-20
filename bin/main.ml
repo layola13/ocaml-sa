@@ -22588,6 +22588,86 @@ let preload_project ~includes names =
   end;
   List.length missing
 
+(* Where a type-check whose .cmi nobody downstream reads puts the
+   file Typemod insists on writing. The old answer was
+   /tmp/ocaml_sa_<unit>, a name every build on the machine shared:
+   inside one build nothing collided, because the shadowed set keeps
+   a project's own units out of the vendored bundle, but two builds
+   running at once wrote each other's vendored .cmi files, and the
+   bundle overlap section would have made that the normal case
+   rather than an accident of scheduling. Probing stock 4.14.1
+   first: Typemod reads the prefix's .cmi back as an interface only
+   when a sibling .mli exists, and the vendored standard library
+   ships .ml alone, so the stale files in /tmp were never inputs --
+   the hazard was one build truncating a file another had just
+   written, plus a lone file with a sibling .mli, whose diagnostic
+   quietly depended on whether some earlier build had left a .cmi
+   at the shared path. A fresh empty scope makes that case fail the
+   same way on every machine.
+
+   One directory per build, created by the parent before anything
+   forks, so the bundle child, the forkservers and every worker
+   inherit the same scope through the fork rather than minting
+   their own. The name carries the parent's pid, which no other
+   live build can hold, and a counter walks past a stale directory
+   a dead build with a recycled pid left behind; mkdir itself is
+   the test, so there is no check-then-create window. The parent
+   removes the scope on the way out, guarded by pid because
+   at_exit handlers are inherited and a worker's exit must not
+   pull the directory from under its siblings. Nothing about the
+   path reaches the bytes: a .cmi records its unit's name, not its
+   filename, and the acceptance run for this section compared all
+   271 project .cmi files, the vendored scope and the final binary
+   of a cold ococ build against the same tree before the change.
+   OCAML_SA_CMI_SCOPE names the directory explicitly and keeps it,
+   which is how that comparison got its files; two builds pointed
+   at one directory by hand get the old sharing back, knowingly. *)
+let build_pid = Unix.getpid ()
+let cmi_scope = ref None
+let cmi_scope_dir () =
+  match !cmi_scope with
+  | Some d -> d
+  | None ->
+      let d, owned =
+        match Sys.getenv_opt "OCAML_SA_CMI_SCOPE" with
+        | Some d when d <> "" ->
+            (try Unix.mkdir d 0o755
+             with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+            (d, false)
+        | _ ->
+            let base = Filename.get_temp_dir_name () in
+            let rec attempt n =
+              if n > 999 then begin
+                Printf.eprintf
+                  "ocaml-sa: cannot create a .cmi scope under %s \
+                   for pid %d; a thousand stale directories hold \
+                   the names\n"
+                  base build_pid;
+                exit 1
+              end;
+              let d =
+                Filename.concat base
+                  (Printf.sprintf "ocaml_sa_%d_%d" build_pid n)
+              in
+              try Unix.mkdir d 0o700; d
+              with Unix.Unix_error (Unix.EEXIST, _, _) -> attempt (n + 1)
+            in
+            (attempt 0, true)
+      in
+      cmi_scope := Some d;
+      if owned then
+        at_exit (fun () ->
+            if Unix.getpid () = build_pid then begin
+              (try
+                 Array.iter
+                   (fun f ->
+                     try Sys.remove (Filename.concat d f) with _ -> ())
+                   (Sys.readdir d)
+               with _ -> ());
+              try Unix.rmdir d with _ -> ()
+            end);
+      d
+
 let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
     ~includes ~unit input =
   time_it (phase ^ ":setup") (fun () ->
@@ -22637,7 +22717,9 @@ let typecheck ?source ?(libraries = true) ?(phase = "typecheck") ?cmi_prefix
         | d :: _
           when Sys.file_exists (Filename.remove_extension input ^ ".mli") ->
             Filename.concat d (String.uncapitalize_ascii unit)
-        | _ -> "/tmp/ocaml_sa_" ^ String.uncapitalize_ascii unit)
+        | _ ->
+            Filename.concat (cmi_scope_dir ())
+              (String.uncapitalize_ascii unit))
   in
   (* Type-segment internal accounting, timing runs only: what the
      checker allocated and collected while it ran, and how many
@@ -23023,7 +23105,7 @@ let () =
         (* Keep in step with VERSION at the repository root: 0.1.0 was
            the GC baseline, and each feature or improvement since
            bumps the last digit. *)
-        print_endline "ocaml-sa 0.1.49 (OCaml 4.14.1 to SA)";
+        print_endline "ocaml-sa 0.1.50 (OCaml 4.14.1 to SA)";
         exit 0
     | a :: rest when String.length a > 0 && a.[0] <> '-' ->
         inputs := !inputs @ [ a ]; parse rest
@@ -23059,6 +23141,13 @@ let () =
       close_out oc;
       exit 0
     end;
+    (* The build's .cmi scope, created here in the parent so every
+       process this build forks inherits it. Creating it lazily in
+       whichever worker type-checked first would give the bundle
+       child and the user workers scopes of their own, and the
+       cleanup would belong to a process that exits long before
+       the build does. *)
+    ignore (cmi_scope_dir ());
     let project = List.length inputs > 1 || !includes <> [] in
     (* The library .cmi directory joins the load path after the
        project's own directories, and it does not make a lone file
