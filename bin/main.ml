@@ -17253,6 +17253,27 @@ L_OVER:
     off = mul want, 8
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
+    // The first part goes back through the bounce area with its
+    // count set, and this frame shrinks to the fixed words, for
+    // the same reason the exact call stages there: the recursive
+    // apply consumes the count before the callee runs, so a weak
+    // key among the first arguments can die inside the function
+    // that dropped it. Keeping the row in this frame instead
+    // measured exactly that failure against native stock, while
+    // the leftovers -- the part that has to survive -- are already
+    // a heap block rooted at fr+8. A want past the bounce area's
+    // 1024 words keeps the frame row and accepts the retention,
+    // as the exact path does.
+    ofits = sle want, 1024
+    br ofits -> L_OSTAGE, L_OCALL
+L_OSTAGE:
+    odst = add bounce, 8376
+    call @ocaml_copy_words(odst, args, want)
+    args = add odst, 0
+    store bounce+16, want as i64
+    fnt = add fr, 32
+    store st+40, fnt as i64
+L_OCALL:
     res = call @ocaml_apply(clos, args, want, bounce)
     store fr+24, res as i64
     pend = load bounce+24 as i64
