@@ -10574,6 +10574,8 @@ let runtime = {|
 @const OCAML_GC_NORET = utf8:"OCAML_SA_GC_NO_RETURN"
 @const OCAML_GC_OLDGROW = utf8:"OCAML_SA_GC_OLD_GROW"
 @const OCAML_GC_RETKB = utf8:"OCAML_SA_GC_RETURN_KB"
+@const OCAML_GC_MINEVERY = utf8:"OCAML_SA_GC_MINOR_EVERY"
+@const OCAML_GC_NURKB = utf8:"OCAML_SA_GC_NURSERY_KB"
 @const OCAML_GC_RETMAP = utf8:"mmap failed while returning free heap pages, errno "
 @const OCAML_GC_BADENV = utf8:"bad GC environment value (want a plain non-negative decimal): "
 @const OCAML_GC_MMAP = utf8:"mmap failed during GC setup, errno "
@@ -10783,6 +10785,37 @@ L_7c:
 L_OLDG:
     flags = or flags, 32
 L_7d:
+    // The pressure knobs test/gc_pressure.py drives, parsed here so
+    // the names and meanings are fixed before the generational
+    // collector exists. OCAML_SA_GC_MINOR_EVERY=n collects before
+    // every n-th allocation; OCAML_SA_GC_NURSERY_KB=n collects
+    // whenever n KiB have been allocated since the last collection,
+    // which is the trigger a nursery that size would produce. Today
+    // "collects" means the one full collection this heap has, and
+    // the harness says so in its readings; the minor collector keeps
+    // the same variables and makes the first fire a minor and the
+    // second size (and cap) the real nursery, so the harness does
+    // not change when the collector does. State: +1232 the every
+    // count, +1240 its countdown, +1248 the nursery words, flag 64
+    // saying either is on, because the allocation fast path already
+    // loads the flags and should not load anything else for a test
+    // knob. +1224 stays free for forced_major_collections.
+    mev = call @ocaml_gc_env(&OCAML_GC_MINEVERY, 23)
+    o7 = sgt mev, 0
+    br o7 -> L_MEV, L_7e
+L_MEV:
+    store st+1232, mev as i64
+    store st+1240, mev as i64
+    flags = or flags, 64
+L_7e:
+    nkb = call @ocaml_gc_env(&OCAML_GC_NURKB, 22)
+    o8 = sgt nkb, 0
+    br o8 -> L_NUR, L_7f
+L_NUR:
+    nw = mul nkb, 128
+    store st+1248, nw as i64
+    flags = or flags, 64
+L_7f:
     store st+128, flags as i64
     // The smallest whole-page span the sweep hands back, in KiB,
     // at state+832. 64 KiB keeps the mmap calls to a few hundred
@@ -12019,7 +12052,9 @@ L_DONE:
 // shadow stack base/top/end at +24/+32/+40, the startup thunk at
 // +48 (a root until the thread finishes, since collections may
 // run many times before the thread does), the lock queue link at
-// +56, the all-threads link at +64, and from +1024 a copy of the
+// +56, the all-threads link at +64, the blocking-IO bounce scratch
+// and its capacity at +72/+80 (lazily mmapped, see
+// ocaml_io_scratch), and from +1024 a copy of the
 // shared buffer's transient area at the buffer's own offsets.
 //
 // That transient copy is the whole switching trick. The buffer
@@ -12304,6 +12339,149 @@ L_GO:
     call @ocaml_thr_os_unlock(st)
     call @ocaml_thr_wait_gil(token)
 L_NO:
+    return
+
+// ---------- blocking IO never shows the kernel a heap address ----------
+//
+// A thread inside a blocking call has dropped the runtime lock, so
+// another thread may collect while the kernel is still writing --
+// and a moving collector (the generational design this is groundwork
+// for) would leave the kernel writing into from-space, or reading a
+// path another object has already overwritten. The rule here is
+// therefore absolute and does not ask which collector is running:
+// between ocaml_thr_release and ocaml_thr_acquire, the only
+// addresses an external call may see are machine-stack slots and
+// this per-thread scratch, both off the heap. Reads let the kernel
+// fill the scratch and copy in afterwards, from a buffer address
+// re-read out of the caller's own shadow frame, because the register
+// it arrived in may be stale by then. Writes and paths snapshot into
+// the scratch before the lock drops. (A concurrent mutation of the
+// same bytes from another thread was a data race before and stays
+// one; the snapshot just picks the moment honestly.)
+//
+// The scratch is not chunked at some fixed size, and that is a
+// semantic decision, not laziness: one Unix.read is one syscall, and
+// splitting a large pipe or socket read into 64 KiB pieces would
+// wait for data the caller never asked to wait for, merge short reads
+// stock reports separately, and move where EINTR and EAGAIN surface.
+// Instead the scratch grows to the request -- 64 KiB at first, which
+// covers every channel buffer, doubling from there -- and a scratch
+// past 1 MiB hands its pages back after each use by the same
+// MAP_FIXED remap the sweep uses, so one huge read does not pin its
+// size in RSS for the thread's life. External calls that keep the
+// runtime lock (spawn, execve, stat, the rest of the fs family) need
+// none of this: no collection can run without the lock, and the call
+// itself allocates no OCaml block, so a heap address stays true for
+// exactly as long as they hold it.
+//
+// One window rule keeps the scratch honest: between a bounce and the
+// copy that finishes it, nothing may allocate. An allocation can run
+// a finaliser or a signal handler, that user code can do its own IO
+// on this same thread, and the scratch would come back holding
+// somebody else's bytes. Every site below therefore bounces, calls,
+// and copies home with only stack slots and syscalls in between; the
+// uname read, which wants to scan before it knows what to allocate,
+// uses a stack buffer instead for exactly this reason.
+@ocaml_io_scratch(n: i64) -> i64:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    cap = load me+80 as i64
+    need = add n, 0
+    tiny = slt need, 1
+    br tiny -> L_ONE, L_CHK
+L_ONE:
+    need = 1
+L_CHK:
+    fits = sge cap, need
+    br fits -> L_OK, L_GROW
+L_OK:
+    p = load me+72 as i64
+    return p
+L_GROW:
+    newcap = mul cap, 2
+    small = slt newcap, 65536
+    br small -> L_MIN, L_N1
+L_MIN:
+    newcap = 65536
+L_N1:
+    short = slt newcap, need
+    br short -> L_NEED, L_N2
+L_NEED:
+    newcap = add need, 0
+L_N2:
+    newcap = add newcap, 4095
+    newcap = and newcap, -4096
+    p = call @ocaml_gc_mmap(newcap, 3)
+    old = load me+72 as i64
+    store me+72, p as i64
+    store me+80, newcap as i64
+    z = eq old, 0
+    br z -> L_DONE, L_DROP
+L_DROP:
+    // No munmap exit exists; a PROT_NONE MAP_FIXED remap returns the
+    // old pages and leaves only the reservation behind, which the
+    // doubling above keeps smaller than the scratch that replaced it.
+    r = call @mmap(old, cap, 0, 16434, -1, 0)
+    bad = ne r, old
+    br bad -> L_BAD, L_DONE
+L_BAD:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_RETMAP, 51, e)
+L_DONE:
+    return p
+
+// After a blocking call: a scratch that grew past 1 MiB for one large
+// buffer returns its pages now, keeping the reservation for the next
+// large request. Ordinary sizes stay resident, because remapping on
+// every channel refill would cost more than the copy does.
+@ocaml_io_scratch_done() -> void:
+L_ENTRY:
+    me = call @ocaml_thr_current()
+    cap = load me+80 as i64
+    big = sgt cap, 1048576
+    br big -> L_GO, L_NO
+L_GO:
+    p = load me+72 as i64
+    r = call @mmap(p, cap, 3, 16434, -1, 0)
+    bad = ne r, p
+    br bad -> L_BAD, L_NO
+L_BAD:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_RETMAP, 51, e)
+L_NO:
+    return
+
+// Snapshot n heap bytes into the scratch, before the lock drops.
+// Answers the scratch, the only address the external call may see.
+@ocaml_io_bounce_out(src: i64, n: i64) -> i64:
+L_ENTRY:
+    p = call @ocaml_io_scratch(n)
+    z = sle n, 0
+    br z -> L_E, L_CP
+L_CP:
+    r = call @memmove(&p, &src, n)
+L_E:
+    return p
+
+// Copy a finished read home. got is the kernel's own count, clamped
+// to what was asked for so a backend that ever over-reports cannot
+// turn into a heap overwrite here; an error or an empty read copies
+// nothing, which keeps the untouched part of the buffer exactly as
+// the caller left it, the way a direct read would have.
+@ocaml_io_bounce_in(dst: i64, p: i64, got: i64, n: i64) -> void:
+L_ENTRY:
+    c = add got, 0
+    over = sgt c, n
+    br over -> L_CLAMP, L_CHK
+L_CLAMP:
+    c = add n, 0
+L_CHK:
+    z = sle c, 0
+    br z -> L_E, L_CP
+L_CP:
+    r = call @memmove(&dst, &p, c)
+L_E:
+    call @ocaml_io_scratch_done()
     return
 
 // Preemption. Loop back edges, self tail calls and the trampoline
@@ -12847,11 +13025,11 @@ L_OUT:
 // copies are the buffer and the shadow stack the collector already
 // scanned, so its descriptor holds only last switch's old account
 // and gets skipped. A thread blocked in a read has the kernel
-// writing into its bytes while this runs, and that is safe for one
-// plain reason: bytes are leaves, the marker never reads them, and
-// the block is rooted by that thread's shadow stack so poison
-// never touches it either. Non-moving is what makes the address
-// the kernel holds stay true.
+// writing into its off-heap scratch while this runs (see
+// ocaml_io_scratch), and its bytes block sits rooted in its own
+// shadow frame, so the collector may mark it -- or one day move it
+// -- without the kernel ever holding an address that stopped being
+// true. That separation is the whole point of the bounce.
 @ocaml_thr_mark(st: i64) -> void:
 L_ENTRY:
     owner = load st+1024 as i64
@@ -13920,6 +14098,48 @@ L_ENTRY:
 // the full argument, and the handful of runtime sites read for the
 // same property where they stand. Everyone else keeps the zeros
 // by coming through ocaml_alloc.
+// The pressure triggers, out of line so an ordinary allocation pays
+// one and-and-branch for all of them together. EVERY is the old
+// switch and still collects unconditionally; MINOR_EVERY counts
+// allocations, NURSERY_KB counts words since the last collection
+// (state+800, which the collector stamps), and either one firing is
+// enough for this allocation. A request larger than the whole
+// nursery simply makes the next allocation collect again, which is
+// what a real nursery would do with it too, once the large block has
+// gone straight to the major heap.
+@ocaml_gc_pressure(st: i64) -> void:
+L_ENTRY:
+    flags = load st+128 as i64
+    every = and flags, 8
+    br every -> L_FIRE, L_MEV
+L_MEV:
+    mev = load st+1232 as i64
+    z = eq mev, 0
+    br z -> L_NUR, L_CNT
+L_CNT:
+    cd = load st+1240 as i64
+    cd = sub cd, 1
+    store st+1240, cd as i64
+    due = sle cd, 0
+    br due -> L_FIRE_M, L_NUR
+L_FIRE_M:
+    store st+1240, mev as i64
+    jmp L_FIRE
+L_NUR:
+    nw = load st+1248 as i64
+    z2 = eq nw, 0
+    br z2 -> L_E, L_CHK
+L_CHK:
+    aw = load st+88 as i64
+    last = load st+800 as i64
+    since = sub aw, last
+    due2 = sge since, nw
+    br due2 -> L_FIRE, L_E
+L_FIRE:
+    call @ocaml_gc_collect(st)
+L_E:
+    return
+
 @ocaml_alloc(n: i64, tag: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
@@ -13966,10 +14186,10 @@ L_1:
     br huge -> L_OOM, L_2
 L_2:
     eflags = load st+128 as i64
-    every = and eflags, 8
+    every = and eflags, 72
     br every -> L_EVERY, L_2b
 L_EVERY:
-    call @ocaml_gc_collect(st)
+    call @ocaml_gc_pressure(st)
 L_2b:
     // The bucket pop and the carve, written out here: they answer
     // nearly every allocation, and the call to ocaml_gc_try was
@@ -14486,11 +14706,17 @@ L_ENTRY:
 
 @ocaml_raw_read(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
-    d = add buf, ofs
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, buf as i64
+    p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
-    r = call @sa_fd_read(fd, &d, n)
+    r = call @sa_fd_read(fd, &p, n)
     thr_e = call @sa_last_errno()
     call @ocaml_thr_acquire(thr_tok)
+    buf2 = load fr+0 as i64
+    d = add buf2, ofs
+    call @ocaml_io_bounce_in(d, p, r, n)
+    call @ocaml_gc_shadow_restore(fr)
     bad = slt r, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -14503,10 +14729,12 @@ L_OK:
 @ocaml_raw_write(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     d = add buf, ofs
+    p = call @ocaml_io_bounce_out(d, n)
     thr_tok = call @ocaml_thr_release()
-    r = call @sa_fd_write(fd, &d, n)
+    r = call @sa_fd_write(fd, &p, n)
     thr_e = call @sa_last_errno()
     call @ocaml_thr_acquire(thr_tok)
+    call @ocaml_io_scratch_done()
     bad = slt r, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -14535,10 +14763,11 @@ L_OK:
 @ocaml_raw_open(path: i64, flags: i64, perm: i64, custom: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(path)
+    p = call @ocaml_io_bounce_out(path, n)
     out = stack_alloc 8
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_fs_open_options(&path, n, flags, perm, custom, &out)
+    st = call @sa_std_fs_open_options(&p, n, flags, perm, custom, &out)
     thr_e = call @sa_last_errno()
     call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
@@ -14697,10 +14926,11 @@ L_REL:
     plen = 26
     jmp L_OPEN
 L_OPEN:
+    p = call @ocaml_io_bounce_out(path, plen)
     out = stack_alloc 8
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_fs_open_options(&path, plen, 0, 0, 524288, &out)
+    st = call @sa_std_fs_open_options(&p, plen, 0, 0, 524288, &out)
     call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_OPEN_BAD, L_READ
@@ -14711,15 +14941,13 @@ L_READ:
     h = load out+0 as i64
     !out
     fd = sub h, 1000000
-    fr = call @ocaml_gc_shadow_push(1)
-    buf = call @ocaml_bytes_alloc(256)
-    store fr+0, buf as i64
+    buf = stack_alloc 256
     thr_tok2 = call @ocaml_thr_release()
     n = call @sa_fd_read(fd, &buf, 256)
     call @ocaml_thr_acquire(thr_tok2)
     closed = call @sa_fd_close(fd)
     got = sgt n, 0
-    br got -> L_SCAN, L_EMPTY_FR
+    br got -> L_SCAN, L_EMPTY_BUF
 L_SCAN:
     i = 0
 L_SCAN_C:
@@ -14738,12 +14966,11 @@ L_SCAN_I:
     jmp L_SCAN_C
 L_CUT:
     s = call @ocaml_bytes_alloc(i)
-    buf2 = load fr+0 as i64
-    call @ocaml_copy_bytes(s, 0, buf2, 0, i)
-    call @ocaml_gc_shadow_restore(fr)
+    call @ocaml_copy_bytes(s, 0, buf, 0, i)
+    !buf
     return s
-L_EMPTY_FR:
-    call @ocaml_gc_shadow_restore(fr)
+L_EMPTY_BUF:
+    !buf
     jmp L_EMPTY
 L_EMPTY:
     e = call @ocaml_bytes_alloc(0)
@@ -14802,10 +15029,11 @@ L_E:
 @ocaml_raw_readdir(path: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(path)
+    p = call @ocaml_io_bounce_out(path, n)
     out = stack_alloc 8
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_fs_read_dir_entries(&path, n, 1000000, &out)
+    st = call @sa_std_fs_read_dir_entries(&p, n, 1000000, &out)
     thr_e = call @sa_last_errno()
     call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
@@ -14839,12 +15067,14 @@ L_B:
     len = load slot+8 as i64
     s = call @ocaml_bytes_alloc(len)
     call @ocaml_copy_bytes(s, 0, name, 0, len)
+    a = load fr+0 as i64
     off = mul i, 8
     q = add a, off
     store q+0, s as i64
     i = add i, 1
     jmp L_C
 L_E:
+    a = load fr+0 as i64
     p = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !slot
@@ -15752,11 +15982,17 @@ L_MK:
 L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
-    d = add buf, ofs
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, buf as i64
+    p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_pty_read(h, &d, n, &out)
+    st = call @sa_pty_read(h, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
     got = load out+0 as i64
+    buf2 = load fr+0 as i64
+    d = add buf2, ofs
+    call @ocaml_io_bounce_in(d, p, got, n)
+    call @ocaml_gc_shadow_restore(fr)
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
     store a+0, t0 as i64
@@ -15770,9 +16006,11 @@ L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
     d = add buf, ofs
+    p = call @ocaml_io_bounce_out(d, n)
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_pty_write(h, &d, n, &out)
+    st = call @sa_pty_write(h, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
+    call @ocaml_io_scratch_done()
     got = load out+0 as i64
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
@@ -15853,9 +16091,13 @@ L_ENTRY:
     hdr = sub fds, 8
     h = load hdr+0 as i64
     n = lshr h, 10
-    fr = call @ocaml_gc_shadow_push(1)
+    fr = call @ocaml_gc_shadow_push(3)
+    store fr+8, fds as i64
+    store fr+16, wants as i64
     a = call @ocaml_alloc(n, 0)
     store fr+0, a as i64
+    fds = load fr+8 as i64
+    wants = load fr+16 as i64
     i = 0
 L_Z:
     more = slt i, n
@@ -15918,6 +16160,7 @@ L_MX:
     thr_tok = call @ocaml_thr_release()
     st = call @sa_term_epoll_wait(ep, &ev, mx, tms, &o2)
     call @ocaml_thr_acquire(thr_tok)
+    a = load fr+0 as i64
     cnt = load out+8 as i64
     i = 0
 L_W:
@@ -15939,6 +16182,7 @@ L_WE:
 L_CLOSE:
     st = call @sa_term_epoll_close(ep)
 L_RET:
+    a = load fr+0 as i64
     call @ocaml_gc_shadow_restore(fr)
     !out
     return a
@@ -15983,10 +16227,11 @@ L_MK:
 @ocaml_u_tcp_connect(host: i64, port: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(host)
+    p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 16
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_net_tcp_connect(&host, n, port, &out)
+    st = call @sa_std_net_tcp_connect(&p, n, port, &out)
     call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -16031,10 +16276,11 @@ L_MK:
 @ocaml_u_unix_connect(host: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(host)
+    p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 16
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_net_unix_connect(&host, n, &out)
+    st = call @sa_std_net_unix_connect(&p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -16107,6 +16353,7 @@ L_MK:
     store a+8, t1 as i64
     store fr+0, a as i64
     p = call @ocaml_alloc(2, 0)
+    a = load fr+0 as i64
     store p+0, a as i64
     peer2 = load fr+8 as i64
     store p+8, peer2 as i64
@@ -16119,10 +16366,17 @@ L_ENTRY:
     out = stack_alloc 8
     store out+0, 0 as i64
     v = add fd, 1000000
-    d = add buf, ofs
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, buf as i64
+    p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_net_tcp_stream_peek(v, &d, n, &out)
+    st = call @sa_std_net_tcp_stream_peek(v, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
+    got = load out+0 as i64
+    buf2 = load fr+0 as i64
+    d = add buf2, ofs
+    call @ocaml_io_bounce_in(d, p, got, n)
+    call @ocaml_gc_shadow_restore(fr)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
 L_ERR:
@@ -16177,10 +16431,11 @@ L_ENTRY:
 @ocaml_u_resolve(host: i64, port: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(host)
+    p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 32
     store out+0, 0 as i64
     thr_tok = call @ocaml_thr_release()
-    st = call @sa_std_net_to_socket_addr_list(&host, n, port, &out)
+    st = call @sa_std_net_to_socket_addr_list(&p, n, port, &out)
     call @ocaml_thr_acquire(thr_tok)
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(64, 0)
@@ -16211,6 +16466,7 @@ L_HAVE:
     ln = load out+24 as i64
     s = call @ocaml_bytes_alloc(ln)
     call @ocaml_copy_bytes(s, 0, buf, 0, ln)
+    a = load fr+0 as i64
     off = mul cnt, 8
     q = add a, off
     store q+0, s as i64
@@ -16219,6 +16475,7 @@ L_HAVE:
 L_E:
     !buf
 L_DONE:
+    a = load fr+0 as i64
     p = call @ocaml_raw_pair(a, cnt)
     call @ocaml_gc_shadow_restore(fr)
     !out
