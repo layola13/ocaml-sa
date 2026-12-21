@@ -229,40 +229,6 @@ let refs_in s =
   done;
   List.rev !acc
 
-(* [refs_in] over a span of a fragment, answering through a
-   callback. The parse used to cut every body line out of the text
-   to ask this question, and then throw the line and the reference
-   list away together -- on the big target that is millions of
-   short strings for a scan that only ever reads bytes and keeps
-   the names it finds. The rule is [refs_in]'s, byte for byte: a
-   reference cannot cross the span, and the [call] boundary check
-   looks no further back than the span starts. *)
-let refs_in_span text a b f =
-  for i = a to b - 1 do
-    let c = String.unsafe_get text i in
-    if c = '@' || c = '&' then begin
-      let j = ref (i + 1) in
-      if !j < b && is_ident_start (String.unsafe_get text !j) then begin
-        incr j;
-        while !j < b && is_ident (String.unsafe_get text !j) do incr j done;
-        let kind =
-          if c = '&' then 2
-          else if
-            i - a >= 5
-            && String.unsafe_get text (i - 5) = 'c'
-            && String.unsafe_get text (i - 4) = 'a'
-            && String.unsafe_get text (i - 3) = 'l'
-            && String.unsafe_get text (i - 2) = 'l'
-            && String.unsafe_get text (i - 1) = ' '
-            && (i - a = 5 || not (is_ident (String.unsafe_get text (i - 6))))
-          then 1
-          else 0
-        in
-        f kind (String.sub text (i + 1) (!j - i - 1))
-      end
-    end
-  done
-
 let int_of_digits s =
   (* Offsets and small constants only; a number that does not fit an
      OCaml int is a hash constant or a closinfo, never an offset. *)
@@ -404,9 +370,9 @@ type offset = Num of int | Slot of string (* "key:index" *)
    because a carry field offset is spelled with its sign in the
    text; a signed table's width is chosen for its range, and the
    decode sign-extends from that width. *)
-let pack_width signed a =
+let pack_width_upto signed a len =
   let lo = ref 0 and hi = ref 0 in
-  for i = 0 to Array.length a - 1 do
+  for i = 0 to len - 1 do
     let v = a.(i) in
     if v < !lo then lo := v;
     if v > !hi then hi := v
@@ -423,21 +389,42 @@ let pack_width signed a =
   in
   if fits 1 then 1 else if fits 2 then 2 else if fits 3 then 3 else 4
 
-let pack_ints_gen signed a =
-  let w = pack_width signed a in
-  let b = Bytes.create (1 + w * Array.length a) in
+let pack_ints_upto signed a len =
+  let w = pack_width_upto signed a len in
+  let b = Bytes.create (1 + w * len) in
   Bytes.unsafe_set b 0 (Char.unsafe_chr w);
-  for i = 0 to Array.length a - 1 do
-    let v = a.(i) and o = 1 + w * i in
-    for k = 0 to w - 1 do
-      Bytes.unsafe_set b (o + k)
-        (Char.unsafe_chr ((v lsr (8 * k)) land 0xff))
-    done
-  done;
+  (* By width, because the inner loop over a width the table has
+     already settled ran once an entry of every summary. *)
+  (match w with
+   | 1 ->
+       for i = 0 to len - 1 do
+         Bytes.unsafe_set b (1 + i) (Char.unsafe_chr (a.(i) land 0xff))
+       done
+   | 2 ->
+       for i = 0 to len - 1 do
+         let v = a.(i) and o = 1 + 2 * i in
+         Bytes.unsafe_set b o (Char.unsafe_chr (v land 0xff));
+         Bytes.unsafe_set b (o + 1) (Char.unsafe_chr ((v lsr 8) land 0xff))
+       done
+   | 3 ->
+       for i = 0 to len - 1 do
+         let v = a.(i) and o = 1 + 3 * i in
+         Bytes.unsafe_set b o (Char.unsafe_chr (v land 0xff));
+         Bytes.unsafe_set b (o + 1) (Char.unsafe_chr ((v lsr 8) land 0xff));
+         Bytes.unsafe_set b (o + 2) (Char.unsafe_chr ((v lsr 16) land 0xff))
+       done
+   | _ ->
+       for i = 0 to len - 1 do
+         let v = a.(i) and o = 1 + 4 * i in
+         Bytes.unsafe_set b o (Char.unsafe_chr (v land 0xff));
+         Bytes.unsafe_set b (o + 1) (Char.unsafe_chr ((v lsr 8) land 0xff));
+         Bytes.unsafe_set b (o + 2) (Char.unsafe_chr ((v lsr 16) land 0xff));
+         Bytes.unsafe_set b (o + 3) (Char.unsafe_chr ((v lsr 24) land 0xff))
+       done);
   b
 
-let pack_ints a = pack_ints_gen false a
-let pack_ints_signed a = pack_ints_gen true a
+let pack_ints a = pack_ints_upto false a (Array.length a)
+let pack_ints_signed a = pack_ints_upto true a (Array.length a)
 
 let[@inline] packed_get b i =
   let w = Char.code (Bytes.unsafe_get b 0) in
@@ -839,17 +826,242 @@ let vtable_target head =
   in
   go 0
 
+(* Names by span, shared by the parse below and the classifier
+   further down: the table hashes and compares the bytes where
+   they sit, so a name the pass has met before costs no string
+   at all. The classifier's section carries why its entries
+   hold a register number and a label line; the parse uses the
+   same table only to number a fragment's distinct reference
+   names, which is the same question with fewer facts. *)
+
+(* The byte readers below skip the bounds check, as the packed
+   table readers above do. Every span they are handed was cut from
+   line offsets the parse summary recorded for this same text, or
+   narrowed from one of those, so the check would only ever
+   re-prove what the offsets already say -- tens of millions of
+   times a cold build. *)
+let rec span_matches text i b s j =
+  i = b
+  || (String.unsafe_get text i = String.unsafe_get s j
+     && span_matches text (i + 1) b s (j + 1))
+
+(* The last byte asked first, because the names these compare
+   differ mostly at the end -- registers in a bucket share their
+   prefix and their length, [ocaml_init_] and [ocaml_fn_] share
+   six bytes -- and a left-to-right walk paid for every shared
+   byte before it reached the one that settles the question. *)
+let[@inline] span_eq text a b s =
+  let m = String.length s in
+  b - a = m
+  && (m = 0
+      || (String.unsafe_get text (b - 1) = String.unsafe_get s (m - 1)
+          && span_matches text a b s 0))
+
+let[@inline] span_starts text a b s =
+  let m = String.length s in
+  b - a >= m
+  && (m = 0
+      || (String.unsafe_get text (a + m - 1) = String.unsafe_get s (m - 1)
+          && span_matches text a (a + m) s 0))
+
+(* [is_ident] and [is_ident_start] as a table, because the token
+   scanner asks about every byte of every line and the predicates
+   are six comparisons each. 2 starts an identifier, 1 continues
+   one. *)
+let ident_class =
+  Bytes.init 256 (fun i ->
+      let c = Char.chr i in
+      if is_ident_start c then '\x02'
+      else if is_ident c then '\x01'
+      else '\x00')
+
+let rec ident_end text i b =
+  if
+    i < b
+    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
+       <> '\x00'
+  then ident_end text (i + 1) b
+  else i
+
+(* Where the identifier at [i] ends, or -1 when there is not one.
+   [ident_at] for spans, without the string. *)
+let[@inline] ident_span text i b =
+  if
+    i < b
+    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
+       = '\x02'
+  then ident_end text (i + 1) b
+  else -1
+
+let rec span_hash_from text i b h =
+  if i = b then h
+  else
+    span_hash_from text (i + 1) b
+      ((h lxor Char.code (String.unsafe_get text i)) * 1099511628211)
+
+let span_hash text a b =
+  (* FNV-1a over the bytes in place, with the high bits folded down
+     because the bucket index takes the low ones and register names
+     differ mostly in their last characters. *)
+  let h = span_hash_from text a b 1469598103934665603 in
+  h lxor (h lsr 29)
+
+type span_name = {
+  sn_name : string;
+  sn_hash : int; (* so a probe and a rehash need not read the name *)
+  mutable sn_reg : int; (* register number, -1 until something assigns one *)
+  mutable sn_label : int; (* body line of this label, -1 for none *)
+}
+
+type name_table = {
+  mutable nt_buckets : int array; (* entry index + 1, 0 for empty *)
+  mutable nt_entries : span_name array;
+  mutable nt_count : int;
+  nt_first : bytes;
+    (* Which bytes any name in the table starts with. Most tokens
+       are not names at all -- operators, "as", "i64", "store",
+       labels, function names -- and a function's registers start
+       with two or three letters between them, so this one byte
+       read settles most lookups before the hash. It is the table's
+       own record, not an assumption about generated names: a
+       function whose registers start with every letter simply
+       stops benefiting. *)
+}
+
+let no_name = { sn_name = ""; sn_hash = 0; sn_reg = -1; sn_label = -1 }
+
+let nt_create hint =
+  (* Sized from the body, because most functions are a few hundred
+     lines and a table that has to grow twice on the way there pays
+     for its own rehashing in the loop this section is trying to
+     make cheap. The growth path below is still there for the
+     functions whose name count the line count does not predict. *)
+  let rec pow2 c = if c >= hint then c else pow2 (2 * c) in
+  let cap = pow2 64 in
+  { nt_buckets = Array.make cap 0;
+    nt_entries = Array.make (max 16 (cap / 2)) no_name; nt_count = 0;
+    nt_first = Bytes.make 256 '\x00' }
+
+let rec nt_probe buckets entries mask text a b h i =
+  let e = buckets.(i) in
+  if e = 0 then -1
+  else if
+    entries.(e - 1).sn_hash = h && span_eq text a b entries.(e - 1).sn_name
+  then e - 1
+  else nt_probe buckets entries mask text a b h ((i + 1) land mask)
+
+let[@inline] nt_find tbl text a b =
+  if
+    a < b
+    && Bytes.unsafe_get tbl.nt_first (Char.code (String.unsafe_get text a))
+       = '\x00'
+  then -1
+  else
+    let mask = Array.length tbl.nt_buckets - 1 in
+    let h = span_hash text a b in
+    nt_probe tbl.nt_buckets tbl.nt_entries mask text a b h (h land mask)
+
+let rec nt_place buckets mask i e =
+  if buckets.(i) = 0 then buckets.(i) <- e + 1
+  else nt_place buckets mask ((i + 1) land mask) e
+
+let nt_add tbl name h =
+  if (tbl.nt_count + 1) * 2 > Array.length tbl.nt_buckets then begin
+    let buckets = Array.make (2 * Array.length tbl.nt_buckets) 0 in
+    let mask = Array.length buckets - 1 in
+    for e = 0 to tbl.nt_count - 1 do
+      nt_place buckets mask (tbl.nt_entries.(e).sn_hash land mask) e
+    done;
+    tbl.nt_buckets <- buckets
+  end;
+  if tbl.nt_count = Array.length tbl.nt_entries then begin
+    let bigger = Array.make (2 * tbl.nt_count) no_name in
+    Array.blit tbl.nt_entries 0 bigger 0 tbl.nt_count;
+    tbl.nt_entries <- bigger
+  end;
+  let e = tbl.nt_count in
+  tbl.nt_count <- e + 1;
+  tbl.nt_entries.(e) <- { sn_name = name; sn_hash = h; sn_reg = -1; sn_label = -1 };
+  if name <> "" then
+    Bytes.unsafe_set tbl.nt_first (Char.code name.[0]) '\x01';
+  let mask = Array.length tbl.nt_buckets - 1 in
+  nt_place tbl.nt_buckets mask (h land mask) e;
+  e
+
+(* One hash a name, however the question ends: the lookup used to
+   hash the span, miss, and then hash the string it had just cut
+   out of that span to place it, and on ococ most interned names
+   are new -- 3.4M of them across the classifier's functions. *)
+let nt_intern_span tbl text a b =
+  let h = span_hash text a b in
+  let found =
+    if
+      a < b
+      && Bytes.unsafe_get tbl.nt_first (Char.code (String.unsafe_get text a))
+         = '\x00'
+    then -1
+    else
+      let mask = Array.length tbl.nt_buckets - 1 in
+      nt_probe tbl.nt_buckets tbl.nt_entries mask text a b h (h land mask)
+  in
+  if found >= 0 then found else nt_add tbl (String.sub text a (b - a)) h
+
+let nt_intern_string tbl s =
+  match nt_find tbl s 0 (String.length s) with
+  | -1 -> nt_add tbl s (span_hash s 0 (String.length s))
+  | e -> e
+
+let rec trim_left text i b =
+  if
+    i < b
+    && (String.unsafe_get text i = ' ' || String.unsafe_get text i = '\t')
+  then trim_left text (i + 1) b
+  else i
+
+let rec trim_right text a j =
+  if
+    j > a
+    && (String.unsafe_get text (j - 1) = ' '
+       || String.unsafe_get text (j - 1) = '\t')
+  then trim_right text a (j - 1)
+  else j
+
+(* The four bytes the parse's one scan cares about, as a table:
+   1 ends a line, 2 starts a symbolic slot, 3 may introduce a
+   reference. Everything else in a quarter gigabyte is 0. *)
+let parse_byte_class =
+  let b = Bytes.make 256 '\x00' in
+  Bytes.set b (Char.code '\n') '\x01';
+  Bytes.set b 1 '\x02';
+  Bytes.set b (Char.code '@') '\x03';
+  Bytes.set b (Char.code '&') '\x03';
+  b
+
 let parse_fragment ~first text =
   let __t = ref (if dce_subtiming then Sys.time () else 0.) in
   let n = String.length text in
   let ends_nl = n > 0 && text.[n - 1] = '\n' in
-  (* Line offsets in one scan, with the slot-reference flag beside
-     them. The old parse split the text into a string per line, which
-     on the big target is 5.8M strings before the analysis starts. *)
+  (* Line offsets, slot-reference flags and reference positions in
+     one scan. The old parse split the text into a string per line,
+     which on the big target is 5.8M strings before the analysis
+     starts; the version after that scanned the fragment for lines
+     here and then walked every byte of every body line again in
+     the build, behind a closure allocated a line, to find the
+     [@] and [&] bytes -- on ococ 0.1.181 that second walk was
+     7.1M closures over a quarter gigabyte to find some 760,000
+     references, one line in nine. [String.index_from] does not
+     rescue this, because in OCaml 4.14 it is the same byte loop
+     with a call a line on top, which a microbenchmark on the
+     captured 181 texts priced plainly: 0.67s against the plain
+     loop's 0.62, and 0.55 for this table-driven scan finding
+     lines and references together. So the fragment is read once,
+     and everything below merges against positions instead of
+     re-reading bytes. *)
   let offs = ref [||] and count = ref 0 in
   let slot_ref = ref (Bytes.create 0) in
+  let ref_pos = ref (Array.make (max 256 (n / 192)) 0) and nref_pos = ref 0 in
   if n > 0 then begin
-    let cap = ref 1024 in
+    let cap = ref (max 1024 (n / 24)) in
     offs := Array.make !cap 0;
     slot_ref := Bytes.make !cap '\x00';
     let push o =
@@ -865,29 +1077,51 @@ let parse_fragment ~first text =
       !offs.(!count) <- o;
       incr count
     in
+    let push_ref o =
+      if !nref_pos = Array.length !ref_pos then begin
+        let bigger = Array.make (2 * !nref_pos) 0 in
+        Array.blit !ref_pos 0 bigger 0 !nref_pos;
+        ref_pos := bigger
+      end;
+      !ref_pos.(!nref_pos) <- o;
+      incr nref_pos
+    in
     push 0;
     for i = 0 to n - 1 do
-      let c = text.[i] in
-      if c = '\n' then (if i + 1 < n then push (i + 1))
-      else if c = '\x01' then Bytes.set !slot_ref (!count - 1) '\x01'
+      let k =
+        Bytes.unsafe_get parse_byte_class
+          (Char.code (String.unsafe_get text i))
+      in
+      if k <> '\x00' then
+        if k = '\x01' then (if i + 1 < n then push (i + 1))
+        else if k = '\x02' then
+          Bytes.unsafe_set !slot_ref (!count - 1) '\x01'
+        else push_ref i
     done
   end;
+  let ref_pos = !ref_pos and nref_pos = !nref_pos in
   let p_off = Array.sub !offs 0 !count in
   let p_slot_ref = Bytes.sub !slot_ref 0 !count in
   if dce_subtiming then begin dce_sub_n.(0) <- dce_sub_n.(0) + !count; dce_sub_n.(1) <- dce_sub_n.(1) + n end;
   dce_lap __t 0;
-  let line_range i =
-    let start = p_off.(i) in
-    let stop =
-      if i + 1 < !count then p_off.(i + 1) - 1
-      else if ends_nl then n - 1
-      else n
-    in
-    (start, stop)
+  (* A line's bounds as two integers asked separately, because the
+     pair was a tuple for every line in the program -- the walk
+     below allocated two thirds of a gigabyte on ococ 0.1.181 just
+     to learn where lines sit, between this tuple, the blank check's
+     fresh closure a line, and asking both questions twice. *)
+  let line_stop i =
+    if i + 1 < !count then p_off.(i + 1) - 1
+    else if ends_nl then n - 1
+    else n
   in
   let line i =
-    let start, stop = line_range i in
-    String.sub text start (stop - start)
+    let start = p_off.(i) in
+    String.sub text start (line_stop i - start)
+  in
+  let rec blank j b =
+    j >= b
+    || ((String.unsafe_get text j = ' ' || String.unsafe_get text j = '\t')
+       && blank (j + 1) b)
   in
   (* Trivia and item heads are settled on the span. Every line used
      to be cut out of the text twice before its body was even read
@@ -896,13 +1130,8 @@ let parse_fragment ~first text =
      starts with the two bytes [starts_with] asked for, an empty
      line is spaces and tabs, and every head [item_head] knows
      starts with [@]. Only a line that could be a head is cut. *)
-  let is_trivia i =
-    let a, b = line_range i in
-    (b - a >= 2 && text.[a] = '/' && text.[a + 1] = '/')
-    || (let rec blank j =
-          j >= b || ((text.[j] = ' ' || text.[j] = '\t') && blank (j + 1))
-        in
-        blank a)
+  let is_trivia a b =
+    (b - a >= 2 && text.[a] = '/' && text.[a + 1] = '/') || blank a b
   in
   (* The same walk the whole-file parse did, over line numbers. Only
      the first fragment may have a preamble; a later fragment's
@@ -922,9 +1151,9 @@ let parse_fragment ~first text =
     | None -> ()
   in
   for i = 0 to !count - 1 do
-    if is_trivia i then ()
+    let a = p_off.(i) and b = line_stop i in
+    if is_trivia a b then ()
     else begin
-      let a, b = line_range i in
       match (if a < b && text.[a] = '@' then item_head (line i) else None) with
       | Some (kind, name) ->
           flush !pending;
@@ -964,37 +1193,83 @@ let parse_fragment ~first text =
      ocaml_alloc alone appears hundreds of thousands of times; the
      summary carries each distinct name once, in [p_ref_names], and
      occurrences are indexes into it. *)
-  let intern_tbl = Hashtbl.create 256 in
-  let intern_names = ref [] and intern_count = ref 0 in
-  let intern_id s =
-    match Hashtbl.find_opt intern_tbl s with
-    | Some i -> i
-    | None ->
-        let i = !intern_count in
-        incr intern_count;
-        Hashtbl.add intern_tbl s i;
-        intern_names := s :: !intern_names;
-        i
-  in
-  let intern s =
-    ignore (intern_id s);
-    s
-  in
+  let intern_tbl = nt_create 512 in
+  let intern_id_span a b = nt_intern_span intern_tbl text a b in
   let globals_text = string_of_int globals_base in
   let mentions_globals a b =
     let m = String.length globals_text in
     let rec go i =
       i + m <= b
-      && ((text.[i] = globals_text.[0]
-           && String.sub text i m = globals_text)
+      && ((String.unsafe_get text i = globals_text.[0]
+           && span_matches text i (i + m) globals_text 0)
           || go (i + 1))
     in
     go a
   in
+  (* An item binary searches the scan's reference positions for
+     its own span and its lines merge against the positions they
+     actually contain, so a line without a reference costs a
+     comparison. The rule for what a position means is
+     [refs_in]'s, byte for byte: a reference cannot cross
+     the line, and the [call] boundary check looks no further
+     back than the line starts. [ref_kind] answers the kind, or -1
+     for a byte that introduces no identifier, and leaves the
+     name's span in the two cells beside it. *)
+  let ref_lower x =
+    let lo = ref 0 and hi = ref nref_pos in
+    while !lo < !hi do
+      let mid = (!lo + !hi) / 2 in
+      if ref_pos.(mid) < x then lo := mid + 1 else hi := mid
+    done;
+    !lo
+  in
+  let ref_name_a = ref 0 and ref_name_b = ref 0 in
+  let ref_kind i a b =
+    let j = ident_span text (i + 1) b in
+    if j < 0 then -1
+    else begin
+      ref_name_a := i + 1;
+      ref_name_b := j;
+      if String.unsafe_get text i = '&' then 2
+      else if
+        i - a >= 5
+        && String.unsafe_get text (i - 5) = 'c'
+        && String.unsafe_get text (i - 4) = 'a'
+        && String.unsafe_get text (i - 3) = 'l'
+        && String.unsafe_get text (i - 2) = 'l'
+        && String.unsafe_get text (i - 1) = ' '
+        && (i - a = 5 || not (is_ident (String.unsafe_get text (i - 6))))
+      then 1
+      else 0
+    end
+  in
+  (* One item's references and emit lines, in buffers the fragment
+     reuses. Lists consed backwards and then reversed into arrays
+     were three copies of every reference; the packed table at the
+     end is the only copy the summary keeps. *)
+  let refs_buf = ref (Array.make 256 0) in
+  let kinds_buf = ref (Bytes.make 256 '\x00') in
+  let emit_buf = ref (Array.make 256 0) in
+  let grow_ints buf len =
+    if len = Array.length !buf then begin
+      let bigger = Array.make (2 * len) 0 in
+      Array.blit !buf 0 bigger 0 len;
+      buf := bigger
+    end
+  in
   let build_item (kind, name, trivia, head, upto) =
     let head_text = line head in
     let head_refs =
-      List.map (fun (k, s) -> intern_id s * 4 + k) (refs_in head_text)
+      let a = p_off.(head) and b = line_stop head in
+      let acc = ref [] in
+      let r = ref (ref_lower a) in
+      while !r < nref_pos && ref_pos.(!r) < b do
+        let k = ref_kind ref_pos.(!r) a b in
+        if k >= 0 then
+          acc := intern_id_span !ref_name_a !ref_name_b * 4 + k :: !acc;
+        incr r
+      done;
+      List.rev !acc
     in
     let nbody = upto - head - 1 in
     let func =
@@ -1005,22 +1280,38 @@ let parse_fragment ~first text =
           bounce_of name params (fun k -> line (head + 1 + k)) nbody
         in
         let ref_start = Array.make (nbody + 1) 0 in
-        let refs = ref [] and kinds = ref [] and total = ref 0 in
-        let emit_lines = ref [] in
+        let total = ref 0 and nemit = ref 0 and interesting = ref false in
         let globals_line = ref (-1) in
         let whole = not (generated_name name && bounce <> None) in
+        let r =
+          ref (if nbody = 0 then nref_pos else ref_lower p_off.(head + 1))
+        in
         for k = 0 to nbody - 1 do
-          let a, b = line_range (head + 1 + k) in
+          let a = p_off.(head + 1 + k) and b = line_stop (head + 1 + k) in
           ref_start.(k) <- !total;
-          let interesting =
-            ref (Bytes.get p_slot_ref (head + 1 + k) <> '\x00')
-          in
-          refs_in_span text a b (fun kind r ->
+          interesting :=
+            Bytes.unsafe_get p_slot_ref (head + 1 + k) <> '\x00';
+          while !r < nref_pos && ref_pos.(!r) < b do
+            let kind = ref_kind ref_pos.(!r) a b in
+            if kind >= 0 then begin
               if kind = 1 || kind = 2 then interesting := true;
-              refs := intern_id r :: !refs;
-              kinds := kind :: !kinds;
-              incr total);
-          if !interesting then emit_lines := k :: !emit_lines;
+              grow_ints refs_buf !total;
+              if !total = Bytes.length !kinds_buf then begin
+                let bigger = Bytes.make (2 * !total) '\x00' in
+                Bytes.blit !kinds_buf 0 bigger 0 !total;
+                kinds_buf := bigger
+              end;
+              !refs_buf.(!total) <- intern_id_span !ref_name_a !ref_name_b;
+              Bytes.unsafe_set !kinds_buf !total (Char.unsafe_chr kind);
+              incr total
+            end;
+            incr r
+          done;
+          if !interesting then begin
+            grow_ints emit_buf !nemit;
+            !emit_buf.(!nemit) <- k;
+            incr nemit
+          end;
           if whole && !globals_line < 0 && mentions_globals a b then
             globals_line := k
         done;
@@ -1069,13 +1360,9 @@ let parse_fragment ~first text =
         let fp_blob, fp_offsets =
           blob_of
             [ pack_ints ref_start;
-              pack_ints (Array.of_list (List.rev !refs));
-              (let b = Bytes.make !total '\x00' in
-               List.iteri
-                 (fun i k -> Bytes.set b i (Char.chr k))
-                 (List.rev !kinds);
-               b);
-              pack_ints (Array.of_list (List.rev !emit_lines)) ]
+              pack_ints_upto false !refs_buf !total;
+              Bytes.sub !kinds_buf 0 !total;
+              pack_ints_upto false !emit_buf !nemit ]
         in
         Some
           { fp_blob; fp_refs_off = fp_offsets.(1);
@@ -1089,10 +1376,17 @@ let parse_fragment ~first text =
       if kind = Func || nbody = 0 then []
       else begin
         let acc = ref [] in
+        let r = ref (ref_lower p_off.(head + 1)) in
         for k = 0 to nbody - 1 do
-          let a, b = line_range (head + 1 + k) in
-          refs_in_span text a b (fun kind r ->
-              acc := (kind, intern r) :: !acc)
+          let a = p_off.(head + 1 + k) and b = line_stop (head + 1 + k) in
+          while !r < nref_pos && ref_pos.(!r) < b do
+            let kind = ref_kind ref_pos.(!r) a b in
+            if kind >= 0 then begin
+              let id = intern_id_span !ref_name_a !ref_name_b in
+              acc := (kind, intern_tbl.nt_entries.(id).sn_name) :: !acc
+            end;
+            incr r
+          done
         done;
         List.rev !acc
       end
@@ -1113,7 +1407,7 @@ let parse_fragment ~first text =
       if kind <> Const then -1
       else
         match vtable_target head_text with
-        | Some target -> intern_id target
+        | Some target -> nt_intern_string intern_tbl target
         | None -> -1
     in
     ( { i_kind = kind; i_name = name; i_trivia = trivia; i_head = head;
@@ -1151,7 +1445,8 @@ let parse_fragment ~first text =
     p_head_refs =
       pack_ints (Array.of_list (List.rev !head_refs_all));
     p_digests = Buffer.to_bytes digests;
-    p_ref_names = Array.of_list (List.rev !intern_names);
+    p_ref_names =
+      Array.init intern_tbl.nt_count (fun i -> intern_tbl.nt_entries.(i).sn_name);
     p_tail = tail; p_lead_body = !lead_body }
   in
   dce_lap __t 4;
@@ -1357,168 +1652,6 @@ let slot_name = function
  * stays a miss: most tokens are operators, types and function
  * names, and interning them all would grow the table to no purpose. *)
 
-(* The byte readers below skip the bounds check, as the packed
-   table readers above do. Every span they are handed was cut from
-   line offsets the parse summary recorded for this same text, or
-   narrowed from one of those, so the check would only ever
-   re-prove what the offsets already say -- tens of millions of
-   times a cold build. *)
-let rec span_matches text i b s j =
-  i = b
-  || (String.unsafe_get text i = String.unsafe_get s j
-     && span_matches text (i + 1) b s (j + 1))
-
-(* The last byte asked first, because the names these compare
-   differ mostly at the end -- registers in a bucket share their
-   prefix and their length, [ocaml_init_] and [ocaml_fn_] share
-   six bytes -- and a left-to-right walk paid for every shared
-   byte before it reached the one that settles the question. *)
-let[@inline] span_eq text a b s =
-  let m = String.length s in
-  b - a = m
-  && (m = 0
-      || (String.unsafe_get text (b - 1) = String.unsafe_get s (m - 1)
-          && span_matches text a b s 0))
-
-let[@inline] span_starts text a b s =
-  let m = String.length s in
-  b - a >= m
-  && (m = 0
-      || (String.unsafe_get text (a + m - 1) = String.unsafe_get s (m - 1)
-          && span_matches text a (a + m) s 0))
-
-(* [is_ident] and [is_ident_start] as a table, because the token
-   scanner asks about every byte of every line and the predicates
-   are six comparisons each. 2 starts an identifier, 1 continues
-   one. *)
-let ident_class =
-  Bytes.init 256 (fun i ->
-      let c = Char.chr i in
-      if is_ident_start c then '\x02'
-      else if is_ident c then '\x01'
-      else '\x00')
-
-let rec ident_end text i b =
-  if
-    i < b
-    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
-       <> '\x00'
-  then ident_end text (i + 1) b
-  else i
-
-(* Where the identifier at [i] ends, or -1 when there is not one.
-   [ident_at] for spans, without the string. *)
-let[@inline] ident_span text i b =
-  if
-    i < b
-    && Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text i))
-       = '\x02'
-  then ident_end text (i + 1) b
-  else -1
-
-let rec span_hash_from text i b h =
-  if i = b then h
-  else
-    span_hash_from text (i + 1) b
-      ((h lxor Char.code (String.unsafe_get text i)) * 1099511628211)
-
-let span_hash text a b =
-  (* FNV-1a over the bytes in place, with the high bits folded down
-     because the bucket index takes the low ones and register names
-     differ mostly in their last characters. *)
-  let h = span_hash_from text a b 1469598103934665603 in
-  h lxor (h lsr 29)
-
-type span_name = {
-  sn_name : string;
-  mutable sn_reg : int; (* register number, -1 until something assigns one *)
-  mutable sn_label : int; (* body line of this label, -1 for none *)
-}
-
-type name_table = {
-  mutable nt_buckets : int array; (* entry index + 1, 0 for empty *)
-  mutable nt_entries : span_name array;
-  mutable nt_count : int;
-  nt_first : bytes;
-    (* Which bytes any name in the table starts with. Most tokens
-       are not names at all -- operators, "as", "i64", "store",
-       labels, function names -- and a function's registers start
-       with two or three letters between them, so this one byte
-       read settles most lookups before the hash. It is the table's
-       own record, not an assumption about generated names: a
-       function whose registers start with every letter simply
-       stops benefiting. *)
-}
-
-let no_name = { sn_name = ""; sn_reg = -1; sn_label = -1 }
-
-let nt_create hint =
-  (* Sized from the body, because most functions are a few hundred
-     lines and a table that has to grow twice on the way there pays
-     for its own rehashing in the loop this section is trying to
-     make cheap. The growth path below is still there for the
-     functions whose name count the line count does not predict. *)
-  let rec pow2 c = if c >= hint then c else pow2 (2 * c) in
-  let cap = pow2 64 in
-  { nt_buckets = Array.make cap 0;
-    nt_entries = Array.make (max 16 (cap / 2)) no_name; nt_count = 0;
-    nt_first = Bytes.make 256 '\x00' }
-
-let rec nt_probe buckets entries mask text a b i =
-  let e = buckets.(i) in
-  if e = 0 then -1
-  else if span_eq text a b entries.(e - 1).sn_name then e - 1
-  else nt_probe buckets entries mask text a b ((i + 1) land mask)
-
-let[@inline] nt_find tbl text a b =
-  if
-    a < b
-    && Bytes.unsafe_get tbl.nt_first (Char.code (String.unsafe_get text a))
-       = '\x00'
-  then -1
-  else
-    let mask = Array.length tbl.nt_buckets - 1 in
-    nt_probe tbl.nt_buckets tbl.nt_entries mask text a b
-      (span_hash text a b land mask)
-
-let rec nt_place buckets mask i e =
-  if buckets.(i) = 0 then buckets.(i) <- e + 1
-  else nt_place buckets mask ((i + 1) land mask) e
-
-let nt_add tbl name =
-  if (tbl.nt_count + 1) * 2 > Array.length tbl.nt_buckets then begin
-    let buckets = Array.make (2 * Array.length tbl.nt_buckets) 0 in
-    let mask = Array.length buckets - 1 in
-    for e = 0 to tbl.nt_count - 1 do
-      let n = tbl.nt_entries.(e).sn_name in
-      nt_place buckets mask (span_hash n 0 (String.length n) land mask) e
-    done;
-    tbl.nt_buckets <- buckets
-  end;
-  if tbl.nt_count = Array.length tbl.nt_entries then begin
-    let bigger = Array.make (2 * tbl.nt_count) no_name in
-    Array.blit tbl.nt_entries 0 bigger 0 tbl.nt_count;
-    tbl.nt_entries <- bigger
-  end;
-  let e = tbl.nt_count in
-  tbl.nt_count <- e + 1;
-  tbl.nt_entries.(e) <- { sn_name = name; sn_reg = -1; sn_label = -1 };
-  if name <> "" then
-    Bytes.unsafe_set tbl.nt_first (Char.code name.[0]) '\x01';
-  let mask = Array.length tbl.nt_buckets - 1 in
-  nt_place tbl.nt_buckets mask
-    (span_hash name 0 (String.length name) land mask) e;
-  e
-
-let nt_intern_span tbl text a b =
-  match nt_find tbl text a b with
-  | -1 -> nt_add tbl (String.sub text a (b - a))
-  | e -> e
-
-let nt_intern_string tbl s =
-  match nt_find tbl s 0 (String.length s) with
-  | -1 -> nt_add tbl s
-  | e -> e
 
 (* The classifier's fixed vocabularies as span sets, built once.
    Asking [pure_ops] as a list meant up to thirty-four comparisons
@@ -1542,6 +1675,69 @@ let bounce_receivers_set = span_set bounce_receivers
    program -- is this const defined, is that helper pure -- became
    data the worklist resolves, for the invalidation reasons at the
    top of the file. *)
+(* The classifier's scratch, reused from function to function.
+   One function asks for some forty tables sized by its body, its
+   registers or its blocks, and ococ has 35,578 functions of at
+   most 1,798 lines: allocating the tables fresh was billions of
+   bytes of minor heap for the collector to walk past, which the
+   profile showed as time in the caller, where the collection a
+   finished function triggered landed. A table here is grown to
+   the largest function that has needed it and filled to the
+   length this function asks for, so no fact survives the function
+   that wrote it. Classification is not reentrant -- a worker
+   classifies one function at a time, and workers are processes --
+   and nothing the summary keeps points into this scratch: the
+   packed tables copy what they keep, to the length they keep.
+   Each index below is one table's own, in the order the function
+   first asks for them. *)
+let cls_ints = Array.make 48 [||]
+let cls_bytes = Array.make 16 (Bytes.create 0)
+let cls_bools = Array.make 4 [||]
+let cls_str_opts = Array.make 2 [||]
+let cls_modify = ref [||]
+let cls_preds = ref [||]
+let cls_operands = ref (Array.make 256 0)
+let cls_toks = Array.init 3 (fun _ -> Array.make 32 0)
+
+let scratch_int i n v =
+  let a = cls_ints.(i) in
+  let a =
+    if Array.length a >= n then a
+    else begin
+      let a = Array.make (max n (2 * Array.length a + 64)) v in
+      cls_ints.(i) <- a;
+      a
+    end
+  in
+  Array.fill a 0 n v;
+  a
+
+let scratch_bytes i n v =
+  let a = cls_bytes.(i) in
+  let a =
+    if Bytes.length a >= n then a
+    else begin
+      let a = Bytes.make (max n (2 * Bytes.length a + 64)) v in
+      cls_bytes.(i) <- a;
+      a
+    end
+  in
+  Bytes.fill a 0 n v;
+  a
+
+let scratch_bools i n v =
+  let a = cls_bools.(i) in
+  let a =
+    if Array.length a >= n then a
+    else begin
+      let a = Array.make (max n (2 * Array.length a + 64)) v in
+      cls_bools.(i) <- a;
+      a
+    end
+  in
+  Array.fill a 0 n v;
+  a
+
 let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let __t = ref (if dce_subtiming then Sys.time () else 0.) in
   let nbody = it.i_end - it.i_head - 1 in
@@ -1550,9 +1746,11 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      contiguous, so one array of starts plus the last line's end
      says where every line sits, which is what [line_range] answers
      a line at a time from the parse summary's packed offsets. *)
-  let starts =
-    Array.init nbody (fun k -> packed_get p.p_off (it.i_head + 1 + k))
-  in
+  let starts = scratch_int 0 nbody 0 in
+  for k = 0 to nbody - 1 do
+    starts.(k) <- packed_get p.p_off (it.i_head + 1 + k)
+  done;
+  let comment = scratch_bytes 0 nbody '\x00' in
   let last_stop =
     if nbody = 0 then 0 else snd (line_range text p (it.i_head + nbody))
   in
@@ -1587,52 +1785,77 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      load that slot, which most symbolic references -- a mirror's
      base is never one, but a fresh block's offsets are numbers and
      the buffer below the globals is a root -- never ask for. *)
-  let ta = Array.make nbody 0 and tb = Array.make nbody 0 in
-  let def_e = Array.make nbody (-1) and rhs_a = Array.make nbody 0 in
-  let st_a = Array.make nbody (-1) and st_b = Array.make nbody 0 in
-  let st_off = Array.make nbody 0 and st_slot_b = Array.make nbody (-1) in
-  let st_e = Array.make nbody (-1) in
-  let ld_a = Array.make nbody (-1) and ld_b = Array.make nbody 0 in
-  let ld_off = Array.make nbody 0 and ld_slot_b = Array.make nbody (-1) in
-  let ld_e = Array.make nbody (-1) in
-  let call_a = Array.make nbody (-1) and call_b = Array.make nbody 0 in
+  let ta = scratch_int 1 nbody 0 and tb = scratch_int 2 nbody 0 in
+  let def_e = scratch_int 3 nbody (-1) and rhs_a = scratch_int 4 nbody 0 in
+  let st_a = scratch_int 5 nbody (-1) and st_b = scratch_int 6 nbody 0 in
+  let st_off = scratch_int 7 nbody 0 and st_slot_b = scratch_int 8 nbody (-1) in
+  let st_e = scratch_int 9 nbody (-1) in
+  let ld_a = scratch_int 10 nbody (-1) and ld_b = scratch_int 11 nbody 0 in
+  let ld_off = scratch_int 12 nbody 0 and ld_slot_b = scratch_int 13 nbody (-1) in
+  let ld_e = scratch_int 14 nbody (-1) in
+  let call_a = scratch_int 15 nbody (-1) and call_b = scratch_int 16 nbody 0 in
   let trim_span a b =
-    let i = ref a and j = ref b in
-    while !i < b && (text.[!i] = ' ' || text.[!i] = '\t') do incr i done;
-    while !j > !i && (text.[!j - 1] = ' ' || text.[!j - 1] = '\t') do
-      decr j
-    done;
-    (!i, !j)
+    let i = trim_left text a b in
+    (i, trim_right text i b)
   in
+  (* [offset_span]'s answer, in cells the function reuses: the
+     option, the tuple and three fresh cells a store or load were
+     most of what the shape loop allocated past its tables. *)
+  let off_v = ref 0 and off_slot_b = ref (-1) and off_end = ref 0 in
   let offset_span j b =
     (* [offset_at] against a span: just past a + or a -, at j - 1.
-       Answers the offset, the symbolic slot's end or -1, and where
-       the offset itself ends. The refusals are the string
-       version's, including the quiet one -- [int_of_string_opt]
-       said no to a digit string past an OCaml int, so a hash
-       constant spelled as an offset made the shape not match, and
-       it still does not. *)
-    if j < b && text.[j] = '\x01' then begin
-      let e = ref j in
-      while !e < b && text.[!e] <> '\x02' do incr e done;
-      if !e < b && text.[j - 1] = '+' then Some (j + 1, !e, !e + 1)
-      else None
+       Answers whether the shape matched, leaving the offset, the
+       symbolic slot's end or -1, and where the offset itself ends
+       in the cells above. The refusals are the string version's,
+       including the quiet one -- [int_of_string_opt] said no to a
+       digit string past an OCaml int, so a hash constant spelled
+       as an offset made the shape not match, and it still does
+       not. *)
+    if j < b && String.unsafe_get text j = '\x01' then begin
+      let rec find e =
+        if e < b && String.unsafe_get text e <> '\x02' then find (e + 1)
+        else e
+      in
+      let e = find j in
+      if e < b && String.unsafe_get text (j - 1) = '+' then begin
+        off_v := j + 1;
+        off_slot_b := e;
+        off_end := e + 1;
+        true
+      end
+      else false
     end
     else begin
-      let sign = if text.[j - 1] = '-' then -1 else 1 in
-      let k = ref j and v = ref 0 and bad = ref false in
-      while !k < b && text.[!k] >= '0' && text.[!k] <= '9' do
-        let d = Char.code text.[!k] - Char.code '0' in
-        if !v > (max_int - d) / 10 then bad := true else v := !v * 10 + d;
-        incr k
-      done;
-      if !k = j || !bad then None else Some (sign * !v, -1, !k)
+      let rec digits k v bad =
+        if
+          k < b
+          && String.unsafe_get text k >= '0'
+          && String.unsafe_get text k <= '9'
+        then
+          let d = Char.code (String.unsafe_get text k) - 48 in
+          if v > (max_int - d) / 10 then digits (k + 1) v true
+          else digits (k + 1) (v * 10 + d) bad
+        else (k, v, bad)
+      in
+      let k, v, bad = digits j 0 false in
+      if k = j || bad then false
+      else begin
+        off_v := (if String.unsafe_get text (j - 1) = '-' then -v else v);
+        off_slot_b := -1;
+        off_end := k;
+        true
+      end
     end
   in
   for k = 0 to nbody - 1 do
     let a0 = starts.(k) in
     let b0 = if k + 1 < nbody then starts.(k + 1) - 1 else last_stop in
-    let a, b = trim_span a0 b0 in
+    if
+      b0 - a0 >= 2 && String.unsafe_get text a0 = '/'
+      && String.unsafe_get text (a0 + 1) = '/'
+    then Bytes.unsafe_set comment k '\x01';
+    let a = trim_left text a0 b0 in
+    let b = trim_right text a b0 in
     ta.(k) <- a;
     tb.(k) <- b;
     (* "r = rhs". Registering the definition here, in line order
@@ -1652,35 +1875,47 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        was a definition. No line is both -- a definition wants '='
        where a store wants its base -- but the shape tables should
        not have to know that. *)
-    if span_starts text a b "store " then begin
+    if a < b && String.unsafe_get text a = 's' && span_starts text a b "store "
+    then begin
       let j = ident_span text (a + 6) b in
-      if j >= 0 && j < b && (text.[j] = '+' || text.[j] = '-') then
-        match offset_span (j + 1) b with
-        | Some (off, slot_b, _) ->
-            st_a.(k) <- a + 6;
-            st_b.(k) <- j;
-            st_off.(k) <- off;
-            st_slot_b.(k) <- slot_b
-        | None -> ()
+      if
+        j >= 0 && j < b
+        && (String.unsafe_get text j = '+' || String.unsafe_get text j = '-')
+        && offset_span (j + 1) b
+      then begin
+        st_a.(k) <- a + 6;
+        st_b.(k) <- j;
+        st_off.(k) <- !off_v;
+        st_slot_b.(k) <- !off_slot_b
+      end
     end;
     (* The text the rest of the pass reads tokens and calls out of:
        the right-hand side of a definition, the whole trimmed line
        otherwise, exactly the old code's [text_rhs]. *)
     let x = if def_e.(k) >= 0 then rhs_a.(k) else a in
-    if def_e.(k) >= 0 && span_starts text x b "load " then begin
+    if
+      def_e.(k) >= 0 && x < b && String.unsafe_get text x = 'l'
+      && span_starts text x b "load "
+    then begin
       let j = ident_span text (x + 5) b in
-      if j >= 0 && j < b && (text.[j] = '+' || text.[j] = '-') then
-        match offset_span (j + 1) b with
-        | Some (off, slot_b, e)
-          when e + 4 <= b && text.[e] = ' ' && text.[e + 1] = 'a'
-               && text.[e + 2] = 's' && text.[e + 3] = ' ' ->
-            ld_a.(k) <- x + 5;
-            ld_b.(k) <- j;
-            ld_off.(k) <- off;
-            ld_slot_b.(k) <- slot_b
-        | _ -> ()
+      if
+        j >= 0 && j < b
+        && (String.unsafe_get text j = '+' || String.unsafe_get text j = '-')
+        && offset_span (j + 1) b
+        && !off_end + 4 <= b
+        && String.unsafe_get text !off_end = ' '
+        && String.unsafe_get text (!off_end + 1) = 'a'
+        && String.unsafe_get text (!off_end + 2) = 's'
+        && String.unsafe_get text (!off_end + 3) = ' '
+      then begin
+        ld_a.(k) <- x + 5;
+        ld_b.(k) <- j;
+        ld_off.(k) <- !off_v;
+        ld_slot_b.(k) <- !off_slot_b
+      end
     end;
-    if span_starts text x b "call @" then begin
+    if x < b && String.unsafe_get text x = 'c' && span_starts text x b "call @"
+    then begin
       let j = ident_span text (x + 6) b in
       if j >= 0 then begin
         call_a.(k) <- x + 6;
@@ -1706,7 +1941,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      register defined below it. A base nothing defined stays -1,
      which compares unequal to everything the classifier asks
      about, as an unknown string did. *)
-  let def_k = Array.make nregs0 (-1) in
+  let def_k = scratch_int 17 nregs0 (-1) in
   for k = 0 to nbody - 1 do
     if st_a.(k) >= 0 then st_e.(k) <- nt_find names text st_a.(k) st_b.(k);
     if ld_a.(k) >= 0 then ld_e.(k) <- nt_find names text ld_a.(k) ld_b.(k);
@@ -1735,41 +1970,41 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      operators, types and function names that are nobody's
      register. Symbolic slot references are stepped over whole, for
      the reason [tokens] gives. *)
-  let tok_a = ref (Array.make 32 0) in
-  let tok_b = ref (Array.make 32 0) in
-  let tok_e = ref (Array.make 32 (-1)) in
-  let scan_tokens ?(limit = 0) a b =
-    let n = ref 0 and i = ref a in
-    while !i < b && (limit = 0 || !n < limit) do
-      if text.[!i] = '\x01' then begin
-        while !i < b && text.[!i] <> '\x02' do incr i done;
-        if !i < b then incr i
+  let tok_a = ref cls_toks.(0) in
+  let tok_b = ref cls_toks.(1) in
+  let tok_e = ref cls_toks.(2) in
+  let rec scan_loop limit b i n =
+    if i >= b || (limit <> 0 && n >= limit) then n
+    else
+      let c = String.unsafe_get text i in
+      if c = '\x01' then begin
+        let rec skip j =
+          if j < b && String.unsafe_get text j <> '\x02' then skip (j + 1)
+          else j
+        in
+        let j = skip i in
+        scan_loop limit b (if j < b then j + 1 else j) n
       end
-      else if
-        Bytes.unsafe_get ident_class (Char.code (String.unsafe_get text !i))
-        = '\x02'
-      then begin
-        let j = ident_end text (!i + 1) b in
-        if !n = Array.length !tok_a then begin
+      else if Bytes.unsafe_get ident_class (Char.code c) = '\x02' then begin
+        let j = ident_end text (i + 1) b in
+        if n = Array.length !tok_a then begin
           let grow arr v =
-            let bigger = Array.make (2 * !n) v in
-            Array.blit !arr 0 bigger 0 !n;
+            let bigger = Array.make (2 * n) v in
+            Array.blit !arr 0 bigger 0 n;
             arr := bigger
           in
           grow tok_a 0;
           grow tok_b 0;
           grow tok_e (-1)
         end;
-        !tok_a.(!n) <- !i;
-        !tok_b.(!n) <- j;
-        !tok_e.(!n) <- nt_find names text !i j;
-        incr n;
-        i := j
+        !tok_a.(n) <- i;
+        !tok_b.(n) <- j;
+        !tok_e.(n) <- nt_find names text i j;
+        scan_loop limit b j (n + 1)
       end
-      else incr i
-    done;
-    !n
+      else scan_loop limit b (i + 1) n
   in
+  let scan_tokens ?(limit = 0) a b = scan_loop limit b a 0 in
   (* The carry block this chunk answers with: the final return, when
      it returns a block this chunk allocated. Anything else and the
      chunk simply has no carry stores to reason about. The returned
@@ -1782,9 +2017,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         if k < 0 then -1
         else if
           ta.(k) = tb.(k)
-          || span_starts text starts.(k)
-               (if k + 1 < nbody then starts.(k + 1) - 1 else last_stop)
-               "//"
+          || Bytes.unsafe_get comment k <> '\x00'
         then last (k - 1)
         else if span_starts text ta.(k) tb.(k) "return " then begin
           let a, b = trim_span (ta.(k) + 7) tb.(k) in
@@ -1823,16 +2056,26 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      closure was for. *)
   let addr_of k =
     if def_e.(k) < 0 then None
-    else begin
-      let a, b = trim_span rhs_a.(k) tb.(k) in
-      if a < b && text.[a] = '&' && ident_span text (a + 1) b = b then
-        Some (a + 1, b)
+    else
+      let a = trim_left text rhs_a.(k) tb.(k) in
+      if a < tb.(k) && String.unsafe_get text a = '&' then
+        let b = trim_right text a tb.(k) in
+        if ident_span text (a + 1) b = b then Some (a + 1, b) else None
       else None
-    end
   in
   let closure_targets = Hashtbl.create 8 in
-  let vt_regs = Array.make nregs0 None in
-  let code_regs = Array.make nregs0 None in
+  let vt_regs =
+    if Array.length cls_str_opts.(0) < nregs0 then
+      cls_str_opts.(0) <- Array.make nregs0 None;
+    Array.fill cls_str_opts.(0) 0 nregs0 None;
+    cls_str_opts.(0)
+  in
+  let code_regs =
+    if Array.length cls_str_opts.(1) < nregs0 then
+      cls_str_opts.(1) <- Array.make nregs0 None;
+    Array.fill cls_str_opts.(1) 0 nregs0 None;
+    cls_str_opts.(1)
+  in
   for k = 0 to nbody - 1 do
     match addr_of k with
     | Some (a, b) when span_starts text a b "VT_" ->
@@ -1905,14 +2148,25 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      ocaml_gc_remember_block only notes, so on a fresh block it is
      fresh -- dropping the block drops the note with it, which is
      safe because the note names slots of a block nobody built. *)
-  let def_line = Hashtbl.create 16 in
-  let add_regs = Hashtbl.create 8 in
+  (* By name-table entry, not by hash: every definition in the
+     program used to pay two hash-table operations on an integer
+     that was already a dense index, which the profile put at the
+     top of this segment. [def_line] is -1 for no definition, -2
+     for several, and the line itself otherwise. The table cannot
+     grow between here and the readers below -- the modify loop
+     only looks names up, and a mirror the main loop interns later
+     is never a definition -- so the entry count here bounds every
+     index either loop can produce. *)
+  let def_line = scratch_int 18 names.nt_count (-1) in
+  let add_regs = scratch_bytes 1 names.nt_count '\x00' in
   for k = 0 to nbody - 1 do
-    if def_e.(k) >= 0 then begin
-      if span_starts text rhs_a.(k) tb.(k) "add " then
-        Hashtbl.replace add_regs def_e.(k) ();
-      Hashtbl.replace def_line def_e.(k)
-        (if Hashtbl.mem def_line def_e.(k) then -2 else k)
+    let e = def_e.(k) in
+    if e >= 0 then begin
+      if
+        rhs_a.(k) < tb.(k) && String.unsafe_get text rhs_a.(k) = 'a'
+        && span_starts text rhs_a.(k) tb.(k) "add "
+      then Bytes.unsafe_set add_regs e '\x01';
+      def_line.(e) <- (if def_line.(e) = -1 then k else -2)
     end
   done;
   let call_args k =
@@ -1929,16 +2183,21 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let entry_of_name n =
     if n = "" then -1 else nt_find names n 0 (String.length n)
   in
-  let modify_info = Array.make nbody None in
-  let slot_regs = Hashtbl.create 8 in
+  let modify_info =
+    if Array.length !cls_modify < nbody then
+      cls_modify := Array.make nbody None;
+    Array.fill !cls_modify 0 nbody None;
+    !cls_modify
+  in
+  let slot_regs = scratch_bytes 2 names.nt_count '\x00' in
   for k = 0 to nbody - 1 do
     if call_is k "ocaml_modify_st" then begin
       match call_args k with
       | [ _st; slot; _val ] -> begin
           let se = entry_of_name slot in
           if se >= 0 then
-            match Hashtbl.find_opt def_line se with
-            | Some d when d >= 0 -> begin
+            match def_line.(se) with
+            | d when d >= 0 -> begin
                 let rhs = String.sub text rhs_a.(d) (tb.(d) - rhs_a.(d)) in
                 match String.split_on_char ',' rhs with
                 | [ lhs; num ]
@@ -1947,21 +2206,21 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                     match int_of_string_opt (String.trim num) with
                     | Some off when be >= 0 && off >= 0 ->
                         modify_info.(k) <- Some (be, off);
-                        Hashtbl.replace slot_regs se ()
+                        Bytes.unsafe_set slot_regs se '\x01'
                     | _ -> ()
                   end
                 | _ -> modify_info.(k) <- Some (se, 0)
               end
-            | Some _ ->
+            | -2 ->
                 (* A register defined more than once is a value the
                    reload pass keeps refreshing, never a slot
                    temporary (those are fresh), so a modify through
                    it writes offset 0 of the value itself -- unless
                    some definition of it is an add, which is the
                    one shape that could make it a derived address. *)
-                if not (Hashtbl.mem add_regs se) then
+                if Bytes.unsafe_get add_regs se = '\x00' then
                   modify_info.(k) <- Some (se, 0)
-            | None -> modify_info.(k) <- Some (se, 0)
+            | _ -> modify_info.(k) <- Some (se, 0)
         end
       | _ -> ()
     end
@@ -2003,15 +2262,17 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     else if off >= globals_base then Some ("#" ^ string_of_int off)
     else None
   in
-  let cls = Bytes.make nbody '\x01' in
-  let arg = Array.make nbody 0 in
-  let load = Array.make nbody 0 in
+  let cls = scratch_bytes 3 nbody '\x01' in
+  let arg = scratch_int 19 nbody 0 in
+  let load = scratch_int 20 nbody 0 in
   let carry_loads = ref [] in
   let pa = ref [] in
-  let op_start = Array.make (nbody + 1) 0 in
-  let operands = ref (Array.make (max 16 (2 * nbody)) 0) and nop = ref 0 in
-  let by_r = Array.make nbody 0 and by_k = Array.make nbody 0 in
-  let nby = ref 0 in
+  let op_start = scratch_int 21 (nbody + 1) 0 in
+  let operands = cls_operands and nop = ref 0 in
+  if Array.length !operands < 2 * nbody then
+    operands := Array.make (max 16 (2 * nbody)) 0;
+  let by_r = scratch_int 22 nbody 0 and by_k = scratch_int 23 nbody 0 in
+  let nby = ref 0 and flags = ref 0 in
   for k = 0 to nbody - 1 do
     let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
     let ntok = scan_tokens x tb.(k) in
@@ -2022,7 +2283,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        in six that turns out to be a label. A register a shadow
        mirror is about to number cannot be an operand either way:
        its number is past [nregs0] by construction. *)
-    let flags = ref 0 in
+    flags := 0;
     op_start.(k) <- !nop;
     for i = 0 to ntok - 1 do
       let e = !tok_e.(i) in
@@ -2104,7 +2365,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        let ok =
          if st_a.(k) >= 0 then st_e.(k) = carry_out_e || st_e.(k) = shadow_e
          else if def_e.(k) = carry_out_e && ld_e.(k) = shadow_e then true
-         else if Hashtbl.mem slot_regs def_e.(k) then true
+         else if def_e.(k) >= 0 && Bytes.unsafe_get slot_regs def_e.(k) <> '\x00' then true
          else
            span_is_name_between ta.(k) tb.(k) "return " carry_out_e ""
        in
@@ -2114,9 +2375,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     let tag, a =
       if
         ta.(k) = tb.(k)
-        || span_starts text starts.(k)
-             (if k + 1 < nbody then starts.(k + 1) - 1 else last_stop)
-             "//"
+        || Bytes.unsafe_get comment k <> '\x00'
       then (cls_trivia, 0)
       else if
         tb.(k) - ta.(k) > 1
@@ -2283,7 +2542,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         done;
         !ok
       in
-      let array_regs = Array.make nregs0 false in
+      let array_regs = scratch_bools 0 nregs0 false in
       if starts_with it.i_name "ocaml_fn_array_fill_" then begin
         let clos_e =
           match params with [ c; _; _ ] -> nt_intern_string names c | _ -> -1
@@ -2361,9 +2620,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      The mirror pass keeps its own block successors below, built
      from these line successors in the order its token scan used
      to cons them, so its queues walk exactly as they did. *)
-  let cfg_label = Bytes.make nbody '\x00' in
-  let cfg_term = Bytes.make nbody '\x00' in
-  let cfg_collects = Bytes.make nbody '\x00' in
+  let cfg_label = scratch_bytes 4 nbody '\x00' in
+  let cfg_term = scratch_bytes 5 nbody '\x00' in
+  let cfg_collects = scratch_bytes 6 nbody '\x00' in
   let cfg_ok = ref true in
   for k = 0 to nbody - 1 do
     if
@@ -2376,15 +2635,24 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       if (entry e).sn_reg >= 0 then cfg_ok := false;
       (entry e).sn_label <- k
     end;
-    Bytes.set cfg_term k
-      (Char.chr
-         (if span_starts text ta.(k) tb.(k) "jmp " then 1
-          else if span_starts text ta.(k) tb.(k) "br " then 2
-          else if
-            span_starts text ta.(k) tb.(k) "return"
-            && (tb.(k) - ta.(k) = 6 || text.[ta.(k) + 6] = ' ')
-          then 3
-          else 0));
+    (* The first byte settles which terminator a line could be;
+       most lines are definitions and stores, and they used to be
+       asked about all three spellings. *)
+    if ta.(k) < tb.(k) then
+      (match String.unsafe_get text ta.(k) with
+       | 'j' ->
+           if span_starts text ta.(k) tb.(k) "jmp " then
+             Bytes.unsafe_set cfg_term k '\x01'
+       | 'b' ->
+           if span_starts text ta.(k) tb.(k) "br " then
+             Bytes.unsafe_set cfg_term k '\x02'
+       | 'r' ->
+           if
+             span_starts text ta.(k) tb.(k) "return"
+             && (tb.(k) - ta.(k) = 6
+                || String.unsafe_get text (ta.(k) + 6) = ' ')
+           then Bytes.unsafe_set cfg_term k '\x03'
+       | _ -> ());
     if
       if call_a.(k) >= 0 then
         not
@@ -2399,8 +2667,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         (* Generated code calls through names today, but an indirect
            call is a call whatever the generator learns next. *)
         let x = if def_e.(k) >= 0 then rhs_a.(k) else ta.(k) in
-        span_starts text x tb.(k) "call_indirect "
-        || span_starts text x tb.(k) "call "
+        x < tb.(k) && String.unsafe_get text x = 'c'
+        && (span_starts text x tb.(k) "call_indirect "
+           || span_starts text x tb.(k) "call ")
     then Bytes.set cfg_collects k '\x01'
   done;
   let is_label k = Bytes.get cfg_label k <> '\x00' in
@@ -2410,29 +2679,33 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      are not all labels in this function turns the whole function
      back to keeping every mirror and every check, for the reason
      above. *)
-  let succ_a = Array.make nbody (-1) and succ_b = Array.make nbody (-1) in
-  let refs = Array.make nbody 0 in
+  let succ_a = scratch_int 24 nbody (-1) and succ_b = scratch_int 25 nbody (-1) in
+  let refs = scratch_int 26 nbody 0 in
   for k = 0 to nbody - 1 do
     match term k with
     | 1 | 2 as t ->
         let n = scan_tokens ta.(k) tb.(k) in
-        let targets = ref [] in
+        let ntgt = ref 0 and t0 = ref (-1) and t1 = ref (-1) in
         for i = 0 to n - 1 do
           if !tok_e.(i) >= 0 then begin
             let j = (entry !tok_e.(i)).sn_label in
-            if j >= 0 then targets := j :: !targets
+            if j >= 0 then begin
+              if !ntgt = 0 then t0 := j else if !ntgt = 1 then t1 := j;
+              incr ntgt
+            end
           end
         done;
-        (match List.rev !targets with
-         | [ a ] when t = 1 ->
-             succ_a.(k) <- a;
-             refs.(a) <- refs.(a) + 1
-         | [ a; b ] when t = 2 ->
-             succ_a.(k) <- a;
-             succ_b.(k) <- b;
-             refs.(a) <- refs.(a) + 1;
-             refs.(b) <- refs.(b) + 1
-         | _ -> cfg_ok := false)
+        if t = 1 && !ntgt = 1 then begin
+          succ_a.(k) <- !t0;
+          refs.(!t0) <- refs.(!t0) + 1
+        end
+        else if t = 2 && !ntgt = 2 then begin
+          succ_a.(k) <- !t0;
+          succ_b.(k) <- !t1;
+          refs.(!t0) <- refs.(!t0) + 1;
+          refs.(!t1) <- refs.(!t1) + 1
+        end
+        else cfg_ok := false
     | 3 -> ()
     | _ -> if k + 1 < nbody then succ_a.(k) <- k + 1
   done;
@@ -2553,7 +2826,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       if collects k then incr ncall
     done;
     if !nmirror > 0 && nregs0 > 0 then begin
-      let dead = Bytes.make nbody '\x00' in
+      let dead = scratch_bytes 7 nbody '\x00' in
       if !ncall = 0 then begin
         (* No collection point anywhere in the function: every
            mirror roots a value nothing can take away. *)
@@ -2569,7 +2842,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         (* Blocks start at labels and after terminators, so a
            terminator is always its block's last real line and
            fallthrough is the next block. *)
-        let block_of = Array.make nbody 0 in
+        let block_of = scratch_int 27 nbody 0 in
         let starts_rev = ref [ 0 ] and nblocks = ref 1 in
         for k = 1 to nbody - 1 do
           if is_label k || term (k - 1) <> 0 then begin
@@ -2579,9 +2852,14 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           block_of.(k) <- !nblocks - 1
         done;
         let nblocks = !nblocks in
-        let bstart = Array.of_list (List.rev !starts_rev) in
+        let bstart = scratch_int 44 nblocks 0 in
+        List.iteri (fun i v -> bstart.(nblocks - 1 - i) <- v) !starts_rev;
         let bstop b = if b + 1 < nblocks then bstart.(b + 1) else nbody in
-        let succ = Array.make nblocks [] in
+        (* At most two successors, so two arrays rather than a list
+           a block: the walk below runs once a fixpoint step and
+           used to build a closure to iterate a list of one. *)
+        let succ0 = scratch_int 28 nblocks (-1) in
+        let succ1 = scratch_int 29 nblocks (-1) in
         for b = 0 to nblocks - 1 do
           let last = bstop b - 1 in
           (* The terminator, when there is one, is the block's last
@@ -2589,29 +2867,35 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
              started a block of its own. *)
           match term last with
           | 1 ->
-              if succ_a.(last) >= 0 then succ.(b) <- [ block_of.(succ_a.(last)) ]
+              if succ_a.(last) >= 0 then succ0.(b) <- block_of.(succ_a.(last))
           | 2 ->
               (* Reverse text order, the order the old token scan
                  consed its targets in. A terminator the shared
                  graph refused has no successors here, and [ok]
                  already says the pass will not run. *)
-              if succ_a.(last) >= 0 && succ_b.(last) >= 0 then
-                succ.(b) <-
-                  [ block_of.(succ_b.(last)); block_of.(succ_a.(last)) ]
+              if succ_a.(last) >= 0 && succ_b.(last) >= 0 then begin
+                succ0.(b) <- block_of.(succ_b.(last));
+                succ1.(b) <- block_of.(succ_a.(last))
+              end
           | 3 -> ()
-          | _ -> if b + 1 < nblocks then succ.(b) <- [ b + 1 ]
+          | _ -> if b + 1 < nblocks then succ0.(b) <- b + 1
         done;
         if !ok then begin
-          let preds = Array.make nblocks [] in
-          Array.iteri
-            (fun b ss ->
-              List.iter (fun s -> preds.(s) <- b :: preds.(s)) ss)
-            succ;
+          let preds =
+            if Array.length !cls_preds < nblocks then
+              cls_preds := Array.make nblocks [];
+            Array.fill !cls_preds 0 nblocks [];
+            !cls_preds
+          in
+          for b = 0 to nblocks - 1 do
+            if succ0.(b) >= 0 then preds.(succ0.(b)) <- b :: preds.(succ0.(b));
+            if succ1.(b) >= 0 then preds.(succ1.(b)) <- b :: preds.(succ1.(b))
+          done;
           (* Whether a collection point is reachable from a block's
              entry, which is what an argument-buffer store asks:
              with no call ahead of it the buffer is never read by
              anyone who could collect first. *)
-          let call_in = Array.make nblocks false in
+          let call_in = scratch_bools 1 nblocks false in
           let queue = ref [] in
           for b = 0 to nblocks - 1 do
             let rec has k =
@@ -2636,9 +2920,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
             | [] -> ()
           done;
           let words = (nregs0 + 59) / 60 in
-          let live_in = Array.make (nblocks * words) 0 in
-          let danger_in = Array.make (nblocks * words) 0 in
-          let live = Array.make words 0 and danger = Array.make words 0 in
+          let live_in = scratch_int 30 (nblocks * words) 0 in
+          let danger_in = scratch_int 31 (nblocks * words) 0 in
+          let live = scratch_int 32 words 0 and danger = scratch_int 33 words 0 in
           let set a r = a.(r / 60) <- a.(r / 60) lor (1 lsl (r mod 60)) in
           let clear a r =
             a.(r / 60) <- a.(r / 60) land lnot (1 lsl (r mod 60))
@@ -2649,19 +2933,23 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
              just after it, which is the whole question; the
              fixpoint passes a note that does nothing and the final
              walk records the answer. *)
+          let call_ahead = ref false in
+          let argbuf_reg = (entry argbuf_e).sn_reg in
           let walk b note =
             Array.fill live 0 words 0;
             Array.fill danger 0 words 0;
-            List.iter
-              (fun s ->
+            let join s =
+              if s >= 0 then
                 for w = 0 to words - 1 do
                   live.(w) <- live.(w) lor live_in.(s * words + w);
                   danger.(w) <- danger.(w) lor danger_in.(s * words + w)
-                done)
-              succ.(b);
-            let call_ahead =
-              ref (List.exists (fun s -> call_in.(s)) succ.(b))
+                done
             in
+            join succ0.(b);
+            join succ1.(b);
+            call_ahead :=
+              (succ0.(b) >= 0 && call_in.(succ0.(b)))
+              || (succ1.(b) >= 0 && call_in.(succ1.(b)));
             for k = bstop b - 1 downto bstart.(b) do
               let tag = Char.code (Bytes.get cls k) in
               if tag = cls_shadow then note k
@@ -2710,46 +2998,52 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 for i = op_start.(k) to op_start.(k + 1) - 1 do
                   let r = !operands.(i) in
                   set live r;
-                  if call || (argbuf && r <> (entry argbuf_e).sn_reg)
+                  if call || (argbuf && r <> argbuf_reg)
                   then set danger r
                 done
               end
             done
           in
-          let inqueue = Array.make nblocks true in
-          let queue = ref (List.init nblocks (fun b -> nblocks - 1 - b)) in
-          while !queue <> [] do
-            match !queue with
-            | b :: rest ->
-                queue := rest;
-                inqueue.(b) <- false;
-                walk b (fun _ -> ());
-                let changed = ref false in
-                for w = 0 to words - 1 do
-                  if
-                    live_in.(b * words + w) <> live.(w)
-                    || danger_in.(b * words + w) <> danger.(w)
-                  then begin
-                    live_in.(b * words + w) <- live.(w);
-                    danger_in.(b * words + w) <- danger.(w);
-                    changed := true
-                  end
-                done;
-                if !changed then
-                  List.iter
-                    (fun p ->
-                      if not inqueue.(p) then begin
-                        inqueue.(p) <- true;
-                        queue := p :: !queue
-                      end)
-                    preds.(b)
-            | [] -> ()
+          let inqueue = scratch_bools 2 nblocks true in
+          (* The work stack as an array, pushed and popped in exactly
+             the list's order, so the fixpoint walks the blocks it
+             always walked. A block is in it at most once, which is
+             what [inqueue] says, so it never grows. *)
+          let stack = scratch_int 41 nblocks 0 in
+          for b = 0 to nblocks - 1 do stack.(b) <- b done;
+          let sp = ref nblocks in
+          let changed = ref false in
+          while !sp > 0 do
+            decr sp;
+            let b = stack.(!sp) in
+            inqueue.(b) <- false;
+            walk b (fun _ -> ());
+            changed := false;
+            for w = 0 to words - 1 do
+              if
+                live_in.(b * words + w) <> live.(w)
+                || danger_in.(b * words + w) <> danger.(w)
+              then begin
+                live_in.(b * words + w) <- live.(w);
+                danger_in.(b * words + w) <- danger.(w);
+                changed := true
+              end
+            done;
+            if !changed then
+              List.iter
+                (fun p ->
+                  if not inqueue.(p) then begin
+                    inqueue.(p) <- true;
+                    stack.(!sp) <- p;
+                    incr sp
+                  end)
+                preds.(b)
           done;
           (* The slot a register mirrors to, when the frame is one
              the licence above covers. Read off the mirror lines
              themselves rather than trusted from the generator. *)
           let reuse_ok = ref true in
-          let slot_of_reg = Array.make nregs0 (-1) in
+          let slot_of_reg = scratch_int 34 nregs0 (-1) in
           let max_slot = ref (-1) in
           for k = 0 to nbody - 1 do
             if Char.code (Bytes.get cls k) = cls_clear then reuse_ok := false;
@@ -2767,7 +3061,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
               end
           done;
           let nslots = !max_slot + 1 in
-          let reg_of_slot = Array.make nslots (-1) in
+          let reg_of_slot = scratch_int 35 nslots (-1) in
           for r = 0 to nregs0 - 1 do
             let sl = slot_of_reg.(r) in
             if sl >= 0 then begin
@@ -2781,46 +3075,47 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
              allocation in a summary worker. *)
           if nslots > 2048 then reuse_ok := false;
           let adj =
-            Bytes.make (if !reuse_ok then nslots * nslots else 0) '\x00'
+            scratch_bytes 14 (if !reuse_ok then nslots * nslots else 0)
+              '\x00'
           in
-          let active = Bytes.make nslots '\x00' in
-          for b = 0 to nblocks - 1 do
-            walk b (fun k ->
-                if
-                  arg.(k) >= 0 && arg.(k) < nregs0
-                  && not (has danger arg.(k))
-                then
-                  Bytes.set dead k '\x01'
-                else if !reuse_ok && arg.(k) >= 0 && arg.(k) < nregs0 then begin
-                  (* A surviving mirror: its slot is a node, and it
-                     interferes with the slot of every register in
-                     danger just after the store. A danger register
-                     with no mirror is not rooted by this frame at
-                     all, so there is no slot to protect. *)
-                  let sl = slot_of_reg.(arg.(k)) in
-                  if sl >= 0 then begin
-                    Bytes.set active sl '\x01';
-                    for w = 0 to words - 1 do
-                      let rec bits x bit =
-                        if x <> 0 then begin
-                          if x land 1 <> 0 then begin
-                            let r = (w * 60) + bit in
-                            if r < nregs0 then begin
-                              let o = slot_of_reg.(r) in
-                              if o >= 0 && o <> sl then begin
-                                Bytes.set adj ((sl * nslots) + o) '\x01';
-                                Bytes.set adj ((o * nslots) + sl) '\x01'
-                              end
-                            end
-                          end;
-                          bits (x lsr 1) (bit + 1)
-                        end
-                      in
-                      bits danger.(w) 0
-                    done
+          let active = scratch_bytes 8 nslots '\x00' in
+          let rec danger_bits sl w x bit =
+            if x <> 0 then begin
+              if x land 1 <> 0 then begin
+                let r = (w * 60) + bit in
+                if r < nregs0 then begin
+                  let o = slot_of_reg.(r) in
+                  if o >= 0 && o <> sl then begin
+                    Bytes.unsafe_set adj ((sl * nslots) + o) '\x01';
+                    Bytes.unsafe_set adj ((o * nslots) + sl) '\x01'
                   end
-                end)
-          done;
+                end
+              end;
+              danger_bits sl w (x lsr 1) (bit + 1)
+            end
+          in
+          let note k =
+            if
+              arg.(k) >= 0 && arg.(k) < nregs0
+              && not (has danger arg.(k))
+            then
+              Bytes.set dead k '\x01'
+            else if !reuse_ok && arg.(k) >= 0 && arg.(k) < nregs0 then begin
+              (* A surviving mirror: its slot is a node, and it
+                 interferes with the slot of every register in
+                 danger just after the store. A danger register
+                 with no mirror is not rooted by this frame at
+                 all, so there is no slot to protect. *)
+              let sl = slot_of_reg.(arg.(k)) in
+              if sl >= 0 then begin
+                Bytes.set active sl '\x01';
+                for w = 0 to words - 1 do
+                  danger_bits sl w danger.(w) 0
+                done
+              end
+            end
+          in
+          for b = 0 to nblocks - 1 do walk b note done;
           if !reuse_ok && nslots > 0 then begin
             let nodes = ref [] in
             for sl = nslots - 1 downto 0 do
@@ -2829,7 +3124,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
             match !nodes with
             | [] -> ()
             | nodes ->
-                let deg = Array.make nslots 0 in
+                let deg = scratch_int 36 nslots 0 in
                 List.iter
                   (fun sl ->
                     List.iter
@@ -2849,7 +3144,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                     nodes
                 in
                 let table = Array.make nslots 0 in
-                let used = Array.make (List.length nodes + 1) 0 in
+                let used = scratch_int 37 (List.length nodes + 1) 0 in
                 let stamp = ref 0 in
                 List.iter
                   (fun sl ->
@@ -2973,12 +3268,10 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       let ok = cfg_ok in
       (* How often each register is read, so a flag register with a
          second reader is not a check this pass recognises. *)
-      let uses = Array.make nregs0 0 in
-      for k = 0 to nbody - 1 do
-        for i = op_start.(k) to op_start.(k + 1) - 1 do
-          let r = !operands.(i) in
-          uses.(r) <- uses.(r) + 1
-        done
+      let uses = scratch_int 38 nregs0 0 in
+      for i = 0 to !nop - 1 do
+        let r = !operands.(i) in
+        uses.(r) <- uses.(r) + 1
       done;
       let transparent k =
         call_a.(k) >= 0
@@ -3007,7 +3300,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
          register, and the ok label the branch names sitting right
          behind it with no other reference. [dest] is the label
          line the branch takes when the flag is set, or -1. *)
-      let dest = Array.make nbody (-1) in
+      let dest = scratch_int 39 nbody (-1) in
       let ncheck = ref 0 in
       for k = 0 to nbody - 3 do
         if
@@ -3024,7 +3317,17 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         end
       done;
       if !ok && !ncheck > 0 then begin
-        let removed = Bytes.make nbody '\x00' in
+        let removed = scratch_bytes 9 nbody '\x00' in
+        (* Scratch the checks share. Each of ococ's 292,508 checks
+           used to allocate a colour byte a body line and three
+           tables a register, so a function with forty checks paid
+           for its whole body forty times to walk regions of a few
+           lines; the colour table is cleared by the lines the walk
+           actually visited, and the register tables by a fill. *)
+        let color = scratch_bytes 10 nbody '\x00' in
+        let private_ = scratch_bytes 11 nregs0 '\x00' in
+        let tainted = scratch_bytes 12 nregs0 '\x00' in
+        let block_taint = scratch_bytes 13 nregs0 '\x00' in
         (* The function's exception exit, by the name the generator
            always spells it with. Only a check aimed there may
            defer to a return. *)
@@ -3076,7 +3379,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                  return, falling off the end, or simply too much
                  code all keep this check. *)
               let region = ref [] and bad = ref false and nregion = ref 0 in
-              let color = Bytes.make nbody '\x00' in
+              let visited = ref [] in
               let rec walk k =
                 if !bad then ()
                 else if k < 0 || k >= nbody then bad := true
@@ -3088,6 +3391,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 else if Bytes.get color k = '\x02' then ()
                 else begin
                   Bytes.set color k '\x01';
+                  visited := k :: !visited;
                   if dest.(k) >= 0 then walk (k + 2)
                   else begin
                     region := k :: !region;
@@ -3106,14 +3410,15 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 end
               in
               walk (ci + 2);
+              List.iter (fun k -> Bytes.unsafe_set color k '\x00') !visited;
               if not !bad then begin
                 (* Private blocks and tainted words, to a fixpoint
                    over the region because branches merge and a
                    store may sit below the load that reads it in
                    text order. *)
-                let private_ = Bytes.make nregs0 '\x00' in
-                let tainted = Bytes.make nregs0 '\x00' in
-                let block_taint = Bytes.make nregs0 '\x00' in
+                Bytes.fill private_ 0 nregs0 '\x00';
+                Bytes.fill tainted 0 nregs0 '\x00';
+                Bytes.fill block_taint 0 nregs0 '\x00';
                 let reg_of_line k =
                   if def_e.(k) >= 0 then (entry def_e.(k)).sn_reg else -1
                 in
@@ -3246,15 +3551,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     end
   in
   dce_lap __t 10;
-  let by_reg_start = Array.make (!nregs + 1) 0 in
+  let by_reg_start = scratch_int 40 (!nregs + 1) 0 in
   for i = 0 to !nby - 1 do
     by_reg_start.(by_r.(i) + 1) <- by_reg_start.(by_r.(i) + 1) + 1
   done;
   for i = 1 to !nregs do
     by_reg_start.(i) <- by_reg_start.(i) + by_reg_start.(i - 1)
   done;
-  let by_reg_flat = Array.make by_reg_start.(!nregs) 0 in
-  let cursor = Array.copy by_reg_start in
+  let by_reg_flat = scratch_int 42 by_reg_start.(!nregs) 0 in
+  let cursor = scratch_int 43 (!nregs + 1) 0 in
+  Array.blit by_reg_start 0 cursor 0 (!nregs + 1);
   (* Reverse line order, because the old pass collected these edges
      as a list and filled the table walking it as it stood. The
      worklist does not care which of a register's lines it meets
@@ -3266,13 +3572,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   done;
   let c_blob, c_offsets =
     blob_of
-      [ cls; pack_ints_signed arg; pack_ints op_start;
-        pack_ints (Array.sub !operands 0 !nop);
-        pack_ints_signed load;
+      [ Bytes.sub cls 0 nbody; pack_ints_upto true arg nbody;
+        pack_ints_upto false op_start (nbody + 1);
+        pack_ints_upto false !operands !nop;
+        pack_ints_upto true load nbody;
         pack_ints_signed (Array.of_list (List.rev !carry_loads));
-        pack_ints by_reg_start; pack_ints by_reg_flat;
+        pack_ints_upto false by_reg_start (!nregs + 1);
+        pack_ints_upto false by_reg_flat by_reg_start.(!nregs);
         pack_ints !shadow_colors ]
   in
+  cls_toks.(0) <- !tok_a; cls_toks.(1) <- !tok_b; cls_toks.(2) <- !tok_e;
   dce_lap __t 11;
   { c_blob; c_arg_off = c_offsets.(1); c_op_start_off = c_offsets.(2);
     c_operands_off = c_offsets.(3); c_load_off = c_offsets.(4);
@@ -5145,13 +5454,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      spells six integers for each of 77k items. Digits are built
      backwards in a scratch that outlives the emit. *)
   let int_scratch = Bytes.create 20 in
+  let rec add_int_go n pos =
+    Bytes.unsafe_set int_scratch pos (Char.unsafe_chr (48 + (n mod 10)));
+    if n >= 10 then add_int_go (n / 10) (pos - 1) else pos
+  in
   let add_int buf n =
-    let rec go n pos =
-      Bytes.unsafe_set int_scratch pos
-        (Char.unsafe_chr (48 + (n mod 10)));
-      if n >= 10 then go (n / 10) (pos - 1) else pos
-    in
-    let first = go (abs n) 19 in
+    let first = add_int_go (abs n) 19 in
     if n < 0 then Buffer.add_char buf '-';
     Buffer.add_subbytes buf int_scratch first (20 - first)
   in
@@ -5265,6 +5573,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      for mirrors and the prologue window, because emission had
      stopped examining ordinary lines on purpose and this change
      should give back as little of that as it can. *)
+  (* One function's mirrors and reloads, flat, in buffers the emit
+     reuses: line, slot, the prefix span up to the number, and
+     where the rest of the line sits. *)
+  let mir = ref (Array.make (6 * 256) 0) in
   let shadow_rewrites fi it g =
     if not shadow_shrink then [||]
     else
@@ -5273,24 +5585,33 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       | Some c ->
           let text = texts.(fi) and p = parsed.(fi) in
           let n = Bytes.length g.g_kept in
-          let span_starts a b pat =
-            let m = String.length pat in
-            b - a >= m
-            && (let rec go k =
-                  k = m || (text.[a + k] = pat.[k] && go (k + 1))
-                in
-                go 0)
+          let span_starts a b pat = span_starts text a b pat in
+          let dig_v = ref (-1) and dig_e = ref 0 in
+          let rec digits_go i b v =
+            if
+              i < b
+              && String.unsafe_get text i >= '0'
+              && String.unsafe_get text i <= '9'
+            then
+              digits_go (i + 1) b
+                ((v * 10) + Char.code (String.unsafe_get text i) - 48)
+            else begin
+              dig_v := v;
+              dig_e := i
+            end
           in
           let digits a b =
-            (* An integer at [a], and where it ends; [(-1, a)] when
-               there is not one. *)
-            let rec go i v =
-              if i < b && text.[i] >= '0' && text.[i] <= '9' then
-                go (i + 1) ((v * 10) + Char.code text.[i] - 48)
-              else (v, i)
-            in
-            if a < b && text.[a] >= '0' && text.[a] <= '9' then go a 0
-            else (-1, a)
+            (* An integer at [a] in [dig_v], -1 when there is not
+               one, and where it ends in [dig_e]. *)
+            if
+              a < b
+              && String.unsafe_get text a >= '0'
+              && String.unsafe_get text a <= '9'
+            then digits_go a b 0
+            else begin
+              dig_v := -1;
+              dig_e := a
+            end
           in
           let push = ref None and state_load = ref (-1) in
           let top = ref None in
@@ -5310,14 +5631,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 in
                 let plain_pat = "    v_shadow = call @ocaml_gc_shadow_push(" in
                 if span_starts a z st_pat then begin
-                  let v, e = digits (a + String.length st_pat) z in
-                  if v >= 0 && e + 1 = z && text.[e] = ')' then
-                    push := Some (b, v, st_pat, e, z, true)
+                  digits (a + String.length st_pat) z;
+                  if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
+                    push := Some (b, !dig_v, a, a + String.length st_pat, !dig_e, z, true)
                 end
                 else if span_starts a z plain_pat then begin
-                  let v, e = digits (a + String.length plain_pat) z in
-                  if v >= 0 && e + 1 = z && text.[e] = ')' then
-                    push := Some (b, v, plain_pat, e, z, false)
+                  digits (a + String.length plain_pat) z;
+                  if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
+                    push := Some (b, !dig_v, a, a + String.length plain_pat, !dig_e, z, false)
                 end
                 else if span_starts a z "    v_shadow_st = load " then
                   state_load := b
@@ -5325,46 +5646,67 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   span_starts a z "    v_shadow_top = add v_shadow, "
                 then begin
                   let pat = "    v_shadow_top = add v_shadow, " in
-                  let v, e = digits (a + String.length pat) z in
-                  if v >= 0 && e = z then top := Some (b, v, z)
+                  digits (a + String.length pat) z;
+                  if !dig_v >= 0 && !dig_e = z then
+                    top := Some (b, !dig_v, a, a + String.length pat, z)
                 end
               end
             end
           done;
           match !push with
           | None -> [||]
-          | Some (push_b, size, push_pat, push_e, push_z, is_st) ->
+          | Some (push_b, size, push_pa, push_pb, push_e, push_z, is_st) ->
               if
                 (match !top with
-                 | Some (_, bytes, _) -> bytes <> 8 * size
+                 | Some (_, bytes, _, _, _) -> bytes <> 8 * size
                  | None -> false)
                 || size = 0
               then [||]
               else begin
                 let present = Bytes.make size '\x00' in
                 let ok = ref true in
-                (* Two scans of the kept and class bytes rather than
-                   a list of every mirror: ococ has 576,691 of them,
-                   and holding a tuple and a finished replacement
-                   string for each one that moves was most of what
-                   the shrink added to emission's allocation. A
-                   rewrite now carries only what printing it needs
-                   -- the line, whether its references count, the
-                   prefix up to the number, the number, and where
-                   the rest of the original line sits -- and the
-                   second scan builds rewrites for moved mirrors
-                   alone. *)
-                let scan_mirrors f =
-                  (* Mirrors and reloads in one scan, because they name
-                     the same slots and a renumbering that moved one
-                     without the other would have the reload reading a
-                     neighbour's value. A reload's prefix carries its
-                     register, so the callback receives it as written
-                     rather than as a constant. A slot only a reload
-                     names still counts as present: the mirror walk
-                     should have kept its mirror, and if some other
-                     pass deleted it the frame must not shrink the
-                     slot away underneath the load. *)
+                (* One scan of the kept and class bytes, into the
+                   flat buffers above. This was two scans, on the
+                   grounds that holding a tuple and a finished
+                   string a mirror was most of what the shrink
+                   added to emission -- but reloads have since
+                   joined mirrors here, some 1.4M kept lines
+                   between them on ococ 0.1.181, and the second
+                   scan re-read every one, searched each reload's
+                   line for its pattern again and cut its prefix
+                   out of the text a second time, the first copy
+                   having been thrown away unread. Flat integers
+                   are not the tuple the old comment refused: a
+                   rewrite still carries only what printing it
+                   needs, and the prefix is a span of the original
+                   line rather than a string. *)
+                let nmir = ref 0 in
+                let () =
+                  (* Mirrors and reloads in one scan, because they
+                     name the same slots and a renumbering that
+                     moved one without the other would have the
+                     reload reading a neighbour's value. A slot
+                     only a reload names still counts as present:
+                     the mirror walk should have kept its mirror,
+                     and if some other pass deleted it the frame
+                     must not shrink the slot away underneath the
+                     load. *)
+                  let record b slot pa pb e z =
+                    if 6 * (!nmir + 1) > Array.length !mir then begin
+                      let bigger = Array.make (2 * Array.length !mir) 0 in
+                      Array.blit !mir 0 bigger 0 (6 * !nmir);
+                      mir := bigger
+                    end;
+                    let o = 6 * !nmir in
+                    !mir.(o) <- b;
+                    !mir.(o + 1) <- slot;
+                    !mir.(o + 2) <- pa;
+                    !mir.(o + 3) <- pb;
+                    !mir.(o + 4) <- e;
+                    !mir.(o + 5) <- z;
+                    incr nmir;
+                    Bytes.unsafe_set present slot '\x01'
+                  in
                   for b = 0 to n - 1 do
                     let tag = Char.code (Bytes.unsafe_get c.c_blob b) in
                     if
@@ -5372,44 +5714,54 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                       && (tag = cls_shadow || tag = cls_reload
                           || tag = cls_clear)
                     then begin
-                      let a, z = line_range text p (it.i_head + 1 + b) in
+                      let li = it.i_head + 1 + b in
+                      let a = packed_get p.p_off li in
+                      let z =
+                        if li + 1 < p.p_nlines then packed_get p.p_off (li + 1) - 1
+                        else if p.p_ends_nl then String.length text - 1
+                        else String.length text
+                      in
                       if tag = cls_shadow || tag = cls_clear then begin
                         let pat = "    store v_shadow+" in
                         if not (span_starts a z pat) then ok := false
                         else begin
-                          let off, e = digits (a + String.length pat) z in
+                          digits (a + String.length pat) z;
                           if
-                            off < 0 || off mod 8 <> 0 || off / 8 >= size
-                            || e >= z || text.[e] <> ','
+                            !dig_v < 0 || !dig_v mod 8 <> 0
+                            || !dig_v / 8 >= size || !dig_e >= z
+                            || String.unsafe_get text !dig_e <> ','
                           then ok := false
-                          else f b (off / 8) pat e z
+                          else
+                            record b (!dig_v / 8) a
+                              (a + String.length pat) !dig_e z
                         end
                       end
                       else begin
                         let pat = " = load v_shadow+" in
                         let rec find i =
                           if i + String.length pat > z then -1
-                          else if span_starts i z pat then i
+                          else if
+                            String.unsafe_get text i = ' '
+                            && span_starts i z pat
+                          then i
                           else find (i + 1)
                         in
                         let i = find a in
                         if i < 0 then ok := false
                         else begin
                           let d = i + String.length pat in
-                          let off, e = digits d z in
+                          digits d z;
                           if
-                            off < 0 || off mod 8 <> 0 || off / 8 >= size
-                            || e >= z || text.[e] <> ' '
+                            !dig_v < 0 || !dig_v mod 8 <> 0
+                            || !dig_v / 8 >= size || !dig_e >= z
+                            || String.unsafe_get text !dig_e <> ' '
                           then ok := false
-                          else
-                            f b (off / 8) (String.sub text a (d - a)) e z
+                          else record b (!dig_v / 8) a d !dig_e z
                         end
                       end
                     end
                   done
                 in
-                scan_mirrors (fun _ slot _ _ _ ->
-                    Bytes.unsafe_set present slot '\x01');
                 if not !ok then [||]
                 else begin
                   let mapping = Array.make size (-1) in
@@ -5488,21 +5840,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                       ("    v_shadow = load v_shadow_st+40 as i64\n", 1)
                     else begin
                       let b = Buffer.create 512 in
-                      Printf.bprintf b
-                        "    v_shadow = load v_shadow_st+40 as i64\n\
-                         \    v_shadow_nt = add v_shadow, %d\n\
-                         \    v_shadow_end = load v_shadow_st+48 as i64\n\
-                         \    v_shadow_over = sgt v_shadow_nt, v_shadow_end\n\
-                         \    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK\n\
-                         L_SHADOW_OVER:\n\
-                         \    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n\
-                         \    jmp L_SHADOW_DONE\n\
-                         L_SHADOW_OK:\n\
-                         \    store v_shadow_st+40, v_shadow_nt as i64\n"
-                        (8 * !next) !next;
+                      Buffer.add_string b
+                        "    v_shadow = load v_shadow_st+40 as i64\n    v_shadow_nt = add v_shadow, ";
+                      add_int b (8 * !next);
+                      Buffer.add_string b
+                        "\n    v_shadow_end = load v_shadow_st+48 as i64\n    v_shadow_over = sgt v_shadow_nt, v_shadow_end\n    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK\nL_SHADOW_OVER:\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, ";
+                      add_int b !next;
+                      Buffer.add_string b
+                        ")\n    jmp L_SHADOW_DONE\nL_SHADOW_OK:\n    store v_shadow_st+40, v_shadow_nt as i64\n";
                       for slot = 0 to !next - 1 do
-                        Printf.bprintf b
-                          "    store v_shadow+%d, 0 as i64\n" (8 * slot)
+                        Buffer.add_string b "    store v_shadow+";
+                        add_int b (8 * slot);
+                        Buffer.add_string b ", 0 as i64\n"
                       done;
                       Buffer.add_string b "L_SHADOW_DONE:\n";
                       (Buffer.contents b, 11 + !next)
@@ -5545,48 +5894,79 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                     a
                   end
                   else begin
-                    let rs =
-                      ref
-                        [
-                          (if inline then
-                             (* References follow the shape: the
-                                overflow branch still calls the push,
-                                a frame of no slots calls nothing. *)
-                             ( push_b, !next > 0,
-                               `Text (inline_text ()) )
-                           else
-                             ( push_b, true,
-                               `Pieces (push_pat, !next, push_e, push_z)
-                             ));
-                        ]
+                    (* The mirrors are already in line order and the
+                       prologue contributes at most two lines, so the
+                       rewrites merge rather than sort: a list consed
+                       backwards, an array of it and a sort a
+                       function were a visible slice of emission for
+                       an order the scan had in hand. *)
+                    let push_rw =
+                      if inline then
+                        (* References follow the shape: the overflow
+                           branch still calls the push, a frame of no
+                           slots calls nothing. *)
+                        (push_b, !next > 0, `Text (inline_text ()))
+                      else
+                        ( push_b, true,
+                          `Pieces (push_pa, push_pb, !next, push_e, push_z) )
                     in
-                    (* A frame that kept its width keeps its top
-                       and its mirrors exactly as written -- the
+                    (* A frame that kept its width keeps its top and
+                       its mirrors exactly as written -- the
                        colouring may have permuted slots it did not
                        narrow, and the original numbering is as
                        correct as the permutation. *)
-                    if !next <> size then begin
-                      (match !top with
-                       | Some (top_b, _, z) ->
-                           rs :=
-                             ( top_b, false,
-                               `Pieces
-                                 ( "    v_shadow_top = add v_shadow, ",
-                                   8 * !next, z, z ) )
-                             :: !rs
-                       | None -> ());
-                      scan_mirrors (fun b slot pat e z ->
-                          if mapping.(slot) <> slot then
-                            rs :=
-                              ( b, false,
-                                `Pieces (pat, 8 * mapping.(slot), e, z) )
-                              :: !rs)
-                    end;
-                    let a = Array.of_list !rs in
-                    Array.sort
-                      (fun (x, _, _) (y, _, _) -> compare x y)
-                      a;
-                    a
+                    if !next = size then [| push_rw |]
+                    else begin
+                      let prologue =
+                        match !top with
+                        | Some (top_b, _, pa, pb, z) ->
+                            let top_rw =
+                              ( top_b, false,
+                                `Pieces (pa, pb, 8 * !next, z, z) )
+                            in
+                            if top_b < push_b then [ top_rw; push_rw ]
+                            else [ push_rw; top_rw ]
+                        | None -> [ push_rw ]
+                      in
+                      let moved = ref 0 in
+                      for i = 0 to !nmir - 1 do
+                        let slot = !mir.(6 * i + 1) in
+                        if mapping.(slot) <> slot then incr moved
+                      done;
+                      let a =
+                        Array.make (List.length prologue + !moved) push_rw
+                      in
+                      let w = ref 0 and pending = ref prologue in
+                      let put rw =
+                        a.(!w) <- rw;
+                        incr w
+                      in
+                      for i = 0 to !nmir - 1 do
+                        let o = 6 * i in
+                        let slot = !mir.(o + 1) in
+                        if mapping.(slot) <> slot then begin
+                          while
+                            match !pending with
+                            | (b, _, _) :: _ -> b < !mir.(o)
+                            | [] -> false
+                          do
+                            match !pending with
+                            | rw :: rest ->
+                                put rw;
+                                pending := rest
+                            | [] -> ()
+                          done;
+                          put
+                            ( !mir.(o), false,
+                              `Pieces
+                                ( !mir.(o + 2), !mir.(o + 3),
+                                  8 * mapping.(slot), !mir.(o + 4),
+                                  !mir.(o + 5) ) )
+                        end
+                      done;
+                      List.iter put !pending;
+                      a
+                    end
                   end
                 end
               end
@@ -5680,6 +6060,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     done;
     Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
   in
+  let kept_version =
+    if not shadow_shrink then "ocaml-sa-kept-6-noshadow\n"
+    else
+      "ocaml-sa-kept-6"
+      ^ (if shadow_reuse then "" else "-noreuse")
+      ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
+         else "-noinl")
+      ^ "\n"
+  in
   let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
        and extras: Digest.bytes hashes the bitmap where it stands,
@@ -5698,15 +6087,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        would share chunk stamps. The threshold is spelled out
        rather than implied by the version, since it is a knob and
        not a shape. *)
-    Buffer.add_string b
-      (if not shadow_shrink then "ocaml-sa-kept-6-noshadow\n"
-       else
-         "ocaml-sa-kept-6"
-         ^ (if shadow_reuse then "" else "-noreuse")
-         ^ (if shadow_inline then
-              "-inl" ^ string_of_int shadow_inline_max
-            else "-noinl")
-         ^ "\n");
+    Buffer.add_string b kept_version;
     Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
     List.iter
@@ -5952,8 +6333,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 flush b;
                 (match repl with
                  | `Delete -> decr nbody
-                 | `Pieces (prefix, number, ea, ez) ->
-                     Buffer.add_string out prefix;
+                 | `Pieces (pa, pb, number, ea, ez) ->
+                     Buffer.add_substring out texts.(fi) pa (pb - pa);
                      add_int out number;
                      Buffer.add_substring out texts.(fi) ea (ez - ea);
                      Buffer.add_char out '\n';
