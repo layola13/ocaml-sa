@@ -440,9 +440,16 @@ let new_func bounce =
           theorem rather than a convention the collector has to
           honour. *)
        Hashtbl.add t bounce Raw;
+       (* The reserved registers spell short -- v_sh the shadow
+          frame, v_shs its state, v_sht its top, v_ab the argument
+          buffer, v_gc the collector state -- because the frame
+          register alone occurs 1.56M times in ococ 0.1.181's
+          post-DCE SA and the long spellings were 18.1MB of its
+          216.8MB. A user binding always carries its number, so
+          these cannot collide with one. *)
        List.iter (fun r -> Hashtbl.add t r Raw)
-         [ "v_shadow"; "v_shadow_st"; "v_shadow_top"; "v_argbuf";
-           "v_gcstate" ];
+         [ "v_sh"; "v_shs"; "v_sht"; "v_ab";
+           "v_gc" ];
        t);
     carry_fields = Hashtbl.create 8; reload_n = 0;
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
@@ -621,7 +628,7 @@ let slot_of f reg =
 let mirror_reg f reg =
   let slot = slot_of f reg in
   f.lines <- f.lines + 1;
-  Buffer.add_string f.buf "    store v_shadow+";
+  Buffer.add_string f.buf "    store v_sh+";
   Buffer.add_string f.buf (string_of_int (8 * slot));
   Buffer.add_string f.buf ", ";
   Buffer.add_string f.buf reg;
@@ -669,7 +676,7 @@ let mirror f said line =
         match said with
         | Some k -> k
         | None ->
-            if reg = "v_shadow" || reg = "v_argbuf" then Raw
+            if reg = "v_sh" || reg = "v_ab" then Raw
             else if starts "load " then
               failwith
                 ("ocaml-sa: a load does not say whether it reads a value \
@@ -789,7 +796,7 @@ let emit_with said f fmt =
          the one letter these names share. *)
       (if String.length s > 2 && s.[0] = 'v' && s.[1] = '_' then begin
          let redefined =
-           starts_at s 0 "v_gcstate =" || starts_at s 0 "v_shadow_top ="
+           starts_at s 0 "v_gc =" || starts_at s 0 "v_sht ="
            || (starts_at s 0 "v_k"
                && (let rec digits i =
                      i < String.length s
@@ -906,18 +913,18 @@ let func_text f =
    top in any case. A function that wants the top has a frame,
    because the direct call that asks for it mirrors its result; if
    that ever stops being true the printer says so instead of naming
-   a [v_shadow] nobody pushed. *)
+   a [v_sh] nobody pushed. *)
 let entry_invariants f =
   let b = Buffer.create 128 in
   if f.uses_gc_state then
-    Printf.bprintf b "    v_gcstate = load %s+16576 as i64\n" f.bounce;
+    Printf.bprintf b "    v_gc = load %s+16576 as i64\n" f.bounce;
   if f.uses_shadow_top then begin
     if f.shadow_n = 0 then
       failwith
         "ocaml-sa: a function restores the shadow top without a \
          shadow frame of its own, so the end of its frame is not a \
          place the prologue can name";
-    Printf.bprintf b "    v_shadow_top = add v_shadow, %d\n" (8 * f.shadow_n)
+    Printf.bprintf b "    v_sht = add v_sh, %d\n" (8 * f.shadow_n)
   end;
   List.iter
     (fun (r, n) -> Printf.bprintf b "    %s = %Ld\n" r n)
@@ -1257,7 +1264,7 @@ let insert_reloads_inner f text =
       in
       for k = 0 to n - 1 do
         let a = tstart.(k) and b = lstop.(k) in
-        let is_mirror = starts_slice a b "store v_shadow+" in
+        let is_mirror = starts_slice a b "store v_sh+" in
         if defreg.(k) >= 0 then defs.(k) <- etracked.(defreg.(k));
         (* Collection points are DCE's: every call except the math
            externs and the shadow pushes. ocaml_modify_st joins the
@@ -1436,7 +1443,7 @@ let insert_reloads_inner f text =
              else
                match Hashtbl.find_opt f.shadow_slots name with
                | Some slot ->
-                   Printf.sprintf "    %s = load v_shadow+%d as i64\n"
+                   Printf.sprintf "    %s = load v_sh+%d as i64\n"
                      name (8 * slot)
                | None ->
                    failwith
@@ -1680,7 +1687,7 @@ let insert_reloads_inner f text =
                               carry field still reads through it. *)
                            plan :=
                              (k, Printf.sprintf
-                                   "    store v_shadow+%d, 0 as i64\n"
+                                   "    store v_sh+%d, 0 as i64\n"
                                    (8 * slot))
                              :: !plan
                        | _ -> ()
@@ -1733,7 +1740,7 @@ let insert_reloads_inner f text =
    checks the flag too. That was 513,574 lines and, worse, 256,787
    basic blocks of the program's 862,329 labels for the backend to
    verify and join. A handler is named by the branch itself now,
-   and the no-handler case branches to a single [L_EXNRET:] that
+   and the no-handler case branches to a single [L_XR:] that
    the function writes once at the end, where it also does the job
    the unconditional [L_END:] plus dummy return used to do.
 
@@ -1750,7 +1757,7 @@ let insert_reloads f text = time_it "gen:reloads" (fun () -> insert_reloads_inne
 let emit_exn_ret f =
   if f.exn_ret then begin
     f.exn_ret <- false;
-    label f "L_EXNRET";
+    label f "L_XR";
     emit f "return 1"
   end
 
@@ -1790,7 +1797,7 @@ let return_chunk f result =
    Function names keep the display first (ocaml_fn_part__Json_3),
    because DCE's pure-outline-helper rule matches the ocaml_fn_part_
    and ocaml_fn_array_fill_ prefixes literally, and that rule should
-   not have to learn about units. Registers need no key: v_shadow
+   not have to learn about units. Registers need no key: v_sh
    already repeats in every function, so registers were always
    function-local, and the per-unit counter only has to keep them
    unique inside one function. Slots are the one family that cannot
@@ -2611,17 +2618,17 @@ let exn_flag_off = 24
 let exn_val_off = 32
 
 (* After any call that can raise. The branch names its destination
-   directly -- the handler, or the function's one [L_EXNRET:] exit
+   directly -- the handler, or the function's one [L_XR:] exit
    (see [emit_exn_ret]) -- where it used to name a trampoline built
    for this check alone. *)
 let check_exn f =
   let flag = fresh f in
   emit_raw f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
-  let lok = fresh_label f "EXNOK" in
+  let lok = fresh_label f "XO" in
   let lraise =
     match f.handler with
     | Some l -> l
-    | None -> f.exn_ret <- true; "L_EXNRET"
+    | None -> f.exn_ret <- true; "L_XR"
   in
   emit f "br %s -> %s, %s" flag lraise lok;
   label f lok
@@ -2635,7 +2642,7 @@ let gc_state_reg f =
   ignore (fresh f);
   f.lines <- f.lines + 1;
   f.uses_gc_state <- true;
-  "v_gcstate"
+  "v_gc"
 
 (* The no-zero entry, and the only caller shape that may use it is
    [alloc_block] below (plus the float-array box, which is the same
@@ -6174,10 +6181,10 @@ and apply_regs f clos regs =
      and stored only immediately before the call. *)
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
-    (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
+    (fun i r -> emit f "store v_ab+%d, %s as i64" (8 * i) r)
     regs;
   let r = fresh f in
-  emit f "%s = call @ocaml_apply(%s, v_argbuf, %d, %s)" r clos
+  emit f "%s = call @ocaml_apply(%s, v_ab, %d, %s)" r clos
     (List.length regs) f.bounce;
   check_exn f;
   r
@@ -6238,7 +6245,7 @@ and apply_regs f clos regs =
 and apply_known f (name, _arity, bounces) clos regs =
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
-    (fun i r -> emit f "store v_argbuf+%d, %s as i64" (8 * i) r)
+    (fun i r -> emit f "store v_ab+%d, %s as i64" (8 * i) r)
     regs;
   let st = gc_state_reg f in
   (* The top to put back is the end of this frame, which the prologue
@@ -6252,9 +6259,9 @@ and apply_known f (name, _arity, bounces) clos regs =
   ignore (fresh f);
   f.lines <- f.lines + 1;
   f.uses_shadow_top <- true;
-  let top = "v_shadow_top" in
+  let top = "v_sht" in
   let r = fresh f in
-  emit f "%s = call @%s(%s, v_argbuf, %s)" r name clos f.bounce;
+  emit f "%s = call @%s(%s, v_ab, %s)" r name clos f.bounce;
   emit f "store %s+40, %s as i64" st top;
   let flag = fresh f in
   let lb = fresh_label f "BOUNCE" in
@@ -25108,7 +25115,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
     let name =
       Printf.sprintf "ocaml_init_%s_%d" ctx.uc_key ctx.uc_init
     in
-    let gb = rename "bounce" in
+    let gb = rename "b" in
     let g = new_func gb in
     let carry_param = rename "carry" in
     (match !carry with
@@ -25284,7 +25291,7 @@ let drop_settled_bounce_tests facts text =
       String.length s >= String.length p
       && starts_at s (String.length s - String.length p) p
     in
-    (* "    t4 = call @ocaml_fn_...(clos, v_argbuf, bounce)":
+    (* "    t4 = call @ocaml_fn_...(clos, v_ab, bounce)":
        the register written and the code named. *)
     let direct_call s =
       match find s " = call @ocaml_fn_" with
@@ -25317,7 +25324,7 @@ let drop_settled_bounce_tests facts text =
           | None -> None)
       | _ -> None
     in
-    let shadow s = starts_at s 0 "    store v_shadow+" in
+    let shadow s = starts_at s 0 "    store v_sh+" in
     (* The branches are found by offset and the text between the
        deletions is copied in spans, because splitting a unit into
        lines to delete a few hundred of them cost more frontend CPU
@@ -25458,7 +25465,7 @@ let drain_bodies () =
           b
     in
     let clos = rename "clos" and argp = rename "args" in
-    let bounce = rename "bounce" in
+    let bounce = rename "b" in
     let g = new_func bounce in
     (* The closure is an ordinary Value parameter now. It used to go
        unmirrored on the argument that only the entry reads it; DCE
@@ -25571,7 +25578,7 @@ let drain_bodies () =
     Printf.bprintf bodies "\n@%s(%s: i64, %s: i64, %s: i64) -> i64:\nL_ENTRY:\n"
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
-      Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+      Printf.bprintf bodies "    v_ab = stack_alloc %d\n" (8 * g.max_args);
     (* The check after the push is the Stack_overflow channel: an
        overflowed push answers 0 with the exception already pending,
        and the entry returns at once so the caller can restore its
@@ -25580,7 +25587,7 @@ let drain_bodies () =
        shrinks away takes the check with it. *)
     if g.shadow_n > 0 then
       Printf.bprintf bodies
-        "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET\nL_SHADOW_RET:\n    return 1\nL_SHADOW_GO:\n"
+        "    v_shs = load %s+16576 as i64\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
         bounce g.shadow_n;
     Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
@@ -25636,10 +25643,10 @@ let print_init_func out (name, gb, carry_param, g) =
   Printf.bprintf out "\n@%s(%s: i64, %s: i64) -> i64:\nL_ENTRY:\n" name gb
     carry_param;
   if g.max_args > 0 then
-    Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+    Printf.bprintf out "    v_ab = stack_alloc %d\n" (8 * g.max_args);
   if g.shadow_n > 0 then
     Printf.bprintf out
-      "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET\nL_SHADOW_RET:\n    return 1\nL_SHADOW_GO:\n"
+      "    v_shs = load %s+16576 as i64\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
       gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (insert_reloads g (func_text g))
@@ -25806,7 +25813,7 @@ let link ~source_name ?layout_file fragments =
         (fr.uf_fn_names @ fr.uf_inits))
     fragments;
   current_ctx := main_ctx;
-  let bounce = rename "bounce" in
+  let bounce = rename "b" in
   let f = new_func bounce in
   (* Main's root frame can only exist once the collector does, and
      make_bounce is what starts it. The frame size is not known until
@@ -25825,7 +25832,7 @@ let link ~source_name ?layout_file fragments =
   emit f "call @ocaml_main_bootstrap()";
   emit f "%s = call @ocaml_make_bounce()" bounce;
   f.shadow_on <- true;
-  emit f "v_shadow = call @ocaml_gc_shadow_push(OCAML_SA_SHADOW_SLOTS)";
+  emit f "v_sh = call @ocaml_gc_shadow_push(OCAML_SA_SHADOW_SLOTS)";
   (* The builtin identifiers live in the shared buffer, and the
      whole of main sits under the uncaught handler, so an exception
      nobody catches prints the stock diagnostic and exits 2. *)
@@ -25883,7 +25890,7 @@ let link ~source_name ?layout_file fragments =
              let name =
                Printf.sprintf "ocaml_init_segment_%d" main_ctx.uc_init
              in
-             let gb = rename "bounce" in
+             let gb = rename "b" in
              let g = new_func gb in
              let carry_param = rename "carry" in
              root_param g carry_param;
@@ -26023,7 +26030,7 @@ let link ~source_name ?layout_file fragments =
   let out = Buffer.create 8192 in
   Buffer.add_string out "\n@main() -> i32:\nL_ENTRY:\n";
   if f.max_args > 0 then
-    Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
+    Printf.bprintf out "    v_ab = stack_alloc %d\n" (8 * f.max_args);
   (* Fill in main's frame size, now that mirroring has counted it. *)
   let body = insert_reloads f (func_text f) in
   let needle = "OCAML_SA_SHADOW_SLOTS" in

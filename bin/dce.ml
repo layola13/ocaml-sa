@@ -1761,8 +1761,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      those comparisons are integer comparisons for the rest of the
      function. A missing bounce stays -1: the old code compared
      against "\000none", which no identifier can equal either. *)
-  let shadow_e = nt_intern_string names "v_shadow" in
-  let argbuf_e = nt_intern_string names "v_argbuf" in
+  let shadow_e = nt_intern_string names "v_sh" in
+  let argbuf_e = nt_intern_string names "v_ab" in
   let bounce_e =
     match bounce with Some b -> nt_intern_string names b | None -> -1
   in
@@ -2112,7 +2112,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     end
   done;
   let outlined_apply k =
-    (* call @ocaml_apply(clos, v_argbuf, n, bounce) on a closure
+    (* call @ocaml_apply(clos, v_ab, n, bounce) on a closure
        built here, whose code is an outlined helper. Whether the
        helper only allocates is the program's question; the summary
        records which helper to ask about. *)
@@ -2741,7 +2741,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        allocate before it roots what it was handed, and the
        trampoline says outright that the caller's frame holds the
        closure for the whole call;
-     - it was stored into v_argbuf with a call still ahead of it,
+     - it was stored into v_ab with a call still ahead of it,
        which is the same argument one step earlier: the argument
        buffer is stack, nothing scans it, and ocaml_apply's general
        loop copies closures before the callee mirrors its
@@ -3332,7 +3332,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
            always spells it with. Only a check aimed there may
            defer to a return. *)
         let exnret =
-          match nt_find names "L_EXNRET" 0 8 with
+          match nt_find names "L_XR" 0 4 with
           | -1 -> -1
           | e -> (entry e).sn_label
         in
@@ -5377,7 +5377,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                 if starts_with s "return" then incr returns;
                 let ok =
                   (match definition s with
-                   | Some ("v_shadow", rhs) ->
+                   | Some ("v_sh", rhs) ->
                        (call_target rhs = Some "ocaml_gc_shadow_push"
                         || call_target rhs = Some "ocaml_gc_shadow_push_st")
                    | Some (_, rhs) ->
@@ -5392,10 +5392,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                           that may not have survived. Arithmetic on a
                           frame the criteria already allow, so it
                           cannot make an empty chunk mean anything. *)
-                       || starts_with rhs "add v_shadow, "
+                       || starts_with rhs "add v_sh, "
                    | None -> false)
                   || (match store_shape s with
-                      | Some ("v_shadow", _) -> true
+                      | Some ("v_sh", _) -> true
                       | _ -> false)
                   || starts_with s "return "
                 in
@@ -5494,11 +5494,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
 
      Compaction is a renumbering, and the comment above this emit
      says the pass does not renumber, so the licence has to be
-     exact. [v_shadow] is a reserved name in generated code: the
+     exact. [v_sh] is a reserved name in generated code: the
      generator writes it in the prologue (the state load, the push,
-     and the end of the frame named as [v_shadow_top]) and in
+     and the end of the frame named as [v_sht]) and in
      mirror stores, and nowhere else -- a direct call restores
-     [v_shadow_top], never the frame itself, and hand-written
+     [v_sht], never the frame itself, and hand-written
      runtime functions are not classified and never reach here.
      This function still checks every shape it touches rather than
      trusting that: the push must be one of the two spellings the
@@ -5560,8 +5560,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      refuse an entry it might have allowed. Main's plain push
      stays a call too: it runs once, and it holds no state pointer
      this pass can name. The names the shape introduces --
-     v_shadow_nt and its kin, the L_SHADOW labels -- are reserved
-     the way v_shadow is, since a user binding always carries its
+     v_shn and its kin, the L_SHADOW labels -- are reserved
+     the way v_sh is, since a user binding always carries its
      unique suffix and a fresh label always carries its number.
 
      Identity needs no record here either. The inlined text is a
@@ -5625,11 +5625,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
           for b = 0 to min n 16 - 1 do
             if Bytes.unsafe_get g.g_kept b <> '\x00' then begin
               let a, z = line_range text p (it.i_head + 1 + b) in
-              if span_starts a z "    v_shadow" then begin
+              if span_starts a z "    v_sh" then begin
                 let st_pat =
-                  "    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, "
+                  "    v_sh = call @ocaml_gc_shadow_push_st(v_shs, "
                 in
-                let plain_pat = "    v_shadow = call @ocaml_gc_shadow_push(" in
+                let plain_pat = "    v_sh = call @ocaml_gc_shadow_push(" in
                 if span_starts a z st_pat then begin
                   digits (a + String.length st_pat) z;
                   if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
@@ -5640,12 +5640,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
                     push := Some (b, !dig_v, a, a + String.length plain_pat, !dig_e, z, false)
                 end
-                else if span_starts a z "    v_shadow_st = load " then
+                else if span_starts a z "    v_shs = load " then
                   state_load := b
                 else if
-                  span_starts a z "    v_shadow_top = add v_shadow, "
+                  span_starts a z "    v_sht = add v_sh, "
                 then begin
-                  let pat = "    v_shadow_top = add v_shadow, " in
+                  let pat = "    v_sht = add v_sh, " in
                   digits (a + String.length pat) z;
                   if !dig_v >= 0 && !dig_e = z then
                     top := Some (b, !dig_v, a, a + String.length pat, z)
@@ -5722,7 +5722,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         else String.length text
                       in
                       if tag = cls_shadow || tag = cls_clear then begin
-                        let pat = "    store v_shadow+" in
+                        let pat = "    store v_sh+" in
                         if not (span_starts a z pat) then ok := false
                         else begin
                           digits (a + String.length pat) z;
@@ -5737,7 +5737,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         end
                       end
                       else begin
-                        let pat = " = load v_shadow+" in
+                        let pat = " = load v_sh+" in
                         let rec find i =
                           if i + String.length pat > z then -1
                           else if
@@ -5837,23 +5837,23 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   in
                   let inline_text () =
                     if !next = 0 then
-                      ("    v_shadow = load v_shadow_st+40 as i64\n", 1)
+                      ("    v_sh = load v_shs+40 as i64\n", 1)
                     else begin
                       let b = Buffer.create 512 in
                       Buffer.add_string b
-                        "    v_shadow = load v_shadow_st+40 as i64\n    v_shadow_nt = add v_shadow, ";
+                        "    v_sh = load v_shs+40 as i64\n    v_shn = add v_sh, ";
                       add_int b (8 * !next);
                       Buffer.add_string b
-                        "\n    v_shadow_end = load v_shadow_st+48 as i64\n    v_shadow_over = sgt v_shadow_nt, v_shadow_end\n    br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK\nL_SHADOW_OVER:\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, ";
+                        "\n    v_she = load v_shs+48 as i64\n    v_sho = sgt v_shn, v_she\n    br v_sho -> L_SH_OVER, L_SH_OK\nL_SH_OVER:\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, ";
                       add_int b !next;
                       Buffer.add_string b
-                        ")\n    jmp L_SHADOW_DONE\nL_SHADOW_OK:\n    store v_shadow_st+40, v_shadow_nt as i64\n";
+                        ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn as i64\n";
                       for slot = 0 to !next - 1 do
-                        Buffer.add_string b "    store v_shadow+";
+                        Buffer.add_string b "    store v_sh+";
                         add_int b (8 * slot);
                         Buffer.add_string b ", 0 as i64\n"
                       done;
-                      Buffer.add_string b "L_SHADOW_DONE:\n";
+                      Buffer.add_string b "L_SH_DONE:\n";
                       (Buffer.contents b, 11 + !next)
                     end
                   in
@@ -5871,10 +5871,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         in
                         if
                           line (push_b + 1)
-                          = "    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET"
-                          && line (push_b + 2) = "L_SHADOW_RET:"
+                          = "    br v_sh -> L_SH_GO, L_SH_RET"
+                          && line (push_b + 2) = "L_SH_RET:"
                           && line (push_b + 3) = "    return 1"
-                          && line (push_b + 4) = "L_SHADOW_GO:"
+                          && line (push_b + 4) = "L_SH_GO:"
                         then [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
                         else []
                       end

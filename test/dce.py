@@ -231,16 +231,16 @@ let () =
 }
 
 
-MIRROR = re.compile(r"^    store v_shadow\+(\d+), ")
-TOP = re.compile(r"^    v_shadow_top = add v_shadow, (\d+)$")
+MIRROR = re.compile(r"^    store v_sh\+(\d+), ")
+TOP = re.compile(r"^    v_sht = add v_sh, (\d+)$")
 
 
 DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.*)$")
 CALL = re.compile(r"call @([A-Za-z0-9_]+)")
 REG = re.compile(r"\b(v_[A-Za-z0-9_]+|t\d+)\b")
-MIRROR_REG = re.compile(r"^store v_shadow\+(\d+), ([A-Za-z_][A-Za-z0-9_]*) as i64$")
+MIRROR_REG = re.compile(r"^store v_sh\+(\d+), ([A-Za-z_][A-Za-z0-9_]*) as i64$")
 RELOAD_REG = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_]*) = load v_shadow\+(\d+) as i64$")
+    r"^([A-Za-z_][A-Za-z0-9_]*) = load v_sh\+(\d+) as i64$")
 
 
 def check_shadow_reuse(name, func, body, fails):
@@ -253,7 +253,7 @@ def check_shadow_reuse(name, func, body, fails):
     on the emitted text, independently: one backward walk of the
     control-flow graph carrying live and danger sets, where danger
     means a call ahead can still catch the register mattering (live
-    after the call, an operand of it, or stored into v_argbuf with
+    after the call, an operand of it, or stored into v_ab with
     a call ahead; shadow pushes and sa_math_ externs do not
     collect). At every mirror store, no other register in danger
     just after the store may mirror to the same slot. The emitted
@@ -289,7 +289,7 @@ def check_shadow_reuse(name, func, body, fails):
             regs_of.setdefault(mslot[k], set()).add(mreg[k])
             continue
         m = RELOAD_REG.match(line)
-        if m and m.group(1) != "v_shadow":
+        if m and m.group(1) != "v_sh":
             kind[k] = "reload"
             mreg[k] = m.group(1)
             mslot[k] = int(m.group(2)) // 8
@@ -323,7 +323,7 @@ def check_shadow_reuse(name, func, body, fails):
                 and not fn.startswith("sa_math_")
         elif "call_indirect " in line or rhs.startswith("call "):
             collects[k] = True
-        argbuf[k] = line.startswith("store v_argbuf+")
+        argbuf[k] = line.startswith("store v_ab+")
     for k in range(n):
         if kind[k] == "reload":
             if mreg[k] not in slot_of:
@@ -393,7 +393,7 @@ def check_shadow_reuse(name, func, body, fails):
                 # neighbour's mirror clobber.
                 live.add(mreg[k])
                 danger.add(mreg[k])
-                live.add("v_shadow")
+                live.add("v_sh")
                 continue
             if defn[k]:
                 live.discard(defn[k])
@@ -404,7 +404,7 @@ def check_shadow_reuse(name, func, body, fails):
             ab = argbuf[k] and call_ahead and not collects[k]
             for r in ops[k]:
                 live.add(r)
-                if collects[k] or (ab and r != "v_argbuf"):
+                if collects[k] or (ab and r != "v_ab"):
                     danger.add(r)
         return frozenset(live), frozenset(danger)
 
@@ -477,10 +477,10 @@ def check_shadow_reuse(name, func, body, fails):
     return shared
 
 
-ENTRY_LOAD = "v_shadow = load v_shadow_st+40 as i64"
+ENTRY_LOAD = "v_sh = load v_shs+40 as i64"
 PUSH_STRIPPED = re.compile(
-    r"^v_shadow = call @ocaml_gc_shadow_push(?:_st\(v_shadow_st, |\()(\d+)\)$")
-ZERO_STORE = re.compile(r"^store v_shadow\+(\d+), 0 as i64$")
+    r"^v_sh = call @ocaml_gc_shadow_push(?:_st\(v_shs, |\()(\d+)\)$")
+ZERO_STORE = re.compile(r"^store v_sh\+(\d+), 0 as i64$")
 
 
 def check_shadow_entry(name, func, body, fails):
@@ -517,41 +517,41 @@ def check_shadow_entry(name, func, body, fails):
         if zeros and not calls:
             fails.append(f"{name}: {func} zeroes a frame it did not inline")
         if calls and "ocaml_gc_shadow_push_st" in body[calls[0][0]]:
-            want = ["br v_shadow -> L_SHADOW_GO, L_SHADOW_RET",
-                    "L_SHADOW_RET:", "return 1", "L_SHADOW_GO:"]
+            want = ["br v_sh -> L_SH_GO, L_SH_RET",
+                    "L_SH_RET:", "return 1", "L_SH_GO:"]
             if body[calls[0][0]+1:calls[0][0]+5] != want:
                 fails.append(f"{name}: {func} pushes without the "
                              f"Stack_overflow check")
         return (calls[0][1], "call") if calls else (None, None)
     i = loads[0]
-    if not any(line.startswith("v_shadow_st = load ") for line in body[:i]):
+    if not any(line.startswith("v_shs = load ") for line in body[:i]):
         fails.append(f"{name}: {func} inlines without a state pointer")
-    if i + 1 >= len(body) or not body[i + 1].startswith("v_shadow_nt = "):
+    if i + 1 >= len(body) or not body[i + 1].startswith("v_shn = "):
         # No slots: the load is the whole entry, and nothing else
         # may push or zero.
         if calls or zeros:
             fails.append(
                 f"{name}: {func} loads a top and also pushes or zeroes")
         return 0, "inline"
-    m = re.match(r"^v_shadow_nt = add v_shadow, (\d+)$", body[i + 1])
+    m = re.match(r"^v_shn = add v_sh, (\d+)$", body[i + 1])
     if not m or int(m.group(1)) % 8 or int(m.group(1)) == 0:
         fails.append(f"{name}: {func} bumps by {body[i + 1]!r}")
         return None, None
     n = int(m.group(1)) // 8
     want = [ENTRY_LOAD,
-            f"v_shadow_nt = add v_shadow, {8 * n}",
-            "v_shadow_end = load v_shadow_st+48 as i64",
-            "v_shadow_over = sgt v_shadow_nt, v_shadow_end",
-            "br v_shadow_over -> L_SHADOW_OVER, L_SHADOW_OK",
-            "L_SHADOW_OVER:",
-            f"v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, {n})",
-            "jmp L_SHADOW_DONE",
-            "L_SHADOW_OK:",
-            "store v_shadow_st+40, v_shadow_nt as i64",
-            ] + [f"store v_shadow+{8 * slot}, 0 as i64"
-                 for slot in range(n)] + ["L_SHADOW_DONE:",
-            "br v_shadow -> L_SHADOW_GO, L_SHADOW_RET",
-            "L_SHADOW_RET:", "return 1", "L_SHADOW_GO:"]
+            f"v_shn = add v_sh, {8 * n}",
+            "v_she = load v_shs+48 as i64",
+            "v_sho = sgt v_shn, v_she",
+            "br v_sho -> L_SH_OVER, L_SH_OK",
+            "L_SH_OVER:",
+            f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {n})",
+            "jmp L_SH_DONE",
+            "L_SH_OK:",
+            "store v_shs+40, v_shn as i64",
+            ] + [f"store v_sh+{8 * slot}, 0 as i64"
+                 for slot in range(n)] + ["L_SH_DONE:",
+            "br v_sh -> L_SH_GO, L_SH_RET",
+            "L_SH_RET:", "return 1", "L_SH_GO:"]
     if body[i:i + len(want)] != want:
         got = body[i:i + len(want)]
         at = next((k for k in range(max(len(got), len(want)))
@@ -635,8 +635,8 @@ def check_shadow_frames(name, sa, fails):
             # position. Functions with an inlined entry and a clear
             # keep the clear's slot in the frame either way, which is
             # what the width check reads here.
-            if "L_SHADOW_DONE:" in body or not any(
-                    "v_shadow_nt" in l for l in body):
+            if "L_SH_DONE:" in body or not any(
+                    "v_shn" in l for l in body):
                 slots.add(int(zm.group(1)) // 8)
             continue
         m = MIRROR.match(line)
@@ -671,12 +671,12 @@ def check_reload_counterexamples(fails):
     def body(bslot, reload=True):
         lines = ["L_ENTRY:",
                  "v_a = call @ocaml_alloc(1)",
-                 "store v_shadow+0, v_a as i64",
+                 "store v_sh+0, v_a as i64",
                  "t1 = call @ocaml_apply(v_a)",
                  "v_b = add t1, 0",
-                 f"store v_shadow+{8 * bslot}, v_b as i64"]
+                 f"store v_sh+{8 * bslot}, v_b as i64"]
         if reload:
-            lines.append("v_a = load v_shadow+0 as i64")
+            lines.append("v_a = load v_sh+0 as i64")
         lines += ["t2 = load v_a+0 as i64",
                   "t3 = load v_b+0 as i64",
                   "t4 = add t2, t3",
@@ -695,7 +695,7 @@ def check_reload_counterexamples(fails):
     if not any("stale v_a" in f for f in stale):
         fails.append(f"self: a stale use without a reload passed: {stale}")
     wrong = body(1)
-    wrong[6] = "v_a = load v_shadow+8 as i64"
+    wrong[6] = "v_a = load v_sh+8 as i64"
     bad2 = []
     check_shadow_reuse("self", "wrong_slot", wrong, bad2)
     if not any("not its own" in f for f in bad2):
@@ -770,7 +770,7 @@ let () = print_int (deep 2000000); print_newline ()
     else:
         sa = open(os.path.join(WORK, "shadow_overflow.sa")).read()
         deep = sa[sa.index("\n@ocaml_fn_deep__"):]
-        if "L_SHADOW_OVER:" not in deep[:2000]:
+        if "L_SH_OVER:" not in deep[:2000]:
             fails.append("overflow: deep's entry is not inlined, so "
                          "this run would test the call instead")
         env = dict(os.environ, OCAML_SA_STACK_KB="1048576")

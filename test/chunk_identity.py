@@ -135,7 +135,7 @@ let frag_main_init =
 
 let frag_init body =
   "@ocaml_init_Side_1(bounce, carry):\n\
-  \    v_shadow = call @ocaml_gc_shadow_push(bounce)\n"
+  \    v_sh = call @ocaml_gc_shadow_push(bounce)\n"
   ^ body
 
 let () =

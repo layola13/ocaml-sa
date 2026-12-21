@@ -64,7 +64,7 @@ let cases : (string * func * string) list =
     ("no-regs", mk [ raw "t1" ] [] [], "    t1 = 1\n    return t1\n");
     ( "basic-lazy",
       mk [ v "t1"; v "t2"; raw "t3" ] [ ("t1", 0); ("t2", 1) ] [],
-      "    t1 = 1\n    store v_shadow+0, t1 as i64\n    t2 = call @g(t1)\n\
+      "    t1 = 1\n    store v_sh+0, t1 as i64\n    t2 = call @g(t1)\n\
       \    t3 = add t1, t2\n    t3 = add t1, t3\n    return t3\n" );
     ( "no-trailing-newline",
       mk [ v "t1" ] [ ("t1", 0) ] [],
