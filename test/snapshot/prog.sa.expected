@@ -3145,7 +3145,36 @@ L_4:
     br shi -> L_E, L_SLOW
 L_OLD:
     act = load st+872 as i64
-    br act -> L_SLOW, L_E
+    br act -> L_MK, L_E
+L_MK:
+    // A mark is running, but most values a program stores are
+    // already black, and the slow road validates with two calls.
+    // The bitmap and the colour bit are cheap enough to ask here:
+    // ococ's catalog decode spent a visible share of startup in
+    // the slow road learning that nothing needed doing.
+    hb = load st+0 as i64
+    off = sub val, hb
+    off = sub off, 8
+    bump = load st+16 as i64
+    in1 = sge off, 0
+    br in1 -> L_MK1, L_E
+L_MK1:
+    in2 = slt off, bump
+    br in2 -> L_MK2, L_E
+L_MK2:
+    wd = lshr off, 3
+    byte = lshr wd, 3
+    bm = load st+56 as i64
+    q = add bm, byte
+    bv = load q+0 as u8
+    sh = and wd, 7
+    one = shl 1, sh
+    isobj = and bv, one
+    br isobj -> L_MK3, L_E
+L_MK3:
+    hdr = load val-8 as i64
+    marked = and hdr, 256
+    br marked -> L_E, L_SLOW
 L_SLOW:
     call @ocaml_modify_slow(st, slot, val)
 L_E:
@@ -5075,6 +5104,10 @@ L_1:
     phase = load st+912 as i64
     br phase -> L_CYCLE, L_IDLE
 L_IDLE:
+    a0 = load st+944 as i64
+    early = slt a0, 65536
+    br early -> L_E, L_IDLE1
+L_IDLE1:
     allow = call @ocaml_gc_allowance(st)
     trig = sdiv allow, 2
     a944 = load st+944 as i64

@@ -208,6 +208,16 @@ else
   echo "FAIL dce"; sed 's/^/  /' "$WORK/dce.log"
   fail=$((fail+1)); failed="$failed dce"
 fi
+# The reload pass on its own: dce.py's checker replays may-stale
+# over the emitted text, but no real program reaches the pass's
+# fallback graph or its derived-address refusals, so synthetic
+# bodies go through the extracted pass against golden output.
+if python3 "$HERE/test/reload_pass.py" > "$WORK/reload_pass.log" 2>&1; then
+  echo "ok   reload-pass: $(cat "$WORK/reload_pass.log")"; pass=$((pass+1))
+else
+  echo "FAIL reload-pass"; sed 's/^/  /' "$WORK/reload_pass.log"
+  fail=$((fail+1)); failed="$failed reload-pass"
+fi
 # Printf matrix and the AI-style CLI programs. The matrix is the
 # conversion evidence (bit patterns, not hand-picked decimals);
 # the CLI harness runs whole small tools in sandboxes.

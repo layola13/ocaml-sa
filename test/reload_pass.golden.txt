@@ -1,0 +1,682 @@
+=== empty
+OK reload_n=0 stats=0,0,0
+<<<
+=== no-regs
+OK reload_n=0 stats=0,0,0
+    t1 = 1
+    return t1
+<<<
+=== basic-lazy
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    store v_shadow+0, t1 as i64
+    t2 = call @g(t1)
+    t1 = load v_shadow+0 as i64
+    t3 = add t1, t2
+    t3 = add t1, t3
+    return t3
+<<<
+=== no-trailing-newline
+OK reload_n=1 stats=1,0,1
+    t1 = call @g()
+    t9 = call @h()
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== blank-lines
+OK reload_n=1 stats=1,0,1
+
+    t1 = 1
+
+    t9 = call @h()
+
+    t1 = load v_shadow+0 as i64
+    return t1
+
+<<<
+=== fallback-missing-label
+OK reload_n=2 stats=2,1,1
+    t1 = 1
+    t1 = load v_shadow+0 as i64
+    t2 = add t1, t1
+    jmp L_NOWHERE
+L_A:
+    t2 = load v_shadow+8 as i64
+    return t2
+<<<
+=== fallback-br-one
+OK reload_n=2 stats=2,1,1
+    t1 = 1
+    t1 = load v_shadow+0 as i64
+    br t1 -> L_A
+L_A:
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== fallback-br-three
+OK reload_n=4 stats=4,1,1
+    t1 = 1
+    t1 = load v_shadow+0 as i64
+    br t1 -> L_A, L_B, L_C
+L_A:
+    t1 = load v_shadow+0 as i64
+    return t1
+L_B:
+    t1 = load v_shadow+0 as i64
+    return t1
+L_C:
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== derived-ok
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    t2 = add t1, 8
+    t3 = load t2+0 as i64
+    t9 = call @h()
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== derived-zero-not-derived
+OK reload_n=0 stats=0,0,1
+    t1 = 1
+    t2 = add t1, 0
+    t9 = call @h()
+    return t2
+<<<
+=== derived-stale
+FAILURE ocaml-sa: derived address t2 (from t1) is used after a collection point in (    return t2); interior addresses have no slot, so the site has to recompute it from the reloaded base instead of carrying it across a call
+<<<
+=== derived-fallback
+FAILURE ocaml-sa: derived address t2 stands in a function whose control flow this pass cannot spell, so nothing can prove it dies before a collection point; refusing beats carrying an interior address on hope
+<<<
+=== derived-redefined
+FAILURE ocaml-sa: derived address t2 (from t5) is used after a collection point in (    return t2); interior addresses have no slot, so the site has to recompute it from the reloaded base instead of carrying it across a call
+<<<
+=== carry
+OK reload_n=2 stats=2,0,1
+    t1 = load v_carry+16 as i64
+    t2 = call @g()
+    v_carry = load v_shadow+0 as i64
+    t1 = load v_carry+16 as i64
+    t3 = add t1, t2
+    return t3
+<<<
+=== carry-fallback
+OK reload_n=2 stats=2,1,1
+    v_carry = load v_shadow+0 as i64
+    t1 = load v_carry+16 as i64
+    t3 = add t1, t1
+    jmp L_GONE
+<<<
+=== explicit-clear
+OK reload_n=2 stats=2,0,1
+    t1 = call @parse()
+    t2 = call @decode(t1)
+    store v_shadow+0, 0 as i64
+    t8 = call @ocaml_gc_minor_now()
+    t2 = load v_shadow+8 as i64
+    return t2
+<<<
+=== explicit-apply-control
+OK reload_n=2 stats=2,0,1
+    t1 = 1
+    store v_shadow+8, 0 as i64
+    store v_shadow+0, 0 as i64
+    t8 = call @ocaml_gc_apply_control()
+    t2 = 2
+    return t2
+<<<
+=== now-in-name-only
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    t8 = call @time_now()
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== exempt-calls
+OK reload_n=0 stats=0,0,1
+    t1 = 1
+    t8 = call @sa_math_sqrt(t1)
+    t8 = call @ocaml_modify_st(t1)
+    t8 = call @ocaml_gc_shadow_push_st(t1)
+    t8 = call @ocaml_gc_remember_block(t1)
+    t8 = call @ocaml_gc_remember_range(t1)
+    t8 = call @ocaml_ephe_set(t1)
+    return t1
+<<<
+=== indirect-collects
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    t8 = call_indirect t7(t1)
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== loop-back-edge
+FAILURE ocaml-sa: derived address t2 (from t1) is used after a collection point in (    br t2 -> L_LOOP, L_OUT); interior addresses have no slot, so the site has to recompute it from the reloaded base instead of carrying it across a call
+<<<
+=== handler-edge
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    t2 = call @g()
+    br t2 -> L_H, L_OK
+L_OK:
+    return t2
+L_H:
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== duplicate-label
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    jmp L_A
+L_A:
+    t8 = call @h()
+L_A:
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== symbolic-slot-skip
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    t8 = call @h()
+    store t1, 0 as i64
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== undeclared-def
+OK reload_n=1 stats=1,0,1
+    zz9 = 1
+    t1 = add zz9, 1
+    t8 = call @h()
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== no-slot
+FAILURE ocaml-sa: value register t1 needs a reload but has no shadow slot and is not a carry field; every value definition should have mirrored it
+<<<
+=== redefinition
+OK reload_n=0 stats=0,0,1
+    t1 = 1
+    t8 = call @h()
+    t1 = 2
+    return t1
+<<<
+=== entry-stale-ignored
+OK reload_n=1 stats=1,0,1
+    t2 = add t1, 1
+    br t2 -> L_A, L_B
+L_A:
+    t8 = call @h()
+    jmp L_B
+L_B:
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<
+=== wide-150
+OK reload_n=150 stats=150,0,1
+    t1 = 1
+    t2 = 2
+    t3 = 3
+    t4 = 4
+    t5 = 5
+    t6 = 6
+    t7 = 7
+    t8 = 8
+    t9 = 9
+    t10 = 10
+    t11 = 11
+    t12 = 12
+    t13 = 13
+    t14 = 14
+    t15 = 15
+    t16 = 16
+    t17 = 17
+    t18 = 18
+    t19 = 19
+    t20 = 20
+    t21 = 21
+    t22 = 22
+    t23 = 23
+    t24 = 24
+    t25 = 25
+    t26 = 26
+    t27 = 27
+    t28 = 28
+    t29 = 29
+    t30 = 30
+    t31 = 31
+    t32 = 32
+    t33 = 33
+    t34 = 34
+    t35 = 35
+    t36 = 36
+    t37 = 37
+    t38 = 38
+    t39 = 39
+    t40 = 40
+    t41 = 41
+    t42 = 42
+    t43 = 43
+    t44 = 44
+    t45 = 45
+    t46 = 46
+    t47 = 47
+    t48 = 48
+    t49 = 49
+    t50 = 50
+    t51 = 51
+    t52 = 52
+    t53 = 53
+    t54 = 54
+    t55 = 55
+    t56 = 56
+    t57 = 57
+    t58 = 58
+    t59 = 59
+    t60 = 60
+    t61 = 61
+    t62 = 62
+    t63 = 63
+    t64 = 64
+    t65 = 65
+    t66 = 66
+    t67 = 67
+    t68 = 68
+    t69 = 69
+    t70 = 70
+    t71 = 71
+    t72 = 72
+    t73 = 73
+    t74 = 74
+    t75 = 75
+    t76 = 76
+    t77 = 77
+    t78 = 78
+    t79 = 79
+    t80 = 80
+    t81 = 81
+    t82 = 82
+    t83 = 83
+    t84 = 84
+    t85 = 85
+    t86 = 86
+    t87 = 87
+    t88 = 88
+    t89 = 89
+    t90 = 90
+    t91 = 91
+    t92 = 92
+    t93 = 93
+    t94 = 94
+    t95 = 95
+    t96 = 96
+    t97 = 97
+    t98 = 98
+    t99 = 99
+    t100 = 100
+    t101 = 101
+    t102 = 102
+    t103 = 103
+    t104 = 104
+    t105 = 105
+    t106 = 106
+    t107 = 107
+    t108 = 108
+    t109 = 109
+    t110 = 110
+    t111 = 111
+    t112 = 112
+    t113 = 113
+    t114 = 114
+    t115 = 115
+    t116 = 116
+    t117 = 117
+    t118 = 118
+    t119 = 119
+    t120 = 120
+    t121 = 121
+    t122 = 122
+    t123 = 123
+    t124 = 124
+    t125 = 125
+    t126 = 126
+    t127 = 127
+    t128 = 128
+    t129 = 129
+    t130 = 130
+    t131 = 131
+    t132 = 132
+    t133 = 133
+    t134 = 134
+    t135 = 135
+    t136 = 136
+    t137 = 137
+    t138 = 138
+    t139 = 139
+    t140 = 140
+    t141 = 141
+    t142 = 142
+    t143 = 143
+    t144 = 144
+    t145 = 145
+    t146 = 146
+    t147 = 147
+    t148 = 148
+    t149 = 149
+    t150 = 150
+    t900 = call @f(t1)
+    t150 = load v_shadow+1192 as i64
+    store v_x, t150 as i64
+    t149 = load v_shadow+1184 as i64
+    store v_x, t149 as i64
+    t148 = load v_shadow+1176 as i64
+    store v_x, t148 as i64
+    t147 = load v_shadow+1168 as i64
+    store v_x, t147 as i64
+    t146 = load v_shadow+1160 as i64
+    store v_x, t146 as i64
+    t145 = load v_shadow+1152 as i64
+    store v_x, t145 as i64
+    t144 = load v_shadow+1144 as i64
+    store v_x, t144 as i64
+    t143 = load v_shadow+1136 as i64
+    store v_x, t143 as i64
+    t142 = load v_shadow+1128 as i64
+    store v_x, t142 as i64
+    t141 = load v_shadow+1120 as i64
+    store v_x, t141 as i64
+    t140 = load v_shadow+1112 as i64
+    store v_x, t140 as i64
+    t139 = load v_shadow+1104 as i64
+    store v_x, t139 as i64
+    t138 = load v_shadow+1096 as i64
+    store v_x, t138 as i64
+    t137 = load v_shadow+1088 as i64
+    store v_x, t137 as i64
+    t136 = load v_shadow+1080 as i64
+    store v_x, t136 as i64
+    t135 = load v_shadow+1072 as i64
+    store v_x, t135 as i64
+    t134 = load v_shadow+1064 as i64
+    store v_x, t134 as i64
+    t133 = load v_shadow+1056 as i64
+    store v_x, t133 as i64
+    t132 = load v_shadow+1048 as i64
+    store v_x, t132 as i64
+    t131 = load v_shadow+1040 as i64
+    store v_x, t131 as i64
+    t130 = load v_shadow+1032 as i64
+    store v_x, t130 as i64
+    t129 = load v_shadow+1024 as i64
+    store v_x, t129 as i64
+    t128 = load v_shadow+1016 as i64
+    store v_x, t128 as i64
+    t127 = load v_shadow+1008 as i64
+    store v_x, t127 as i64
+    t126 = load v_shadow+1000 as i64
+    store v_x, t126 as i64
+    t125 = load v_shadow+992 as i64
+    store v_x, t125 as i64
+    t124 = load v_shadow+984 as i64
+    store v_x, t124 as i64
+    t123 = load v_shadow+976 as i64
+    store v_x, t123 as i64
+    t122 = load v_shadow+968 as i64
+    store v_x, t122 as i64
+    t121 = load v_shadow+960 as i64
+    store v_x, t121 as i64
+    t120 = load v_shadow+952 as i64
+    store v_x, t120 as i64
+    t119 = load v_shadow+944 as i64
+    store v_x, t119 as i64
+    t118 = load v_shadow+936 as i64
+    store v_x, t118 as i64
+    t117 = load v_shadow+928 as i64
+    store v_x, t117 as i64
+    t116 = load v_shadow+920 as i64
+    store v_x, t116 as i64
+    t115 = load v_shadow+912 as i64
+    store v_x, t115 as i64
+    t114 = load v_shadow+904 as i64
+    store v_x, t114 as i64
+    t113 = load v_shadow+896 as i64
+    store v_x, t113 as i64
+    t112 = load v_shadow+888 as i64
+    store v_x, t112 as i64
+    t111 = load v_shadow+880 as i64
+    store v_x, t111 as i64
+    t110 = load v_shadow+872 as i64
+    store v_x, t110 as i64
+    t109 = load v_shadow+864 as i64
+    store v_x, t109 as i64
+    t108 = load v_shadow+856 as i64
+    store v_x, t108 as i64
+    t107 = load v_shadow+848 as i64
+    store v_x, t107 as i64
+    t106 = load v_shadow+840 as i64
+    store v_x, t106 as i64
+    t105 = load v_shadow+832 as i64
+    store v_x, t105 as i64
+    t104 = load v_shadow+824 as i64
+    store v_x, t104 as i64
+    t103 = load v_shadow+816 as i64
+    store v_x, t103 as i64
+    t102 = load v_shadow+808 as i64
+    store v_x, t102 as i64
+    t101 = load v_shadow+800 as i64
+    store v_x, t101 as i64
+    t100 = load v_shadow+792 as i64
+    store v_x, t100 as i64
+    t99 = load v_shadow+784 as i64
+    store v_x, t99 as i64
+    t98 = load v_shadow+776 as i64
+    store v_x, t98 as i64
+    t97 = load v_shadow+768 as i64
+    store v_x, t97 as i64
+    t96 = load v_shadow+760 as i64
+    store v_x, t96 as i64
+    t95 = load v_shadow+752 as i64
+    store v_x, t95 as i64
+    t94 = load v_shadow+744 as i64
+    store v_x, t94 as i64
+    t93 = load v_shadow+736 as i64
+    store v_x, t93 as i64
+    t92 = load v_shadow+728 as i64
+    store v_x, t92 as i64
+    t91 = load v_shadow+720 as i64
+    store v_x, t91 as i64
+    t90 = load v_shadow+712 as i64
+    store v_x, t90 as i64
+    t89 = load v_shadow+704 as i64
+    store v_x, t89 as i64
+    t88 = load v_shadow+696 as i64
+    store v_x, t88 as i64
+    t87 = load v_shadow+688 as i64
+    store v_x, t87 as i64
+    t86 = load v_shadow+680 as i64
+    store v_x, t86 as i64
+    t85 = load v_shadow+672 as i64
+    store v_x, t85 as i64
+    t84 = load v_shadow+664 as i64
+    store v_x, t84 as i64
+    t83 = load v_shadow+656 as i64
+    store v_x, t83 as i64
+    t82 = load v_shadow+648 as i64
+    store v_x, t82 as i64
+    t81 = load v_shadow+640 as i64
+    store v_x, t81 as i64
+    t80 = load v_shadow+632 as i64
+    store v_x, t80 as i64
+    t79 = load v_shadow+624 as i64
+    store v_x, t79 as i64
+    t78 = load v_shadow+616 as i64
+    store v_x, t78 as i64
+    t77 = load v_shadow+608 as i64
+    store v_x, t77 as i64
+    t76 = load v_shadow+600 as i64
+    store v_x, t76 as i64
+    t75 = load v_shadow+592 as i64
+    store v_x, t75 as i64
+    t74 = load v_shadow+584 as i64
+    store v_x, t74 as i64
+    t73 = load v_shadow+576 as i64
+    store v_x, t73 as i64
+    t72 = load v_shadow+568 as i64
+    store v_x, t72 as i64
+    t71 = load v_shadow+560 as i64
+    store v_x, t71 as i64
+    t70 = load v_shadow+552 as i64
+    store v_x, t70 as i64
+    t69 = load v_shadow+544 as i64
+    store v_x, t69 as i64
+    t68 = load v_shadow+536 as i64
+    store v_x, t68 as i64
+    t67 = load v_shadow+528 as i64
+    store v_x, t67 as i64
+    t66 = load v_shadow+520 as i64
+    store v_x, t66 as i64
+    t65 = load v_shadow+512 as i64
+    store v_x, t65 as i64
+    t64 = load v_shadow+504 as i64
+    store v_x, t64 as i64
+    t63 = load v_shadow+496 as i64
+    store v_x, t63 as i64
+    t62 = load v_shadow+488 as i64
+    store v_x, t62 as i64
+    t61 = load v_shadow+480 as i64
+    store v_x, t61 as i64
+    t60 = load v_shadow+472 as i64
+    store v_x, t60 as i64
+    t59 = load v_shadow+464 as i64
+    store v_x, t59 as i64
+    t58 = load v_shadow+456 as i64
+    store v_x, t58 as i64
+    t57 = load v_shadow+448 as i64
+    store v_x, t57 as i64
+    t56 = load v_shadow+440 as i64
+    store v_x, t56 as i64
+    t55 = load v_shadow+432 as i64
+    store v_x, t55 as i64
+    t54 = load v_shadow+424 as i64
+    store v_x, t54 as i64
+    t53 = load v_shadow+416 as i64
+    store v_x, t53 as i64
+    t52 = load v_shadow+408 as i64
+    store v_x, t52 as i64
+    t51 = load v_shadow+400 as i64
+    store v_x, t51 as i64
+    t50 = load v_shadow+392 as i64
+    store v_x, t50 as i64
+    t49 = load v_shadow+384 as i64
+    store v_x, t49 as i64
+    t48 = load v_shadow+376 as i64
+    store v_x, t48 as i64
+    t47 = load v_shadow+368 as i64
+    store v_x, t47 as i64
+    t46 = load v_shadow+360 as i64
+    store v_x, t46 as i64
+    t45 = load v_shadow+352 as i64
+    store v_x, t45 as i64
+    t44 = load v_shadow+344 as i64
+    store v_x, t44 as i64
+    t43 = load v_shadow+336 as i64
+    store v_x, t43 as i64
+    t42 = load v_shadow+328 as i64
+    store v_x, t42 as i64
+    t41 = load v_shadow+320 as i64
+    store v_x, t41 as i64
+    t40 = load v_shadow+312 as i64
+    store v_x, t40 as i64
+    t39 = load v_shadow+304 as i64
+    store v_x, t39 as i64
+    t38 = load v_shadow+296 as i64
+    store v_x, t38 as i64
+    t37 = load v_shadow+288 as i64
+    store v_x, t37 as i64
+    t36 = load v_shadow+280 as i64
+    store v_x, t36 as i64
+    t35 = load v_shadow+272 as i64
+    store v_x, t35 as i64
+    t34 = load v_shadow+264 as i64
+    store v_x, t34 as i64
+    t33 = load v_shadow+256 as i64
+    store v_x, t33 as i64
+    t32 = load v_shadow+248 as i64
+    store v_x, t32 as i64
+    t31 = load v_shadow+240 as i64
+    store v_x, t31 as i64
+    t30 = load v_shadow+232 as i64
+    store v_x, t30 as i64
+    t29 = load v_shadow+224 as i64
+    store v_x, t29 as i64
+    t28 = load v_shadow+216 as i64
+    store v_x, t28 as i64
+    t27 = load v_shadow+208 as i64
+    store v_x, t27 as i64
+    t26 = load v_shadow+200 as i64
+    store v_x, t26 as i64
+    t25 = load v_shadow+192 as i64
+    store v_x, t25 as i64
+    t24 = load v_shadow+184 as i64
+    store v_x, t24 as i64
+    t23 = load v_shadow+176 as i64
+    store v_x, t23 as i64
+    t22 = load v_shadow+168 as i64
+    store v_x, t22 as i64
+    t21 = load v_shadow+160 as i64
+    store v_x, t21 as i64
+    t20 = load v_shadow+152 as i64
+    store v_x, t20 as i64
+    t19 = load v_shadow+144 as i64
+    store v_x, t19 as i64
+    t18 = load v_shadow+136 as i64
+    store v_x, t18 as i64
+    t17 = load v_shadow+128 as i64
+    store v_x, t17 as i64
+    t16 = load v_shadow+120 as i64
+    store v_x, t16 as i64
+    t15 = load v_shadow+112 as i64
+    store v_x, t15 as i64
+    t14 = load v_shadow+104 as i64
+    store v_x, t14 as i64
+    t13 = load v_shadow+96 as i64
+    store v_x, t13 as i64
+    t12 = load v_shadow+88 as i64
+    store v_x, t12 as i64
+    t11 = load v_shadow+80 as i64
+    store v_x, t11 as i64
+    t10 = load v_shadow+72 as i64
+    store v_x, t10 as i64
+    t9 = load v_shadow+64 as i64
+    store v_x, t9 as i64
+    t8 = load v_shadow+56 as i64
+    store v_x, t8 as i64
+    t7 = load v_shadow+48 as i64
+    store v_x, t7 as i64
+    t6 = load v_shadow+40 as i64
+    store v_x, t6 as i64
+    t5 = load v_shadow+32 as i64
+    store v_x, t5 as i64
+    t4 = load v_shadow+24 as i64
+    store v_x, t4 as i64
+    t3 = load v_shadow+16 as i64
+    store v_x, t3 as i64
+    t2 = load v_shadow+8 as i64
+    store v_x, t2 as i64
+    t1 = load v_shadow+0 as i64
+    store v_x, t1 as i64
+    return t1
+<<<
+=== return-only
+OK reload_n=0 stats=0,0,1
+    return
+<<<
+=== call-in-store
+OK reload_n=1 stats=1,0,1
+    t1 = 1
+    store v_x, t1 as i64
+    t8 = call @h(t1, t1)
+    t1 = load v_shadow+0 as i64
+    return t1
+<<<

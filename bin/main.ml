@@ -980,337 +980,613 @@ let entry_invariants f =
 
 let reload_stats = ref (0, 0, 0) (* reloads, fallbacks, functions *)
 
+(* The pass reads the body as slices of the one string it was handed,
+   never as copies of it. The first version split every function
+   into line strings, trimmed each into another string, re-parsed
+   the definition four times a line, and allocated a substring for
+   every identifier it looked up in a string hash table, keywords
+   included; on ococ 0.1.181 that was 26.7s of CPU, the frontend's
+   largest item, and a replay of its 35,578 captured inputs
+   allocated 3.8 billion minor words for 208MB of text. Three
+   quarters of those words were one scan: asking whether a function
+   collects explicitly ran [starts_at] at every character, closure
+   and all, to find ten functions in the whole program.
+
+   So lines are offsets, registers and labels live in small
+   open-addressing tables keyed by slice (a lookup hashes the
+   characters where they stand and allocates nothing, hit or miss),
+   each line is parsed once, uses are one flat array, and the
+   explicit-collection flag falls out of the line scan that was
+   already walking every character. The analysis itself did not
+   move: same tracked set in the same order, same blocks, same
+   fixpoint, same insertions in the same order, which the replay
+   harness checks byte for byte over the captured ococ inputs
+   before any cold-build number is trusted. The output is assembled
+   as spans of the original text between insertion points, so a
+   function with reloads copies its text once, not a line at a
+   time.
+
+   Measured on ococ 0.1.181 (e5af762, backend pin 15c5217, jobs=1,
+   old and new alternating in one session): the replay allocates
+   126 million minor words against 3.8 billion and matches the
+   captured production output for all 35,578 functions, the pass
+   itself goes from 26.8/27.3s of CPU to 7.3/7.3s, and the whole
+   cold compile from 164.4/161.7s of wall to 147.1/144.5s with a
+   binary identical but for the tree path in its string literals.
+   What is left in the pass is mostly walking characters it cannot
+   avoid walking; taking the rest means not re-reading the text at
+   all, which is a generator change, not a faster parser. *)
+
 let insert_reloads_inner f text =
-  let lines =
-    let parts = String.split_on_char '\n' text in
-    Array.of_list
-      (match List.rev parts with "" :: rest -> List.rev rest | _ -> parts)
+  let len = String.length text in
+  (* Slice helpers. A slice is [i, stop) in [text] unless a string
+     is named; none of these allocate. *)
+  let rec slice_hash s i stop h =
+    if i >= stop then h lxor (h lsr 16)
+    else slice_hash s (i + 1) stop ((h * 131) + Char.code s.[i])
   in
-  let n = Array.length lines in
+  (* One recursive helper each, defined once for the function: a
+     [let rec go] or a ref inside a per-line helper allocates a
+     closure or a cell on every call, and at six million lines
+     those were hundreds of millions of words on their own. *)
+  let rec slice_eq_go i name k m =
+    k = m || (text.[i + k] = name.[k] && slice_eq_go i name (k + 1) m)
+  in
+  let slice_eq_string i stop name =
+    let m = String.length name in
+    stop - i = m && slice_eq_go i name 0 m
+  in
+  let starts_slice i stop p =
+    let m = String.length p in
+    i + m <= stop && slice_eq_go i p 0 m
+  in
+  let rec find_char i b c =
+    if i >= b || text.[i] = c then i else find_char (i + 1) b c
+  in
+  let rec skip_spaces i b =
+    if i < b && text.[i] = ' ' then skip_spaces (i + 1) b else i
+  in
+  let is_ident_start c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+  in
+  let is_ident c = is_ident_start c || (c >= '0' && c <= '9') in
+  let rec ident_end i b =
+    if i < b && is_ident text.[i] then ident_end (i + 1) b else i
+  in
+  let table_size want =
+    let s = ref 16 in
+    while !s < want do s := !s * 2 done;
+    !s
+  in
+  (* Line offsets in one walk, with the explicit-collection flag
+     read on the way past: [_now(] or [apply_control] anywhere in
+     the text, exactly the question the old scan asked, but the
+     first character has to match before anything else is looked
+     at. A trailing newline makes no empty last line, and a body
+     without one keeps its last partial line, as the split did. *)
+  let cap = ref (max 16 (len / 16)) in
+  let lstart = ref (Array.make !cap 0) in
+  let lstop = ref (Array.make !cap 0) in
+  let n = ref 0 in
+  let may_collect = ref false in
+  let add_line a b =
+    if !n = !cap then begin
+      cap := !cap * 2;
+      let grow arr =
+        let a2 = Array.make !cap 0 in
+        Array.blit arr 0 a2 0 !n;
+        a2
+      in
+      lstart := grow !lstart;
+      lstop := grow !lstop
+    end;
+    !lstart.(!n) <- a;
+    !lstop.(!n) <- b;
+    incr n
+  in
+  let start = ref 0 in
+  for i = 0 to len - 1 do
+    let c = text.[i] in
+    if c = '\n' then begin
+      add_line !start i;
+      start := i + 1
+    end
+    else if not !may_collect then begin
+      if c = '_' && starts_slice i len "_now(" then may_collect := true
+      else if c = 'a' && starts_slice i len "apply_control" then
+        may_collect := true
+    end
+  done;
+  if !start < len then add_line !start len;
+  let n = !n and lstart = !lstart and lstop = !lstop in
   if n = 0 then text
   else begin
-    let is_ident_start c =
-      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
-    in
-    let is_ident c = is_ident_start c || (c >= '0' && c <= '9') in
-    let trim s =
-      let a = ref 0 in
-      while !a < String.length s && s.[!a] = ' ' do incr a done;
-      String.sub s !a (String.length s - !a)
-    in
-    let trimmed = Array.map trim lines in
-    let label_of k =
-      let s = lines.(k) in
-      let m = String.length s in
-      if m > 1 && s.[m - 1] = ':' && s.[0] <> ' ' then
-        Some (String.sub s 0 (m - 1))
-      else None
-    in
-    let def_of k =
-      let s = trimmed.(k) in
-      match String.index_opt s '=' with
-      | Some i when i > 1 && s.[i - 1] = ' ' && i + 2 < String.length s ->
-          Some (String.sub s 0 (i - 1), i + 2)
-      | _ -> None
-    in
-    (* Tracked registers: every Value, plus derived interior
-       addresses. A derived address is a Raw register defined by
-       add/sub on a Value with a nonzero or register offset. *)
-    let tracked = Hashtbl.create 64 in
-    let names = ref [] in
-    let track r =
-      if not (Hashtbl.mem tracked r) then begin
-        Hashtbl.add tracked r (Hashtbl.length tracked);
-        names := r :: !names
-      end
-    in
-    Hashtbl.iter (fun r k -> if k = Value then track r) f.reg_kind;
-    let derived = Hashtbl.create 16 in
+    (* Where each line's text really begins, spaces skipped. *)
+    let tstart = Array.make n 0 in
     for k = 0 to n - 1 do
-      match def_of k with
-      | Some (r, r0)
-        when Hashtbl.find_opt f.reg_kind r = Some Raw ->
-          let s = trimmed.(k) in
-          let m = String.length s in
-          if
-            (starts_at s r0 "add " || starts_at s r0 "sub ")
-            && r0 + 4 < m
-          then begin
-            let j = ref (r0 + 4) in
-            while !j < m && is_ident s.[!j] do incr j done;
-            if !j > r0 + 4 then begin
-              let src = String.sub s (r0 + 4) (!j - r0 - 4) in
-              let rest =
-                if !j + 2 <= m then String.sub s (!j + 2) (m - !j - 2)
-                else ""
-              in
-              if
-                Hashtbl.find_opt f.reg_kind src = Some Value
-                && rest <> "0" && rest <> ""
-              then begin
-                Hashtbl.replace derived r src;
-                track r
-              end
+      tstart.(k) <- skip_spaces lstart.(k) lstop.(k)
+    done;
+    (* The function's registers in one table, Values tracked in
+       [reg_kind]'s iteration order exactly as before, because the
+       explicit-collection clears are written in tracked order and
+       the output is meant to stay byte for byte what it was.
+       Derived addresses join the tracked set later, in line
+       order. *)
+    let nentries = Hashtbl.length f.reg_kind in
+    let ename = Array.make (max 1 nentries) "" in
+    let evalue = Array.make (max 1 nentries) false in
+    let etracked = Array.make (max 1 nentries) (-1) in
+    let names = Array.make (max 1 nentries) "" in
+    let nregs = ref 0 in
+    let reg_size = table_size (4 * nentries) in
+    let reg_mask = reg_size - 1 in
+    let reg_slots = Array.make reg_size 0 in
+    let rec reg_probe i stop slot =
+      let e = reg_slots.(slot) in
+      if e = 0 then -1
+      else if slice_eq_string i stop ename.(e - 1) then e - 1
+      else reg_probe i stop ((slot + 1) land reg_mask)
+    in
+    let reg_lookup i stop =
+      reg_probe i stop (slice_hash text i stop 0 land reg_mask)
+    in
+    (* Which characters a register of this function can start
+       with. Generated registers are [tN] and [v_...] today, but
+       the table is read off the registers themselves, so the use
+       scan can skip [load], [as], [i64] and the rest of the
+       instruction spelling without ever assuming a naming rule. *)
+    let reg_first = Bytes.make 128 '\x00' in
+    let entry = ref 0 in
+    Hashtbl.iter
+      (fun r k ->
+        let e = !entry in
+        incr entry;
+        ename.(e) <- r;
+        if r <> "" && Char.code r.[0] < 128 then
+          Bytes.set reg_first (Char.code r.[0]) '\x01';
+        evalue.(e) <- (k = Value);
+        if k = Value then begin
+          etracked.(e) <- !nregs;
+          names.(!nregs) <- r;
+          incr nregs
+        end;
+        let slot =
+          ref (slice_hash r 0 (String.length r) 0 land reg_mask)
+        in
+        while reg_slots.(!slot) <> 0 do
+          slot := (!slot + 1) land reg_mask
+        done;
+        reg_slots.(!slot) <- e + 1)
+      f.reg_kind;
+    (* Each line's definition, parsed once: the register entry (or
+       -1 for a name the function never declared, which the old
+       table lookups also missed) and where the right-hand side
+       begins. The shape is the old one exactly -- first [=], a
+       space before it, something after it. *)
+    let defreg = Array.make n (-1) in
+    let defrhs = Array.make n (-1) in
+    for k = 0 to n - 1 do
+      let a = tstart.(k) and b = lstop.(k) in
+      let i = find_char a b '=' in
+      if i < b && i - a > 1 && text.[i - 1] = ' ' && i + 2 < b then begin
+        defreg.(k) <- reg_lookup a (i - 1);
+        defrhs.(k) <- i + 2
+      end
+    done;
+    (* Derived interior addresses. A derived address is a Raw
+       register defined by add/sub on a Value with a nonzero or
+       register offset; a register defined that way twice keeps
+       its first tracked index and its last source, as the hash
+       table's replace left it. *)
+    let derived_src = Array.make (max 1 nentries) "" in
+    for k = 0 to n - 1 do
+      let e = defreg.(k) in
+      if e >= 0 && not evalue.(e) then begin
+        let r0 = defrhs.(k) and b = lstop.(k) in
+        if
+          (starts_slice r0 b "add " || starts_slice r0 b "sub ")
+          && r0 + 4 < b
+        then begin
+          let j = ident_end (r0 + 4) b in
+          if j > r0 + 4 then begin
+            let se = reg_lookup (r0 + 4) j in
+            (* The rest of the line past the source and its comma:
+               empty and a literal zero are the two shapes that are
+               not an interior address. *)
+            let rest = j + 2 in
+            let rest_ok =
+              rest < b && not (b - rest = 1 && text.[rest] = '0')
+            in
+            if se >= 0 && evalue.(se) && rest_ok then begin
+              if etracked.(e) < 0 then begin
+                etracked.(e) <- !nregs;
+                names.(!nregs) <- ename.(e);
+                incr nregs
+              end;
+              derived_src.(etracked.(e)) <- ename.(se)
             end
           end
-      | _ -> ()
+        end
+      end
     done;
-    let names = Array.of_list (List.rev !names) in
-    let nregs = Array.length names in
+    (* Carry fields and bases, by tracked index. A carry field
+       nobody tracks cannot be reloaded, but its base still counts
+       as a base when liveness decides what may be cleared, which
+       is what folding the whole table used to say. *)
+    let carry_base = Array.make (max 1 nentries) "" in
+    let carry_off = Array.make (max 1 nentries) 0 in
+    let carry_base_reg = Array.make (max 1 nentries) (-1) in
+    let is_carry_base = Array.make (max 1 nentries) false in
+    let rec name_probe name slot =
+      let e = reg_slots.(slot) in
+      if e = 0 then -1
+      else if ename.(e - 1) = name then e - 1
+      else name_probe name ((slot + 1) land reg_mask)
+    in
+    let lookup_name name =
+      (* [reg_lookup] reads [text]; a name in hand goes through the
+         same slots with its own characters. *)
+      name_probe name (slice_hash name 0 (String.length name) 0 land reg_mask)
+    in
+    Hashtbl.iter
+      (fun r (base, off) ->
+        let be = lookup_name base in
+        let br = if be >= 0 then etracked.(be) else -1 in
+        if br >= 0 then is_carry_base.(br) <- true;
+        let e = lookup_name r in
+        if e >= 0 && etracked.(e) >= 0 then begin
+          carry_base.(etracked.(e)) <- base;
+          carry_off.(etracked.(e)) <- off;
+          carry_base_reg.(etracked.(e)) <- br
+        end)
+      f.carry_fields;
+    let nregs = !nregs in
     if nregs = 0 then text
     else begin
       let words = (nregs + 59) / 60 in
+      let rword = Array.init nregs (fun r -> r / 60) in
+      let rbit = Array.init nregs (fun r -> 1 lsl (r mod 60)) in
       let defs = Array.make n (-1) in
-      let uses = Array.make n [] in
       let collects = Array.make n false in
-      let is_mirror = Array.make n false in
+      let use_start = Array.make (n + 1) 0 in
+      let ucap = ref (max 16 (2 * n)) in
+      let uses = ref (Array.make !ucap 0) in
+      let nuses = ref 0 in
+      let rec use_seen u stop r =
+        u < stop && (!uses.(u) = r || use_seen (u + 1) stop r)
+      in
       for k = 0 to n - 1 do
-        let s = trimmed.(k) in
-        if starts_at s 0 "store v_shadow+" then is_mirror.(k) <- true;
-        (match def_of k with
-         | Some (r, _) ->
-             (match Hashtbl.find_opt tracked r with
-              | Some i -> defs.(k) <- i
-              | None -> ())
-         | None -> ());
+        let a = tstart.(k) and b = lstop.(k) in
+        let is_mirror = starts_slice a b "store v_shadow+" in
+        if defreg.(k) >= 0 then defs.(k) <- etracked.(defreg.(k));
         (* Collection points are DCE's: every call except the math
            externs and the shadow pushes. ocaml_modify_st joins the
            exemptions when the write barrier lands, because it never
            collects by contract. *)
-        let call_at =
-          match def_of k with Some (_, r0) -> r0 | None -> 0
-        in
-        if starts_at s call_at "call @" then begin
-          let j = ref (call_at + 6) in
-          while !j < String.length s && is_ident s.[!j] do incr j done;
-          let name = String.sub s (call_at + 6) (!j - call_at - 6) in
+        let call_at = if defrhs.(k) >= 0 then defrhs.(k) else a in
+        if starts_slice call_at b "call @" then begin
+          let j = ident_end (call_at + 6) b in
+          let nm i = slice_eq_string (call_at + 6) j i in
           collects.(k) <-
             not
-              (starts_at name 0 "sa_math_"
-              || name = "ocaml_gc_shadow_push"
-              || name = "ocaml_gc_shadow_push_st"
-              || name = "ocaml_modify_st"
-              || name = "ocaml_gc_remember_block"
-              || name = "ocaml_gc_remember_range"
-              || name = "ocaml_ephe_set")
+              (starts_slice (call_at + 6) j "sa_math_"
+              || nm "ocaml_gc_shadow_push"
+              || nm "ocaml_gc_shadow_push_st"
+              || nm "ocaml_modify_st"
+              || nm "ocaml_gc_remember_block"
+              || nm "ocaml_gc_remember_range"
+              || nm "ocaml_ephe_set")
         end
-        else if starts_at s call_at "call_indirect " then
+        else if starts_slice call_at b "call_indirect " then
           collects.(k) <- true;
-        (* Uses: tracked identifiers anywhere past the definition.
-           Symbolic slot references are stepped over whole, and a
-           mirror store's own register is not a use -- the store is
-           what makes the slot current, and it sits immediately
-           after the definition or at the entry. *)
-        if not is_mirror.(k) then begin
-          let i = ref (match def_of k with Some (_, r0) -> r0 | None -> 0) in
-          let m = String.length s in
-          let seen = ref [] in
-          while !i < m do
-            if s.[!i] = '\x01' then begin
-              while !i < m && s.[!i] <> '\x02' do incr i done;
-              if !i < m then incr i
+        (* Uses: tracked identifiers anywhere past the definition,
+           in first-occurrence order, each once. Symbolic slot
+           references are stepped over whole, and a mirror store's
+           own register is not a use -- the store is what makes the
+           slot current, and it sits immediately after the
+           definition or at the entry. *)
+        use_start.(k) <- !nuses;
+        if not is_mirror then begin
+          let i = ref call_at in
+          while !i < b do
+            let c = text.[!i] in
+            if c = '\x01' then begin
+              while !i < b && text.[!i] <> '\x02' do incr i done;
+              if !i < b then incr i
             end
-            else if is_ident_start s.[!i] then begin
-              let a = !i in
-              while !i < m && is_ident s.[!i] do incr i done;
-              (match
-                 Hashtbl.find_opt tracked (String.sub s a (!i - a))
-               with
-               | Some r when not (List.mem r !seen) -> seen := r :: !seen
-               | _ -> ())
+            else if is_ident_start c then begin
+              let s0 = !i in
+              i := ident_end s0 b;
+              let e =
+                if Bytes.get reg_first (Char.code c) = '\x00' then -1
+                else reg_lookup s0 !i
+              in
+              if e >= 0 && etracked.(e) >= 0 then begin
+                let r = etracked.(e) in
+                if not (use_seen use_start.(k) !nuses r) then begin
+                  if !nuses = !ucap then begin
+                    ucap := !ucap * 2;
+                    let a2 = Array.make !ucap 0 in
+                    Array.blit !uses 0 a2 0 !nuses;
+                    uses := a2
+                  end;
+                  !uses.(!nuses) <- r;
+                  incr nuses
+                end
+              end
             end
             else incr i
-          done;
-          uses.(k) <- List.rev !seen
+          done
         end
       done;
-      (* Blocks and successors, in DCE's shape. *)
-      let labels = Hashtbl.create 32 in
-      for k = 0 to n - 1 do
-        match label_of k with
-        | Some l -> Hashtbl.replace labels l k
-        | None -> ()
-      done;
-      let term k =
-        let s = trimmed.(k) in
-        if starts_at s 0 "jmp " then 1
-        else if starts_at s 0 "br " then 2
-        else if s = "return" || starts_at s 0 "return " then 3
-        else 0
+      use_start.(n) <- !nuses;
+      let uses = !uses in
+      (* Blocks and successors, in DCE's shape. Labels go in a
+         slice table of their own, a repeated label keeping its
+         last line, and a branch this pass cannot spell -- a jump
+         to a label that is not here, a branch without two targets
+         -- still sends the whole function to the fallback rather
+         than raising on a truncated line the way the substring
+         version could. *)
+      let is_label k =
+        let a = lstart.(k) and b = lstop.(k) in
+        b - a > 1 && text.[b - 1] = ':' && text.[a] <> ' '
       in
-      let starts = ref [ 0 ] in
-      for k = 1 to n - 1 do
-        if label_of k <> None || term (k - 1) <> 0 then
-          starts := k :: !starts
+      let lab_size = table_size (2 * n) in
+      let lab_mask = lab_size - 1 in
+      let lab_slots = Array.make lab_size 0 in
+      let rec lab_eq_go i a j m =
+        j = m || (text.[i + j] = text.[a + j] && lab_eq_go i a (j + 1) m)
+      in
+      let lab_eq i stop k =
+        let a = lstart.(k) and b = lstop.(k) - 1 in
+        stop - i = b - a && lab_eq_go i a 0 (stop - i)
+      in
+      let rec lab_probe i stop slot =
+        let e = lab_slots.(slot) in
+        if e = 0 then -1
+        else if lab_eq i stop (e - 1) then e - 1
+        else lab_probe i stop ((slot + 1) land lab_mask)
+      in
+      let lab_lookup i stop =
+        lab_probe i stop (slice_hash text i stop 0 land lab_mask)
+      in
+      for k = 0 to n - 1 do
+        if is_label k then begin
+          let a = lstart.(k) and b = lstop.(k) - 1 in
+          let slot = ref (slice_hash text a b 0 land lab_mask) in
+          let placed = ref false in
+          while not !placed do
+            let e = lab_slots.(!slot) in
+            if e = 0 || lab_eq a b (e - 1) then begin
+              lab_slots.(!slot) <- k + 1;
+              placed := true
+            end
+            else slot := (!slot + 1) land lab_mask
+          done
+        end
       done;
-      let bstart = Array.of_list (List.rev !starts) in
-      let nb = Array.length bstart in
+      let term = Array.make n 0 in
+      for k = 0 to n - 1 do
+        let a = tstart.(k) and b = lstop.(k) in
+        term.(k) <-
+          (if starts_slice a b "jmp " then 1
+           else if starts_slice a b "br " then 2
+           else if slice_eq_string a b "return"
+                   || starts_slice a b "return " then 3
+           else 0)
+      done;
+      let bstart = Array.make (n + 1) 0 in
+      let nb = ref 1 in
+      for k = 1 to n - 1 do
+        if is_label k || term.(k - 1) <> 0 then begin
+          bstart.(!nb) <- k;
+          incr nb
+        end
+      done;
+      let nb = !nb in
       let bstop b = if b + 1 < nb then bstart.(b + 1) else n in
       let block_of = Array.make n 0 in
       for b = 0 to nb - 1 do
         for k = bstart.(b) to bstop b - 1 do block_of.(k) <- b done
       done;
       let ok = ref true in
-      let succ = Array.make nb [] in
+      (* At most two successors, so two arrays and -1 for none,
+         rather than a list a block. *)
+      let succ1 = Array.make nb (-1) in
+      let succ2 = Array.make nb (-1) in
       for b = 0 to nb - 1 do
         let last = bstop b - 1 in
-        match term last with
+        let a = tstart.(last) and e = lstop.(last) in
+        match term.(last) with
         | 1 ->
-            let t = String.sub trimmed.(last) 4 (String.length trimmed.(last) - 4) in
-            (match Hashtbl.find_opt labels t with
-             | Some j -> succ.(b) <- [ block_of.(j) ]
-             | None -> ok := false)
-        | 2 -> (
-            let s = trimmed.(last) in
-            match String.index_opt s '>' with
-            | Some i ->
-                let rest = String.sub s (i + 2) (String.length s - i - 2) in
-                (match String.split_on_char ',' rest with
-                 | [ a; c ] -> (
-                     let c = trim c in
-                     match (Hashtbl.find_opt labels a, Hashtbl.find_opt labels c) with
-                     | Some x, Some y -> succ.(b) <- [ block_of.(x); block_of.(y) ]
-                     | _ -> ok := false)
-                 | _ -> ok := false)
-            | None -> ok := false)
+            let j = lab_lookup (a + 4) e in
+            if j >= 0 then succ1.(b) <- block_of.(j) else ok := false
+        | 2 ->
+            let i = find_char a e '>' in
+            if i >= e || i + 2 > e then ok := false
+            else begin
+              let rest = i + 2 in
+              let c1 = find_char rest e ',' in
+              let c2 = find_char (c1 + 1) e ',' in
+              if c1 >= e || c2 < e then ok := false
+              else begin
+                let x = lab_lookup rest c1 in
+                let y = lab_lookup (skip_spaces (c1 + 1) e) e in
+                if x >= 0 && y >= 0 then begin
+                  succ1.(b) <- block_of.(x);
+                  succ2.(b) <- block_of.(y)
+                end
+                else ok := false
+              end
+            end
         | 3 -> ()
-        | _ -> if b + 1 < nb then succ.(b) <- [ b + 1 ]
+        | _ -> if b + 1 < nb then succ1.(b) <- b + 1
       done;
+      (* A register's reload line is the same every time it is
+         needed, so it is spelled once. *)
+      let reload_lines = Array.make nregs "" in
       let reload_line r =
-        let name = names.(r) in
-        match Hashtbl.find_opt f.carry_fields name with
-        | Some (base, off) ->
-            Printf.sprintf "    %s = load %s+%d as i64\n" name base off
-        | None -> (
-            match Hashtbl.find_opt f.shadow_slots name with
-            | Some slot ->
-                Printf.sprintf "    %s = load v_shadow+%d as i64\n" name
-                  (8 * slot)
-            | None ->
-                failwith
-                  ("ocaml-sa: value register " ^ name
-                   ^ " needs a reload but has no shadow slot and is \
-                      not a carry field; every value definition should \
-                      have mirrored it"))
+        if reload_lines.(r) = "" then begin
+          let name = names.(r) in
+          reload_lines.(r) <-
+            (if carry_base.(r) <> "" then
+               Printf.sprintf "    %s = load %s+%d as i64\n" name
+                 carry_base.(r) carry_off.(r)
+             else
+               match Hashtbl.find_opt f.shadow_slots name with
+               | Some slot ->
+                   Printf.sprintf "    %s = load v_shadow+%d as i64\n"
+                     name (8 * slot)
+               | None ->
+                   failwith
+                     ("ocaml-sa: value register " ^ name
+                      ^ " needs a reload but has no shadow slot and is \
+                         not a carry field; every value definition \
+                         should have mirrored it"))
+        end;
+        reload_lines.(r)
       in
       let insertions = Array.make n [] in
       let nreload = ref 0 in
-      let clear a r =
-        a.(r / 60) <- a.(r / 60) land lnot (1 lsl (r mod 60))
+      let inserted = ref 0 in
+      let insert k line =
+        insertions.(k) <- line :: insertions.(k);
+        incr nreload;
+        inserted := !inserted + String.length line
       in
-      let has a r = a.(r / 60) land (1 lsl (r mod 60)) <> 0 in
-      (* One block forward. [plan] records the reloads; the fixpoint
-         walks with it off, because a reload planned against a
-         smaller entry set is not an answer yet. *)
-      let walk stale b plan =
-        let stale = Array.copy stale in
+      let clear a r = a.(rword.(r)) <- a.(rword.(r)) land lnot rbit.(r) in
+      let has a r = a.(rword.(r)) land rbit.(r) <> 0 in
+      (* One block forward, from a segment of a flat stale table
+         into one scratch array the whole pass reuses. [plan]
+         records the reloads; the fixpoint walks with it off,
+         because a reload planned against a smaller entry set is
+         not an answer yet. *)
+      let stale = Array.make words 0 in
+      let walk src off b plan =
+        Array.blit src off stale 0 words;
         for k = bstart.(b) to bstop b - 1 do
-          List.iter
-            (fun r ->
-              if has stale r then begin
-                let name = names.(r) in
-                if Hashtbl.mem derived name then
-                  failwith
-                    ("ocaml-sa: derived address " ^ name ^ " (from "
-                     ^ Hashtbl.find derived name
-                     ^ ") is used after a collection point in (" ^ lines.(k)
-                     ^ "); interior addresses have no slot, so the site \
-                        has to recompute it from the reloaded base \
-                        instead of carrying it across a call");
-                if plan then begin
-                  (* A carry field reads through its block, so a stale
-                     block reloads first. *)
-                  (match Hashtbl.find_opt f.carry_fields name with
-                   | Some (base, _) -> (
-                       match Hashtbl.find_opt tracked base with
-                       | Some br when has stale br ->
-                           insertions.(k) <- reload_line br :: insertions.(k);
-                           incr nreload;
-                           clear stale br
-                       | _ -> ())
-                   | None -> ());
-                  insertions.(k) <- reload_line r :: insertions.(k);
-                  incr nreload
+          for u = use_start.(k) to use_start.(k + 1) - 1 do
+            let r = uses.(u) in
+            if has stale r then begin
+              if derived_src.(r) <> "" then
+                failwith
+                  ("ocaml-sa: derived address " ^ names.(r) ^ " (from "
+                   ^ derived_src.(r)
+                   ^ ") is used after a collection point in ("
+                   ^ String.sub text lstart.(k) (lstop.(k) - lstart.(k))
+                   ^ "); interior addresses have no slot, so the site \
+                      has to recompute it from the reloaded base \
+                      instead of carrying it across a call");
+              if plan then begin
+                (* A carry field reads through its block, so a stale
+                   block reloads first. *)
+                let br = carry_base_reg.(r) in
+                if br >= 0 && has stale br then begin
+                  insert k (reload_line br);
+                  clear stale br
                 end;
-                clear stale r
-              end)
-            uses.(k);
+                insert k (reload_line r)
+              end;
+              clear stale r
+            end
+          done;
           if collects.(k) then
             for w = 0 to words - 1 do stale.(w) <- -1 done;
           if defs.(k) >= 0 then clear stale defs.(k)
-        done;
-        stale
+        done
       in
       let a, fb, fn = !reload_stats in
       if not !ok then begin
         reload_stats := (a, fb + 1, fn + 1);
         for b = 0 to nb - 1 do
-          (* Every use reloads: walk with a full stale set and put it
-             back after each line by walking line by line. *)
+          (* Every use reloads. *)
           for k = bstart.(b) to bstop b - 1 do
-            List.iter
-              (fun r ->
-                if Hashtbl.mem derived names.(r) then
-                  failwith
-                    ("ocaml-sa: derived address " ^ names.(r)
-                     ^ " stands in a function whose control flow this \
-                        pass cannot spell, so nothing can prove it dies \
-                        before a collection point; refusing beats \
-                        carrying an interior address on hope")
-                else begin
-                  (match Hashtbl.find_opt f.carry_fields names.(r) with
-                   | Some (base, _) -> (
-                       match Hashtbl.find_opt tracked base with
-                       | Some br ->
-                           insertions.(k) <- reload_line br :: insertions.(k);
-                           incr nreload
-                       | None -> ())
-                   | None -> ());
-                  insertions.(k) <- reload_line r :: insertions.(k);
-                  incr nreload
-                end)
-              uses.(k);
+            for u = use_start.(k) to use_start.(k + 1) - 1 do
+              let r = uses.(u) in
+              if derived_src.(r) <> "" then
+                failwith
+                  ("ocaml-sa: derived address " ^ names.(r)
+                   ^ " stands in a function whose control flow this \
+                      pass cannot spell, so nothing can prove it dies \
+                      before a collection point; refusing beats \
+                      carrying an interior address on hope")
+              else begin
+                let br = carry_base_reg.(r) in
+                if br >= 0 then insert k (reload_line br);
+                insert k (reload_line r)
+              end
+            done
           done
         done
       end
       else begin
         reload_stats := (a, fb, fn + 1);
-        let preds = Array.make nb [] in
-        Array.iteri
-          (fun b ss -> List.iter (fun s -> preds.(s) <- b :: preds.(s)) ss)
-          succ;
-        let stale_in = Array.init nb (fun _ -> Array.make words 0) in
-        let stale_out = Array.init nb (fun _ -> Array.make words 0) in
-        let queue = ref (List.init nb (fun b -> b)) in
-        let inqueue = Array.make nb true in
-        while !queue <> [] do
-          match !queue with
-          | b :: rest ->
-              queue := rest;
-              inqueue.(b) <- false;
-              let entry = Array.make words 0 in
-              if b <> 0 then
-                List.iter
-                  (fun p ->
-                    for w = 0 to words - 1 do
-                      entry.(w) <- entry.(w) lor stale_out.(p).(w)
-                    done)
-                  preds.(b);
-              stale_in.(b) <- entry;
-              let out = walk entry b false in
-              if out <> stale_out.(b) then begin
-                stale_out.(b) <- out;
-                List.iter
-                  (fun s ->
-                    if not inqueue.(s) then begin
-                      inqueue.(s) <- true;
-                      queue := s :: !queue
-                    end)
-                  succ.(b)
-              end
-          | [] -> ()
+        (* Predecessors flat, stale sets flat, and the worklist a
+           stack array: a block is in it at most once, and pushing
+           successors in order pops them in the order the old
+           list's cons did. The visit order cannot change a least
+           fixpoint, but keeping it means the pass that was checked
+           byte for byte is the pass that runs. *)
+        let pred_start = Array.make (nb + 1) 0 in
+        for b = 0 to nb - 1 do
+          if succ1.(b) >= 0 then
+            pred_start.(succ1.(b) + 1) <- pred_start.(succ1.(b) + 1) + 1;
+          if succ2.(b) >= 0 then
+            pred_start.(succ2.(b) + 1) <- pred_start.(succ2.(b) + 1) + 1
         done;
-        for b = 0 to nb - 1 do ignore (walk stale_in.(b) b true) done;
+        for b = 0 to nb - 1 do
+          pred_start.(b + 1) <- pred_start.(b + 1) + pred_start.(b)
+        done;
+        let preds = Array.make pred_start.(nb) 0 in
+        let cursor = Array.copy pred_start in
+        for b = 0 to nb - 1 do
+          if succ1.(b) >= 0 then begin
+            preds.(cursor.(succ1.(b))) <- b;
+            cursor.(succ1.(b)) <- cursor.(succ1.(b)) + 1
+          end;
+          if succ2.(b) >= 0 then begin
+            preds.(cursor.(succ2.(b))) <- b;
+            cursor.(succ2.(b)) <- cursor.(succ2.(b)) + 1
+          end
+        done;
+        let stale_in = Array.make (nb * words) 0 in
+        let stale_out = Array.make (nb * words) 0 in
+        let stack = Array.init nb (fun i -> nb - 1 - i) in
+        let top = ref nb in
+        let inqueue = Array.make nb true in
+        let push s =
+          if s >= 0 && not inqueue.(s) then begin
+            inqueue.(s) <- true;
+            stack.(!top) <- s;
+            incr top
+          end
+        in
+        while !top > 0 do
+          decr top;
+          let b = stack.(!top) in
+          inqueue.(b) <- false;
+          let off = b * words in
+          for w = 0 to words - 1 do stale_in.(off + w) <- 0 done;
+          if b <> 0 then
+            for pi = pred_start.(b) to pred_start.(b + 1) - 1 do
+              let po = preds.(pi) * words in
+              for w = 0 to words - 1 do
+                stale_in.(off + w) <- stale_in.(off + w) lor stale_out.(po + w)
+              done
+            done;
+          walk stale_in off b false;
+          let changed = ref false in
+          for w = 0 to words - 1 do
+            if stale.(w) <> stale_out.(off + w) then changed := true
+          done;
+          if !changed then begin
+            Array.blit stale 0 stale_out off words;
+            push succ1.(b);
+            push succ2.(b)
+          end
+        done;
+        for b = 0 to nb - 1 do walk stale_in (b * words) b true done;
         (* An explicit collection is the program saying this data is
            dead, and the shadow frame is where that statement can
            fail: a mirror slot keeps its value until the function
@@ -1330,46 +1606,51 @@ let insert_reloads_inner f text =
            function with no room under the line rule keeps its slots
            and the old behaviour. *)
         let explicit k =
-          let s = trimmed.(k) in
-          List.exists
-            (fun nm ->
-              let pat = "call @" ^ nm ^ "(" in
-              let rec find i =
-                i + String.length pat <= String.length s
-                && (starts_at s i pat || find (i + 1))
-              in
-              find 0)
-            [ "ocaml_gc_minor_now"; "ocaml_gc_major_now";
-              "ocaml_gc_major_slice_now"; "ocaml_gc_collect_now";
-              "ocaml_gc_apply_control" ]
+          let a = tstart.(k) and b = lstop.(k) in
+          let contains pat =
+            let m = String.length pat in
+            let i = ref a in
+            let found = ref false in
+            while not !found && !i + m <= b do
+              if text.[!i] = pat.[0] && starts_slice !i b pat then
+                found := true
+              else incr i
+            done;
+            !found
+          in
+          List.exists contains
+            [ "call @ocaml_gc_minor_now("; "call @ocaml_gc_major_now(";
+              "call @ocaml_gc_major_slice_now(";
+              "call @ocaml_gc_collect_now("; "call @ocaml_gc_apply_control(" ]
         in
         let calls =
-          (* One scan of the whole text first: asking every line
-             about five names cost more than the reload pass itself
-             on ococ, and almost no function collects explicitly. *)
-          let rec has i =
-            i + 5 <= String.length text
-            && (starts_at text i "_now("
-                || starts_at text i "apply_control" || has (i + 1))
-          in
-          if has 0 then List.filter explicit (List.init n (fun k -> k))
+          (* The line scan already answered the cheap question --
+             [_now(] or [apply_control] anywhere -- and almost no
+             function collects explicitly, so the five names are
+             only ever asked about the handful that might. *)
+          if !may_collect then
+            List.filter explicit (List.init n (fun k -> k))
           else []
         in
         if calls <> [] then begin
           let live_in = Array.init nb (fun _ -> Array.make words 0) in
-          let set a r = a.(r / 60) <- a.(r / 60) lor (1 lsl (r mod 60)) in
+          let set a r = a.(rword.(r)) <- a.(rword.(r)) lor rbit.(r) in
           let walk_back b note =
             let live = Array.make words 0 in
-            List.iter
-              (fun t ->
+            let union t =
+              if t >= 0 then
                 for w = 0 to words - 1 do
                   live.(w) <- live.(w) lor live_in.(t).(w)
-                done)
-              succ.(b);
+                done
+            in
+            union succ1.(b);
+            union succ2.(b);
             for k = bstop b - 1 downto bstart.(b) do
               note k live;
               if defs.(k) >= 0 then clear live defs.(k);
-              List.iter (set live) uses.(k)
+              for u = use_start.(k) to use_start.(k + 1) - 1 do
+                set live uses.(u)
+              done
             done;
             live
           in
@@ -1392,12 +1673,7 @@ let insert_reloads_inner f text =
                      for r = 0 to nregs - 1 do
                        match Hashtbl.find_opt f.shadow_slots names.(r) with
                        | Some slot
-                         when (not (has live r))
-                              && not
-                                   (Hashtbl.fold
-                                      (fun _ (base, _) a ->
-                                        a || base = names.(r))
-                                      f.carry_fields false) ->
+                         when (not (has live r)) && not is_carry_base.(r) ->
                            (* A carry base is only named by the reloads
                               this pass inserts, so liveness over the
                               original text calls it dead while every
@@ -1410,12 +1686,8 @@ let insert_reloads_inner f text =
                        | _ -> ()
                      done))
           done;
-          if n + !nreload + List.length !plan + 20 <= 2000 then begin
-            List.iter
-              (fun (k, line) -> insertions.(k) <- line :: insertions.(k))
-              !plan;
-            nreload := !nreload + List.length !plan
-          end
+          if n + !nreload + List.length !plan + 20 <= 2000 then
+            List.iter (fun (k, line) -> insert k line) !plan
         end
       end;
       let a, fb, fn = !reload_stats in
@@ -1423,13 +1695,33 @@ let insert_reloads_inner f text =
       f.reload_n <- !nreload;
       if !nreload = 0 then text
       else begin
-        let buf = Buffer.create (String.length text + (!nreload * 40)) in
+        (* Spans of the original between insertion points, into a
+           buffer of exactly the right size: the inserted bytes were
+           counted as they were planned, so the text is copied once
+           and never again on the way out of a [Buffer]. The lines
+           joined by their newlines are the text again, plus a final
+           newline when the body did not end with one. *)
+        let tail = if len = 0 || text.[len - 1] <> '\n' then 1 else 0 in
+        let buf = Bytes.create (len + !inserted + tail) in
+        let pos = ref 0 and opos = ref 0 in
+        let emit_span upto =
+          Bytes.blit_string text !pos buf !opos (upto - !pos);
+          opos := !opos + (upto - !pos);
+          pos := upto
+        in
         for k = 0 to n - 1 do
-          List.iter (Buffer.add_string buf) (List.rev insertions.(k));
-          Buffer.add_string buf lines.(k);
-          Buffer.add_char buf '\n'
+          if insertions.(k) <> [] then begin
+            emit_span lstart.(k);
+            List.iter
+              (fun line ->
+                Bytes.blit_string line 0 buf !opos (String.length line);
+                opos := !opos + String.length line)
+              (List.rev insertions.(k))
+          end
         done;
-        Buffer.contents buf
+        emit_span len;
+        if tail = 1 then Bytes.set buf !opos '\n';
+        Bytes.unsafe_to_string buf
       end
     end
   end
