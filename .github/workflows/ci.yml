@@ -16,7 +16,7 @@ on:
   pull_request:
 
 env:
-  BACKEND_SHA: cf62ab5d2b0799c9f598d94d3d514040acc71a35
+  BACKEND_SHA: 15c52176e97e0b58435057ed945b9d8b57c0325e
 
 jobs:
   gate:
@@ -35,8 +35,8 @@ jobs:
 
       - name: Build the pinned bear backend
         run: |
-          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-pin53-cf62ab5
-          cd ../ocaml-sci-pin53-cf62ab5
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-15c5217
+          cd ../ocaml-sci-15c5217
           git checkout "$BACKEND_SHA"
           dune build -j 2
           test -x _build/default/bin/main.exe

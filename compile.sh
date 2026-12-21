@@ -19,7 +19,16 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm cf62ab5, raised from 6dfa456
+# The backend pin is bear-ocaml-asm 15c5217, raised from cf62ab5
+# after the candidate chain past cf62ab5 was read segment by
+# segment (gate plus listening three rounds each): every segment
+# 231 passed / 1 failed with the one red the expected sweep red,
+# listening medians inside noise, and the tail segment 15c5217
+# itself 232/0 with the sweep green -- its read_artifact_opt
+# drops the source cap on cache-hit and store read-back, which
+# is what the sweep red was. No startup gain is claimed for the
+# chain; muse ruled the pin landed in relay 76491 on the
+# correctness reading. Below that, cf62ab5 was raised from 6dfa456
 # after pin seg46-53 were each cold-compiled against pristine
 # ococ 0.1.48 (ab1e441) and recovered cold_rc=0 with smoke ok
 # (seg53 cf62ab5 itself: build 32s, wall 143.68s under load,
@@ -54,7 +63,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-pin53-cf62ab5/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-15c5217/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)
