@@ -39,13 +39,13 @@ declare -A WANT=(
   [n8_string_closure]="Stdlib.Lexing.from_string (not vendored"
   [n15_array_map]="Stdlib.Callback.register (not vendored"
   [n16_array_unsafe]="Stdlib.Callback.register_exception (not vendored"
-  [n11_unsafe]="Stdlib.Gc.get_minor_free (one non-moving heap has no minor heap"
+  [n11_unsafe]="Stdlib.Gc.get_minor_free (the smoothing buckets and credit are stock"
   [n12_global_in_func]="is required but not provided"
   [n13_hash_collision]="have the same hash value"
   [n17_float_of_string]="Stdlib.acosh (not in this slice"
   [n18_int64_of_string]="Stdlib.Int64.unsigned_to_int"
   [n23_sig_label_order]="is not compatible with the type"
-  [n24_sys]="Stdlib.Gc.eventlog_pause (one non-moving heap"
+  [n24_sys]="Stdlib.Gc.eventlog_pause (the smoothing buckets and credit are stock"
   [n25_missing_label]="has type b:int -> int"
   [n19_recmodule]="external primitive caml_f (no row in the primitive table"
   [n20_first_class]="invalid package type: only module type identifier"
@@ -281,6 +281,16 @@ if python3 "$HERE/test/marshal_interop.py" > "$WORK/marshal.log" 2>&1; then
   echo "ok   $(cat "$WORK/marshal.log")"; pass=$((pass+1))
 else
   echo "FAIL marshal-interop"; sed 's/^/  /' "$WORK/marshal.log"; fail=$((fail+1)); failed="$failed marshal-interop"
+fi
+# The collector's numeric contract: heap_words really shrinks at a
+# compaction, space_overhead paces, max_overhead is a brake,
+# major_slice makes bounded progress, stat collects nothing, and a
+# user-sized allocation or a deep recursion is catchable.
+if python3 "$HERE/test/gc_policy.py" > "$WORK/gc_policy.log" 2>&1; then
+  echo "ok   gc-policy: $(tail -n 1 "$WORK/gc_policy.log")"; pass=$((pass+1))
+else
+  echo "FAIL gc-policy"; sed 's/^/  /' "$WORK/gc_policy.log"
+  fail=$((fail+1)); failed="$failed gc-policy"
 fi
 if python3 "$HERE/test/run_gc.py" > "$WORK/gc.log" 2>&1; then
   echo "ok   $(cat "$WORK/gc.log")"; pass=$((pass+1))

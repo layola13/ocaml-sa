@@ -202,7 +202,54 @@ for m in modes:
             {**env, "OCAML_SA_GC_VERBOSE": "1"}, timeout=A.timeout)
     n = len(GC_LINE.findall(r.stderr))
     want = 1000 if every1 else 20
-    if r.returncode == 0 and n >= want and r.stdout.startswith(b"probe keep-"):
+    if m == "slice" and r.returncode == 0:
+        # The slice knob has to be seen cutting, not just collecting:
+        # the ordinary probe promotes too little to open a major
+        # cycle at all, so this one churns the major heap and the
+        # verbose lines have to show many bounded slices in both
+        # phases, with minor collections landing inside a cycle.
+        sp = WORK / "probe_slice.ml"
+        sp.write_text("""
+let () =
+  let ring = Array.make 256 "" in
+  let graph = Array.init 200 (fun i -> ref (List.init 20 (fun j -> Printf.sprintf "g%d-%d" i j))) in
+  for i = 1 to 60000 do
+    let xs = List.init 12 (fun j -> (j, String.make 60 'x')) in
+    if i mod 20 = 0 then ring.(i/20 mod 256) <- String.make 4000 'y';
+    if i mod 500 = 0 then graph.(i/500 mod 200) := List.init 20 (fun j -> Printf.sprintf "h%d-%d" i j);
+    ignore (List.length xs)
+  done;
+  Printf.printf "probe %d %s\\n" (String.length ring.(3)) (List.hd !(graph.(3)))
+""")
+        err = build(sp, WORK / "probe_slice")
+        r2 = run([str(WORK / "probe_slice")], {**env, "OCAML_SA_GC_VERBOSE": "1"},
+                 timeout=A.timeout) if not err else None
+        lines = r2.stderr.decode(errors="replace").splitlines() if r2 else []
+        slices = [(int(x.group(1)), int(x.group(2))) for x in
+                  (re.search(r"major slice \d+: phase (\d), work words (\d+)", l)
+                   for l in lines) if x]
+        works = sorted(w for _, w in slices)
+        phases = {p for p, _ in slices}
+        # minor collections between the first and last slice of the
+        # run: a cycle the knob cut properly spans a great many
+        idx = [i for i, l in enumerate(lines) if "major slice" in l]
+        inside = sum(1 for l in lines[idx[0]:idx[-1]] if ": minor " in l) if idx else 0
+        cycles = sum(1 for l in lines if ": collect " in l)
+        med = works[len(works)//2] if works else 0
+        if (r2 and r2.returncode == 0 and r2.stdout.startswith(b"probe 4000")
+                and len(slices) > 500 and med <= 2048 and {1, 2} <= phases
+                and inside > 100 and cycles >= 3):
+            readings.append(
+                f"calibration slice: {len(slices)} slices over {cycles} cycles, "
+                f"median work {med} words against a 1024 knob, phases {sorted(phases)}, "
+                f"{inside} minor collections inside the sliced stretch")
+        else:
+            fails.append(
+                f"calibration slice: {len(slices)} slices, median work {med}, "
+                f"phases {sorted(phases)}, {inside} minors inside, {cycles} cycles "
+                f"-- the knob is not cutting what the mode claims")
+            modes.remove(m)
+    elif r.returncode == 0 and n >= want and r.stdout.startswith(b"probe keep-"):
         readings.append(f"calibration {m}: {n} collections on the probe, output intact")
     else:
         fails.append(f"calibration {m}: exit {r.returncode}, {n} collections "

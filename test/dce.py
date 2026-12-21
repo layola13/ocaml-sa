@@ -510,8 +510,18 @@ def check_shadow_entry(name, func, body, fails):
         fails.append(f"{name}: {func} enters its frame twice")
         return None, None
     if not loads:
-        if zeros:
+        # Zero stores here are slot clears before an explicit
+        # collection, not entry zeroing; the frame came from the
+        # push call below, and check_shadow_frames holds their
+        # slots inside it.
+        if zeros and not calls:
             fails.append(f"{name}: {func} zeroes a frame it did not inline")
+        if calls and "ocaml_gc_shadow_push_st" in body[calls[0][0]]:
+            want = ["br v_shadow -> L_SHADOW_GO, L_SHADOW_RET",
+                    "L_SHADOW_RET:", "return 1", "L_SHADOW_GO:"]
+            if body[calls[0][0]+1:calls[0][0]+5] != want:
+                fails.append(f"{name}: {func} pushes without the "
+                             f"Stack_overflow check")
         return (calls[0][1], "call") if calls else (None, None)
     i = loads[0]
     if not any(line.startswith("v_shadow_st = load ") for line in body[:i]):
@@ -539,7 +549,9 @@ def check_shadow_entry(name, func, body, fails):
             "L_SHADOW_OK:",
             "store v_shadow_st+40, v_shadow_nt as i64",
             ] + [f"store v_shadow+{8 * slot}, 0 as i64"
-                 for slot in range(n)] + ["L_SHADOW_DONE:"]
+                 for slot in range(n)] + ["L_SHADOW_DONE:",
+            "br v_shadow -> L_SHADOW_GO, L_SHADOW_RET",
+            "L_SHADOW_RET:", "return 1", "L_SHADOW_GO:"]
     if body[i:i + len(want)] != want:
         got = body[i:i + len(want)]
         at = next((k for k in range(max(len(got), len(want)))
@@ -552,7 +564,7 @@ def check_shadow_entry(name, func, body, fails):
         return n, "inline"
     if calls != [(i + 6, n)]:
         fails.append(f"{name}: {func} pushes outside its overflow branch")
-    if zeros != list(range(i + 10, i + 10 + n)):
+    if zeros[:n] != list(range(i + 10, i + 10 + n)):
         fails.append(f"{name}: {func} zeroes outside its entry")
     return n, "inline"
 
@@ -613,7 +625,19 @@ def check_shadow_frames(name, sa, fails):
         stripped = line.strip()
         if stripped and not stripped.startswith("//"):
             body.append(stripped)
-        if ZERO_STORE.match(stripped):
+        zm = ZERO_STORE.match(stripped)
+        if zm:
+            # Entry zeroing covers the whole frame, so counting it
+            # would make the slots check vacuous for inlined frames;
+            # a clear before an explicit collection is the one zero
+            # store that can name a slot no mirror survived in, and
+            # the entry shape check has already separated the two by
+            # position. Functions with an inlined entry and a clear
+            # keep the clear's slot in the frame either way, which is
+            # what the width check reads here.
+            if "L_SHADOW_DONE:" in body or not any(
+                    "v_shadow_nt" in l for l in body):
+                slots.add(int(zm.group(1)) // 8)
             continue
         m = MIRROR.match(line)
         if m:
@@ -718,12 +742,11 @@ def main():
             fails.append(f"{name}: no slot is shared, so reuse did not run")
     # The bound check, exercised rather than only read. An inlined
     # entry that forgot it would write past the reservation on deep
-    # recursion and say nothing, so recurse past 32 MiB of roots
-    # with the machine stack raised out of the way -- at the default
-    # size the native stack dies first, which is the known
-    # Stack_overflow debt and not this check's -- and insist on the
-    # runtime's own fatal, because the overflow branch is supposed
-    # to call the push that owns that message.
+    # recursion and say nothing, so recurse past the shadow limit
+    # with the machine stack raised out of the way, and insist on an
+    # uncaught Stack_overflow: the overflow branch calls the push,
+    # and the push raises on the ordinary channel now rather than
+    # exiting. test/gc_policy.py holds the catchable half.
     over = os.path.join(WORK, "shadow_overflow.ml")
     with open(over, "w") as fh:
         fh.write("""
@@ -753,7 +776,7 @@ let () = print_int (deep 2000000); print_newline ()
         env = dict(os.environ, OCAML_SA_STACK_KB="1048576")
         got = subprocess.run([os.path.join(WORK, "shadow_overflow")],
                              capture_output=True, timeout=120, env=env)
-        if got.returncode != 2 or b"shadow stack overflow" not in got.stderr:
+        if got.returncode != 2 or b"Stack_overflow" not in got.stderr:
             fails.append(f"overflow: exit {got.returncode}, "
                          f"stderr {got.stderr[-300:]!r}")
     # The guard, exercised directly: a runtime helper that reaches

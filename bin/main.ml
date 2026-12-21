@@ -522,7 +522,7 @@ let call_kinds =
     [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_apply"; "ocaml_run_bounce";
       "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
       "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
-      "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_digest_from_hex";
+      "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_bytes_alloc_checked"; "ocaml_digest_from_hex";
       "ocaml_digest_to_hex"; "ocaml_ephe_create"; "ocaml_ephe_get";
       "ocaml_getenv"; "ocaml_i64_to_string"; "ocaml_itimer";
       "ocaml_lazy_force"; "ocaml_lazy_from_val"; "ocaml_lazy_map";
@@ -586,7 +586,8 @@ let call_kinds =
       "ocaml_thr_wake"; "ocaml_uncaught";
       "ocaml_modify_st"; "ocaml_gc_remember_block";
       "ocaml_gc_remember_range"; "ocaml_ephe_set";
-      "ocaml_gc_minor_now"; "ocaml_gc_set_minor";
+      "ocaml_gc_minor_now"; "ocaml_gc_set_minor"; "ocaml_gc_major_now";
+      "ocaml_gc_major_slice_now"; "ocaml_gc_stat_walk"; "ocaml_gc_apply_control";
       "ocaml_obj_reachable" ];
   t
 
@@ -979,7 +980,7 @@ let entry_invariants f =
 
 let reload_stats = ref (0, 0, 0) (* reloads, fallbacks, functions *)
 
-let insert_reloads f text =
+let insert_reloads_inner f text =
   let lines =
     let parts = String.split_on_char '\n' text in
     Array.of_list
@@ -1309,7 +1310,113 @@ let insert_reloads f text =
               end
           | [] -> ()
         done;
-        for b = 0 to nb - 1 do ignore (walk stale_in.(b) b true) done
+        for b = 0 to nb - 1 do ignore (walk stale_in.(b) b true) done;
+        (* An explicit collection is the program saying this data is
+           dead, and the shadow frame is where that statement can
+           fail: a mirror slot keeps its value until the function
+           returns, so ococ's catalog loop -- parse a provider,
+           decode it, Gc.minor, recurse -- promoted the whole parse
+           tree it had just declared dead, because [value] still sat
+           in a slot nobody would read again. Before an explicit
+           collection this pass therefore clears the slots of the
+           registers that are not live past the call. Liveness is
+           the same graph walked backward, and it only runs in
+           functions that collect explicitly, which are few. The
+           clear is a store of a constant into a slot, a shape DCE's
+           colouring refuses to colour around, so the frame keeps
+           one slot a register and a clear can never land on a
+           neighbour's live mirror; that costs frame width in those
+           few functions and buys the collection doing its job. A
+           function with no room under the line rule keeps its slots
+           and the old behaviour. *)
+        let explicit k =
+          let s = trimmed.(k) in
+          List.exists
+            (fun nm ->
+              let pat = "call @" ^ nm ^ "(" in
+              let rec find i =
+                i + String.length pat <= String.length s
+                && (starts_at s i pat || find (i + 1))
+              in
+              find 0)
+            [ "ocaml_gc_minor_now"; "ocaml_gc_major_now";
+              "ocaml_gc_major_slice_now"; "ocaml_gc_collect_now";
+              "ocaml_gc_apply_control" ]
+        in
+        let calls =
+          (* One scan of the whole text first: asking every line
+             about five names cost more than the reload pass itself
+             on ococ, and almost no function collects explicitly. *)
+          let rec has i =
+            i + 5 <= String.length text
+            && (starts_at text i "_now("
+                || starts_at text i "apply_control" || has (i + 1))
+          in
+          if has 0 then List.filter explicit (List.init n (fun k -> k))
+          else []
+        in
+        if calls <> [] then begin
+          let live_in = Array.init nb (fun _ -> Array.make words 0) in
+          let set a r = a.(r / 60) <- a.(r / 60) lor (1 lsl (r mod 60)) in
+          let walk_back b note =
+            let live = Array.make words 0 in
+            List.iter
+              (fun t ->
+                for w = 0 to words - 1 do
+                  live.(w) <- live.(w) lor live_in.(t).(w)
+                done)
+              succ.(b);
+            for k = bstop b - 1 downto bstart.(b) do
+              note k live;
+              if defs.(k) >= 0 then clear live defs.(k);
+              List.iter (set live) uses.(k)
+            done;
+            live
+          in
+          let changed = ref true in
+          while !changed do
+            changed := false;
+            for b = nb - 1 downto 0 do
+              let entry = walk_back b (fun _ _ -> ()) in
+              if entry <> live_in.(b) then begin
+                live_in.(b) <- entry;
+                changed := true
+              end
+            done
+          done;
+          let plan = ref [] in
+          for b = 0 to nb - 1 do
+            ignore
+              (walk_back b (fun k live ->
+                   if List.mem k calls then
+                     for r = 0 to nregs - 1 do
+                       match Hashtbl.find_opt f.shadow_slots names.(r) with
+                       | Some slot
+                         when (not (has live r))
+                              && not
+                                   (Hashtbl.fold
+                                      (fun _ (base, _) a ->
+                                        a || base = names.(r))
+                                      f.carry_fields false) ->
+                           (* A carry base is only named by the reloads
+                              this pass inserts, so liveness over the
+                              original text calls it dead while every
+                              carry field still reads through it. *)
+                           plan :=
+                             (k, Printf.sprintf
+                                   "    store v_shadow+%d, 0 as i64\n"
+                                   (8 * slot))
+                             :: !plan
+                       | _ -> ()
+                     done))
+          done;
+          if n + !nreload + List.length !plan + 20 <= 2000 then begin
+            List.iter
+              (fun (k, line) -> insertions.(k) <- line :: insertions.(k))
+              !plan;
+            nreload := !nreload + List.length !plan
+          end
+        end
       end;
       let a, fb, fn = !reload_stats in
       reload_stats := (a + !nreload, fb, fn);
@@ -1346,6 +1453,8 @@ let insert_reloads f text =
    return, behind a jump over it, rather than after it: appending
    [return 1] there would have hidden the carry and kept every
    carry field in the program alive. *)
+let insert_reloads f text = time_it "gen:reloads" (fun () -> insert_reloads_inner f text)
+
 let emit_exn_ret f =
   if f.exn_ret then begin
     f.exn_ret <- false;
@@ -5726,13 +5835,20 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
             done;
           let clean = fresh f in
           emit f "%s = and %s, -257" clean hdr;
+          (* The placeholder keeps its own colour: a black placeholder
+             repainted white by the copied header would be swept out
+             from under the value it just became. *)
+          let bhdr = fresh f in
+          emit_raw f "%s = load %s-8 as i64" bhdr blk;
+          let colour = fresh f in
+          emit f "%s = and %s, 256" colour bhdr;
+          emit f "%s = or %s, %s" clean clean colour;
           emit f "store %s-8, %s as i64" blk clean;
           (* The placeholder may be old by now and the copied fields
              young. Remembering by the new header, rather than a
              barrier per raw word, keeps a float record's bits out
-             of the set. The header keeps no colour bit to preserve
-             while the major is stop-the-world; the incremental
-             section revisits this mask. *)
+             of the set, and during a mark the same call greys the
+             white fields the black placeholder just gained. *)
           emit f "call @ocaml_gc_remember_block(%s, %s)" (gc_state_reg f) blk)
         placeholders;
       List.iter (fun vb -> ignore (gen f full_env vb.vb_expr)) discarded;
@@ -6730,8 +6846,13 @@ and external_prims : (string * prim_entry) list =
     emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
     r
   in
-  let checked f msg sentinel r =
-    raise_if f (test_eq f r sentinel) (fun () -> raise_invalid f msg);
+  (* A user-sized allocation: 0 is the bad size, -1 an exhausted
+     heap, and the second raises the catchable Out_of_memory stock
+     raises. The exception value is the preallocated identifier in
+     the bounce buffer, so raising it allocates nothing. *)
+  let checked_oom f msg r =
+    raise_if f (test_eq f r 0L) (fun () -> raise_invalid f msg);
+    raise_if f (test_eq f r (-1L)) (fun () -> raise_builtin f "Out_of_memory" []);
     r
   in
   let ary n k = { prim_arity = n; prim_gen = (fun f _ _ rs -> k f rs) } in
@@ -6973,11 +7094,8 @@ and external_prims : (string * prim_entry) list =
          emit f "%s = fptosi %s" r (unbox_float f x);
          tag_int f (trunc63 f r)));
     ("caml_create_bytes", one (fun f _ _ n ->
-         let r = fresh f in
-         emit f "%s = call @ocaml_bytes_alloc(%s)" r (untag f n);
-         raise_if f (test_eq f r 0L)
-           (fun () -> raise_invalid f "Bytes.create");
-         r));
+         checked_oom f "Bytes.create"
+           (call f "ocaml_bytes_alloc_checked" [ untag f n ])));
     ("%bytes_unsafe_set",
      { prim_arity = 3;
        prim_gen = (fun f _ _ rs ->
@@ -7086,8 +7204,8 @@ and external_prims : (string * prim_entry) list =
          | [ x; i; c ] -> set_byte f false x i c | _ -> assert false));
     ("%bytes_of_string", one (fun _ _ _ x -> x));
     ("caml_create_string", one (fun f _ _ n ->
-         checked f "Bytes.create" 0L
-           (call f "ocaml_bytes_alloc" [ untag f n ])));
+         checked_oom f "Bytes.create"
+           (call f "ocaml_bytes_alloc_checked" [ untag f n ])));
     ("caml_blit_bytes", ary 5 (fun f -> function
          | [ src; so; dst; do_; n ] ->
              emit f "call @ocaml_copy_bytes(%s, %s, %s, %s, %s)" dst
@@ -7160,13 +7278,13 @@ and external_prims : (string * prim_entry) list =
     ("%floatarray_unsafe_set", ary 3 (fun f -> function
          | [ a; i; v ] -> arr_set f false a i v | _ -> assert false));
     ("caml_make_vect", two (fun f _ _ n v ->
-         checked f "Array.make" 0L
+         checked_oom f "Array.make"
            (call f "ocaml_array_make" [ untag f n; v; f.bounce ])));
     ("caml_make_float_vect", one (fun f _ _ n ->
-         checked f "Float.Array.create" 0L
+         checked_oom f "Float.Array.create"
            (call f "ocaml_array_create_float" [ untag f n; f.bounce ])));
     ("caml_floatarray_create", one (fun f _ _ n ->
-         checked f "Float.Array.create" 0L
+         checked_oom f "Float.Array.create"
            (call f "ocaml_array_create_float" [ untag f n; f.bounce ])));
     ("caml_array_sub", ary 3 (fun f -> function
          | [ a; o; n ] ->
@@ -9386,22 +9504,20 @@ and gen_stdlib_module f env loc m name args =
       arity 1;
       box_sized f 64
         (untag f (apply_runtime f loc name (regs ())))
-  (* The Gc module over the real collector. The nursery is real now,
-     so minor, promoted and major words are measured and satisfy
-     stock's identity (minor + major - promoted is everything ever
-     allocated, headers included); live, free and largest-free still
-     come from the last major sweep. Gc.stat collects first, as the
-     old spelling did -- stock only walks the heap, and giving stat
-     its own walk belongs to the incremental section, with the rest
-     of the numeric contract. compact and major_slice still run a
-     full collection for the same reason, and compactions stays zero
-     rather than pretending. minor_heap_size is executed, because
-     the nursery it sizes exists; the other control fields are
-     stored faithfully until the cycle they pace does. *)
+  (* The Gc module over the real collector, all seventeen fields of
+     it. quick_stat reads counters and gives the six walk-only fields
+     as zero, exactly as stock does -- ococ has a heapUsed that is
+     therefore always zero, and that is an application bug to report,
+     not one for the collector to paper over by inventing a different
+     contract. stat walks the major heap and collects nothing, so a
+     diagnostic that runs every second stops being the largest
+     disturbance in the program it is measuring. The word counters
+     satisfy stock's identity: minor plus major minus promoted is
+     everything ever allocated, headers included. *)
   | ("Gc", ("stat" | "quick_stat")) ->
       arity 1;
       let _ = regs () in
-      if name = "stat" then (ignore (call "ocaml_gc_collect_now" []); check_exn f);
+      if name = "stat" then ignore (call "ocaml_gc_stat_walk" []);
       let w i = tag_int f (call "ocaml_gc_stat_word" [ string_of_int i ]) in
       let fw i =
         let n = call "ocaml_gc_stat_word" [ string_of_int i ] in
@@ -9409,10 +9525,14 @@ and gen_stdlib_module f env loc m name args =
         emit f "%s = sitofp %s" x n;
         box_float f x
       in
+      let walked =
+        if name = "stat" then [ w 22; w 23; w 24; w 25; w 26; imm_reg f 0L ]
+        else List.init 6 (fun _ -> imm_reg f 0L)
+      in
       alloc_block f 0
-        [ fw 14; fw 15; fw 16; w 13; w 0; w 2;
-          imm_reg f 1L; w 3; w 4; w 5; w 6; w 7; w 6; imm_reg f 0L;
-          w 18 ]
+        ([ fw 14; fw 15; fw 16; w 13; w 0; w 2; imm_reg f 1L ]
+         @ walked
+         @ [ w 19; w 18; w 20; w 21 ])
   | ("Gc", "counters") ->
       arity 1;
       let _ = regs () in
@@ -9455,15 +9575,20 @@ and gen_stdlib_module f env loc m name args =
   | ("Gc", ("major" | "full_major" | "compact")) ->
       arity 1;
       let _ = regs () in
-      let _ = call "ocaml_gc_collect_now" [] in
+      let kind =
+        if name = "major" then "0" else if name = "full_major" then "1" else "2"
+      in
+      let _ = call "ocaml_gc_major_now" [ kind ] in
       check_exn f;
       unit_reg f
   | ("Gc", "major_slice") ->
       arity 1;
-      let _ = regs () in
-      let _ = call "ocaml_gc_collect_now" [] in
-      check_exn f;
-      imm_reg f 0L
+      (match regs () with
+       | [ n ] ->
+           let r = call "ocaml_gc_major_slice_now" [ untag f n ] in
+           check_exn f;
+           tag_int f r
+       | _ -> assert false)
   (* Finalisers and alarms over the registry in the collector. A
      collection queues the calls and an explicit Gc call runs them
      before it returns, so an exception from a finaliser surfaces
@@ -9502,7 +9627,7 @@ and gen_stdlib_module f env loc m name args =
   | ("Gc", "get") ->
       arity 1;
       let _ = regs () in
-      let defaults = [ 262144; 15; 120; 0; 500; 1048576; 0; 1; 44; 100; 8192 ] in
+      let defaults = [ 262144; 15; 120; 0; 500; 0; 2; 1; 44; 100; 8192 ] in
       alloc_block f 0
         (List.mapi
            (fun i d ->
@@ -9538,14 +9663,15 @@ and gen_stdlib_module f env loc m name args =
                        [ string_of_int i; untag f v; "1" ])
            done;
            ignore (call "ocaml_gc_control_word" [ "11"; "1"; "1" ]);
+           ignore (call "ocaml_gc_apply_control" []);
            unit_reg f
        | _ -> assert false)
   | ("Gc", ("get_minor_free" | "get_bucket" | "get_credit"
             | "huge_fallback_count" | "eventlog_pause" | "eventlog_resume")) ->
       unsupported loc
-        "Stdlib.Gc.%s (one non-moving heap has no minor heap, buckets \
-         or control record to report honestly; Gc.stat and the \
-         OCAML_SA_GC_* variables are the real surface)"
+        "Stdlib.Gc.%s (the smoothing buckets and credit are stock \
+         internals this collector does not have; Gc.stat, the control \
+         record and the OCAML_SA_GC_* variables are the real surface)"
         name
   | _ ->
       unsupported loc
@@ -10638,6 +10764,13 @@ let runtime = {|
 @const OCAML_GC_MINEVERY = utf8:"OCAML_SA_GC_MINOR_EVERY"
 @const OCAML_GC_NURKB = utf8:"OCAML_SA_GC_NURSERY_KB"
 @const OCAML_GC_REMM = utf8:"OCAML_SA_GC_REMEMBERED_MAX"
+@const OCAML_GC_SLICEKB = utf8:"OCAML_SA_GC_SLICE_WORDS"
+@const OCAML_GC_S1 = utf8:"major slice "
+@const OCAML_GC_S2 = utf8:": phase "
+@const OCAML_GC_S3 = utf8:", work words "
+@const OCAML_GC_K1 = utf8:"compact "
+@const OCAML_GC_K2 = utf8:", returned bytes "
+@const OCAML_GC_E1 = utf8:"major end "
 @const OCAML_GC_M1 = utf8:"minor "
 @const OCAML_GC_M2 = utf8:": promoted words "
 @const OCAML_GC_M3 = utf8:", nursery words "
@@ -10823,7 +10956,7 @@ L_ENTRY:
     d1 = slt heap_kb, 0
     br d1 -> L_D1, L_1
 L_D1:
-    heap_kb = 8192
+    heap_kb = 1024
 L_1:
     max_kb = call @ocaml_gc_env(&OCAML_GC_MAX_KB, 18)
     d2 = slt max_kb, 0
@@ -10907,6 +11040,12 @@ L_7f:
 L_REMM:
     store st+1296, remm as i64
 L_7g:
+    slw = call @ocaml_gc_env(&OCAML_GC_SLICEKB, 23)
+    o10 = sgt slw, 0
+    br o10 -> L_SLW, L_7h
+L_SLW:
+    store st+1280, slw as i64
+L_7h:
     store st+128, flags as i64
     // The smallest whole-page span the sweep hands back, in KiB,
     // at state+832. 64 KiB keeps the mmap calls to a few hundred
@@ -10950,7 +11089,7 @@ L_9:
     shadow = call @ocaml_gc_mmap(33554432, 3)
     store st+32, shadow as i64
     store st+40, shadow as i64
-    shend = add shadow, 33554432
+    shend = add shadow, 8126464
     store st+48, shend as i64
     ms = sdiv cap, 2
     ms = add ms, 4096
@@ -11026,6 +11165,36 @@ L_RDONE:
     dirty = call @ocaml_gc_mmap(67108864, 3)
     store st+960, dirty as i64
     store st+968, dirty as i64
+    // The minor's own scan stack and ephemeron list. They used to be
+    // the marker's, on the argument that the two collectors never run
+    // at once; an incremental mark runs across many minors, so its
+    // grey stack and its ephemeron list have to survive every one of
+    // them, and sharing would silently drop grey objects.
+    mnst = call @ocaml_gc_mmap(1073741824, 3)
+    store st+1360, mnst as i64
+    mnep = call @ocaml_gc_mmap(67108864, 3)
+    store st+1376, mnep as i64
+    // The control record starts at stock's defaults, not at zero:
+    // the collector executes these fields now, so a program that
+    // never calls Gc.set still needs a space_overhead to pace by.
+    // stack_limit is the shadow stack in words (native reports 0,
+    // bytecode 1048576, and ours really is a million words) and
+    // allocation_policy 2,
+    // the one policy the buckets and carve actually implement.
+    store st+1120, 262144 as i64
+    store st+1128, 15 as i64
+    store st+1136, 120 as i64
+    vflag = and flags, 4
+    vflag = sdiv vflag, 4
+    store st+1144, vflag as i64
+    store st+1152, 500 as i64
+    store st+1160, 1048576 as i64
+    store st+1168, 2 as i64
+    store st+1176, 1 as i64
+    store st+1184, 44 as i64
+    store st+1192, 100 as i64
+    store st+1200, 8192 as i64
+    store st+1208, 1 as i64
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -11045,11 +11214,53 @@ L_OK:
 // Generated functions never pop their own frame: the trampoline
 // restores the top around call_indirect, which covers returns,
 // tail bounces and exceptions with one mechanism instead of three.
+// Raise a nullary builtin exception on the ordinary return channel:
+// the identifier itself is the value, and it already lives in the
+// bounce buffer (Out_of_memory at +88, Stack_overflow at +96), so
+// raising when the heap or the shadow stack is exhausted allocates
+// nothing. Answers 0 when there is no buffer or identifier yet --
+// main builds both before any OCaml runs, so that arm is only the
+// bootstrap, where the caller falls back to a loud fatal.
+@ocaml_gc_raise_builtin(st: i64, off: i64) -> i64:
+L_ENTRY:
+    b = load st+24 as i64
+    z = eq b, 0
+    br z -> L_NO, L_1
+L_1:
+    p = add b, off
+    id = load p+0 as i64
+    z2 = eq id, 0
+    br z2 -> L_NO, L_GO
+L_GO:
+    store b+32, id as i64
+    store b+24, 1 as i64
+    return 1
+L_NO:
+    return 0
+
+// The runtime's own push. It may use the 256 KiB of shadow stack
+// past the limit generated code sees at state+48, because a handler
+// that catches Stack_overflow immediately calls helpers that push
+// small frames of their own, and those helpers have no return
+// channel to raise on. Past even that reserve the old fatal stands:
+// something is recursing in the runtime itself.
 @ocaml_gc_shadow_push(n: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    r = call @ocaml_gc_shadow_push_st(st, n)
-    return r
+    top = load st+40 as i64
+    bytes = mul n, 8
+    nt = add top, bytes
+    shend = load st+48 as i64
+    shend = add shend, 262144
+    over = sgt nt, shend
+    br over -> L_OVER, L_OK
+L_OVER:
+    r = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
+    return 0
+L_OK:
+    store st+40, nt as i64
+    m = call @memset(&top, 0, bytes)
+    return top
 
 // The push with the state in hand. Generated prologues load the
 // state pointer out of the shared buffer in one load, the way
@@ -11067,7 +11278,22 @@ L_ENTRY:
     over = sgt nt, shend
     br over -> L_OVER, L_OK
 L_OVER:
+    // A catchable Stack_overflow, not an exit. The pending flag goes
+    // on the exception channel and the push answers 0; every
+    // generated entry checks that answer (the inlined entry calls
+    // this function on its overflow branch and then checks, the
+    // plain call is followed by the same check) and returns at once,
+    // so the caller's shadow restore hands the handler the whole
+    // stack above its own frame. The shadow limit sits well before
+    // the machine stack by design (see main's own stack below), so
+    // ordinary deep recursion meets this line first; a SIGSEGV from
+    // the machine stack itself is not something this can catch, and
+    // that approximation is stated rather than hidden.
+    ok = call @ocaml_gc_raise_builtin(st, 96)
+    br ok -> L_RET, L_FATAL
+L_FATAL:
     r = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
+L_RET:
     return 0
 L_OK:
     store st+40, nt as i64
@@ -11445,12 +11671,19 @@ L_L:
 // once; a collection does not grow the heap underneath itself.
 @ocaml_gc_drain(st: i64) -> void:
 L_ENTRY:
+    limit = load st+1392 as i64
+    work = 0
     top = load st+72 as i64
     ms = load st+64 as i64
     base = load st+0 as i64
     committed = load st+8 as i64
     bm = load st+56 as i64
 L_POP:
+    br limit -> L_BUDGET, L_MORE
+L_BUDGET:
+    spent = sge work, limit
+    br spent -> L_DONE, L_MORE
+L_MORE:
     more = sgt top, 0
     br more -> L_ONE, L_DONE
 L_ONE:
@@ -11461,6 +11694,8 @@ L_ONE:
     hdr = load v-8 as i64
     tag = and hdr, 255
     words = lshr hdr, 10
+    work = add work, words
+    work = add work, 1
     leaf = sge tag, 252
     br leaf -> L_POP, L_1
 L_1:
@@ -11557,6 +11792,7 @@ L_MARK:
     jmp L_FC
 L_DONE:
     store st+72, top as i64
+    store st+1400, work as i64
     return
 
 // 0 empty, 1 alive, 2 a heap object nobody marked. An immediate is
@@ -12133,7 +12369,11 @@ L_ENTRY:
 // remainder has to become a real free block (its size in the first
 // word, no object bit) or the walk would read an old field as a
 // size. Growing is not a thing truncate can do, and stock leaves
-// it undefined; here it simply does nothing past the old size.
+// it undefined; here it simply does nothing past the old size. The
+// colour bit survives, so truncating during a mark or a sweep needs
+// no queue: a grey block is scanned at its new size, the remainder
+// is a free block the sweep walks by size wherever the pointer is,
+// and space behind the pointer simply waits for the next cycle.
 @ocaml_obj_truncate(x: i64, n: i64) -> i64:
 L_ENTRY:
     hdr = load x-8 as i64
@@ -12153,6 +12393,8 @@ L_GO:
     ntotal = and ntotal, -2
     sz = shl n, 10
     h = or sz, tag
+    colour = and hdr, 256
+    h = or h, colour
     store x-8, h as i64
     rem = sub total, ntotal
     z = eq rem, 0
@@ -12756,7 +12998,7 @@ L_NEW:
     d = call @ocaml_gc_mmap(32768, 3)
     shadow = call @ocaml_gc_mmap(33554432, 3)
     store d+24, shadow as i64
-    shend = add shadow, 33554432
+    shend = add shadow, 8126464
     store d+40, shend as i64
     all = load st+1048 as i64
     store d+64, all as i64
@@ -13479,7 +13721,36 @@ L_4:
     br shi -> L_E, L_SLOW
 L_OLD:
     act = load st+872 as i64
-    br act -> L_SLOW, L_E
+    br act -> L_MK, L_E
+L_MK:
+    // A mark is running, but most values a program stores are
+    // already black, and the slow road validates with two calls.
+    // The bitmap and the colour bit are cheap enough to ask here:
+    // ococ's catalog decode spent a visible share of startup in
+    // the slow road learning that nothing needed doing.
+    hb = load st+0 as i64
+    off = sub val, hb
+    off = sub off, 8
+    bump = load st+16 as i64
+    in1 = sge off, 0
+    br in1 -> L_MK1, L_E
+L_MK1:
+    in2 = slt off, bump
+    br in2 -> L_MK2, L_E
+L_MK2:
+    wd = lshr off, 3
+    byte = lshr wd, 3
+    bm = load st+56 as i64
+    q = add bm, byte
+    bv = load q+0 as u8
+    sh = and wd, 7
+    one = shl 1, sh
+    isobj = and bv, one
+    br isobj -> L_MK3, L_E
+L_MK3:
+    hdr = load val-8 as i64
+    marked = and hdr, 256
+    br marked -> L_E, L_SLOW
 L_SLOW:
     call @ocaml_modify_slow(st, slot, val)
 L_E:
@@ -13548,11 +13819,38 @@ L_ENTRY:
     br full -> L_OVER, L_PUT
 L_OVER:
     store st+1344, 1 as i64
-    return
+    jmp L_MARKCHK
 L_PUT:
     store ptr+0, e as i64
     ptr = add ptr, 8
     store st+968, ptr as i64
+L_MARKCHK:
+    // While a mark is running, a marked ephemeron that gains a key
+    // or datum has to be in the cycle's ephemeron list even when it
+    // was born black and the drain never scanned it: otherwise its
+    // white datum, reachable only through live keys, would be swept.
+    // Duplicates are harmless to the fixpoint and the cleaning. A
+    // white e needs nothing -- the drain notes it if it is ever
+    // reached, and an unreachable one keeps nothing alive.
+    act = load st+872 as i64
+    br act -> L_M, L_E
+L_M:
+    hdr = load e-8 as i64
+    marked = and hdr, 256
+    br marked -> L_M1, L_E
+L_M1:
+    words = lshr hdr, 10
+    small = slt words, 2
+    br small -> L_E, L_M2
+L_M2:
+    n2 = load st+200 as i64
+    arr = load st+192 as i64
+    off2 = mul n2, 8
+    q2 = add arr, off2
+    store q2+0, e as i64
+    n2 = add n2, 1
+    store st+200, n2 as i64
+L_E:
     return
 
 // Remember a block that was just copied or filled whole, by its
@@ -13627,6 +13925,26 @@ L_ENTRY:
 @ocaml_gc_copy_slot(st: i64, slot: i64) -> void:
 L_ENTRY:
     v = load slot+0 as i64
+    cmode = load st+1472 as i64
+    br cmode -> L_COMPACT, L_MINOR
+L_COMPACT:
+    // The compactor's rewrite, through this same door so every root
+    // set the minor knows how to walk is rewritten by the same code:
+    // a real old object that was forwarded takes its new address,
+    // and anything else -- a fake pointer, a dead block an Obj trick
+    // still names -- keeps the word it had.
+    okc = call @ocaml_gc_is_obj(st, v)
+    br okc -> L_C1, L_E
+L_C1:
+    chdr = load v-8 as i64
+    ctag = and chdr, 255
+    cfwd = eq ctag, 249
+    br cfwd -> L_C2, L_E
+L_C2:
+    cnew = load v+0 as i64
+    store slot+0, cnew as i64
+    return
+L_MINOR:
     ok = call @ocaml_gc_is_nursery_obj(st, v)
     br ok -> L_GO, L_E
 L_GO:
@@ -13658,6 +13976,16 @@ L_HAVE:
     src = sub v, 8
     m = call @memmove(&p, &src, nb)
     clean = and hdr, -769
+    // Born black while a mark is running. The scan below greys the
+    // white major fields this block names, which is the seam that
+    // would otherwise lose an object reachable only through the
+    // nursery: at the end of the cycle its only referrer is already
+    // black, so no root rescan would ever look inside it again.
+    act = load st+872 as i64
+    br act -> L_BLACK, L_WHITE
+L_BLACK:
+    clean = or clean, 256
+L_WHITE:
     store p+0, clean as i64
     call @ocaml_gc_bit_set(st, p, 1)
     new = add p, 8
@@ -13678,13 +14006,13 @@ L_HAVE:
     leaf = sge tag, 252
     br leaf -> L_E, L_PUSH
 L_PUSH:
-    top = load st+72 as i64
-    ms = load st+64 as i64
+    top = load st+1368 as i64
+    ms = load st+1360 as i64
     off = mul top, 8
     q = add ms, off
     store q+0, new as i64
     top = add top, 1
-    store st+72, top as i64
+    store st+1368, top as i64
 L_E:
     return
 
@@ -13693,6 +14021,15 @@ L_ENTRY:
     nb = mul n, 8
     fend = add p, nb
     q = add p, 0
+    cmode = load st+1472 as i64
+    act = load st+872 as i64
+    br cmode -> L_CRANGE, L_NRANGE
+L_CRANGE:
+    nlo = load st+0 as i64
+    bump = load st+16 as i64
+    nhi = add nlo, bump
+    jmp L_C
+L_NRANGE:
     nlo = load st+840 as i64
     nhi = load st+848 as i64
 L_C:
@@ -13703,13 +14040,28 @@ L_B:
     odd = and v, 1
     br odd -> L_N, L_1
 L_1:
-    lo = slt v, nlo
-    br lo -> L_N, L_2
+    z = eq v, 0
+    br z -> L_N, L_2
 L_2:
-    hi = sge v, nhi
-    br hi -> L_N, L_3
+    lo = slt v, nlo
+    br lo -> L_OUT, L_3
 L_3:
+    hi = sge v, nhi
+    br hi -> L_OUT, L_4
+L_4:
     call @ocaml_gc_copy_slot(st, q)
+    jmp L_N
+L_OUT:
+    // A major address in a range the minor is scanning, while a
+    // mark runs: grey it. Promoted blocks are born black, so this
+    // is the only moment their white fields can join the cycle;
+    // roots and remembered slots get the same treatment, where the
+    // worst case is floating garbage for one cycle.
+    br cmode -> L_N, L_O1
+L_O1:
+    br act -> L_O2, L_N
+L_O2:
+    call @ocaml_gc_mark_value(st, v)
 L_N:
     q = add q, 8
     jmp L_C
@@ -13763,13 +14115,13 @@ L_E:
 @ocaml_gc_minor_drain(st: i64) -> void:
 L_ENTRY:
 L_C:
-    top = load st+72 as i64
+    top = load st+1368 as i64
     more = sgt top, 0
     br more -> L_B, L_E
 L_B:
     top = sub top, 1
-    store st+72, top as i64
-    ms = load st+64 as i64
+    store st+1368, top as i64
+    ms = load st+1360 as i64
     off = mul top, 8
     q = add ms, off
     v = load q+0 as i64
@@ -14030,13 +14382,13 @@ L_ADD:
     small = slt words, 2
     br small -> L_STEP, L_ADD1
 L_ADD1:
-    n2 = load st+200 as i64
-    arr = load st+192 as i64
+    n2 = load st+1384 as i64
+    arr = load st+1376 as i64
     off2 = mul n2, 8
     q2 = add arr, off2
     store q2+0, v as i64
     n2 = add n2, 1
-    store st+200, n2 as i64
+    store st+1384, n2 as i64
     jmp L_STEP
 L_SCAN:
     call @ocaml_gc_minor_scan_block(st, v)
@@ -14086,11 +14438,11 @@ L_PASS:
     changed = 0
     i = 0
 L_C:
-    n = load st+200 as i64
+    n = load st+1384 as i64
     more = slt i, n
     br more -> L_ONE, L_DRAIN
 L_ONE:
-    arr = load st+192 as i64
+    arr = load st+1376 as i64
     off = mul i, 8
     p = add arr, off
     e = load p+0 as i64
@@ -14133,11 +14485,11 @@ L_DRAIN:
 L_CLEAN:
     i = 0
 L_CC:
-    n = load st+200 as i64
+    n = load st+1384 as i64
     more = slt i, n
     br more -> L_CONE, L_E
 L_CONE:
-    arr = load st+192 as i64
+    arr = load st+1376 as i64
     off = mul i, 8
     p = add arr, off
     e = load p+0 as i64
@@ -14178,21 +14530,6 @@ L_CN:
 L_E:
     return
 
-// How much major allocation earns a full major collection: a live
-// set's worth, at least half a million words so a small program
-// keeps its old behaviour. The incremental section replaces this
-// quantum with space_overhead slices; until then the pacing is the
-// old collector's, moved to where the nursery is empty.
-@ocaml_gc_major_budget(st: i64) -> i64:
-L_ENTRY:
-    live = load st+96 as i64
-    small = slt live, 524288
-    br small -> L_S, L_L
-L_S:
-    return 524288
-L_L:
-    return live
-
 @ocaml_gc_minor(st: i64) -> void:
 L_ENTRY:
     flags = load st+128 as i64
@@ -14214,10 +14551,24 @@ L_1:
     room = sge free, need
     br room -> L_GO, L_SPACE
 L_SPACE:
-    since = load st+944 as i64
-    budget = call @ocaml_gc_major_budget(st)
-    young = slt since, budget
-    br young -> L_GROW, L_MAJOR
+    // Sweeping first when a sweep is running, because the space is
+    // already judged and only unpublished; then growth by the
+    // increment rule; and only a capped heap that can do neither
+    // pays a conservative full cycle, with the nursery as roots,
+    // because there is literally nowhere to promote into until old
+    // garbage no young block names has been reclaimed.
+    phase = load st+912 as i64
+    sweeping = eq phase, 2
+    br sweeping -> L_SWEEP, L_GROW
+L_SWEEP:
+    w = call @ocaml_gc_slice(st, 262144)
+    free = load st+1264 as i64
+    room = sge free, need
+    br room -> L_GO, L_SW1
+L_SW1:
+    phase = load st+912 as i64
+    sweeping = eq phase, 2
+    br sweeping -> L_SWEEP, L_GROW
 L_GROW:
     g = call @ocaml_gc_grow(st, need)
     free = load st+1264 as i64
@@ -14236,8 +14587,8 @@ L_GO:
     t0 = call @sa_time_instant_ns()
     c0 = call @sa_time_cpu_ns()
     prom0 = load st+992 as i64
-    store st+72, 0 as i64
-    store st+200, 0 as i64
+    store st+1368, 0 as i64
+    store st+1384, 0 as i64
     call @ocaml_gc_minor_bounce(st)
     shb = load st+32 as i64
     sht = load st+40 as i64
@@ -14302,13 +14653,13 @@ L_D3:
     small = slt words, 2
     br small -> L_DC, L_D4
 L_D4:
-    n2 = load st+200 as i64
-    arr = load st+192 as i64
+    n2 = load st+1384 as i64
+    arr = load st+1376 as i64
     off2 = mul n2, 8
     q2 = add arr, off2
     store q2+0, e as i64
     n2 = add n2, 1
-    store st+200, n2 as i64
+    store st+1384, n2 as i64
     jmp L_DC
 L_EPHEGO:
     call @ocaml_gc_minor_ephe(st)
@@ -14335,7 +14686,7 @@ L_CLEAR:
     db = load st+960 as i64
     store st+968, db as i64
     store st+1344, 0 as i64
-    store st+200, 0 as i64
+    store st+1384, 0 as i64
     nc = load st+1000 as i64
     nc = add nc, 1
     store st+1000, nc as i64
@@ -14380,12 +14731,7 @@ L_PACE:
     sup = load st+1320 as i64
     br sup -> L_E, L_P1
 L_P1:
-    since = load st+944 as i64
-    budget = call @ocaml_gc_major_budget(st)
-    due = sge since, budget
-    br due -> L_P2, L_E
-L_P2:
-    call @ocaml_gc_major_collect(st)
+    call @ocaml_gc_pace(st)
 L_E:
     return
 
@@ -14473,7 +14819,7 @@ L_E:
 @ocaml_obj_reachable(v0: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    ms = load st+64 as i64
+    ms = load st+1360 as i64
     total = 0
     nvis = 0
     sp = 0
@@ -14639,25 +14985,125 @@ L_STEP:
 L_E:
     return
 
-// A full collection: the nursery empties into the major first, so
-// the mark-sweep below judges one heap with nothing young hiding
-// from it, and then the major runs whole. Gc.major, full_major,
-// compact and major_slice all land here until the incremental
-// section gives them shapes of their own.
-@ocaml_gc_collect(st: i64) -> void:
+// ---------- the incremental major, the compactor, the numbers ----------
+//
+// The major cycle is a state machine in the state block, never in a
+// register: Idle, Mark, Sweep. That is the whole fork story -- a
+// child inherits a half-marked heap and the words that describe it
+// together -- and it is also what lets a slice stop at any object or
+// block boundary and pick the work up at the next allocation. Colour
+// is one bit (256); grey is marked-and-on-the-stack, and the minor
+// keeps its own stack now, because a mark runs across many minors and
+// a shared stack would drop grey objects at the first one.
+//
+// Marking starts and ends with the nursery empty. A young block can
+// be the only referrer of an old one, and no remembered set records
+// that direction, so the cycle minors first, scans the roots, and
+// then leans on the write barrier: a white major value stored
+// anywhere during the mark is greyed, blocks born in the major are
+// born black, and the minor greys the white fields of everything it
+// promotes. The end of the mark is one honest pause -- roots again,
+// the drain to the bottom, the ephemeron fixpoint, both finaliser
+// passes, alarms -- because those answers only exist once nothing
+// else can become reachable. It gets its own verbose line, so a
+// reading never hides it inside a slice percentile.
+//
+// The sweep walks the bump region that existed when the mark ended,
+// rebuilding the free lists as it goes. Allocation during the sweep
+// takes only swept free space, the carve block and virgin space past
+// the old bump, so a new block is never white in front of the sweep
+// pointer or black behind it; an allocation that finds nothing
+// sweeps more before it grows the heap. Whole pages go back as runs
+// are flushed, with a per-slice syscall budget, so returning pages
+// cannot turn a slice back into the pause it was meant to remove.
+//
+// Pacing is space_overhead, executed. A cycle may waste about
+// live * space_overhead / 100 words of major allocation; the cycle
+// starts halfway through that allowance and owes its estimated work
+// (the last live set plus the bump region) in proportion to the
+// allocation that follows, repaid in bounded slices at minor
+// collections and major allocations. The constants are deliberately
+// plain -- a minimum allowance so small programs are not collected
+// to death, a slice cap so a promotion burst cannot buy a long
+// pause -- and OCAML_SA_GC_SLICE_WORDS caps every automatic or
+// explicit slice, which is how the pressure harness makes a mark
+// span hundreds of minors. Full collections and the capped-heap
+// emergency are not slices and do not honour that knob.
+//
+// State for this section: +912 phase, +920 sweep pointer, +928 work
+// done this cycle, +936 work estimated, +952 major allocation at
+// cycle start, +984 sweep limit, +1008 compactions, +1224 forced
+// majors, +1280 the slice knob, +1392/+1400 drain limit and work,
+// +1408..+1456 the sweep's run and running totals, +1472 compact
+// rewrite mode, +1488..+1520 the last stat walk, +1528 the cycle's
+// allocation budget, +1600 a checked allocation is in flight, +1608
+// automatic compaction suppressed, +1624 pause accumulated this
+// cycle, +1632 the current slice's start, +1640 slices run.
+
+@ocaml_gc_allowance(st: i64) -> i64:
 L_ENTRY:
-    store st+1320, 1 as i64
-    call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
-    call @ocaml_gc_major_collect(st)
+    live = load st+96 as i64
+    z = eq live, 0
+    br z -> L_GUESS, L_1
+L_GUESS:
+    bump = load st+16 as i64
+    live = lshr bump, 4
+L_1:
+    so = load st+1136 as i64
+    small = slt so, 1
+    br small -> L_S1, L_2
+L_S1:
+    so = 1
+L_2:
+    a = mul live, so
+    a = sdiv a, 100
+    lo = slt a, 131072
+    br lo -> L_MIN, L_E
+L_MIN:
+    a = 131072
+L_E:
+    return a
+
+// The Marshal readers in flight, as marking roots. Everything a
+// reader built hangs off the root in its frame, so this is belt over
+// braces -- but the table is a root region for the minor, and the
+// two collectors disagreeing about what a root is has bitten this
+// project before.
+@ocaml_gc_mark_marshal(st: i64) -> void:
+L_ENTRY:
+    s = load st+976 as i64
+L_C:
+    z = eq s, 0
+    br z -> L_E, L_B
+L_B:
+    ob = load s+8 as i64
+    n = load s+120 as i64
+    pos = sgt n, 0
+    br pos -> L_OB, L_ST
+L_OB:
+    call @ocaml_gc_mark_range(st, ob, n)
+L_ST:
+    sb = load s+32 as i64
+    sp = load s+112 as i64
+    i = 0
+L_SC:
+    more = slt i, sp
+    br more -> L_S1, L_NX
+L_S1:
+    off = shl i, 5
+    p = add sb, off
+    v = load p+0 as i64
+    call @ocaml_gc_mark_value(st, v)
+    i = add i, 1
+    jmp L_SC
+L_NX:
+    s = load s+200 as i64
+    jmp L_C
+L_E:
     return
 
-@ocaml_gc_major_collect(st: i64) -> void:
+@ocaml_gc_mark_roots(st: i64) -> void:
 L_ENTRY:
-    t0 = call @sa_time_instant_ns()
-    c0 = call @sa_time_cpu_ns()
-    store st+72, 0 as i64
-    store st+200, 0 as i64
     call @ocaml_gc_mark_bounce(st)
     shb = load st+32 as i64
     sht = load st+40 as i64
@@ -14666,11 +15112,62 @@ L_ENTRY:
     call @ocaml_gc_mark_range(st, shb, shn)
     call @ocaml_thr_mark(st)
     call @ocaml_gc_mark_registry(st)
-    cons = load st+1352 as i64
-    br cons -> L_CONS, L_NCONS
+    call @ocaml_gc_mark_marshal(st)
+    return
+
+// Start a cycle. The caller has emptied the nursery, unless cons is
+// set: that is the capped-heap emergency, where there is nowhere to
+// promote into and the nursery is treated as roots whole, dead young
+// blocks included, exactly as the stop-the-world version did.
+@ocaml_gc_cycle_start(st: i64, cons: i64) -> void:
+L_ENTRY:
+    store st+72, 0 as i64
+    store st+200, 0 as i64
+    store st+912, 1 as i64
+    store st+872, 1 as i64
+    store st+928, 0 as i64
+    store st+1624, 0 as i64
+    a944 = load st+944 as i64
+    store st+952, a944 as i64
+    allow = call @ocaml_gc_allowance(st)
+    budget = sdiv allow, 2
+    lo = slt budget, 65536
+    br lo -> L_B1, L_B2
+L_B1:
+    budget = 65536
+L_B2:
+    store st+1528, budget as i64
+    live = load st+96 as i64
+    bump = load st+16 as i64
+    bumpw = lshr bump, 3
+    est = add live, bumpw
+    est = add est, 65536
+    store st+936, est as i64
+    call @ocaml_gc_mark_roots(st)
+    br cons -> L_CONS, L_E
 L_CONS:
     call @ocaml_gc_mark_nursery(st)
-L_NCONS:
+L_E:
+    return
+
+// Everything that can only be decided once the mark is complete, in
+// the order the full collector always used: roots again (a value can
+// become a root during the mark without any barrier seeing it), the
+// drain, ephemerons, finalisers with resurrection between the two
+// passes, cleaning, alarms. The nursery is empty when this runs,
+// except on the emergency road, where young keys and values simply
+// count as alive and wait for an accurate cycle.
+@ocaml_gc_cycle_end(st: i64) -> void:
+L_ENTRY:
+    t0 = call @sa_time_instant_ns()
+    c0 = call @sa_time_cpu_ns()
+    store st+1392, 0 as i64
+    call @ocaml_gc_mark_roots(st)
+    cons = load st+1352 as i64
+    br cons -> L_CONS, L_1
+L_CONS:
+    call @ocaml_gc_mark_nursery(st)
+L_1:
     call @ocaml_gc_drain(st)
     call @ocaml_gc_ephe_fixpoint(st)
     call @ocaml_gc_fin_scan(st, 0)
@@ -14680,7 +15177,30 @@ L_NCONS:
     call @ocaml_gc_fin_scan(st, 1)
     call @ocaml_gc_ephe_clean(st)
     call @ocaml_gc_queue_alarms(st)
-L_SWEEP:
+    store st+872, 0 as i64
+    t1 = call @sa_time_instant_ns()
+    pause = sub t1, t0
+    flags = load st+128 as i64
+    verbose = and flags, 4
+    br verbose -> L_V, L_E
+L_V:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_E1, 10)
+    n = load st+80 as i64
+    n = add n, 1
+    call @ocaml_eprint_i64(n)
+    d = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
+    call @ocaml_eprint_i64(pause)
+    e = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
+    c1 = call @sa_time_cpu_ns()
+    cpu = sub c1, c0
+    call @ocaml_eprint_i64(cpu)
+    h = call @sa_io_write_all(3, &OCAML_NL, 1)
+L_E:
+    return
+
+@ocaml_gc_sweep_init(st: i64) -> void:
+L_ENTRY:
     slots = add st, 256
     m = call @memset(&slots, 0, 520)
     store st+136, 0 as i64
@@ -14688,27 +15208,210 @@ L_SWEEP:
     base = load st+0 as i64
     bump = load st+16 as i64
     limit = add base, bump
+    store st+920, base as i64
+    store st+984, limit as i64
+    store st+1408, 0 as i64
+    store st+1416, 0 as i64
+    store st+1424, 0 as i64
+    store st+1432, 0 as i64
+    store st+1440, 0 as i64
+    store st+1448, 0 as i64
+    store st+1456, 0 as i64
+    store st+808, 0 as i64
+    store st+816, 0 as i64
+    store st+824, 0 as i64
+    committed = load st+8 as i64
+    virgin = sub committed, bump
+    virgin = lshr virgin, 3
+    store st+1264, virgin as i64
+    store st+912, 2 as i64
+    return
+
+// The end of a cycle: the tail, the numbers, the verbose line, and
+// the max_overhead brake. major_collections grows here and nowhere
+// earlier, because a program looping on it -- ococ's reclaim_gently
+// -- is promised that the pages are reusable when it moves.
+@ocaml_gc_sweep_finish(st: i64) -> void:
+L_ENTRY:
+    base = load st+0 as i64
+    flags = load st+128 as i64
+    run = load st+1408 as i64
+    run_words = load st+1416 as i64
+    z3 = eq run, 0
+    br z3 -> L_TAIL, L_FE
+L_FE:
+    // A dead run at the end of the swept region is virgin space
+    // again, but only when nothing was bump-allocated past the sweep
+    // limit meanwhile. If the bump pointer moved, the run is an
+    // ordinary free block in the middle of the heap.
+    bump = load st+16 as i64
+    limit = load st+984 as i64
+    limoff = sub limit, base
+    same = eq bump, limoff
+    br same -> L_RETREAT, L_PUSH
+L_RETREAT:
+    nbump = sub run, base
+    store st+16, nbump as i64
+    free2 = load st+1264 as i64
+    free2 = add free2, run_words
+    store st+1264, free2 as i64
+    jmp L_TAIL
+L_PUSH:
+    call @ocaml_gc_push_free(st, run, run_words)
+    free2 = load st+1264 as i64
+    free2 = add free2, run_words
+    store st+1264, free2 as i64
+    fw = load st+1440 as i64
+    fw = add fw, run_words
+    store st+1440, fw as i64
+    fb = load st+1448 as i64
+    fb = add fb, 1
+    store st+1448, fb as i64
+L_TAIL:
+    store st+1408, 0 as i64
+    noret = and flags, 18
+    doit = eq noret, 0
+    rbump = load st+16 as i64
+    rcomm = load st+8 as i64
+    tlo = add base, rbump
+    thi = add base, rcomm
+    tailpg = call @ocaml_gc_return_span(st, tlo, thi, doit)
+    store st+824, tailpg as i64
+    live = load st+1424 as i64
+    store st+96, live as i64
+    lb = load st+1432 as i64
+    store st+152, lb as i64
+    fw = load st+1440 as i64
+    store st+160, fw as i64
+    fb = load st+1448 as i64
+    store st+168, fb as i64
+    lg = load st+1456 as i64
+    store st+176, lg as i64
+    awc = load st+88 as i64
+    store st+800, awc as i64
+    // Allocation during the cycle counts toward the next one: blocks
+    // born black may already be dead, and that floating garbage is
+    // exactly what space_overhead budgets for.
+    a944 = load st+944 as i64
+    astart = load st+952 as i64
+    during = sub a944, astart
+    neg = slt during, 0
+    br neg -> L_Z, L_KEEP
+L_Z:
+    during = 0
+L_KEEP:
+    store st+944, during as i64
+    store st+912, 0 as i64
+    store st+200, 0 as i64
+    n = load st+80 as i64
+    n = add n, 1
+    store st+80, n as i64
+    verbose = and flags, 4
+    br verbose -> L_V, L_BRAKE
+L_V:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_V1, 8)
+    call @ocaml_eprint_i64(n)
+    d = call @sa_io_write_all(3, &OCAML_GC_V2, 13)
+    call @ocaml_eprint_i64(live)
+    e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
+    committed = load st+8 as i64
+    hw = lshr committed, 3
+    call @ocaml_eprint_i64(hw)
+    g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
+    cyc = load st+1624 as i64
+    t0 = load st+1632 as i64
+    t1 = call @sa_time_instant_ns()
+    last = sub t1, t0
+    cyc = add cyc, last
+    call @ocaml_eprint_i64(cyc)
+    v5 = call @sa_io_write_all(3, &OCAML_GC_V5, 13)
+    vbump = load st+16 as i64
+    vbw = lshr vbump, 3
+    call @ocaml_eprint_i64(vbw)
+    v6 = call @sa_io_write_all(3, &OCAML_GC_V6, 13)
+    call @ocaml_eprint_i64(fw)
+    v7 = call @sa_io_write_all(3, &OCAML_GC_V7, 14)
+    call @ocaml_eprint_i64(fb)
+    v8 = call @sa_io_write_all(3, &OCAML_GC_V8, 16)
+    call @ocaml_eprint_i64(lg)
+    v9 = call @sa_io_write_all(3, &OCAML_GC_V9, 18)
+    vfp = load st+808 as i64
+    call @ocaml_eprint_i64(vfp)
+    v10 = call @sa_io_write_all(3, &OCAML_GC_V10, 18)
+    vtp = load st+824 as i64
+    call @ocaml_eprint_i64(vtp)
+    v11 = call @sa_io_write_all(3, &OCAML_GC_V11, 17)
+    vrt = load st+816 as i64
+    call @ocaml_eprint_i64(vrt)
+    h = call @sa_io_write_all(3, &OCAML_NL, 1)
+L_BRAKE:
+    // max_overhead, the emergency brake and nothing more. It fires
+    // only when waste really is past the line the program set --
+    // never below it, which is the stutter ococ's 1000 exists to
+    // prevent -- and only when a compaction would actually shrink
+    // the committed heap, so a small program sitting at the minimum
+    // heap is not compacted every cycle for the crime of being small.
+    // 0 compacts every cycle and 1000000 or more never does, as the
+    // stock record promises.
+    sup = load st+1608 as i64
+    br sup -> L_E, L_B1
+L_B1:
+    maxoh = load st+1152 as i64
+    never = sge maxoh, 1000000
+    br never -> L_E, L_B2
+L_B2:
+    committed = load st+8 as i64
+    hw = lshr committed, 3
+    live = load st+96 as i64
+    target = call @ocaml_gc_compact_target(st, live)
+    shrink = slt target, committed
+    br shrink -> L_B3, L_E
+L_B3:
+    always = sle maxoh, 0
+    br always -> L_GO, L_B4
+L_B4:
+    waste = sub hw, live
+    lhs = mul waste, 100
+    rhs = mul live, maxoh
+    over = sgt lhs, rhs
+    br over -> L_GO, L_E
+L_GO:
+    call @ocaml_gc_compact(st)
+L_E:
+    return
+
+// One bounded piece of sweeping. Work is words stepped over, the
+// pointer and the open run live in the state block between slices,
+// and a run is only ever published to the free lists when a live
+// block closes it, so allocation can never take space the sweep has
+// not judged.
+@ocaml_gc_sweep_slice(st: i64, budget: i64) -> i64:
+L_ENTRY:
+    base = load st+0 as i64
+    bm = load st+56 as i64
     flags = load st+128 as i64
     poison = and flags, 2
-    bm = load st+56 as i64
-    p = add base, 0
-    run = 0
-    run_words = 0
-    live = 0
-    live_b = 0
-    free_w = 0
-    free_b = 0
-    largest = 0
-    carve = 0
-    carve_w = 0
+    p = load st+920 as i64
+    limit = load st+984 as i64
+    run = load st+1408 as i64
+    run_words = load st+1416 as i64
+    live = load st+1424 as i64
+    live_b = load st+1432 as i64
+    free_w = load st+1440 as i64
+    free_b = load st+1448 as i64
+    largest = load st+1456 as i64
+    work = 0
+    rets = 0
+    retcap = sdiv budget, 4096
+    retcap = add retcap, 16
 L_C:
+    spent = sge work, budget
+    br spent -> L_SAVE, L_MORE
+L_MORE:
     more = slt p, limit
-    br more -> L_ONE, L_FLUSH_END
+    br more -> L_ONE, L_SAVE
 L_ONE:
-    // ocaml_gc_bit, inlined: the sweep asks once per block, and a
-    // call per block was a visible slice of every pause. The byte
-    // and the bit stay in registers so L_KILL can clear the bit
-    // without walking back to the bitmap either.
     boff = sub p, base
     bword = lshr boff, 3
     bbyte = lshr bword, 3
@@ -14744,6 +15447,7 @@ L_RUN0:
     run_words = 0
 L_RUN1:
     run_words = add run_words, total
+    work = add work, total
     step = mul total, 8
     p = add p, step
     jmp L_C
@@ -14753,27 +15457,10 @@ L_LIVE:
     z2 = eq run, 0
     br z2 -> L_NORUN, L_FLUSH
 L_FLUSH:
-    // The largest internal run never reaches a free list: it
-    // becomes the carve block the next small allocations cut
-    // from, and a run that beats it pushes the old candidate
-    // onto the lists instead. That one choice is what stops the
-    // allocator scanning buckets for a splittable block on every
-    // allocation after a collection.
-    win = sgt run_words, carve_w
-    br win -> L_WIN, L_LOSE
-L_LOSE:
     call @ocaml_gc_push_free(st, run, run_words)
-    jmp L_F0
-L_WIN:
-    zc = eq carve, 0
-    br zc -> L_W1, L_W0
-L_W0:
-    call @ocaml_gc_push_free(st, carve, carve_w)
-L_W1:
-    carve = add run, 0
-    carve_w = add run_words, 0
-    store carve+0, carve_w as i64
-L_F0:
+    fr = load st+1264 as i64
+    fr = add fr, run_words
+    store st+1264, fr as i64
     free_w = add free_w, run_words
     free_b = add free_b, 1
     big = sgt run_words, largest
@@ -14781,153 +15468,178 @@ L_F0:
 L_BIG:
     largest = add run_words, 0
 L_F1:
+    // Whole pages back now, while the run is in hand, up to this
+    // slice's syscall budget. The first page stays for the free
+    // header, poison keeps its evidence, and the whole-page reading
+    // accumulates either way.
+    capped = sge rets, retcap
+    br capped -> L_F2, L_RET
+L_RET:
+    rets = add rets, 1
+    noret = and flags, 18
+    doit = eq noret, 0
+    rlo = add run, 16
+    rbytes = mul run_words, 8
+    rhi = add run, rbytes
+    whole = call @ocaml_gc_return_span(st, rlo, rhi, doit)
+    fp = load st+808 as i64
+    fp = add fp, whole
+    store st+808, fp as i64
+L_F2:
     run = 0
+    run_words = 0
 L_NORUN:
     live = add live, total
     live_b = add live_b, 1
+    work = add work, total
     step = mul total, 8
     p = add p, step
     jmp L_C
-L_FLUSH_END:
-    // A dead run at the very end is not a free block at all, it is
-    // virgin space again: the bump pointer retreats over it, so
-    // the next sweep walks only what the mutator refilled and a
-    // large request finds one contiguous stretch instead of a
-    // coalesced run the free lists have to be searched for. It
-    // does not count as free words, exactly as the virgin space
-    // past the bump never did.
+L_SAVE:
+    // The open run gets its length at its head before the slice
+    // yields. Poison had overwritten every header in it, and the
+    // remembered-set overflow walk and Gc.stat both step the heap by
+    // free headers; a run only this function knows about is a wild
+    // step for everyone else.
     z3 = eq run, 0
-    br z3 -> L_CARVE, L_FE
-L_FE:
-    nbump = sub run, base
-    store st+16, nbump as i64
-L_CARVE:
-    store st+776, carve as i64
-    // Hand back committed pages the live set cannot justify. The
-    // heap keeps the bump region plus twice the live set and
-    // 16 MiB; anything past another 32 MiB goes back to the
-    // kernel with PROT_NONE, because 641 MiB of RSS for 20 MiB
-    // of live data is not a reading anyone should have to
-    // explain. A refused mprotect simply keeps the pages.
-    bump2 = load st+16 as i64
-    liveb = mul live, 8
-    keep = add bump2, liveb
-    keep = add keep, liveb
-    keep = add keep, 16777216
-    keep = add keep, 4095
-    keep = and keep, -4096
-    committed0 = load st+8 as i64
-    excess = sub committed0, keep
-    much = sgt excess, 33554432
-    br much -> L_SHRINK, L_STATS
-L_SHRINK:
-    sp = add base, keep
-    sr = call @mprotect(sp, excess, 0)
-    sbad = slt sr, 0
-    br sbad -> L_STATS, L_SHRUNK
-L_SHRUNK:
-    store st+8, keep as i64
-L_STATS:
-    // Return the interior, not just the tail. The mprotect above
-    // almost never fires on a real heap: the bump pointer only
-    // retreats over a dead run at the very end, and a catalog
-    // parse scatters long-lived objects to the end of the bump
-    // region, so keep = bump + twice live sits above the committed
-    // size while most of the heap is dead space inside it, every
-    // page of it written during the parse and therefore resident.
-    // The sweep has just coalesced that space into free runs, and
-    // the only runs that can hold a whole page are the large list
-    // and the carve block (a bucket run is at most 128 words), so
-    // one walk of those two returns each run's whole pages past
-    // its first. The first page stays because the free header --
-    // size, next -- lives in the run's first 16 bytes, and that
-    // header is all anything reads before reuse: the next sweep
-    // steps over a free run by its size alone, carve and split
-    // write a remainder header before touching anything else, and
-    // allocation writes the block header first, so landing on a
-    // returned page is a zero-page fault and nothing more. The
-    // virgin stretch past the bump pointer goes too, because a
-    // bump pointer that just retreated over a dead tail left
-    // touched pages behind it that the shrink rule may be keeping.
-    // Poison mode skips the return whole: the 0x5a fill is the
-    // evidence that mode exists to leave, and a zero page reads as
-    // a legal empty word where poison would have caught the
-    // dangling pointer. OCAML_SA_GC_NO_RETURN skips it too, so an
-    // A/B shares one binary; the whole-page readings at state+808
-    // (free runs) and state+824 (tail) are counted either way,
-    // because they are what says how much there was to take.
-    noret = and flags, 18
-    doit = eq noret, 0
-    store st+816, 0 as i64
-    freepg = 0
-    cur = load st+136 as i64
-L_RL:
-    zr = eq cur, 0
-    br zr -> L_RCARVE, L_RONE
-L_RONE:
-    rsize = load cur+0 as i64
-    rnxt = load cur+8 as i64
-    rlo = add cur, 16
-    rbytes = mul rsize, 8
-    rhi = add cur, rbytes
-    whole = call @ocaml_gc_return_span(st, rlo, rhi, doit)
-    freepg = add freepg, whole
-    cur = add rnxt, 0
-    jmp L_RL
-L_RCARVE:
-    rc = load st+776 as i64
-    zrc = eq rc, 0
-    br zrc -> L_RTAIL, L_RCONE
-L_RCONE:
-    rcsize = load rc+0 as i64
-    rcl = add rc, 16
-    rcb = mul rcsize, 8
-    rch = add rc, rcb
-    cwhole = call @ocaml_gc_return_span(st, rcl, rch, doit)
-    freepg = add freepg, cwhole
-L_RTAIL:
-    store st+808, freepg as i64
-    rbump = load st+16 as i64
-    rcomm = load st+8 as i64
-    tlo = add base, rbump
-    thi = add base, rcomm
-    tailpg = call @ocaml_gc_return_span(st, tlo, thi, doit)
-    store st+824, tailpg as i64
-    comm3 = load st+8 as i64
-    bump3 = load st+16 as i64
-    virgin = sub comm3, bump3
-    virgin = lshr virgin, 3
-    freetot = add free_w, virgin
-    store st+1264, freetot as i64
-    store st+944, 0 as i64
-    topw = load st+1016 as i64
-    hw3 = lshr comm3, 3
-    bigger3 = sgt hw3, topw
-    br bigger3 -> L_TOP, L_NTOP
-L_TOP:
-    store st+1016, hw3 as i64
-L_NTOP:
-    store st+96, live as i64
-    store st+152, live_b as i64
-    store st+160, free_w as i64
-    store st+168, free_b as i64
-    store st+176, largest as i64
-    awc = load st+88 as i64
-    store st+800, awc as i64
-    n = load st+80 as i64
-    n = add n, 1
-    store st+80, n as i64
+    br z3 -> L_SAVE1, L_SAVE0
+L_SAVE0:
+    store run+0, run_words as i64
+L_SAVE1:
+    store st+920, p as i64
+    store st+1408, run as i64
+    store st+1416, run_words as i64
+    store st+1424, live as i64
+    store st+1432, live_b as i64
+    store st+1440, free_w as i64
+    store st+1448, free_b as i64
+    store st+1456, largest as i64
+    done = sge p, limit
+    br done -> L_FIN, L_E
+L_FIN:
+    call @ocaml_gc_sweep_finish(st)
+L_E:
+    return work
+
+// One slice of major work, whatever phase the cycle is in, starting
+// a cycle when none is running. The mark's end rides the slice that
+// empties the grey stack, which is honest -- that slice really does
+// pay it -- and the end has its own verbose line for the readings.
+@ocaml_gc_slice(st: i64, budget0: i64) -> i64:
+L_ENTRY:
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_ZERO, L_1
+L_ZERO:
+    return 0
+L_1:
+    budget = add budget0, 0
+    lo = slt budget, 1
+    br lo -> L_B1, L_2
+L_B1:
+    budget = 1
+L_2:
+    // The pressure knob caps every slice, the allocator's emergency
+    // sweep included; only a finish (an astronomical budget) is not
+    // a slice and does not answer to it.
+    knob = load st+1280 as i64
+    kz = sle knob, 0
+    br kz -> L_3, L_K1
+L_K1:
+    big = sgt budget, 1048576
+    br big -> L_3, L_K2
+L_K2:
+    over = sgt budget, knob
+    br over -> L_K3, L_3
+L_K3:
+    budget = add knob, 0
+L_3:
+    t0 = call @sa_time_instant_ns()
+    store st+1632, t0 as i64
+    c0 = call @sa_time_cpu_ns()
+    work = 0
+    phase = load st+912 as i64
+    br phase -> L_HAVE, L_START
+L_START:
+    // A cycle starts with the nursery empty; the pace road is
+    // already there, an explicit slice may not be.
+    cons = load st+1352 as i64
+    br cons -> L_S1, L_S00
+L_S00:
+    nptr = load st+856 as i64
+    nbase = load st+840 as i64
+    empty = eq nptr, nbase
+    br empty -> L_S1, L_S0
+L_S0:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+L_S1:
+    cons = load st+1352 as i64
+    call @ocaml_gc_cycle_start(st, cons)
+L_HAVE:
+    phase = load st+912 as i64
+    marking = eq phase, 1
+    br marking -> L_MARK, L_SWEEP
+L_MARK:
+    store st+1392, budget as i64
+    call @ocaml_gc_drain(st)
+    store st+1392, 0 as i64
+    w = load st+1400 as i64
+    work = add work, w
+    top = load st+72 as i64
+    br top -> L_DONE, L_END
+L_END:
+    cons = load st+1352 as i64
+    br cons -> L_E1, L_E00
+L_E00:
+    nptr = load st+856 as i64
+    nbase = load st+840 as i64
+    empty = eq nptr, nbase
+    br empty -> L_E1, L_E0
+L_E0:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    // The minor may have greyed fields of what it promoted. That is
+    // mark work the end below drains to the bottom, not a reason to
+    // postpone the end: the nursery is empty now, which is the
+    // condition the end actually needs.
+L_E1:
+    call @ocaml_gc_cycle_end(st)
+    call @ocaml_gc_sweep_init(st)
+L_SWEEP:
+    phase = load st+912 as i64
+    sweeping = eq phase, 2
+    br sweeping -> L_SW1, L_DONE
+L_SW1:
+    rest = sub budget, work
+    pos = sgt rest, 0
+    br pos -> L_SW2, L_DONE
+L_SW2:
+    w = call @ocaml_gc_sweep_slice(st, rest)
+    work = add work, w
+L_DONE:
+    done = load st+928 as i64
+    done = add done, work
+    store st+928, done as i64
+    ns = load st+1640 as i64
+    ns = add ns, 1
+    store st+1640, ns as i64
     t1 = call @sa_time_instant_ns()
     pause = sub t1, t0
+    cyc = load st+1624 as i64
+    cyc = add cyc, pause
+    store st+1624, cyc as i64
     tot = load st+104 as i64
     tot = add tot, pause
     store st+104, tot as i64
     mx = load st+112 as i64
     bigger = sgt pause, mx
-    br bigger -> L_MX, L_1
+    br bigger -> L_MX, L_CPU
 L_MX:
     store st+112, pause as i64
-L_1:
+L_CPU:
     c1 = call @sa_time_cpu_ns()
     cpu = sub c1, c0
     ct = load st+184 as i64
@@ -14937,44 +15649,641 @@ L_1:
     br verbose -> L_V, L_E
 L_V:
     a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
-    b = call @sa_io_write_all(3, &OCAML_GC_V1, 8)
-    call @ocaml_eprint_i64(n)
-    d = call @sa_io_write_all(3, &OCAML_GC_V2, 13)
-    call @ocaml_eprint_i64(live)
-    e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_S1, 12)
+    call @ocaml_eprint_i64(ns)
+    d = call @sa_io_write_all(3, &OCAML_GC_S2, 8)
+    phase = load st+912 as i64
+    call @ocaml_eprint_i64(phase)
+    e = call @sa_io_write_all(3, &OCAML_GC_S3, 13)
+    call @ocaml_eprint_i64(work)
+    g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
+    call @ocaml_eprint_i64(pause)
+    i = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
+    call @ocaml_eprint_i64(cpu)
+    j = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
     committed = load st+8 as i64
     hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
+    h = call @sa_io_write_all(3, &OCAML_NL, 1)
+L_E:
+    return work
+
+// The automatic pace, asked at the end of a minor and after a major
+// allocation. Cheap when nothing is owed: one phase load and, in a
+// cycle, the proportion.
+@ocaml_gc_pace(st: i64) -> void:
+L_ENTRY:
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_E, L_1
+L_1:
+    phase = load st+912 as i64
+    br phase -> L_CYCLE, L_IDLE
+L_IDLE:
+    a0 = load st+944 as i64
+    early = slt a0, 65536
+    br early -> L_E, L_IDLE1
+L_IDLE1:
+    allow = call @ocaml_gc_allowance(st)
+    trig = sdiv allow, 2
+    a944 = load st+944 as i64
+    due = sge a944, trig
+    br due -> L_FIRST, L_E
+L_FIRST:
+    budget = 32768
+    jmp L_CAP
+L_CYCLE:
+    a944 = load st+944 as i64
+    astart = load st+952 as i64
+    alloc = sub a944, astart
+    abudget = load st+1528 as i64
+    est = load st+936 as i64
+    done = load st+928 as i64
+    past = sge alloc, abudget
+    br past -> L_FULLSLICE, L_PROP
+L_PROP:
+    want = mul est, alloc
+    want = sdiv want, abudget
+    owed = sub want, done
+    small = slt owed, 16384
+    br small -> L_E, L_OWED
+L_OWED:
+    budget = add owed, 0
+    jmp L_CAP2
+L_FULLSLICE:
+    budget = 262144
+L_CAP2:
+    big = sgt budget, 262144
+    br big -> L_C2, L_CAP
+L_C2:
+    budget = 262144
+L_CAP:
+    knob = load st+1280 as i64
+    br knob -> L_K1, L_GO
+L_K1:
+    over = sgt budget, knob
+    br over -> L_K2, L_GO
+L_K2:
+    budget = add knob, 0
+L_GO:
+    w = call @ocaml_gc_slice(st, budget)
+L_E:
+    return
+
+// Finish whatever cycle is running, in one unbounded slice. Explicit
+// collections and the emergency use this; nothing automatic does.
+@ocaml_gc_finish_cycle(st: i64) -> void:
+L_ENTRY:
+    phase = load st+912 as i64
+    br phase -> L_GO, L_E
+L_GO:
+    w = call @ocaml_gc_slice(st, 4611686018427387904)
+    phase = load st+912 as i64
+    br phase -> L_GO, L_E
+L_E:
+    return
+
+// A full major cycle from wherever the machine stands, honouring the
+// conservative-nursery flag the capped heap sets. This keeps the old
+// name because the emergency roads still want exactly this shape.
+@ocaml_gc_major_collect(st: i64) -> void:
+L_ENTRY:
+    phase = load st+912 as i64
+    br phase -> L_FIN, L_START
+L_START:
+    cons = load st+1352 as i64
+    call @ocaml_gc_cycle_start(st, cons)
+L_FIN:
+    call @ocaml_gc_finish_cycle(st)
+    return
+
+// The nursery empties first, so the cycle judges one heap with
+// nothing young hiding from it.
+@ocaml_gc_collect(st: i64) -> void:
+L_ENTRY:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    call @ocaml_gc_major_collect(st)
+    return
+
+// How large a compacted heap is committed: the live set plus room
+// that follows space_overhead, in the stock magnitude the probes
+// read (about 1.6 times live at 40, about 3 times at 120), at least
+// a megabyte, rounded to 64 KiB, never past the reservation.
+@ocaml_gc_compact_target(st: i64, live: i64) -> i64:
+L_ENTRY:
+    so = load st+1136 as i64
+    lo = slt so, 1
+    br lo -> L_S1, L_2
+L_S1:
+    so = 1
+L_2:
+    hi = sgt so, 600
+    br hi -> L_S2, L_3
+L_S2:
+    so = 600
+L_3:
+    extra = mul live, so
+    extra = sdiv extra, 60
+    words = add live, extra
+    bytes = mul words, 8
+    bytes = add bytes, 65535
+    bytes = and bytes, -65536
+    small = slt bytes, 1048576
+    br small -> L_MIN, L_CAP
+L_MIN:
+    bytes = 1048576
+L_CAP:
+    cap = load st+120 as i64
+    over = sgt bytes, cap
+    br over -> L_C1, L_E
+L_C1:
+    bytes = add cap, 0
+L_E:
+    return bytes
+
+// Compaction by copying, because nothing is pinned: the bounce
+// buffer lives off the heap and blocking IO never showed the kernel
+// a heap address, so every live block can move. A cycle in flight
+// finishes first -- the application requests compaction right after
+// a background refresh, when the mark is usually busy -- then a full
+// mark with all of the cycle-end semantics decides what lives, the
+// live blocks land contiguously in a fresh reservation behind
+// forwarding headers, and every field and root is rewritten through
+// the minor's own walkers in compact mode. The old committed pages
+// go back with one PROT_NONE remap, which is the most complete
+// return there is and also turns any address somebody kept into a
+// loud fault instead of an old object.
+@ocaml_gc_compact(st: i64) -> void:
+L_ENTRY:
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_E0, L_1
+L_E0:
+    return
+L_1:
+    t0 = call @sa_time_instant_ns()
+    store st+1632, t0 as i64
+    c0 = call @sa_time_cpu_ns()
+    sup0 = load st+1608 as i64
+    store st+1608, 1 as i64
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    call @ocaml_gc_finish_cycle(st)
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    call @ocaml_gc_cycle_start(st, 0)
+    store st+1392, 0 as i64
+    call @ocaml_gc_drain(st)
+    call @ocaml_gc_cycle_end(st)
+    base = load st+0 as i64
+    bump = load st+16 as i64
+    limit = add base, bump
+    bm = load st+56 as i64
+    live = 0
+    live_b = 0
+    p = add base, 0
+L_CC:
+    more = slt p, limit
+    br more -> L_C1, L_CDONE
+L_C1:
+    isobj = call @ocaml_gc_bit(st, p)
+    br isobj -> L_COBJ, L_CFREE
+L_CFREE:
+    total = load p+0 as i64
+    jmp L_CSTEP
+L_COBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    marked = and hdr, 256
+    br marked -> L_CLIVE, L_CSTEP
+L_CLIVE:
+    live = add live, total
+    live_b = add live_b, 1
+L_CSTEP:
+    step = mul total, 8
+    p = add p, step
+    jmp L_CC
+L_CDONE:
+    cap = load st+120 as i64
+    newbase = call @ocaml_gc_mmap(cap, 0)
+    target = call @ocaml_gc_compact_target(st, live)
+    needb = mul live, 8
+    short = slt target, needb
+    br short -> L_T1, L_T2
+L_T1:
+    target = add needb, 65535
+    target = and target, -65536
+L_T2:
+    r = call @mprotect(newbase, target, 3)
+    bad = slt r, 0
+    br bad -> L_BADP, L_COPY
+L_BADP:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
+    return
+L_COPY:
+    dst = add newbase, 0
+    p = add base, 0
+L_PC:
+    more = slt p, limit
+    br more -> L_P1, L_PDONE
+L_P1:
+    isobj = call @ocaml_gc_bit(st, p)
+    br isobj -> L_POBJ, L_PFREE
+L_PFREE:
+    total = load p+0 as i64
+    jmp L_PSTEP
+L_POBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    marked = and hdr, 256
+    br marked -> L_PLIVE, L_PSTEP
+L_PLIVE:
+    nb = mul total, 8
+    m = call @memmove(&dst, &p, nb)
+    clean = and hdr, -769
+    store dst+0, clean as i64
+    new = add dst, 8
+    fh = shl words, 10
+    fh = or fh, 249
+    store p+0, fh as i64
+    store p+8, new as i64
+    dst = add dst, nb
+L_PSTEP:
+    step = mul total, 8
+    p = add p, step
+    jmp L_PC
+L_PDONE:
+    // Fields first, while the old bitmap still says which old
+    // addresses were real objects, then every root set. An
+    // ephemeron rewrites its data and keys here -- the dead ones
+    // were cleared at the cycle end -- where the minor's scan
+    // deliberately never follows one.
+    store st+1472, 1 as i64
+    p = add newbase, 0
+    nlimit = add newbase, needb
+L_FC:
+    more = slt p, nlimit
+    br more -> L_F1, L_FDONE
+L_F1:
+    hdr = load p+0 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    v = add p, 8
+    leaf = sge tag, 252
+    br leaf -> L_FSTEP, L_F2
+L_F2:
+    a = eq tag, 251
+    br a -> L_FEPHE, L_F3
+L_FEPHE:
+    fp = add v, 8
+    n = sub words, 1
+    pos = sgt n, 0
+    br pos -> L_FR, L_FSTEP
+L_F3:
+    c = eq tag, 247
+    br c -> L_FCLOS, L_F4
+L_FCLOS:
+    fp = add v, 16
+    n = sub words, 2
+    pos = sgt n, 0
+    br pos -> L_FR, L_FSTEP
+L_F4:
+    d = eq tag, 246
+    br d -> L_FONE, L_F5
+L_F5:
+    e2 = eq tag, 250
+    br e2 -> L_FONE, L_F6
+L_F6:
+    g = eq tag, 248
+    br g -> L_FONE, L_FALL
+L_FONE:
+    fp = add v, 0
+    n = 1
+    z = eq words, 0
+    br z -> L_FSTEP, L_FR
+L_FALL:
+    fp = add v, 0
+    n = add words, 0
+L_FR:
+    call @ocaml_gc_copy_range(st, fp, n)
+L_FSTEP:
+    step = mul total, 8
+    p = add p, step
+    jmp L_FC
+L_FDONE:
+    call @ocaml_gc_minor_bounce(st)
+    shb = load st+32 as i64
+    sht = load st+40 as i64
+    shn = sub sht, shb
+    shn = sdiv shn, 8
+    call @ocaml_gc_copy_range(st, shb, shn)
+    call @ocaml_gc_minor_threads(st)
+    call @ocaml_gc_minor_registry(st)
+    call @ocaml_gc_minor_marshal(st)
+    store st+1472, 0 as i64
+    oldcomm = load st+8 as i64
+    bmn = lshr oldcomm, 6
+    bmn = add bmn, 4096
+    m2 = call @memset(&bm, 0, bmn)
+    store st+0, newbase as i64
+    store st+8, target as i64
+    store st+16, needb as i64
+    p = add newbase, 0
+L_BC:
+    more = slt p, nlimit
+    br more -> L_B1, L_BDONE
+L_B1:
+    call @ocaml_gc_bit_set(st, p, 1)
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    step = mul total, 8
+    p = add p, step
+    jmp L_BC
+L_BDONE:
+    r2 = call @mmap(base, oldcomm, 0, 16434, -1, 0)
+    bad2 = ne r2, base
+    br bad2 -> L_BAD2, L_STATS
+L_BAD2:
+    e3 = sub 0, r2
+    q2 = call @ocaml_gc_fatal_num(&OCAML_GC_RETMAP, 51, e3)
+    return
+L_STATS:
+    slots = add st, 256
+    m3 = call @memset(&slots, 0, 520)
+    store st+136, 0 as i64
+    store st+776, 0 as i64
+    store st+912, 0 as i64
+    store st+872, 0 as i64
+    store st+72, 0 as i64
+    store st+200, 0 as i64
+    store st+944, 0 as i64
+    freew = sub target, needb
+    freew = lshr freew, 3
+    store st+1264, freew as i64
+    store st+96, live as i64
+    store st+152, live_b as i64
+    store st+160, 0 as i64
+    store st+168, 0 as i64
+    store st+176, 0 as i64
+    n = load st+80 as i64
+    n = add n, 1
+    store st+80, n as i64
+    nc = load st+1008 as i64
+    nc = add nc, 1
+    store st+1008, nc as i64
+    store st+1608, sup0 as i64
+    t1 = call @sa_time_instant_ns()
+    pause = sub t1, t0
+    tot = load st+104 as i64
+    tot = add tot, pause
+    store st+104, tot as i64
+    mx = load st+112 as i64
+    bigger = sgt pause, mx
+    br bigger -> L_MX, L_CPU
+L_MX:
+    store st+112, pause as i64
+L_CPU:
+    c1 = call @sa_time_cpu_ns()
+    cpu = sub c1, c0
+    ct = load st+184 as i64
+    ct = add ct, cpu
+    store st+184, ct as i64
+    verbose = and flags, 4
+    br verbose -> L_V, L_E
+L_V:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_K1, 8)
+    call @ocaml_eprint_i64(nc)
+    d = call @sa_io_write_all(3, &OCAML_GC_V2, 13)
+    call @ocaml_eprint_i64(live)
+    e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
+    hw = lshr target, 3
+    call @ocaml_eprint_i64(hw)
     g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
     call @ocaml_eprint_i64(pause)
-    // The shape behind the resident set, on the same line: bump
-    // says how far the live set is scattered, free words and the
-    // largest run say how the dead space is cut up, and the page
-    // counts say how much of it whole pages could take and did.
-    // Without these a heap reading cannot tell a big live set from
-    // a small one rattling in pages nobody handed back.
-    v5 = call @sa_io_write_all(3, &OCAML_GC_V5, 13)
-    vbump = load st+16 as i64
-    vbw = lshr vbump, 3
-    call @ocaml_eprint_i64(vbw)
-    v6 = call @sa_io_write_all(3, &OCAML_GC_V6, 13)
-    call @ocaml_eprint_i64(free_w)
-    v7 = call @sa_io_write_all(3, &OCAML_GC_V7, 14)
-    call @ocaml_eprint_i64(free_b)
-    v8 = call @sa_io_write_all(3, &OCAML_GC_V8, 16)
-    call @ocaml_eprint_i64(largest)
-    v9 = call @sa_io_write_all(3, &OCAML_GC_V9, 18)
-    vfp = load st+808 as i64
-    call @ocaml_eprint_i64(vfp)
-    v10 = call @sa_io_write_all(3, &OCAML_GC_V10, 18)
-    vtp = load st+824 as i64
-    call @ocaml_eprint_i64(vtp)
-    v11 = call @sa_io_write_all(3, &OCAML_GC_V11, 17)
-    vrt = load st+816 as i64
-    call @ocaml_eprint_i64(vrt)
+    i = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
+    call @ocaml_eprint_i64(cpu)
+    j = call @sa_io_write_all(3, &OCAML_GC_K2, 17)
+    call @ocaml_eprint_i64(oldcomm)
     h = call @sa_io_write_all(3, &OCAML_NL, 1)
 L_E:
     return
+
+// Gc.stat's own walk, which collects nothing. "Live" follows the
+// stock wording -- not currently known to be collectable -- so
+// during a mark every object counts, and during a sweep the
+// unmarked blocks ahead of the pointer are known garbage and count
+// as free. Virgin space is free too, which is what makes live plus
+// free come to the heap, as it does on stock. Fragments are honestly
+// zero: blocks are an even number of words, so a one-word hole
+// cannot exist.
+@ocaml_gc_stat_walk() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    base = load st+0 as i64
+    bump = load st+16 as i64
+    limit = add base, bump
+    phase = load st+912 as i64
+    live = 0
+    live_b = 0
+    free_w = 0
+    free_b = 0
+    largest = 0
+    run = 0
+    p = add base, 0
+L_C:
+    more = slt p, limit
+    br more -> L_ONE, L_END
+L_ONE:
+    isobj = call @ocaml_gc_bit(st, p)
+    br isobj -> L_OBJ, L_FREEBLK
+L_FREEBLK:
+    total = load p+0 as i64
+    bad = sle total, 0
+    br bad -> L_END, L_DEAD
+L_OBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    sweeping = eq phase, 2
+    br sweeping -> L_SW, L_LIVE
+L_SW:
+    sp = load st+920 as i64
+    behind = slt p, sp
+    br behind -> L_LIVE, L_SW1
+L_SW1:
+    marked = and hdr, 256
+    br marked -> L_LIVE, L_DEAD
+L_DEAD:
+    run = add run, total
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_LIVE:
+    br run -> L_FLUSH, L_L1
+L_FLUSH:
+    free_w = add free_w, run
+    free_b = add free_b, 1
+    big = sgt run, largest
+    br big -> L_BIG, L_L0
+L_BIG:
+    largest = add run, 0
+L_L0:
+    run = 0
+L_L1:
+    live = add live, total
+    live_b = add live_b, 1
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_END:
+    committed = load st+8 as i64
+    virgin = sub committed, bump
+    virgin = lshr virgin, 3
+    run = add run, virgin
+    br run -> L_FE, L_SAVE
+L_FE:
+    free_w = add free_w, run
+    free_b = add free_b, 1
+    big = sgt run, largest
+    br big -> L_BIG2, L_SAVE
+L_BIG2:
+    largest = add run, 0
+L_SAVE:
+    store st+1488, live as i64
+    store st+1496, live_b as i64
+    store st+1504, free_w as i64
+    store st+1512, free_b as i64
+    store st+1520, largest as i64
+    return 1
+
+// The explicit entries. kind 0 finishes the current cycle (starting
+// one when the machine is idle, so the count moves as stock's does),
+// kind 1 is full_major -- that, then a complete new cycle, which is
+// the only shape that promises everything unreachable is gone -- and
+// kind 2 compacts. Forced cycles are the full and compacting ones.
+@ocaml_gc_major_now(kind: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    two = eq kind, 2
+    br two -> L_COMPACT, L_1
+L_COMPACT:
+    call @ocaml_gc_compact(st)
+    f = load st+1224 as i64
+    f = add f, 1
+    store st+1224, f as i64
+    jmp L_PEND
+L_1:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    phase = load st+912 as i64
+    br phase -> L_FIN, L_START
+L_START:
+    call @ocaml_gc_cycle_start(st, 0)
+L_FIN:
+    call @ocaml_gc_finish_cycle(st)
+    one = eq kind, 1
+    br one -> L_FULL, L_PEND
+L_FULL:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    call @ocaml_gc_cycle_start(st, 0)
+    call @ocaml_gc_finish_cycle(st)
+    f = load st+1224 as i64
+    f = add f, 1
+    store st+1224, f as i64
+L_PEND:
+    r = call @ocaml_gc_run_pending()
+    return 1
+
+// Gc.major_slice n: a minor, then at least n words of major work and
+// at least an eighth of the estimated cycle. The minimum is the
+// contract ococ's reclaim_gently leans on -- its 400-iteration cap
+// is a fuse, and a slice fine enough to need it would be a bug here,
+// not a tuning choice. The pressure knob still caps it, because a
+// harness that cannot slow the explicit road down cannot test it.
+@ocaml_gc_major_slice_now(n: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    phase = load st+912 as i64
+    br phase -> L_HAVE, L_START
+L_START:
+    cons = load st+1352 as i64
+    call @ocaml_gc_cycle_start(st, cons)
+L_HAVE:
+    est = load st+936 as i64
+    budget = sdiv est, 8
+    lo = slt budget, 65536
+    br lo -> L_B1, L_2
+L_B1:
+    budget = 65536
+L_2:
+    bigger = sgt n, budget
+    br bigger -> L_B2, L_3
+L_B2:
+    budget = add n, 0
+L_3:
+    knob = load st+1280 as i64
+    br knob -> L_K1, L_GO
+L_K1:
+    over = sgt budget, knob
+    br over -> L_K2, L_GO
+L_K2:
+    budget = add knob, 0
+L_GO:
+    w = call @ocaml_gc_slice(st, budget)
+    r = call @ocaml_gc_run_pending()
+    return 0
+
+// Gc.set, applied. The record was stored field by field; this clamps
+// what stock clamps, refuses to pretend about the rest, and wires
+// verbose to the lines the collector already prints. allocation_policy
+// stays 2 whatever was asked, because best-fit is the one policy the
+// buckets implement, and stack_limit names the shadow stack.
+// custom_* keep their true values and execute nothing: there is no
+// Bigarray pressure behind them yet, and the comment is the honest
+// version of that.
+@ocaml_gc_apply_control() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    so = load st+1136 as i64
+    lo = slt so, 1
+    br lo -> L_S1, L_2
+L_S1:
+    store st+1136, 1 as i64
+L_2:
+    store st+1160, 0 as i64
+    store st+1168, 2 as i64
+    verb = load st+1144 as i64
+    flags = load st+128 as i64
+    br verb -> L_V1, L_V0
+L_V1:
+    flags = or flags, 4
+    jmp L_V2
+L_V0:
+    flags = and flags, -5
+L_V2:
+    store st+128, flags as i64
+    return 1
 
 // Try to satisfy total words without collecting. An exact bucket
 // first, because that pop is as cheap as allocation gets; then the
@@ -15122,24 +16431,17 @@ L_CH2:
 L_NONE:
     return 0
 
-// Grow the committed heap by what the live set justifies. The old
-// rule doubled the committed size, and doubling is exactly wrong
-// when the live set is small: a fragmented heap with 20 MiB live
-// doubled its way to 591 MiB in the catalog profile, because each
-// large request that found no contiguous run bought as much fresh
-// space as the whole heap already had, and every sweep then walked
-// the result. Now a crowded heap grows to four times its
-// live bytes, which is where doubling would have put a genuinely
-// full heap anyway, and a heap that is merely fragmented grows by
-// the request plus 16 MiB, not by a live set it no longer has. The
-// multiplier is four rather than stock's two-and-a-bit because
-// every collection here is a full stop-the-world mark of the live
-// set: room is the only thing that amortizes it, and a tighter
-// heap measured more pauses for less memory than the trade was
-// worth. With the collector off there is no live reading to trust,
-// so that path keeps doubling. Physical pages arrive on first
-// touch, and the sweep hands back what the live set no longer
-// justifies, so the two rules meet in the middle.
+// Grow the committed heap by major_heap_increment, the way the
+// stock record spells it: at most 1000 is a percentage of the
+// current heap, more is a fixed number of words, and either way at
+// least a megabyte and at least enough virgin space for the request
+// that asked. The rules this replaced -- four times live, or the
+// request plus 16 MiB -- priced growth by history, and ococ's memory
+// tiers are calibrated against the 15% step: a 32MB tier whose heap
+// jumps 16 MiB at a time crosses its budget and its compaction
+// trigger in the same step. OCAML_SA_GC_OLD_GROW is retired with
+// them. With the collector off there is no cycle to pace, so that
+// road keeps doubling.
 @ocaml_gc_grow(st: i64, need_words: i64) -> i64:
 L_ENTRY:
     committed = load st+8 as i64
@@ -15154,47 +16456,36 @@ L_DOUBLE:
     want = mul committed, 2
     jmp L_REQ
 L_LIVE:
-    live = load st+96 as i64
-    liveb = mul live, 8
-    want = mul liveb, 4
-    // The fragmented arm buys the request plus 16 MiB, not the
-    // request plus a live set. The live reading here is the last
-    // collection's, and on a catalog parse that is the peak: the
-    // garbage is already dead but not yet collected when a large
-    // request finds no contiguous run, so the old rule paid a
-    // whole peak live set of fresh space for one request and the
-    // heap only ever ratcheted up. A genuinely crowded heap is
-    // not this arm's problem -- four times live above still wins
-    // whenever it is bigger, which is exactly when the live set
-    // is most of what is committed. 16 MiB of headroom keeps
-    // mprotect rare without pricing growth by history, and the
-    // sweep returning free pages is what makes the smaller
-    // committed size show up in the resident set at all.
-    // OCAML_SA_GC_OLD_GROW restores the live-sized slack for an
-    // A/B in one binary.
-    slack = 16777216
-    oldg = and flags, 32
-    br oldg -> L_SL0, L_SL2
-L_SL0:
-    slack = add liveb, 0
-    small = slt slack, 16777216
-    br small -> L_SL1, L_SL2
-L_SL1:
-    slack = 16777216
-L_SL2:
-    floor = add req, slack
-    bigger = sgt floor, want
-    br bigger -> L_F, L_REQ
-L_F:
-    want = add floor, 0
+    inc = load st+1128 as i64
+    pct = sle inc, 1000
+    br pct -> L_PCT, L_FIXED
+L_PCT:
+    pos = sgt inc, 0
+    br pos -> L_P1, L_MINADD
+L_P1:
+    addb = mul committed, inc
+    addb = sdiv addb, 100
+    jmp L_ADD
+L_FIXED:
+    addb = mul inc, 8
+    jmp L_ADD
+L_MINADD:
+    addb = 0
+L_ADD:
+    small = slt addb, 1048576
+    br small -> L_A1, L_A2
+L_A1:
+    addb = 1048576
+L_A2:
+    want = add committed, addb
 L_REQ:
     more = sgt req, want
     br more -> L_R1, L_1
 L_R1:
     want = add req, 0
 L_1:
-    want = add want, 4095
-    want = and want, -4096
+    want = add want, 65535
+    want = and want, -65536
     over = sgt want, cap
     br over -> L_CAP, L_2
 L_CAP:
@@ -15399,15 +16690,78 @@ L_16:
     return r
 L_17c:
     a = eq i, 17
-    br a -> L_17, L_18
+    br a -> L_17, L_18c
 L_17:
     base = load st+840 as i64
     end = load st+848 as i64
     r = sub end, base
     r = lshr r, 3
     return r
+L_18c:
+    a = eq i, 18
+    br a -> L_18, L_19c
 L_18:
     r = load st+1016 as i64
+    return r
+L_19c:
+    a = eq i, 19
+    br a -> L_19, L_20c
+L_19:
+    r = load st+1008 as i64
+    return r
+L_20c:
+    a = eq i, 20
+    br a -> L_20, L_21c
+L_20:
+    top = load st+40 as i64
+    base = load st+32 as i64
+    r = sub top, base
+    r = lshr r, 3
+    return r
+L_21c:
+    a = eq i, 21
+    br a -> L_21, L_22c
+L_21:
+    r = load st+1224 as i64
+    return r
+L_22c:
+    a = eq i, 22
+    br a -> L_22, L_23c
+L_22:
+    r = load st+1488 as i64
+    return r
+L_23c:
+    a = eq i, 23
+    br a -> L_23, L_24c
+L_23:
+    r = load st+1496 as i64
+    return r
+L_24c:
+    a = eq i, 24
+    br a -> L_24, L_25c
+L_24:
+    r = load st+1504 as i64
+    return r
+L_25c:
+    a = eq i, 25
+    br a -> L_25, L_26c
+L_25:
+    r = load st+1512 as i64
+    return r
+L_26c:
+    a = eq i, 26
+    br a -> L_26, L_27c
+L_26:
+    r = load st+1520 as i64
+    return r
+L_27c:
+    a = eq i, 27
+    br a -> L_27, L_28
+L_27:
+    r = load st+912 as i64
+    return r
+L_28:
+    r = load st+1640 as i64
     return r
 
 @ocaml_gc_collect_now() -> i64:
@@ -15720,6 +17074,13 @@ L_ENTRY:
 
 @ocaml_alloc_st(st: i64, n: i64, tag: i64, zero: i64) -> i64:
 L_ENTRY:
+    // The checked flag belongs to this allocation alone. Signals
+    // and pending finalisers below run user code, and a small
+    // allocation in a finaliser must not inherit this caller's
+    // Out_of_memory channel and answer 0 to a site that never
+    // checks it.
+    chk0 = load st+1600 as i64
+    store st+1600, 0 as i64
     wm = load st+1104 as i64
     br wm -> L_SIGC, L_PQ
 L_SIGC:
@@ -15747,6 +17108,7 @@ L_PQ:
 L_PEND:
     pr = call @ocaml_gc_run_pending()
 L_0:
+    store st+1600, chk0 as i64
     neg = slt n, 0
     br neg -> L_OOM0, L_1
 L_1:
@@ -15809,6 +17171,14 @@ L_YHAVE:
     bm0 = load st+864 as i64
     jmp L_HAVE
 L_MAJOR:
+    // The pace is asked before the block exists, never after: a
+    // cycle that started with a fresh major block in no root yet
+    // would mark around it and sweep it out from under the caller.
+    // Asked here, the block is simply born into whatever phase the
+    // slice left behind, black during a mark.
+    call @ocaml_gc_pace(st)
+    hb = load st+0 as i64
+    bm0 = load st+56 as i64
     // The bucket pop and the carve, written out here: they answer
     // nearly every allocation, and the call to ocaml_gc_try was
     // most of what the fast path cost once the collector stopped
@@ -15864,35 +17234,26 @@ L_SLOW:
     off = and flags, 1
     br off -> L_GROW, L_PACE
 L_PACE:
-    // A failed allocation is not by itself a reason to mark the
-    // whole live set. The catalog parse showed why: eleven full
-    // collections at one heap size with the live set under 40% of
-    // it, each one triggered by a Hashtbl array that found no
-    // contiguous run because small allocations had carved the
-    // large free blocks up, and each pause cost more than the
-    // garbage it reclaimed. Stock never faces the question -- its
-    // minor heap absorbs the churn and the major cycle is paced by
-    // allocation -- so pace this collector the same way: until the
-    // mutator has allocated a live set's worth of words since the
-    // last collection (state+800, at least a million words so a
-    // small program keeps its old behaviour), a failure grows the
-    // heap instead, and the growth rule already sizes that by the
-    // live set. Past the budget, or when growth cannot help, the
-    // collection runs exactly as before, which is also what keeps
-    // a long-running program bounded: every live-sized round of
-    // allocation still pays one full mark, no more.
-    aw = load st+88 as i64
-    last = load st+800 as i64
-    since = sub aw, last
-    live0 = load st+96 as i64
-    budget = add live0, 0
-    bsmall = slt budget, 1048576
-    br bsmall -> L_P1, L_P2
-L_P1:
-    budget = 1048576
-L_P2:
-    young = slt since, budget
-    br young -> L_PGROW, L_COLLECT
+    // A failed major allocation, in the order the phases justify.
+    // A running sweep goes first: the space ahead of the pointer is
+    // already judged, and taking slices until a run fits is cheaper
+    // than new pages. Then growth by the increment, because a mark
+    // in flight should not be finished in one pause just because a
+    // large string arrived. Only a capped heap pays the emergency --
+    // a conservative cycle with the nursery as roots, a minor, and
+    // an accurate cycle -- and only then is the request refused.
+    phase = load st+912 as i64
+    sweeping = eq phase, 2
+    br sweeping -> L_SWEEP, L_PGROW
+L_SWEEP:
+    w = call @ocaml_gc_slice(st, 262144)
+    p = call @ocaml_gc_try(st, total)
+    z = eq p, 0
+    br z -> L_SW1, L_HAVE
+L_SW1:
+    phase = load st+912 as i64
+    sweeping = eq phase, 2
+    br sweeping -> L_SWEEP, L_PGROW
 L_PGROW:
     g0 = call @ocaml_gc_grow(st, total)
     br g0 -> L_PRETRY, L_COLLECT
@@ -15901,20 +17262,17 @@ L_PRETRY:
     zp = eq p, 0
     br zp -> L_COLLECT, L_HAVE
 L_COLLECT:
-    call @ocaml_gc_collect(st)
-    live = load st+96 as i64
-    committed = load st+8 as i64
-    hw = lshr committed, 3
-    t = mul live, 10
-    u = mul hw, 7
-    crowded = sgt t, u
-    br crowded -> L_GROWFIRST, L_RETRY
-L_GROWFIRST:
-    g = call @ocaml_gc_grow(st, total)
-L_RETRY:
+    store st+1352, 1 as i64
+    call @ocaml_gc_major_collect(st)
+    store st+1352, 0 as i64
     p = call @ocaml_gc_try(st, total)
     z2 = eq p, 0
-    br z2 -> L_GROW, L_HAVE
+    br z2 -> L_ACCURATE, L_HAVE
+L_ACCURATE:
+    call @ocaml_gc_collect(st)
+    p = call @ocaml_gc_try(st, total)
+    z4 = eq p, 0
+    br z4 -> L_GROW, L_HAVE
 L_GROW:
     g2 = call @ocaml_gc_grow(st, total)
     br g2 -> L_RETRY2, L_OOM
@@ -15925,11 +17283,30 @@ L_RETRY2:
 L_OOM0:
     total = 0
 L_OOM:
+    // A checked, user-sized allocation gets 0 and its caller raises
+    // Out_of_memory on the ordinary channel. Anything else keeps the
+    // loud fatal with readings: an arbitrary small allocation has no
+    // channel to raise on without checking every call site before
+    // its fields land, and pretending otherwise would be worse.
+    chk = load st+1600 as i64
+    br chk -> L_OOMCHK, L_OOMFATAL
+L_OOMCHK:
+    return 0
+L_OOMFATAL:
     r = call @ocaml_gc_oom(st, total)
     return 0
 L_HAVE:
     sz = shl n, 10
     hdr = or sz, tag
+    br isyoung -> L_HDR, L_BLACK
+L_BLACK:
+    hb = load st+0 as i64
+    bm0 = load st+56 as i64
+    act = load st+872 as i64
+    br act -> L_B1, L_HDR
+L_B1:
+    hdr = or hdr, 256
+L_HDR:
     store p+0, hdr as i64
     // ocaml_gc_bit_set with the bit going on, inlined, and the
     // zeroing written out for blocks up to 64 words: a call each
@@ -16023,6 +17400,33 @@ L_ENTRY:
     r = call @ocaml_bytes_alloc2(n, 1)
     return r
 
+// The user-sized road: Bytes.create and String.make, and through
+// them Buffer growth and blit expansion in the vendored sources. A
+// bad size answers 0 for Invalid_argument and an exhausted heap
+// answers -1, which the call site turns into a catchable
+// Out_of_memory. Internal byte blocks keep the plain road, where
+// exhaustion is still the loud fatal with readings.
+@ocaml_bytes_alloc_checked(n: i64) -> i64:
+L_ENTRY:
+    neg = slt n, 0
+    br neg -> L_BAD, L_1
+L_1:
+    big = sgt n, 144115188075855863
+    br big -> L_BAD, L_OK
+L_BAD:
+    return 0
+L_OK:
+    st = call @ocaml_gc_state()
+    store st+1600, 1 as i64
+    s = call @ocaml_bytes_alloc(n)
+    store st+1600, 0 as i64
+    z = eq s, 0
+    br z -> L_OOM, L_E
+L_OOM:
+    return -1
+L_E:
+    return s
+
 @ocaml_bytes_alloc2(n: i64, zflag: i64) -> i64:
 L_ENTRY:
     neg = slt n, 0
@@ -16040,6 +17444,10 @@ L_OK:
     // every string and bytes block in the program.
     st = call @ocaml_gc_state()
     s = call @ocaml_alloc_st(st, w, 252, zflag)
+    zs = eq s, 0
+    br zs -> L_OOM, L_PAD
+L_OOM:
+    return 0
 L_PAD:
     nb = mul w, 8
     last = sub nb, 1
@@ -18233,7 +19641,16 @@ L_ALLOC:
     // the two this array is made of.
     fr = call @ocaml_gc_shadow_push(1)
     store fr+0, v as i64
+    gst = call @ocaml_gc_state()
+    store gst+1600, 1 as i64
     a = call @ocaml_alloc(n, tag)
+    store gst+1600, 0 as i64
+    za = eq a, 0
+    br za -> L_OOM, L_HAVE
+L_OOM:
+    call @ocaml_gc_shadow_restore(fr)
+    return -1
+L_HAVE:
     isf2 = eq tag, 254
     br isf2 -> L_WBITS, L_WVAL
 L_WBITS:
@@ -18478,8 +19895,11 @@ L_ENTRY:
     e = load bounce+176 as i64
     res = call @ocaml_array_make(sx, e, bounce)
     store fr+8, res as i64
-    bad = eq res, 0
-    br bad -> L_BAD, L_ROWS
+    bad = sle res, 0
+    br bad -> L_BADR, L_ROWS
+L_BADR:
+    call @ocaml_gc_shadow_restore(fr)
+    return res
 L_BAD:
     call @ocaml_gc_shadow_restore(fr)
     return 0
@@ -18491,8 +19911,11 @@ L_C:
 L_B:
     v = load fr+0 as i64
     row = call @ocaml_array_make(sy, v, bounce)
-    badrow = eq row, 0
-    br badrow -> L_BAD, L_STORE
+    badrow = sle row, 0
+    br badrow -> L_BADROW, L_STORE
+L_BADROW:
+    call @ocaml_gc_shadow_restore(fr)
+    return row
 L_STORE:
     res = load fr+8 as i64
     off = mul i, 8
@@ -18803,8 +20226,16 @@ L_W1:
     fover = sgt fnt, fend
     br fover -> L_FOVER, L_FOK
 L_FOVER:
+    // The same catchable Stack_overflow a generated entry raises:
+    // a deep call through the trampoline is ordinary recursion,
+    // and every caller of apply checks the exception channel before
+    // it reads the answer.
+    fok = call @ocaml_gc_raise_builtin(st, 96)
+    br fok -> L_FRET, L_FFATAL
+L_FFATAL:
     fx = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
-    return 0
+L_FRET:
+    return 1
 L_FOK:
     store st+40, fnt as i64
     store fr+0, clos as i64
@@ -20196,7 +21627,15 @@ L_EMPTY:
     e = load bounce+176 as i64
     return e
 L_OK:
+    gst = call @ocaml_gc_state()
+    store gst+1600, 1 as i64
     a = call @ocaml_alloc(n, 254)
+    store gst+1600, 0 as i64
+    za = eq a, 0
+    br za -> L_OOM, L_HAVE
+L_OOM:
+    return -1
+L_HAVE:
     i = 0
 L_C:
     more = slt i, n
@@ -22404,6 +23843,24 @@ L_E:
 
 @ocaml_marshal_in(buf: i64, start: i64, dlen: i64, nobjs: i64, atoms: i64, errb: i64) -> i64:
 L_ENTRY:
+    // A lower bound on the result -- two words an object plus the
+    // string bytes -- past the whole heap reservation is a catchable
+    // Out_of_memory before anything is built. Exhaustion in the
+    // middle of a read that could have fit keeps the loud fatal,
+    // because the reader has no clean way to abandon half a graph;
+    // that line is stated in the design and here.
+    gst = call @ocaml_gc_state()
+    cap = load gst+120 as i64
+    capw = lshr cap, 3
+    lb = mul nobjs, 2
+    db = lshr dlen, 3
+    lb = add lb, db
+    over = sgt lb, capw
+    br over -> L_OOM, L_GO
+L_OOM:
+    store errb+0, 9 as u8
+    return 1
+L_GO:
     s = call @ocaml_m_scratch()
     fr = call @ocaml_gc_shadow_push(4)
     store fr+8, buf as i64
@@ -23823,9 +25280,15 @@ let drain_bodies () =
       cd.cd_name clos argp bounce;
     if g.max_args > 0 then
       Printf.bprintf bodies "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
+    (* The check after the push is the Stack_overflow channel: an
+       overflowed push answers 0 with the exception already pending,
+       and the entry returns at once so the caller can restore its
+       shadow top and hand the handler room. DCE's inlined entry
+       replaces the call line and keeps this check, and a frame DCE
+       shrinks away takes the check with it. *)
     if g.shadow_n > 0 then
       Printf.bprintf bodies
-        "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n"
+        "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET\nL_SHADOW_RET:\n    return 1\nL_SHADOW_GO:\n"
         bounce g.shadow_n;
     Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
@@ -23884,7 +25347,7 @@ let print_init_func out (name, gb, carry_param, g) =
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * g.max_args);
   if g.shadow_n > 0 then
     Printf.bprintf out
-      "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n"
+      "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET\nL_SHADOW_RET:\n    return 1\nL_SHADOW_GO:\n"
       gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (insert_reloads g (func_text g))
@@ -27131,6 +28594,7 @@ let mi_parse buf start data_len nobjs =
   let v = m_in_sa buf start data_len nobjs m_atoms errb in
   match code (bytes_unsafe_get errb 0) with
   | 0 -> v
+  | 9 -> raise Out_of_memory
   | 2 -> failwith "input_value: unknown custom block identifier"
   | 3 ->
       failwith
@@ -27260,8 +28724,8 @@ let gc_print_stat oc =
   in
   line "minor_collections:" (gc_stat_word 13);
   line "major_collections:" (gc_stat_word 0);
-  line "compactions:" 0;
-  line "forced_major_collections:" 0;
+  line "compactions:" (gc_stat_word 19);
+  line "forced_major_collections:" (gc_stat_word 21);
   output_char oc '\n';
   line "minor_words:" (gc_stat_word 14);
   line "promoted_words:" (gc_stat_word 15);

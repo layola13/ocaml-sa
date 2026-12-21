@@ -564,7 +564,7 @@ let blob_of parts =
        its slot with the mirrors) *)
 let cls_trivia = 0 and cls_root = 1 and cls_pure = 2 and cls_shadow = 3
 and cls_slot_store = 4 and cls_carry_store = 5 and cls_fresh = 6
-and cls_apply = 7 and cls_dead = 8 and cls_reload = 9
+and cls_apply = 7 and cls_dead = 8 and cls_reload = 9 and cls_clear = 10
 
 type classification = {
   c_blob : bytes;
@@ -2128,7 +2128,21 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           (* The third token of the line, the register a definition
              would have put at the head counted if there were one. *)
           let i = if def_e.(k) >= 0 then 1 else 2 in
-          if ntok > i then
+          if
+            (* The constant is no token at all, so the register's
+               place holds "as"; the line's own spelling settles it. *)
+            ntok > i && !tok_b.(i) = !tok_a.(i) + 2
+            && text.[!tok_a.(i)] = 'a' && text.[!tok_a.(i) + 1] = 's'
+          then
+            (* A slot clear before an explicit collection, the
+               generator saying this root is dead. It keeps the
+               own class so the worklist roots it and renumbering
+               rewrites its offset with the mirrors, and it refuses the
+               colouring: a clear landing on a slot another live
+               register shares would erase that mirror, so a frame
+               that collects explicitly keeps one slot a register. *)
+            (cls_clear, -1)
+          else if ntok > i then
             ( cls_shadow,
               reg_of
                 (if !tok_e.(i) >= 0 then !tok_e.(i)
@@ -2544,7 +2558,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         (* No collection point anywhere in the function: every
            mirror roots a value nothing can take away. *)
         for k = 0 to nbody - 1 do
-          if Char.code (Bytes.get cls k) = cls_shadow && arg.(k) < nregs0
+          if
+            Char.code (Bytes.get cls k) = cls_shadow && arg.(k) >= 0
+            && arg.(k) < nregs0
           then Bytes.set dead k '\x01'
         done
       end
@@ -2736,9 +2752,10 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           let slot_of_reg = Array.make nregs0 (-1) in
           let max_slot = ref (-1) in
           for k = 0 to nbody - 1 do
+            if Char.code (Bytes.get cls k) = cls_clear then reuse_ok := false;
             if Char.code (Bytes.get cls k) = cls_shadow then
               if
-                arg.(k) >= nregs0 || st_off.(k) < 0
+                arg.(k) < 0 || arg.(k) >= nregs0 || st_off.(k) < 0
                 || st_off.(k) mod 8 <> 0 || st_slot_b.(k) >= 0
               then reuse_ok := false
               else begin
@@ -2769,9 +2786,12 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           let active = Bytes.make nslots '\x00' in
           for b = 0 to nblocks - 1 do
             walk b (fun k ->
-                if arg.(k) < nregs0 && not (has danger arg.(k)) then
+                if
+                  arg.(k) >= 0 && arg.(k) < nregs0
+                  && not (has danger arg.(k))
+                then
                   Bytes.set dead k '\x01'
-                else if !reuse_ok && arg.(k) < nregs0 then begin
+                else if !reuse_ok && arg.(k) >= 0 && arg.(k) < nregs0 then begin
                   (* A surviving mirror: its slot is a node, and it
                      interferes with the slot of every register in
                      danger just after the store. A danger register
@@ -4871,7 +4891,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
               && tag <> cls_slot_store && tag <> cls_carry_store)
              || tag = cls_reload then ()
           else if tag = cls_trivia then Bytes.unsafe_set g.g_kept k '\x01'
-          else if tag = cls_root then push_instr id k
+          else if tag = cls_root || tag = cls_clear then push_instr id k
           else if tag = cls_apply
                   && not g.g_pa_pure.(packed_get_signed_at c.c_blob c.c_arg_off k) then
             push_instr id k
@@ -5349,10 +5369,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                     let tag = Char.code (Bytes.unsafe_get c.c_blob b) in
                     if
                       Bytes.unsafe_get g.g_kept b <> '\x00'
-                      && (tag = cls_shadow || tag = cls_reload)
+                      && (tag = cls_shadow || tag = cls_reload
+                          || tag = cls_clear)
                     then begin
                       let a, z = line_range text p (it.i_head + 1 + b) in
-                      if tag = cls_shadow then begin
+                      if tag = cls_shadow || tag = cls_clear then begin
                         let pat = "    store v_shadow+" in
                         if not (span_starts a z pat) then ok := false
                         else begin
@@ -5489,7 +5510,32 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   in
                   if !next = size && not inline then [||]
                   else if !next = 0 && !top = None then begin
-                    let rs = ref [ (push_b, false, `Delete) ] in
+                    (* The Stack_overflow check the printer wrote right
+                       after the push goes with the frame: four lines,
+                       branch, label, return, label, and only when
+                       they are exactly that shape. *)
+                    let check =
+                      if is_st && push_b + 4 < n then begin
+                        let line b =
+                          let a, z = line_range text p (it.i_head + 1 + b) in
+                          String.sub text a (z - a)
+                        in
+                        if
+                          line (push_b + 1)
+                          = "    br v_shadow -> L_SHADOW_GO, L_SHADOW_RET"
+                          && line (push_b + 2) = "L_SHADOW_RET:"
+                          && line (push_b + 3) = "    return 1"
+                          && line (push_b + 4) = "L_SHADOW_GO:"
+                        then [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
+                        else []
+                      end
+                      else []
+                    in
+                    let rs =
+                      ref
+                        ((push_b, false, `Delete)
+                        :: List.map (fun b -> (b, false, `Delete)) check)
+                    in
                     if !state_load >= 0 then
                       rs := (!state_load, false, `Delete) :: !rs;
                     let a = Array.of_list !rs in
@@ -5653,9 +5699,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        rather than implied by the version, since it is a knob and
        not a shape. *)
     Buffer.add_string b
-      (if not shadow_shrink then "ocaml-sa-kept-5-noshadow\n"
+      (if not shadow_shrink then "ocaml-sa-kept-6-noshadow\n"
        else
-         "ocaml-sa-kept-5"
+         "ocaml-sa-kept-6"
          ^ (if shadow_reuse then "" else "-noreuse")
          ^ (if shadow_inline then
               "-inl" ^ string_of_int shadow_inline_max

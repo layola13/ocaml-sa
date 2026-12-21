@@ -226,6 +226,7 @@ while grew:
 # shadow address and the stat/tag/length family answers scalars, so
 # they are not here.
 VALUE_CALLS = {"ocaml_alloc", "ocaml_alloc_st", "ocaml_bytes_alloc",
+               "ocaml_bytes_alloc_checked",
                "ocaml_apply", "ocaml_apply_general", "ocaml_run_bounce",
                "ocaml_lazy_force", "ocaml_lazy_closure",
                "ocaml_lazy_from_val", "ocaml_lazy_map",
@@ -247,7 +248,9 @@ VALUES = {
     "ocaml_thr_yield_now": V(), "ocaml_alloc": V("r"),
     "ocaml_alloc_st": V("p", "c"), "ocaml_bytes_alloc": V("s"),
     "ocaml_alloc_major": V("r"), "ocaml_bytes_alloc2": V("s"),
-    "ocaml_gc_minor_now": V(),
+    "ocaml_bytes_alloc_checked": V("s"),
+    "ocaml_gc_minor_now": V(), "ocaml_gc_major_now": V(),
+    "ocaml_gc_major_slice_now": V(),
     "ocaml_gc_run_pending": V("clos", "arg", "r"),
     "ocaml_signal_poll": V("clos", "arg"),
     "ocaml_thr_entry": V("thunk", "res"),
