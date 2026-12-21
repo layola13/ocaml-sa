@@ -206,13 +206,12 @@ for name, body in sorted(funcs.items()):
 # arm so the two kinds never share a name.
 #
 # What this cannot see is a bare address stored in off-heap scratch
-# and loaded back fresh-looking. Two such places exist on purpose
-# and belong to the minor collector's section: the Marshal reader's
-# object table and parent stack (a registered root region is the
-# shape that fits half a million addresses), and the collector's
-# own mark stack and registries, which the collector rewrites
-# itself. The reader's input, atoms and error bytes used to be a
-# third; they live only in its frame now.
+# and loaded back fresh-looking. The Marshal reader's object table
+# and parent stack are a registered root region now (the scratch
+# hangs on st+976 and both collectors rewrite the slots), and the
+# collector's own mark stack and registries are rewritten by the
+# collector itself. The reader's input, atoms and error bytes live
+# only in its frame.
 COLLECTS = {"ocaml_alloc_st", "ocaml_gc_collect", "ocaml_thr_release",
             "ocaml_thr_park", "ocaml_thr_tick", "ocaml_thr_yield_now"}
 may = set(COLLECTS) | {n for n, b in funcs.items() if "call_indirect" in b}
@@ -247,6 +246,8 @@ VALUES = {
     "ocaml_thr_release": V(), "ocaml_thr_tick": V(),
     "ocaml_thr_yield_now": V(), "ocaml_alloc": V("r"),
     "ocaml_alloc_st": V("p", "c"), "ocaml_bytes_alloc": V("s"),
+    "ocaml_alloc_major": V("r"), "ocaml_bytes_alloc2": V("s"),
+    "ocaml_gc_minor_now": V(),
     "ocaml_gc_run_pending": V("clos", "arg", "r"),
     "ocaml_signal_poll": V("clos", "arg"),
     "ocaml_thr_entry": V("thunk", "res"),

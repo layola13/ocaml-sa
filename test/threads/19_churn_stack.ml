@@ -39,7 +39,7 @@ let () =
     else let mine = Printf.sprintf "f%d" n in mine :: deep2 (n - 1) in
   let lens = Array.make 4 0 in
   let ts = List.init 4 (fun i -> Thread.create (fun () ->
-    lens.(i) <- List.length (deep2 20000)) ()) in
+    lens.(i) <- List.length (deep2 (depth/5))) ()) in
   List.iter Thread.join ts;
   Printf.printf "deep allocating=%s\n"
     (String.concat "," (List.map string_of_int (Array.to_list lens)))

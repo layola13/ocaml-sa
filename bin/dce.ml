@@ -1210,7 +1210,8 @@ let bounce_receivers =
    unstored slot has to be a legal immediate; make_bounce fills the
    whole buffer with immediate 1s. Neither makes a slot's value
    observable to the program. *)
-let globals_aware = [ "ocaml_gc_mark_bounce"; "ocaml_make_bounce" ]
+let globals_aware =
+  [ "ocaml_gc_mark_bounce"; "ocaml_gc_minor_bounce"; "ocaml_make_bounce" ]
 
 let offset_at s j =
   (* Just past a + or a -, at j - 1. Answers the offset and where it
@@ -1892,6 +1893,86 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
               | _ -> None)
     end
   in
+  (* The write barrier, read as the store it is. ocaml_modify_st(st,
+     slot, val) stores val at slot and may note the slot in the
+     remembered set; the note is invisible to the program, and the
+     store is exactly the bare store the generator used to emit, so
+     the line takes that store's class: a carry field stays a carry
+     store, a fresh block's field stays fresh, anything else stays
+     a root. The slot is a register, usually one line of [add base,
+     off] above; a slot defined twice, or by anything else, is a
+     shape this pass has not audited and the line stays a root.
+     ocaml_gc_remember_block only notes, so on a fresh block it is
+     fresh -- dropping the block drops the note with it, which is
+     safe because the note names slots of a block nobody built. *)
+  let def_line = Hashtbl.create 16 in
+  let add_regs = Hashtbl.create 8 in
+  for k = 0 to nbody - 1 do
+    if def_e.(k) >= 0 then begin
+      if span_starts text rhs_a.(k) tb.(k) "add " then
+        Hashtbl.replace add_regs def_e.(k) ();
+      Hashtbl.replace def_line def_e.(k)
+        (if Hashtbl.mem def_line def_e.(k) then -2 else k)
+    end
+  done;
+  let call_args k =
+    let i = ref ta.(k) in
+    while !i < tb.(k) && text.[!i] <> '(' do incr i done;
+    if !i >= tb.(k) then []
+    else begin
+      let j = ref (tb.(k) - 1) in
+      while !j > !i && text.[!j] <> ')' do decr j done;
+      String.split_on_char ',' (String.sub text (!i + 1) (!j - !i - 1))
+      |> List.map String.trim
+    end
+  in
+  let entry_of_name n =
+    if n = "" then -1 else nt_find names n 0 (String.length n)
+  in
+  let modify_info = Array.make nbody None in
+  let slot_regs = Hashtbl.create 8 in
+  for k = 0 to nbody - 1 do
+    if call_is k "ocaml_modify_st" then begin
+      match call_args k with
+      | [ _st; slot; _val ] -> begin
+          let se = entry_of_name slot in
+          if se >= 0 then
+            match Hashtbl.find_opt def_line se with
+            | Some d when d >= 0 -> begin
+                let rhs = String.sub text rhs_a.(d) (tb.(d) - rhs_a.(d)) in
+                match String.split_on_char ',' rhs with
+                | [ lhs; num ]
+                  when String.length lhs > 4 && String.sub lhs 0 4 = "add " -> begin
+                    let be = entry_of_name (String.trim (String.sub lhs 4 (String.length lhs - 4))) in
+                    match int_of_string_opt (String.trim num) with
+                    | Some off when be >= 0 && off >= 0 ->
+                        modify_info.(k) <- Some (be, off);
+                        Hashtbl.replace slot_regs se ()
+                    | _ -> ()
+                  end
+                | _ -> modify_info.(k) <- Some (se, 0)
+              end
+            | Some _ ->
+                (* A register defined more than once is a value the
+                   reload pass keeps refreshing, never a slot
+                   temporary (those are fresh), so a modify through
+                   it writes offset 0 of the value itself -- unless
+                   some definition of it is an add, which is the
+                   one shape that could make it a derived address. *)
+                if not (Hashtbl.mem add_regs se) then
+                  modify_info.(k) <- Some (se, 0)
+            | None -> modify_info.(k) <- Some (se, 0)
+        end
+      | _ -> ()
+    end
+    else if call_is k "ocaml_gc_remember_block" then begin
+      match call_args k with
+      | [ _st; blk ] ->
+          let be = entry_of_name blk in
+          if be >= 0 then modify_info.(k) <- Some (be, -1)
+      | _ -> ()
+    end
+  done;
   dce_lap __t 6;
   let slot_guard = ref None and carry_guards = ref [] in
   let trip_slot why =
@@ -2023,6 +2104,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        let ok =
          if st_a.(k) >= 0 then st_e.(k) = carry_out_e || st_e.(k) = shadow_e
          else if def_e.(k) = carry_out_e && ld_e.(k) = shadow_e then true
+         else if Hashtbl.mem slot_regs def_e.(k) then true
          else
            span_is_name_between ta.(k) tb.(k) "return " carry_out_e ""
        in
@@ -2063,6 +2145,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         then (cls_carry_store, st_off.(k))
         else if alloc_reg st_e.(k) then (cls_fresh, reg_of st_e.(k))
         else (cls_root, 0)
+      else if modify_info.(k) <> None then begin
+        let be, off = Option.get modify_info.(k) in
+        if carry_out_e >= 0 && be = carry_out_e && off >= 0 then
+          (cls_carry_store, off)
+        else if alloc_reg be then (cls_fresh, reg_of be)
+        else (cls_root, 0)
+      end
       else if def_e.(k) >= 0 then
         if call_a.(k) >= 0 then
           if call_in k pure_calls_set then (cls_pure, reg_of def_e.(k))
@@ -2210,6 +2299,11 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                      &&
                      let r = (entry st_e.(k)).sn_reg in
                      r >= 0 && r < nregs0 && array_regs.(r))))
+            || (match modify_info.(k) with
+                | Some (be, _) ->
+                    let r = (entry be).sn_reg in
+                    r >= 0 && r < nregs0 && array_regs.(r)
+                | None -> false)
             || (def_e.(k) = shadow_e && (call_is k "ocaml_gc_shadow_push" || call_is k "ocaml_gc_shadow_push_st"))
             || (def_e.(k) = argbuf_e
                && span_starts text rhs_a.(k) tb.(k) "stack_alloc ")
@@ -2283,6 +2377,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           (call_is k "ocaml_gc_shadow_push"
           || call_is k "ocaml_gc_shadow_push_st"
           || call_is k "ocaml_modify_st"
+          || call_is k "ocaml_gc_remember_block"
+          || call_is k "ocaml_gc_remember_range"
+          || call_is k "ocaml_ephe_set"
           || span_starts text call_a.(k) call_b.(k) "sa_math_")
       else
         (* Generated code calls through names today, but an indirect

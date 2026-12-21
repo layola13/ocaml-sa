@@ -54,7 +54,7 @@ for src in sorted(os.listdir(os.path.join(HERE, "test", "gc"))):
     if build.returncode != 0:
         fails.append(f"{n} build: {build.stderr.decode()[-400:]}"); continue
     got = run([os.path.join(WORK, n)], ENVS.get(n, SMALL))
-    colls = got.stderr.decode().count("collect ")
+    colls = got.stderr.decode().count("collect ") + got.stderr.decode().count(" gc: minor ")
     if got.stdout == ref.stdout and got.returncode == ref.returncode and colls > 0:
         readings.append(f"{n} {colls} collections")
     else:
@@ -67,7 +67,7 @@ for src in sorted(os.listdir(os.path.join(HERE, "test", "gc"))):
 got = run([os.path.join(WORK, "churn")],
           dict(OCAML_SA_GC_OFF="1", OCAML_SA_GC_HEAP_KB="512", OCAML_SA_GC_VERBOSE="1"))
 ref = run(["ocaml", os.path.join(HERE, "test", "gc", "churn.ml")])
-if got.stdout == ref.stdout and b"collect " not in got.stderr:
+if got.stdout == ref.stdout and b"collect " not in got.stderr and b" gc: minor " not in got.stderr:
     readings.append("gc-off churn identical, no collections")
 else:
     fails.append(f"gc-off churn: exit {got.returncode}, stderr {got.stderr[-200:]!r}")

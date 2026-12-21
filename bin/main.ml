@@ -583,7 +583,11 @@ let call_kinds =
       "ocaml_array_set_word"; "ocaml_bytes_set_ne"; "ocaml_copy_bytes";
       "ocaml_copy_words"; "ocaml_gc_shadow_restore";
       "ocaml_thr_exit_process"; "ocaml_thr_park"; "ocaml_thr_tick";
-      "ocaml_thr_wake"; "ocaml_uncaught" ];
+      "ocaml_thr_wake"; "ocaml_uncaught";
+      "ocaml_modify_st"; "ocaml_gc_remember_block";
+      "ocaml_gc_remember_range"; "ocaml_ephe_set";
+      "ocaml_gc_minor_now"; "ocaml_gc_set_minor";
+      "ocaml_obj_reachable" ];
   t
 
 let starts_at s i p =
@@ -1084,7 +1088,10 @@ let insert_reloads f text =
               (starts_at name 0 "sa_math_"
               || name = "ocaml_gc_shadow_push"
               || name = "ocaml_gc_shadow_push_st"
-              || name = "ocaml_modify_st")
+              || name = "ocaml_modify_st"
+              || name = "ocaml_gc_remember_block"
+              || name = "ocaml_gc_remember_range"
+              || name = "ocaml_ephe_set")
         end
         else if starts_at s call_at "call_indirect " then
           collects.(k) <- true;
@@ -2269,9 +2276,42 @@ let alloc_raw f n tag =
   emit f "%s = call @ocaml_alloc_st(%s, %s, %d, 0)" r st n tag;
   r
 
+(* The write barrier, one call. [ocaml_modify_st] stores first and
+   then remembers an old slot that learned a young value (and, once
+   the major marks incrementally, greys a white one); it never
+   collects, so the reload pass and DCE both treat it as no
+   collection point at all, and a half-built block stays legal
+   across it. Generated code pays a plain call today; bear's backend
+   inlines exactly this three-argument, no-result shape, which is
+   why the slot travels as an address rather than a base and an
+   offset the runtime would have to add. Leaves never come here --
+   bytes, float bits and tagged integers keep their bare store,
+   because the minor must never take a bit pattern for a slot. *)
+let modify_slot f slot v =
+  let st = gc_state_reg f in
+  emit f "call @ocaml_modify_st(%s, %s, %s)" st slot v
+
+let modify f base off v =
+  if off = 0 then modify_slot f base v
+  else begin
+    let slot = fresh f in
+    emit f "%s = add %s, %d" slot base off;
+    modify_slot f slot v
+  end
+
 let alloc_block f tag fields =
   let r = alloc_raw f (string_of_int (List.length fields)) tag in
   List.iteri (fun i v -> emit f "store %s+%d, %s as i64" r (8 * i) v) fields;
+  (* A block of at most 256 fields was born in the nursery and
+     nothing collected between its allocation and these stores, so
+     its fields need no barrier at all -- the minor scans the block
+     itself if it lives. Past the threshold the block is major from
+     birth and its young fields are old-to-young writes, remembered
+     as one span by the header's own rules, which also keeps a wide
+     float record's bits out of the remembered set. Ephemerons never
+     come through here. *)
+  if List.length fields > 256 then
+    emit f "call @ocaml_gc_remember_block(%s, %s)" (gc_state_reg f) r;
   (* Allocation is the signal safe point, the way it is in stock:
      ocaml_alloc polls the backend's pending mask and runs handlers
      before it allocates, so a compute-bound loop that allocates
@@ -4954,7 +4994,9 @@ and gen_here f (env : env) e : string =
         else v
       in
       let p = gen f env r in
-      emit f "store %s+%d, %s as i64" p (8 * lbl.Types.lbl_pos) v;
+      if lbl.Types.lbl_repres = Types.Record_float then
+        emit f "store %s+%d, %s as i64" p (8 * lbl.Types.lbl_pos) v
+      else modify f p (8 * lbl.Types.lbl_pos) v;
       unit_reg f
   | Texp_try (body, cases) ->
       let r = fresh f in
@@ -5610,7 +5652,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           Option.iter
             (fun (vb, inner) ->
               let clos = build_closure vb.vb_loc (prepare_lazy_thunk inner) in
-              emit f "store %s+0, %s as i64" blk clos)
+              modify f blk 0 clos)
             thunk)
         lazy_values;
       let group =
@@ -5626,7 +5668,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
             (fun i cap ->
               match List.find_opt (fun (id, _) -> Ident.same id cap) group with
               | Some (_, target) ->
-                  emit f "store %s+%d, %s as i64" clos (8 * (3 + i)) target
+                  modify f clos (8 * (3 + i)) target
               | None -> ())
             cd.cd_captures)
         !pending_closures;
@@ -5684,7 +5726,14 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
             done;
           let clean = fresh f in
           emit f "%s = and %s, -257" clean hdr;
-          emit f "store %s-8, %s as i64" blk clean)
+          emit f "store %s-8, %s as i64" blk clean;
+          (* The placeholder may be old by now and the copied fields
+             young. Remembering by the new header, rather than a
+             barrier per raw word, keeps a float record's bits out
+             of the set. The header keeps no colour bit to preserve
+             while the major is stop-the-world; the incremental
+             section revisits this mask. *)
+          emit f "call @ocaml_gc_remember_block(%s, %s)" (gc_state_reg f) blk)
         placeholders;
       List.iter (fun vb -> ignore (gen f full_env vb.vb_expr)) discarded;
       let group =
@@ -5904,7 +5953,10 @@ and gen_array_fill f env a items =
     List.iter
       (fun (i, e) ->
         let r = gen f env e in
-        emit f "store %s+%d, %s as i64" a (8 * i) r)
+        (* The block may have been promoted while this element was
+           being built, which is exactly the case initialization
+           cannot wave away. *)
+        modify f a (8 * i) r)
       (List.rev items);
     a
   in
@@ -6850,7 +6902,7 @@ and external_prims : (string * prim_entry) list =
     emit f "store %s+0, %s as i64" pp u;
     emit f "jmp %s" lstore;
     label f lgo;
-    emit f "store %s+0, %s as i64" pp v;
+    modify_slot f pp v;
     emit f "jmp %s" lstore;
     label f lstore;
     unit_reg f
@@ -7230,7 +7282,7 @@ and external_prims : (string * prim_entry) list =
              emit f "%s = mul %s, 8" off (untag f i);
              let p = fresh f in
              emit f "%s = add %s, %s" p x off;
-             emit f "store %s+0, %s as i64" p v;
+             modify_slot f p v;
              unit_reg f
          | _ -> assert false));
     ("ocaml_sa_val_raw_word", two (fun f _ _ x i ->
@@ -7247,7 +7299,7 @@ and external_prims : (string * prim_entry) list =
              emit f "%s = mul %s, 8" off (untag f i);
              let p = fresh f in
              emit f "%s = add %s, %s" p x off;
-             emit f "store %s+0, %s as i64" p (unbox_sized f v);
+             modify_slot f p (unbox_sized f v);
              unit_reg f
          | _ -> assert false));
     ("ocaml_sa_val_new_block", two (fun f _ _ tag n ->
@@ -7334,7 +7386,7 @@ and external_prims : (string * prim_entry) list =
              emit f "%s = mul %s, 8" off (untag f i);
              let p = fresh f in
              emit f "%s = add %s, %s" p x off;
-             emit f "store %s+0, %s as i64" p v;
+             modify_slot f p v;
              unit_reg f
          | _ -> assert false));
     ("caml_obj_set_tag", two (fun f _ _ x tag ->
@@ -7362,7 +7414,7 @@ and external_prims : (string * prim_entry) list =
              emit f "%s = mul %s, 8" off (untag f i);
              let p = fresh f in
              emit f "%s = add %s, %s" p x off;
-             emit f "store %s+0, %s as i64" p (unbox_sized f v);
+             modify_slot f p (unbox_sized f v);
              unit_reg f
          | _ -> assert false));
     ("caml_obj_add_offset", two (fun f _ _ x n ->
@@ -7382,8 +7434,10 @@ and external_prims : (string * prim_entry) list =
        prim_gen = (fun f _ loc rs ->
          apply_runtime f loc "obj_with_tag_rt" rs) });
     ("caml_obj_reachable_words", { prim_arity = 1;
-       prim_gen = (fun f _ loc rs ->
-         apply_runtime f loc "obj_reachable_rt" rs) });
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ x ] -> tag_int f (call f "ocaml_obj_reachable" [ x ])
+         | _ -> assert false) });
     (* The ephemeron block operations. Keys start at field 2 and the
        data is field 1, as in weak.h, so Weak and Obj.Ephemeron are
        the same rows with different offsets. Bounds and messages
@@ -7396,11 +7450,7 @@ and external_prims : (string * prim_entry) list =
          | [ e; i; v ] ->
              let k = fresh f in
              emit f "%s = add %s, 2" k (untag f i);
-             let off = fresh f in
-             emit f "%s = mul %s, 8" off k;
-             let p = fresh f in
-             emit f "%s = add %s, %s" p e off;
-             emit f "store %s+0, %s as i64" p v;
+             emit f "call @ocaml_ephe_set(%s, %s, %s, %s)" (gc_state_reg f) e k v;
              unit_reg f
          | _ -> assert false));
     ("caml_ephe_unset_key", two (fun f _ _ e i ->
@@ -7475,7 +7525,7 @@ and external_prims : (string * prim_entry) list =
     ("caml_ephe_get_data_copy", one (fun f _ _ e ->
          call f "ocaml_ephe_get" [ e; "1"; "1" ]));
     ("caml_ephe_set_data", two (fun f _ _ e v ->
-         emit f "store %s+8, %s as i64" e v;
+         emit f "call @ocaml_ephe_set(%s, %s, 1, %s)" (gc_state_reg f) e v;
          unit_reg f));
     ("caml_ephe_unset_data", one (fun f _ _ e ->
          emit f "store %s+8, 0 as i64" e;
@@ -7489,7 +7539,7 @@ and external_prims : (string * prim_entry) list =
     ("caml_ephe_blit_data", two (fun f _ _ e1 e2 ->
          let v = fresh f in
          emit_value f "%s = load %s+8 as i64" v e1;
-         emit f "store %s+8, %s as i64" e2 v;
+         emit f "call @ocaml_ephe_set(%s, %s, 1, %s)" (gc_state_reg f) e2 v;
          unit_reg f));
     (* Unix's raw layer, same conventions as the channel rows above:
        ints cross untagged, and records come back as real OCaml blocks
@@ -8615,7 +8665,7 @@ and gen_stdlib f env loc name args =
       | [ a; b ] ->
           let v = gen f env b in
           let p = gen f env a in
-          emit f "store %s+0, %s as i64" p v;
+          modify f p 0 v;
           unit_reg f
       | _ -> unsupported loc ":=")
   | "incr" | "decr" ->
@@ -9336,19 +9386,18 @@ and gen_stdlib_module f env loc m name args =
       arity 1;
       box_sized f 64
         (untag f (apply_runtime f loc name (regs ())))
-  (* The Gc module over the real collector. There is one heap here,
-     not a minor and a major, so the record says exactly that:
-     minor and promoted words are zero because no such heap exists,
-     major words are every word ever allocated including headers,
-     and live, free and largest-free come from the last sweep.
-     Gc.stat collects first, as stock does, so its readings are
-     current; quick_stat reports the last sweep without paying for
-     a new one. compact collects and cannot do more, because a
-     non-moving collector has nothing to slide together, and
-     compactions stays zero rather than pretending. Finalisers and
-     alarms are real now, over the collector's registry; the control
-     record still refuses by name, because a Gc.set that silently
-     changes nothing would be worse than the refusal. *)
+  (* The Gc module over the real collector. The nursery is real now,
+     so minor, promoted and major words are measured and satisfy
+     stock's identity (minor + major - promoted is everything ever
+     allocated, headers included); live, free and largest-free still
+     come from the last major sweep. Gc.stat collects first, as the
+     old spelling did -- stock only walks the heap, and giving stat
+     its own walk belongs to the incremental section, with the rest
+     of the numeric contract. compact and major_slice still run a
+     full collection for the same reason, and compactions stays zero
+     rather than pretending. minor_heap_size is executed, because
+     the nursery it sizes exists; the other control fields are
+     stored faithfully until the cycle they pace does. *)
   | ("Gc", ("stat" | "quick_stat")) ->
       arity 1;
       let _ = regs () in
@@ -9360,22 +9409,27 @@ and gen_stdlib_module f env loc m name args =
         emit f "%s = sitofp %s" x n;
         box_float f x
       in
-      let zero_f () = box_float f (float_bits_reg f 0.) in
       alloc_block f 0
-        [ zero_f (); zero_f (); fw 1; imm_reg f 0L; w 0; w 2;
+        [ fw 14; fw 15; fw 16; w 13; w 0; w 2;
           imm_reg f 1L; w 3; w 4; w 5; w 6; w 7; w 6; imm_reg f 0L;
-          w 2 ]
+          w 18 ]
   | ("Gc", "counters") ->
       arity 1;
       let _ = regs () in
-      let n = call "ocaml_gc_stat_word" [ "1" ] in
+      let fw i =
+        let n = call "ocaml_gc_stat_word" [ string_of_int i ] in
+        let x = fresh f in
+        emit f "%s = sitofp %s" x n;
+        box_float f x
+      in
+      alloc_block f 0 [ fw 14; fw 15; fw 16 ]
+  | ("Gc", "minor_words") ->
+      arity 1;
+      let _ = regs () in
+      let n = call "ocaml_gc_stat_word" [ "14" ] in
       let x = fresh f in
       emit f "%s = sitofp %s" x n;
-      alloc_block f 0
-        [ box_float f (float_bits_reg f 0.);
-          box_float f (float_bits_reg f 0.); box_float f x ]
-  | ("Gc", "minor_words") ->
-      arity 1; let _ = regs () in box_float f (float_bits_reg f 0.)
+      box_float f x
   | ("Gc", "allocated_bytes") ->
       arity 1;
       let _ = regs () in
@@ -9386,22 +9440,16 @@ and gen_stdlib_module f env loc m name args =
       emit f "%s = sitofp %s" x b;
       box_float f x
   | ("Gc", "minor") ->
-      (* There is no minor heap, so a minor collection has nothing
-         to collect, and spelling it as a full mark-sweep was not
-         a harmless approximation: ococ calls Gc.minor after each
-         large provider in its catalog because stock makes that
-         call nearly free, and here every one bought a full pause
-         over the whole heap, up to half a second of it. What
-         stock's minor does not promise is exactly what this
-         leaves undone -- weak arrays keep their dead keys until
-         a major, finalisers wait, alarms wait -- so the one
-         thing left is running calls an earlier collection already
-         queued, which any explicit Gc call does. Reclamation
-         stays exhaustion-driven, where the collector knows the
-         live set and the request together. *)
+      (* A real minor collection, cheap in the way ococ's call sites
+         assume: the cost follows the young live set and the roots,
+         not the major heap, so the Json tree a large provider left
+         behind dies in the nursery instead of buying a full pause.
+         Finalisers and alarms still wait for a major, as stock has
+         it; calls an earlier collection queued run before this
+         returns, as any explicit Gc call does. *)
       arity 1;
       let _ = regs () in
-      let _ = call "ocaml_gc_run_pending" [] in
+      let _ = call "ocaml_gc_minor_now" [] in
       check_exn f;
       unit_reg f
   | ("Gc", ("major" | "full_major" | "compact")) ->
@@ -9454,17 +9502,25 @@ and gen_stdlib_module f env loc m name args =
   | ("Gc", "get") ->
       arity 1;
       let _ = regs () in
-      let defaults = [ 0; 15; 120; 0; 500; 1048576; 0; 1; 44; 100; 8192 ] in
+      let defaults = [ 262144; 15; 120; 0; 500; 1048576; 0; 1; 44; 100; 8192 ] in
       alloc_block f 0
         (List.mapi
            (fun i d ->
-             let v = call "ocaml_gc_control_word" [ string_of_int i; "0"; "0" ] in
+             (* The nursery size is read from the nursery itself, not
+                the stored record: a resize rounds to pages and the
+                pressure knob caps it, and get has to report the
+                size in force or a burst that restores what it read
+                would drift a little every refresh. *)
+             let v =
+               if i = 0 then call "ocaml_gc_stat_word" [ "17" ]
+               else call "ocaml_gc_control_word" [ string_of_int i; "0"; "0" ]
+             in
              let seen = call "ocaml_gc_control_word" [ "11"; "0"; "0" ] in
              (* Before any set the words are zero, so the default
                 rides in arithmetically on the seen flag. *)
              let a = fresh f and b = fresh f and out = fresh f in
              emit f "%s = sub 1, %s" a seen;
-             emit f "%s = mul %s, %d" b a d;
+             emit f "%s = mul %s, %d" b a (if i = 0 then 0 else d);
              emit f "%s = add %s, %s" out v b;
              tag_int f out)
            defaults)
@@ -9472,6 +9528,9 @@ and gen_stdlib_module f env loc m name args =
       arity 1;
       (match regs () with
        | [ c ] ->
+           let m = fresh f in
+           emit_value f "%s = load %s+0 as i64" m c;
+           ignore (call "ocaml_gc_set_minor" [ untag f m ]);
            for i = 0 to 10 do
              let v = fresh f in
              emit_value f "%s = load %s+%d as i64" v c (8 * i);
@@ -10033,7 +10092,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
                   materialize f env loc (List.assoc name src.mr_modules)
                     sub_lay
             in
-            emit f "store %s+%d, %s as i64" blk (8 * i) reg)
+            modify f blk (8 * i) reg)
           items;
         env)
       env (order [] entries)
@@ -10578,6 +10637,11 @@ let runtime = {|
 @const OCAML_GC_RETKB = utf8:"OCAML_SA_GC_RETURN_KB"
 @const OCAML_GC_MINEVERY = utf8:"OCAML_SA_GC_MINOR_EVERY"
 @const OCAML_GC_NURKB = utf8:"OCAML_SA_GC_NURSERY_KB"
+@const OCAML_GC_REMM = utf8:"OCAML_SA_GC_REMEMBERED_MAX"
+@const OCAML_GC_M1 = utf8:"minor "
+@const OCAML_GC_M2 = utf8:": promoted words "
+@const OCAML_GC_M3 = utf8:", nursery words "
+@const OCAML_GC_M4 = utf8:", cpu ns "
 @const OCAML_GC_RETMAP = utf8:"mmap failed while returning free heap pages, errno "
 @const OCAML_GC_BADENV = utf8:"bad GC environment value (want a plain non-negative decimal): "
 @const OCAML_GC_MMAP = utf8:"mmap failed during GC setup, errno "
@@ -10606,12 +10670,14 @@ let runtime = {|
 
 // ---------- the garbage collector ----------
 //
-// A non-moving mark-sweep collector over one reserved address range.
-// Non-moving is the load-bearing choice: physical equality, the
-// addresses sa_std keeps, and code pointers in closures all stay
-// true without a write barrier or a forwarding story, and the price
-// (fragmentation) is paid openly with coalescing free lists and a
-// heap that grows when the live set says it should.
+// Two generations. Small blocks are born in a bump-allocated nursery
+// and copied out by a minor collection (the nursery section below,
+// barrier and all); the major heap described here is still a
+// non-moving mark-sweep over one reserved address range, because the
+// incremental cycle and the compactor are the next section and this
+// one does not pretend otherwise. Fragmentation in the major is
+// paid openly with coalescing free lists and a heap that grows when
+// the live set says it should.
 //
 // The heap is one PROT_NONE|MAP_NORESERVE reservation (2 GiB by
 // default) committed from the bottom with mprotect, so membership
@@ -10641,9 +10707,8 @@ let runtime = {|
 // backend gives no stack bounds, and the poison debug mode catches
 // missed roots more honestly than a guessed range would.
 //
-// The runtime's own register discipline is already the moving
-// one, while the heap still does not move, so it can be judged as
-// the semantic no-op it is today. A value that lives past a
+// The runtime's own register discipline is the moving one, landed
+// and judged as a semantic no-op before anything moved. A value that lives past a
 // collection point -- an allocation, user code, a dropped runtime
 // lock, a tick -- sits in the function's own shadow frame, and
 // after the point the function reads it back out of the frame
@@ -10655,12 +10720,11 @@ let runtime = {|
 // because a precise root scan would take it for a value.
 // test/gc_gate.py replays may-stale over every runtime function
 // that can collect and refuses a value register used stale, so
-// this paragraph is a check, not a hope. Two places are honestly
-// not covered yet and belong to the minor collector's own section:
-// the Marshal reader's object table and parent stack hold bare
-// addresses in scratch (they become a registered root region), and
-// obj_reachable in the runtime unit keys a table by address while
-// it allocates.
+// this paragraph is a check, not a hope. The two places that were
+// honestly not covered before the nursery landed are covered now:
+// the Marshal reader registers its scratch, object table and parent
+// stack and all, and obj_reachable walks in the runtime without
+// allocating.
 //
 // Collection runs only inside ocaml_alloc (or an explicit Gc call),
 // single-threaded, stop-the-world. Exhaustion collects first, grows
@@ -10810,20 +10874,18 @@ L_OLDG:
     flags = or flags, 32
 L_7d:
     // The pressure knobs test/gc_pressure.py drives, parsed here so
-    // the names and meanings are fixed before the generational
-    // collector exists. OCAML_SA_GC_MINOR_EVERY=n collects before
-    // every n-th allocation; OCAML_SA_GC_NURSERY_KB=n collects
-    // whenever n KiB have been allocated since the last collection,
-    // which is the trigger a nursery that size would produce. Today
-    // "collects" means the one full collection this heap has, and
-    // the harness says so in its readings; the minor collector keeps
-    // the same variables and makes the first fire a minor and the
-    // second size (and cap) the real nursery, so the harness does
-    // not change when the collector does. State: +1232 the every
-    // count, +1240 its countdown, +1248 the nursery words, flag 64
-    // saying either is on, because the allocation fast path already
-    // loads the flags and should not load anything else for a test
-    // knob. +1224 stays free for forced_major_collections.
+    // the names and meanings were fixed before the generational
+    // collector existed, and the collector kept them:
+    // OCAML_SA_GC_MINOR_EVERY=n runs a minor before every n-th
+    // allocation, OCAML_SA_GC_NURSERY_KB=n sizes (and caps) the real
+    // nursery, and OCAML_SA_GC_REMEMBERED_MAX=n caps the remembered
+    // set in entries so its overflow walk can be forced with a tiny
+    // number instead of trusted. State: +1232 the every count, +1240
+    // its countdown, +1248 the nursery words the knob asked for,
+    // flag 64 saying a per-allocation trigger is on, because the
+    // allocation fast path already loads the flags and should not
+    // load anything else for a test knob. The nursery size itself
+    // needs no flag: bump allocation meets its end on its own.
     mev = call @ocaml_gc_env(&OCAML_GC_MINEVERY, 23)
     o7 = sgt mev, 0
     br o7 -> L_MEV, L_7e
@@ -10838,8 +10900,13 @@ L_7e:
 L_NUR:
     nw = mul nkb, 128
     store st+1248, nw as i64
-    flags = or flags, 64
 L_7f:
+    remm = call @ocaml_gc_env(&OCAML_GC_REMM, 26)
+    o9 = sgt remm, 0
+    br o9 -> L_REMM, L_7g
+L_REMM:
+    store st+1296, remm as i64
+L_7g:
     store st+128, flags as i64
     // The smallest whole-page span the sweep hands back, in KiB,
     // at state+832. 64 KiB keeps the mmap calls to a few hundred
@@ -10899,6 +10966,66 @@ L_9:
     store st+240, alarms as i64
     sigh = call @ocaml_gc_mmap(4096, 3)
     store st+1112, sigh as i64
+    // The nursery: its own 512 MiB reservation, committed from the
+    // bottom to the size in force, so minor_heap_size can grow and
+    // shrink it with mprotect and the bump pointer never has to move
+    // house. The default is stock's 262144 words exactly, because
+    // gc_policy writes the value Gc.get reports straight back. The
+    // bitmap covers the whole reservation (a bit per word, lazy
+    // pages), and the remembered set and dirty table are the same
+    // kind of reservation: address space now, pages when touched.
+    free0 = lshr committed, 3
+    store st+1264, free0 as i64
+    store st+1016, free0 as i64
+    nur = call @ocaml_gc_mmap(536870912, 0)
+    store st+840, nur as i64
+    store st+856, nur as i64
+    nw2 = load st+1248 as i64
+    znw = eq nw2, 0
+    br znw -> L_ND, L_NK
+L_ND:
+    nurbytes = 2097152
+    jmp L_NC
+L_NK:
+    nurbytes = mul nw2, 8
+    smalln = slt nurbytes, 16384
+    br smalln -> L_NS, L_NK2
+L_NS:
+    nurbytes = 16384
+L_NK2:
+    nurbytes = add nurbytes, 4095
+    nurbytes = and nurbytes, -4096
+    store st+1288, nurbytes as i64
+L_NC:
+    r2 = call @mprotect(nur, nurbytes, 3)
+    bad2 = slt r2, 0
+    br bad2 -> L_NBAD, L_NOK
+L_NBAD:
+    e2 = sub 0, r2
+    q2 = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e2)
+L_NOK:
+    nend = add nur, nurbytes
+    store st+848, nend as i64
+    nbm = call @ocaml_gc_mmap(8388608, 3)
+    store st+864, nbm as i64
+    rem = call @ocaml_gc_mmap(268435456, 3)
+    store st+880, rem as i64
+    store st+888, rem as i64
+    remcap = 268435456
+    remm2 = load st+1296 as i64
+    br remm2 -> L_RCAP, L_RDONE
+L_RCAP:
+    remcap = mul remm2, 16
+    bigcap = sgt remcap, 268435456
+    br bigcap -> L_RBIG, L_RDONE
+L_RBIG:
+    remcap = 268435456
+L_RDONE:
+    rend = add rem, remcap
+    store st+896, rend as i64
+    dirty = call @ocaml_gc_mmap(67108864, 3)
+    store st+960, dirty as i64
+    store st+968, dirty as i64
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -11803,7 +11930,7 @@ L_OUT:
 @ocaml_gc_finalise_register(kind: i64, clos: i64, v: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    ok = call @ocaml_gc_is_obj(st, v)
+    ok = call @ocaml_gc_is_obj_any(st, v)
     br ok -> L_1, L_NO
 L_1:
     hdr = load v-8 as i64
@@ -11960,6 +12087,7 @@ L_GO:
     b = call @ocaml_alloc(words, tag)
     v = load fr+0 as i64
     call @ocaml_copy_words(b, v, words)
+    call @ocaml_gc_remember_block0(b)
     call @ocaml_gc_shadow_restore(fr)
     return b
 L_SAME:
@@ -11997,6 +12125,8 @@ L_ENTRY:
     dst = add e2, b
     nb = mul n, 8
     r = call @memmove(&dst, &src, nb)
+    st = call @ocaml_gc_state()
+    call @ocaml_gc_ephe_dirty(st, e2)
     return 1
 
 // Shrink a block in place. The sweep walks by header, so the
@@ -13197,7 +13327,1332 @@ L_OK:
 L_OUT:
     return len
 
+
+// ---------- the nursery, the barrier and the minor collector ----------
+//
+// Small blocks are born in a nursery: its own reservation, bump
+// allocated, copied out whole by a minor collection. The major heap
+// above does not move yet -- a full stop-the-world mark-sweep still
+// owns it, and the incremental cycle is the next section -- so this
+// section's whole job is to make the young generation true without
+// lying about the old one. A minor promotes what the roots, the
+// remembered set and the ephemeron dirty table say is alive, poisons
+// from-space when asked, and resets the bump pointer; its cost
+// follows the young live set, not the size of the major heap, which
+// is the shape the baseline readings asked for.
+//
+// State, at the offsets the design pinned before any line wrote
+// against them, because bear's backend inlines the barrier's fast
+// path against this same table: +840/+848/+856 nursery
+// base/end/pointer, +864 its object-start bitmap, +872
+// marking_active (zero while the major is stop-the-world; the
+// barrier reads it anyway, so the incremental section changes a
+// word, not a contract), +880/+888/+896/+904 remembered set
+// base/pointer/end/overflow, +912 major phase, +944 major words
+// allocated since the last sweep, +960/+968 ephemeron dirty table
+// base/pointer, +976 the head of the registered Marshal reader
+// scratches, +992 promoted words, +1000 minor collections, +1016
+// top heap words. Past the bounce word count at +1256: +1264 major
+// free words (free runs plus virgin, maintained by allocation,
+// growth and the sweep), +1272 minor words allocated, +1288 the
+// nursery cap the pressure knob set, +1320 suppress the pacing
+// major after a minor, +1344 ephemeron dirty overflow, +1352 the
+// conservative-nursery flag for a major that runs before a minor.
+//
+// The barrier contract, which three lines depend on:
+// ocaml_modify_st stores first, never collects, never runs OCaml
+// code and never switches threads. The fast path is range checks
+// only; a fake pointer that lands in the nursery costs one
+// remembered slot, and the minor's bitmap check is what refuses it.
+// Young into young needs nothing, because the young block itself
+// will be scanned if it lives; young into old remembers the slot;
+// anything else only matters while an incremental mark is running,
+// when the slow path greys a white major value.
+
+@ocaml_gc_is_nursery_obj(st: i64, v: i64) -> i64:
+L_ENTRY:
+    odd = and v, 1
+    br odd -> L_NO, L_1
+L_1:
+    z = eq v, 0
+    br z -> L_NO, L_2
+L_2:
+    base = load st+840 as i64
+    off = sub v, base
+    lo = slt off, 8
+    br lo -> L_NO, L_3
+L_3:
+    end = load st+848 as i64
+    span = sub end, base
+    hi = sge off, span
+    br hi -> L_NO, L_4
+L_4:
+    a = and off, 15
+    al = eq a, 8
+    br al -> L_5, L_NO
+L_5:
+    hoff = sub off, 8
+    word = lshr hoff, 3
+    byte = lshr word, 3
+    bm = load st+864 as i64
+    q = add bm, byte
+    bv = load q+0 as u8
+    sh = and word, 7
+    t = lshr bv, sh
+    r = and t, 1
+    return r
+L_NO:
+    return 0
+
+// A real object in either generation. Finaliser registration and
+// the reachable-words walk ask this; the marker keeps asking the
+// major-only question, because a major collection either runs with
+// the nursery empty or treats the whole nursery as roots first.
+@ocaml_gc_is_obj_any(st: i64, v: i64) -> i64:
+L_ENTRY:
+    r = call @ocaml_gc_is_obj(st, v)
+    br r -> L_YES, L_Y
+L_Y:
+    r2 = call @ocaml_gc_is_nursery_obj(st, v)
+    return r2
+L_YES:
+    return 1
+
+@ocaml_modify_slow(st: i64, slot: i64, val: i64) -> void:
+L_ENTRY:
+    base = load st+840 as i64
+    end = load st+848 as i64
+    lo = sge val, base
+    br lo -> L_1, L_MARK
+L_1:
+    hi = slt val, end
+    br hi -> L_REM, L_MARK
+L_REM:
+    ptr = load st+888 as i64
+    rend = load st+896 as i64
+    full = sge ptr, rend
+    br full -> L_OVER, L_PUT
+L_OVER:
+    store st+904, 1 as i64
+    return
+L_PUT:
+    store ptr+0, slot as i64
+    store ptr+8, 1 as i64
+    ptr = add ptr, 16
+    store st+888, ptr as i64
+    return
+L_MARK:
+    // Only an incremental mark reaches here, and it does not exist
+    // yet; the shape is pinned anyway. Validate before greying, so
+    // a fake pointer cannot light somebody else's mark bit.
+    act = load st+872 as i64
+    br act -> L_M1, L_E
+L_M1:
+    ok = call @ocaml_gc_is_obj(st, val)
+    br ok -> L_M2, L_E
+L_M2:
+    call @ocaml_gc_mark_value(st, val)
+L_E:
+    return
+
+@ocaml_modify_st(st: i64, slot: i64, val: i64) -> void:
+L_ENTRY:
+    store slot+0, val as i64
+    odd = and val, 1
+    br odd -> L_E, L_1
+L_1:
+    z = eq val, 0
+    br z -> L_E, L_2
+L_2:
+    base = load st+840 as i64
+    end = load st+848 as i64
+    lo = sge val, base
+    br lo -> L_3, L_OLD
+L_3:
+    hi = slt val, end
+    br hi -> L_YOUNG, L_OLD
+L_YOUNG:
+    slo = sge slot, base
+    br slo -> L_4, L_SLOW
+L_4:
+    shi = slt slot, end
+    br shi -> L_E, L_SLOW
+L_OLD:
+    act = load st+872 as i64
+    br act -> L_SLOW, L_E
+L_SLOW:
+    call @ocaml_modify_slow(st, slot, val)
+L_E:
+    return
+
+// The runtime's spelling, for helpers that do not already hold the
+// state pointer. Generated code names ocaml_modify_st directly,
+// which is the call bear's backend inlines.
+@ocaml_modify(slot: i64, val: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_modify_st(st, slot, val)
+    return
+
+@ocaml_gc_remember_block0(v: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_gc_remember_block(st, v)
+    return
+
+// A whole span of pointer slots, remembered as one entry. The
+// caller knows the span holds pointers -- a leaf block's words must
+// never come here, because the minor would take a float's bits that
+// happen to land on a nursery object for a slot to rewrite.
+// ocaml_gc_remember_block below is the spelling for a copied block,
+// where the header says which fields those are.
+@ocaml_gc_remember_range(st: i64, addr: i64, count: i64) -> void:
+L_ENTRY:
+    none = sle count, 0
+    br none -> L_E, L_1
+L_1:
+    base = load st+840 as i64
+    end = load st+848 as i64
+    lo = sge addr, base
+    br lo -> L_2, L_GO
+L_2:
+    hi = slt addr, end
+    br hi -> L_E, L_GO
+L_GO:
+    ptr = load st+888 as i64
+    rend = load st+896 as i64
+    full = sge ptr, rend
+    br full -> L_OVER, L_PUT
+L_OVER:
+    store st+904, 1 as i64
+    jmp L_MARK
+L_PUT:
+    store ptr+0, addr as i64
+    store ptr+8, count as i64
+    ptr = add ptr, 16
+    store st+888, ptr as i64
+L_MARK:
+    act = load st+872 as i64
+    br act -> L_M, L_E
+L_M:
+    call @ocaml_gc_mark_range(st, addr, count)
+L_E:
+    return
+
+@ocaml_gc_ephe_dirty(st: i64, e: i64) -> void:
+L_ENTRY:
+    base = load st+960 as i64
+    ptr = load st+968 as i64
+    cap = add base, 67108864
+    full = sge ptr, cap
+    br full -> L_OVER, L_PUT
+L_OVER:
+    store st+1344, 1 as i64
+    return
+L_PUT:
+    store ptr+0, e as i64
+    ptr = add ptr, 8
+    store st+968, ptr as i64
+    return
+
+// Remember a block that was just copied or filled whole, by its
+// header: leaves need nothing, an ephemeron joins the dirty table,
+// a closure skips its code word, and the one-field shapes remember
+// their one field.
+@ocaml_gc_remember_block(st: i64, v: i64) -> void:
+L_ENTRY:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    leaf = sge tag, 252
+    br leaf -> L_E, L_1
+L_1:
+    a = eq tag, 251
+    br a -> L_EPHE, L_2
+L_EPHE:
+    call @ocaml_gc_ephe_dirty(st, v)
+    return
+L_2:
+    c = eq tag, 247
+    br c -> L_CLOS, L_3
+L_CLOS:
+    p = add v, 16
+    n = sub words, 2
+    call @ocaml_gc_remember_range(st, p, n)
+    return
+L_3:
+    d = eq tag, 246
+    br d -> L_ONE, L_4
+L_4:
+    e = eq tag, 250
+    br e -> L_ONE, L_5
+L_5:
+    g = eq tag, 248
+    br g -> L_ONE, L_ALL
+L_ONE:
+    z = eq words, 0
+    br z -> L_E, L_ONER
+L_ONER:
+    call @ocaml_gc_remember_range(st, v, 1)
+    return
+L_ALL:
+    call @ocaml_gc_remember_range(st, v, words)
+L_E:
+    return
+
+// The ephemeron write. Ephemeron blocks live in the major heap from
+// birth, so there is no young ephemeron to promote and no chain to
+// update; what the minor needs is which blocks gained a young key
+// or datum since it last ran, and that is this dirty entry. The
+// store lands first, as the barrier's does.
+@ocaml_ephe_set(st: i64, block: i64, idx: i64, val: i64) -> void:
+L_ENTRY:
+    off = mul idx, 8
+    p = add block, off
+    store p+0, val as i64
+    call @ocaml_gc_ephe_dirty(st, block)
+    return
+
+// Copy the young object a slot names into the major heap, or follow
+// its forwarding pointer, and write the slot back. This is the one
+// place objects move, and every root and field scan funnels through
+// it, so the validation lives here: immediates, the null sentinel,
+// major addresses and fake pointers that miss the bitmap all answer
+// by leaving the slot exactly as it was. Forwarding is tag 249 with
+// the size kept in the header and the new address in word one; a
+// zero-field block has its slack word for the same job, so the
+// shape is uniform. The copied block joins the scan stack unless it
+// is a leaf, and the stack is the marker's own, because the two
+// collectors never run at once.
+@ocaml_gc_copy_slot(st: i64, slot: i64) -> void:
+L_ENTRY:
+    v = load slot+0 as i64
+    ok = call @ocaml_gc_is_nursery_obj(st, v)
+    br ok -> L_GO, L_E
+L_GO:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    fwd = eq tag, 249
+    br fwd -> L_FWD, L_COPY
+L_FWD:
+    new = load v+0 as i64
+    store slot+0, new as i64
+    return
+L_COPY:
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    p = call @ocaml_gc_try(st, total)
+    z = eq p, 0
+    br z -> L_GROW, L_HAVE
+L_GROW:
+    g = call @ocaml_gc_grow(st, total)
+    p = call @ocaml_gc_try(st, total)
+    z2 = eq p, 0
+    br z2 -> L_OOM, L_HAVE
+L_OOM:
+    r = call @ocaml_gc_oom(st, total)
+    return
+L_HAVE:
+    nb = mul total, 8
+    src = sub v, 8
+    m = call @memmove(&p, &src, nb)
+    clean = and hdr, -769
+    store p+0, clean as i64
+    call @ocaml_gc_bit_set(st, p, 1)
+    new = add p, 8
+    store slot+0, new as i64
+    fh = shl words, 10
+    fh = or fh, 249
+    store v-8, fh as i64
+    store v+0, new as i64
+    pw = load st+992 as i64
+    pw = add pw, total
+    store st+992, pw as i64
+    since = load st+944 as i64
+    since = add since, total
+    store st+944, since as i64
+    free = load st+1264 as i64
+    free = sub free, total
+    store st+1264, free as i64
+    leaf = sge tag, 252
+    br leaf -> L_E, L_PUSH
+L_PUSH:
+    top = load st+72 as i64
+    ms = load st+64 as i64
+    off = mul top, 8
+    q = add ms, off
+    store q+0, new as i64
+    top = add top, 1
+    store st+72, top as i64
+L_E:
+    return
+
+@ocaml_gc_copy_range(st: i64, p: i64, n: i64) -> void:
+L_ENTRY:
+    nb = mul n, 8
+    fend = add p, nb
+    q = add p, 0
+    nlo = load st+840 as i64
+    nhi = load st+848 as i64
+L_C:
+    more = slt q, fend
+    br more -> L_B, L_E
+L_B:
+    v = load q+0 as i64
+    odd = and v, 1
+    br odd -> L_N, L_1
+L_1:
+    lo = slt v, nlo
+    br lo -> L_N, L_2
+L_2:
+    hi = sge v, nhi
+    br hi -> L_N, L_3
+L_3:
+    call @ocaml_gc_copy_slot(st, q)
+L_N:
+    q = add q, 8
+    jmp L_C
+L_E:
+    return
+
+// One major block's pointer fields, by the marker's tag rules. An
+// ephemeron is never followed here: its keys must not keep anything
+// alive, and the dirty-table phase owns it.
+@ocaml_gc_minor_scan_block(st: i64, v: i64) -> void:
+L_ENTRY:
+    hdr = load v-8 as i64
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    leaf = sge tag, 252
+    br leaf -> L_E, L_1
+L_1:
+    a = eq tag, 251
+    br a -> L_E, L_2
+L_2:
+    c = eq tag, 247
+    br c -> L_CLOS, L_3
+L_CLOS:
+    p = add v, 16
+    n = sub words, 2
+    pos = sgt n, 0
+    br pos -> L_CR, L_E
+L_CR:
+    call @ocaml_gc_copy_range(st, p, n)
+    return
+L_3:
+    d = eq tag, 246
+    br d -> L_ONE, L_4
+L_4:
+    e = eq tag, 250
+    br e -> L_ONE, L_5
+L_5:
+    g = eq tag, 248
+    br g -> L_ONE, L_ALL
+L_ONE:
+    z = eq words, 0
+    br z -> L_E, L_ONER
+L_ONER:
+    call @ocaml_gc_copy_range(st, v, 1)
+    return
+L_ALL:
+    call @ocaml_gc_copy_range(st, v, words)
+L_E:
+    return
+
+@ocaml_gc_minor_drain(st: i64) -> void:
+L_ENTRY:
+L_C:
+    top = load st+72 as i64
+    more = sgt top, 0
+    br more -> L_B, L_E
+L_B:
+    top = sub top, 1
+    store st+72, top as i64
+    ms = load st+64 as i64
+    off = mul top, 8
+    q = add ms, off
+    v = load q+0 as i64
+    call @ocaml_gc_minor_scan_block(st, v)
+    jmp L_C
+L_E:
+    return
+
+// The roots, in the minor's spelling. The layout knowledge is the
+// marker's -- bounce by its real layout, every thread's shadow
+// stack and transient copy, the registry -- with two honest
+// differences. A registered finaliser value is a root here and gets
+// promoted, because finalisers wait for a major collection, as
+// stock has it; and the Marshal reader's scratches join, below.
+@ocaml_gc_minor_bounce(st: i64) -> void:
+L_ENTRY:
+    b = load st+24 as i64
+    z = eq b, 0
+    br z -> L_E, L_GO
+L_GO:
+    p = add b, 8
+    call @ocaml_gc_copy_slot(st, p)
+    pend = load b+24 as i64
+    br pend -> L_EXN, L_1
+L_EXN:
+    p = add b, 32
+    call @ocaml_gc_copy_slot(st, p)
+L_1:
+    p = add b, 48
+    call @ocaml_gc_copy_range(st, p, 17)
+    n = load b+16 as i64
+    lo = slt n, 0
+    br lo -> L_C0, L_2
+L_C0:
+    n = 0
+L_2:
+    hi = sgt n, 1024
+    br hi -> L_C1, L_3
+L_C1:
+    n = 1024
+L_3:
+    args = add b, 8376
+    call @ocaml_gc_copy_range(st, args, n)
+    words = load st+1256 as i64
+    gn = sub words, 2073
+    g = add b, 16584
+    call @ocaml_gc_copy_range(st, g, gn)
+L_E:
+    return
+
+@ocaml_gc_minor_threads(st: i64) -> void:
+L_ENTRY:
+    owner = load st+1024 as i64
+    d = load st+1048 as i64
+L_C:
+    z = eq d, 0
+    br z -> L_E, L_B
+L_B:
+    mine = eq d, owner
+    br mine -> L_MINE, L_CHK
+L_MINE:
+    p = add d, 48
+    call @ocaml_gc_copy_slot(st, p)
+    jmp L_NX
+L_CHK:
+    s = load d+16 as i64
+    done = eq s, 4
+    br done -> L_NX, L_GO
+L_GO:
+    base = load d+24 as i64
+    top = load d+32 as i64
+    n = sub top, base
+    n = sdiv n, 8
+    pos = sgt n, 0
+    br pos -> L_SH, L_TR
+L_SH:
+    call @ocaml_gc_copy_range(st, base, n)
+L_TR:
+    tr = add d, 1024
+    p = add tr, 8
+    call @ocaml_gc_copy_slot(st, p)
+    pend = load tr+24 as i64
+    br pend -> L_EXN, L_1
+L_EXN:
+    p = add tr, 32
+    call @ocaml_gc_copy_slot(st, p)
+L_1:
+    cnt = load tr+16 as i64
+    lo = slt cnt, 0
+    br lo -> L_C0, L_2
+L_C0:
+    cnt = 0
+L_2:
+    hi = sgt cnt, 1024
+    br hi -> L_C1, L_3
+L_C1:
+    cnt = 1024
+L_3:
+    args = add tr, 8376
+    call @ocaml_gc_copy_range(st, args, cnt)
+    p = add d, 48
+    call @ocaml_gc_copy_slot(st, p)
+L_NX:
+    d = load d+64 as i64
+    jmp L_C
+L_E:
+    return
+
+@ocaml_gc_minor_registry(st: i64) -> void:
+L_ENTRY:
+    i = 0
+L_C:
+    n = load st+216 as i64
+    more = slt i, n
+    br more -> L_ONE, L_ALARMS
+L_ONE:
+    base = load st+208 as i64
+    off = mul i, 32
+    p = add base, off
+    kind = load p+16 as i64
+    act = sge kind, 0
+    br act -> L_M, L_N
+L_M:
+    // The value too, unlike the major: a young channel registered
+    // for finalisation is promoted and judged by the next major,
+    // which is what keeps the fd test a major question.
+    call @ocaml_gc_copy_slot(st, p)
+    q = add p, 8
+    call @ocaml_gc_copy_slot(st, q)
+L_N:
+    i = add i, 1
+    jmp L_C
+L_ALARMS:
+    i = 0
+L_AC:
+    n = load st+248 as i64
+    more = slt i, n
+    br more -> L_A1, L_PEND
+L_A1:
+    base = load st+240 as i64
+    off = mul i, 16
+    p = add base, 16
+    p = add p, off
+    id = load p+8 as i64
+    act = sgt id, 0
+    br act -> L_AM, L_AN
+L_AM:
+    call @ocaml_gc_copy_slot(st, p)
+L_AN:
+    i = add i, 1
+    jmp L_AC
+L_PEND:
+    base = load st+224 as i64
+    i = load base+8 as i64
+L_PC:
+    n = load st+232 as i64
+    more = slt i, n
+    br more -> L_P1, L_SIG
+L_P1:
+    base = load st+224 as i64
+    off = mul i, 32
+    p = add base, 32
+    p = add p, off
+    call @ocaml_gc_copy_slot(st, p)
+    q = add p, 8
+    call @ocaml_gc_copy_slot(st, q)
+    i = add i, 1
+    jmp L_PC
+L_SIG:
+    i = 0
+L_SC:
+    more = slt i, 64
+    br more -> L_S1, L_E
+L_S1:
+    base = load st+1112 as i64
+    off = mul i, 16
+    p = add base, off
+    call @ocaml_gc_copy_slot(st, p)
+    i = add i, 1
+    jmp L_SC
+L_E:
+    return
+
+// The Marshal readers in flight. A reader registers its scratch on
+// the list at state+976 (scratch+200 is the link, because a
+// finaliser can marshal during a reader allocation and the inner
+// reader has a scratch of its own), and the collector rewrites the
+// object table whole and the parent word of every stack entry. The
+// input bytes and the atom table live only in the reader's frame,
+// which the shadow scan already covered. Half a million table
+// entries is a range scan, not half a million roots anyone declared.
+@ocaml_gc_minor_marshal(st: i64) -> void:
+L_ENTRY:
+    s = load st+976 as i64
+L_C:
+    z = eq s, 0
+    br z -> L_E, L_B
+L_B:
+    ob = load s+8 as i64
+    n = load s+120 as i64
+    pos = sgt n, 0
+    br pos -> L_OB, L_ST
+L_OB:
+    call @ocaml_gc_copy_range(st, ob, n)
+L_ST:
+    sb = load s+32 as i64
+    sp = load s+112 as i64
+    i = 0
+L_SC:
+    more = slt i, sp
+    br more -> L_S1, L_NX
+L_S1:
+    off = shl i, 5
+    p = add sb, off
+    call @ocaml_gc_copy_slot(st, p)
+    i = add i, 1
+    jmp L_SC
+L_NX:
+    s = load s+200 as i64
+    jmp L_C
+L_E:
+    return
+
+// The overflow walk: every major block the bitmap still claims,
+// fields copied, ephemerons collected when asked. Promotion may
+// land in a free run ahead of the walk, and that is safe rather
+// than lucky -- the bitmap then claims the new block, the walk
+// reads its real header, and scanning it twice copies nothing the
+// first scan did not forward.
+@ocaml_gc_minor_scan_major(st: i64, want_ephe: i64) -> void:
+L_ENTRY:
+    base = load st+0 as i64
+    bump = load st+16 as i64
+    limit = add base, bump
+    p = add base, 0
+L_C:
+    more = slt p, limit
+    br more -> L_ONE, L_E
+L_ONE:
+    isobj = call @ocaml_gc_bit(st, p)
+    br isobj -> L_OBJ, L_FREE
+L_FREE:
+    total = load p+0 as i64
+    bad = sle total, 0
+    br bad -> L_E, L_STEP
+L_OBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    tag = and hdr, 255
+    v = add p, 8
+    a = eq tag, 251
+    br a -> L_EPHE, L_SCAN
+L_EPHE:
+    br want_ephe -> L_ADD, L_STEP
+L_ADD:
+    small = slt words, 2
+    br small -> L_STEP, L_ADD1
+L_ADD1:
+    n2 = load st+200 as i64
+    arr = load st+192 as i64
+    off2 = mul n2, 8
+    q2 = add arr, off2
+    store q2+0, v as i64
+    n2 = add n2, 1
+    store st+200, n2 as i64
+    jmp L_STEP
+L_SCAN:
+    call @ocaml_gc_minor_scan_block(st, v)
+L_STEP:
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_E:
+    call @ocaml_gc_minor_drain(st)
+    return
+
+// 0 empty, 1 alive, 2 a young object nobody forwarded. The major's
+// key_state asks the same question of the mark bit; here a major
+// address, an immediate and an even word that is not our object all
+// count as alive, for the major's reason.
+@ocaml_gc_minor_key_state(st: i64, k: i64) -> i64:
+L_ENTRY:
+    z = eq k, 0
+    br z -> L_EMPTY, L_1
+L_EMPTY:
+    return 0
+L_1:
+    ok = call @ocaml_gc_is_nursery_obj(st, k)
+    br ok -> L_OBJ, L_ALIVE
+L_ALIVE:
+    return 1
+L_OBJ:
+    hdr = load k-8 as i64
+    tag = and hdr, 255
+    fwd = eq tag, 249
+    br fwd -> L_ALIVE2, L_DEAD
+L_ALIVE2:
+    return 1
+L_DEAD:
+    return 2
+
+// The ephemeron phase over the list at state+192, which the dirty
+// table filled or the overflow walk did. Ordinary copying is done,
+// so a key that was not forwarded is dead -- unless another
+// ephemeron's data reaches it, which is why this is the major's
+// fixpoint in miniature: promote the data of every block whose keys
+// all live, drain, and look again. Cleaning then clears dead keys
+// and releases their data, and rewrites the live slots.
+@ocaml_gc_minor_ephe(st: i64) -> void:
+L_ENTRY:
+L_PASS:
+    changed = 0
+    i = 0
+L_C:
+    n = load st+200 as i64
+    more = slt i, n
+    br more -> L_ONE, L_DRAIN
+L_ONE:
+    arr = load st+192 as i64
+    off = mul i, 8
+    p = add arr, off
+    e = load p+0 as i64
+    data = load e+8 as i64
+    ds = call @ocaml_gc_minor_key_state(st, data)
+    want = eq ds, 2
+    br want -> L_KEYS, L_NEXT
+L_KEYS:
+    hdr = load e-8 as i64
+    words = lshr hdr, 10
+    j = 2
+    alive = 1
+L_KC:
+    more2 = slt j, words
+    br more2 -> L_K1, L_KD
+L_K1:
+    off2 = mul j, 8
+    q = add e, off2
+    k = load q+0 as i64
+    ks = call @ocaml_gc_minor_key_state(st, k)
+    dead = eq ks, 2
+    br dead -> L_DEAD, L_KN
+L_DEAD:
+    alive = 0
+L_KN:
+    j = add j, 1
+    jmp L_KC
+L_KD:
+    br alive -> L_COPY, L_NEXT
+L_COPY:
+    q = add e, 8
+    call @ocaml_gc_copy_slot(st, q)
+    changed = 1
+L_NEXT:
+    i = add i, 1
+    jmp L_C
+L_DRAIN:
+    call @ocaml_gc_minor_drain(st)
+    br changed -> L_PASS, L_CLEAN
+L_CLEAN:
+    i = 0
+L_CC:
+    n = load st+200 as i64
+    more = slt i, n
+    br more -> L_CONE, L_E
+L_CONE:
+    arr = load st+192 as i64
+    off = mul i, 8
+    p = add arr, off
+    e = load p+0 as i64
+    hdr = load e-8 as i64
+    words = lshr hdr, 10
+    j = 2
+    release = 0
+L_CKC:
+    more2 = slt j, words
+    br more2 -> L_CK1, L_CKD
+L_CK1:
+    off2 = mul j, 8
+    q = add e, off2
+    k = load q+0 as i64
+    ks = call @ocaml_gc_minor_key_state(st, k)
+    dead = eq ks, 2
+    br dead -> L_CDEAD, L_CLIVE
+L_CDEAD:
+    store q+0, 0 as i64
+    release = 1
+    jmp L_CKN
+L_CLIVE:
+    call @ocaml_gc_copy_slot(st, q)
+L_CKN:
+    j = add j, 1
+    jmp L_CKC
+L_CKD:
+    br release -> L_REL, L_KEEP
+L_REL:
+    store e+8, 0 as i64
+    jmp L_CN
+L_KEEP:
+    q = add e, 8
+    call @ocaml_gc_copy_slot(st, q)
+L_CN:
+    i = add i, 1
+    jmp L_CC
+L_E:
+    return
+
+// How much major allocation earns a full major collection: a live
+// set's worth, at least half a million words so a small program
+// keeps its old behaviour. The incremental section replaces this
+// quantum with space_overhead slices; until then the pacing is the
+// old collector's, moved to where the nursery is empty.
+@ocaml_gc_major_budget(st: i64) -> i64:
+L_ENTRY:
+    live = load st+96 as i64
+    small = slt live, 524288
+    br small -> L_S, L_L
+L_S:
+    return 524288
+L_L:
+    return live
+
+@ocaml_gc_minor(st: i64) -> void:
+L_ENTRY:
+    flags = load st+128 as i64
+    off = and flags, 1
+    br off -> L_E, L_1
+L_1:
+    base = load st+840 as i64
+    ptr = load st+856 as i64
+    used = sub ptr, base
+    need = lshr used, 3
+    // Room to promote into, decided before anything moves. The
+    // worst case is the whole nursery, so that is the ask: grow
+    // while the pacing budget has not been spent, otherwise run a
+    // major first with the nursery treated as roots (state+1352),
+    // which reclaims old garbage no young block names and leaves
+    // the rest for the accurate major later. A capped heap takes
+    // the second road because growth refuses it.
+    free = load st+1264 as i64
+    room = sge free, need
+    br room -> L_GO, L_SPACE
+L_SPACE:
+    since = load st+944 as i64
+    budget = call @ocaml_gc_major_budget(st)
+    young = slt since, budget
+    br young -> L_GROW, L_MAJOR
+L_GROW:
+    g = call @ocaml_gc_grow(st, need)
+    free = load st+1264 as i64
+    room = sge free, need
+    br room -> L_GO, L_MAJOR
+L_MAJOR:
+    store st+1352, 1 as i64
+    call @ocaml_gc_major_collect(st)
+    store st+1352, 0 as i64
+    free = load st+1264 as i64
+    room = sge free, need
+    br room -> L_GO, L_GROW2
+L_GROW2:
+    g = call @ocaml_gc_grow(st, need)
+L_GO:
+    t0 = call @sa_time_instant_ns()
+    c0 = call @sa_time_cpu_ns()
+    prom0 = load st+992 as i64
+    store st+72, 0 as i64
+    store st+200, 0 as i64
+    call @ocaml_gc_minor_bounce(st)
+    shb = load st+32 as i64
+    sht = load st+40 as i64
+    shn = sub sht, shb
+    shn = sdiv shn, 8
+    call @ocaml_gc_copy_range(st, shb, shn)
+    call @ocaml_gc_minor_threads(st)
+    call @ocaml_gc_minor_registry(st)
+    call @ocaml_gc_minor_marshal(st)
+    call @ocaml_gc_minor_drain(st)
+    have_ephe = 0
+    over = load st+904 as i64
+    br over -> L_SCANMAJOR, L_REM
+L_SCANMAJOR:
+    want = load st+1344 as i64
+    call @ocaml_gc_minor_scan_major(st, want)
+    have_ephe = add want, 0
+    jmp L_EPHE
+L_REM:
+    p = load st+880 as i64
+    rend = load st+888 as i64
+L_RC:
+    more = slt p, rend
+    br more -> L_R1, L_RDONE
+L_R1:
+    addr = load p+0 as i64
+    count = load p+8 as i64
+    call @ocaml_gc_copy_range(st, addr, count)
+    p = add p, 16
+    jmp L_RC
+L_RDONE:
+    call @ocaml_gc_minor_drain(st)
+L_EPHE:
+    br have_ephe -> L_EPHEGO, L_DIRTY
+L_DIRTY:
+    eo = load st+1344 as i64
+    br eo -> L_EPHESCAN, L_DLIST
+L_EPHESCAN:
+    // The dirty table overflowed but the remembered set did not:
+    // walk the major for ephemerons only. scan_major copies fields
+    // on the way, which by now forwards nothing new.
+    call @ocaml_gc_minor_scan_major(st, 1)
+    jmp L_EPHEGO
+L_DLIST:
+    p = load st+960 as i64
+    dend = load st+968 as i64
+L_DC:
+    more = slt p, dend
+    br more -> L_D1, L_EPHEGO
+L_D1:
+    e = load p+0 as i64
+    p = add p, 8
+    ok = call @ocaml_gc_is_obj(st, e)
+    br ok -> L_D2, L_DC
+L_D2:
+    hdr = load e-8 as i64
+    tag = and hdr, 255
+    a = eq tag, 251
+    br a -> L_D3, L_DC
+L_D3:
+    words = lshr hdr, 10
+    small = slt words, 2
+    br small -> L_DC, L_D4
+L_D4:
+    n2 = load st+200 as i64
+    arr = load st+192 as i64
+    off2 = mul n2, 8
+    q2 = add arr, off2
+    store q2+0, e as i64
+    n2 = add n2, 1
+    store st+200, n2 as i64
+    jmp L_DC
+L_EPHEGO:
+    call @ocaml_gc_minor_ephe(st)
+    // From-space, dealt with. Poison fills the whole used nursery
+    // with 0x5a, which is what turns a stale register into a loud
+    // reading instead of an old object that still looks plausible;
+    // the bitmap clears either way, and every young ledger resets.
+    poison = and flags, 2
+    br poison -> L_POI, L_CLEAR
+L_POI:
+    z = eq used, 0
+    br z -> L_CLEAR, L_POI1
+L_POI1:
+    m = call @memset(&base, 90, used)
+L_CLEAR:
+    bm = load st+864 as i64
+    bmn = lshr used, 6
+    bmn = add bmn, 8
+    m2 = call @memset(&bm, 0, bmn)
+    store st+856, base as i64
+    rb = load st+880 as i64
+    store st+888, rb as i64
+    store st+904, 0 as i64
+    db = load st+960 as i64
+    store st+968, db as i64
+    store st+1344, 0 as i64
+    store st+200, 0 as i64
+    nc = load st+1000 as i64
+    nc = add nc, 1
+    store st+1000, nc as i64
+    t1 = call @sa_time_instant_ns()
+    pause = sub t1, t0
+    tot = load st+104 as i64
+    tot = add tot, pause
+    store st+104, tot as i64
+    mx = load st+112 as i64
+    bigger = sgt pause, mx
+    br bigger -> L_MX, L_CPU
+L_MX:
+    store st+112, pause as i64
+L_CPU:
+    c1 = call @sa_time_cpu_ns()
+    cpu = sub c1, c0
+    ct = load st+184 as i64
+    ct = add ct, cpu
+    store st+184, ct as i64
+    verbose = and flags, 4
+    br verbose -> L_V, L_PACE
+L_V:
+    a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
+    b = call @sa_io_write_all(3, &OCAML_GC_M1, 6)
+    call @ocaml_eprint_i64(nc)
+    d = call @sa_io_write_all(3, &OCAML_GC_M2, 17)
+    prom1 = load st+992 as i64
+    prom = sub prom1, prom0
+    call @ocaml_eprint_i64(prom)
+    e = call @sa_io_write_all(3, &OCAML_GC_M3, 16)
+    call @ocaml_eprint_i64(need)
+    g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
+    call @ocaml_eprint_i64(pause)
+    h = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
+    call @ocaml_eprint_i64(cpu)
+    i = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
+    committed = load st+8 as i64
+    hw = lshr committed, 3
+    call @ocaml_eprint_i64(hw)
+    j = call @sa_io_write_all(3, &OCAML_NL, 1)
+L_PACE:
+    sup = load st+1320 as i64
+    br sup -> L_E, L_P1
+L_P1:
+    since = load st+944 as i64
+    budget = call @ocaml_gc_major_budget(st)
+    due = sge since, budget
+    br due -> L_P2, L_E
+L_P2:
+    call @ocaml_gc_major_collect(st)
+L_E:
+    return
+
+@ocaml_gc_minor_now() -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    call @ocaml_gc_minor(st)
+    r = call @ocaml_gc_run_pending()
+    return 1
+
+// minor_heap_size, executed. A changed size collects the nursery
+// first, rounds to pages, and mprotects the reservation to match,
+// so a burst that grows the nursery eightfold gives the pages back
+// when it restores the old size. The pressure knob caps it: a
+// program under a tiny-nursery run cannot tune its way out. An
+// unchanged size does nothing at all, because configure writes the
+// value it just read straight back.
+@ocaml_gc_set_minor(words0: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    words = add words0, 0
+    small = slt words, 2048
+    br small -> L_S, L_1
+L_S:
+    words = 2048
+L_1:
+    big = sgt words, 67108864
+    br big -> L_B, L_2
+L_B:
+    words = 67108864
+L_2:
+    words = add words, 511
+    words = and words, -512
+    bytes = mul words, 8
+    cap = load st+1288 as i64
+    br cap -> L_CAP, L_3
+L_CAP:
+    over = sgt bytes, cap
+    br over -> L_CAP1, L_3
+L_CAP1:
+    bytes = add cap, 0
+L_3:
+    base = load st+840 as i64
+    end = load st+848 as i64
+    cur = sub end, base
+    same = eq bytes, cur
+    br same -> L_E, L_GO
+L_GO:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    grow = sgt bytes, cur
+    br grow -> L_GROW, L_SHRINK
+L_GROW:
+    p = add base, cur
+    len = sub bytes, cur
+    r = call @mprotect(p, len, 3)
+    jmp L_SET
+L_SHRINK:
+    p = add base, bytes
+    len = sub cur, bytes
+    r = call @mprotect(p, len, 0)
+L_SET:
+    bad = slt r, 0
+    br bad -> L_BAD, L_OK
+L_BAD:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
+    return 0
+L_OK:
+    nend = add base, bytes
+    store st+848, nend as i64
+L_E:
+    return 1
+
+// Reachable words, walked here where nothing allocates. The OCaml
+// spelling keyed a hash table by address while it allocated lists
+// and arrays of its own, so a minor in the middle moved the objects
+// out from under its keys: shared blocks counted twice and a cycle
+// could walk forever. Here identity is a bit in the header itself
+// (bit 9, which the collector does not use), the visited blocks
+// ride the marker's stack, and the bit comes off every one of them
+// before the answer leaves. No allocation runs during the walk, so
+// no address can change while it is being read.
+@ocaml_obj_reachable(v0: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    ms = load st+64 as i64
+    total = 0
+    nvis = 0
+    sp = 0
+    store ms+0, v0 as i64
+    sp = 1
+    // The stack grows up from the bottom of the marker's
+    // reservation and the visited list grows down from a fixed
+    // offset past it; both are virtual until touched.
+    cap = load st+120 as i64
+    half = lshr cap, 2
+    vis = add ms, half
+L_C:
+    more = sgt sp, 0
+    br more -> L_B, L_CLEAR
+L_B:
+    sp = sub sp, 1
+    off = mul sp, 8
+    q = add ms, off
+    v = load q+0 as i64
+    ok = call @ocaml_gc_is_obj_any(st, v)
+    br ok -> L_OBJ, L_C
+L_OBJ:
+    hdr = load v-8 as i64
+    seen = and hdr, 512
+    br seen -> L_C, L_NEW
+L_NEW:
+    h2 = or hdr, 512
+    store v-8, h2 as i64
+    off = mul nvis, 8
+    q = add vis, off
+    store q+0, v as i64
+    nvis = add nvis, 1
+    tag = and hdr, 255
+    words = lshr hdr, 10
+    total = add total, 1
+    total = add total, words
+    leaf = sge tag, 251
+    br leaf -> L_C, L_F1
+L_F1:
+    first = 0
+    last = sub words, 1
+    c = eq tag, 247
+    br c -> L_CLOS, L_F2
+L_CLOS:
+    first = 2
+    jmp L_FIELDS
+L_F2:
+    d = eq tag, 246
+    br d -> L_ONE, L_F3
+L_F3:
+    e = eq tag, 248
+    br e -> L_ONE, L_F4
+L_F4:
+    g = eq tag, 250
+    br g -> L_ONE, L_FIELDS
+L_ONE:
+    last = 0
+L_FIELDS:
+    i = add first, 0
+L_FC:
+    more = sle i, last
+    br more -> L_FB, L_C
+L_FB:
+    inb = slt i, words
+    br inb -> L_FB1, L_C
+L_FB1:
+    off = mul i, 8
+    q = add v, off
+    w = load q+0 as i64
+    off2 = mul sp, 8
+    q2 = add ms, off2
+    store q2+0, w as i64
+    sp = add sp, 1
+    i = add i, 1
+    jmp L_FC
+L_CLEAR:
+    i = 0
+L_CC:
+    more = slt i, nvis
+    br more -> L_CB, L_E
+L_CB:
+    off = mul i, 8
+    q = add vis, off
+    v = load q+0 as i64
+    hdr = load v-8 as i64
+    h2 = and hdr, -513
+    store v-8, h2 as i64
+    i = add i, 1
+    jmp L_CC
+L_E:
+    return total
+
+// Every major address a young block names, marked. This runs only
+// when a major collection has to make room before a minor can copy:
+// the nursery is treated as roots whole, dead young blocks included,
+// so the major reclaims what no young block names and keeps the
+// rest for the accurate collection that follows the minor. Fields
+// go through the marker's own tag rules, ephemerons aside -- there
+// are no young ephemerons.
+@ocaml_gc_mark_nursery(st: i64) -> void:
+L_ENTRY:
+    base = load st+840 as i64
+    limit = load st+856 as i64
+    p = add base, 0
+L_C:
+    more = slt p, limit
+    br more -> L_ONE, L_E
+L_ONE:
+    hoff = sub p, base
+    word = lshr hoff, 3
+    byte = lshr word, 3
+    bm = load st+864 as i64
+    q = add bm, byte
+    bv = load q+0 as u8
+    sh = and word, 7
+    t = lshr bv, sh
+    isobj = and t, 1
+    br isobj -> L_OBJ, L_FREE
+L_FREE:
+    total = load p+0 as i64
+    bad = sle total, 0
+    br bad -> L_E, L_STEP
+L_OBJ:
+    hdr = load p+0 as i64
+    words = lshr hdr, 10
+    total = add words, 2
+    total = and total, -2
+    tag = and hdr, 255
+    v = add p, 8
+    leaf = sge tag, 251
+    br leaf -> L_STEP, L_1
+L_1:
+    c = eq tag, 247
+    br c -> L_CLOS, L_2
+L_CLOS:
+    fp = add v, 16
+    n = sub words, 2
+    pos = sgt n, 0
+    br pos -> L_MR, L_STEP
+L_2:
+    d = eq tag, 246
+    br d -> L_ONEF, L_3
+L_3:
+    e = eq tag, 250
+    br e -> L_ONEF, L_4
+L_4:
+    g = eq tag, 248
+    br g -> L_ONEF, L_ALL
+L_ONEF:
+    fp = add v, 0
+    n = 1
+    z = eq words, 0
+    br z -> L_STEP, L_MR
+L_ALL:
+    fp = add v, 0
+    n = add words, 0
+L_MR:
+    call @ocaml_gc_mark_range(st, fp, n)
+L_STEP:
+    step = mul total, 8
+    p = add p, step
+    jmp L_C
+L_E:
+    return
+
+// A full collection: the nursery empties into the major first, so
+// the mark-sweep below judges one heap with nothing young hiding
+// from it, and then the major runs whole. Gc.major, full_major,
+// compact and major_slice all land here until the incremental
+// section gives them shapes of their own.
 @ocaml_gc_collect(st: i64) -> void:
+L_ENTRY:
+    store st+1320, 1 as i64
+    call @ocaml_gc_minor(st)
+    store st+1320, 0 as i64
+    call @ocaml_gc_major_collect(st)
+    return
+
+@ocaml_gc_major_collect(st: i64) -> void:
 L_ENTRY:
     t0 = call @sa_time_instant_ns()
     c0 = call @sa_time_cpu_ns()
@@ -13211,6 +14666,11 @@ L_ENTRY:
     call @ocaml_gc_mark_range(st, shb, shn)
     call @ocaml_thr_mark(st)
     call @ocaml_gc_mark_registry(st)
+    cons = load st+1352 as i64
+    br cons -> L_CONS, L_NCONS
+L_CONS:
+    call @ocaml_gc_mark_nursery(st)
+L_NCONS:
     call @ocaml_gc_drain(st)
     call @ocaml_gc_ephe_fixpoint(st)
     call @ocaml_gc_fin_scan(st, 0)
@@ -13433,6 +14893,20 @@ L_RTAIL:
     thi = add base, rcomm
     tailpg = call @ocaml_gc_return_span(st, tlo, thi, doit)
     store st+824, tailpg as i64
+    comm3 = load st+8 as i64
+    bump3 = load st+16 as i64
+    virgin = sub comm3, bump3
+    virgin = lshr virgin, 3
+    freetot = add free_w, virgin
+    store st+1264, freetot as i64
+    store st+944, 0 as i64
+    topw = load st+1016 as i64
+    hw3 = lshr comm3, 3
+    bigger3 = sgt hw3, topw
+    br bigger3 -> L_TOP, L_NTOP
+L_TOP:
+    store st+1016, hw3 as i64
+L_NTOP:
     store st+96, live as i64
     store st+152, live_b as i64
     store st+160, free_w as i64
@@ -13743,6 +15217,17 @@ L_BAD:
     return 0
 L_OK:
     store st+8, want as i64
+    free2 = load st+1264 as i64
+    lenw = lshr len, 3
+    free2 = add free2, lenw
+    store st+1264, free2 as i64
+    top2 = load st+1016 as i64
+    hw2 = lshr want, 3
+    bg2 = sgt hw2, top2
+    br bg2 -> L_TOP2, L_NTOP2
+L_TOP2:
+    store st+1016, hw2 as i64
+L_NTOP2:
     return 1
 
 @ocaml_gc_oom(st: i64, total: i64) -> i64:
@@ -13869,14 +15354,60 @@ L_10:
     return r
 L_11c:
     a = eq i, 11
-    br a -> L_11, L_12
+    br a -> L_11, L_12c
 L_11:
     r = load st+184 as i64
     return r
+L_12c:
+    a = eq i, 12
+    br a -> L_12, L_13c
 L_12:
     flags = load st+128 as i64
     v = and flags, 4
     r = sdiv v, 4
+    return r
+L_13c:
+    a = eq i, 13
+    br a -> L_13, L_14c
+L_13:
+    r = load st+1000 as i64
+    return r
+L_14c:
+    a = eq i, 14
+    br a -> L_14, L_15c
+L_14:
+    r = load st+1272 as i64
+    return r
+L_15c:
+    a = eq i, 15
+    br a -> L_15, L_16c
+L_15:
+    r = load st+992 as i64
+    return r
+L_16c:
+    a = eq i, 16
+    br a -> L_16, L_17c
+L_16:
+    // major_words as stock counts it: everything born in the major
+    // plus everything promoted into it, so minor + major - promoted
+    // is the total allocated.
+    tot = load st+88 as i64
+    mw = load st+1272 as i64
+    pw = load st+992 as i64
+    r = sub tot, mw
+    r = add r, pw
+    return r
+L_17c:
+    a = eq i, 17
+    br a -> L_17, L_18
+L_17:
+    base = load st+840 as i64
+    end = load st+848 as i64
+    r = sub end, base
+    r = lshr r, 3
+    return r
+L_18:
+    r = load st+1016 as i64
     return r
 
 @ocaml_gc_collect_now() -> i64:
@@ -14144,43 +15675,33 @@ L_ENTRY:
 // by coming through ocaml_alloc.
 // The pressure triggers, out of line so an ordinary allocation pays
 // one and-and-branch for all of them together. EVERY is the old
-// switch and still collects unconditionally; MINOR_EVERY counts
-// allocations, NURSERY_KB counts words since the last collection
-// (state+800, which the collector stamps), and either one firing is
-// enough for this allocation. A request larger than the whole
-// nursery simply makes the next allocation collect again, which is
-// what a real nursery would do with it too, once the large block has
-// gone straight to the major heap.
+// switch and still runs a full collection unconditionally;
+// MINOR_EVERY counts allocations and runs a minor, which is the
+// sharpest shape the harness has -- every allocation meets a
+// poisoned from-space. NURSERY_KB needs no trigger here any more,
+// because it sizes the real nursery and the bump pointer finds the
+// end by itself.
 @ocaml_gc_pressure(st: i64) -> void:
 L_ENTRY:
     flags = load st+128 as i64
     every = and flags, 8
-    br every -> L_FIRE, L_MEV
+    br every -> L_FULL, L_MEV
+L_FULL:
+    call @ocaml_gc_collect(st)
+    return
 L_MEV:
     mev = load st+1232 as i64
     z = eq mev, 0
-    br z -> L_NUR, L_CNT
+    br z -> L_E, L_CNT
 L_CNT:
     cd = load st+1240 as i64
     cd = sub cd, 1
     store st+1240, cd as i64
     due = sle cd, 0
-    br due -> L_FIRE_M, L_NUR
-L_FIRE_M:
-    store st+1240, mev as i64
-    jmp L_FIRE
-L_NUR:
-    nw = load st+1248 as i64
-    z2 = eq nw, 0
-    br z2 -> L_E, L_CHK
-L_CHK:
-    aw = load st+88 as i64
-    last = load st+800 as i64
-    since = sub aw, last
-    due2 = sge since, nw
-    br due2 -> L_FIRE, L_E
+    br due -> L_FIRE, L_E
 L_FIRE:
-    call @ocaml_gc_collect(st)
+    store st+1240, mev as i64
+    call @ocaml_gc_minor(st)
 L_E:
     return
 
@@ -14188,6 +15709,13 @@ L_E:
 L_ENTRY:
     st = call @ocaml_gc_state()
     r = call @ocaml_alloc_st(st, n, tag, 1)
+    return r
+
+// Straight to the major heap, zeroed: the long-lived singletons.
+@ocaml_alloc_major(n: i64, tag: i64) -> i64:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    r = call @ocaml_alloc_st(st, n, tag, 3)
     return r
 
 @ocaml_alloc_st(st: i64, n: i64, tag: i64, zero: i64) -> i64:
@@ -14235,6 +15763,52 @@ L_2:
 L_EVERY:
     call @ocaml_gc_pressure(st)
 L_2b:
+    // The generation is decided here, once. A block of at most 256
+    // fields is born in the nursery, stock's own threshold, unless
+    // its tag or its caller says major: ephemerons (251) live in the
+    // major from birth so the minor never has to promote one or
+    // update a chain, and a caller that adds 2 to the zero argument
+    // -- literals, the shared empty array, atoms -- is naming a
+    // long-lived singleton. With the collector off everything takes
+    // the major road and grows, as it always did. The nursery road
+    // is a bump and a bound check; a full nursery minors first, and
+    // the block that triggered it is then the first thing in the
+    // empty nursery, which is why a request can never be too big
+    // for the road it chose (the nursery never shrinks under 16 KiB
+    // and a young block is at most 258 words).
+    isyoung = 0
+    hb = load st+0 as i64
+    bm0 = load st+56 as i64
+    majorreq = and zero, 2
+    br majorreq -> L_MAJOR, L_Y1
+L_Y1:
+    big = sgt n, 256
+    br big -> L_MAJOR, L_Y2
+L_Y2:
+    ephe = eq tag, 251
+    br ephe -> L_MAJOR, L_Y3
+L_Y3:
+    off0 = and eflags, 1
+    br off0 -> L_MAJOR, L_YOUNG
+L_YOUNG:
+    isyoung = 1
+    nptr = load st+856 as i64
+    nbytes = mul total, 8
+    nnt = add nptr, nbytes
+    nend = load st+848 as i64
+    fits0 = sle nnt, nend
+    br fits0 -> L_YHAVE, L_YMINOR
+L_YMINOR:
+    call @ocaml_gc_minor(st)
+    nptr = load st+856 as i64
+    nnt = add nptr, nbytes
+L_YHAVE:
+    store st+856, nnt as i64
+    p = add nptr, 0
+    hb = load st+840 as i64
+    bm0 = load st+864 as i64
+    jmp L_HAVE
+L_MAJOR:
     // The bucket pop and the carve, written out here: they answer
     // nearly every allocation, and the call to ocaml_gc_try was
     // most of what the fast path cost once the collector stopped
@@ -14363,11 +15937,10 @@ L_HAVE:
     // scan went away, and memset of a few words spends its time
     // deciding how to memset. Large blocks keep memset, whose
     // wide stores a word loop in SA cannot match.
-    base = load st+0 as i64
-    boff = sub p, base
+    boff = sub p, hb
     bword = lshr boff, 3
     bbyte = lshr bword, 3
-    bm = load st+56 as i64
+    bm = add bm0, 0
     bq = add bm, bbyte
     bv = load bq+0 as u8
     bsh = and bword, 7
@@ -14375,7 +15948,8 @@ L_HAVE:
     bv = or bv, bone
     store bq+0, bv as u8
     fields = add p, 8
-    br zero -> L_ZCHK, L_COUNT
+    zbit = and zero, 1
+    br zbit -> L_ZCHK, L_COUNT
 L_ZCHK:
     zsmall = sle total, 64
     br zsmall -> L_Z, L_ZBIG
@@ -14402,6 +15976,19 @@ L_COUNT:
     ac = load st+144 as i64
     ac = add ac, 1
     store st+144, ac as i64
+    br isyoung -> L_YCOUNT, L_MCOUNT
+L_YCOUNT:
+    mw = load st+1272 as i64
+    mw = add mw, total
+    store st+1272, mw as i64
+    return fields
+L_MCOUNT:
+    since2 = load st+944 as i64
+    since2 = add since2, total
+    store st+944, since2 as i64
+    free3 = load st+1264 as i64
+    free3 = sub free3, total
+    store st+1264, free3 as i64
     return fields
 
 // A note on the many small helpers below that allocate exactly
@@ -14433,6 +16020,11 @@ L_ENTRY:
 
 @ocaml_bytes_alloc(n: i64) -> i64:
 L_ENTRY:
+    r = call @ocaml_bytes_alloc2(n, 1)
+    return r
+
+@ocaml_bytes_alloc2(n: i64, zflag: i64) -> i64:
+L_ENTRY:
     neg = slt n, 0
     br neg -> L_BAD, L_1
 L_1:
@@ -14446,7 +16038,8 @@ L_OK:
     // ocaml_alloc hands back zeroed fields, which the marker
     // depends on, so a second zeroing loop here was pure tax on
     // every string and bytes block in the program.
-    s = call @ocaml_alloc(w, 252)
+    st = call @ocaml_gc_state()
+    s = call @ocaml_alloc_st(st, w, 252, zflag)
 L_PAD:
     nb = mul w, 8
     last = sub nb, 1
@@ -14501,7 +16094,8 @@ L_ENTRY:
 L_OK:
     return v
 L_MK:
-    v = call @ocaml_str_of_const(&src, n)
+    v = call @ocaml_bytes_alloc2(n, 3)
+    r = call @memmove(&v, &src, n)
     store p+0, v as i64
     return v
 
@@ -14515,7 +16109,7 @@ L_OK:
     return v
 L_MK:
     st = load bounce+16576 as i64
-    v = call @ocaml_alloc_st(st, 1, 253, 0)
+    v = call @ocaml_alloc_st(st, 1, 253, 2)
     store v+0, bits as i64
     store p+0, v as i64
     return v
@@ -14530,7 +16124,7 @@ L_OK:
     return v
 L_MK:
     st = load bounce+16576 as i64
-    v = call @ocaml_alloc_st(st, 2, 255, 0)
+    v = call @ocaml_alloc_st(st, 2, 255, 2)
     store v+0, kind as i64
     store v+8, n as i64
     store p+0, v as i64
@@ -15082,7 +16676,7 @@ L_B:
     a = load fr+0 as i64
     off = mul i, 8
     q = add a, off
-    store q+0, s as i64
+    call @ocaml_modify(q, s)
     i = add i, 1
     jmp L_C
 L_E:
@@ -15138,7 +16732,7 @@ L_B:
     a = load fr+0 as i64
     off = mul i, 8
     q = add a, off
-    store q+0, s as i64
+    call @ocaml_modify(q, s)
     i = add i, 1
     jmp L_C
 L_E:
@@ -16537,7 +18131,7 @@ L_HAVE:
     a = load fr+0 as i64
     off = mul cnt, 8
     q = add a, off
-    store q+0, s as i64
+    call @ocaml_modify(q, s)
     cnt = add cnt, 1
     jmp L_C
 L_E:
@@ -16659,6 +18253,7 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_remember_block0(a)
     call @ocaml_gc_shadow_restore(fr)
     return a
 
@@ -16715,6 +18310,7 @@ L_OK:
     r = call @ocaml_alloc(n, t)
     a = load fr+0 as i64
     call @ocaml_array_copy_words(r, 0, a, off, n)
+    call @ocaml_gc_remember_block0(r)
     call @ocaml_gc_shadow_restore(fr)
     return r
 
@@ -16756,6 +18352,14 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    isf2 = eq t, 254
+    br isf2 -> L_RET, L_REM
+L_REM:
+    st = call @ocaml_gc_state()
+    bo2 = mul off, 8
+    ra = add a, bo2
+    call @ocaml_gc_remember_range(st, ra, n)
+L_RET:
     return 0
 
 @ocaml_array_blit(src: i64, soff: i64, dst: i64, doff: i64, n: i64) -> i64:
@@ -16771,6 +18375,15 @@ L_BAD:
     return 1
 L_OK:
     call @ocaml_array_copy_words(dst, doff, src, soff, n)
+    t = call @ocaml_block_tag(dst)
+    isf = eq t, 254
+    br isf -> L_RET, L_REM
+L_REM:
+    st = call @ocaml_gc_state()
+    bo = mul doff, 8
+    ra = add dst, bo
+    call @ocaml_gc_remember_range(st, ra, n)
+L_RET:
     return 0
 
 // Stock append copies even when one side is empty, so a plain
@@ -16801,6 +18414,7 @@ L_ALLOC:
     call @ocaml_array_copy_words(r, 0, a, 0, la)
     b = load fr+8 as i64
     call @ocaml_array_copy_words(r, la, b, 0, lb)
+    call @ocaml_gc_remember_block0(r)
     call @ocaml_gc_shadow_restore(fr)
     return r
 
@@ -16849,6 +18463,7 @@ L_STEP:
     l = load l+8 as i64
     jmp L_COPY
 L_DONE:
+    call @ocaml_gc_remember_block0(r)
     call @ocaml_gc_shadow_restore(fr)
     return r
 
@@ -16882,7 +18497,7 @@ L_STORE:
     res = load fr+8 as i64
     off = mul i, 8
     p = add res, off
-    store p+0, row as i64
+    call @ocaml_modify(p, row)
     i = add i, 1
     jmp L_C
 L_E:
@@ -16955,7 +18570,7 @@ L_SET:
     store p+16568, 20000 as i64
     store p+16576, st as i64
     thr = call @ocaml_thr_ensure()
-    e = call @ocaml_alloc(0, 0)
+    e = call @ocaml_alloc_major(0, 0)
     store p+176, e as i64
     return p
 
@@ -17242,6 +18857,8 @@ L_PARTIAL:
     newsup = load fr+16 as i64
     call @ocaml_copy_words(newclos, clos, size)
     store newclos+16, newsup as i64
+    call @ocaml_gc_remember_block(st, newsup)
+    call @ocaml_gc_remember_block(st, newclos)
     store bounce+16, 0 as i64
     store st+40, fr as i64
     return newclos
@@ -17253,6 +18870,7 @@ L_OVER:
     off = mul want, 8
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
+    call @ocaml_gc_remember_block(st, rem)
     // The first part goes back through the bounce area with its
     // count set, and this frame shrinks to the fixed words, for
     // the same reason the exact call stages there: the recursive
@@ -17457,7 +19075,7 @@ L_RUN:
     hole = call @ocaml_lazy_closure(&VT_OCAML_LAZY_UNDEFINED, 1, 1)
     v = load fr+0 as i64
     clos = load fr+8 as i64
-    store v+0, hole as i64
+    call @ocaml_modify(v, hole)
     buf = stack_alloc 8
     store buf+0, 1 as i64
     res = call @ocaml_apply(clos, buf, 1, bounce)
@@ -17472,18 +19090,17 @@ L_KEEP:
     store fr+24, e as i64
     again = call @ocaml_lazy_closure(&VT_OCAML_LAZY_RERAISE, e, 1)
     v = load fr+0 as i64
-    store v+0, again as i64
+    call @ocaml_modify(v, again)
 L_PEND:
     call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
     // res is the apply's fresh result; v crossed the user code and
-    // comes back out of the frame. The write barrier this store
-    // will need (an old suspension learning a young result) belongs
-    // to the minor collector's section, with every other barrier
-    // site; the address being right is this section's half.
+    // comes back out of the frame. An old suspension learning a
+    // young result is the textbook old-to-young write, so the store
+    // goes through the barrier, blackhole and re-raise included.
     v = load fr+0 as i64
-    store v+0, res as i64
+    call @ocaml_modify(v, res)
     old = load v-8 as i64
     cleared = and old, -256
     fwd = or cleared, 250
@@ -18457,7 +20074,8 @@ L_FIRST:
     store fr+16, head as i64
     jmp L_NEXT
 L_LINK:
-    store tail+8, cell as i64
+    tp = add tail, 8
+    call @ocaml_modify(tp, cell)
 L_NEXT:
     store fr+24, cell as i64
     cur = load cur+8 as i64
@@ -18512,16 +20130,17 @@ L_PLAIN:
 
 @ocaml_array_set_word(a: i64, i: i64, v0: i64) -> void:
 L_ENTRY:
-    v = add v0, 0
     t = call @ocaml_block_tag(a)
     isf = eq t, 254
-    br isf -> L_UNBOX, L_GO
-L_UNBOX:
-    v = load v0+0 as i64
-L_GO:
     off = mul i, 8
     p = add a, off
-    store p+0, v as i64
+    br isf -> L_UNBOX, L_GO
+L_UNBOX:
+    bits = load v0+0 as i64
+    store p+0, bits as i64
+    return
+L_GO:
+    call @ocaml_modify(p, v0)
     return
 
 @ocaml_array_maybe_float(a: i64) -> i64:
@@ -19773,8 +21392,10 @@ L_DONE:
 // the root, the input bytes and the atom table in its frame, and
 // every block it allocates is stored into its parent (or becomes the
 // root, or lands in the atom table) before the next allocation can
-// run the collector; the object table in scratch is only an index
-// for sharing, never the thing keeping a block alive. Unfilled
+// run the collector. The object table and parent stack in scratch
+// are registered with the collector for the whole read, because
+// keeping a block alive through the root is not the same as knowing
+// its address after a minor copied it. Unfilled
 // fields are the zeros ocaml_alloc hands back, which the marker
 // already reads as the null sentinel, so a collection in the middle
 // of a cycle marks a half-built structure correctly.
@@ -20751,6 +22372,36 @@ L_DONE:
 // ignored, as they were in the OCaml spelling. The error code goes
 // into the first byte of errb, because the result itself can be any
 // value at all and no sentinel exists.
+@ocaml_m_unregister(s: i64) -> void:
+L_ENTRY:
+    st = call @ocaml_gc_state()
+    head = load st+976 as i64
+    mine = eq head, s
+    br mine -> L_HEAD, L_WALK
+L_HEAD:
+    nxt = load s+200 as i64
+    store st+976, nxt as i64
+    store s+200, 0 as i64
+    return
+L_WALK:
+    cur = add head, 0
+L_C:
+    z = eq cur, 0
+    br z -> L_E, L_B
+L_B:
+    nxt = load cur+200 as i64
+    hit = eq nxt, s
+    br hit -> L_CUT, L_N
+L_N:
+    cur = add nxt, 0
+    jmp L_C
+L_CUT:
+    nxt2 = load s+200 as i64
+    store cur+200, nxt2 as i64
+    store s+200, 0 as i64
+L_E:
+    return
+
 @ocaml_marshal_in(buf: i64, start: i64, dlen: i64, nobjs: i64, atoms: i64, errb: i64) -> i64:
 L_ENTRY:
     s = call @ocaml_m_scratch()
@@ -20763,10 +22414,21 @@ L_ENTRY:
     // into scratch, where no collector would ever update them.
     // Both live only in the frame now and every use reads them
     // back from there. The object table and the parent stack are
-    // the remaining bare addresses in scratch; they become a
-    // registered root region in the minor collector's section,
-    // because a region the collector scans and rewrites is the
-    // only shape that fits half a million of them.
+    // the remaining bare addresses in scratch, so the scratch
+    // registers itself on the collector's list (state+976, linked
+    // through s+200) for the whole read: a minor rewrites the table
+    // whole and every parent word, because a region the collector
+    // scans is the only shape that fits half a million of them.
+    // The list, not one region, because a finaliser can marshal
+    // during a reader allocation and that reader has a scratch of
+    // its own; counts start at zero below before any allocation
+    // can collect, and both exits unlink before releasing.
+    mst = call @ocaml_gc_state()
+    store s+120, 0 as i64
+    store s+112, 0 as i64
+    mhead = load mst+976 as i64
+    store s+200, mhead as i64
+    store mst+976, s as i64
     store s+104, start as i64
     end = add start, dlen
     store s+128, end as i64
@@ -20903,7 +22565,7 @@ L_ATM40:
     z = eq hv, 0
     br z -> L_AT38, L_ATD39
 L_AT38:
-    hv = call @ocaml_alloc(0, tag)
+    hv = call @ocaml_alloc_major(0, tag)
     at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
@@ -21030,7 +22692,7 @@ L_ATM45:
     z = eq hv, 0
     br z -> L_AT43, L_ATD44
 L_AT43:
-    hv = call @ocaml_alloc(0, tag)
+    hv = call @ocaml_alloc_major(0, tag)
     at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
@@ -21187,7 +22849,7 @@ L_ATM57:
     z = eq hv, 0
     br z -> L_AT55, L_ATD56
 L_AT55:
-    hv = call @ocaml_alloc(0, tag)
+    hv = call @ocaml_alloc_major(0, tag)
     at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
@@ -21349,7 +23011,18 @@ L_PARENT:
     fsize = load p+16 as i64
     o = shl k, 3
     q = add b, o
+    // The parent may have been promoted while its later fields
+    // were still being read, so a young field goes through the
+    // barrier. A closure's code word (kind 1) is not a value and
+    // must not reach the remembered set.
+    code = eq hkind, 1
+    br code -> L_CODEW, L_MODW
+L_CODEW:
     store q+0, hv as i64
+    jmp L_K
+L_MODW:
+    call @ocaml_modify(q, hv)
+L_K:
     k = add k, 1
     a = sge k, fsize
     br a -> L_POPF, L_KEEPF
@@ -21383,6 +23056,7 @@ L_PF1:
     jmp L_LOOP
 L_DONE:
     root = load fr+0 as i64
+    call @ocaml_m_unregister(s)
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
     return root
@@ -21390,6 +23064,7 @@ L_FAIL:
     e = load s+152 as i64
     errb = load fr+24 as i64
     store errb+0, e as u8
+    call @ocaml_m_unregister(s)
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
     return 1
@@ -25570,57 +27245,6 @@ let obj_with_tag_rt tag v =
     b
   end
 
-(* Words reachable from a value, headers included, shared blocks
-   counted once. The walk follows the marker's own rules: a
-   closure's code word is not a value, strings and doubles are
-   leaves, and an ephemeron's keys and data are not followed,
-   because they are not kept alive by it either. *)
-let obj_reachable_rt root =
-  let seen : int list array = arr_make 64 [] in
-  let seen_ref = ref seen in
-  let entries = ref 0 in
-  let fresh addr =
-    entries := !entries + 1;
-    if !entries > 2 * arr_length !seen_ref then begin
-      let old = !seen_ref in
-      let t = arr_make (2 * arr_length old) [] in
-      for i = 0 to arr_length old - 1 do
-        let rec put = function
-          | [] -> ()
-          | a :: r ->
-              let j = (a lsr 4) land (arr_length t - 1) in
-              aset t j (a :: aget t j);
-              put r
-        in
-        put (aget old i)
-      done;
-      seen_ref := t
-    end;
-    let t = !seen_ref in
-    let i = (addr lsr 4) land (arr_length t - 1) in
-    let rec go = function [] -> false | a :: r -> a = addr || go r in
-    if go (aget t i) then false
-    else begin aset t i (addr :: aget t i); true end
-  in
-  let total = ref 0 in
-  let stack = ref [ root ] in
-  while (match !stack with [] -> false | _ -> true) do
-    let v = match !stack with x :: r -> stack := r; x | [] -> assert false in
-    if val_is_block v && fresh (val_addr v) then begin
-      let tag = val_tag v in
-      let size = val_size v in
-      total := !total + 1 + size;
-      if tag < 251 then begin
-        let first = if tag = 247 then 2 else 0 in
-        let last = if tag = 246 || tag = 248 || tag = 250 then 0 else size - 1 in
-        for i = first to last do
-          if i < size then stack := val_field v i :: !stack
-        done
-      end
-    end
-  done;
-  !total
-
 external gc_stat_word : int -> int = "ocaml_sa_gc_stat_word"
 
 let gc_print_stat oc =
@@ -25634,16 +27258,16 @@ let gc_print_stat oc =
     output_string oc (string_of_int n);
     output_char oc '\n'
   in
-  line "minor_collections:" 0;
+  line "minor_collections:" (gc_stat_word 13);
   line "major_collections:" (gc_stat_word 0);
   line "compactions:" 0;
   line "forced_major_collections:" 0;
   output_char oc '\n';
-  line "minor_words:" 0;
-  line "promoted_words:" 0;
-  line "major_words:" (gc_stat_word 1);
+  line "minor_words:" (gc_stat_word 14);
+  line "promoted_words:" (gc_stat_word 15);
+  line "major_words:" (gc_stat_word 16);
   output_char oc '\n';
-  line "top_heap_words:" (gc_stat_word 2);
+  line "top_heap_words:" (gc_stat_word 18);
   line "heap_words:" (gc_stat_word 2);
   line "live_words:" (gc_stat_word 3);
   line "free_words:" (gc_stat_word 5);

@@ -238,6 +238,17 @@ def one(job):
     mode, (suite, name, src) = job
     env, scale, verbose, _ = MODES[mode]
     args = [str(scale)] if suite == "pressure" else []
+    # 19_churn_stack under a minor per allocation is quadratic by
+    # construction: every minor scans every thread's whole shadow
+    # stack (the design's root scan), and the case builds four
+    # 20000-frame allocating stacks at once. At full scale that is
+    # hours of root scanning and proves nothing the same shape at
+    # depth 5000 (1000 allocating frames a thread, still a minor
+    # per allocation with poison) does not; the other modes keep
+    # the full 100000/20000. The stock reference takes the same
+    # argv, so the comparison stays exact.
+    if name == "threads/19_churn_stack" and mode == "every":
+        args = ["5000"]
     ref = get_ref(suite, name, src, args)
     cwd = WORK / "cwd" / (name.replace("/", "_") + "_" + mode)
     cwd.mkdir(parents=True, exist_ok=True)
@@ -267,7 +278,8 @@ jobs = [(m, c) for m in modes for c in ready]
 # are the cheap half and sharing one across modes keeps them that way.
 with ThreadPoolExecutor(A.jobs) as ex:
     list(ex.map(lambda c: [get_ref(c[0], c[1], c[2],
-                 [str(MODES[m][1])] if c[0] == "pressure" else []) for m in modes], ready))
+                 [str(MODES[m][1])] if c[0] == "pressure" else
+             (["5000"] if c[1] == "threads/19_churn_stack" and m == "every" else [])) for m in modes], ready))
 with ThreadPoolExecutor(A.jobs) as ex:
     results = list(ex.map(one, jobs))
 
