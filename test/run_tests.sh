@@ -262,6 +262,19 @@ if python3 "$HERE/test/gc_gate.py" > "$WORK/gc_gate.log" 2>&1; then
 else
   echo "FAIL gc-gate"; sed 's/^/  /' "$WORK/gc_gate.log"; fail=$((fail+1)); failed="$failed gc-gate"
 fi
+# GC pressure, the light shape: the moving-hazard programs (old-to-
+# young writes, half-built blocks, fake pointers, Marshal, blocking
+# IO under a collecting thread) with a 64 KiB nursery trigger and
+# poison, calibrated so a switch that stopped working fails instead
+# of passing quietly. The merge-gate shape -- every allocation, the
+# whole corpus, the generational modes -- is test/gc_pressure.py
+# --full, which is long on purpose and not this gate's job.
+if python3 "$HERE/test/gc_pressure.py" --mode tiny --suite pressure > "$WORK/gc_pressure.log" 2>&1; then
+  echo "ok   gc-pressure: $(tail -n 2 "$WORK/gc_pressure.log" | head -n 1)"; pass=$((pass+1))
+else
+  echo "FAIL gc-pressure"; sed 's/^/  /' "$WORK/gc_pressure.log"
+  fail=$((fail+1)); failed="$failed gc-pressure"
+fi
 # Marshal interop: stock and ours each write a stream of values, the
 # files must be byte-identical, and each side reads the other's.
 if python3 "$HERE/test/marshal_interop.py" > "$WORK/marshal.log" 2>&1; then
