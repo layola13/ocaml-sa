@@ -18,7 +18,7 @@ shapes a collector breaks first. The readings count collections
 from the collector's own verbose line, so a pass that never
 collected cannot masquerade as evidence.
 """
-import os, subprocess, sys
+import os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "gc")
@@ -28,7 +28,11 @@ SMALL = dict(OCAML_SA_GC_HEAP_KB="1024", OCAML_SA_GC_MAX_KB="1024",
 ENVS = {"growth": dict(OCAML_SA_GC_HEAP_KB="512", OCAML_SA_GC_POISON="1",
                        OCAML_SA_GC_VERBOSE="1"),
         "recursion": dict(OCAML_SA_GC_HEAP_KB="2048", OCAML_SA_GC_MAX_KB="2048",
-                          OCAML_SA_GC_POISON="1", OCAML_SA_GC_VERBOSE="1")}
+                          OCAML_SA_GC_POISON="1", OCAML_SA_GC_VERBOSE="1"),
+        # pages wants a heap it can scatter sentinels across, and no
+        # poison: poison mode deliberately skips the page return, so
+        # the differential run is the returning one.
+        "pages": dict(OCAML_SA_GC_HEAP_KB="8192", OCAML_SA_GC_VERBOSE="1")}
 OLD = ["28_partial_over", "29_tail_closures", "32_exn_basic", "33_exn_control",
        "34_exn_builtin", "35_exn_patterns", "36_exn_order", "59_lazy_basic",
        "60_lazy_exceptions", "61_lazy_patterns", "62_lazy_compare",
@@ -124,6 +128,92 @@ else:
         readings.append(f"unclosed channels finalised ({n} fds after 60 opens)")
     else:
         fails.append(f"fd finalise: exit {got.returncode}, {n} fds")
+
+# The page return itself, ours only, because stock has no verbose
+# line to compare against. The differential run above proves the
+# content survives; this proves pages actually went back, that the
+# switch and poison mode each stop the return without changing the
+# program's output, and that the resident set really falls -- a
+# return the kernel quietly ignored would pass every checksum.
+pages_bin = os.path.join(WORK, "pages")
+if os.path.exists(pages_bin):
+    def returned(env):
+        g = run([pages_bin], env)
+        vals = [int(x) for x in re.findall(rb"returned bytes (\d+)", g.stderr)]
+        free = [int(x) for x in re.findall(rb"free page bytes (\d+)", g.stderr)]
+        return g, vals, free
+    g, vals, free = returned(dict(OCAML_SA_GC_VERBOSE="1"))
+    g_off, vals_off, _ = returned(dict(OCAML_SA_GC_VERBOSE="1",
+                                       OCAML_SA_GC_NO_RETURN="1"))
+    g_poi, vals_poi, _ = returned(dict(OCAML_SA_GC_VERBOSE="1",
+                                       OCAML_SA_GC_POISON="1"))
+    if (max(vals, default=0) > 16 * 1048576 and max(free, default=0) > 0
+            and not any(vals_off) and not any(vals_poi)
+            and g.stdout == g_off.stdout == g_poi.stdout
+            and g.returncode == g_off.returncode == g_poi.returncode == 0):
+        readings.append(
+            f"free pages returned (peak {max(vals)//1048576} MiB in one "
+            f"collection, switch and poison return none, output identical)")
+    else:
+        fails.append(f"page return: returned {vals}, off {vals_off}, "
+                     f"poison {vals_poi}, exits {g.returncode}/"
+                     f"{g_off.returncode}/{g_poi.returncode}")
+    rss_src = os.path.join(WORK, "pages_rss.ml")
+    open(rss_src, "w").write("""
+let rss_kb () =
+  let ic = open_in "/proc/self/status" in
+  let rec go () =
+    match input_line ic with
+    | l when String.length l > 6 && String.sub l 0 6 = "VmRSS:" ->
+        Scanf.sscanf (String.sub l 6 (String.length l - 6)) " %d" (fun n -> n)
+    | _ -> go ()
+  in
+  let n = go () in close_in ic; n
+let garbage n = let b = Bytes.make n 'g' in Char.code (Bytes.get b (n-1))
+let () =
+  let keep = Array.make 160 "" in
+  let noise = ref 0 in
+  for i = 0 to 159 do
+    noise := !noise + garbage 393216;
+    keep.(i) <- String.make 1000 (Char.chr (33 + i mod 90))
+  done;
+  let before = rss_kb () in
+  Gc.full_major ();
+  let after = rss_kb () in
+  let ok = Array.mapi (fun i s -> s = String.make 1000 (Char.chr (33 + i mod 90))) keep
+           |> Array.for_all (fun b -> b) in
+  Printf.printf "%d %d %b %d\\n" before after ok !noise
+""")
+    build = run([os.path.join(HERE, "compile.sh"), rss_src,
+                 "-o", os.path.join(WORK, "pages_rss")])
+    if build.returncode != 0:
+        fails.append(f"pages_rss build: {build.stderr.decode()[-300:]}")
+    else:
+        g = run([os.path.join(WORK, "pages_rss")])
+        parts = g.stdout.decode().split()
+        before, after = int(parts[0]), int(parts[1])
+        # The same binary with the return switched off is the
+        # control: collections during the allocation loop already
+        # hand pages back, so "before" is shrunk before the final
+        # full_major and a before-after threshold measures the
+        # wrong thing (first reading: 14904 to 2060 KiB, a real
+        # 12.8 MiB fall under a 20 MiB bar). What must hold is
+        # that the returning run ends far below the control run
+        # and below its own before, sentinels intact in both.
+        g_off = run([os.path.join(WORK, "pages_rss")],
+                    dict(OCAML_SA_GC_NO_RETURN="1"))
+        off = g_off.stdout.decode().split()
+        after_off = int(off[1])
+        if (g.returncode == 0 and g_off.returncode == 0
+                and parts[2] == "true" and off[2] == "true"
+                and after < before and after_off - after > 20480):
+            readings.append(
+                f"RSS falls on collection ({before//1024} to "
+                f"{after//1024} MiB returning, {after_off//1024} MiB "
+                f"with return off, sentinels intact)")
+        else:
+            fails.append(f"pages_rss: exit {g.returncode}/{g_off.returncode}, "
+                         f"{g.stdout!r} vs off {g_off.stdout!r}")
 
 if fails:
     print("gc stress FAILED:")

@@ -182,6 +182,10 @@
 @const OCAML_GC_POISON = utf8:"OCAML_SA_GC_POISON"
 @const OCAML_GC_VERBOSE = utf8:"OCAML_SA_GC_VERBOSE"
 @const OCAML_GC_EVERY = utf8:"OCAML_SA_GC_EVERY"
+@const OCAML_GC_NORET = utf8:"OCAML_SA_GC_NO_RETURN"
+@const OCAML_GC_OLDGROW = utf8:"OCAML_SA_GC_OLD_GROW"
+@const OCAML_GC_RETKB = utf8:"OCAML_SA_GC_RETURN_KB"
+@const OCAML_GC_RETMAP = utf8:"mmap failed while returning free heap pages, errno "
 @const OCAML_GC_BADENV = utf8:"bad GC environment value (want a plain non-negative decimal): "
 @const OCAML_GC_MMAP = utf8:"mmap failed during GC setup, errno "
 @const OCAML_GC_MPROTECT = utf8:"mprotect failed while growing the heap, errno "
@@ -198,6 +202,13 @@
 @const OCAML_GC_V2 = utf8:": live words "
 @const OCAML_GC_V3 = utf8:", heap words "
 @const OCAML_GC_V4 = utf8:", pause ns "
+@const OCAML_GC_V5 = utf8:", bump words "
+@const OCAML_GC_V6 = utf8:", free words "
+@const OCAML_GC_V7 = utf8:", free blocks "
+@const OCAML_GC_V8 = utf8:", largest words "
+@const OCAML_GC_V9 = utf8:", free page bytes "
+@const OCAML_GC_V10 = utf8:", tail page bytes "
+@const OCAML_GC_V11 = utf8:", returned bytes "
 @const OCAML_M_BIG = utf8:"marshal scratch past its reservation (a value this size is past the small marshal model itself)"
 
 // ---------- the garbage collector ----------
@@ -371,7 +382,32 @@ L_7:
 L_EV:
     flags = or flags, 8
 L_7b:
+    noret = call @ocaml_gc_env(&OCAML_GC_NORET, 21)
+    o5 = sgt noret, 0
+    br o5 -> L_NORET, L_7c
+L_NORET:
+    flags = or flags, 16
+L_7c:
+    oldg = call @ocaml_gc_env(&OCAML_GC_OLDGROW, 20)
+    o6 = sgt oldg, 0
+    br o6 -> L_OLDG, L_7d
+L_OLDG:
+    flags = or flags, 32
+L_7d:
     store st+128, flags as i64
+    // The smallest whole-page span the sweep hands back, in KiB,
+    // at state+832. 64 KiB keeps the mmap calls to a few hundred
+    // a collection at most; the knob exists so a reading can move
+    // the threshold without rebuilding, not as tuning anyone is
+    // expected to do.
+    retkb = call @ocaml_gc_env(&OCAML_GC_RETKB, 21)
+    r1 = slt retkb, 0
+    br r1 -> L_R1, L_R2
+L_R1:
+    retkb = 64
+L_R2:
+    retb = mul retkb, 1024
+    store st+832, retb as i64
     cap = mul max_kb, 1024
     cap = add cap, 4095
     cap = and cap, -4096
@@ -2503,6 +2539,53 @@ L_P:
     return 0
 
 
+// Hand the whole pages inside [lo0, hi0) back to the kernel and
+// answer how many whole-page bytes the span held, returned or not.
+// Remapping the span MAP_FIXED with fresh anonymous pages is
+// MADV_DONTNEED spelled with the externs this runtime already has:
+// the resident pages go at once, and the next touch is an ordinary
+// zero-page fault, so the allocator needs no ledger of what was
+// returned and no reprotect on its fast path. 16434 is
+// MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED, prot 3 the
+// read-write the heap was committed with. A span under the
+// threshold at state+832 stays resident, because a syscall per
+// page would cost more pause than the pages are worth. A refused
+// mmap is fatal rather than shrugged off, unlike the shrink
+// mprotect: MAP_FIXED may already have unmapped part of the span
+// when it fails, and carrying on over a hole in the heap would
+// turn a loud kernel refusal into silent corruption later.
+// state+816 accumulates the bytes actually returned this cycle.
+@ocaml_gc_return_span(st: i64, lo0: i64, hi0: i64, doit: i64) -> i64:
+L_ENTRY:
+    lo = add lo0, 4095
+    lo = and lo, -4096
+    hi = and hi0, -4096
+    len = sub hi, lo
+    z = sle len, 0
+    br z -> L_NONE, L_CHK
+L_NONE:
+    return 0
+L_CHK:
+    br doit -> L_TH, L_OUT
+L_TH:
+    th = load st+832 as i64
+    small = slt len, th
+    br small -> L_OUT, L_GO
+L_GO:
+    r = call @mmap(lo, len, 3, 16434, -1, 0)
+    bad = ne r, lo
+    br bad -> L_BAD, L_OK
+L_BAD:
+    e = sub 0, r
+    q = call @ocaml_gc_fatal_num(&OCAML_GC_RETMAP, 51, e)
+    return 0
+L_OK:
+    acc = load st+816 as i64
+    acc = add acc, len
+    store st+816, acc as i64
+L_OUT:
+    return len
+
 @ocaml_gc_collect(st: i64) -> void:
 L_ENTRY:
     t0 = call @sa_time_instant_ns()
@@ -2674,6 +2757,71 @@ L_SHRINK:
 L_SHRUNK:
     store st+8, keep as i64
 L_STATS:
+    // Return the interior, not just the tail. The mprotect above
+    // almost never fires on a real heap: the bump pointer only
+    // retreats over a dead run at the very end, and a catalog
+    // parse scatters long-lived objects to the end of the bump
+    // region, so keep = bump + twice live sits above the committed
+    // size while most of the heap is dead space inside it, every
+    // page of it written during the parse and therefore resident.
+    // The sweep has just coalesced that space into free runs, and
+    // the only runs that can hold a whole page are the large list
+    // and the carve block (a bucket run is at most 128 words), so
+    // one walk of those two returns each run's whole pages past
+    // its first. The first page stays because the free header --
+    // size, next -- lives in the run's first 16 bytes, and that
+    // header is all anything reads before reuse: the next sweep
+    // steps over a free run by its size alone, carve and split
+    // write a remainder header before touching anything else, and
+    // allocation writes the block header first, so landing on a
+    // returned page is a zero-page fault and nothing more. The
+    // virgin stretch past the bump pointer goes too, because a
+    // bump pointer that just retreated over a dead tail left
+    // touched pages behind it that the shrink rule may be keeping.
+    // Poison mode skips the return whole: the 0x5a fill is the
+    // evidence that mode exists to leave, and a zero page reads as
+    // a legal empty word where poison would have caught the
+    // dangling pointer. OCAML_SA_GC_NO_RETURN skips it too, so an
+    // A/B shares one binary; the whole-page readings at state+808
+    // (free runs) and state+824 (tail) are counted either way,
+    // because they are what says how much there was to take.
+    noret = and flags, 18
+    doit = eq noret, 0
+    store st+816, 0 as i64
+    freepg = 0
+    cur = load st+136 as i64
+L_RL:
+    zr = eq cur, 0
+    br zr -> L_RCARVE, L_RONE
+L_RONE:
+    rsize = load cur+0 as i64
+    rnxt = load cur+8 as i64
+    rlo = add cur, 16
+    rbytes = mul rsize, 8
+    rhi = add cur, rbytes
+    whole = call @ocaml_gc_return_span(st, rlo, rhi, doit)
+    freepg = add freepg, whole
+    cur = add rnxt, 0
+    jmp L_RL
+L_RCARVE:
+    rc = load st+776 as i64
+    zrc = eq rc, 0
+    br zrc -> L_RTAIL, L_RCONE
+L_RCONE:
+    rcsize = load rc+0 as i64
+    rcl = add rc, 16
+    rcb = mul rcsize, 8
+    rch = add rc, rcb
+    cwhole = call @ocaml_gc_return_span(st, rcl, rch, doit)
+    freepg = add freepg, cwhole
+L_RTAIL:
+    store st+808, freepg as i64
+    rbump = load st+16 as i64
+    rcomm = load st+8 as i64
+    tlo = add base, rbump
+    thi = add base, rcomm
+    tailpg = call @ocaml_gc_return_span(st, tlo, thi, doit)
+    store st+824, tailpg as i64
     store st+96, live as i64
     store st+152, live_b as i64
     store st+160, free_w as i64
@@ -2714,6 +2862,31 @@ L_V:
     call @ocaml_eprint_i64(hw)
     g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
     call @ocaml_eprint_i64(pause)
+    // The shape behind the resident set, on the same line: bump
+    // says how far the live set is scattered, free words and the
+    // largest run say how the dead space is cut up, and the page
+    // counts say how much of it whole pages could take and did.
+    // Without these a heap reading cannot tell a big live set from
+    // a small one rattling in pages nobody handed back.
+    v5 = call @sa_io_write_all(3, &OCAML_GC_V5, 13)
+    vbump = load st+16 as i64
+    vbw = lshr vbump, 3
+    call @ocaml_eprint_i64(vbw)
+    v6 = call @sa_io_write_all(3, &OCAML_GC_V6, 13)
+    call @ocaml_eprint_i64(free_w)
+    v7 = call @sa_io_write_all(3, &OCAML_GC_V7, 14)
+    call @ocaml_eprint_i64(free_b)
+    v8 = call @sa_io_write_all(3, &OCAML_GC_V8, 16)
+    call @ocaml_eprint_i64(largest)
+    v9 = call @sa_io_write_all(3, &OCAML_GC_V9, 18)
+    vfp = load st+808 as i64
+    call @ocaml_eprint_i64(vfp)
+    v10 = call @sa_io_write_all(3, &OCAML_GC_V10, 18)
+    vtp = load st+824 as i64
+    call @ocaml_eprint_i64(vtp)
+    v11 = call @sa_io_write_all(3, &OCAML_GC_V11, 17)
+    vrt = load st+816 as i64
+    call @ocaml_eprint_i64(vrt)
     h = call @sa_io_write_all(3, &OCAML_NL, 1)
 L_E:
     return
@@ -2873,7 +3046,7 @@ L_NONE:
 // the result. Now a crowded heap grows to four times its
 // live bytes, which is where doubling would have put a genuinely
 // full heap anyway, and a heap that is merely fragmented grows by
-// the request plus a live-sized headroom, at least 16 MiB. The
+// the request plus 16 MiB, not by a live set it no longer has. The
 // multiplier is four rather than stock's two-and-a-bit because
 // every collection here is a full stop-the-world mark of the live
 // set: room is the only thing that amortizes it, and a tighter
@@ -2899,6 +3072,25 @@ L_LIVE:
     live = load st+96 as i64
     liveb = mul live, 8
     want = mul liveb, 4
+    // The fragmented arm buys the request plus 16 MiB, not the
+    // request plus a live set. The live reading here is the last
+    // collection's, and on a catalog parse that is the peak: the
+    // garbage is already dead but not yet collected when a large
+    // request finds no contiguous run, so the old rule paid a
+    // whole peak live set of fresh space for one request and the
+    // heap only ever ratcheted up. A genuinely crowded heap is
+    // not this arm's problem -- four times live above still wins
+    // whenever it is bigger, which is exactly when the live set
+    // is most of what is committed. 16 MiB of headroom keeps
+    // mprotect rare without pricing growth by history, and the
+    // sweep returning free pages is what makes the smaller
+    // committed size show up in the resident set at all.
+    // OCAML_SA_GC_OLD_GROW restores the live-sized slack for an
+    // A/B in one binary.
+    slack = 16777216
+    oldg = and flags, 32
+    br oldg -> L_SL0, L_SL2
+L_SL0:
     slack = add liveb, 0
     small = slt slack, 16777216
     br small -> L_SL1, L_SL2
@@ -8708,6 +8900,54 @@ L_NEW:
 @ocaml_m_release(s: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    // The pool keeps the reservations, not the pages. A catalog
+    // marshal touches tens of MiB of sharing table and buffer, and
+    // smaps showed those pages still resident long after the value
+    // was written -- the second largest anonymous region in a
+    // clean ococ start. Nothing in a released scratch is read
+    // again (the next call rewrites the buffer, the stack and the
+    // table before it trusts any of them), so each committed
+    // region goes back the same way free heap pages do, and the
+    // next marshal faults back only what it touches. Regions
+    // under a MiB stay, because a program marshalling small values
+    // in a loop should not pay four mmaps a call for pages it is
+    // about to touch again.
+    flags = load st+128 as i64
+    noret = and flags, 16
+    br noret -> L_POOL, L_R8
+L_R8:
+    com = load s+16 as i64
+    big = sge com, 1048576
+    br big -> L_R8G, L_R32
+L_R8G:
+    base = load s+8 as i64
+    hi = add base, com
+    w = call @ocaml_gc_return_span(st, base, hi, 1)
+L_R32:
+    com = load s+40 as i64
+    big = sge com, 1048576
+    br big -> L_R32G, L_R56
+L_R32G:
+    base = load s+32 as i64
+    hi = add base, com
+    w = call @ocaml_gc_return_span(st, base, hi, 1)
+L_R56:
+    com = load s+64 as i64
+    big = sge com, 1048576
+    br big -> L_R56G, L_R80
+L_R56G:
+    base = load s+56 as i64
+    hi = add base, com
+    w = call @ocaml_gc_return_span(st, base, hi, 1)
+L_R80:
+    com = load s+88 as i64
+    big = sge com, 1048576
+    br big -> L_R80G, L_POOL
+L_R80G:
+    base = load s+80 as i64
+    hi = add base, com
+    w = call @ocaml_gc_return_span(st, base, hi, 1)
+L_POOL:
     h = load st+1216 as i64
     store s+0, h as i64
     store st+1216, s as i64
