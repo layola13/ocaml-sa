@@ -239,6 +239,8 @@ DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.*)$")
 CALL = re.compile(r"call @([A-Za-z0-9_]+)")
 REG = re.compile(r"\b(v_[A-Za-z0-9_]+|t\d+)\b")
 MIRROR_REG = re.compile(r"^store v_shadow\+(\d+), ([A-Za-z_][A-Za-z0-9_]*) as i64$")
+RELOAD_REG = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*) = load v_shadow\+(\d+) as i64$")
 
 
 def check_shadow_reuse(name, func, body, fails):
@@ -286,6 +288,12 @@ def check_shadow_reuse(name, func, body, fails):
                 fails.append(f"{name}: {func} mirrors {mreg[k]} to two slots")
             regs_of.setdefault(mslot[k], set()).add(mreg[k])
             continue
+        m = RELOAD_REG.match(line)
+        if m and m.group(1) != "v_shadow":
+            kind[k] = "reload"
+            mreg[k] = m.group(1)
+            mslot[k] = int(m.group(2)) // 8
+            continue
         if line.startswith("jmp "):
             kind[k] = "jmp"
             targets[k] = (line[4:].strip(),)
@@ -310,11 +318,21 @@ def check_shadow_reuse(name, func, body, fails):
         if cm:
             fn = cm.group(1)
             collects[k] = fn not in ("ocaml_gc_shadow_push",
-                                     "ocaml_gc_shadow_push_st") \
+                                     "ocaml_gc_shadow_push_st",
+                                     "ocaml_modify_st") \
                 and not fn.startswith("sa_math_")
         elif "call_indirect " in line or rhs.startswith("call "):
             collects[k] = True
         argbuf[k] = line.startswith("store v_argbuf+")
+    for k in range(n):
+        if kind[k] == "reload":
+            if mreg[k] not in slot_of:
+                fails.append(f"{name}: {func} reloads {mreg[k]}, "
+                             "which nothing mirrors")
+            elif slot_of[mreg[k]] != mslot[k]:
+                fails.append(f"{name}: {func} reloads {mreg[k]} from "
+                             f"slot {mslot[k]}, not its own "
+                             f"{slot_of[mreg[k]]}")
     shared = sum(1 for rs in regs_of.values() if len(rs) > 1)
     if not slot_of:
         return shared
@@ -367,6 +385,16 @@ def check_shadow_reuse(name, func, body, fails):
                 continue
             if kind[k] == "label":
                 continue
+            if kind[k] == "reload":
+                # The reload reads the slot, so the register is in
+                # danger just before it even when no call is ahead:
+                # a register live and stale past its last call is
+                # exactly the one the old licence would have let a
+                # neighbour's mirror clobber.
+                live.add(mreg[k])
+                danger.add(mreg[k])
+                live.add("v_shadow")
+                continue
             if defn[k]:
                 live.discard(defn[k])
                 danger.discard(defn[k])
@@ -402,6 +430,50 @@ def check_shadow_reuse(name, func, body, fails):
 
     for b in range(nb):
         walk(b, note)
+    # The other direction, on the same graph: may-stale forward.
+    # A collection point stales every mirrored register, a
+    # definition or a reload freshens its own, and no use of a
+    # stale register may stand without a reload in front of it.
+    # Mirrored registers are the ones this text can name as values;
+    # the generator knows the rest (carry fields ride their block,
+    # and a value whose mirror the analysis pruned had no danger
+    # use to begin with), so this holds the emitted shape to the
+    # contract without pretending to re-derive the classification.
+    stale_in = [None] * nb
+    stale_in[0] = frozenset()
+
+    def forward(b, check=False):
+        stale = set(stale_in[b])
+        for k in range(starts[b], starts[b + 1] if b + 1 < nb else n):
+            if kind[k] in ("label", "mirror"):
+                continue
+            if kind[k] == "reload":
+                stale.discard(mreg[k])
+                continue
+            if check:
+                for r in ops[k]:
+                    if r in stale:
+                        fails.append(
+                            f"{name}: {func} uses stale {r} in "
+                            f"{body[k]!r} with no reload in front")
+            if collects[k]:
+                stale = set(slot_of)
+            if defn[k]:
+                stale.discard(defn[k])
+        return frozenset(stale)
+
+    q = [0]
+    while q:
+        b = q.pop()
+        out = forward(b)
+        for s_ in succ[b]:
+            new = out if stale_in[s_] is None else stale_in[s_] | out
+            if new != stale_in[s_]:
+                stale_in[s_] = new
+                q.append(s_)
+    for b in range(nb):
+        if stale_in[b] is not None:
+            forward(b, check=True)
     return shared
 
 
@@ -561,8 +633,54 @@ def run(cmd, timeout=180):
     return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
 
+def check_reload_counterexamples(fails):
+    """The checker itself, against the shapes it exists for.
+
+    The counterexample that forced reloads into the danger set: A
+    lives across a call and is used after it, B's mirror lands
+    between the call and A's reload, and no call stands ahead, so
+    the old licence saw no interference and the two could share a
+    slot with the reload reading B. That body must fail, the same
+    body with B in its own slot must pass, and a stale use with no
+    reload at all must fail too -- a checker nobody has watched
+    catch anything is decoration."""
+    def body(bslot, reload=True):
+        lines = ["L_ENTRY:",
+                 "v_a = call @ocaml_alloc(1)",
+                 "store v_shadow+0, v_a as i64",
+                 "t1 = call @ocaml_apply(v_a)",
+                 "v_b = add t1, 0",
+                 f"store v_shadow+{8 * bslot}, v_b as i64"]
+        if reload:
+            lines.append("v_a = load v_shadow+0 as i64")
+        lines += ["t2 = load v_a+0 as i64",
+                  "t3 = load v_b+0 as i64",
+                  "t4 = add t2, t3",
+                  "return t4"]
+        return lines
+    bad = []
+    check_shadow_reuse("self", "shared_stale", body(0), bad)
+    if not any("still in danger" in f for f in bad):
+        fails.append(f"self: the shared-slot counterexample passed: {bad}")
+    good = []
+    check_shadow_reuse("self", "own_slot", body(1), good)
+    if good:
+        fails.append(f"self: the correct body failed: {good}")
+    stale = []
+    check_shadow_reuse("self", "no_reload", body(1, reload=False), stale)
+    if not any("stale v_a" in f for f in stale):
+        fails.append(f"self: a stale use without a reload passed: {stale}")
+    wrong = body(1)
+    wrong[6] = "v_a = load v_shadow+8 as i64"
+    bad2 = []
+    check_shadow_reuse("self", "wrong_slot", wrong, bad2)
+    if not any("not its own" in f for f in bad2):
+        fails.append(f"self: a reload from the wrong slot passed: {bad2}")
+
+
 def main():
     fails = []
+    check_reload_counterexamples(fails)
     for name, (source, absent, present) in sorted(CASES.items()):
         path = os.path.join(WORK, name + ".ml")
         with open(path, "w") as fh:

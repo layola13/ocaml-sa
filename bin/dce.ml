@@ -555,10 +555,16 @@ let blob_of parts =
        named helper is, which only the linked program can say)
      8 proved dead by classification itself (an exception check
        the graph shows a later check, or the return, already makes;
-       the worklist never keeps it) *)
+       the worklist never keeps it)
+     9 shadow reload (arg: register; the generator's lazy reload of
+       a value a collection point may have moved. It waits on its
+       register like a pure definition, but it is not one: the
+       mirror walk reads it as a danger use of the slot, the
+       exception-check pass steps over it, and emission renumbers
+       its slot with the mirrors) *)
 let cls_trivia = 0 and cls_root = 1 and cls_pure = 2 and cls_shadow = 3
 and cls_slot_store = 4 and cls_carry_store = 5 and cls_fresh = 6
-and cls_apply = 7 and cls_dead = 8
+and cls_apply = 7 and cls_dead = 8 and cls_reload = 9
 
 type classification = {
   c_blob : bytes;
@@ -1703,7 +1709,12 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   for k = 0 to nbody - 1 do
     if st_a.(k) >= 0 then st_e.(k) <- nt_find names text st_a.(k) st_b.(k);
     if ld_a.(k) >= 0 then ld_e.(k) <- nt_find names text ld_a.(k) ld_b.(k);
-    if def_e.(k) >= 0 then begin
+    if def_e.(k) >= 0 && ld_e.(k) <> shadow_e then begin
+      (* A shadow reload is not a second definition in the sense
+         this table asks about: it hands back the same block the
+         allocation made, so a fresh block stays fresh and a carry
+         block stays the carry block however often a call in between
+         made the generator read the slot again. *)
       let r = (entry def_e.(k)).sn_reg in
       def_k.(r) <- if def_k.(r) = -1 then k else -2
     end
@@ -1987,16 +1998,21 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                it.i_name (line_text k)));
     (* The carry guards are the same idea at a smaller scale: the
        incoming block is only loaded field by field, and the outgoing
-       one is only filled, mirrored and returned. *)
+       one is only filled, mirrored and returned. Both blocks are
+       rooted values, so each may also be mirrored into its slot and
+       reloaded from it; the slot is the frame's own, which is not an
+       escape in any sense the field liveness cares about. *)
     (match edge_in with
      | Some src
        when carry_param_e >= 0
             && (def_e.(k) = carry_param_e || !flags land 2 <> 0) ->
          let ok =
-           def_e.(k) >= 0
-           && (span_is_name_between rhs_a.(k) tb.(k) "add " carry_param_e
-                 ", 0"
-              || (ld_e.(k) = carry_param_e && ld_slot_b.(k) < 0))
+           (st_a.(k) >= 0 && st_e.(k) = shadow_e)
+           || (def_e.(k) >= 0
+               && (span_is_name_between rhs_a.(k) tb.(k) "add " carry_param_e
+                     ", 0"
+                  || (ld_e.(k) = carry_param_e && ld_slot_b.(k) < 0)
+                  || (def_e.(k) = carry_param_e && ld_e.(k) = shadow_e)))
          in
          if not ok then
            trip_carry src (fun () ->
@@ -2006,6 +2022,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     (if carry_out_e >= 0 && !flags land 4 <> 0 then
        let ok =
          if st_a.(k) >= 0 then st_e.(k) = carry_out_e || st_e.(k) = shadow_e
+         else if def_e.(k) = carry_out_e && ld_e.(k) = shadow_e then true
          else
            span_is_name_between ta.(k) tb.(k) "return " carry_out_e ""
        in
@@ -2056,6 +2073,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 pa := (reg_of def_e.(k), target) :: !pa;
                 (cls_apply, i)
             | None -> (cls_root, 0))
+        else if ld_e.(k) = shadow_e && ld_slot_b.(k) < 0 then
+          (cls_reload, reg_of def_e.(k))
         else if ld_a.(k) >= 0 || addr_of k <> None || begin
                   (* [is_integer] on the right-hand side, trimmed
                      again because a definition may spell extra
@@ -2103,7 +2122,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
          carry_loads := ld_off.(k) :: !carry_loads;
          load.(k) <- -(i + 1)
        end);
-    if tag = cls_pure || tag = cls_shadow || tag = cls_fresh then begin
+    if tag = cls_pure || tag = cls_shadow || tag = cls_fresh || tag = cls_reload then begin
       by_r.(!nby) <- a;
       by_k.(!nby) <- k;
       incr nby
@@ -2263,6 +2282,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         not
           (call_is k "ocaml_gc_shadow_push"
           || call_is k "ocaml_gc_shadow_push_st"
+          || call_is k "ocaml_modify_st"
           || span_starts text call_a.(k) call_b.(k) "sa_math_")
       else
         (* Generated code calls through names today, but an indirect
@@ -2532,6 +2552,29 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
             for k = bstop b - 1 downto bstart.(b) do
               let tag = Char.code (Bytes.get cls k) in
               if tag = cls_shadow then note k
+              else if tag = cls_reload then begin
+                (* A reload reads the slot, so the register is in
+                   danger just before it however the danger set
+                   stood: that one sentence keeps the mirror the
+                   reload needs, and it is also the whole of the new
+                   colouring licence. A register live and stale but
+                   past its last call is not in danger under the old
+                   definition, so a mirror store between the call
+                   and its reload saw no interference and the two
+                   could share a slot, with the reload reading the
+                   other register's value. The reload line in the
+                   text makes the register dangerous at that store,
+                   and the greedy colouring needs no second analysis
+                   to agree with the generator's. *)
+                let r = arg.(k) in
+                if r >= 0 && r < nregs0 then begin
+                  set live r;
+                  set danger r
+                end;
+                for i = op_start.(k) to op_start.(k + 1) - 1 do
+                  set live !operands.(i)
+                done
+              end
               else if tag <> cls_trivia then begin
                 if def_e.(k) >= 0 then begin
                   let r = (entry def_e.(k)).sn_reg in
@@ -2886,7 +2929,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                both, each label referenced once. *)
             let src = ref (-1) in
             let j = ref (ci - 1) in
-            while !j >= 0 && st_a.(!j) >= 0 do decr j done;
+            (* Stores and loads may sit between the call and the
+               check now: the generator reloads a fresh block's
+               fields from their slots between the allocation and
+               the stores, and a load can no more raise or clear the
+               flag than a store can. No label can be here either
+               way, which is the fact the scan exists to prove. *)
+            while !j >= 0 && (st_a.(!j) >= 0 || ld_a.(!j) >= 0) do decr j done;
             if !j >= 0 && call_a.(!j) >= 0 then src := !j
             else if
               !j >= 0 && is_label !j && refs.(!j) = 1
@@ -2894,7 +2943,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
             then begin
               let lok = !j in
               let j2 = ref (lok - 1) in
-              while !j2 >= 0 && st_a.(!j2) >= 0 do decr j2 done;
+              while !j2 >= 0 && (st_a.(!j2) >= 0 || ld_a.(!j2) >= 0) do decr j2 done;
               if
                 !j2 >= 2 && call_is !j2 "ocaml_run_bounce"
                 && is_label (!j2 - 1) && refs.(!j2 - 1) = 1
@@ -3037,7 +3086,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                          done;
                          !clean
                        end
-                  else if def_e.(k) >= 0 && tag = cls_pure then begin
+                  else if def_e.(k) >= 0 && (tag = cls_pure || tag = cls_reload) then begin
                     if ld_a.(k) >= 0 then
                       ld_e.(k) >= 0
                       &&
@@ -3190,7 +3239,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-8"
+let summary_version = "dce-summary-9"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -4721,8 +4770,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
              function -- wait on their register and need nothing
              here; they fall through first so the scan does not
              ask five questions of every line. *)
-          if tag >= cls_pure && tag <= cls_fresh
-             && tag <> cls_slot_store && tag <> cls_carry_store then ()
+          if (tag >= cls_pure && tag <= cls_fresh
+              && tag <> cls_slot_store && tag <> cls_carry_store)
+             || tag = cls_reload then ()
           else if tag = cls_trivia then Bytes.unsafe_set g.g_kept k '\x01'
           else if tag = cls_root then push_instr id k
           else if tag = cls_apply
@@ -5188,27 +5238,59 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                    second scan builds rewrites for moved mirrors
                    alone. *)
                 let scan_mirrors f =
+                  (* Mirrors and reloads in one scan, because they name
+                     the same slots and a renumbering that moved one
+                     without the other would have the reload reading a
+                     neighbour's value. A reload's prefix carries its
+                     register, so the callback receives it as written
+                     rather than as a constant. A slot only a reload
+                     names still counts as present: the mirror walk
+                     should have kept its mirror, and if some other
+                     pass deleted it the frame must not shrink the
+                     slot away underneath the load. *)
                   for b = 0 to n - 1 do
+                    let tag = Char.code (Bytes.unsafe_get c.c_blob b) in
                     if
                       Bytes.unsafe_get g.g_kept b <> '\x00'
-                      && Char.code (Bytes.unsafe_get c.c_blob b)
-                         = cls_shadow
+                      && (tag = cls_shadow || tag = cls_reload)
                     then begin
                       let a, z = line_range text p (it.i_head + 1 + b) in
-                      let pat = "    store v_shadow+" in
-                      if not (span_starts a z pat) then ok := false
+                      if tag = cls_shadow then begin
+                        let pat = "    store v_shadow+" in
+                        if not (span_starts a z pat) then ok := false
+                        else begin
+                          let off, e = digits (a + String.length pat) z in
+                          if
+                            off < 0 || off mod 8 <> 0 || off / 8 >= size
+                            || e >= z || text.[e] <> ','
+                          then ok := false
+                          else f b (off / 8) pat e z
+                        end
+                      end
                       else begin
-                        let off, e = digits (a + String.length pat) z in
-                        if
-                          off < 0 || off mod 8 <> 0 || off / 8 >= size
-                          || e >= z || text.[e] <> ','
-                        then ok := false
-                        else f b (off / 8) e z
+                        let pat = " = load v_shadow+" in
+                        let rec find i =
+                          if i + String.length pat > z then -1
+                          else if span_starts i z pat then i
+                          else find (i + 1)
+                        in
+                        let i = find a in
+                        if i < 0 then ok := false
+                        else begin
+                          let d = i + String.length pat in
+                          let off, e = digits d z in
+                          if
+                            off < 0 || off mod 8 <> 0 || off / 8 >= size
+                            || e >= z || text.[e] <> ' '
+                          then ok := false
+                          else
+                            f b (off / 8) (String.sub text a (d - a)) e z
+                        end
                       end
                     end
                   done
                 in
-                scan_mirrors (fun _ slot _ _ ->
+                scan_mirrors (fun _ slot _ _ _ ->
                     Bytes.unsafe_set present slot '\x01');
                 if not !ok then [||]
                 else begin
@@ -5350,13 +5432,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                                    8 * !next, z, z ) )
                              :: !rs
                        | None -> ());
-                      scan_mirrors (fun b slot e z ->
+                      scan_mirrors (fun b slot pat e z ->
                           if mapping.(slot) <> slot then
                             rs :=
                               ( b, false,
-                                `Pieces
-                                  ( "    store v_shadow+",
-                                    8 * mapping.(slot), e, z ) )
+                                `Pieces (pat, 8 * mapping.(slot), e, z) )
                               :: !rs)
                     end;
                     let a = Array.of_list !rs in
@@ -5476,9 +5556,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        rather than implied by the version, since it is a knob and
        not a shape. *)
     Buffer.add_string b
-      (if not shadow_shrink then "ocaml-sa-kept-4-noshadow\n"
+      (if not shadow_shrink then "ocaml-sa-kept-5-noshadow\n"
        else
-         "ocaml-sa-kept-4"
+         "ocaml-sa-kept-5"
          ^ (if shadow_reuse then "" else "-noreuse")
          ^ (if shadow_inline then
               "-inl" ^ string_of_int shadow_inline_max

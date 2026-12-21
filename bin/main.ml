@@ -354,6 +354,8 @@ let require_value loc what env t =
 
 (* ---------- emitter state ---------- *)
 
+type reg_kind = Value | Raw
+
 type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               bounce : string; mutable max_args : int;
               mutable handler : string option; mutable lines : int;
@@ -361,7 +363,9 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               shadow_slots : (string, int) Hashtbl.t;
               mutable shadow_n : int;
               mutable shadow_on : bool;
-              mutable scalar_loads : string list;
+              reg_kind : (string, reg_kind) Hashtbl.t;
+              carry_fields : (string, string * int) Hashtbl.t;
+              mutable reload_n : int;
               (* What the emitter knows about the shape of the function
                  so far, which is what lets it not write control flow
                  that says nothing. A census of ococ's chunks put
@@ -428,9 +432,17 @@ let new_func bounce =
     handler = None; lines = 0; fresh_root = true;
     shadow_slots = Hashtbl.create 32; shadow_n = 0;
     shadow_on = true;
-    scalar_loads =
-      List.map (fun off -> "load " ^ bounce ^ off)
-        [ "+24 as i64"; "+40 as i64"; "+16568 as i64"; "+16576 as i64" ];
+    reg_kind =
+      (let t = Hashtbl.create 64 in
+       (* The bounce buffer moves out of the heap in the IO section;
+          until then it is the one block the collector must not move,
+          and Raw is what keeps every function from rooting it. *)
+       Hashtbl.add t bounce Raw;
+       List.iter (fun r -> Hashtbl.add t r Raw)
+         [ "v_shadow"; "v_shadow_st"; "v_shadow_top"; "v_argbuf";
+           "v_gcstate" ];
+       t);
+    carry_fields = Hashtbl.create 8; reload_n = 0;
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
     exn_ret = false; recur_at = None; recur_used = false; bounced = false;
     uses_gc_state = false; uses_shadow_top = false;
@@ -447,142 +459,273 @@ let fresh_label f base =
   f.lab <- f.lab + 1;
   "L_" ^ base ^ "_" ^ string_of_int f.lab
 
-(* Shadow-stack mirroring lives here, in the one exit every emitted
-   instruction passes through, because the alternative -- teaching
-   three hundred emission sites which of their registers are roots
-   -- is a list that goes stale the first time someone adds a site.
-   A heap value can only arrive in a register three ways: a load, a
-   call result, or the add-x-0 copy this compiler uses instead of a
-   move. Everything else is arithmetic on words that have already
-   lost their pointerhood. The rule is a blacklist on purpose: an
-   instruction shape this function does not recognize gets mirrored,
-   so a future emission site errs toward retaining an object, never
-   toward losing one.
+(* Exact roots, for a collector that will move objects.
 
-   The exceptions are few and named. A code pointer must never look
-   like a root -- [emit_closure] names its one vtable load in
-   [scalar_loads] before it writes it, because the address-of line
-   is already scalar here and the load is the line that would
-   otherwise mirror a code address into the frame -- the float
-   math externs answer in f64 registers the
-   backend will not store as i64, the bounce flag and identifier
-   counter are plain integers read on every call, and the shadow
-   stack's own bookkeeping is not heap. Scalar calls that do get
-   mirrored (a string length, a comparison) cost one store and are
-   rejected by the marker's range and bitmap checks; that is the
-   contract, positions precise and contents conservative, and it is
-   also what makes a float bit pattern in a slot harmless.
+   The shadow stack used to be conservative in its contents: [mirror]
+   blacklisted the shapes it knew were scalars and mirrored
+   everything else, so a float bit pattern or a string length could
+   sit in a root slot and the marker's range and bitmap checks threw
+   it out. A moving collector writes the slot back, and that ends
+   the arrangement -- a bit pattern that happens to land on a
+   nursery object would be rewritten, which is the user's Int64
+   being edited by the garbage collector. So every register now
+   carries a kind, decided where the information exists:
 
-   Slots are per register name and the frame size is known by the
-   time the function prints, the same trick max_args already uses.
-   A register later reassigned with a scalar leaves a stale slot
-   behind, which retains at most one object until the frame dies;
-   clearing on every scalar write would cost more than it saves and
-   would need the same blacklist to be exact, which it is not. *)
-(* A match rather than a list scan, and the shadow slots a table
-   rather than an association list whose length was also the next
-   slot number: [mirror] runs on every instruction the compiler
-   emits, and a function with a thousand registers made every new
-   slot walk the thousand before it. The numbering is unchanged --
-   first mirror, next number -- so this part moves no text. *)
+   - [Value] is a legal OCaml word: a tagged immediate, the 0
+     sentinel, or a real heap block. Only these get a shadow slot,
+     and only these are reloaded after a collection point.
+   - [Raw] is everything else: float bits, bare sized ints, header
+     words, untagged lengths and indices, code pointers, derived
+     interior addresses, the bounce buffer and GC state, counters.
+
+   Arithmetic and constants are Raw by shape. Loads are the
+   ambiguous case -- the same spelling reads a record field and a
+   float's bits -- so a load site says which it is through
+   [emit_value] or [emit_raw], and a load that says neither is a
+   compile-time error rather than a guess. Call results come from
+   the table below, and a target the table does not name is an
+   error too: defaulting to Value rewrites fake pointers, defaulting
+   to Raw loses roots, and there is no safe direction to guess in.
+   The add-x-0 copy inherits its source's kind, except where the
+   site knows better than the source does -- a join register whose
+   one arm is a constant and whose other arm is a block is a Value,
+   and the site says so, because every definition of a Value
+   register has to reach the slot or a reload on the constant path
+   would read whatever the slot held before.
+
+   A register keeps one kind for its whole life. Redefining a Value
+   register with a scalar (or the reverse) is refused here, where
+   the fix is a fresh name, instead of surfacing as a reload that
+   overwrites a live scalar with a stale slot. Two shapes that used
+   to mix kinds in one register -- the array read that loaded a word
+   before asking the tag, and the array write that joined bits and
+   a value before storing -- now ask first and keep the arms apart.
+
+   Carry fields are the one Value without a slot. An init chunk can
+   carry hundreds of them, and a mirror each was measured pushing
+   chunks over the line limit on bookkeeping alone; they are rooted
+   through the carry block, whose fields the collector updates, so
+   their reload reads the field again instead of a slot. The reload
+   pass knows the difference through [f.carry_fields]. *)
+
+(* What each runtime helper hands back. Value helpers answer with a
+   block or a tagged word the OCaml layer receives directly; Raw
+   helpers answer with an untagged int, a status, float bits or
+   nothing anyone reads. Generated code (ocaml_fn_, ocaml_init_)
+   always answers with a Value, and sa_math_ with float bits. *)
+let call_kinds =
+  let t = Hashtbl.create 256 in
+  let add k names = List.iter (fun n -> Hashtbl.replace t n k) names in
+  add Value
+    [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_apply"; "ocaml_run_bounce";
+      "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
+      "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
+      "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_digest_from_hex";
+      "ocaml_digest_to_hex"; "ocaml_ephe_create"; "ocaml_ephe_get";
+      "ocaml_getenv"; "ocaml_i64_to_string"; "ocaml_itimer";
+      "ocaml_lazy_force"; "ocaml_lazy_from_val"; "ocaml_lazy_map";
+      "ocaml_lazy_map_val"; "ocaml_list_append"; "ocaml_lit_float";
+      "ocaml_lit_sized"; "ocaml_lit_string"; "ocaml_marshal_in";
+      "ocaml_marshal_out"; "ocaml_md5_string"; "ocaml_pty_op";
+      "ocaml_pty_read"; "ocaml_pty_spawn"; "ocaml_pty_write";
+      "ocaml_random_seed"; "ocaml_raw_argv"; "ocaml_raw_exe";
+      "ocaml_raw_getcwd"; "ocaml_raw_open"; "ocaml_raw_readdir";
+      "ocaml_raw_seek"; "ocaml_sigpending"; "ocaml_sigprocmask";
+      "ocaml_str_cat"; "ocaml_str_of_const"; "ocaml_string_of_float_bits";
+      "ocaml_thr_token"; "ocaml_u_accept"; "ocaml_u_epoll"; "ocaml_u_fstat";
+      "ocaml_u_ids"; "ocaml_u_pair"; "ocaml_u_path_str"; "ocaml_u_pipe";
+      "ocaml_u_raw_enter"; "ocaml_u_resolve"; "ocaml_u_sockopt_int";
+      "ocaml_u_spawn"; "ocaml_u_stat"; "ocaml_u_tcp_connect";
+      "ocaml_u_tcp_listen"; "ocaml_u_unix_connect"; "ocaml_u_unix_listen";
+      "ocaml_u_waitpid"; "ocaml_uname_field" ];
+  add Raw
+    [ "ocaml_alarm_ms"; "ocaml_array_blit"; "ocaml_array_fill";
+      "ocaml_array_len"; "ocaml_bswap"; "ocaml_bytes_fill";
+      "ocaml_bytes_get_ne"; "ocaml_char_of_int"; "ocaml_check_range";
+      "ocaml_classify_float"; "ocaml_compare"; "ocaml_copysign";
+      "ocaml_ephe_blit"; "ocaml_fabs"; "ocaml_float_compare";
+      "ocaml_float_minmax"; "ocaml_float_pred"; "ocaml_fmod"; "ocaml_fpred"; "ocaml_fsucc";
+      "ocaml_fmt_exact_digits"; "ocaml_frexp_exp"; "ocaml_frexp_mant";
+      "ocaml_gc_alarm_create"; "ocaml_gc_alarm_delete";
+      "ocaml_gc_collect_now"; "ocaml_gc_control_word";
+      "ocaml_gc_finalise_register"; "ocaml_gc_run_pending";
+      "ocaml_gc_shadow_push"; "ocaml_gc_shadow_push_st";
+      "ocaml_gc_shadow_top"; "ocaml_gc_stat_word"; "ocaml_hash";
+      "ocaml_i64_abs"; "ocaml_i64_compare"; "ocaml_i64_minmax";
+      "ocaml_ioctl"; "ocaml_lazy_is_val"; "ocaml_ldexp";
+      "ocaml_main_bootstrap"; "ocaml_make_bounce"; "ocaml_modf_frac";
+      "ocaml_notty_winsize"; "ocaml_obj_tag"; "ocaml_obj_truncate";
+      "ocaml_pow"; "ocaml_pty_master_fd"; "ocaml_raw_chdir";
+      "ocaml_raw_close"; "ocaml_raw_command"; "ocaml_raw_exists";
+      "ocaml_raw_mkdir"; "ocaml_raw_read"; "ocaml_raw_rename";
+      "ocaml_raw_rmdir"; "ocaml_raw_unlink"; "ocaml_raw_write"; "ocaml_round";
+      "ocaml_signal_clear"; "ocaml_signal_disp"; "ocaml_signal_dispose";
+      "ocaml_signal_install"; "ocaml_signal_poll"; "ocaml_sized_of_float";
+      "ocaml_sized_ucompare"; "ocaml_str_compare"; "ocaml_str_eq_const";
+      "ocaml_str_len"; "ocaml_thr_acquire"; "ocaml_thr_current_id";
+      "ocaml_thr_finish"; "ocaml_thr_print_uncaught"; "ocaml_thr_release";
+      "ocaml_thr_spawn"; "ocaml_thr_yield_now"; "ocaml_trunc";
+      "ocaml_u_access"; "ocaml_u_alarm_ms"; "ocaml_u_chmod"; "ocaml_u_chown";
+      "ocaml_u_chroot"; "ocaml_u_dup"; "ocaml_u_dup2"; "ocaml_u_env_set";
+      "ocaml_u_env_unset"; "ocaml_u_execve"; "ocaml_u_fchmod";
+      "ocaml_u_fchown"; "ocaml_u_fcntl"; "ocaml_u_fork"; "ocaml_u_fsync";
+      "ocaml_u_ftruncate"; "ocaml_u_isatty"; "ocaml_u_kill"; "ocaml_u_link2";
+      "ocaml_u_lockf"; "ocaml_u_mkfifo"; "ocaml_u_nonblock";
+      "ocaml_u_now_ns"; "ocaml_u_peek"; "ocaml_u_raw_leave";
+      "ocaml_u_session"; "ocaml_u_set_times"; "ocaml_u_shutdown";
+      "ocaml_u_sleep_ns"; "ocaml_u_sockopt_time";
+      "ocaml_u_term_restore_install"; "ocaml_u_term_restore_set_active";
+      "ocaml_u_umask"; "sa_time_cpu_ns";
+      (* Void calls ride in Raw: nobody reads a result, but the name
+         still has to be one somebody audited. *)
+      "ocaml_array_set_word"; "ocaml_bytes_set_ne"; "ocaml_copy_bytes";
+      "ocaml_copy_words"; "ocaml_gc_shadow_restore";
+      "ocaml_thr_exit_process"; "ocaml_thr_park"; "ocaml_thr_tick";
+      "ocaml_thr_wake"; "ocaml_uncaught" ];
+  t
 
 let starts_at s i p =
   let n = String.length p in
   i + n <= String.length s
   && (let rec go k = k = n || (s.[i + k] = p.[k] && go (k + 1)) in go 0)
 
-let mirror f line =
-  if f.shadow_on then
-    match String.index_opt line '=' with
-    | Some i when i > 1 && line.[i - 1] = ' ' && i + 2 < String.length line ->
-        (* Offsets into the line, not substrings of it: this runs on
-           every instruction, and copying the right-hand side out to
-           ask what it starts with was several allocations a line
-           for an answer the line already holds. The dispatch is on
-           the first letter for the same reason. *)
-        let r0 = i + 2 in
-        let n = String.length line in
-        let starts p = starts_at line r0 p in
-        let wanted =
-          if (i - 1 = 8 && starts_at line 0 "v_shadow")
-             || (i - 1 = 8 && starts_at line 0 "v_argbuf")
-          then false
-          else
-            match line.[r0] with
-            | 'l' when starts "load " ->
-                (* Only word loads can carry a pointer, and the bounce
-                   flag and counter never do. *)
-                n - r0 > 7 && starts_at line (n - 7) " as i64"
-                && not
-                     (List.exists
-                        (fun p ->
-                          String.length p = n - r0 && starts_at line r0 p)
-                        f.scalar_loads)
-            | 'c' when starts "call @" ->
-                not (starts "call @sa_math_"
-                     || starts "call @ocaml_gc_shadow"
-                     || starts "call @ocaml_gc_stat_word")
-            | 'a' when starts "add " ->
-                (* The copy, and only the copy: add x, 0. *)
-                n - r0 > 3 && starts_at line (n - 3) ", 0"
-            | _ ->
-                (* The operator is named by its extent, not copied
-                   out: this branch is every arithmetic line in the
-                   program, and a substring plus a match over
-                   thirty-odd spellings was an allocation a line for
-                   a word the line already holds. The table is the
-                   same table, asked by first letter and length. *)
-                let wlen =
-                  match String.index_from_opt line r0 ' ' with
-                  | Some j -> j - r0
-                  | None -> n - r0
-                in
-                let op p = String.length p = wlen && starts p in
-                let scalar =
-                  match line.[r0] with
-                  | 's' -> op "sub" || op "sdiv" || op "srem" || op "shl"
-                           || op "slt" || op "sle" || op "sgt" || op "sge"
-                           || op "sitofp" || op "stack_alloc"
-                  | 'm' -> op "mul"
-                  | 'u' -> op "udiv" || op "urem" || op "ult" || op "ule"
-                           || op "ugt" || op "uge"
-                  | 'a' -> op "and" || op "ashr" || op "arena_alloc"
-                           || op "alloc"
-                  | 'o' -> op "or"
-                  | 'x' -> op "xor"
-                  | 'l' -> op "lshr"
-                  | 'e' -> op "eq"
-                  | 'n' -> op "ne" || op "not"
-                  | 'f' -> op "fadd" || op "fsub" || op "fmul" || op "fdiv"
-                           || op "fneg" || op "fptosi"
-                  | _ -> false
-                in
-                if scalar then false
-                else
-                  (* A bare constant is scalar; anything else is a shape
-                     this function has not met, and it mirrors. *)
-                  let c = line.[r0] in
-                  not ((c >= '0' && c <= '9') || c = '-' || c = '&')
-        in
-        if wanted then begin
-          let reg = String.sub line 0 (i - 1) in
-          let slot =
-            match Hashtbl.find_opt f.shadow_slots reg with
-            | Some n -> n
-            | None ->
-                let n = f.shadow_n in
-                f.shadow_n <- n + 1;
-                Hashtbl.add f.shadow_slots reg n;
-                n
-          in
-          f.lines <- f.lines + 1;
-          Buffer.add_string f.buf "    store v_shadow+";
-          Buffer.add_string f.buf (string_of_int (8 * slot));
-          Buffer.add_string f.buf ", ";
-          Buffer.add_string f.buf reg;
-          Buffer.add_string f.buf " as i64\n"
-        end
-    | _ -> ()
+let declare_reg f r k =
+  match Hashtbl.find_opt f.reg_kind r with
+  | Some old when old <> k ->
+      failwith
+        ("ocaml-sa: register " ^ r
+         ^ " is both a value and a raw word in one function; a reload \
+            would overwrite one with the other's slot, so the site \
+            needs a fresh register for one of them")
+  | Some _ -> ()
+  | None -> Hashtbl.add f.reg_kind r k
+
+let slot_of f reg =
+  match Hashtbl.find_opt f.shadow_slots reg with
+  | Some n -> n
+  | None ->
+      let n = f.shadow_n in
+      f.shadow_n <- n + 1;
+      Hashtbl.add f.shadow_slots reg n;
+      n
+
+(* The mirror store itself, shared by definitions and by the entry
+   parameters (closure, carry) that arrive already holding a value. *)
+let mirror_reg f reg =
+  let slot = slot_of f reg in
+  f.lines <- f.lines + 1;
+  Buffer.add_string f.buf "    store v_shadow+";
+  Buffer.add_string f.buf (string_of_int (8 * slot));
+  Buffer.add_string f.buf ", ";
+  Buffer.add_string f.buf reg;
+  Buffer.add_string f.buf " as i64\n"
+
+let root_param f r =
+  declare_reg f r Value;
+  mirror_reg f r
+
+let call_kind_at line r0 =
+  let n = String.length line in
+  let j = ref (r0 + 6) in
+  while
+    !j < n
+    && (let c = line.[!j] in
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c = '_')
+  do
+    incr j
+  done;
+  let name = String.sub line (r0 + 6) (!j - r0 - 6) in
+  if starts_at name 0 "ocaml_fn_" || starts_at name 0 "ocaml_init_" then Value
+  else if starts_at name 0 "sa_math_" then Raw
+  else
+    match Hashtbl.find_opt call_kinds name with
+    | Some k -> k
+    | None ->
+        failwith
+          ("ocaml-sa: call target " ^ name
+           ^ " is not in the register-kind table, so nobody has said \
+              whether its result is a value or a raw word; add it to \
+              call_kinds in bin/main.ml after reading the helper")
+
+(* Classify one definition and mirror it when it is a Value. [said]
+   is what the emission site declared through emit_value/emit_raw,
+   which loads must do and joins may. *)
+let mirror f said line =
+  match String.index_opt line '=' with
+  | Some i when i > 1 && line.[i - 1] = ' ' && i + 2 < String.length line ->
+      let reg = String.sub line 0 (i - 1) in
+      let r0 = i + 2 in
+      let n = String.length line in
+      let starts p = starts_at line r0 p in
+      let kind =
+        match said with
+        | Some k -> k
+        | None ->
+            if reg = "v_shadow" || reg = "v_argbuf" then Raw
+            else if starts "load " then
+              failwith
+                ("ocaml-sa: a load does not say whether it reads a value \
+                  or a raw word (" ^ line
+                 ^ "); the site has to use emit_value or emit_raw, \
+                    because the spelling cannot tell a record field \
+                    from a float's bits")
+            else if starts "call @" then call_kind_at line r0
+            else if
+              starts "add " && n - r0 > 3 && starts_at line (n - 3) ", 0"
+            then begin
+              (* The copy inherits. A constant source is the one case
+                 with no kind to inherit -- the same shared register
+                 serves an immediate and a float's bits -- and a join
+                 that copies one says Value at the site. *)
+              let src = String.sub line (r0 + 4) (n - 3 - r0 - 4) in
+              match Hashtbl.find_opt f.reg_kind src with
+              | Some k -> k
+              | None -> Raw
+            end
+            else begin
+              let wlen =
+                match String.index_from_opt line r0 ' ' with
+                | Some j -> j - r0
+                | None -> n - r0
+              in
+              let op p = String.length p = wlen && starts p in
+              let scalar =
+                List.exists op
+                  [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem";
+                    "and"; "or"; "xor"; "shl"; "lshr"; "ashr"; "eq"; "ne";
+                    "slt"; "sle"; "sgt"; "sge"; "ult"; "ule"; "ugt"; "uge";
+                    "not"; "fadd"; "fsub"; "fmul"; "fdiv"; "fneg"; "fptosi";
+                    "sitofp"; "fcmp_gt"; "fcmp_lt"; "fcmp_le"; "fcmp_eq";
+                    "stack_alloc"; "arena_alloc"; "alloc" ]
+              in
+              let c = line.[r0] in
+              if
+                scalar || (c >= '0' && c <= '9') || c = '-' || c = '&'
+              then Raw
+              else
+                failwith
+                  ("ocaml-sa: an instruction shape the register-kind \
+                    classifier has not met (" ^ line
+                   ^ "); say what it produces rather than letting it \
+                      default")
+            end
+      in
+      declare_reg f reg kind;
+      if kind = Value then begin
+        if not f.shadow_on then
+          failwith
+            ("ocaml-sa: a value is defined before the shadow frame \
+              exists (" ^ line
+             ^ "); nothing could root or reload it");
+        if not (Hashtbl.mem f.carry_fields reg) then mirror_reg f reg
+      end
+  | _ ->
+      if starts_at line 0 "call @" then ignore (call_kind_at line 0);
+      if said <> None then
+        failwith
+          ("ocaml-sa: emit_value/emit_raw on a line that defines \
+            nothing (" ^ line ^ ")")
 
 (* The emitter holds a jump back by one label. SA lets a block fall
    into the label after it (docs/SA-NOTES.md, and the backend's own
@@ -627,7 +770,7 @@ let label f l =
   Buffer.add_string f.buf ":\n";
   f.tail <- `Label
 
-let emit f fmt =
+let emit_with said f fmt =
   Printf.ksprintf
     (fun s ->
       (* An entry invariant may not be redefined. The prologue writes
@@ -715,9 +858,14 @@ let emit f fmt =
         in
         write_instr f s;
         f.tail <- (if term then `Term else `Code);
-        mirror f s
+        mirror f said s
       end)
     fmt
+
+let emit f fmt = emit_with None f fmt
+let emit_value f fmt = emit_with (Some Value) f fmt
+let emit_raw f fmt = emit_with (Some Raw) f fmt
+let emit_kind k f fmt = emit_with (Some k) f fmt
 
 (* The self-tail-call label, remembered rather than written. Every
    closure body used to carry [L_RECUR:] and 23,137 of 24,403 in
@@ -768,6 +916,407 @@ let entry_invariants f =
     (fun (r, n) -> Printf.bprintf b "    %s = %Ld\n" r n)
     (List.rev f.consts_rev);
   Buffer.contents b
+
+
+(* Lazy reloads after collection points.
+
+   A moving collector updates the shadow slot and cannot update the
+   register, so a Value register that was defined before a call and
+   is read after it has to be read back from its slot first. This
+   pass runs where the whole body exists and the kinds are still in
+   hand -- the generator's exit, with the tick already spliced in --
+   and materialises the reloads as ordinary lines. DCE then meets
+   them as text, which is deliberate: a reload is a danger use of
+   its slot, so the mirror pruning keeps the mirror it needs and
+   the slot colouring sees the interference the old licence missed
+   (a mirror store landing between a call and a later reload of a
+   register that is live and stale but no longer in danger). The
+   design's new interference definition falls out of the text
+   instead of needing a second analysis to agree with this one.
+
+   The analysis is one forward walk carrying may-stale: a collecting
+   call makes every tracked register stale except its own result, a
+   definition or a planned reload clears it, and a block entry is
+   the union of its predecessors. Handler edges and back edges are
+   ordinary edges, so an outer register first read inside a handler
+   gets its reload there without the handler needing to know. The
+   reload is lazy -- it lands immediately before the first stale
+   use, so a register that crosses three calls and is read once
+   pays once. On ococ 0.1.181's post-DCE SA that was 651,118 lines
+   (12.2% of body lines) against 2,615,358 for reloading everything
+   live after every call, and the widest function went from 1,308
+   to 1,718 body lines, so the 2,000-line rule holds with room.
+
+   alloc_block's classic trap needs no special case: the fields are
+   evaluated first, the allocation is a collection point, and the
+   fields are read by the stores, so the reloads land exactly
+   between the allocation and the stores.
+
+   Derived interior addresses (pp = add a, off) are Raw and have no
+   slot, which is safe only while they die before a collection
+   point. Today they do -- every site loads or stores through the
+   address immediately, and loops recompute it each turn -- but that
+   was a habit, not a checked fact. The walk tracks them alongside
+   the Values and refuses a use that may be stale, because the
+   alternative is silent corruption the first time someone hoists
+   an address out of a loop. Obj.add_offset is the one site a user
+   can reach this through, and refusing it across a call is the
+   honest answer: the offset pointer really would be wrong.
+
+   A graph this pass cannot spell -- a jump to a label that is not
+   here, a branch without two targets -- falls back to reloading
+   every Value before every use. That is slower than the design's
+   eager-after-each-call shape and much simpler to be sure of, since
+   the slot always holds the register's latest definition on
+   whatever path arrived; generated code should never take it, and
+   the trial over ococ found no such function. *)
+
+let reload_stats = ref (0, 0, 0) (* reloads, fallbacks, functions *)
+
+let insert_reloads f text =
+  let lines =
+    let parts = String.split_on_char '\n' text in
+    Array.of_list
+      (match List.rev parts with "" :: rest -> List.rev rest | _ -> parts)
+  in
+  let n = Array.length lines in
+  if n = 0 then text
+  else begin
+    let is_ident_start c =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+    in
+    let is_ident c = is_ident_start c || (c >= '0' && c <= '9') in
+    let trim s =
+      let a = ref 0 in
+      while !a < String.length s && s.[!a] = ' ' do incr a done;
+      String.sub s !a (String.length s - !a)
+    in
+    let trimmed = Array.map trim lines in
+    let label_of k =
+      let s = lines.(k) in
+      let m = String.length s in
+      if m > 1 && s.[m - 1] = ':' && s.[0] <> ' ' then
+        Some (String.sub s 0 (m - 1))
+      else None
+    in
+    let def_of k =
+      let s = trimmed.(k) in
+      match String.index_opt s '=' with
+      | Some i when i > 1 && s.[i - 1] = ' ' && i + 2 < String.length s ->
+          Some (String.sub s 0 (i - 1), i + 2)
+      | _ -> None
+    in
+    (* Tracked registers: every Value, plus derived interior
+       addresses. A derived address is a Raw register defined by
+       add/sub on a Value with a nonzero or register offset. *)
+    let tracked = Hashtbl.create 64 in
+    let names = ref [] in
+    let track r =
+      if not (Hashtbl.mem tracked r) then begin
+        Hashtbl.add tracked r (Hashtbl.length tracked);
+        names := r :: !names
+      end
+    in
+    Hashtbl.iter (fun r k -> if k = Value then track r) f.reg_kind;
+    let derived = Hashtbl.create 16 in
+    for k = 0 to n - 1 do
+      match def_of k with
+      | Some (r, r0)
+        when Hashtbl.find_opt f.reg_kind r = Some Raw ->
+          let s = trimmed.(k) in
+          let m = String.length s in
+          if
+            (starts_at s r0 "add " || starts_at s r0 "sub ")
+            && r0 + 4 < m
+          then begin
+            let j = ref (r0 + 4) in
+            while !j < m && is_ident s.[!j] do incr j done;
+            if !j > r0 + 4 then begin
+              let src = String.sub s (r0 + 4) (!j - r0 - 4) in
+              let rest =
+                if !j + 2 <= m then String.sub s (!j + 2) (m - !j - 2)
+                else ""
+              in
+              if
+                Hashtbl.find_opt f.reg_kind src = Some Value
+                && rest <> "0" && rest <> ""
+              then begin
+                Hashtbl.replace derived r src;
+                track r
+              end
+            end
+          end
+      | _ -> ()
+    done;
+    let names = Array.of_list (List.rev !names) in
+    let nregs = Array.length names in
+    if nregs = 0 then text
+    else begin
+      let words = (nregs + 59) / 60 in
+      let defs = Array.make n (-1) in
+      let uses = Array.make n [] in
+      let collects = Array.make n false in
+      let is_mirror = Array.make n false in
+      for k = 0 to n - 1 do
+        let s = trimmed.(k) in
+        if starts_at s 0 "store v_shadow+" then is_mirror.(k) <- true;
+        (match def_of k with
+         | Some (r, _) ->
+             (match Hashtbl.find_opt tracked r with
+              | Some i -> defs.(k) <- i
+              | None -> ())
+         | None -> ());
+        (* Collection points are DCE's: every call except the math
+           externs and the shadow pushes. ocaml_modify_st joins the
+           exemptions when the write barrier lands, because it never
+           collects by contract. *)
+        let call_at =
+          match def_of k with Some (_, r0) -> r0 | None -> 0
+        in
+        if starts_at s call_at "call @" then begin
+          let j = ref (call_at + 6) in
+          while !j < String.length s && is_ident s.[!j] do incr j done;
+          let name = String.sub s (call_at + 6) (!j - call_at - 6) in
+          collects.(k) <-
+            not
+              (starts_at name 0 "sa_math_"
+              || name = "ocaml_gc_shadow_push"
+              || name = "ocaml_gc_shadow_push_st"
+              || name = "ocaml_modify_st")
+        end
+        else if starts_at s call_at "call_indirect " then
+          collects.(k) <- true;
+        (* Uses: tracked identifiers anywhere past the definition.
+           Symbolic slot references are stepped over whole, and a
+           mirror store's own register is not a use -- the store is
+           what makes the slot current, and it sits immediately
+           after the definition or at the entry. *)
+        if not is_mirror.(k) then begin
+          let i = ref (match def_of k with Some (_, r0) -> r0 | None -> 0) in
+          let m = String.length s in
+          let seen = ref [] in
+          while !i < m do
+            if s.[!i] = '\x01' then begin
+              while !i < m && s.[!i] <> '\x02' do incr i done;
+              if !i < m then incr i
+            end
+            else if is_ident_start s.[!i] then begin
+              let a = !i in
+              while !i < m && is_ident s.[!i] do incr i done;
+              (match
+                 Hashtbl.find_opt tracked (String.sub s a (!i - a))
+               with
+               | Some r when not (List.mem r !seen) -> seen := r :: !seen
+               | _ -> ())
+            end
+            else incr i
+          done;
+          uses.(k) <- List.rev !seen
+        end
+      done;
+      (* Blocks and successors, in DCE's shape. *)
+      let labels = Hashtbl.create 32 in
+      for k = 0 to n - 1 do
+        match label_of k with
+        | Some l -> Hashtbl.replace labels l k
+        | None -> ()
+      done;
+      let term k =
+        let s = trimmed.(k) in
+        if starts_at s 0 "jmp " then 1
+        else if starts_at s 0 "br " then 2
+        else if s = "return" || starts_at s 0 "return " then 3
+        else 0
+      in
+      let starts = ref [ 0 ] in
+      for k = 1 to n - 1 do
+        if label_of k <> None || term (k - 1) <> 0 then
+          starts := k :: !starts
+      done;
+      let bstart = Array.of_list (List.rev !starts) in
+      let nb = Array.length bstart in
+      let bstop b = if b + 1 < nb then bstart.(b + 1) else n in
+      let block_of = Array.make n 0 in
+      for b = 0 to nb - 1 do
+        for k = bstart.(b) to bstop b - 1 do block_of.(k) <- b done
+      done;
+      let ok = ref true in
+      let succ = Array.make nb [] in
+      for b = 0 to nb - 1 do
+        let last = bstop b - 1 in
+        match term last with
+        | 1 ->
+            let t = String.sub trimmed.(last) 4 (String.length trimmed.(last) - 4) in
+            (match Hashtbl.find_opt labels t with
+             | Some j -> succ.(b) <- [ block_of.(j) ]
+             | None -> ok := false)
+        | 2 -> (
+            let s = trimmed.(last) in
+            match String.index_opt s '>' with
+            | Some i ->
+                let rest = String.sub s (i + 2) (String.length s - i - 2) in
+                (match String.split_on_char ',' rest with
+                 | [ a; c ] -> (
+                     let c = trim c in
+                     match (Hashtbl.find_opt labels a, Hashtbl.find_opt labels c) with
+                     | Some x, Some y -> succ.(b) <- [ block_of.(x); block_of.(y) ]
+                     | _ -> ok := false)
+                 | _ -> ok := false)
+            | None -> ok := false)
+        | 3 -> ()
+        | _ -> if b + 1 < nb then succ.(b) <- [ b + 1 ]
+      done;
+      let reload_line r =
+        let name = names.(r) in
+        match Hashtbl.find_opt f.carry_fields name with
+        | Some (base, off) ->
+            Printf.sprintf "    %s = load %s+%d as i64\n" name base off
+        | None -> (
+            match Hashtbl.find_opt f.shadow_slots name with
+            | Some slot ->
+                Printf.sprintf "    %s = load v_shadow+%d as i64\n" name
+                  (8 * slot)
+            | None ->
+                failwith
+                  ("ocaml-sa: value register " ^ name
+                   ^ " needs a reload but has no shadow slot and is \
+                      not a carry field; every value definition should \
+                      have mirrored it"))
+      in
+      let insertions = Array.make n [] in
+      let nreload = ref 0 in
+      let clear a r =
+        a.(r / 60) <- a.(r / 60) land lnot (1 lsl (r mod 60))
+      in
+      let has a r = a.(r / 60) land (1 lsl (r mod 60)) <> 0 in
+      (* One block forward. [plan] records the reloads; the fixpoint
+         walks with it off, because a reload planned against a
+         smaller entry set is not an answer yet. *)
+      let walk stale b plan =
+        let stale = Array.copy stale in
+        for k = bstart.(b) to bstop b - 1 do
+          List.iter
+            (fun r ->
+              if has stale r then begin
+                let name = names.(r) in
+                if Hashtbl.mem derived name then
+                  failwith
+                    ("ocaml-sa: derived address " ^ name ^ " (from "
+                     ^ Hashtbl.find derived name
+                     ^ ") is used after a collection point in (" ^ lines.(k)
+                     ^ "); interior addresses have no slot, so the site \
+                        has to recompute it from the reloaded base \
+                        instead of carrying it across a call");
+                if plan then begin
+                  (* A carry field reads through its block, so a stale
+                     block reloads first. *)
+                  (match Hashtbl.find_opt f.carry_fields name with
+                   | Some (base, _) -> (
+                       match Hashtbl.find_opt tracked base with
+                       | Some br when has stale br ->
+                           insertions.(k) <- reload_line br :: insertions.(k);
+                           incr nreload;
+                           clear stale br
+                       | _ -> ())
+                   | None -> ());
+                  insertions.(k) <- reload_line r :: insertions.(k);
+                  incr nreload
+                end;
+                clear stale r
+              end)
+            uses.(k);
+          if collects.(k) then
+            for w = 0 to words - 1 do stale.(w) <- -1 done;
+          if defs.(k) >= 0 then clear stale defs.(k)
+        done;
+        stale
+      in
+      let a, fb, fn = !reload_stats in
+      if not !ok then begin
+        reload_stats := (a, fb + 1, fn + 1);
+        for b = 0 to nb - 1 do
+          (* Every use reloads: walk with a full stale set and put it
+             back after each line by walking line by line. *)
+          for k = bstart.(b) to bstop b - 1 do
+            List.iter
+              (fun r ->
+                if Hashtbl.mem derived names.(r) then
+                  failwith
+                    ("ocaml-sa: derived address " ^ names.(r)
+                     ^ " stands in a function whose control flow this \
+                        pass cannot spell, so nothing can prove it dies \
+                        before a collection point; refusing beats \
+                        carrying an interior address on hope")
+                else begin
+                  (match Hashtbl.find_opt f.carry_fields names.(r) with
+                   | Some (base, _) -> (
+                       match Hashtbl.find_opt tracked base with
+                       | Some br ->
+                           insertions.(k) <- reload_line br :: insertions.(k);
+                           incr nreload
+                       | None -> ())
+                   | None -> ());
+                  insertions.(k) <- reload_line r :: insertions.(k);
+                  incr nreload
+                end)
+              uses.(k);
+          done
+        done
+      end
+      else begin
+        reload_stats := (a, fb, fn + 1);
+        let preds = Array.make nb [] in
+        Array.iteri
+          (fun b ss -> List.iter (fun s -> preds.(s) <- b :: preds.(s)) ss)
+          succ;
+        let stale_in = Array.init nb (fun _ -> Array.make words 0) in
+        let stale_out = Array.init nb (fun _ -> Array.make words 0) in
+        let queue = ref (List.init nb (fun b -> b)) in
+        let inqueue = Array.make nb true in
+        while !queue <> [] do
+          match !queue with
+          | b :: rest ->
+              queue := rest;
+              inqueue.(b) <- false;
+              let entry = Array.make words 0 in
+              if b <> 0 then
+                List.iter
+                  (fun p ->
+                    for w = 0 to words - 1 do
+                      entry.(w) <- entry.(w) lor stale_out.(p).(w)
+                    done)
+                  preds.(b);
+              stale_in.(b) <- entry;
+              let out = walk entry b false in
+              if out <> stale_out.(b) then begin
+                stale_out.(b) <- out;
+                List.iter
+                  (fun s ->
+                    if not inqueue.(s) then begin
+                      inqueue.(s) <- true;
+                      queue := s :: !queue
+                    end)
+                  succ.(b)
+              end
+          | [] -> ()
+        done;
+        for b = 0 to nb - 1 do ignore (walk stale_in.(b) b true) done
+      end;
+      let a, fb, fn = !reload_stats in
+      reload_stats := (a + !nreload, fb, fn);
+      f.reload_n <- !nreload;
+      if !nreload = 0 then text
+      else begin
+        let buf = Buffer.create (String.length text + (!nreload * 40)) in
+        for k = 0 to n - 1 do
+          List.iter (Buffer.add_string buf) (List.rev insertions.(k));
+          Buffer.add_string buf lines.(k);
+          Buffer.add_char buf '\n'
+        done;
+        Buffer.contents buf
+      end
+    end
+  end
 
 (* One exception exit per function. [check_exn] used to build a
    two-line trampoline at every check -- a label and [return 1], or
@@ -1528,7 +2077,7 @@ let rec stdlib_alias_of_module me =
 
 let load_slot f off =
   let r = fresh f in
-  emit f "%s = load %s+%s as i64" r f.bounce off;
+  emit_value f "%s = load %s+%s as i64" r f.bounce off;
   r
 
 let rec layout_of loc env mty =
@@ -1657,7 +2206,7 @@ let exn_val_off = 32
    for this check alone. *)
 let check_exn f =
   let flag = fresh f in
-  emit f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
+  emit_raw f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
   let lok = fresh_label f "EXNOK" in
   let lraise =
     match f.handler with
@@ -1804,7 +2353,7 @@ let gen_sized_literal f kind n =
 
 let empty_array_reg f =
   let r = fresh f in
-  emit f "%s = load %s+176 as i64" r f.bounce;
+  emit_value f "%s = load %s+176 as i64" r f.bounce;
   r
 
 (* Floats and sized ints, in the real 4.14.1 shapes probed with Obj.
@@ -1826,7 +2375,7 @@ let box_float f bits = alloc_block f 253 [ bits ]
 
 let unbox_float f r =
   let v = fresh f in
-  emit f "%s = load %s+0 as i64" v r;
+  emit_raw f "%s = load %s+0 as i64" v r;
   v
 
 let float_bits_reg f x = const_reg f (Int64.bits_of_float x)
@@ -1844,7 +2393,7 @@ let binding_reg f = function
 
 let unbox_sized f r =
   let v = fresh f in
-  emit f "%s = load %s+8 as i64" v r;
+  emit_raw f "%s = load %s+8 as i64" v r;
   v
 
 (* Keep an Int32 result inside 32 bits, sign-extended. Int64 and
@@ -1930,7 +2479,7 @@ let builtin_id f name =
   match builtin_slot name with
   | Some off ->
       let r = fresh f in
-      emit f "%s = load %s+%d as i64" r f.bounce off;
+      emit_value f "%s = load %s+%d as i64" r f.bounce off;
       r
   | None -> failwith ("unknown builtin exception " ^ name)
 
@@ -1961,7 +2510,7 @@ let raise_value f v =
    whether a switch is actually owed. *)
 let emit_tick f =
   let b = fresh f in
-  emit f "%s = load %s+16568 as i64" b f.bounce;
+  emit_raw f "%s = load %s+16568 as i64" b f.bounce;
   emit f "%s = sub %s, 1" b b;
   emit f "store %s+16568, %s as i64" f.bounce b;
   let z = fresh f in
@@ -1995,7 +2544,7 @@ let make_exn_id f name unique =
     | Some n -> imm_reg f (Int64.of_int n)
     | None ->
         let c = fresh f in
-        emit f "%s = load %s+%d as i64" c f.bounce exn_counter_off;
+        emit_raw f "%s = load %s+%d as i64" c f.bounce exn_counter_off;
         let n = fresh f in
         emit f "%s = add %s, 1" n c;
         emit f "store %s+%d, %s as i64" f.bounce exn_counter_off n;
@@ -2061,7 +2610,7 @@ let load_locn f env loc = function
       List.fold_left
         (fun r i ->
           let v = fresh f in
-          emit f "%s = load %s+%d as i64" v r (8 * i);
+          emit_value f "%s = load %s+%d as i64" v r (8 * i);
           if checked then begin
             let z = fresh f in
             emit f "%s = eq %s, 0" z v;
@@ -2279,12 +2828,12 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
             emit f "%s = and %s, 1" imm scrut;
             jump_if_false (test_eq f imm 0L);
             let hdr = fresh f in
-            emit f "%s = load %s-8 as i64" hdr scrut;
+            emit_raw f "%s = load %s-8 as i64" hdr scrut;
             let t = fresh f in
             emit f "%s = and %s, 255" t hdr;
             jump_if_false (test_eq f t 0L);
             let got = fresh f in
-            emit f "%s = load %s+0 as i64" got scrut;
+            emit_value f "%s = load %s+0 as i64" got scrut;
             let same = fresh f in
             emit f "%s = eq %s, %s" same got id;
             jump_if_false same;
@@ -2301,7 +2850,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
                 (List.mapi
                    (fun i p ->
                      let v = fresh f in
-                     emit f "%s = load %s+%d as i64" v scrut (8 * (i + 1));
+                     emit_value f "%s = load %s+%d as i64" v scrut (8 * (i + 1));
                      gen_pat f env v p ~lfail)
                    args)
           end
@@ -2310,7 +2859,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           emit f "%s = and %s, 1" imm scrut;
           jump_if_false (test_eq f imm 0L);
           let hdr = fresh f in
-          emit f "%s = load %s-8 as i64" hdr scrut;
+          emit_raw f "%s = load %s-8 as i64" hdr scrut;
           let t = fresh f in
           emit f "%s = and %s, 255" t hdr;
           jump_if_false (test_eq f t (Int64.of_int tag));
@@ -2323,7 +2872,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
               (List.mapi
                  (fun i p ->
                    let v = fresh f in
-                   emit f "%s = load %s+%d as i64" v scrut (8 * i);
+                   emit_value f "%s = load %s+%d as i64" v scrut (8 * i);
                    gen_pat f env v p ~lfail)
                  args))
   | Tpat_tuple pats ->
@@ -2331,7 +2880,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
         (List.mapi
            (fun i p ->
              let v = fresh f in
-             emit f "%s = load %s+%d as i64" v scrut (8 * i);
+             emit_value f "%s = load %s+%d as i64" v scrut (8 * i);
              gen_pat f env v p ~lfail)
            pats)
   | Tpat_record (fields, _) -> (
@@ -2342,7 +2891,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           List.concat_map
             (fun (_, lbl, p) ->
               let v = fresh f in
-              emit f "%s = load %s+%d as i64" v scrut (8 * lbl.Types.lbl_pos);
+              emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d as i64" v scrut (8 * lbl.Types.lbl_pos);
               let v =
                 if lbl.Types.lbl_repres = Types.Record_float then box_float f v
                 else v
@@ -2357,7 +2906,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
       List.iter
         (fun (id, r) ->
           let dst = List.assoc id shared in
-          emit f "%s = add %s, 0" dst r)
+          emit_value f "%s = add %s, 0" dst r)
         ba;
       emit f "jmp %s" lsucc;
       label f lb;
@@ -2365,7 +2914,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
       List.iter
         (fun (id, r) ->
           match List.find_opt (fun (i, _) -> Ident.same i id) shared with
-          | Some (_, dst) -> emit f "%s = add %s, 0" dst r
+          | Some (_, dst) -> emit_value f "%s = add %s, 0" dst r
           | None -> ())
         bb;
       label f lsucc;
@@ -2411,15 +2960,15 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           emit f "%s = and %s, 1" imm scrut;
           jump_if_false (test_eq f imm 0L);
           let hdr = fresh f in
-          emit f "%s = load %s-8 as i64" hdr scrut;
+          emit_raw f "%s = load %s-8 as i64" hdr scrut;
           let t = fresh f in
           emit f "%s = and %s, 255" t hdr;
           jump_if_false (test_eq f t 0L);
           let got = fresh f in
-          emit f "%s = load %s+0 as i64" got scrut;
+          emit_value f "%s = load %s+0 as i64" got scrut;
           jump_if_false (test_eq f got h);
           let v = fresh f in
-          emit f "%s = load %s+8 as i64" v scrut;
+          emit_value f "%s = load %s+8 as i64" v scrut;
           gen_pat f env v p ~lfail)
   | Tpat_lazy p ->
       (* Forcing happens exactly where the pattern is tested, which
@@ -2443,7 +2992,7 @@ and gen_pat_record_offset f env scrut off pat ~lfail =
       List.concat_map
         (fun (_, lbl, p) ->
           let v = fresh f in
-          emit f "%s = load %s+%d as i64" v scrut
+          emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d as i64" v scrut
             (8 * (off + lbl.Types.lbl_pos));
           gen_pat f env v p ~lfail)
         fields
@@ -2455,7 +3004,7 @@ let bind_pat f env bs =
   List.fold_left
     (fun env (id, r) ->
       let v = rename (Ident.name id) in
-      emit f "%s = add %s, 0" v r;
+      emit_value f "%s = add %s, 0" v r;
       (id, Reg v) :: env)
     env bs
 
@@ -3093,11 +3642,9 @@ let closinfo arity =
    stock changed its answer.
 
    The code pointer is the vtable load written out. The
-   address-of line is scalar to the mirror rule already; the load
-   is not, so its exact spelling joins [scalar_loads] first,
-   because a code address mirrored into the shadow frame is a
-   word the marker would have to reject by range on every
-   collection and a slot the frame would carry for nothing. DCE
+   address-of line is Raw by shape and the load says Raw at the
+   site, because a code address is not a value and must never sit
+   in a slot the collector writes back. DCE
    learned the same two lines: an address-of right-hand side is
    pure, and the closure-target walk follows the vtable register
    through its load, so a dead closure still dies whole and an
@@ -3105,9 +3652,8 @@ let closinfo arity =
 let emit_closure f cd capture_regs =
   let vt = fresh f in
   emit f "%s = &VT_%s" vt cd.cd_name;
-  f.scalar_loads <- ("load " ^ vt ^ "+0 as i64") :: f.scalar_loads;
   let code = fresh f in
-  emit f "%s = load %s+0 as i64" code vt;
+  emit_raw f "%s = load %s+0 as i64" code vt;
   let supplied = empty_array_reg f in
   alloc_block f 247
     (code :: const_reg f (closinfo (List.length cd.cd_params))
@@ -4224,11 +4770,11 @@ and gen_here f (env : env) e : string =
       emit f "br %s -> %s, %s" c lt le;
       label f lt;
       let a = gen f env then_e in
-      emit f "%s = add %s, 0" r a;
+      emit_value f "%s = add %s, 0" r a;
       emit f "jmp %s" lj;
       label f le;
       let b = match else_e with Some e -> gen f env e | None -> unit_reg f in
-      emit f "%s = add %s, 0" r b;
+      emit_value f "%s = add %s, 0" r b;
       emit f "jmp %s" lj;
       label f lj;
       r
@@ -4281,8 +4827,8 @@ and gen_here f (env : env) e : string =
       let hi_r = gen f env hi in
       let i = rename (Ident.name id) in
       let lim = fresh f in
-      emit f "%s = add %s, 0" i lo_r;
-      emit f "%s = add %s, 0" lim hi_r;
+      emit_value f "%s = add %s, 0" i lo_r;
+      emit_value f "%s = add %s, 0" lim hi_r;
       let lc = fresh_label f "FCOND" in
       let lb = fresh_label f "FBODY" in
       let le = fresh_label f "FEND" in
@@ -4300,7 +4846,7 @@ and gen_here f (env : env) e : string =
       label f ls;
       let n = fresh f in
       emit f "%s = %s %s, 2" n (match dir with Upto -> "add" | Downto -> "sub") i;
-      emit f "%s = add %s, 0" i n;
+      emit_value f "%s = add %s, 0" i n;
       emit_tick f;
       emit f "jmp %s" lc;
       label f le;
@@ -4380,7 +4926,7 @@ and gen_here f (env : env) e : string =
                        match base with
                        | Some r ->
                            let v = fresh f in
-                           emit f "%s = load %s+%d as i64" v r (8 * lbl.Types.lbl_pos);
+                           emit_kind (if is_float then Raw else Value) f "%s = load %s+%d as i64" v r (8 * lbl.Types.lbl_pos);
                            v
                        | None -> unsupported loc "kept field without a record to extend"))
           in
@@ -4391,12 +4937,12 @@ and gen_here f (env : env) e : string =
       | Types.Record_float ->
           let p = gen f env r in
           let v = fresh f in
-          emit f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
+          emit_raw f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
           box_float f v
       | _ ->
           let p = gen f env r in
           let v = fresh f in
-          emit f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
+          emit_value f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
           v)
   | Texp_setfield (r, _, lbl, e) ->
       (* The value evaluates before the target, as in 4.14.1. *)
@@ -4416,7 +4962,7 @@ and gen_here f (env : env) e : string =
       f.handler <- Some lh;
       let v = gen f env body in
       f.handler <- saved;
-      emit f "%s = add %s, 0" r v;
+      emit_value f "%s = add %s, 0" r v;
       emit f "jmp %s" lj;
       emit_handler f env lh (List.map case_tuple cases)
         ~cont:(value_cont f r lj);
@@ -4671,7 +5217,7 @@ and emit_handler f env lhandler cases ~cont =
   label f lhandler;
   emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
   let exn = fresh f in
-  emit f "%s = load %s+%d as i64" exn f.bounce exn_val_off;
+  emit_value f "%s = load %s+%d as i64" exn f.bounce exn_val_off;
   gen_cases f env exn cases ~cont
     ~fallthrough:(fun g s -> raise_value g s)
 
@@ -4693,7 +5239,7 @@ and gen_exception_decl ?display f env ec =
         make_exn_id f name None
   in
   let v = rename (Ident.name ec.ext_id) in
-  emit f "%s = add %s, 0" v r;
+  emit_value f "%s = add %s, 0" v r;
   (ec.ext_id, Reg v) :: env
 
 (* A local let's environment: the sized plan runs only here, never
@@ -4746,7 +5292,7 @@ and gen_binding ?(raw = []) f rhs_env acc vb =
              (known_code_of_path rhs_env path)
        | _ -> ());
       let v = rename (Ident.name id) in
-      emit f "%s = add %s, 0" v r;
+      emit_value f "%s = add %s, 0" v r;
       (id, Reg v) :: acc
   | Tpat_any ->
       let _ = gen f rhs_env vb.vb_expr in
@@ -5109,7 +5655,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           emit f "br %s -> %s, %s" imm lbad lchk;
           label f lchk;
           let hdr = fresh f in
-          emit f "%s = load %s-8 as i64" hdr tmp;
+          emit_raw f "%s = load %s-8 as i64" hdr tmp;
           let w = fresh f in
           emit f "%s = lshr %s, 10" w hdr;
           let good = fresh f in
@@ -5131,7 +5677,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           else
             for i = 0 to n - 1 do
               let v = fresh f in
-              emit f "%s = load %s+%d as i64" v tmp (8 * i);
+              emit_raw f "%s = load %s+%d as i64" v tmp (8 * i);
               emit f "store %s+%d, %s as i64" blk (8 * i) v
             done;
           let clean = fresh f in
@@ -5145,7 +5691,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
       List.fold_left
         (fun acc (id, v) ->
           let name = rename (Ident.name id) in
-          emit f "%s = add %s, 0" name v;
+          emit_value f "%s = add %s, 0" name v;
           (id, Reg name) :: acc)
         env group
 (* An application's arguments arrive in the function's own
@@ -5255,9 +5801,7 @@ and apply_known f (name, _arity, bounces) clos regs =
   let lb = fresh_label f "BOUNCE" in
   let lo = fresh_label f "BOUNCEOK" in
   if bounces then begin
-    f.shadow_on <- false;
-    emit f "%s = load %s+0 as i64" flag f.bounce;
-    f.shadow_on <- true;
+    emit_raw f "%s = load %s+0 as i64" flag f.bounce;
     emit f "br %s -> %s, %s" flag lb lo;
     label f lb;
     emit f "%s = call @ocaml_run_bounce(%s)" r f.bounce;
@@ -5443,13 +5987,13 @@ and value_cont f r lj =
   { cc_branch =
       (fun env e ->
         let v = gen f env e in
-        emit f "%s = add %s, 0" r v;
+        emit_value f "%s = add %s, 0" r v;
         emit f "jmp %s" lj);
     cc_rebranch = (fun g env e -> emit g "return %s" (gen g env e));
     cc_call =
       (fun clos scrut ->
         let v = apply_regs f clos [ scrut ] in
-        emit f "%s = add %s, 0" r v;
+        emit_value f "%s = add %s, 0" r v;
         emit f "jmp %s" lj);
     cc_helper_call =
       (fun g clos scrut -> emit g "return %s" (apply_regs g clos [ scrut ])) }
@@ -5681,12 +6225,12 @@ and inline_stdlib_call f fn args =
        | _ -> Some c)
   | _ -> None
 
-and without_mirror f k =
-  let saved = f.shadow_on in
-  f.shadow_on <- false;
-  let r = k () in
-  f.shadow_on <- saved;
-  r
+(* The fast paths below used to switch mirroring off by hand, on
+   the argument that their loads died before the next collection.
+   Kinds make the exemption unnecessary: header words and lengths
+   are Raw and never mirror, and a Buffer field that really does
+   die before a call loses its mirror to DCE's danger analysis,
+   which proves the same fact instead of asserting it. *)
 
 (* The primitive table's string length, raw: header words, the
    padding byte in the last one. A second copy rather than a
@@ -5694,9 +6238,9 @@ and without_mirror f k =
    four-byte piece is the hot case and the tagging was a third of
    what was left. *)
 and str_len_raw f x =
-  without_mirror f (fun () ->
+  (
       let hdr = fresh f in
-      emit f "%s = load %s-8 as i64" hdr x;
+      emit_raw f "%s = load %s-8 as i64" hdr x;
       let w = fresh f in
       emit f "%s = lshr %s, 10" w hdr;
       let nb = fresh f in
@@ -5706,7 +6250,7 @@ and str_len_raw f x =
       let pp = fresh f in
       emit f "%s = add %s, %s" pp x last;
       let pad = fresh f in
-      emit f "%s = load %s+0 as u8" pad pp;
+      emit_raw f "%s = load %s+0 as u8" pad pp;
       let t = fresh f in
       emit f "%s = sub %s, %s" t nb pad;
       let r = fresh f in
@@ -5714,9 +6258,9 @@ and str_len_raw f x =
       r)
 
 and buffer_field f b off =
-  without_mirror f (fun () ->
+  (
       let r = fresh f in
-      emit f "%s = load %s+%d as i64" r b off;
+      emit_value f "%s = load %s+%d as i64" r b off;
       r)
 
 (* One addition, fast arm written here and slow arm the vendored
@@ -5892,7 +6436,7 @@ and gen_iter_call f env loc m name args =
   (match m with
    | "List" ->
        let cur = rename "iter_list" in
-       emit f "%s = add %s, 0" cur cont;
+       emit_value f "%s = add %s, 0" cur cont;
        let idx = rename "iter_i" in
        if arity = 2 then emit f "%s = 0" idx;
        emit f "jmp %s" lcond;
@@ -5904,11 +6448,11 @@ and gen_iter_call f env loc m name args =
        emit f "br %s -> %s, %s" imm lend lbody;
        label f lbody;
        let head = fresh f in
-       emit f "%s = load %s+0 as i64" head cur;
+       emit_value f "%s = load %s+0 as i64" head cur;
        let tail = fresh f in
-       emit f "%s = load %s+8 as i64" tail cur;
+       emit_value f "%s = load %s+8 as i64" tail cur;
        call (if arity = 2 then [ tag_int f idx; head ] else [ head ]);
-       emit f "%s = add %s, 0" cur tail;
+       emit_value f "%s = add %s, 0" cur tail;
        if arity = 2 then emit f "%s = add %s, 1" idx idx;
        emit_tick f;
        emit f "jmp %s" lcond;
@@ -5916,9 +6460,9 @@ and gen_iter_call f env loc m name args =
    | _ ->
        let len =
          if m = "Array" then
-           without_mirror f (fun () ->
+           (
                let hdr = fresh f in
-               emit f "%s = load %s-8 as i64" hdr cont;
+               emit_raw f "%s = load %s-8 as i64" hdr cont;
                let r = fresh f in
                emit f "%s = lshr %s, 10" r hdr;
                r)
@@ -5942,7 +6486,7 @@ and gen_iter_call f env loc m name args =
            let pp = fresh f in
            emit f "%s = add %s, %s" pp cont idx;
            let v = fresh f in
-           emit f "%s = load %s+0 as u8" v pp;
+           emit_raw f "%s = load %s+0 as u8" v pp;
            (* Widened before it becomes an OCaml word, for the
               reason the int64 line found in get_byte: the backend
               carries a load's narrow type through operations whose
@@ -6166,7 +6710,7 @@ and external_prims : (string * prim_entry) list =
   in
   let str_len f x =
     let hdr = fresh f in
-    emit f "%s = load %s-8 as i64" hdr x;
+    emit_raw f "%s = load %s-8 as i64" hdr x;
     let w = fresh f in
     emit f "%s = lshr %s, 10" w hdr;
     let nb = fresh f in
@@ -6176,7 +6720,7 @@ and external_prims : (string * prim_entry) list =
     let pp = fresh f in
     emit f "%s = add %s, %s" pp x last;
     let pad = fresh f in
-    emit f "%s = load %s+0 as u8" pad pp;
+    emit_raw f "%s = load %s+0 as u8" pad pp;
     let t = fresh f in
     emit f "%s = sub %s, %s" t nb pad;
     let r = fresh f in
@@ -6185,7 +6729,7 @@ and external_prims : (string * prim_entry) list =
   in
   let arr_len f x =
     let hdr = fresh f in
-    emit f "%s = load %s-8 as i64" hdr x;
+    emit_raw f "%s = load %s-8 as i64" hdr x;
     let r = fresh f in
     emit f "%s = lshr %s, 10" r hdr;
     r
@@ -6196,7 +6740,7 @@ and external_prims : (string * prim_entry) list =
     let pp = fresh f in
     emit f "%s = add %s, %s" pp x i;
     let v = fresh f in
-    emit f "%s = load %s+0 as u8" v pp;
+    emit_raw f "%s = load %s+0 as u8" v pp;
     (* Widen before the value becomes an OCaml word.  The backend
        carries a load's narrow type through every operation whose
        left operand descends from it, and masks a logical shift's
@@ -6245,10 +6789,14 @@ and external_prims : (string * prim_entry) list =
     emit f "%s = mul %s, 8" off i;
     let pp = fresh f in
     emit f "%s = add %s, %s" pp a off;
-    let v = fresh f in
-    emit f "%s = load %s+0 as i64" v pp;
+    (* The tag is asked before the word is loaded, which it did not
+       used to be: one register held float bits on one path and a
+       pointer on the other, and a root slot cannot hold both once
+       the collector writes slots back. Each arm loads its own kind.
+       The interior address is safe across the branch because no
+       call sits between computing it and either load. *)
     let hdr = fresh f in
-    emit f "%s = load %s-8 as i64" hdr a;
+    emit_raw f "%s = load %s-8 as i64" hdr a;
     let t = fresh f in
     emit f "%s = and %s, 255" t hdr;
     let isf = fresh f in
@@ -6259,16 +6807,18 @@ and external_prims : (string * prim_entry) list =
     let ljoin = fresh_label f "ARRJOIN" in
     emit f "br %s -> %s, %s" isf lbox lplain;
     label f lbox;
+    let v = fresh f in
+    emit_raw f "%s = load %s+0 as i64" v pp;
     (* One field, stored in the next instruction: the alloc_block
        shape spelled by hand, so it takes the no-zero entry for
        the same reason. No exception check rides it, exactly as
        the ocaml_alloc spelling had none. *)
     let b = alloc_raw f "1" 253 in
     emit f "store %s+0, %s as i64" b v;
-    emit f "%s = add %s, 0" r b;
+    emit_value f "%s = add %s, 0" r b;
     emit f "jmp %s" ljoin;
     label f lplain;
-    emit f "%s = add %s, 0" r v;
+    emit_value f "%s = load %s+0 as i64" r pp;
     emit f "jmp %s" ljoin;
     label f ljoin;
     r
@@ -6277,30 +6827,30 @@ and external_prims : (string * prim_entry) list =
     let i = untag f i in
     if safe then range f (arr_len f a) i 1;
     let hdr = fresh f in
-    emit f "%s = load %s-8 as i64" hdr a;
+    emit_raw f "%s = load %s-8 as i64" hdr a;
     let t = fresh f in
     emit f "%s = and %s, 255" t hdr;
     let isf = fresh f in
     emit f "%s = eq %s, 254" isf t;
-    let w = fresh f in
+    let off = fresh f in
+    emit f "%s = mul %s, 8" off i;
+    let pp = fresh f in
+    emit f "%s = add %s, %s" pp a off;
+    (* The store lives in each arm for the read's reason: the joined
+       word was bits on one path and a value on the other. *)
     let lunbox = fresh_label f "ARRUNBOX" in
     let lgo = fresh_label f "ARRGO" in
     let lstore = fresh_label f "ARRSTORE" in
     emit f "br %s -> %s, %s" isf lunbox lgo;
     label f lunbox;
     let u = fresh f in
-    emit f "%s = load %s+0 as i64" u v;
-    emit f "%s = add %s, 0" w u;
+    emit_raw f "%s = load %s+0 as i64" u v;
+    emit f "store %s+0, %s as i64" pp u;
     emit f "jmp %s" lstore;
     label f lgo;
-    emit f "%s = add %s, 0" w v;
+    emit f "store %s+0, %s as i64" pp v;
     emit f "jmp %s" lstore;
     label f lstore;
-    let off = fresh f in
-    emit f "%s = mul %s, 8" off i;
-    let pp = fresh f in
-    emit f "%s = add %s, %s" pp a off;
-    emit f "store %s+0, %s as i64" pp w;
     unit_reg f
   in
   [ ("%identity", one (fun _ _ _ x -> x));
@@ -6388,7 +6938,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p s (untag f i);
          let v = fresh f in
-         emit f "%s = load %s+0 as u8" v p;
+         emit_raw f "%s = load %s+0 as u8" v p;
          (* widened, for get_byte's reason above *)
          let w = fresh f in
          emit f "%s = add 0, %s" w v;
@@ -6654,13 +7204,13 @@ and external_prims : (string * prim_entry) list =
          bool_reg f r));
     ("ocaml_sa_val_tag", one (fun f _ _ x ->
          let h = fresh f in
-         emit f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8 as i64" h x;
          let r = fresh f in
          emit f "%s = and %s, 255" r h;
          tag_int f r));
     ("ocaml_sa_val_size", one (fun f _ _ x ->
          let h = fresh f in
-         emit f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8 as i64" h x;
          let r = fresh f in
          emit f "%s = lshr %s, 10" r h;
          tag_int f r));
@@ -6670,7 +7220,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit f "%s = load %s+0 as i64" r p;
+         emit_value f "%s = load %s+0 as i64" r p;
          r));
     ("ocaml_sa_val_set_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -6687,7 +7237,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit f "%s = load %s+0 as i64" r p;
+         emit_raw f "%s = load %s+0 as i64" r p;
          box_sized f 64 r));
     ("ocaml_sa_val_set_raw_word", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -6764,7 +7314,7 @@ and external_prims : (string * prim_entry) list =
          let r = fresh f in emit f "%s = and %s, 1" r x; bool_reg f r));
     ("%obj_size", one (fun f _ _ x ->
          let h = fresh f in
-         emit f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8 as i64" h x;
          let r = fresh f in
          emit f "%s = lshr %s, 10" r h;
          tag_int f r));
@@ -6774,7 +7324,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit f "%s = load %s+0 as i64" r p;
+         emit_value f "%s = load %s+0 as i64" r p;
          r));
     ("%obj_set_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -6787,7 +7337,7 @@ and external_prims : (string * prim_entry) list =
          | _ -> assert false));
     ("caml_obj_set_tag", two (fun f _ _ x tag ->
          let h = fresh f in
-         emit f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8 as i64" h x;
          let h2 = fresh f in
          emit f "%s = and %s, -256" h2 h;
          let t = fresh f in
@@ -6802,7 +7352,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit f "%s = load %s+0 as i64" r p;
+         emit_raw f "%s = load %s+0 as i64" r p;
          box_sized f 65 r));
     ("caml_obj_set_raw_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -6884,7 +7434,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p e off;
          let v = fresh f in
-         emit f "%s = load %s+0 as i64" v p;
+         emit_value f "%s = load %s+0 as i64" v p;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
@@ -6896,7 +7446,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p e off;
          let v = fresh f in
-         emit f "%s = load %s+0 as i64" v p;
+         emit_value f "%s = load %s+0 as i64" v p;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
@@ -6930,13 +7480,13 @@ and external_prims : (string * prim_entry) list =
          unit_reg f));
     ("caml_ephe_check_data", one (fun f _ _ e ->
          let v = fresh f in
-         emit f "%s = load %s+8 as i64" v e;
+         emit_value f "%s = load %s+8 as i64" v e;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
     ("caml_ephe_blit_data", two (fun f _ _ e1 e2 ->
          let v = fresh f in
-         emit f "%s = load %s+8 as i64" v e1;
+         emit_value f "%s = load %s+8 as i64" v e1;
          emit f "store %s+8, %s as i64" e2 v;
          unit_reg f));
     (* Unix's raw layer, same conventions as the channel rows above:
@@ -7545,7 +8095,7 @@ and module_prims : ((string * string) * prim_entry) list =
          match rs with
          | [ x ] ->
              let h = fresh f in
-             emit f "%s = load %s-8 as i64" h x;
+             emit_raw f "%s = load %s-8 as i64" h x;
              let r = fresh f in
              emit f "%s = lshr %s, 10" r h;
              tag_int f r
@@ -7592,10 +8142,10 @@ and module_prims : ((string * string) * prim_entry) list =
              let lj = fresh_label f "ENVJOIN" in
              emit f "br %s -> %s, %s" (test_eq f r 0L) ln ls;
              label f ln;
-             emit f "%s = add %s, 0" out (imm_reg f 0L);
+             emit_value f "%s = add %s, 0" out (imm_reg f 0L);
              emit f "jmp %s" lj;
              label f ls;
-             emit f "%s = add %s, 0" out (alloc_block f 0 [ r ]);
+             emit_value f "%s = add %s, 0" out (alloc_block f 0 [ r ]);
              emit f "jmp %s" lj;
              label f lj;
              out
@@ -7840,10 +8390,10 @@ and gen_stdlib f env loc name args =
         else emit f "br %s -> %s, %s" x l_short l_rhs;
         label f l_rhs;
         let y = gen f env b in
-        emit f "%s = add %s, 0" r y;
+        emit_value f "%s = add %s, 0" r y;
         emit f "jmp %s" l_join;
         label f l_short;
-        emit f "%s = %d" r (if is_and then 1 else 3);
+        emit_value f "%s = %d" r (if is_and then 1 else 3);
         emit f "jmp %s" l_join;
         label f l_join;
         r
@@ -7868,10 +8418,10 @@ and gen_stdlib f env loc name args =
     let lj = fresh_label f "JOIN" in
     emit f "br %s -> %s, %s" k lt le;
     label f lt;
-    emit f "%s = add %s, 0" r x;
+    emit_value f "%s = add %s, 0" r x;
     emit f "jmp %s" lj;
     label f le;
-    emit f "%s = add %s, 0" r y;
+    emit_value f "%s = add %s, 0" r y;
     emit f "jmp %s" lj;
     label f lj;
     r
@@ -8022,10 +8572,10 @@ and gen_stdlib f env loc name args =
           let m = fresh f in
           emit f "%s = sub 0, %s" m x;
           let m = trunc63 f m in
-          emit f "%s = add %s, 0" r m;
+          emit_raw f "%s = add %s, 0" r m;
           emit f "jmp %s" lj;
           label f le;
-          emit f "%s = add %s, 0" r x;
+          emit_raw f "%s = add %s, 0" r x;
           emit f "jmp %s" lj;
           label f lj;
           tag_int f r)
@@ -8038,13 +8588,13 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit f "%s = load %s+0 as i64" r p;
+          emit_value f "%s = load %s+0 as i64" r p;
           r)
   | "snd" ->
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit f "%s = load %s+8 as i64" r p;
+          emit_value f "%s = load %s+8 as i64" r p;
           r)
   (* A ref is a real one-field heap block now, so it escapes,
      aliases and lives in lists like any other value. *)
@@ -8056,7 +8606,7 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit f "%s = load %s+0 as i64" r p;
+          emit_value f "%s = load %s+0 as i64" r p;
           r)
   | ":=" -> (
       match args with
@@ -8070,7 +8620,7 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let v = fresh f in
-          emit f "%s = load %s+0 as i64" v p;
+          emit_value f "%s = load %s+0 as i64" v p;
           let u = untag f v in
           let n = fresh f in
           emit f "%s = %s %s, 1" n (if name = "incr" then "add" else "sub") u;
@@ -8119,10 +8669,10 @@ and gen_stdlib f env loc name args =
           let lj = fresh_label f "JOIN" in
           emit f "br %s -> %s, %s" x lt le;
           label f lt;
-          emit f "%s = add %s, 0" r (gen_string_literal f "true");
+          emit_value f "%s = add %s, 0" r (gen_string_literal f "true");
           emit f "jmp %s" lj;
           label f le;
-          emit f "%s = add %s, 0" r (gen_string_literal f "false");
+          emit_value f "%s = add %s, 0" r (gen_string_literal f "false");
           emit f "jmp %s" lj;
           label f lj;
           r)
@@ -8208,7 +8758,7 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit f "%s = load %s+8 as i64" r p;
+          emit_value f "%s = load %s+8 as i64" r p;
           r)
   | "format_of_string" -> one (gen f env)
   | "valid_float_lexem" ->
@@ -8224,7 +8774,7 @@ and gen_stdlib f env loc name args =
       let _, x, y = two () in
       let field p i =
         let r = fresh f in
-        emit f "%s = load %s+%d as i64" r p (8 * i);
+        emit_value f "%s = load %s+%d as i64" r p (8 * i);
         r
       in
       let concat =
@@ -8666,11 +9216,11 @@ and gen_stdlib_module f env loc m name args =
            f.handler <- Some lh_work;
            let v = apply_regs f work [ unit_reg f ] in
            f.handler <- saved;
-           emit f "%s = add %s, 0" r v;
+           emit_value f "%s = add %s, 0" r v;
            emit f "jmp %s" l_normal;
            label f lh_work;
            emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
-           emit f "%s = load %s+%d as i64" pending f.bounce exn_val_off;
+           emit_value f "%s = load %s+%d as i64" pending f.bounce exn_val_off;
            emit f "jmp %s" l_exn;
            label f l_normal;
            f.handler <- Some lh_fin;
@@ -8685,7 +9235,7 @@ and gen_stdlib_module f env loc m name args =
            label f lh_fin;
            emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
            let e = fresh f in
-           emit f "%s = load %s+%d as i64" e f.bounce exn_val_off;
+           emit_value f "%s = load %s+%d as i64" e f.bounce exn_val_off;
            raise_builtin f "Fun.Finally_raised" [ e ];
            label f l_join;
            r
@@ -8922,7 +9472,7 @@ and gen_stdlib_module f env loc m name args =
        | [ c ] ->
            for i = 0 to 10 do
              let v = fresh f in
-             emit f "%s = load %s+%d as i64" v c (8 * i);
+             emit_value f "%s = load %s+%d as i64" v c (8 * i);
              ignore (call "ocaml_gc_control_word"
                        [ string_of_int i; untag f v; "1" ])
            done;
@@ -9144,7 +9694,7 @@ and bind_signature f env mode loc env_t src sg =
           | Some (l, c) ->
               let r = load_locn f env loc l in
               let v = rename (Ident.name id) in
-              emit f "%s = add %s, 0" v r;
+              emit_value f "%s = add %s, 0" v r;
               (* The word itself moved, so the code fact moves with
                  it: the fresh identifier names the same closure. *)
               Option.iter (note_known id) c;
@@ -9156,7 +9706,7 @@ and bind_signature f env mode loc env_t src sg =
           | Some l ->
               let r = load_locn f env loc l in
               let v = rename (Ident.name id) in
-              emit f "%s = add %s, 0" v r;
+              emit_value f "%s = add %s, 0" v r;
               ( (id, Reg v) :: env,
                 { m with mr_exns = (Ident.name id, l) :: m.mr_exns } )
           | None -> (env, m))
@@ -9376,7 +9926,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
           | LSignature _ -> alloc_block f 0 (List.map (fun _ -> zero) items)
           | LFunctor _ ->
               let r = rename "functor" in
-              emit f "%s = add %s, 0" r zero;
+              emit_value f "%s = add %s, 0" r zero;
               r
         in
         (mb, lay, items, blk))
@@ -9458,7 +10008,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
         (match lay with
          | LFunctor _ ->
              let clos = materialize f env loc src lay in
-             emit f "%s = add %s, 0" blk clos;
+             emit_value f "%s = add %s, 0" blk clos;
              (* A flattened recursive functor also lands in its slot,
                 which is where its table says the closure lives. *)
              (match
@@ -9823,10 +10373,10 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
           when Ident.same n id && List.length params = List.length regs ->
             let temps =
               List.map
-                (fun r -> let t = fresh f in emit f "%s = add %s, 0" t r; t)
+                (fun r -> let t = fresh f in emit_value f "%s = add %s, 0" t r; t)
                 regs
             in
-            List.iter2 (fun p t -> emit f "%s = add %s, 0" p t) params temps;
+            List.iter2 (fun p t -> emit_value f "%s = add %s, 0" p t) params temps;
             emit_tick f;
             emit f "jmp L_RECUR"
         | _ ->
@@ -20592,18 +21142,22 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
             need no mirrors of their own: ococ's machine_link
             carries hundreds of registers between chunks, and a
             mirror each pushed a chunk past 2,000 lines on
-            bookkeeping alone. One copy roots the block. *)
-         let root = rename "carry_root" in
-         emit g "%s = add %s, 0" root carry_param;
-         g.shadow_on <- false;
+            bookkeeping alone. Rooting is only half of it once the
+            collector moves things, though -- a field register
+            still goes stale at the next call -- so the fields are
+            recorded in [carry_fields] and their reload reads the
+            field again, which the collector keeps current, rather
+            than a slot they never had. The block itself is an
+            ordinary rooted parameter. *)
+         root_param g carry_param;
          env :=
            List.mapi
              (fun i id ->
                let v = rename (Ident.name id) in
-               emit g "%s = load %s+%d as i64" v carry_param (8 * i);
+               Hashtbl.add g.carry_fields v (carry_param, 8 * i);
+               emit_value g "%s = load %s+%d as i64" v carry_param (8 * i);
                (id, Reg v))
-             ids;
-         g.shadow_on <- true);
+             ids);
     let progressed = ref false in
     while
       !stack <> []
@@ -20930,17 +21484,26 @@ let drain_bodies () =
     let clos = rename "clos" and argp = rename "args" in
     let bounce = rename "bounce" in
     let g = new_func bounce in
+    (* The closure is an ordinary Value parameter now. It used to go
+       unmirrored on the argument that only the entry reads it; DCE
+       can prove that itself and prune the mirror when it is true,
+       and a hand argument is exactly what a moving collector
+       cannot afford. The argument pointer is Raw: it names a stack
+       buffer or the bounce parameter area, it is read before the
+       tick, and nothing uses it after the parameters land. *)
+    root_param g clos;
+    declare_reg g argp Raw;
     let env =
       List.mapi
         (fun i id ->
           let v = rename (Ident.name id) in
-          emit g "%s = load %s+%d as i64" v clos (8 * (3 + i));
+          emit_value g "%s = load %s+%d as i64" v clos (8 * (3 + i));
           (id, Reg v))
         cd.cd_captures
     in
     let regs = List.map (fun p -> rename p.p_name) cd.cd_params in
     List.iteri
-      (fun i r -> emit g "%s = load %s+%d as i64" r argp (8 * i))
+      (fun i r -> emit_value g "%s = load %s+%d as i64" r argp (8 * i))
       regs;
     let env =
       List.filter_map
@@ -21044,8 +21607,9 @@ let drain_bodies () =
        every leaf, because a leaf is exactly the function that
        answers no to all four. *)
     let calls_generated = g.calls_generated in
-    if not calls_generated then Buffer.add_string bodies text
-    else begin
+    let text =
+      if not calls_generated then text
+      else begin
          let b = fresh g and z = fresh g in
          let lt = fresh_label g "TICK" and lo = fresh_label g "TICKOK" in
          let tick =
@@ -21060,14 +21624,18 @@ let drain_bodies () =
               %s:\n"
              b bounce b b bounce b z b z lt lo lt lo
          in
-         (* Spans into the unit buffer, not a rebuilt function:
-            the concatenation copied every calling function's text
-            twice more on its way to the same buffer. *)
-         Buffer.add_substring bodies text 0 tick_at;
-         Buffer.add_string bodies tick;
-         Buffer.add_substring bodies text tick_at
-           (String.length text - tick_at)
-    end
+         (* The tick goes in before the reload pass, because it is
+            a collection point like any other: a thread switch there
+            can collect, and the captures and parameters mirrored
+            above it are exactly the registers that would go stale.
+            Rebuilding the function costs the copy the span version
+            avoided, and the reload pass was going to read every
+            line anyway. *)
+         String.sub text 0 tick_at ^ tick
+         ^ String.sub text tick_at (String.length text - tick_at)
+      end
+    in
+    Buffer.add_string bodies (insert_reloads g text)
   done;
   current_ctx := main_ctx;
   (List.map (fun (k, b) -> (k, Buffer.contents b)) !bufs, facts)
@@ -21092,7 +21660,7 @@ let print_init_func out (name, gb, carry_param, g) =
       "    v_shadow_st = load %s+16576 as i64\n    v_shadow = call @ocaml_gc_shadow_push_st(v_shadow_st, %d)\n"
       gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
-  Buffer.add_string out (func_text g)
+  Buffer.add_string out (insert_reloads g (func_text g))
 
 let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
   let vt = Buffer.create 1024 and cs = Buffer.create 1024 in
@@ -21336,6 +21904,7 @@ let link ~source_name ?layout_file fragments =
              let gb = rename "bounce" in
              let g = new_func gb in
              let carry_param = rename "carry" in
+             root_param g carry_param;
              return_chunk g (emit_init_ops g carry_param group);
              segment_funcs := (name, gb, carry_param, g) :: !segment_funcs;
              `Call name)
@@ -21366,7 +21935,7 @@ let link ~source_name ?layout_file fragments =
   emit f "return 0";
   label f "L_UNCAUGHT";
   let saved_exn = fresh f in
-  emit f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
+  emit_value f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
   emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
   f.handler <- None;
   (* Which printer reports an uncaught exception depends on whether
@@ -21474,7 +22043,7 @@ let link ~source_name ?layout_file fragments =
   if f.max_args > 0 then
     Printf.bprintf out "    v_argbuf = stack_alloc %d\n" (8 * f.max_args);
   (* Fill in main's frame size, now that mirroring has counted it. *)
-  let body = func_text f in
+  let body = insert_reloads f (func_text f) in
   let needle = "OCAML_SA_SHADOW_SLOTS" in
   let rec find i =
     if i + String.length needle <= String.length body
