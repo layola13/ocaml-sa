@@ -434,9 +434,11 @@ let new_func bounce =
     shadow_on = true;
     reg_kind =
       (let t = Hashtbl.create 64 in
-       (* The bounce buffer moves out of the heap in the IO section;
-          until then it is the one block the collector must not move,
-          and Raw is what keeps every function from rooting it. *)
+       (* The bounce buffer is its own mmap, off the heap: every
+          function holds its address in a register for its whole
+          life, so the buffer could never move, and now Raw is a
+          theorem rather than a convention the collector has to
+          honour. *)
        Hashtbl.add t bounce Raw;
        List.iter (fun r -> Hashtbl.add t r Raw)
          [ "v_shadow"; "v_shadow_st"; "v_shadow_top"; "v_argbuf";
@@ -10632,11 +10634,33 @@ let runtime = {|
 // trampoline restores the top around each call_indirect, and the
 // hand-written runtime pushes its own small frames where a local
 // has to survive an allocation or user code. The shared bounce
-// buffer is the other root set, scanned by its real layout rather
-// than as the tag-0 block it pretends to be. Conservative machine
+// buffer is the other root set: its own mmap off the heap, scanned
+// by its real layout, because every register in the program holds
+// its address and it could therefore never move. Conservative machine
 // stack scanning was considered as a cross-check and dropped: the
 // backend gives no stack bounds, and the poison debug mode catches
 // missed roots more honestly than a guessed range would.
+//
+// The runtime's own register discipline is already the moving
+// one, while the heap still does not move, so it can be judged as
+// the semantic no-op it is today. A value that lives past a
+// collection point -- an allocation, user code, a dropped runtime
+// lock, a tick -- sits in the function's own shadow frame, and
+// after the point the function reads it back out of the frame
+// instead of trusting the register it arrived in. The caller's
+// frame keeping a parameter alive is not enough any more: alive is
+// not the same address. Scalars, off-heap addresses (the bounce,
+// scratch, descriptors, stack buffers) and fresh results need
+// nothing, and a float's bit pattern must never enter a frame,
+// because a precise root scan would take it for a value.
+// test/gc_gate.py replays may-stale over every runtime function
+// that can collect and refuses a value register used stale, so
+// this paragraph is a check, not a hope. Two places are honestly
+// not covered yet and belong to the minor collector's own section:
+// the Marshal reader's object table and parent stack hold bare
+// addresses in scratch (they become a registered root region), and
+// obj_reachable in the runtime unit keys a table by address while
+// it allocates.
 //
 // Collection runs only inside ocaml_alloc (or an explicit Gc call),
 // single-threaded, stop-the-world. Exhaustion collects first, grows
@@ -11096,8 +11120,11 @@ L_2:
 L_E:
     return
 
-// The bounce buffer by its real layout. It is marked by hand and
-// never scanned as the tag-0 block it pretends to be: word 1 the
+// The bounce buffer by its real layout. The buffer is its own
+// mmap off the heap (ocaml_make_bounce), so it carries no header
+// and needs no mark of its own -- only its words are roots, and
+// their count lives at state+1256 because the link step, not a
+// header, decides how many global slots there are: word 1 the
 // pending closure, word 4 the exception when one is pending, words
 // 6..22 the builtin identifiers and shared empty array, the
 // argument area unconditionally up to the count (apply clears the
@@ -11115,9 +11142,6 @@ L_ENTRY:
 L_NO:
     return
 L_GO:
-    hdr = load b-8 as i64
-    h2 = or hdr, 256
-    store b-8, h2 as i64
     clos = load b+8 as i64
     call @ocaml_gc_mark_value(st, clos)
     pend = load b+24 as i64
@@ -11141,7 +11165,7 @@ L_CL1:
 L_3:
     args = add b, 8376
     call @ocaml_gc_mark_range(st, args, n)
-    words = lshr hdr, 10
+    words = load st+1256 as i64
     gn = sub words, 2073
     g = add b, 16584
     call @ocaml_gc_mark_range(st, g, gn)
@@ -11900,15 +11924,20 @@ L_ENTRY:
 L_NONE:
     return 1
 L_SOME:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, v as i64
     b = call @ocaml_alloc(1, 0)
+    v = load fr+0 as i64
     store b+0, v as i64
+    call @ocaml_gc_shadow_restore(fr)
     return b
 
 // A shallow copy for get_copy: a custom block is not copied (stock
 // says so in the .mli, and the probe agreed), an immediate is
 // itself, and everything else is a fresh block with the same header
-// shape and words. The copy allocates once, so the caller's frame
-// holding the original is enough.
+// shape and words. The copy allocates once, and that once is
+// exactly when the original can move, so it goes in a frame and
+// comes back out of it.
 @ocaml_ephe_copy(v: i64) -> i64:
 L_ENTRY:
     odd = and v, 1
@@ -11926,8 +11955,12 @@ L_3:
     z2 = eq words, 0
     br z2 -> L_SAME, L_GO
 L_GO:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, v as i64
     b = call @ocaml_alloc(words, tag)
+    v = load fr+0 as i64
     call @ocaml_copy_words(b, v, words)
+    call @ocaml_gc_shadow_restore(fr)
     return b
 L_SAME:
     return v
@@ -13021,10 +13054,11 @@ L_BUDGET:
 L_OUT:
     return 0
 
-// Roots of every thread that is not running. The owner's live
-// copies are the buffer and the shadow stack the collector already
-// scanned, so its descriptor holds only last switch's old account
-// and gets skipped. A thread blocked in a read has the kernel
+// Roots of every thread. The owner's live copies are the buffer
+// and the shadow stack the collector already scanned, so its
+// descriptor's transient area holds only last switch's old
+// account -- but its thunk lives nowhere else, and that one word
+// is scanned for the owner too. A thread blocked in a read has the kernel
 // writing into its off-heap scratch while this runs (see
 // ocaml_io_scratch), and its bytes block sits rooted in its own
 // shadow frame, so the collector may mark it -- or one day move it
@@ -13039,7 +13073,17 @@ L_C:
     br z -> L_DONE, L_B
 L_B:
     mine = eq d, owner
-    br mine -> L_NX, L_CHK
+    br mine -> L_MINE, L_CHK
+L_MINE:
+    // The owner's shadow stack and bounce were just scanned as the
+    // live copies, but its thunk lives only in this descriptor:
+    // ocaml_thr_entry holds it in a register across the apply, and
+    // the closure's captures landing in the callee's frame was the
+    // unproven argument that used to stand in for a root. Scan the
+    // thunk here, for the owner exactly as for everybody else.
+    thunk = load d+48 as i64
+    call @ocaml_gc_mark_value(st, thunk)
+    jmp L_NX
 L_CHK:
     s = load d+16 as i64
     done = eq s, 4
@@ -14497,16 +14541,26 @@ L_ENTRY:
     la = call @ocaml_str_len(a)
     lb = call @ocaml_str_len(b)
     n = add la, lb
+    fr = call @ocaml_gc_shadow_push(2)
+    store fr+0, a as i64
+    store fr+8, b as i64
     s = call @ocaml_bytes_alloc(n)
+    a = load fr+0 as i64
     call @ocaml_copy_bytes(s, 0, a, 0, la)
+    b = load fr+8 as i64
     call @ocaml_copy_bytes(s, la, b, 0, lb)
+    call @ocaml_gc_shadow_restore(fr)
     return s
 
 @ocaml_str_copy(a: i64) -> i64:
 L_ENTRY:
     n = call @ocaml_str_len(a)
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, a as i64
     s = call @ocaml_bytes_alloc(n)
+    a = load fr+0 as i64
     call @ocaml_copy_bytes(s, 0, a, 0, n)
+    call @ocaml_gc_shadow_restore(fr)
     return s
 
 @ocaml_check_range(total: i64, off: i64, n: i64) -> i64:
@@ -14533,8 +14587,12 @@ L_ENTRY:
 L_BAD:
     return 0
 L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, a as i64
     s = call @ocaml_bytes_alloc(n)
+    a = load fr+0 as i64
     call @ocaml_copy_bytes(s, 0, a, off, n)
+    call @ocaml_gc_shadow_restore(fr)
     return s
 
 @ocaml_str_get(a: i64, i: i64) -> i64:
@@ -14696,12 +14754,20 @@ L_ENTRY:
     r = add a, 1
     return r
 
+// The first word is a value -- often a block the caller just
+// built, sometimes a tagged int -- and the allocation here is
+// exactly what can move it, so it waits in a frame. The second is
+// a bare scalar that gets tagged, and scalars do not move.
 @ocaml_raw_pair(a: i64, b: i64) -> i64:
 L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, a as i64
     p = call @ocaml_alloc(2, 0)
+    a = load fr+0 as i64
     store p+0, a as i64
     t = call @ocaml_raw_tag(b)
     store p+8, t as i64
+    call @ocaml_gc_shadow_restore(fr)
     return p
 
 @ocaml_raw_read(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
@@ -14775,16 +14841,16 @@ L_ENTRY:
 L_ERR:
     e = add thr_e, 0
     t = call @ocaml_raw_tag(-1)
-    p = call @ocaml_raw_pair(t, e)
+    pr = call @ocaml_raw_pair(t, e)
     !out
-    return p
+    return pr
 L_OK:
     h = load out+0 as i64
     fd = sub h, 1000000
     t = call @ocaml_raw_tag(fd)
-    p = call @ocaml_raw_pair(t, 0)
+    pr = call @ocaml_raw_pair(t, 0)
     !out
-    return p
+    return pr
 
 // A failed seek answers position -1 with the errno, because stock
 // compares the answer against the target and seeking to -1 fakes
@@ -15013,12 +15079,14 @@ L_C:
 L_B:
     p = call @sys_argv(i)
     s = call @ocaml_raw_cstr(p)
+    a = load fr+0 as i64
     off = mul i, 8
     q = add a, off
     store q+0, s as i64
     i = add i, 1
     jmp L_C
 L_E:
+    a = load fr+0 as i64
     call @ocaml_gc_shadow_restore(fr)
     return a
 
@@ -15075,11 +15143,11 @@ L_B:
     jmp L_C
 L_E:
     a = load fr+0 as i64
-    p = call @ocaml_raw_pair(a, 0)
+    pr = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !slot
     !out
-    return p
+    return pr
 
 // Sys.command through spawn plus wait_raw, the only process route
 // that does not deadlock: run and exec_capture pipe the child and
@@ -16476,10 +16544,10 @@ L_E:
     !buf
 L_DONE:
     a = load fr+0 as i64
-    p = call @ocaml_raw_pair(a, cnt)
+    pr = call @ocaml_raw_pair(a, cnt)
     call @ocaml_gc_shadow_restore(fr)
     !out
-    return p
+    return pr
 
 
 // Lexicographic over unsigned bytes, then length, which is what
@@ -16554,7 +16622,7 @@ L_EMPTY:
     return e
 L_OK:
     tag = 0
-    w = add v, 0
+    bits = 0
     imm = and v, 1
     br imm -> L_ALLOC, L_CHK
 L_CHK:
@@ -16563,9 +16631,23 @@ L_CHK:
     br isf -> L_FLOAT, L_ALLOC
 L_FLOAT:
     tag = 254
-    w = load v+0 as i64
+    bits = load v+0 as i64
 L_ALLOC:
+    // v waits in a frame and its float bits never do: a precise
+    // root scan would take a bit pattern for a value. After the
+    // allocation the word to store is rebuilt from whichever of
+    // the two this array is made of.
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, v as i64
     a = call @ocaml_alloc(n, tag)
+    isf2 = eq tag, 254
+    br isf2 -> L_WBITS, L_WVAL
+L_WBITS:
+    w = add bits, 0
+    jmp L_FILL
+L_WVAL:
+    w = load fr+0 as i64
+L_FILL:
     i = 0
 L_C:
     more = slt i, n
@@ -16577,6 +16659,7 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return a
 
 // Word copy that survives overlap in both directions, the way
@@ -16627,8 +16710,12 @@ L_EMPTY:
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, a as i64
     r = call @ocaml_alloc(n, t)
+    a = load fr+0 as i64
     call @ocaml_array_copy_words(r, 0, a, off, n)
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 @ocaml_array_sub_checked(a: i64, off: i64, n: i64, bounce: i64) -> i64:
@@ -16706,9 +16793,15 @@ L_OK:
 L_TB:
     t = call @ocaml_block_tag(b)
 L_ALLOC:
+    fr = call @ocaml_gc_shadow_push(2)
+    store fr+0, a as i64
+    store fr+8, b as i64
     r = call @ocaml_alloc(n, t)
+    a = load fr+0 as i64
     call @ocaml_array_copy_words(r, 0, a, 0, la)
+    b = load fr+8 as i64
     call @ocaml_array_copy_words(r, la, b, 0, lb)
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 // Concat walks the list twice: once for the total, once to copy.
@@ -16740,9 +16833,11 @@ L_EMPTY:
     e = load bounce+176 as i64
     return e
 L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, l0 as i64
     r = call @ocaml_alloc(total, tag)
     pos = 0
-    l = add l0, 0
+    l = load fr+0 as i64
 L_COPY:
     imm2 = and l, 1
     br imm2 -> L_DONE, L_STEP
@@ -16754,6 +16849,7 @@ L_STEP:
     l = load l+8 as i64
     jmp L_COPY
 L_DONE:
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 // The installed array.ml shape: rows are created one by one, so
@@ -16778,16 +16874,19 @@ L_C:
     more = slt i, sx
     br more -> L_B, L_E
 L_B:
+    v = load fr+0 as i64
     row = call @ocaml_array_make(sy, v, bounce)
     badrow = eq row, 0
     br badrow -> L_BAD, L_STORE
 L_STORE:
+    res = load fr+8 as i64
     off = mul i, 8
     p = add res, off
     store p+0, row as i64
     i = add i, 1
     jmp L_C
 L_E:
+    res = load fr+8 as i64
     call @ocaml_gc_shadow_restore(fr)
     return res
 
@@ -16801,30 +16900,43 @@ L_E:
 // the loop below is why that is safe: it reads a supplied block's
 // header and copies out of it, and it never stores into one.
 
-// The whole block starts as immediate 1s. It used to keep arena
+// The whole buffer starts as immediate 1s. It used to keep arena
 // garbage in most words, which was fine while nothing scanned it;
 // now the collector reads the global slots and the argument area,
-// and garbage there would be roots nobody chose. Registering the
-// buffer in GC state before the empty-array allocation is what
-// keeps the buffer itself alive across that allocation.
+// and garbage there would be roots nobody chose.
+//
+// The buffer is its own mmap, off the heap entirely. Every
+// generated function holds its address in a register for its whole
+// life and every global slot is a constant offset from it, so the
+// buffer could never move; living in the heap made that a
+// convention the collector had to honour (mark itself by hand,
+// never be swept, never be compacted), and living outside makes it
+// a theorem. The link step still rewrites the word count below
+// once it knows how many global slots the program landed with, and
+// the count goes to state+1256 for the root scan, since there is
+// no header to read it back from. The state offsets around it:
+// +1224 stays free for forced_major_collections, +1232/+1240/+1248
+// are the pressure knobs.
 //
 // The shared buffer main allocates once: bounce flag, closure,
 // count, exception pending flag and value, the identifier counter,
 // the builtin exception identifiers, 1024 words of headroom, then
-// 1024 argument words. The headroom lets the trampoline prepend
-// earlier arguments in place, and it starts after the exception
-// state so prepending can never overwrite a pending exception.
+// 1024 argument words. The headroom is layout the transient copy
+// and the root scan still share; the trampoline itself prepends
+// supplied arguments in its own shadow frame now, where a
+// collector updates them, rather than in place here.
 // The identifier counter at +40 starts at 6, past every fixed
 // nonnegative builtin number (Exit 0, Sys.Break 1,
 // CamlinternalLazy.Undefined 2, Fun.Finally_raised 5), so
 // Printexc.exn_slot_id never hands two constructors one number.
 @ocaml_make_bounce() -> i64:
 L_ENTRY:
-    p = call @ocaml_alloc(2073, 0)
+    words = 2073
+    bytes = mul words, 8
+    p = call @ocaml_gc_mmap(bytes, 3)
     st = call @ocaml_gc_state()
     store st+24, p as i64
-    hdr = load p-8 as i64
-    words = lshr hdr, 10
+    store st+1256, words as i64
     i = 0
 L_FILL:
     more = slt i, words
@@ -16892,10 +17004,16 @@ L_E:
 L_ENTRY:
     // The common call -- nothing supplied earlier, exactly the
     // arity -- allocates nothing and runs no user code but the
-    // callee, so it needs no root frame of its own: the caller's
-    // shadow frame holds the closure and every argument register
-    // for the whole call, which is the same argument the small
-    // allocating helpers below already rely on. That one check
+    // callee, so it needs no root frame of its own, and the reason
+    // is narrower than it used to sound: no collection point sits
+    // between the caller filling its argument buffer and the
+    // callee mirroring those parameters into its own frame, which
+    // a generated entry does before its tick and the runtime's
+    // closures do before they run anything. The caller's frame
+    // keeping the values alive would not be enough for a collector
+    // that moves them; the absence of a collection in between is
+    // the whole licence, so nothing may allocate, tick or drop the
+    // lock on this path. That one check
     // removes a shadow push (a modstate scan and a memset), a
     // shadow top and two restores from every ordinary call, and
     // the state pointer comes out of the shared buffer in one
@@ -16939,10 +17057,10 @@ L_FBOUNCE:
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
     args = add bounce, 8376
-    r = call @ocaml_apply_general(clos, args, n, bounce, 1024, st)
+    r = call @ocaml_apply_general(clos, args, n, bounce, st)
     return r
 L_GENERAL0:
-    r = call @ocaml_apply_general(clos0, args0, n0, bounce, 0, st)
+    r = call @ocaml_apply_general(clos0, args0, n0, bounce, st)
     return r
 
 // The trampoline a direct call meets when its callee tail-bounced:
@@ -16960,29 +17078,112 @@ L_ENTRY:
     n = load bounce+16 as i64
     args = add bounce, 8376
     st = load bounce+16576 as i64
-    r = call @ocaml_apply_general(clos, args, n, bounce, 1024, st)
+    r = call @ocaml_apply_general(clos, args, n, bounce, st)
     return r
 
 // The general loop in its own function, so the fast path above
 // does not carry this one's frame: the backend gives every
 // variable a stack slot, and one function holding both shapes
-// paid the loop's prologue on every ordinary call. Its four
+// paid the loop's prologue on every ordinary call. Its three
 // allocations take the no-zero entry, each read for the property:
-// the new supplied block, the copied closure, the leftover
-// arguments and the completed arguments are every one of them
-// filled to the last field by copy_words, which neither allocates
-// nor polls, before the next call that could collect -- the
-// closure copy's field 2 included, since the copy covers the
-// whole block and the store after it only replaces a legal word
-// with another one.
-@ocaml_apply_general(clos: i64, args: i64, n: i64, bounce: i64, head: i64, st: i64) -> i64:
+// the new supplied block, the copied closure and the leftover
+// arguments are every one of them filled to the last field by
+// copy_words, which neither allocates nor polls, before the next
+// call that could collect -- the closure copy's field 2 included,
+// since the copy covers the whole block and the store after it
+// only replaces a legal word with another one.
+//
+// The arguments live in this function's shadow frame, and that is
+// the change a moving collector forces. They used to keep
+// whichever identity they arrived with -- the caller's stack
+// buffer, the bounce area, a heap block of leftovers -- in one
+// register, with that register stored into the frame as if the
+// address itself were a root. A stack buffer is scanned by
+// nobody, so the tick or the first allocation below would leave
+// every argument copy in it pointing at from-space while the
+// caller's own slots, which the collector does update, had moved
+// on. So each turn of the loop begins by copying the closure and
+// all the arguments into the frame, before the tick, and reads
+// nothing from the source again. The frame is sized per turn:
+// four fixed words (closure, leftovers, the new supplied block,
+// the result), then headroom for the arguments supplied
+// earlier, then the arguments themselves, which is what lets an
+// exact call with supplied words complete its argument row in
+// place instead of allocating one. The shadow stack is this
+// thread's own mmap, so the frame address stays true across a
+// switch; the values in it are the collector's to update.
+//
+// Handing the row to the callee goes back through the bounce area
+// with its count cleared, and the shadow top shrinks to the fixed
+// words first. That is not nostalgia for the old shape: the callee
+// mirrors its parameters before anything can collect, and after
+// that the arguments should live exactly as long as the callee
+// keeps them, not as long as this frame happens to exist. A weak
+// key passed to a function that drops it has to be able to die in
+// that function. An arity past the bounce area's 1024 words keeps
+// the row in the frame and accepts the retention, because the
+// alternative is refusing a program the compiler accepted.
+//
+// One turn shape skips the frame copy, and it is the shape tail
+// loops are made of: a bounce that is already exact with nothing
+// supplied. Its arguments are not in a stack buffer nobody scans
+// -- they are in the bounce area with the count still set, which
+// the root scan reads and a moving collector rewrites in place,
+// and a thread switch saves that area into the descriptor the
+// scan also covers. Copying them into the frame and back out
+// measured a 20M-turn mutual tail loop at twice the old time for
+// no safety the bounce roots were not already providing, so this
+// turn keeps a fixed frame, ticks, re-reads the closure, and
+// calls with the row where it lies. Every other shape -- a stack
+// buffer, leftovers, supplied words, partial, over -- copies in
+// first, because at least one of those is scanned by nobody or
+// about to be allocated around.
+@ocaml_apply_general(clos: i64, src0: i64, n: i64, bounce: i64, st: i64) -> i64:
 L_ENTRY:
 L_FRAME:
-    // ocaml_gc_shadow_push(8), written out against the state
-    // pointer already in hand, with the zeroing as stores: the
-    // loop fills the first two words itself.
     fr = load st+40 as i64
-    fnt = add fr, 64
+    // The fixed words are bound-checked once, here; a turn that
+    // copies arguments in checks its own larger frame, and the
+    // exact bounce turn below then pays no check per turn.
+    fmin = add fr, 32
+    fend = load st+48 as i64
+    fover = sgt fmin, fend
+    br fover -> L_FOVER, L_INB
+L_INB:
+    bb = add bounce, 8376
+    inb = eq src0, bb
+L_LOOP:
+    // clos and src0 are fresh here on every path -- the caller's
+    // registers, the bounce words just loaded, or the leftovers
+    // just re-read from the frame -- and no collection point has
+    // run since. Size the frame, copy everything in, and only
+    // then tick.
+    supplied = load clos+16 as i64
+    shdr = load supplied-8 as i64
+    s = lshr shdr, 10
+    info = load clos+8 as i64
+    arity = ashr info, 56
+    want = sub arity, s
+    fb = 0
+    br inb -> L_FB1, L_SIZED
+L_FB1:
+    z = eq s, 0
+    br z -> L_FB2, L_SIZED
+L_FB2:
+    ex = eq n, arity
+    br ex -> L_FB3, L_SIZED
+L_FB3:
+    fb = 1
+L_SIZED:
+    br fb -> L_W0, L_W1
+L_W0:
+    fnt = add fr, 32
+    jmp L_FOK
+L_W1:
+    words = add s, n
+    fbytes = mul words, 8
+    fbytes = add fbytes, 32
+    fnt = add fr, fbytes
     fend = load st+48 as i64
     fover = sgt fnt, fend
     br fover -> L_FOVER, L_FOK
@@ -16991,17 +17192,25 @@ L_FOVER:
     return 0
 L_FOK:
     store st+40, fnt as i64
+    store fr+0, clos as i64
+    store fr+8, 0 as i64
     store fr+16, 0 as i64
     store fr+24, 0 as i64
-    store fr+32, 0 as i64
-    store fr+40, 0 as i64
-    store fr+48, 0 as i64
-    store fr+56, 0 as i64
-    store fr+0, clos as i64
-    store fr+8, args as i64
-L_LOOP:
-    store fr+0, clos as i64
-    store fr+8, args as i64
+    br fb -> L_BARGS, L_FARGS
+L_BARGS:
+    args = add bounce, 8376
+    head = add args, 0
+    jmp L_BUDGET
+L_FARGS:
+    head = add fr, 32
+    hbytes = mul s, 8
+    args = add head, hbytes
+    br s -> L_ZEROHEAD, L_COPYARGS
+L_ZEROHEAD:
+    hz = call @memset(&head, 0, hbytes)
+L_COPYARGS:
+    call @ocaml_copy_words(args, src0, n)
+L_BUDGET:
     thr_b = load bounce+16568 as i64
     thr_b = sub thr_b, 1
     store bounce+16568, thr_b as i64
@@ -17010,12 +17219,7 @@ L_LOOP:
 L_TICK:
     call @ocaml_thr_tick()
 L_NOTICK:
-    supplied = load clos+16 as i64
-    shdr = load supplied-8 as i64
-    s = lshr shdr, 10
-    info = load clos+8 as i64
-    arity = ashr info, 56
-    want = sub arity, s
+    clos = load fr+0 as i64
     lt = slt n, want
     br lt -> L_PARTIAL, L_NOTPART
 L_NOTPART:
@@ -17024,7 +17228,9 @@ L_NOTPART:
 L_PARTIAL:
     total = add s, n
     newsup = call @ocaml_alloc_st(st, total, 0, 0)
-    store fr+32, newsup as i64
+    store fr+16, newsup as i64
+    clos = load fr+0 as i64
+    supplied = load clos+16 as i64
     call @ocaml_copy_words(newsup, supplied, s)
     off = mul s, 8
     dst = add newsup, off
@@ -17032,6 +17238,8 @@ L_PARTIAL:
     hdr = load clos-8 as i64
     size = lshr hdr, 10
     newclos = call @ocaml_alloc_st(st, size, 247, 0)
+    clos = load fr+0 as i64
+    newsup = load fr+16 as i64
     call @ocaml_copy_words(newclos, clos, size)
     store newclos+16, newsup as i64
     store bounce+16, 0 as i64
@@ -17040,19 +17248,21 @@ L_PARTIAL:
 L_OVER:
     remn = sub n, want
     rem = call @ocaml_alloc_st(st, remn, 0, 0)
-    store fr+16, rem as i64
+    store fr+8, rem as i64
+    clos = load fr+0 as i64
     off = mul want, 8
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
     res = call @ocaml_apply(clos, args, want, bounce)
-    store fr+48, res as i64
+    store fr+24, res as i64
     pend = load bounce+24 as i64
     br pend -> L_RET, L_OVEROK
 L_OVEROK:
     clos = add res, 0
-    args = add rem, 0
+    rem = load fr+8 as i64
+    src0 = add rem, 0
     n = add remn, 0
-    head = 0
+    inb = 0
     jmp L_LOOP
 L_EXACT:
     eqs = eq s, 0
@@ -17061,31 +17271,29 @@ L_CALL0:
     complete = add args, 0
     jmp L_CALL
 L_PREP:
-    fits = sle s, head
-    br fits -> L_INPLACE, L_ALLOCC
-L_INPLACE:
-    off = mul s, 8
-    complete = sub args, off
+    supplied = load clos+16 as i64
+    complete = add head, 0
     call @ocaml_copy_words(complete, supplied, s)
-    jmp L_CALL
-L_ALLOCC:
-    complete = call @ocaml_alloc_st(st, arity, 0, 0)
-    store fr+24, complete as i64
-    call @ocaml_copy_words(complete, supplied, s)
-    off = mul s, 8
-    dst = add complete, off
-    call @ocaml_copy_words(dst, args, n)
-    jmp L_CALL
 L_CALL:
-    store fr+24, complete as i64
     store bounce+0, 0 as i64
     store bounce+16, 0 as i64
+    br fb -> L_DIRECT, L_FITS
+L_FITS:
+    fits = sle arity, 1024
+    br fits -> L_STAGE, L_DIRECT
+L_STAGE:
+    dst = add bounce, 8376
+    call @ocaml_copy_words(dst, complete, arity)
+    complete = add dst, 0
+    fnt = add fr, 32
+    store st+40, fnt as i64
+L_DIRECT:
     code = load clos+0 as i64
     top = load st+40 as i64
     raw = call_indirect code(clos, complete, bounce)
     store st+40, top as i64
     res = add raw, 0
-    store fr+48, res as i64
+    store fr+24, res as i64
     !raw
     pend = load bounce+24 as i64
     br pend -> L_RET, L_NOEXN
@@ -17096,13 +17304,12 @@ L_BOUNCE:
     store bounce+0, 0 as i64
     clos = load bounce+8 as i64
     n = load bounce+16 as i64
-    args = add bounce, 8376
-    head = 1024
+    src0 = add bounce, 8376
+    inb = 1
     jmp L_LOOP
 L_RET:
     store st+40, fr as i64
     return res
-
 
 // Lazy values, in the shape of the installed lazy.ml and
 // camlinternalLazy.ml, with every transition probed through Obj
@@ -17157,6 +17364,7 @@ L_PEND:
     call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
+    fn = load fr+0 as i64
     buf = stack_alloc 8
     store buf+0, v as i64
     r = call @ocaml_apply(fn, buf, 1, bounce)
@@ -17183,8 +17391,13 @@ L_ENTRY:
     code = load vt+0 as i64
     st = call @ocaml_gc_state()
     bounce = load st+24 as i64
-    supplied = load bounce+176 as i64
     c = call @ocaml_alloc_st(st, 5, 247, 0)
+    // The shared empty array comes out of the bounce after the
+    // allocation, not before it: the bounce is a root the collector
+    // updates, a register loaded early is not.
+    supplied = load bounce+176 as i64
+    a = load fr+0 as i64
+    b = load fr+8 as i64
     store c+0, code as i64
     store c+8, 72057594037927943 as i64
     store c+16, supplied as i64
@@ -17221,6 +17434,8 @@ L_RUN:
     clos = load v+0 as i64
     store fr+8, clos as i64
     hole = call @ocaml_lazy_closure(&VT_OCAML_LAZY_UNDEFINED, 1, 1)
+    v = load fr+0 as i64
+    clos = load fr+8 as i64
     store v+0, hole as i64
     buf = stack_alloc 8
     store buf+0, 1 as i64
@@ -17235,11 +17450,18 @@ L_KEEP:
     e = load bounce+32 as i64
     store fr+24, e as i64
     again = call @ocaml_lazy_closure(&VT_OCAML_LAZY_RERAISE, e, 1)
+    v = load fr+0 as i64
     store v+0, again as i64
 L_PEND:
     call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
+    // res is the apply's fresh result; v crossed the user code and
+    // comes back out of the frame. The write barrier this store
+    // will need (an old suspension learning a young result) belongs
+    // to the minor collector's section, with every other barrier
+    // site; the address being right is this section's half.
+    v = load fr+0 as i64
     store v+0, res as i64
     old = load v-8 as i64
     cleared = and old, -256
@@ -17272,8 +17494,12 @@ L_3:
 L_SELF2:
     return v
 L_WRAP:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, v as i64
     f = call @ocaml_alloc(1, 250)
+    v = load fr+0 as i64
     store f+0, v as i64
+    call @ocaml_gc_shadow_restore(fr)
     return f
 
 @ocaml_lazy_is_val(v: i64) -> i64:
@@ -17298,6 +17524,7 @@ L_ENTRY:
     clos = call @ocaml_lazy_closure(&VT_OCAML_LAZY_MAP, fn, src)
     store fr+0, clos as i64
     s = call @ocaml_alloc(1, 246)
+    clos = load fr+0 as i64
     store s+0, clos as i64
     call @ocaml_gc_shadow_restore(fr)
     return s
@@ -17319,6 +17546,7 @@ L_LATER:
 L_NOW:
     v = call @ocaml_lazy_force(src, bounce, 1)
     store fr+16, v as i64
+    fn = load fr+0 as i64
     buf = stack_alloc 8
     store buf+0, v as i64
     r = call @ocaml_apply(fn, buf, 1, bounce)
@@ -18175,22 +18403,29 @@ L_E:
 
 // List append, iterative with a tail pointer so a long left list
 // does not eat stack; the right list is shared, as stock shares it.
+// cur and tail get slots of their own. They used to ride on a and
+// head being reachable, which kept them alive and could not give
+// their addresses back once a collection moved the lists --
+// reachability is not a way to rebuild a register. Each turn
+// allocates first, then reads cur, tail and b back out of the
+// frame, and writes the new cur and tail in before the next
+// allocation can run.
 @ocaml_list_append(a: i64, b: i64) -> i64:
 L_ENTRY:
-    fr = call @ocaml_gc_shadow_push(3)
+    fr = call @ocaml_gc_shadow_push(4)
     store fr+0, a as i64
     store fr+8, b as i64
     odd = and a, 1
-    br odd -> L_EMPTY, L_GO
+    br odd -> L_EMPTY, L_LOOP
 L_EMPTY:
     call @ocaml_gc_shadow_restore(fr)
     return b
-L_GO:
-    head = 0
-    tail = 0
-    cur = add a, 0
 L_LOOP:
     cell = call @ocaml_alloc(2, 0)
+    cur = load fr+0 as i64
+    b = load fr+8 as i64
+    head = load fr+16 as i64
+    tail = load fr+24 as i64
     v = load cur+0 as i64
     store cell+0, v as i64
     store cell+8, b as i64
@@ -18203,11 +18438,13 @@ L_FIRST:
 L_LINK:
     store tail+8, cell as i64
 L_NEXT:
-    tail = add cell, 0
+    store fr+24, cell as i64
     cur = load cur+8 as i64
+    store fr+0, cur as i64
     odd = and cur, 1
     br odd -> L_DONE, L_LOOP
 L_DONE:
+    head = load fr+16 as i64
     call @ocaml_gc_shadow_restore(fr)
     return head
 
@@ -18242,8 +18479,12 @@ L_ENTRY:
     isf = eq t, 254
     br isf -> L_BOX, L_PLAIN
 L_BOX:
+    // In this arm the word is a float's bit pattern, not a value,
+    // and bits do not move. The name changes with the kind so the
+    // gate can tell the two apart.
+    bits = add v, 0
     b = call @ocaml_alloc(1, 253)
-    store b+0, v as i64
+    store b+0, bits as i64
     return b
 L_PLAIN:
     return v
@@ -18278,7 +18519,10 @@ L_TAG:
 L_SAME:
     return a
 L_CONV:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, a as i64
     r = call @ocaml_alloc(n, 254)
+    a = load fr+0 as i64
     i = 0
 L_C:
     more = slt i, n
@@ -18293,6 +18537,7 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 @ocaml_array_create_float(n: i64, bounce: i64) -> i64:
@@ -18952,7 +19197,10 @@ L_ENTRY:
 L_BAD:
     return 0
 L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, d as i64
     r = call @ocaml_bytes_alloc(32)
+    d = load fr+0 as i64
     i = 0
 L_C:
     more = slt i, 16
@@ -18972,6 +19220,7 @@ L_B:
     i = add i, 1
     jmp L_C
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 @ocaml_hex_digit(n: i64) -> i64:
@@ -18993,7 +19242,10 @@ L_ENTRY:
 L_BAD:
     return 0
 L_OK:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, s as i64
     r = call @ocaml_bytes_alloc(16)
+    s = load fr+0 as i64
     i = 0
 L_C:
     more = slt i, 16
@@ -19006,11 +19258,11 @@ L_B:
     b = load p2+0 as u8
     da = call @ocaml_hex_value(a)
     bad2 = slt da, 0
-    br bad2 -> L_BAD, L_1
+    br bad2 -> L_BADF, L_1
 L_1:
     db = call @ocaml_hex_value(b)
     bad3 = slt db, 0
-    br bad3 -> L_BAD, L_2
+    br bad3 -> L_BADF, L_2
 L_2:
     hi = shl da, 4
     v = add hi, db
@@ -19018,7 +19270,11 @@ L_2:
     store q+0, v as u8
     i = add i, 1
     jmp L_C
+L_BADF:
+    call @ocaml_gc_shadow_restore(fr)
+    return 0
 L_E:
+    call @ocaml_gc_shadow_restore(fr)
     return r
 
 @ocaml_hex_value(c: i64) -> i64:
@@ -19083,9 +19339,16 @@ L_OK:
 // Digest.file in the IO section will read the file whole.
 @ocaml_md5_string(s: i64, ofs: i64, len: i64) -> i64:
 L_ENTRY:
+    // The digest allocation can move the source string, and sa_md5
+    // then reads through a bare pointer, so the source waits in a
+    // frame and the pointer is built from the re-read address.
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, s as i64
     d = call @ocaml_bytes_alloc(16)
+    s = load fr+0 as i64
     src = add s, ofs
     st = call @sa_md5(&src, len, &d)
+    call @ocaml_gc_shadow_restore(fr)
     return d
 
 // caml_sys_random_seed: an int array of real entropy.
@@ -19509,7 +19772,7 @@ L_DONE:
 // registered, +128 size32 or read end, +136 size64 or object
 // capacity, +144 flags, +152 error, +160 table base, +168 table
 // capacity in entries, +176 table entries used, +184 table region
-// offset, +192 frame, +200 input bytes, +208 atoms, +216 have-root,
+// offset, +192 frame (the input and atoms live only there), +216 have-root,
 // +224 head kind, +232 head size, +256 custom identifier bytes.
 
 // Pop a scratch, or build one: a page of state plus four PROT_NONE
@@ -20408,7 +20671,11 @@ L_BAD:
     store s+152, 1 as i64
     return 0
 L_OK:
-    bb = load s+200 as i64
+    // The input bytes come out of the reader's frame on every
+    // byte, not out of a scratch copy taken before the first
+    // allocation: the frame is what a collector updates.
+    fr = load s+192 as i64
+    bb = load fr+8 as i64
     p = add bb, pos
     c = load p+0 as u8
     pos = add pos, 1
@@ -20471,8 +20738,14 @@ L_ENTRY:
     store fr+16, atoms as i64
     store fr+24, errb as i64
     store s+192, fr as i64
-    store s+200, buf as i64
-    store s+208, atoms as i64
+    // s+200 and s+208 used to copy the input and the atom table
+    // into scratch, where no collector would ever update them.
+    // Both live only in the frame now and every use reads them
+    // back from there. The object table and the parent stack are
+    // the remaining bare addresses in scratch; they become a
+    // registered root region in the minor collector's section,
+    // because a region the collector scans and rewrites is the
+    // only shape that fits half a million of them.
     store s+104, start as i64
     end = add start, dlen
     store s+128, end as i64
@@ -20599,7 +20872,7 @@ L_SMALLBLK:
     z = eq size, 0
     br z -> L_SB0, L_SB1
 L_SB0:
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     hv = load q+0 as i64
@@ -20610,7 +20883,7 @@ L_ATM40:
     br z -> L_AT38, L_ATD39
 L_AT38:
     hv = call @ocaml_alloc(0, tag)
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     store q+0, hv as i64
@@ -20726,7 +20999,7 @@ L_B2:
     z = eq size, 0
     br z -> L_B0, L_B3
 L_B0:
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     hv = load q+0 as i64
@@ -20737,7 +21010,7 @@ L_ATM45:
     br z -> L_AT43, L_ATD44
 L_AT43:
     hv = call @ocaml_alloc(0, tag)
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     store q+0, hv as i64
@@ -20788,7 +21061,7 @@ L_ST2:
     br e -> L_FAIL, L_ST3
 L_ST3:
     hv = call @ocaml_bytes_alloc(len)
-    bb = load s+200 as i64
+    bb = load fr+8 as i64
     pos = load s+104 as i64
     src = add bb, pos
     r = call @memmove(&hv, &src, len)
@@ -20883,7 +21156,7 @@ L_DAG2:
     br z -> L_DA0, L_DAG3
 L_DA0:
     tag = 0
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     hv = load q+0 as i64
@@ -20894,7 +21167,7 @@ L_ATM57:
     br z -> L_AT55, L_ATD56
 L_AT55:
     hv = call @ocaml_alloc(0, tag)
-    at = load s+208 as i64
+    at = load fr+16 as i64
     o = shl tag, 3
     q = add at, o
     store q+0, hv as i64
@@ -21094,6 +21367,7 @@ L_DONE:
     return root
 L_FAIL:
     e = load s+152 as i64
+    errb = load fr+24 as i64
     store errb+0, e as u8
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
@@ -22277,7 +22551,7 @@ let link ~source_name ?layout_file fragments =
     source_name;
   Buffer.add_string out
     (let runtime = runtime_for_exits () in
-     let needle = "call @ocaml_alloc(2073, 0)" in
+     let needle = "    words = 2073\n" in
      match String.index_opt runtime 'c' with
      | _ ->
          let b = Buffer.create (String.length runtime) in
@@ -22285,7 +22559,7 @@ let link ~source_name ?layout_file fragments =
            if i + String.length needle <= String.length runtime
               && String.sub runtime i (String.length needle) = needle
            then begin
-             Printf.bprintf b "call @ocaml_alloc(%d, 0)" (2073 + total_slots);
+             Printf.bprintf b "    words = %d\n" (2073 + total_slots);
              Buffer.add_substring b runtime (i + String.length needle)
                (String.length runtime - i - String.length needle)
            end
