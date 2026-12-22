@@ -616,15 +616,22 @@ let read fd buf ofs len =
     else if r < 0 then fail (-r) "read" "" else r
   end
 
-(* write loops until everything is out or an error stops it, and an
-   error after a partial write still raises, as stock does: the
-   caller cannot learn how much landed, which is exactly why
-   single_write exists. A closed pipe reaches the EPIPE branch only
-   when the program ignored SIGPIPE, which ococ does in five places;
-   otherwise the signal kills the process first, exactly as stock
-   dies, probed both ways. *)
-let single_write fd buf ofs len =
-  check_range "single_write" (Bytes.length buf) ofs len;
+(* Stock write is ONE write(2) and returns the partial count: on a
+   nonblocking pipe a frame over the 64KiB pipe capacity returns
+   65536, and the caller advances and retries on EAGAIN. Looping
+   here until everything was out, then raising EAGAIN once the
+   pipe filled, lost the progress count; ococ's bounded frame
+   writer retried from offset 0 and spliced a second copy of the
+   frame head into provider request bodies over 64KiB, which the
+   gateway answered with an empty-body HTTP 400 once a session's
+   history and tool results grew past the pipe capacity
+   (2026-12-22, test/unix/33_nonblock_write.ml). A closed pipe
+   reaches the EPIPE branch only when the program ignored
+   SIGPIPE, which ococ does in five places; otherwise the signal
+   kills the process first, exactly as stock dies, probed both
+   ways. *)
+let write fd buf ofs len =
+  check_range "write" (Bytes.length buf) ofs len;
   if len = 0 then 0
   else begin
     ignore (signal_poll ());
@@ -633,20 +640,9 @@ let single_write fd buf ofs len =
     else if r < 0 then fail (-r) "write" "" else r
   end
 
-let write fd buf ofs len =
-  check_range "write" (Bytes.length buf) ofs len;
-  ignore (signal_poll ());
-  let rec go k =
-    if k >= len then len
-    else begin
-      let r = raw_write fd buf (ofs + k) (len - k) in
-      if r = -4 then begin ignore (signal_poll ()); fail 4 "write" "" end
-      else if r < 0 then fail (-r) "write" ""
-      else if r = 0 then k
-      else go (k + r)
-    end
-  in
-  go 0
+let single_write fd buf ofs len =
+  check_range "single_write" (Bytes.length buf) ofs len;
+  write fd buf ofs len
 
 let write_substring fd s ofs len =
   check_range "write_substring" (String.length s) ofs len;
