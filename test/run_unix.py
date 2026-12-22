@@ -375,8 +375,19 @@ def build(base):
     # the original name rather than anything path-shaped.
     ref_src = os.path.join(dirs["ref"], base + ".ml")
     shutil.copy(src, ref_src)
-    r = subprocess.run(["ocamlc", "-w", "-8-32", "-I", "+unix", "unix.cma", "-o",
-                        os.path.join(dirs["ref"], "prog"), ref_src],
+    # A case that spawns threads needs the threads library on the
+    # reference side; linking it into every case would change the
+    # runtime shape (fork, signals) of cases that never asked for
+    # threads, so it goes in only where the source names Thread.
+    with open(src) as fh:
+        threaded = "Thread." in fh.read()
+    ref_cmd = ["ocamlc", "-w", "-8-32", "-I", "+unix"]
+    if threaded:
+        ref_cmd += ["-thread", "unix.cma", "threads.cma"]
+    else:
+        ref_cmd += ["unix.cma"]
+    r = subprocess.run(ref_cmd + ["-o", os.path.join(dirs["ref"], "prog"),
+                                  ref_src],
                        capture_output=True, text=True)
     if r.returncode != 0:
         return None, None, (["  reference build failed (corpus bug):"]
