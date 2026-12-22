@@ -632,7 +632,7 @@ let mirror_reg f reg =
   Buffer.add_string f.buf (string_of_int (8 * slot));
   Buffer.add_string f.buf ", ";
   Buffer.add_string f.buf reg;
-  Buffer.add_string f.buf " as i64\n"
+  Buffer.add_string f.buf "\n"
 
 let root_param f r =
   declare_reg f r Value;
@@ -917,7 +917,7 @@ let func_text f =
 let entry_invariants f =
   let b = Buffer.create 128 in
   if f.uses_gc_state then
-    Printf.bprintf b "    v_gc = load %s+16576 as i64\n" f.bounce;
+    Printf.bprintf b "    v_gc = load %s+16576\n" f.bounce;
   if f.uses_shadow_top then begin
     if f.shadow_n = 0 then
       failwith
@@ -1438,12 +1438,12 @@ let insert_reloads_inner f text =
           let name = names.(r) in
           reload_lines.(r) <-
             (if carry_base.(r) <> "" then
-               Printf.sprintf "    %s = load %s+%d as i64\n" name
+               Printf.sprintf "    %s = load %s+%d\n" name
                  carry_base.(r) carry_off.(r)
              else
                match Hashtbl.find_opt f.shadow_slots name with
                | Some slot ->
-                   Printf.sprintf "    %s = load v_sh+%d as i64\n"
+                   Printf.sprintf "    %s = load v_sh+%d\n"
                      name (8 * slot)
                | None ->
                    failwith
@@ -1687,7 +1687,7 @@ let insert_reloads_inner f text =
                               carry field still reads through it. *)
                            plan :=
                              (k, Printf.sprintf
-                                   "    store v_sh+%d, 0 as i64\n"
+                                   "    store v_sh+%d, 0\n"
                                    (8 * slot))
                              :: !plan
                        | _ -> ()
@@ -2494,7 +2494,7 @@ let rec stdlib_alias_of_module me =
 
 let load_slot f off =
   let r = fresh f in
-  emit_value f "%s = load %s+%s as i64" r f.bounce off;
+  emit_value f "%s = load %s+%s" r f.bounce off;
   r
 
 let rec layout_of loc env mty =
@@ -2623,7 +2623,7 @@ let exn_val_off = 32
    for this check alone. *)
 let check_exn f =
   let flag = fresh f in
-  emit_raw f "%s = load %s+%d as i64" flag f.bounce exn_flag_off;
+  emit_raw f "%s = load %s+%d" flag f.bounce exn_flag_off;
   let lok = fresh_label f "XO" in
   let lraise =
     match f.handler with
@@ -2709,7 +2709,7 @@ let modify f base off v =
 
 let alloc_block f tag fields =
   let r = alloc_raw f (string_of_int (List.length fields)) tag in
-  List.iteri (fun i v -> emit f "store %s+%d, %s as i64" r (8 * i) v) fields;
+  List.iteri (fun i v -> emit f "store %s+%d, %s" r (8 * i) v) fields;
   (* A block of at most 256 fields was born in the nursery and
      nothing collected between its allocation and these stores, so
      its fields need no barrier at all -- the minor scans the block
@@ -2803,7 +2803,7 @@ let gen_sized_literal f kind n =
 
 let empty_array_reg f =
   let r = fresh f in
-  emit_value f "%s = load %s+176 as i64" r f.bounce;
+  emit_value f "%s = load %s+176" r f.bounce;
   r
 
 (* Floats and sized ints, in the real 4.14.1 shapes probed with Obj.
@@ -2825,7 +2825,7 @@ let box_float f bits = alloc_block f 253 [ bits ]
 
 let unbox_float f r =
   let v = fresh f in
-  emit_raw f "%s = load %s+0 as i64" v r;
+  emit_raw f "%s = load %s+0" v r;
   v
 
 let float_bits_reg f x = const_reg f (Int64.bits_of_float x)
@@ -2843,7 +2843,7 @@ let binding_reg f = function
 
 let unbox_sized f r =
   let v = fresh f in
-  emit_raw f "%s = load %s+8 as i64" v r;
+  emit_raw f "%s = load %s+8" v r;
   v
 
 (* Keep an Int32 result inside 32 bits, sign-extended. Int64 and
@@ -2929,7 +2929,7 @@ let builtin_id f name =
   match builtin_slot name with
   | Some off ->
       let r = fresh f in
-      emit_value f "%s = load %s+%d as i64" r f.bounce off;
+      emit_value f "%s = load %s+%d" r f.bounce off;
       r
   | None -> failwith ("unknown builtin exception " ^ name)
 
@@ -2944,8 +2944,8 @@ let leave_for_handler f =
   | None -> emit f "return 1"
 
 let raise_value f v =
-  emit f "store %s+%d, %s as i64" f.bounce exn_val_off v;
-  emit f "store %s+%d, 1 as i64" f.bounce exn_flag_off;
+  emit f "store %s+%d, %s" f.bounce exn_val_off v;
+  emit f "store %s+%d, 1" f.bounce exn_flag_off;
   leave_for_handler f
 
 
@@ -2960,9 +2960,9 @@ let raise_value f v =
    whether a switch is actually owed. *)
 let emit_tick f =
   let b = fresh f in
-  emit_raw f "%s = load %s+16568 as i64" b f.bounce;
+  emit_raw f "%s = load %s+16568" b f.bounce;
   emit f "%s = sub %s, 1" b b;
-  emit f "store %s+16568, %s as i64" f.bounce b;
+  emit f "store %s+16568, %s" f.bounce b;
   let z = fresh f in
   emit f "%s = sle %s, 0" z b;
   let lt = fresh_label f "TICK" in
@@ -2994,10 +2994,10 @@ let make_exn_id f name unique =
     | Some n -> imm_reg f (Int64.of_int n)
     | None ->
         let c = fresh f in
-        emit_raw f "%s = load %s+%d as i64" c f.bounce exn_counter_off;
+        emit_raw f "%s = load %s+%d" c f.bounce exn_counter_off;
         let n = fresh f in
         emit f "%s = add %s, 1" n c;
-        emit f "store %s+%d, %s as i64" f.bounce exn_counter_off n;
+        emit f "store %s+%d, %s" f.bounce exn_counter_off n;
         tag_int f c
   in
   alloc_block f 248 [ nm; u ]
@@ -3060,7 +3060,7 @@ let load_locn f env loc = function
       List.fold_left
         (fun r i ->
           let v = fresh f in
-          emit_value f "%s = load %s+%d as i64" v r (8 * i);
+          emit_value f "%s = load %s+%d" v r (8 * i);
           if checked then begin
             let z = fresh f in
             emit f "%s = eq %s, 0" z v;
@@ -3278,12 +3278,12 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
             emit f "%s = and %s, 1" imm scrut;
             jump_if_false (test_eq f imm 0L);
             let hdr = fresh f in
-            emit_raw f "%s = load %s-8 as i64" hdr scrut;
+            emit_raw f "%s = load %s-8" hdr scrut;
             let t = fresh f in
             emit f "%s = and %s, 255" t hdr;
             jump_if_false (test_eq f t 0L);
             let got = fresh f in
-            emit_value f "%s = load %s+0 as i64" got scrut;
+            emit_value f "%s = load %s+0" got scrut;
             let same = fresh f in
             emit f "%s = eq %s, %s" same got id;
             jump_if_false same;
@@ -3300,7 +3300,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
                 (List.mapi
                    (fun i p ->
                      let v = fresh f in
-                     emit_value f "%s = load %s+%d as i64" v scrut (8 * (i + 1));
+                     emit_value f "%s = load %s+%d" v scrut (8 * (i + 1));
                      gen_pat f env v p ~lfail)
                    args)
           end
@@ -3309,7 +3309,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           emit f "%s = and %s, 1" imm scrut;
           jump_if_false (test_eq f imm 0L);
           let hdr = fresh f in
-          emit_raw f "%s = load %s-8 as i64" hdr scrut;
+          emit_raw f "%s = load %s-8" hdr scrut;
           let t = fresh f in
           emit f "%s = and %s, 255" t hdr;
           jump_if_false (test_eq f t (Int64.of_int tag));
@@ -3322,7 +3322,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
               (List.mapi
                  (fun i p ->
                    let v = fresh f in
-                   emit_value f "%s = load %s+%d as i64" v scrut (8 * i);
+                   emit_value f "%s = load %s+%d" v scrut (8 * i);
                    gen_pat f env v p ~lfail)
                  args))
   | Tpat_tuple pats ->
@@ -3330,7 +3330,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
         (List.mapi
            (fun i p ->
              let v = fresh f in
-             emit_value f "%s = load %s+%d as i64" v scrut (8 * i);
+             emit_value f "%s = load %s+%d" v scrut (8 * i);
              gen_pat f env v p ~lfail)
            pats)
   | Tpat_record (fields, _) -> (
@@ -3341,7 +3341,7 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           List.concat_map
             (fun (_, lbl, p) ->
               let v = fresh f in
-              emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d as i64" v scrut (8 * lbl.Types.lbl_pos);
+              emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d" v scrut (8 * lbl.Types.lbl_pos);
               let v =
                 if lbl.Types.lbl_repres = Types.Record_float then box_float f v
                 else v
@@ -3410,15 +3410,15 @@ let rec gen_pat f env scrut pat ~lfail : (Ident.t * string) list =
           emit f "%s = and %s, 1" imm scrut;
           jump_if_false (test_eq f imm 0L);
           let hdr = fresh f in
-          emit_raw f "%s = load %s-8 as i64" hdr scrut;
+          emit_raw f "%s = load %s-8" hdr scrut;
           let t = fresh f in
           emit f "%s = and %s, 255" t hdr;
           jump_if_false (test_eq f t 0L);
           let got = fresh f in
-          emit_value f "%s = load %s+0 as i64" got scrut;
+          emit_value f "%s = load %s+0" got scrut;
           jump_if_false (test_eq f got h);
           let v = fresh f in
-          emit_value f "%s = load %s+8 as i64" v scrut;
+          emit_value f "%s = load %s+8" v scrut;
           gen_pat f env v p ~lfail)
   | Tpat_lazy p ->
       (* Forcing happens exactly where the pattern is tested, which
@@ -3442,7 +3442,7 @@ and gen_pat_record_offset f env scrut off pat ~lfail =
       List.concat_map
         (fun (_, lbl, p) ->
           let v = fresh f in
-          emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d as i64" v scrut
+          emit_kind (if lbl.Types.lbl_repres = Types.Record_float then Raw else Value) f "%s = load %s+%d" v scrut
             (8 * (off + lbl.Types.lbl_pos));
           gen_pat f env v p ~lfail)
         fields
@@ -4103,7 +4103,7 @@ let emit_closure f cd capture_regs =
   let vt = fresh f in
   emit f "%s = &VT_%s" vt cd.cd_name;
   let code = fresh f in
-  emit_raw f "%s = load %s+0 as i64" code vt;
+  emit_raw f "%s = load %s+0" code vt;
   let supplied = empty_array_reg f in
   alloc_block f 247
     (code :: const_reg f (closinfo (List.length cd.cd_params))
@@ -5376,7 +5376,7 @@ and gen_here f (env : env) e : string =
                        match base with
                        | Some r ->
                            let v = fresh f in
-                           emit_kind (if is_float then Raw else Value) f "%s = load %s+%d as i64" v r (8 * lbl.Types.lbl_pos);
+                           emit_kind (if is_float then Raw else Value) f "%s = load %s+%d" v r (8 * lbl.Types.lbl_pos);
                            v
                        | None -> unsupported loc "kept field without a record to extend"))
           in
@@ -5387,12 +5387,12 @@ and gen_here f (env : env) e : string =
       | Types.Record_float ->
           let p = gen f env r in
           let v = fresh f in
-          emit_raw f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
+          emit_raw f "%s = load %s+%d" v p (8 * lbl.Types.lbl_pos);
           box_float f v
       | _ ->
           let p = gen f env r in
           let v = fresh f in
-          emit_value f "%s = load %s+%d as i64" v p (8 * lbl.Types.lbl_pos);
+          emit_value f "%s = load %s+%d" v p (8 * lbl.Types.lbl_pos);
           v)
   | Texp_setfield (r, _, lbl, e) ->
       (* The value evaluates before the target, as in 4.14.1. *)
@@ -5403,7 +5403,7 @@ and gen_here f (env : env) e : string =
       in
       let p = gen f env r in
       if lbl.Types.lbl_repres = Types.Record_float then
-        emit f "store %s+%d, %s as i64" p (8 * lbl.Types.lbl_pos) v
+        emit f "store %s+%d, %s" p (8 * lbl.Types.lbl_pos) v
       else modify f p (8 * lbl.Types.lbl_pos) v;
       unit_reg f
   | Texp_try (body, cases) ->
@@ -5667,9 +5667,9 @@ and gen_cases_here f env scrut cases ~cont ~fallthrough =
    re-raises the original exception value untouched. *)
 and emit_handler f env lhandler cases ~cont =
   label f lhandler;
-  emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
+  emit f "store %s+%d, 0" f.bounce exn_flag_off;
   let exn = fresh f in
-  emit_value f "%s = load %s+%d as i64" exn f.bounce exn_val_off;
+  emit_value f "%s = load %s+%d" exn f.bounce exn_val_off;
   gen_cases f env exn cases ~cont
     ~fallthrough:(fun g s -> raise_value g s)
 
@@ -6107,7 +6107,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           emit f "br %s -> %s, %s" imm lbad lchk;
           label f lchk;
           let hdr = fresh f in
-          emit_raw f "%s = load %s-8 as i64" hdr tmp;
+          emit_raw f "%s = load %s-8" hdr tmp;
           let w = fresh f in
           emit f "%s = lshr %s, 10" w hdr;
           let good = fresh f in
@@ -6129,8 +6129,8 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           else
             for i = 0 to n - 1 do
               let v = fresh f in
-              emit_raw f "%s = load %s+%d as i64" v tmp (8 * i);
-              emit f "store %s+%d, %s as i64" blk (8 * i) v
+              emit_raw f "%s = load %s+%d" v tmp (8 * i);
+              emit f "store %s+%d, %s" blk (8 * i) v
             done;
           let clean = fresh f in
           emit f "%s = and %s, -257" clean hdr;
@@ -6138,11 +6138,11 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
              repainted white by the copied header would be swept out
              from under the value it just became. *)
           let bhdr = fresh f in
-          emit_raw f "%s = load %s-8 as i64" bhdr blk;
+          emit_raw f "%s = load %s-8" bhdr blk;
           let colour = fresh f in
           emit f "%s = and %s, 256" colour bhdr;
           emit f "%s = or %s, %s" clean clean colour;
-          emit f "store %s-8, %s as i64" blk clean;
+          emit f "store %s-8, %s" blk clean;
           (* The placeholder may be old by now and the copied fields
              young. Remembering by the new header, rather than a
              barrier per raw word, keeps a float record's bits out
@@ -6181,7 +6181,7 @@ and apply_regs f clos regs =
      and stored only immediately before the call. *)
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
-    (fun i r -> emit f "store v_ab+%d, %s as i64" (8 * i) r)
+    (fun i r -> emit f "store v_ab+%d, %s" (8 * i) r)
     regs;
   let r = fresh f in
   emit f "%s = call @ocaml_apply(%s, v_ab, %d, %s)" r clos
@@ -6245,7 +6245,7 @@ and apply_regs f clos regs =
 and apply_known f (name, _arity, bounces) clos regs =
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
-    (fun i r -> emit f "store v_ab+%d, %s as i64" (8 * i) r)
+    (fun i r -> emit f "store v_ab+%d, %s" (8 * i) r)
     regs;
   let st = gc_state_reg f in
   (* The top to put back is the end of this frame, which the prologue
@@ -6262,12 +6262,12 @@ and apply_known f (name, _arity, bounces) clos regs =
   let top = "v_sht" in
   let r = fresh f in
   emit f "%s = call @%s(%s, v_ab, %s)" r name clos f.bounce;
-  emit f "store %s+40, %s as i64" st top;
+  emit f "store %s+40, %s" st top;
   let flag = fresh f in
   let lb = fresh_label f "BOUNCE" in
   let lo = fresh_label f "BOUNCEOK" in
   if bounces then begin
-    emit_raw f "%s = load %s+0 as i64" flag f.bounce;
+    emit_raw f "%s = load %s+0" flag f.bounce;
     emit f "br %s -> %s, %s" flag lb lo;
     label f lb;
     emit f "%s = call @ocaml_run_bounce(%s)" r f.bounce;
@@ -6709,7 +6709,7 @@ and inline_stdlib_call f fn args =
 and str_len_raw f x =
   (
       let hdr = fresh f in
-      emit_raw f "%s = load %s-8 as i64" hdr x;
+      emit_raw f "%s = load %s-8" hdr x;
       let w = fresh f in
       emit f "%s = lshr %s, 10" w hdr;
       let nb = fresh f in
@@ -6729,7 +6729,7 @@ and str_len_raw f x =
 and buffer_field f b off =
   (
       let r = fresh f in
-      emit_value f "%s = load %s+%d as i64" r b off;
+      emit_value f "%s = load %s+%d" r b off;
       r)
 
 (* One addition, fast arm written here and slow arm the vendored
@@ -6762,7 +6762,7 @@ and buffer_add_string f loc name b s =
   buffer_add f loc name [ b; s ] fits (fun () ->
       let buf = buffer_field f b 0 in
       emit f "call @ocaml_copy_bytes(%s, %s, %s, 0, %s)" buf pos s len;
-      emit f "store %s+8, %s as i64" b (tag_int f new_pos))
+      emit f "store %s+8, %s" b (tag_int f new_pos))
 
 and gen_buffer_call f env loc name args =
   let regs = gen_right_to_left gen f env args in
@@ -6785,7 +6785,7 @@ and gen_buffer_call f env loc name args =
           emit f "store %s+0, %s as u8" pp (untag f c);
           let n = fresh f in
           emit f "%s = add %s, 2" n pos;
-          emit f "store %s+8, %s as i64" b n)
+          emit f "store %s+8, %s" b n)
   | ("add_string" | "add_bytes"), [ b; s ] ->
       buffer_add_string f loc name b s
   | ("add_substring" | "add_subbytes"), [ b; s; off; len ] ->
@@ -6822,7 +6822,7 @@ and gen_buffer_call f env loc name args =
           let buf = buffer_field f b 0 in
           emit f "call @ocaml_copy_bytes(%s, %s, %s, %s, %s)" buf pos s off
             len;
-          emit f "store %s+8, %s as i64" b (tag_int f new_pos))
+          emit f "store %s+8, %s" b (tag_int f new_pos))
   | _ -> assert false
 
 (* The callback, once per turn. A literal generates here, in the
@@ -6917,9 +6917,9 @@ and gen_iter_call f env loc m name args =
        emit f "br %s -> %s, %s" imm lend lbody;
        label f lbody;
        let head = fresh f in
-       emit_value f "%s = load %s+0 as i64" head cur;
+       emit_value f "%s = load %s+0" head cur;
        let tail = fresh f in
-       emit_value f "%s = load %s+8 as i64" tail cur;
+       emit_value f "%s = load %s+8" tail cur;
        call (if arity = 2 then [ tag_int f idx; head ] else [ head ]);
        emit_value f "%s = add %s, 0" cur tail;
        if arity = 2 then emit f "%s = add %s, 1" idx idx;
@@ -6931,7 +6931,7 @@ and gen_iter_call f env loc m name args =
          if m = "Array" then
            (
                let hdr = fresh f in
-               emit_raw f "%s = load %s-8 as i64" hdr cont;
+               emit_raw f "%s = load %s-8" hdr cont;
                let r = fresh f in
                emit f "%s = lshr %s, 10" r hdr;
                r)
@@ -7184,7 +7184,7 @@ and external_prims : (string * prim_entry) list =
   in
   let str_len f x =
     let hdr = fresh f in
-    emit_raw f "%s = load %s-8 as i64" hdr x;
+    emit_raw f "%s = load %s-8" hdr x;
     let w = fresh f in
     emit f "%s = lshr %s, 10" w hdr;
     let nb = fresh f in
@@ -7203,7 +7203,7 @@ and external_prims : (string * prim_entry) list =
   in
   let arr_len f x =
     let hdr = fresh f in
-    emit_raw f "%s = load %s-8 as i64" hdr x;
+    emit_raw f "%s = load %s-8" hdr x;
     let r = fresh f in
     emit f "%s = lshr %s, 10" r hdr;
     r
@@ -7270,7 +7270,7 @@ and external_prims : (string * prim_entry) list =
        The interior address is safe across the branch because no
        call sits between computing it and either load. *)
     let hdr = fresh f in
-    emit_raw f "%s = load %s-8 as i64" hdr a;
+    emit_raw f "%s = load %s-8" hdr a;
     let t = fresh f in
     emit f "%s = and %s, 255" t hdr;
     let isf = fresh f in
@@ -7282,17 +7282,17 @@ and external_prims : (string * prim_entry) list =
     emit f "br %s -> %s, %s" isf lbox lplain;
     label f lbox;
     let v = fresh f in
-    emit_raw f "%s = load %s+0 as i64" v pp;
+    emit_raw f "%s = load %s+0" v pp;
     (* One field, stored in the next instruction: the alloc_block
        shape spelled by hand, so it takes the no-zero entry for
        the same reason. No exception check rides it, exactly as
        the ocaml_alloc spelling had none. *)
     let b = alloc_raw f "1" 253 in
-    emit f "store %s+0, %s as i64" b v;
+    emit f "store %s+0, %s" b v;
     emit_value f "%s = add %s, 0" r b;
     emit f "jmp %s" ljoin;
     label f lplain;
-    emit_value f "%s = load %s+0 as i64" r pp;
+    emit_value f "%s = load %s+0" r pp;
     emit f "jmp %s" ljoin;
     label f ljoin;
     r
@@ -7301,7 +7301,7 @@ and external_prims : (string * prim_entry) list =
     let i = untag f i in
     if safe then range f (arr_len f a) i 1;
     let hdr = fresh f in
-    emit_raw f "%s = load %s-8 as i64" hdr a;
+    emit_raw f "%s = load %s-8" hdr a;
     let t = fresh f in
     emit f "%s = and %s, 255" t hdr;
     let isf = fresh f in
@@ -7318,8 +7318,8 @@ and external_prims : (string * prim_entry) list =
     emit f "br %s -> %s, %s" isf lunbox lgo;
     label f lunbox;
     let u = fresh f in
-    emit_raw f "%s = load %s+0 as i64" u v;
-    emit f "store %s+0, %s as i64" pp u;
+    emit_raw f "%s = load %s+0" u v;
+    emit f "store %s+0, %s" pp u;
     emit f "jmp %s" lstore;
     label f lgo;
     modify_slot f pp v;
@@ -7675,13 +7675,13 @@ and external_prims : (string * prim_entry) list =
          bool_reg f r));
     ("ocaml_sa_val_tag", one (fun f _ _ x ->
          let h = fresh f in
-         emit_raw f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8" h x;
          let r = fresh f in
          emit f "%s = and %s, 255" r h;
          tag_int f r));
     ("ocaml_sa_val_size", one (fun f _ _ x ->
          let h = fresh f in
-         emit_raw f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8" h x;
          let r = fresh f in
          emit f "%s = lshr %s, 10" r h;
          tag_int f r));
@@ -7691,7 +7691,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit_value f "%s = load %s+0 as i64" r p;
+         emit_value f "%s = load %s+0" r p;
          r));
     ("ocaml_sa_val_set_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -7708,7 +7708,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit_raw f "%s = load %s+0 as i64" r p;
+         emit_raw f "%s = load %s+0" r p;
          box_sized f 64 r));
     ("ocaml_sa_val_set_raw_word", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -7785,7 +7785,7 @@ and external_prims : (string * prim_entry) list =
          let r = fresh f in emit f "%s = and %s, 1" r x; bool_reg f r));
     ("%obj_size", one (fun f _ _ x ->
          let h = fresh f in
-         emit_raw f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8" h x;
          let r = fresh f in
          emit f "%s = lshr %s, 10" r h;
          tag_int f r));
@@ -7795,7 +7795,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit_value f "%s = load %s+0 as i64" r p;
+         emit_value f "%s = load %s+0" r p;
          r));
     ("%obj_set_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -7808,14 +7808,14 @@ and external_prims : (string * prim_entry) list =
          | _ -> assert false));
     ("caml_obj_set_tag", two (fun f _ _ x tag ->
          let h = fresh f in
-         emit_raw f "%s = load %s-8 as i64" h x;
+         emit_raw f "%s = load %s-8" h x;
          let h2 = fresh f in
          emit f "%s = and %s, -256" h2 h;
          let t = fresh f in
          emit f "%s = and %s, 255" t (untag f tag);
          let h3 = fresh f in
          emit f "%s = or %s, %s" h3 h2 t;
-         emit f "store %s-8, %s as i64" x h3;
+         emit f "store %s-8, %s" x h3;
          unit_reg f));
     ("caml_obj_raw_field", two (fun f _ _ x i ->
          let off = fresh f in
@@ -7823,7 +7823,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p x off;
          let r = fresh f in
-         emit_raw f "%s = load %s+0 as i64" r p;
+         emit_raw f "%s = load %s+0" r p;
          box_sized f 65 r));
     ("caml_obj_set_raw_field", ary 3 (fun f -> function
          | [ x; i; v ] ->
@@ -7877,7 +7877,7 @@ and external_prims : (string * prim_entry) list =
          emit f "%s = mul %s, 8" off k;
          let p = fresh f in
          emit f "%s = add %s, %s" p e off;
-         emit f "store %s+0, 0 as i64" p;
+         emit f "store %s+0, 0" p;
          unit_reg f));
     ("caml_weak_get", two (fun f _ _ e i ->
          let k = fresh f in
@@ -7903,7 +7903,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p e off;
          let v = fresh f in
-         emit_value f "%s = load %s+0 as i64" v p;
+         emit_value f "%s = load %s+0" v p;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
@@ -7915,7 +7915,7 @@ and external_prims : (string * prim_entry) list =
          let p = fresh f in
          emit f "%s = add %s, %s" p e off;
          let v = fresh f in
-         emit_value f "%s = load %s+0 as i64" v p;
+         emit_value f "%s = load %s+0" v p;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
@@ -7945,17 +7945,17 @@ and external_prims : (string * prim_entry) list =
          emit f "call @ocaml_ephe_set(%s, %s, 1, %s)" (gc_state_reg f) e v;
          unit_reg f));
     ("caml_ephe_unset_data", one (fun f _ _ e ->
-         emit f "store %s+8, 0 as i64" e;
+         emit f "store %s+8, 0" e;
          unit_reg f));
     ("caml_ephe_check_data", one (fun f _ _ e ->
          let v = fresh f in
-         emit_value f "%s = load %s+8 as i64" v e;
+         emit_value f "%s = load %s+8" v e;
          let r = fresh f in
          emit f "%s = ne %s, 0" r v;
          bool_reg f r));
     ("caml_ephe_blit_data", two (fun f _ _ e1 e2 ->
          let v = fresh f in
-         emit_value f "%s = load %s+8 as i64" v e1;
+         emit_value f "%s = load %s+8" v e1;
          emit f "call @ocaml_ephe_set(%s, %s, 1, %s)" (gc_state_reg f) e2 v;
          unit_reg f));
     (* Unix's raw layer, same conventions as the channel rows above:
@@ -8564,7 +8564,7 @@ and module_prims : ((string * string) * prim_entry) list =
          match rs with
          | [ x ] ->
              let h = fresh f in
-             emit_raw f "%s = load %s-8 as i64" h x;
+             emit_raw f "%s = load %s-8" h x;
              let r = fresh f in
              emit f "%s = lshr %s, 10" r h;
              tag_int f r
@@ -9057,13 +9057,13 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit_value f "%s = load %s+0 as i64" r p;
+          emit_value f "%s = load %s+0" r p;
           r)
   | "snd" ->
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit_value f "%s = load %s+8 as i64" r p;
+          emit_value f "%s = load %s+8" r p;
           r)
   (* A ref is a real one-field heap block now, so it escapes,
      aliases and lives in lists like any other value. *)
@@ -9075,7 +9075,7 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit_value f "%s = load %s+0 as i64" r p;
+          emit_value f "%s = load %s+0" r p;
           r)
   | ":=" -> (
       match args with
@@ -9089,12 +9089,12 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let v = fresh f in
-          emit_value f "%s = load %s+0 as i64" v p;
+          emit_value f "%s = load %s+0" v p;
           let u = untag f v in
           let n = fresh f in
           emit f "%s = %s %s, 1" n (if name = "incr" then "add" else "sub") u;
           let n = tag_int f (trunc63 f n) in
-          emit f "store %s+0, %s as i64" p n;
+          emit f "store %s+0, %s" p n;
           unit_reg f)
   (* Channels, standard streams, exit and the string parsers all
      live in the OCaml runtime unit; the names line up on purpose,
@@ -9227,7 +9227,7 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let p = gen f env a in
           let r = fresh f in
-          emit_value f "%s = load %s+8 as i64" r p;
+          emit_value f "%s = load %s+8" r p;
           r)
   | "format_of_string" -> one (gen f env)
   | "valid_float_lexem" ->
@@ -9243,7 +9243,7 @@ and gen_stdlib f env loc name args =
       let _, x, y = two () in
       let field p i =
         let r = fresh f in
-        emit_value f "%s = load %s+%d as i64" r p (8 * i);
+        emit_value f "%s = load %s+%d" r p (8 * i);
         r
       in
       let concat =
@@ -9688,8 +9688,8 @@ and gen_stdlib_module f env loc m name args =
            emit_value f "%s = add %s, 0" r v;
            emit f "jmp %s" l_normal;
            label f lh_work;
-           emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
-           emit_value f "%s = load %s+%d as i64" pending f.bounce exn_val_off;
+           emit f "store %s+%d, 0" f.bounce exn_flag_off;
+           emit_value f "%s = load %s+%d" pending f.bounce exn_val_off;
            emit f "jmp %s" l_exn;
            label f l_normal;
            f.handler <- Some lh_fin;
@@ -9702,9 +9702,9 @@ and gen_stdlib_module f env loc m name args =
            f.handler <- saved;
            raise_value f pending;
            label f lh_fin;
-           emit f "store %s+%d, 0 as i64" f.bounce exn_flag_off;
+           emit f "store %s+%d, 0" f.bounce exn_flag_off;
            let e = fresh f in
-           emit_value f "%s = load %s+%d as i64" e f.bounce exn_val_off;
+           emit_value f "%s = load %s+%d" e f.bounce exn_val_off;
            raise_builtin f "Fun.Finally_raised" [ e ];
            label f l_join;
            r
@@ -9953,11 +9953,11 @@ and gen_stdlib_module f env loc m name args =
       (match regs () with
        | [ c ] ->
            let m = fresh f in
-           emit_value f "%s = load %s+0 as i64" m c;
+           emit_value f "%s = load %s+0" m c;
            ignore (call "ocaml_gc_set_minor" [ untag f m ]);
            for i = 0 to 10 do
              let v = fresh f in
-             emit_value f "%s = load %s+%d as i64" v c (8 * i);
+             emit_value f "%s = load %s+%d" v c (8 * i);
              ignore (call "ocaml_gc_control_word"
                        [ string_of_int i; untag f v; "1" ])
            done;
@@ -10119,7 +10119,7 @@ and anchor_block f env mode lay reg =
   match mode with
   | Flatten ->
       let off = alloc_slot () in
-      emit f "store %s+%s, %s as i64" f.bounce off reg;
+      emit f "store %s+%s, %s" f.bounce off reg;
       (env, table_of_layout (BSlot off) [] false lay)
   | Runtime ->
       let id = Ident.create_local "module" in
@@ -10142,7 +10142,7 @@ and bind_module f env mode loc id_opt mty env_t m =
       | _ ->
           let reg = load_locn f env loc info.fn_clos in
           let off = alloc_slot () in
-          emit f "store %s+%s, %s as i64" f.bounce off reg;
+          emit f "store %s+%s, %s" f.bounce off reg;
           ( env,
             { m with
               mr_functor =
@@ -10241,7 +10241,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                       match mode with
                       | Flatten ->
                           let off = alloc_slot () in
-                          emit f "store %s+%s, %s as i64" f.bounce off r;
+                          emit f "store %s+%s, %s" f.bounce off r;
                           LField (BSlot off, [], false)
                       | Runtime -> LReg r
                     in
@@ -10372,7 +10372,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
                  match mode with
                  | Flatten ->
                      let off = alloc_slot () in
-                     emit f "store %s+%s, %s as i64" f.bounce off clos;
+                     emit f "store %s+%s, %s" f.bounce off clos;
                      LField (BSlot off, [], false)
                  | Runtime -> LReg clos
                in
@@ -10425,7 +10425,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
           match mode with
           | Flatten ->
               let off = alloc_slot () in
-              emit f "store %s+%s, %s as i64" f.bounce off blk;
+              emit f "store %s+%s, %s" f.bounce off blk;
               (env, table_of_layout (BSlot off) [] true lay)
           | Runtime ->
               let id =
@@ -10503,7 +10503,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
                   (List.combine mbs tables)
               with
               | Some (_, { mr_functor = Some { fn_clos = LField (BSlot off, [], _); _ }; _ }) ->
-                  emit f "store %s+%s, %s as i64" f.bounce off clos
+                  emit f "store %s+%s, %s" f.bounce off clos
               | _ -> ())
          | LSignature _ -> ());
         List.iteri
@@ -10550,7 +10550,7 @@ and gen_exn_item f env m ~prefix ~mode ec =
         match mode with
         | Flatten ->
             let off = alloc_slot () in
-            emit f "store %s+%s, %s as i64" f.bounce off r;
+            emit f "store %s+%s, %s" f.bounce off r;
             LField (BSlot off, [], false)
         | Runtime -> LReg r
       in
@@ -10678,12 +10678,12 @@ let emit_bounce f clos regs =
   f.bounced <- true;
   List.iteri
     (fun i r ->
-      emit f "store %s+%d, %s as i64" f.bounce
+      emit f "store %s+%d, %s" f.bounce
         (bounce_args_offset + (8 * i)) r)
     regs;
-  emit f "store %s+8, %s as i64" f.bounce clos;
-  emit f "store %s+16, %d as i64" f.bounce (List.length regs);
-  emit f "store %s+0, 1 as i64" f.bounce;
+  emit f "store %s+8, %s" f.bounce clos;
+  emit f "store %s+16, %d" f.bounce (List.length regs);
+  emit f "store %s+0, 1" f.bounce;
   emit f "return 1"
 
 let rec tail_cont f self =
@@ -11194,7 +11194,7 @@ L_ENTRY:
 L_NO:
     return -1
 L_OK:
-    len = load d+0 as i64
+    len = load d+0
     empty = eq len, 0
     br empty -> L_BAD, L_GO
 L_GO:
@@ -11322,8 +11322,8 @@ L_7d:
     o7 = sgt mev, 0
     br o7 -> L_MEV, L_7e
 L_MEV:
-    store st+1232, mev as i64
-    store st+1240, mev as i64
+    store st+1232, mev
+    store st+1240, mev
     flags = or flags, 64
 L_7e:
     nkb = call @ocaml_gc_env(&OCAML_GC_NURKB, 22)
@@ -11331,21 +11331,21 @@ L_7e:
     br o8 -> L_NUR, L_7f
 L_NUR:
     nw = mul nkb, 128
-    store st+1248, nw as i64
+    store st+1248, nw
 L_7f:
     remm = call @ocaml_gc_env(&OCAML_GC_REMM, 26)
     o9 = sgt remm, 0
     br o9 -> L_REMM, L_7g
 L_REMM:
-    store st+1296, remm as i64
+    store st+1296, remm
 L_7g:
     slw = call @ocaml_gc_env(&OCAML_GC_SLICEKB, 23)
     o10 = sgt slw, 0
     br o10 -> L_SLW, L_7h
 L_SLW:
-    store st+1280, slw as i64
+    store st+1280, slw
 L_7h:
-    store st+128, flags as i64
+    store st+128, flags
     // The smallest whole-page span the sweep hands back, in KiB,
     // at state+832. 64 KiB keeps the mmap calls to a few hundred
     // a collection at most; the knob exists so a reading can move
@@ -11358,13 +11358,13 @@ L_R1:
     retkb = 64
 L_R2:
     retb = mul retkb, 1024
-    store st+832, retb as i64
+    store st+832, retb
     cap = mul max_kb, 1024
     cap = add cap, 4095
     cap = and cap, -4096
-    store st+120, cap as i64
+    store st+120, cap
     base = call @ocaml_gc_mmap(cap, 0)
-    store st+0, base as i64
+    store st+0, base
     committed = mul heap_kb, 1024
     committed = add committed, 4095
     committed = and committed, -4096
@@ -11380,30 +11380,30 @@ L_BADP:
     e = sub 0, r
     q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
 L_9:
-    store st+8, committed as i64
+    store st+8, committed
     bm = sdiv cap, 64
     bm = add bm, 4096
     bitmap = call @ocaml_gc_mmap(bm, 3)
-    store st+56, bitmap as i64
+    store st+56, bitmap
     shadow = call @ocaml_gc_mmap(33554432, 3)
-    store st+32, shadow as i64
-    store st+40, shadow as i64
+    store st+32, shadow
+    store st+40, shadow
     shend = add shadow, 8126464
-    store st+48, shend as i64
+    store st+48, shend
     ms = sdiv cap, 2
     ms = add ms, 4096
     mstack = call @ocaml_gc_mmap(ms, 3)
-    store st+64, mstack as i64
+    store st+64, mstack
     ephe = call @ocaml_gc_mmap(ms, 3)
-    store st+192, ephe as i64
+    store st+192, ephe
     fin = call @ocaml_gc_mmap(16777216, 3)
-    store st+208, fin as i64
+    store st+208, fin
     pend = call @ocaml_gc_mmap(16777216, 3)
-    store st+224, pend as i64
+    store st+224, pend
     alarms = call @ocaml_gc_mmap(1048576, 3)
-    store st+240, alarms as i64
+    store st+240, alarms
     sigh = call @ocaml_gc_mmap(4096, 3)
-    store st+1112, sigh as i64
+    store st+1112, sigh
     // The nursery: its own 512 MiB reservation, committed from the
     // bottom to the size in force, so minor_heap_size can grow and
     // shrink it with mprotect and the bump pointer never has to move
@@ -11413,12 +11413,12 @@ L_9:
     // pages), and the remembered set and dirty table are the same
     // kind of reservation: address space now, pages when touched.
     free0 = lshr committed, 3
-    store st+1264, free0 as i64
-    store st+1016, free0 as i64
+    store st+1264, free0
+    store st+1016, free0
     nur = call @ocaml_gc_mmap(536870912, 0)
-    store st+840, nur as i64
-    store st+856, nur as i64
-    nw2 = load st+1248 as i64
+    store st+840, nur
+    store st+856, nur
+    nw2 = load st+1248
     znw = eq nw2, 0
     br znw -> L_ND, L_NK
 L_ND:
@@ -11433,7 +11433,7 @@ L_NS:
 L_NK2:
     nurbytes = add nurbytes, 4095
     nurbytes = and nurbytes, -4096
-    store st+1288, nurbytes as i64
+    store st+1288, nurbytes
 L_NC:
     r2 = call @mprotect(nur, nurbytes, 3)
     bad2 = slt r2, 0
@@ -11443,14 +11443,14 @@ L_NBAD:
     q2 = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e2)
 L_NOK:
     nend = add nur, nurbytes
-    store st+848, nend as i64
+    store st+848, nend
     nbm = call @ocaml_gc_mmap(8388608, 3)
-    store st+864, nbm as i64
+    store st+864, nbm
     rem = call @ocaml_gc_mmap(268435456, 3)
-    store st+880, rem as i64
-    store st+888, rem as i64
+    store st+880, rem
+    store st+888, rem
     remcap = 268435456
-    remm2 = load st+1296 as i64
+    remm2 = load st+1296
     br remm2 -> L_RCAP, L_RDONE
 L_RCAP:
     remcap = mul remm2, 16
@@ -11460,19 +11460,19 @@ L_RBIG:
     remcap = 268435456
 L_RDONE:
     rend = add rem, remcap
-    store st+896, rend as i64
+    store st+896, rend
     dirty = call @ocaml_gc_mmap(67108864, 3)
-    store st+960, dirty as i64
-    store st+968, dirty as i64
+    store st+960, dirty
+    store st+968, dirty
     // The minor's own scan stack and ephemeron list. They used to be
     // the marker's, on the argument that the two collectors never run
     // at once; an incremental mark runs across many minors, so its
     // grey stack and its ephemeron list have to survive every one of
     // them, and sharing would silently drop grey objects.
     mnst = call @ocaml_gc_mmap(1073741824, 3)
-    store st+1360, mnst as i64
+    store st+1360, mnst
     mnep = call @ocaml_gc_mmap(67108864, 3)
-    store st+1376, mnep as i64
+    store st+1376, mnep
     // The control record starts at stock's defaults, not at zero:
     // the collector executes these fields now, so a program that
     // never calls Gc.set still needs a space_overhead to pace by.
@@ -11480,20 +11480,20 @@ L_RDONE:
     // bytecode 1048576, and ours really is a million words) and
     // allocation_policy 2,
     // the one policy the buckets and carve actually implement.
-    store st+1120, 262144 as i64
-    store st+1128, 15 as i64
-    store st+1136, 120 as i64
+    store st+1120, 262144
+    store st+1128, 15
+    store st+1136, 120
     vflag = and flags, 4
     vflag = sdiv vflag, 4
-    store st+1144, vflag as i64
-    store st+1152, 500 as i64
-    store st+1160, 1048576 as i64
-    store st+1168, 2 as i64
-    store st+1176, 1 as i64
-    store st+1184, 44 as i64
-    store st+1192, 100 as i64
-    store st+1200, 8192 as i64
-    store st+1208, 1 as i64
+    store st+1144, vflag
+    store st+1152, 500
+    store st+1160, 1048576
+    store st+1168, 2
+    store st+1176, 1
+    store st+1184, 44
+    store st+1192, 100
+    store st+1200, 8192
+    store st+1208, 1
     return st
 
 // The state pointer lives in one sa_modstate slot, inserted first so
@@ -11522,17 +11522,17 @@ L_OK:
 // bootstrap, where the caller falls back to a loud fatal.
 @ocaml_gc_raise_builtin(st: i64, off: i64) -> i64:
 L_ENTRY:
-    b = load st+24 as i64
+    b = load st+24
     z = eq b, 0
     br z -> L_NO, L_1
 L_1:
     p = add b, off
-    id = load p+0 as i64
+    id = load p+0
     z2 = eq id, 0
     br z2 -> L_NO, L_GO
 L_GO:
-    store b+32, id as i64
-    store b+24, 1 as i64
+    store b+32, id
+    store b+24, 1
     return 1
 L_NO:
     return 0
@@ -11546,10 +11546,10 @@ L_NO:
 @ocaml_gc_shadow_push(n: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    top = load st+40 as i64
+    top = load st+40
     bytes = mul n, 8
     nt = add top, bytes
-    shend = load st+48 as i64
+    shend = load st+48
     shend = add shend, 262144
     over = sgt nt, shend
     br over -> L_OVER, L_OK
@@ -11557,7 +11557,7 @@ L_OVER:
     r = call @ocaml_gc_fatal(&OCAML_GC_SHADOW, 113)
     return 0
 L_OK:
-    store st+40, nt as i64
+    store st+40, nt
     m = call @memset(&top, 0, bytes)
     return top
 
@@ -11570,10 +11570,10 @@ L_OK:
 // keep the wrapper above.
 @ocaml_gc_shadow_push_st(st: i64, n: i64) -> i64:
 L_ENTRY:
-    top = load st+40 as i64
+    top = load st+40
     bytes = mul n, 8
     nt = add top, bytes
-    shend = load st+48 as i64
+    shend = load st+48
     over = sgt nt, shend
     br over -> L_OVER, L_OK
 L_OVER:
@@ -11595,7 +11595,7 @@ L_FATAL:
 L_RET:
     return 0
 L_OK:
-    store st+40, nt as i64
+    store st+40, nt
     // memset even for small frames, unlike ocaml_alloc's zeroing:
     // a shadow frame mirrors every register a function touches, so
     // it is usually far wider than a heap block, and a word loop in
@@ -11607,23 +11607,23 @@ L_OK:
 @ocaml_gc_shadow_top() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    top = load st+40 as i64
+    top = load st+40
     return top
 
 @ocaml_gc_shadow_restore(top: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    store st+40, top as i64
+    store st+40, top
     return
 
 // Object-start bitmap, one bit per word of the reservation.
 @ocaml_gc_bit(st: i64, p: i64) -> i64:
 L_ENTRY:
-    base = load st+0 as i64
+    base = load st+0
     off = sub p, base
     word = lshr off, 3
     byte = lshr word, 3
-    bm = load st+56 as i64
+    bm = load st+56
     q = add bm, byte
     v = load q+0 as u8
     sh = and word, 7
@@ -11633,11 +11633,11 @@ L_ENTRY:
 
 @ocaml_gc_bit_set(st: i64, p: i64, on: i64) -> void:
 L_ENTRY:
-    base = load st+0 as i64
+    base = load st+0
     off = sub p, base
     word = lshr off, 3
     byte = lshr word, 3
-    bm = load st+56 as i64
+    bm = load st+56
     q = add bm, byte
     v = load q+0 as u8
     sh = and word, 7
@@ -11668,12 +11668,12 @@ L_1:
     z = eq v, 0
     br z -> L_NO, L_2
 L_2:
-    base = load st+0 as i64
+    base = load st+0
     off = sub v, base
     lo = slt off, 8
     br lo -> L_NO, L_3
 L_3:
-    committed = load st+8 as i64
+    committed = load st+8
     hi = sge off, committed
     br hi -> L_NO, L_4
 L_4:
@@ -11702,12 +11702,12 @@ L_V1:
     z = eq v, 0
     br z -> L_NO, L_V2
 L_V2:
-    base = load st+0 as i64
+    base = load st+0
     voff = sub v, base
     lo = slt voff, 8
     br lo -> L_NO, L_V3
 L_V3:
-    committed = load st+8 as i64
+    committed = load st+8
     hi = sge voff, committed
     br hi -> L_NO, L_V4
 L_V4:
@@ -11718,7 +11718,7 @@ L_V5:
     hoff = sub voff, 8
     bword = lshr hoff, 3
     bbyte = lshr bword, 3
-    bm = load st+56 as i64
+    bm = load st+56
     bq = add bm, bbyte
     bv = load bq+0 as u8
     bsh = and bword, 7
@@ -11728,21 +11728,21 @@ L_V5:
 L_NO:
     return
 L_GO:
-    hdr = load v-8 as i64
+    hdr = load v-8
     marked = and hdr, 256
     br marked -> L_NO2, L_1
 L_NO2:
     return
 L_1:
     h2 = or hdr, 256
-    store v-8, h2 as i64
-    top = load st+72 as i64
-    ms = load st+64 as i64
+    store v-8, h2
+    top = load st+72
+    ms = load st+64
     off = mul top, 8
     p = add ms, off
-    store p+0, v as i64
+    store p+0, v
     top = add top, 1
-    store st+72, top as i64
+    store st+72, top
     return
 
 // Roots, most of which are not pointers: a shadow stack is mostly
@@ -11759,7 +11759,7 @@ L_C:
     more = slt q, fend
     br more -> L_B, L_E
 L_B:
-    v = load q+0 as i64
+    v = load q+0
     q = add q, 8
     odd = and v, 1
     br odd -> L_C, L_1
@@ -11788,23 +11788,23 @@ L_E:
 // never touches.
 @ocaml_gc_mark_bounce(st: i64) -> void:
 L_ENTRY:
-    b = load st+24 as i64
+    b = load st+24
     z = eq b, 0
     br z -> L_NO, L_GO
 L_NO:
     return
 L_GO:
-    clos = load b+8 as i64
+    clos = load b+8
     call @ocaml_gc_mark_value(st, clos)
-    pend = load b+24 as i64
+    pend = load b+24
     br pend -> L_EXN, L_1
 L_EXN:
-    e = load b+32 as i64
+    e = load b+32
     call @ocaml_gc_mark_value(st, e)
 L_1:
     p = add b, 48
     call @ocaml_gc_mark_range(st, p, 17)
-    n = load b+16 as i64
+    n = load b+16
     lo = slt n, 0
     br lo -> L_CL0, L_2
 L_CL0:
@@ -11817,7 +11817,7 @@ L_CL1:
 L_3:
     args = add b, 8376
     call @ocaml_gc_mark_range(st, args, n)
-    words = load st+1256 as i64
+    words = load st+1256
     gn = sub words, 2073
     g = add b, 16584
     call @ocaml_gc_mark_range(st, g, gn)
@@ -11836,7 +11836,7 @@ L_3:
 // meeting one means corruption and says so.
 @ocaml_gc_scan(st: i64, v: i64) -> void:
 L_ENTRY:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     words = lshr hdr, 10
     leaf = sge tag, 252
@@ -11851,13 +11851,13 @@ L_EPHE:
     small = slt words, 2
     br small -> L_DONE, L_EPHE1
 L_EPHE1:
-    n2 = load st+200 as i64
-    arr = load st+192 as i64
+    n2 = load st+200
+    arr = load st+192
     off2 = mul n2, 8
     q2 = add arr, off2
-    store q2+0, v as i64
+    store q2+0, v
     n2 = add n2, 1
-    store st+200, n2 as i64
+    store st+200, n2
     return
 L_BAD:
     r = call @ocaml_gc_fatal(&OCAML_GC_TAG, 128)
@@ -11901,7 +11901,7 @@ L_DONE:
 // non-moving heap usable without a compactor.
 @ocaml_gc_push_free(st: i64, p: i64, total: i64) -> void:
 L_ENTRY:
-    store p+0, total as i64
+    store p+0, total
     small = sle total, 128
     br small -> L_B, L_L
 L_B:
@@ -11909,14 +11909,14 @@ L_B:
     off = mul idx, 8
     slot = add st, 256
     slot = add slot, off
-    head = load slot+0 as i64
-    store p+8, head as i64
-    store slot+0, p as i64
+    head = load slot+0
+    store p+8, head
+    store slot+0, p
     return
 L_L:
-    head = load st+136 as i64
-    store p+8, head as i64
-    store st+136, p as i64
+    head = load st+136
+    store p+8, head
+    store st+136, p
     return
 
 // ---------- ephemerons, finalisers, alarms ----------
@@ -11970,13 +11970,13 @@ L_L:
 // once; a collection does not grow the heap underneath itself.
 @ocaml_gc_drain(st: i64) -> void:
 L_ENTRY:
-    limit = load st+1392 as i64
+    limit = load st+1392
     work = 0
-    top = load st+72 as i64
-    ms = load st+64 as i64
-    base = load st+0 as i64
-    committed = load st+8 as i64
-    bm = load st+56 as i64
+    top = load st+72
+    ms = load st+64
+    base = load st+0
+    committed = load st+8
+    bm = load st+56
 L_POP:
     br limit -> L_BUDGET, L_MORE
 L_BUDGET:
@@ -11989,8 +11989,8 @@ L_ONE:
     top = sub top, 1
     off = mul top, 8
     mp = add ms, off
-    v = load mp+0 as i64
-    hdr = load v-8 as i64
+    v = load mp+0
+    hdr = load v-8
     tag = and hdr, 255
     words = lshr hdr, 10
     work = add work, words
@@ -12010,13 +12010,13 @@ L_EPHE:
     small = slt words, 2
     br small -> L_POP, L_EPHE1
 L_EPHE1:
-    n2 = load st+200 as i64
-    arr = load st+192 as i64
+    n2 = load st+200
+    arr = load st+192
     off2 = mul n2, 8
     q2 = add arr, off2
-    store q2+0, v as i64
+    store q2+0, v
     n2 = add n2, 1
-    store st+200, n2 as i64
+    store st+200, n2
     jmp L_POP
 L_3:
     c = eq tag, 247
@@ -12049,7 +12049,7 @@ L_FC:
     fmore = slt fp, fend
     br fmore -> L_F1, L_POP
 L_F1:
-    w = load fp+0 as i64
+    w = load fp+0
     fp = add fp, 8
     odd = and w, 1
     br odd -> L_FC, L_V1
@@ -12078,20 +12078,20 @@ L_V5:
     ok = and bv, bone
     br ok -> L_GO, L_FC
 L_GO:
-    whdr = load w-8 as i64
+    whdr = load w-8
     marked = and whdr, 256
     br marked -> L_FC, L_MARK
 L_MARK:
     h2 = or whdr, 256
-    store w-8, h2 as i64
+    store w-8, h2
     moff = mul top, 8
     mq = add ms, moff
-    store mq+0, w as i64
+    store mq+0, w
     top = add top, 1
     jmp L_FC
 L_DONE:
-    store st+72, top as i64
-    store st+1400, work as i64
+    store st+72, top
+    store st+1400, work
     return
 
 // 0 empty, 1 alive, 2 a heap object nobody marked. An immediate is
@@ -12110,7 +12110,7 @@ L_1:
 L_ALIVE:
     return 1
 L_OBJ:
-    hdr = load k-8 as i64
+    hdr = load k-8
     marked = and hdr, 256
     br marked -> L_ALIVE2, L_DEAD
 L_ALIVE2:
@@ -12123,20 +12123,20 @@ L_ENTRY:
     changed = 0
     i = 0
 L_C:
-    n = load st+200 as i64
+    n = load st+200
     more = slt i, n
     br more -> L_ONE, L_PASS
 L_ONE:
-    arr = load st+192 as i64
+    arr = load st+192
     off = mul i, 8
     p = add arr, off
-    e = load p+0 as i64
-    data = load e+8 as i64
+    e = load p+0
+    data = load e+8
     ds = call @ocaml_gc_key_state(st, data)
     want = eq ds, 2
     br want -> L_KEYS, L_NEXT
 L_KEYS:
-    hdr = load e-8 as i64
+    hdr = load e-8
     words = lshr hdr, 10
     j = 2
     alive = 1
@@ -12146,7 +12146,7 @@ L_KC:
 L_K1:
     off2 = mul j, 8
     q = add e, off2
-    k = load q+0 as i64
+    k = load q+0
     ks = call @ocaml_gc_key_state(st, k)
     dead = eq ks, 2
     br dead -> L_DEAD, L_KN
@@ -12173,15 +12173,15 @@ L_DONE:
 L_ENTRY:
     i = 0
 L_C:
-    n = load st+200 as i64
+    n = load st+200
     more = slt i, n
     br more -> L_ONE, L_DONE
 L_ONE:
-    arr = load st+192 as i64
+    arr = load st+192
     off = mul i, 8
     p = add arr, off
-    e = load p+0 as i64
-    hdr = load e-8 as i64
+    e = load p+0
+    hdr = load e-8
     words = lshr hdr, 10
     j = 2
     release = 0
@@ -12191,12 +12191,12 @@ L_KC:
 L_K1:
     off2 = mul j, 8
     q = add e, off2
-    k = load q+0 as i64
+    k = load q+0
     ks = call @ocaml_gc_key_state(st, k)
     dead = eq ks, 2
     br dead -> L_DEAD, L_KN
 L_DEAD:
-    store q+0, 0 as i64
+    store q+0, 0
     release = 1
 L_KN:
     j = add j, 1
@@ -12204,7 +12204,7 @@ L_KN:
 L_KD:
     br release -> L_REL, L_NEXT
 L_REL:
-    store e+8, 0 as i64
+    store e+8, 0
 L_NEXT:
     i = add i, 1
     jmp L_C
@@ -12217,22 +12217,22 @@ L_DONE:
 // finaliser.
 @ocaml_gc_queue(st: i64, clos: i64, arg: i64, kind: i64) -> void:
 L_ENTRY:
-    n = load st+232 as i64
+    n = load st+232
     full = sge n, 524280
     br full -> L_FULL, L_OK
 L_FULL:
     r = call @ocaml_gc_fatal(&OCAML_GC_FINQ, 102)
     return
 L_OK:
-    base = load st+224 as i64
+    base = load st+224
     off = mul n, 32
     p = add base, 32
     p = add p, off
-    store p+0, clos as i64
-    store p+8, arg as i64
-    store p+16, kind as i64
+    store p+0, clos
+    store p+8, arg
+    store p+16, kind
     n = add n, 1
-    store st+232, n as i64
+    store st+232, n
     return
 
 // The roots the registry owns: every active finaliser closure,
@@ -12243,18 +12243,18 @@ L_OK:
 L_ENTRY:
     i = 0
 L_C:
-    n = load st+216 as i64
+    n = load st+216
     more = slt i, n
     br more -> L_ONE, L_ALARMS
 L_ONE:
-    base = load st+208 as i64
+    base = load st+208
     off = mul i, 32
     p = add base, off
-    kind = load p+16 as i64
+    kind = load p+16
     act = sge kind, 0
     br act -> L_M, L_N
 L_M:
-    clos = load p+8 as i64
+    clos = load p+8
     call @ocaml_gc_mark_value(st, clos)
 L_N:
     i = add i, 1
@@ -12262,38 +12262,38 @@ L_N:
 L_ALARMS:
     i = 0
 L_AC:
-    n = load st+248 as i64
+    n = load st+248
     more = slt i, n
     br more -> L_A1, L_PEND
 L_A1:
-    base = load st+240 as i64
+    base = load st+240
     off = mul i, 16
     p = add base, 16
     p = add p, off
-    id = load p+8 as i64
+    id = load p+8
     act = sgt id, 0
     br act -> L_AM, L_AN
 L_AM:
-    clos = load p+0 as i64
+    clos = load p+0
     call @ocaml_gc_mark_value(st, clos)
 L_AN:
     i = add i, 1
     jmp L_AC
 L_PEND:
-    base = load st+224 as i64
-    i = load base+8 as i64
+    base = load st+224
+    i = load base+8
 L_PC:
-    n = load st+232 as i64
+    n = load st+232
     more = slt i, n
     br more -> L_P1, L_SIG
 L_P1:
-    base = load st+224 as i64
+    base = load st+224
     off = mul i, 32
     p = add base, 32
     p = add p, off
-    clos = load p+0 as i64
+    clos = load p+0
     call @ocaml_gc_mark_value(st, clos)
-    arg = load p+8 as i64
+    arg = load p+8
     call @ocaml_gc_mark_value(st, arg)
     i = add i, 1
     jmp L_PC
@@ -12303,10 +12303,10 @@ L_SC:
     more = slt i, 64
     br more -> L_S1, L_DONE
 L_S1:
-    base = load st+1112 as i64
+    base = load st+1112
     off = mul i, 16
     p = add base, off
-    clos = load p+0 as i64
+    clos = load p+0
     z = eq clos, 0
     br z -> L_SN, L_SM
 L_SM:
@@ -12323,29 +12323,29 @@ L_DONE:
 // fixpoint, so it only fires when the value is really going.
 @ocaml_gc_fin_scan(st: i64, want: i64) -> void:
 L_ENTRY:
-    i = load st+216 as i64
+    i = load st+216
 L_C:
     more = sgt i, 0
     br more -> L_ONE, L_DONE
 L_ONE:
     i = sub i, 1
-    base = load st+208 as i64
+    base = load st+208
     off = mul i, 32
     p = add base, off
-    kind = load p+16 as i64
+    kind = load p+16
     mine = eq kind, want
     br mine -> L_CHK, L_C
 L_CHK:
-    v = load p+0 as i64
+    v = load p+0
     ok = call @ocaml_gc_is_obj(st, v)
     br ok -> L_OBJ, L_C
 L_OBJ:
-    hdr = load v-8 as i64
+    hdr = load v-8
     marked = and hdr, 256
     br marked -> L_C, L_FIRE
 L_FIRE:
-    store p+16, -1 as i64
-    clos = load p+8 as i64
+    store p+16, -1
+    clos = load p+8
     z = eq want, 0
     br z -> L_KEEP, L_LAST
 L_KEEP:
@@ -12365,19 +12365,19 @@ L_DONE:
 L_ENTRY:
     i = 0
 L_C:
-    n = load st+248 as i64
+    n = load st+248
     more = slt i, n
     br more -> L_ONE, L_DONE
 L_ONE:
-    base = load st+240 as i64
+    base = load st+240
     off = mul i, 16
     p = add base, 16
     p = add p, off
-    id = load p+8 as i64
+    id = load p+8
     act = sgt id, 0
     br act -> L_Q, L_N
 L_Q:
-    clos = load p+0 as i64
+    clos = load p+0
     call @ocaml_gc_queue(st, clos, 1, 2)
 L_N:
     i = add i, 1
@@ -12395,65 +12395,65 @@ L_DONE:
 @ocaml_gc_run_pending() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    base = load st+224 as i64
+    base = load st+224
     z = eq base, 0
     br z -> L_NO, L_1
 L_1:
-    running = load base+0 as i64
+    running = load base+0
     br running -> L_NO, L_2
 L_2:
-    idx = load base+8 as i64
-    n = load st+232 as i64
+    idx = load base+8
+    n = load st+232
     any = slt idx, n
     br any -> L_3, L_NO
 L_3:
-    b = load st+24 as i64
+    b = load st+24
     z2 = eq b, 0
     br z2 -> L_NO, L_4
 L_4:
-    flag = load b+0 as i64
+    flag = load b+0
     br flag -> L_NO, L_5
 L_5:
-    cnt = load b+16 as i64
+    cnt = load b+16
     br cnt -> L_NO, L_6
 L_6:
-    pend = load b+24 as i64
+    pend = load b+24
     br pend -> L_NO, L_GO
 L_NO:
     return 1
 L_GO:
-    store base+0, 1 as i64
+    store base+0, 1
     fr = call @ocaml_gc_shadow_push(2)
     buf = stack_alloc 8
 L_C:
-    idx = load base+8 as i64
-    n = load st+232 as i64
+    idx = load base+8
+    n = load st+232
     more = slt idx, n
     br more -> L_ONE, L_DONE
 L_ONE:
     off = mul idx, 32
     p = add base, 32
     p = add p, off
-    clos = load p+0 as i64
-    arg = load p+8 as i64
+    clos = load p+0
+    arg = load p+8
     idx = add idx, 1
-    store base+8, idx as i64
-    store fr+0, clos as i64
-    store fr+8, arg as i64
-    store buf+0, arg as i64
+    store base+8, idx
+    store fr+0, clos
+    store fr+8, arg
+    store buf+0, arg
     r = call @ocaml_apply(clos, buf, 1, b)
-    pend2 = load b+24 as i64
+    pend2 = load b+24
     br pend2 -> L_DONE, L_C
 L_DONE:
-    idx = load base+8 as i64
-    n = load st+232 as i64
+    idx = load base+8
+    n = load st+232
     all = sge idx, n
     br all -> L_CLEAR, L_OUT
 L_CLEAR:
-    store st+232, 0 as i64
-    store base+8, 0 as i64
+    store st+232, 0
+    store base+8, 0
 L_OUT:
-    store base+0, 0 as i64
+    store base+0, 0
     !buf
     call @ocaml_gc_shadow_restore(fr)
     return 1
@@ -12468,18 +12468,18 @@ L_ENTRY:
     ok = call @ocaml_gc_is_obj_any(st, v)
     br ok -> L_1, L_NO
 L_1:
-    hdr = load v-8 as i64
+    hdr = load v-8
     words = lshr hdr, 10
     z = eq words, 0
     br z -> L_NO, L_GO
 L_NO:
     return 0
 L_GO:
-    n = load st+216 as i64
+    n = load st+216
     full = sge n, 524280
     br full -> L_COMPACT, L_PUT
 L_COMPACT:
-    base = load st+208 as i64
+    base = load st+208
     i = 0
     w = 0
 L_CC:
@@ -12488,23 +12488,23 @@ L_CC:
 L_C1:
     off = mul i, 32
     p = add base, off
-    k = load p+16 as i64
+    k = load p+16
     act = sge k, 0
     br act -> L_KEEP, L_CN
 L_KEEP:
     off2 = mul w, 32
     q = add base, off2
-    a = load p+0 as i64
-    store q+0, a as i64
-    a = load p+8 as i64
-    store q+8, a as i64
-    store q+16, k as i64
+    a = load p+0
+    store q+0, a
+    a = load p+8
+    store q+8, a
+    store q+16, k
     w = add w, 1
 L_CN:
     i = add i, 1
     jmp L_CC
 L_CD:
-    store st+216, w as i64
+    store st+216, w
     n = add w, 0
     full2 = sge n, 524280
     br full2 -> L_FULL, L_PUT
@@ -12512,24 +12512,24 @@ L_FULL:
     r = call @ocaml_gc_fatal(&OCAML_GC_FINQ, 102)
     return 0
 L_PUT:
-    base = load st+208 as i64
+    base = load st+208
     off = mul n, 32
     p = add base, off
-    store p+0, v as i64
-    store p+8, clos as i64
-    store p+16, kind as i64
+    store p+0, v
+    store p+8, clos
+    store p+16, kind
     n = add n, 1
-    store st+216, n as i64
+    store st+216, n
     return 1
 
 @ocaml_gc_alarm_create(clos: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    base = load st+240 as i64
-    id = load base+0 as i64
+    base = load st+240
+    id = load base+0
     id = add id, 1
-    store base+0, id as i64
-    n = load st+248 as i64
+    store base+0, id
+    n = load st+248
     full = sge n, 65530
     br full -> L_FULL, L_PUT
 L_FULL:
@@ -12539,10 +12539,10 @@ L_PUT:
     off = mul n, 16
     p = add base, 16
     p = add p, off
-    store p+0, clos as i64
-    store p+8, id as i64
+    store p+0, clos
+    store p+8, id
     n = add n, 1
-    store st+248, n as i64
+    store st+248, n
     return id
 
 @ocaml_gc_alarm_delete(id: i64) -> i64:
@@ -12550,20 +12550,20 @@ L_ENTRY:
     st = call @ocaml_gc_state()
     i = 0
 L_C:
-    n = load st+248 as i64
+    n = load st+248
     more = slt i, n
     br more -> L_ONE, L_DONE
 L_ONE:
-    base = load st+240 as i64
+    base = load st+240
     off = mul i, 16
     p = add base, 16
     p = add p, off
-    got = load p+8 as i64
+    got = load p+8
     mine = eq got, id
     br mine -> L_DEL, L_N
 L_DEL:
-    store p+8, 0 as i64
-    store p+0, 1 as i64
+    store p+8, 0
+    store p+0, 1
 L_N:
     i = add i, 1
     jmp L_C
@@ -12587,10 +12587,10 @@ L_NONE:
     return 1
 L_SOME:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, v as i64
+    store fr+0, v
     b = call @ocaml_alloc(1, 0)
-    v = load fr+0 as i64
-    store b+0, v as i64
+    v = load fr+0
+    store b+0, v
     call @ocaml_gc_shadow_restore(fr)
     return b
 
@@ -12608,7 +12608,7 @@ L_1:
     z = eq v, 0
     br z -> L_SAME, L_2
 L_2:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     cust = eq tag, 255
     br cust -> L_SAME, L_3
@@ -12618,9 +12618,9 @@ L_3:
     br z2 -> L_SAME, L_GO
 L_GO:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, v as i64
+    store fr+0, v
     b = call @ocaml_alloc(words, tag)
-    v = load fr+0 as i64
+    v = load fr+0
     call @ocaml_copy_words(b, v, words)
     call @ocaml_gc_remember_block0(b)
     call @ocaml_gc_shadow_restore(fr)
@@ -12633,8 +12633,8 @@ L_ENTRY:
     fr = call @ocaml_gc_shadow_push(1)
     off = mul i, 8
     p = add e, off
-    v = load p+0 as i64
-    store fr+0, v as i64
+    v = load p+0
+    store fr+0, v
     z = eq v, 0
     br z -> L_NONE, L_1
 L_NONE:
@@ -12644,7 +12644,7 @@ L_1:
     br copy -> L_COPY, L_SOME
 L_COPY:
     v = call @ocaml_ephe_copy(v)
-    store fr+0, v as i64
+    store fr+0, v
 L_SOME:
     r = call @ocaml_ephe_some(v)
     call @ocaml_gc_shadow_restore(fr)
@@ -12675,7 +12675,7 @@ L_ENTRY:
 // and space behind the pointer simply waits for the next cycle.
 @ocaml_obj_truncate(x: i64, n: i64) -> i64:
 L_ENTRY:
-    hdr = load x-8 as i64
+    hdr = load x-8
     tag = and hdr, 255
     words = lshr hdr, 10
     neg = slt n, 0
@@ -12694,7 +12694,7 @@ L_GO:
     h = or sz, tag
     colour = and hdr, 256
     h = or h, colour
-    store x-8, h as i64
+    store x-8, h
     rem = sub total, ntotal
     z = eq rem, 0
     br z -> L_DONE, L_FREE
@@ -12702,8 +12702,8 @@ L_FREE:
     off = mul ntotal, 8
     p = sub x, 8
     p = add p, off
-    store p+0, rem as i64
-    store p+8, 0 as i64
+    store p+0, rem
+    store p+8, 0
 L_DONE:
     return 1
 
@@ -12806,24 +12806,24 @@ L_ENTRY:
 @ocaml_thr_ensure() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    d = load st+1080 as i64
+    d = load st+1080
     z = eq d, 0
     br z -> L_MK, L_OK
 L_MK:
     d = call @ocaml_gc_mmap(32768, 3)
-    b = load st+32 as i64
-    t = load st+40 as i64
-    e = load st+48 as i64
-    store d+24, b as i64
-    store d+32, t as i64
-    store d+40, e as i64
-    store st+1080, d as i64
-    store st+1024, d as i64
-    store st+1048, d as i64
-    store st+1056, 1 as i64
-    store st+1064, 1 as i64
+    b = load st+32
+    t = load st+40
+    e = load st+48
+    store d+24, b
+    store d+32, t
+    store d+40, e
+    store st+1080, d
+    store st+1024, d
+    store st+1048, d
+    store st+1056, 1
+    store st+1064, 1
     now = call @sa_time_instant_ns()
-    store st+1072, now as i64
+    store st+1072, now
     r = call @sa_thr_tls_set(d)
 L_OK:
     return d
@@ -12841,13 +12841,13 @@ L_OK:
 @ocaml_thr_current_id() -> i64:
 L_ENTRY:
     d = call @ocaml_thr_current()
-    i = load d+0 as i64
+    i = load d+0
     return i
 
 @ocaml_thr_live() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    n = load st+1064 as i64
+    n = load st+1064
     return n
 
 // The transient area out to the descriptor, before the lock goes.
@@ -12857,9 +12857,9 @@ L_ENTRY:
 @ocaml_thr_save(me: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    top = load st+40 as i64
-    store me+32, top as i64
-    b = load st+24 as i64
+    top = load st+40
+    store me+32, top
+    b = load st+24
     z = eq b, 0
     br z -> L_NO, L_GO
 L_GO:
@@ -12878,13 +12878,13 @@ L_NO:
 @ocaml_thr_restore(me: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    b0 = load me+24 as i64
-    t = load me+32 as i64
-    e = load me+40 as i64
-    store st+32, b0 as i64
-    store st+40, t as i64
-    store st+48, e as i64
-    b = load st+24 as i64
+    b0 = load me+24
+    t = load me+32
+    e = load me+40
+    store st+32, b0
+    store st+40, t
+    store st+48, e
+    b = load st+24
     z = eq b, 0
     br z -> L_NO, L_GO
 L_GO:
@@ -12893,25 +12893,25 @@ L_GO:
     dst = add b, 184
     src2 = add me, 1208
     r2 = call @memmove(&dst, &src2, 16392)
-    store b+16568, 20000 as i64
+    store b+16568, 20000
 L_NO:
     now = call @sa_time_instant_ns()
-    store st+1072, now as i64
+    store st+1072, now
     return
 
 @ocaml_thr_enqueue(st: i64, me: i64) -> void:
 L_ENTRY:
-    store me+56, 0 as i64
-    tail = load st+1040 as i64
+    store me+56, 0
+    tail = load st+1040
     z = eq tail, 0
     br z -> L_EMPTY, L_TAIL
 L_EMPTY:
-    store st+1032, me as i64
-    store st+1040, me as i64
+    store st+1032, me
+    store st+1040, me
     return
 L_TAIL:
-    store tail+56, me as i64
-    store st+1040, me as i64
+    store tail+56, me
+    store st+1040, me
     return
 
 // The OS lock is held. The head of the queue becomes the owner
@@ -12919,24 +12919,24 @@ L_TAIL:
 // so the broadcast cannot wake the wrong thread into OCaml.
 @ocaml_thr_grant(st: i64) -> void:
 L_ENTRY:
-    o = load st+1024 as i64
+    o = load st+1024
     nz = ne o, 0
     br nz -> L_NO, L_GO
 L_GO:
-    h = load st+1032 as i64
+    h = load st+1032
     z = eq h, 0
     br z -> L_NO, L_HAVE
 L_HAVE:
-    nxt = load h+56 as i64
-    store st+1032, nxt as i64
+    nxt = load h+56
+    store st+1032, nxt
     z2 = eq nxt, 0
     br z2 -> L_T0, L_T1
 L_T0:
-    store st+1040, 0 as i64
+    store st+1040, 0
 L_T1:
-    store h+56, 0 as i64
-    store h+16, 0 as i64
-    store st+1024, h as i64
+    store h+56, 0
+    store h+16, 0
+    store st+1024, h
     c = add st, 1568
     r = call @sa_thr_cond_broadcast(&c)
 L_NO:
@@ -12947,7 +12947,7 @@ L_ENTRY:
     st = call @ocaml_gc_state()
     call @ocaml_thr_os_lock(st)
 L_C:
-    o = load st+1024 as i64
+    o = load st+1024
     mine = eq o, me
     br mine -> L_OK, L_W
 L_W:
@@ -12968,8 +12968,8 @@ L_ENTRY:
     call @ocaml_thr_save(me)
     st = call @ocaml_gc_state()
     call @ocaml_thr_os_lock(st)
-    store me+16, state as i64
-    store st+1024, 0 as i64
+    store me+16, state
+    store st+1024, 0
     run = eq state, 1
     br run -> L_Q, L_G
 L_Q:
@@ -12990,23 +12990,23 @@ L_ENTRY:
 L_ENTRY:
     st = call @ocaml_gc_state()
     call @ocaml_thr_os_lock(st)
-    d = load st+1048 as i64
+    d = load st+1048
 L_C:
     z = eq d, 0
     br z -> L_DONE, L_B
 L_B:
-    i = load d+0 as i64
+    i = load d+0
     mine = eq i, id
     br mine -> L_FOUND, L_NX
 L_NX:
-    d = load d+64 as i64
+    d = load d+64
     jmp L_C
 L_FOUND:
-    s = load d+16 as i64
+    s = load d+16
     parked = eq s, 2
     br parked -> L_WAKE, L_DONE
 L_WAKE:
-    store d+16, 1 as i64
+    store d+16, 1
     call @ocaml_thr_enqueue(st, d)
     call @ocaml_thr_grant(st)
 L_DONE:
@@ -13020,7 +13020,7 @@ L_DONE:
 @ocaml_thr_release() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    n = load st+1064 as i64
+    n = load st+1064
     one = sle n, 1
     br one -> L_FAST, L_GO
 L_FAST:
@@ -13037,7 +13037,7 @@ L_ENTRY:
 L_GO:
     st = call @ocaml_gc_state()
     call @ocaml_thr_os_lock(st)
-    store token+16, 1 as i64
+    store token+16, 1
     call @ocaml_thr_enqueue(st, token)
     call @ocaml_thr_grant(st)
     call @ocaml_thr_os_unlock(st)
@@ -13089,7 +13089,7 @@ L_NO:
 @ocaml_io_scratch(n: i64) -> i64:
 L_ENTRY:
     me = call @ocaml_thr_current()
-    cap = load me+80 as i64
+    cap = load me+80
     need = add n, 0
     tiny = slt need, 1
     br tiny -> L_ONE, L_CHK
@@ -13099,7 +13099,7 @@ L_CHK:
     fits = sge cap, need
     br fits -> L_OK, L_GROW
 L_OK:
-    p = load me+72 as i64
+    p = load me+72
     return p
 L_GROW:
     newcap = mul cap, 2
@@ -13116,9 +13116,9 @@ L_N2:
     newcap = add newcap, 4095
     newcap = and newcap, -4096
     p = call @ocaml_gc_mmap(newcap, 3)
-    old = load me+72 as i64
-    store me+72, p as i64
-    store me+80, newcap as i64
+    old = load me+72
+    store me+72, p
+    store me+80, newcap
     z = eq old, 0
     br z -> L_DONE, L_DROP
 L_DROP:
@@ -13141,11 +13141,11 @@ L_DONE:
 @ocaml_io_scratch_done() -> void:
 L_ENTRY:
     me = call @ocaml_thr_current()
-    cap = load me+80 as i64
+    cap = load me+80
     big = sgt cap, 1048576
     br big -> L_GO, L_NO
 L_GO:
-    p = load me+72 as i64
+    p = load me+72
     r = call @mmap(p, cap, 3, 16434, -1, 0)
     bad = ne r, p
     br bad -> L_BAD, L_NO
@@ -13200,29 +13200,29 @@ L_E:
 @ocaml_thr_tick() -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    b = load st+24 as i64
-    n = load st+1064 as i64
+    b = load st+24
+    n = load st+1064
     one = sle n, 1
     br one -> L_ALONE, L_GO
 L_ALONE:
-    store b+16568, 1099511627776 as i64
+    store b+16568, 1099511627776
     return
 L_GO:
     now = call @sa_time_instant_ns()
-    last = load st+1072 as i64
+    last = load st+1072
     dt = sub now, last
     early = slt dt, 10000000
     br early -> L_REFILL, L_CHECK
 L_CHECK:
     call @ocaml_thr_os_lock(st)
-    q = load st+1032 as i64
+    q = load st+1032
     call @ocaml_thr_os_unlock(st)
     z = eq q, 0
     br z -> L_NOBODY, L_SWITCH
 L_NOBODY:
-    store st+1072, now as i64
+    store st+1072, now
 L_REFILL:
-    store b+16568, 20000 as i64
+    store b+16568, 20000
     return
 L_SWITCH:
     me = call @ocaml_thr_current()
@@ -13235,12 +13235,12 @@ L_SWITCH:
 @ocaml_thr_yield_now() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    n = load st+1064 as i64
+    n = load st+1064
     one = sle n, 1
     br one -> L_NO, L_GO
 L_GO:
     call @ocaml_thr_os_lock(st)
-    q = load st+1032 as i64
+    q = load st+1032
     call @ocaml_thr_os_unlock(st)
     z = eq q, 0
     br z -> L_NO, L_SWITCH
@@ -13259,11 +13259,11 @@ L_NO:
 L_ENTRY:
     p = call @ocaml_alloc(2, 255)
     st = call @ocaml_gc_state()
-    n = load st+1088 as i64
+    n = load st+1088
     n = add n, 1
-    store st+1088, n as i64
-    store p+0, 84 as i64
-    store p+8, n as i64
+    store st+1088, n
+    store p+0, 84
+    store p+8, n
     return p
 
 // Birth. A finished descriptor gets reused whole -- shadow stack
@@ -13282,65 +13282,65 @@ L_ENTRY:
 L_ENTRY:
     st = call @ocaml_gc_state()
     me = call @ocaml_thr_current()
-    d = load st+1048 as i64
+    d = load st+1048
 L_FIND:
     z = eq d, 0
     br z -> L_NEW, L_CHK
 L_CHK:
-    s = load d+16 as i64
+    s = load d+16
     done = eq s, 4
     br done -> L_REUSE, L_NX
 L_NX:
-    d = load d+64 as i64
+    d = load d+64
     jmp L_FIND
 L_NEW:
     d = call @ocaml_gc_mmap(32768, 3)
     shadow = call @ocaml_gc_mmap(33554432, 3)
-    store d+24, shadow as i64
+    store d+24, shadow
     shend = add shadow, 8126464
-    store d+40, shend as i64
-    all = load st+1048 as i64
-    store d+64, all as i64
-    store st+1048, d as i64
+    store d+40, shend
+    all = load st+1048
+    store d+64, all
+    store st+1048, d
 L_REUSE:
-    base = load d+24 as i64
-    store d+32, base as i64
-    id = load st+1056 as i64
+    base = load d+24
+    store d+32, base
+    id = load st+1056
     nxt = add id, 1
-    store st+1056, nxt as i64
-    store d+0, id as i64
-    store d+16, 1 as i64
-    store d+48, thunk as i64
-    store d+56, 0 as i64
+    store st+1056, nxt
+    store d+0, id
+    store d+16, 1
+    store d+48, thunk
+    store d+56, 0
     tr = add d, 1024
     trn = add 16392, 184
     r = call @memset(&tr, 0, trn)
-    store d+17592, 20000 as i64
-    n = load st+1064 as i64
+    store d+17592, 20000
+    n = load st+1064
     n = add n, 1
-    store st+1064, n as i64
+    store st+1064, n
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     stk = call @ocaml_stack_bytes()
     c = call @ocaml_thr_create_os(&d, &out, stk)
     bad = ne c, 0
     br bad -> L_FAIL, L_OK
 L_FAIL:
-    store d+16, 4 as i64
-    store d+48, 0 as i64
-    n2 = load st+1064 as i64
+    store d+16, 4
+    store d+48, 0
+    n2 = load st+1064
     n2 = sub n2, 1
-    store st+1064, n2 as i64
+    store st+1064, n2
     !out
     return c
 L_OK:
-    h = load out+0 as i64
-    store d+8, h as i64
+    h = load out+0
+    store d+8, h
     z2 = call @sa_thr_detach(h)
-    b = load st+24 as i64
-    store b+16568, 20000 as i64
+    b = load st+24
+    store b+16568, 20000
     now = call @sa_time_instant_ns()
-    store st+1072, now as i64
+    store st+1072, now
     !out
     return id
 
@@ -13375,10 +13375,10 @@ L_ENTRY:
     call @ocaml_thr_grant(st)
     call @ocaml_thr_os_unlock(st)
     call @ocaml_thr_wait_gil(d)
-    thunk = load d+48 as i64
-    b = load st+24 as i64
+    thunk = load d+48
+    b = load st+24
     args = stack_alloc 8
-    store args+0, 1 as i64
+    store args+0, 1
     res = call @ocaml_apply(thunk, args, 1, b)
     !args
     z = call @ocaml_thr_finish()
@@ -13393,12 +13393,12 @@ L_ENTRY:
     me = call @ocaml_thr_current()
     st = call @ocaml_gc_state()
     call @ocaml_thr_os_lock(st)
-    store me+16, 4 as i64
-    store me+48, 0 as i64
-    n = load st+1064 as i64
+    store me+16, 4
+    store me+48, 0
+    n = load st+1064
     n = sub n, 1
-    store st+1064, n as i64
-    store st+1024, 0 as i64
+    store st+1064, n
+    store st+1024, 0
     call @ocaml_thr_grant(st)
     call @ocaml_thr_os_unlock(st)
     call @sa_thr_exit(0)
@@ -13548,9 +13548,9 @@ L_OK:
 L_ENTRY:
     z = call @sa_thr_tls_set(1)
     how = 2
-    mask = load blk+0 as i64
+    mask = load blk+0
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     r = call @sa_sigprocmask(how, mask, &out)
     !out
     c = call @main()
@@ -13593,8 +13593,8 @@ L_RET:
     return
 L_SPAWN:
     blk = stack_alloc 16
-    store blk+0, 0 as i64
-    store blk+8, 0 as i64
+    store blk+0, 0
+    store blk+8, 0
     how = 0
     mask = sub 0, 1
     out = add blk, 0
@@ -13605,18 +13605,18 @@ L_SPAWN:
     bad = ne c, 0
     br bad -> L_FAIL, L_WAIT
 L_WAIT:
-    h = load blk+8 as i64
+    h = load blk+8
     res = stack_alloc 8
-    store res+0, 0 as i64
+    store res+0, 0
     j = call @sa_thr_join(h, &res)
-    code = load res+0 as i64
+    code = load res+0
     call @sys_exit(code)
     return
 L_FAIL:
     how2 = 2
-    saved = load blk+0 as i64
+    saved = load blk+0
     out2 = stack_alloc 8
-    store out2+0, 0 as i64
+    store out2+0, 0
     how = add how2, 0
     mask = add saved, 0
     out = add out2, 0
@@ -13690,17 +13690,17 @@ L_FAIL:
 L_ENTRY:
     z = call @sa_thr_tls_set(me)
     st = call @ocaml_gc_state()
-    store st+1024, me as i64
-    store st+1032, 0 as i64
-    store st+1040, 0 as i64
-    store st+1064, 1 as i64
+    store st+1024, me
+    store st+1032, 0
+    store st+1040, 0
+    store st+1064, 1
     now = call @sa_time_instant_ns()
-    store st+1072, now as i64
-    store me+16, 0 as i64
-    store me+56, 0 as i64
-    top = load st+40 as i64
-    store me+32, top as i64
-    d = load st+1048 as i64
+    store st+1072, now
+    store me+16, 0
+    store me+56, 0
+    top = load st+40
+    store me+32, top
+    d = load st+1048
 L_C:
     zz = eq d, 0
     br zz -> L_DONE, L_B
@@ -13708,20 +13708,20 @@ L_B:
     mine = eq d, me
     br mine -> L_NX, L_KILL
 L_KILL:
-    store d+16, 4 as i64
-    store d+48, 0 as i64
-    store d+56, 0 as i64
+    store d+16, 4
+    store d+48, 0
+    store d+56, 0
 L_NX:
-    d = load d+64 as i64
+    d = load d+64
     jmp L_C
 L_DONE:
     m = add st, 1536
     q = call @memset(&m, 0, 64)
-    b = load st+24 as i64
+    b = load st+24
     zb = eq b, 0
     br zb -> L_OUT, L_BUDGET
 L_BUDGET:
-    store b+16568, 1099511627776 as i64
+    store b+16568, 1099511627776
 L_OUT:
     return 0
 
@@ -13737,8 +13737,8 @@ L_OUT:
 // true. That separation is the whole point of the bounce.
 @ocaml_thr_mark(st: i64) -> void:
 L_ENTRY:
-    owner = load st+1024 as i64
-    d = load st+1048 as i64
+    owner = load st+1024
+    d = load st+1048
 L_C:
     z = eq d, 0
     br z -> L_DONE, L_B
@@ -13752,16 +13752,16 @@ L_MINE:
     // the closure's captures landing in the callee's frame was the
     // unproven argument that used to stand in for a root. Scan the
     // thunk here, for the owner exactly as for everybody else.
-    thunk = load d+48 as i64
+    thunk = load d+48
     call @ocaml_gc_mark_value(st, thunk)
     jmp L_NX
 L_CHK:
-    s = load d+16 as i64
+    s = load d+16
     done = eq s, 4
     br done -> L_NX, L_GO
 L_GO:
-    base = load d+24 as i64
-    top = load d+32 as i64
+    base = load d+24
+    top = load d+32
     n = sub top, base
     n = sdiv n, 8
     pos = sgt n, 0
@@ -13770,15 +13770,15 @@ L_SH:
     call @ocaml_gc_mark_range(st, base, n)
 L_TR:
     tr = add d, 1024
-    clos = load tr+8 as i64
+    clos = load tr+8
     call @ocaml_gc_mark_value(st, clos)
-    pend = load tr+24 as i64
+    pend = load tr+24
     br pend -> L_EXN, L_1
 L_EXN:
-    e = load tr+32 as i64
+    e = load tr+32
     call @ocaml_gc_mark_value(st, e)
 L_1:
-    cnt = load tr+16 as i64
+    cnt = load tr+16
     lo = slt cnt, 0
     br lo -> L_C0, L_2
 L_C0:
@@ -13791,10 +13791,10 @@ L_C1:
 L_3:
     args = add tr, 8376
     call @ocaml_gc_mark_range(st, args, cnt)
-    thunk = load d+48 as i64
+    thunk = load d+48
     call @ocaml_gc_mark_value(st, thunk)
 L_NX:
-    d = load d+64 as i64
+    d = load d+64
     jmp L_C
 L_DONE:
     return
@@ -13815,7 +13815,7 @@ L_H:
     b2 = call @sa_io_write_all(3, &OCAML_THR_HANDLER, 35)
 L_P:
     st = call @ocaml_gc_state()
-    bounce = load st+24 as i64
+    bounce = load st+24
     call @ocaml_print_exn(exn, bounce)
     z = call @sa_io_write_all(3, &OCAML_NL, 1)
     return 0
@@ -13850,7 +13850,7 @@ L_NONE:
 L_CHK:
     br doit -> L_TH, L_OUT
 L_TH:
-    th = load st+832 as i64
+    th = load st+832
     small = slt len, th
     br small -> L_OUT, L_GO
 L_GO:
@@ -13862,9 +13862,9 @@ L_BAD:
     q = call @ocaml_gc_fatal_num(&OCAML_GC_RETMAP, 51, e)
     return 0
 L_OK:
-    acc = load st+816 as i64
+    acc = load st+816
     acc = add acc, len
-    store st+816, acc as i64
+    store st+816, acc
 L_OUT:
     return len
 
@@ -13918,12 +13918,12 @@ L_1:
     z = eq v, 0
     br z -> L_NO, L_2
 L_2:
-    base = load st+840 as i64
+    base = load st+840
     off = sub v, base
     lo = slt off, 8
     br lo -> L_NO, L_3
 L_3:
-    end = load st+848 as i64
+    end = load st+848
     span = sub end, base
     hi = sge off, span
     br hi -> L_NO, L_4
@@ -13935,7 +13935,7 @@ L_5:
     hoff = sub off, 8
     word = lshr hoff, 3
     byte = lshr word, 3
-    bm = load st+864 as i64
+    bm = load st+864
     q = add bm, byte
     bv = load q+0 as u8
     sh = and word, 7
@@ -13961,32 +13961,32 @@ L_YES:
 
 @ocaml_modify_slow(st: i64, slot: i64, val: i64) -> void:
 L_ENTRY:
-    base = load st+840 as i64
-    end = load st+848 as i64
+    base = load st+840
+    end = load st+848
     lo = sge val, base
     br lo -> L_1, L_MARK
 L_1:
     hi = slt val, end
     br hi -> L_REM, L_MARK
 L_REM:
-    ptr = load st+888 as i64
-    rend = load st+896 as i64
+    ptr = load st+888
+    rend = load st+896
     full = sge ptr, rend
     br full -> L_OVER, L_PUT
 L_OVER:
-    store st+904, 1 as i64
+    store st+904, 1
     return
 L_PUT:
-    store ptr+0, slot as i64
-    store ptr+8, 1 as i64
+    store ptr+0, slot
+    store ptr+8, 1
     ptr = add ptr, 16
-    store st+888, ptr as i64
+    store st+888, ptr
     return
 L_MARK:
     // Only an incremental mark reaches here, and it does not exist
     // yet; the shape is pinned anyway. Validate before greying, so
     // a fake pointer cannot light somebody else's mark bit.
-    act = load st+872 as i64
+    act = load st+872
     br act -> L_M1, L_E
 L_M1:
     ok = call @ocaml_gc_is_obj(st, val)
@@ -13998,15 +13998,15 @@ L_E:
 
 @ocaml_modify_st(st: i64, slot: i64, val: i64) -> void:
 L_ENTRY:
-    store slot+0, val as i64
+    store slot+0, val
     odd = and val, 1
     br odd -> L_E, L_1
 L_1:
     z = eq val, 0
     br z -> L_E, L_2
 L_2:
-    base = load st+840 as i64
-    end = load st+848 as i64
+    base = load st+840
+    end = load st+848
     lo = sge val, base
     br lo -> L_3, L_OLD
 L_3:
@@ -14019,7 +14019,7 @@ L_4:
     shi = slt slot, end
     br shi -> L_E, L_SLOW
 L_OLD:
-    act = load st+872 as i64
+    act = load st+872
     br act -> L_MK, L_E
 L_MK:
     // A mark is running, but most values a program stores are
@@ -14027,10 +14027,10 @@ L_MK:
     // The bitmap and the colour bit are cheap enough to ask here:
     // ococ's catalog decode spent a visible share of startup in
     // the slow road learning that nothing needed doing.
-    hb = load st+0 as i64
+    hb = load st+0
     off = sub val, hb
     off = sub off, 8
-    bump = load st+16 as i64
+    bump = load st+16
     in1 = sge off, 0
     br in1 -> L_MK1, L_E
 L_MK1:
@@ -14039,7 +14039,7 @@ L_MK1:
 L_MK2:
     wd = lshr off, 3
     byte = lshr wd, 3
-    bm = load st+56 as i64
+    bm = load st+56
     q = add bm, byte
     bv = load q+0 as u8
     sh = and wd, 7
@@ -14047,7 +14047,7 @@ L_MK2:
     isobj = and bv, one
     br isobj -> L_MK3, L_E
 L_MK3:
-    hdr = load val-8 as i64
+    hdr = load val-8
     marked = and hdr, 256
     br marked -> L_E, L_SLOW
 L_SLOW:
@@ -14081,28 +14081,28 @@ L_ENTRY:
     none = sle count, 0
     br none -> L_E, L_1
 L_1:
-    base = load st+840 as i64
-    end = load st+848 as i64
+    base = load st+840
+    end = load st+848
     lo = sge addr, base
     br lo -> L_2, L_GO
 L_2:
     hi = slt addr, end
     br hi -> L_E, L_GO
 L_GO:
-    ptr = load st+888 as i64
-    rend = load st+896 as i64
+    ptr = load st+888
+    rend = load st+896
     full = sge ptr, rend
     br full -> L_OVER, L_PUT
 L_OVER:
-    store st+904, 1 as i64
+    store st+904, 1
     jmp L_MARK
 L_PUT:
-    store ptr+0, addr as i64
-    store ptr+8, count as i64
+    store ptr+0, addr
+    store ptr+8, count
     ptr = add ptr, 16
-    store st+888, ptr as i64
+    store st+888, ptr
 L_MARK:
-    act = load st+872 as i64
+    act = load st+872
     br act -> L_M, L_E
 L_M:
     call @ocaml_gc_mark_range(st, addr, count)
@@ -14111,18 +14111,18 @@ L_E:
 
 @ocaml_gc_ephe_dirty(st: i64, e: i64) -> void:
 L_ENTRY:
-    base = load st+960 as i64
-    ptr = load st+968 as i64
+    base = load st+960
+    ptr = load st+968
     cap = add base, 67108864
     full = sge ptr, cap
     br full -> L_OVER, L_PUT
 L_OVER:
-    store st+1344, 1 as i64
+    store st+1344, 1
     jmp L_MARKCHK
 L_PUT:
-    store ptr+0, e as i64
+    store ptr+0, e
     ptr = add ptr, 8
-    store st+968, ptr as i64
+    store st+968, ptr
 L_MARKCHK:
     // While a mark is running, a marked ephemeron that gains a key
     // or datum has to be in the cycle's ephemeron list even when it
@@ -14131,10 +14131,10 @@ L_MARKCHK:
     // Duplicates are harmless to the fixpoint and the cleaning. A
     // white e needs nothing -- the drain notes it if it is ever
     // reached, and an unreachable one keeps nothing alive.
-    act = load st+872 as i64
+    act = load st+872
     br act -> L_M, L_E
 L_M:
-    hdr = load e-8 as i64
+    hdr = load e-8
     marked = and hdr, 256
     br marked -> L_M1, L_E
 L_M1:
@@ -14142,13 +14142,13 @@ L_M1:
     small = slt words, 2
     br small -> L_E, L_M2
 L_M2:
-    n2 = load st+200 as i64
-    arr = load st+192 as i64
+    n2 = load st+200
+    arr = load st+192
     off2 = mul n2, 8
     q2 = add arr, off2
-    store q2+0, e as i64
+    store q2+0, e
     n2 = add n2, 1
-    store st+200, n2 as i64
+    store st+200, n2
 L_E:
     return
 
@@ -14158,7 +14158,7 @@ L_E:
 // their one field.
 @ocaml_gc_remember_block(st: i64, v: i64) -> void:
 L_ENTRY:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     words = lshr hdr, 10
     leaf = sge tag, 252
@@ -14206,7 +14206,7 @@ L_E:
 L_ENTRY:
     off = mul idx, 8
     p = add block, off
-    store p+0, val as i64
+    store p+0, val
     call @ocaml_gc_ephe_dirty(st, block)
     return
 
@@ -14223,8 +14223,8 @@ L_ENTRY:
 // collectors never run at once.
 @ocaml_gc_copy_slot(st: i64, slot: i64) -> void:
 L_ENTRY:
-    v = load slot+0 as i64
-    cmode = load st+1472 as i64
+    v = load slot+0
+    cmode = load st+1472
     br cmode -> L_COMPACT, L_MINOR
 L_COMPACT:
     // The compactor's rewrite, through this same door so every root
@@ -14235,25 +14235,25 @@ L_COMPACT:
     okc = call @ocaml_gc_is_obj(st, v)
     br okc -> L_C1, L_E
 L_C1:
-    chdr = load v-8 as i64
+    chdr = load v-8
     ctag = and chdr, 255
     cfwd = eq ctag, 249
     br cfwd -> L_C2, L_E
 L_C2:
-    cnew = load v+0 as i64
-    store slot+0, cnew as i64
+    cnew = load v+0
+    store slot+0, cnew
     return
 L_MINOR:
     ok = call @ocaml_gc_is_nursery_obj(st, v)
     br ok -> L_GO, L_E
 L_GO:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     fwd = eq tag, 249
     br fwd -> L_FWD, L_COPY
 L_FWD:
-    new = load v+0 as i64
-    store slot+0, new as i64
+    new = load v+0
+    store slot+0, new
     return
 L_COPY:
     words = lshr hdr, 10
@@ -14280,38 +14280,38 @@ L_HAVE:
     // would otherwise lose an object reachable only through the
     // nursery: at the end of the cycle its only referrer is already
     // black, so no root rescan would ever look inside it again.
-    act = load st+872 as i64
+    act = load st+872
     br act -> L_BLACK, L_WHITE
 L_BLACK:
     clean = or clean, 256
 L_WHITE:
-    store p+0, clean as i64
+    store p+0, clean
     call @ocaml_gc_bit_set(st, p, 1)
     new = add p, 8
-    store slot+0, new as i64
+    store slot+0, new
     fh = shl words, 10
     fh = or fh, 249
-    store v-8, fh as i64
-    store v+0, new as i64
-    pw = load st+992 as i64
+    store v-8, fh
+    store v+0, new
+    pw = load st+992
     pw = add pw, total
-    store st+992, pw as i64
-    since = load st+944 as i64
+    store st+992, pw
+    since = load st+944
     since = add since, total
-    store st+944, since as i64
-    free = load st+1264 as i64
+    store st+944, since
+    free = load st+1264
     free = sub free, total
-    store st+1264, free as i64
+    store st+1264, free
     leaf = sge tag, 252
     br leaf -> L_E, L_PUSH
 L_PUSH:
-    top = load st+1368 as i64
-    ms = load st+1360 as i64
+    top = load st+1368
+    ms = load st+1360
     off = mul top, 8
     q = add ms, off
-    store q+0, new as i64
+    store q+0, new
     top = add top, 1
-    store st+1368, top as i64
+    store st+1368, top
 L_E:
     return
 
@@ -14320,22 +14320,22 @@ L_ENTRY:
     nb = mul n, 8
     fend = add p, nb
     q = add p, 0
-    cmode = load st+1472 as i64
-    act = load st+872 as i64
+    cmode = load st+1472
+    act = load st+872
     br cmode -> L_CRANGE, L_NRANGE
 L_CRANGE:
-    nlo = load st+0 as i64
-    bump = load st+16 as i64
+    nlo = load st+0
+    bump = load st+16
     nhi = add nlo, bump
     jmp L_C
 L_NRANGE:
-    nlo = load st+840 as i64
-    nhi = load st+848 as i64
+    nlo = load st+840
+    nhi = load st+848
 L_C:
     more = slt q, fend
     br more -> L_B, L_E
 L_B:
-    v = load q+0 as i64
+    v = load q+0
     odd = and v, 1
     br odd -> L_N, L_1
 L_1:
@@ -14372,7 +14372,7 @@ L_E:
 // alive, and the dirty-table phase owns it.
 @ocaml_gc_minor_scan_block(st: i64, v: i64) -> void:
 L_ENTRY:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     words = lshr hdr, 10
     leaf = sge tag, 252
@@ -14414,16 +14414,16 @@ L_E:
 @ocaml_gc_minor_drain(st: i64) -> void:
 L_ENTRY:
 L_C:
-    top = load st+1368 as i64
+    top = load st+1368
     more = sgt top, 0
     br more -> L_B, L_E
 L_B:
     top = sub top, 1
-    store st+1368, top as i64
-    ms = load st+1360 as i64
+    store st+1368, top
+    ms = load st+1360
     off = mul top, 8
     q = add ms, off
-    v = load q+0 as i64
+    v = load q+0
     call @ocaml_gc_minor_scan_block(st, v)
     jmp L_C
 L_E:
@@ -14437,13 +14437,13 @@ L_E:
 // stock has it; and the Marshal reader's scratches join, below.
 @ocaml_gc_minor_bounce(st: i64) -> void:
 L_ENTRY:
-    b = load st+24 as i64
+    b = load st+24
     z = eq b, 0
     br z -> L_E, L_GO
 L_GO:
     p = add b, 8
     call @ocaml_gc_copy_slot(st, p)
-    pend = load b+24 as i64
+    pend = load b+24
     br pend -> L_EXN, L_1
 L_EXN:
     p = add b, 32
@@ -14451,7 +14451,7 @@ L_EXN:
 L_1:
     p = add b, 48
     call @ocaml_gc_copy_range(st, p, 17)
-    n = load b+16 as i64
+    n = load b+16
     lo = slt n, 0
     br lo -> L_C0, L_2
 L_C0:
@@ -14464,7 +14464,7 @@ L_C1:
 L_3:
     args = add b, 8376
     call @ocaml_gc_copy_range(st, args, n)
-    words = load st+1256 as i64
+    words = load st+1256
     gn = sub words, 2073
     g = add b, 16584
     call @ocaml_gc_copy_range(st, g, gn)
@@ -14473,8 +14473,8 @@ L_E:
 
 @ocaml_gc_minor_threads(st: i64) -> void:
 L_ENTRY:
-    owner = load st+1024 as i64
-    d = load st+1048 as i64
+    owner = load st+1024
+    d = load st+1048
 L_C:
     z = eq d, 0
     br z -> L_E, L_B
@@ -14486,12 +14486,12 @@ L_MINE:
     call @ocaml_gc_copy_slot(st, p)
     jmp L_NX
 L_CHK:
-    s = load d+16 as i64
+    s = load d+16
     done = eq s, 4
     br done -> L_NX, L_GO
 L_GO:
-    base = load d+24 as i64
-    top = load d+32 as i64
+    base = load d+24
+    top = load d+32
     n = sub top, base
     n = sdiv n, 8
     pos = sgt n, 0
@@ -14502,13 +14502,13 @@ L_TR:
     tr = add d, 1024
     p = add tr, 8
     call @ocaml_gc_copy_slot(st, p)
-    pend = load tr+24 as i64
+    pend = load tr+24
     br pend -> L_EXN, L_1
 L_EXN:
     p = add tr, 32
     call @ocaml_gc_copy_slot(st, p)
 L_1:
-    cnt = load tr+16 as i64
+    cnt = load tr+16
     lo = slt cnt, 0
     br lo -> L_C0, L_2
 L_C0:
@@ -14524,7 +14524,7 @@ L_3:
     p = add d, 48
     call @ocaml_gc_copy_slot(st, p)
 L_NX:
-    d = load d+64 as i64
+    d = load d+64
     jmp L_C
 L_E:
     return
@@ -14533,14 +14533,14 @@ L_E:
 L_ENTRY:
     i = 0
 L_C:
-    n = load st+216 as i64
+    n = load st+216
     more = slt i, n
     br more -> L_ONE, L_ALARMS
 L_ONE:
-    base = load st+208 as i64
+    base = load st+208
     off = mul i, 32
     p = add base, off
-    kind = load p+16 as i64
+    kind = load p+16
     act = sge kind, 0
     br act -> L_M, L_N
 L_M:
@@ -14556,15 +14556,15 @@ L_N:
 L_ALARMS:
     i = 0
 L_AC:
-    n = load st+248 as i64
+    n = load st+248
     more = slt i, n
     br more -> L_A1, L_PEND
 L_A1:
-    base = load st+240 as i64
+    base = load st+240
     off = mul i, 16
     p = add base, 16
     p = add p, off
-    id = load p+8 as i64
+    id = load p+8
     act = sgt id, 0
     br act -> L_AM, L_AN
 L_AM:
@@ -14573,14 +14573,14 @@ L_AN:
     i = add i, 1
     jmp L_AC
 L_PEND:
-    base = load st+224 as i64
-    i = load base+8 as i64
+    base = load st+224
+    i = load base+8
 L_PC:
-    n = load st+232 as i64
+    n = load st+232
     more = slt i, n
     br more -> L_P1, L_SIG
 L_P1:
-    base = load st+224 as i64
+    base = load st+224
     off = mul i, 32
     p = add base, 32
     p = add p, off
@@ -14595,7 +14595,7 @@ L_SC:
     more = slt i, 64
     br more -> L_S1, L_E
 L_S1:
-    base = load st+1112 as i64
+    base = load st+1112
     off = mul i, 16
     p = add base, off
     call @ocaml_gc_copy_slot(st, p)
@@ -14614,20 +14614,20 @@ L_E:
 // entries is a range scan, not half a million roots anyone declared.
 @ocaml_gc_minor_marshal(st: i64) -> void:
 L_ENTRY:
-    s = load st+976 as i64
+    s = load st+976
 L_C:
     z = eq s, 0
     br z -> L_E, L_B
 L_B:
-    ob = load s+8 as i64
-    n = load s+120 as i64
+    ob = load s+8
+    n = load s+120
     pos = sgt n, 0
     br pos -> L_OB, L_ST
 L_OB:
     call @ocaml_gc_copy_range(st, ob, n)
 L_ST:
-    sb = load s+32 as i64
-    sp = load s+112 as i64
+    sb = load s+32
+    sp = load s+112
     i = 0
 L_SC:
     more = slt i, sp
@@ -14639,7 +14639,7 @@ L_S1:
     i = add i, 1
     jmp L_SC
 L_NX:
-    s = load s+200 as i64
+    s = load s+200
     jmp L_C
 L_E:
     return
@@ -14652,8 +14652,8 @@ L_E:
 // first scan did not forward.
 @ocaml_gc_minor_scan_major(st: i64, want_ephe: i64) -> void:
 L_ENTRY:
-    base = load st+0 as i64
-    bump = load st+16 as i64
+    base = load st+0
+    bump = load st+16
     limit = add base, bump
     p = add base, 0
 L_C:
@@ -14663,11 +14663,11 @@ L_ONE:
     isobj = call @ocaml_gc_bit(st, p)
     br isobj -> L_OBJ, L_FREE
 L_FREE:
-    total = load p+0 as i64
+    total = load p+0
     bad = sle total, 0
     br bad -> L_E, L_STEP
 L_OBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -14681,13 +14681,13 @@ L_ADD:
     small = slt words, 2
     br small -> L_STEP, L_ADD1
 L_ADD1:
-    n2 = load st+1384 as i64
-    arr = load st+1376 as i64
+    n2 = load st+1384
+    arr = load st+1376
     off2 = mul n2, 8
     q2 = add arr, off2
-    store q2+0, v as i64
+    store q2+0, v
     n2 = add n2, 1
-    store st+1384, n2 as i64
+    store st+1384, n2
     jmp L_STEP
 L_SCAN:
     call @ocaml_gc_minor_scan_block(st, v)
@@ -14715,7 +14715,7 @@ L_1:
 L_ALIVE:
     return 1
 L_OBJ:
-    hdr = load k-8 as i64
+    hdr = load k-8
     tag = and hdr, 255
     fwd = eq tag, 249
     br fwd -> L_ALIVE2, L_DEAD
@@ -14737,20 +14737,20 @@ L_PASS:
     changed = 0
     i = 0
 L_C:
-    n = load st+1384 as i64
+    n = load st+1384
     more = slt i, n
     br more -> L_ONE, L_DRAIN
 L_ONE:
-    arr = load st+1376 as i64
+    arr = load st+1376
     off = mul i, 8
     p = add arr, off
-    e = load p+0 as i64
-    data = load e+8 as i64
+    e = load p+0
+    data = load e+8
     ds = call @ocaml_gc_minor_key_state(st, data)
     want = eq ds, 2
     br want -> L_KEYS, L_NEXT
 L_KEYS:
-    hdr = load e-8 as i64
+    hdr = load e-8
     words = lshr hdr, 10
     j = 2
     alive = 1
@@ -14760,7 +14760,7 @@ L_KC:
 L_K1:
     off2 = mul j, 8
     q = add e, off2
-    k = load q+0 as i64
+    k = load q+0
     ks = call @ocaml_gc_minor_key_state(st, k)
     dead = eq ks, 2
     br dead -> L_DEAD, L_KN
@@ -14784,15 +14784,15 @@ L_DRAIN:
 L_CLEAN:
     i = 0
 L_CC:
-    n = load st+1384 as i64
+    n = load st+1384
     more = slt i, n
     br more -> L_CONE, L_E
 L_CONE:
-    arr = load st+1376 as i64
+    arr = load st+1376
     off = mul i, 8
     p = add arr, off
-    e = load p+0 as i64
-    hdr = load e-8 as i64
+    e = load p+0
+    hdr = load e-8
     words = lshr hdr, 10
     j = 2
     release = 0
@@ -14802,12 +14802,12 @@ L_CKC:
 L_CK1:
     off2 = mul j, 8
     q = add e, off2
-    k = load q+0 as i64
+    k = load q+0
     ks = call @ocaml_gc_minor_key_state(st, k)
     dead = eq ks, 2
     br dead -> L_CDEAD, L_CLIVE
 L_CDEAD:
-    store q+0, 0 as i64
+    store q+0, 0
     release = 1
     jmp L_CKN
 L_CLIVE:
@@ -14818,7 +14818,7 @@ L_CKN:
 L_CKD:
     br release -> L_REL, L_KEEP
 L_REL:
-    store e+8, 0 as i64
+    store e+8, 0
     jmp L_CN
 L_KEEP:
     q = add e, 8
@@ -14831,12 +14831,12 @@ L_E:
 
 @ocaml_gc_minor(st: i64) -> void:
 L_ENTRY:
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_E, L_1
 L_1:
-    base = load st+840 as i64
-    ptr = load st+856 as i64
+    base = load st+840
+    ptr = load st+856
     used = sub ptr, base
     need = lshr used, 3
     // Room to promote into, decided before anything moves. The
@@ -14846,7 +14846,7 @@ L_1:
     // which reclaims old garbage no young block names and leaves
     // the rest for the accurate major later. A capped heap takes
     // the second road because growth refuses it.
-    free = load st+1264 as i64
+    free = load st+1264
     room = sge free, need
     br room -> L_GO, L_SPACE
 L_SPACE:
@@ -14856,28 +14856,28 @@ L_SPACE:
     // pays a conservative full cycle, with the nursery as roots,
     // because there is literally nowhere to promote into until old
     // garbage no young block names has been reclaimed.
-    phase = load st+912 as i64
+    phase = load st+912
     sweeping = eq phase, 2
     br sweeping -> L_SWEEP, L_GROW
 L_SWEEP:
     w = call @ocaml_gc_slice(st, 262144)
-    free = load st+1264 as i64
+    free = load st+1264
     room = sge free, need
     br room -> L_GO, L_SW1
 L_SW1:
-    phase = load st+912 as i64
+    phase = load st+912
     sweeping = eq phase, 2
     br sweeping -> L_SWEEP, L_GROW
 L_GROW:
     g = call @ocaml_gc_grow(st, need)
-    free = load st+1264 as i64
+    free = load st+1264
     room = sge free, need
     br room -> L_GO, L_MAJOR
 L_MAJOR:
-    store st+1352, 1 as i64
+    store st+1352, 1
     call @ocaml_gc_major_collect(st)
-    store st+1352, 0 as i64
-    free = load st+1264 as i64
+    store st+1352, 0
+    free = load st+1264
     room = sge free, need
     br room -> L_GO, L_GROW2
 L_GROW2:
@@ -14885,12 +14885,12 @@ L_GROW2:
 L_GO:
     t0 = call @sa_time_instant_ns()
     c0 = call @sa_time_cpu_ns()
-    prom0 = load st+992 as i64
-    store st+1368, 0 as i64
-    store st+1384, 0 as i64
+    prom0 = load st+992
+    store st+1368, 0
+    store st+1384, 0
     call @ocaml_gc_minor_bounce(st)
-    shb = load st+32 as i64
-    sht = load st+40 as i64
+    shb = load st+32
+    sht = load st+40
     shn = sub sht, shb
     shn = sdiv shn, 8
     call @ocaml_gc_copy_range(st, shb, shn)
@@ -14899,22 +14899,22 @@ L_GO:
     call @ocaml_gc_minor_marshal(st)
     call @ocaml_gc_minor_drain(st)
     have_ephe = 0
-    over = load st+904 as i64
+    over = load st+904
     br over -> L_SCANMAJOR, L_REM
 L_SCANMAJOR:
-    want = load st+1344 as i64
+    want = load st+1344
     call @ocaml_gc_minor_scan_major(st, want)
     have_ephe = add want, 0
     jmp L_EPHE
 L_REM:
-    p = load st+880 as i64
-    rend = load st+888 as i64
+    p = load st+880
+    rend = load st+888
 L_RC:
     more = slt p, rend
     br more -> L_R1, L_RDONE
 L_R1:
-    addr = load p+0 as i64
-    count = load p+8 as i64
+    addr = load p+0
+    count = load p+8
     call @ocaml_gc_copy_range(st, addr, count)
     p = add p, 16
     jmp L_RC
@@ -14923,7 +14923,7 @@ L_RDONE:
 L_EPHE:
     br have_ephe -> L_EPHEGO, L_DIRTY
 L_DIRTY:
-    eo = load st+1344 as i64
+    eo = load st+1344
     br eo -> L_EPHESCAN, L_DLIST
 L_EPHESCAN:
     // The dirty table overflowed but the remembered set did not:
@@ -14932,18 +14932,18 @@ L_EPHESCAN:
     call @ocaml_gc_minor_scan_major(st, 1)
     jmp L_EPHEGO
 L_DLIST:
-    p = load st+960 as i64
-    dend = load st+968 as i64
+    p = load st+960
+    dend = load st+968
 L_DC:
     more = slt p, dend
     br more -> L_D1, L_EPHEGO
 L_D1:
-    e = load p+0 as i64
+    e = load p+0
     p = add p, 8
     ok = call @ocaml_gc_is_obj(st, e)
     br ok -> L_D2, L_DC
 L_D2:
-    hdr = load e-8 as i64
+    hdr = load e-8
     tag = and hdr, 255
     a = eq tag, 251
     br a -> L_D3, L_DC
@@ -14952,13 +14952,13 @@ L_D3:
     small = slt words, 2
     br small -> L_DC, L_D4
 L_D4:
-    n2 = load st+1384 as i64
-    arr = load st+1376 as i64
+    n2 = load st+1384
+    arr = load st+1376
     off2 = mul n2, 8
     q2 = add arr, off2
-    store q2+0, e as i64
+    store q2+0, e
     n2 = add n2, 1
-    store st+1384, n2 as i64
+    store st+1384, n2
     jmp L_DC
 L_EPHEGO:
     call @ocaml_gc_minor_ephe(st)
@@ -14974,37 +14974,37 @@ L_POI:
 L_POI1:
     m = call @memset(&base, 90, used)
 L_CLEAR:
-    bm = load st+864 as i64
+    bm = load st+864
     bmn = lshr used, 6
     bmn = add bmn, 8
     m2 = call @memset(&bm, 0, bmn)
-    store st+856, base as i64
-    rb = load st+880 as i64
-    store st+888, rb as i64
-    store st+904, 0 as i64
-    db = load st+960 as i64
-    store st+968, db as i64
-    store st+1344, 0 as i64
-    store st+1384, 0 as i64
-    nc = load st+1000 as i64
+    store st+856, base
+    rb = load st+880
+    store st+888, rb
+    store st+904, 0
+    db = load st+960
+    store st+968, db
+    store st+1344, 0
+    store st+1384, 0
+    nc = load st+1000
     nc = add nc, 1
-    store st+1000, nc as i64
+    store st+1000, nc
     t1 = call @sa_time_instant_ns()
     pause = sub t1, t0
-    tot = load st+104 as i64
+    tot = load st+104
     tot = add tot, pause
-    store st+104, tot as i64
-    mx = load st+112 as i64
+    store st+104, tot
+    mx = load st+112
     bigger = sgt pause, mx
     br bigger -> L_MX, L_CPU
 L_MX:
-    store st+112, pause as i64
+    store st+112, pause
 L_CPU:
     c1 = call @sa_time_cpu_ns()
     cpu = sub c1, c0
-    ct = load st+184 as i64
+    ct = load st+184
     ct = add ct, cpu
-    store st+184, ct as i64
+    store st+184, ct
     verbose = and flags, 4
     br verbose -> L_V, L_PACE
 L_V:
@@ -15012,7 +15012,7 @@ L_V:
     b = call @sa_io_write_all(3, &OCAML_GC_M1, 6)
     call @ocaml_eprint_i64(nc)
     d = call @sa_io_write_all(3, &OCAML_GC_M2, 17)
-    prom1 = load st+992 as i64
+    prom1 = load st+992
     prom = sub prom1, prom0
     call @ocaml_eprint_i64(prom)
     e = call @sa_io_write_all(3, &OCAML_GC_M3, 16)
@@ -15022,12 +15022,12 @@ L_V:
     h = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
     call @ocaml_eprint_i64(cpu)
     i = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
-    committed = load st+8 as i64
+    committed = load st+8
     hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     j = call @sa_io_write_all(3, &OCAML_NL, 1)
 L_PACE:
-    sup = load st+1320 as i64
+    sup = load st+1320
     br sup -> L_E, L_P1
 L_P1:
     call @ocaml_gc_pace(st)
@@ -15065,7 +15065,7 @@ L_2:
     words = add words, 511
     words = and words, -512
     bytes = mul words, 8
-    cap = load st+1288 as i64
+    cap = load st+1288
     br cap -> L_CAP, L_3
 L_CAP:
     over = sgt bytes, cap
@@ -15073,15 +15073,15 @@ L_CAP:
 L_CAP1:
     bytes = add cap, 0
 L_3:
-    base = load st+840 as i64
-    end = load st+848 as i64
+    base = load st+840
+    end = load st+848
     cur = sub end, base
     same = eq bytes, cur
     br same -> L_E, L_GO
 L_GO:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     grow = sgt bytes, cur
     br grow -> L_GROW, L_SHRINK
 L_GROW:
@@ -15102,7 +15102,7 @@ L_BAD:
     return 0
 L_OK:
     nend = add base, bytes
-    store st+848, nend as i64
+    store st+848, nend
 L_E:
     return 1
 
@@ -15118,16 +15118,16 @@ L_E:
 @ocaml_obj_reachable(v0: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    ms = load st+1360 as i64
+    ms = load st+1360
     total = 0
     nvis = 0
     sp = 0
-    store ms+0, v0 as i64
+    store ms+0, v0
     sp = 1
     // The stack grows up from the bottom of the marker's
     // reservation and the visited list grows down from a fixed
     // offset past it; both are virtual until touched.
-    cap = load st+120 as i64
+    cap = load st+120
     half = lshr cap, 2
     vis = add ms, half
 L_C:
@@ -15137,19 +15137,19 @@ L_B:
     sp = sub sp, 1
     off = mul sp, 8
     q = add ms, off
-    v = load q+0 as i64
+    v = load q+0
     ok = call @ocaml_gc_is_obj_any(st, v)
     br ok -> L_OBJ, L_C
 L_OBJ:
-    hdr = load v-8 as i64
+    hdr = load v-8
     seen = and hdr, 512
     br seen -> L_C, L_NEW
 L_NEW:
     h2 = or hdr, 512
-    store v-8, h2 as i64
+    store v-8, h2
     off = mul nvis, 8
     q = add vis, off
-    store q+0, v as i64
+    store q+0, v
     nvis = add nvis, 1
     tag = and hdr, 255
     words = lshr hdr, 10
@@ -15187,10 +15187,10 @@ L_FB:
 L_FB1:
     off = mul i, 8
     q = add v, off
-    w = load q+0 as i64
+    w = load q+0
     off2 = mul sp, 8
     q2 = add ms, off2
-    store q2+0, w as i64
+    store q2+0, w
     sp = add sp, 1
     i = add i, 1
     jmp L_FC
@@ -15202,10 +15202,10 @@ L_CC:
 L_CB:
     off = mul i, 8
     q = add vis, off
-    v = load q+0 as i64
-    hdr = load v-8 as i64
+    v = load q+0
+    hdr = load v-8
     h2 = and hdr, -513
-    store v-8, h2 as i64
+    store v-8, h2
     i = add i, 1
     jmp L_CC
 L_E:
@@ -15220,8 +15220,8 @@ L_E:
 // are no young ephemerons.
 @ocaml_gc_mark_nursery(st: i64) -> void:
 L_ENTRY:
-    base = load st+840 as i64
-    limit = load st+856 as i64
+    base = load st+840
+    limit = load st+856
     p = add base, 0
 L_C:
     more = slt p, limit
@@ -15230,7 +15230,7 @@ L_ONE:
     hoff = sub p, base
     word = lshr hoff, 3
     byte = lshr word, 3
-    bm = load st+864 as i64
+    bm = load st+864
     q = add bm, byte
     bv = load q+0 as u8
     sh = and word, 7
@@ -15238,11 +15238,11 @@ L_ONE:
     isobj = and t, 1
     br isobj -> L_OBJ, L_FREE
 L_FREE:
-    total = load p+0 as i64
+    total = load p+0
     bad = sle total, 0
     br bad -> L_E, L_STEP
 L_OBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -15341,14 +15341,14 @@ L_E:
 
 @ocaml_gc_allowance(st: i64) -> i64:
 L_ENTRY:
-    live = load st+96 as i64
+    live = load st+96
     z = eq live, 0
     br z -> L_GUESS, L_1
 L_GUESS:
-    bump = load st+16 as i64
+    bump = load st+16
     live = lshr bump, 4
 L_1:
-    so = load st+1136 as i64
+    so = load st+1136
     small = slt so, 1
     br small -> L_S1, L_2
 L_S1:
@@ -15370,20 +15370,20 @@ L_E:
 // project before.
 @ocaml_gc_mark_marshal(st: i64) -> void:
 L_ENTRY:
-    s = load st+976 as i64
+    s = load st+976
 L_C:
     z = eq s, 0
     br z -> L_E, L_B
 L_B:
-    ob = load s+8 as i64
-    n = load s+120 as i64
+    ob = load s+8
+    n = load s+120
     pos = sgt n, 0
     br pos -> L_OB, L_ST
 L_OB:
     call @ocaml_gc_mark_range(st, ob, n)
 L_ST:
-    sb = load s+32 as i64
-    sp = load s+112 as i64
+    sb = load s+32
+    sp = load s+112
     i = 0
 L_SC:
     more = slt i, sp
@@ -15391,12 +15391,12 @@ L_SC:
 L_S1:
     off = shl i, 5
     p = add sb, off
-    v = load p+0 as i64
+    v = load p+0
     call @ocaml_gc_mark_value(st, v)
     i = add i, 1
     jmp L_SC
 L_NX:
-    s = load s+200 as i64
+    s = load s+200
     jmp L_C
 L_E:
     return
@@ -15404,8 +15404,8 @@ L_E:
 @ocaml_gc_mark_roots(st: i64) -> void:
 L_ENTRY:
     call @ocaml_gc_mark_bounce(st)
-    shb = load st+32 as i64
-    sht = load st+40 as i64
+    shb = load st+32
+    sht = load st+40
     shn = sub sht, shb
     shn = sdiv shn, 8
     call @ocaml_gc_mark_range(st, shb, shn)
@@ -15420,14 +15420,14 @@ L_ENTRY:
 // blocks included, exactly as the stop-the-world version did.
 @ocaml_gc_cycle_start(st: i64, cons: i64) -> void:
 L_ENTRY:
-    store st+72, 0 as i64
-    store st+200, 0 as i64
-    store st+912, 1 as i64
-    store st+872, 1 as i64
-    store st+928, 0 as i64
-    store st+1624, 0 as i64
-    a944 = load st+944 as i64
-    store st+952, a944 as i64
+    store st+72, 0
+    store st+200, 0
+    store st+912, 1
+    store st+872, 1
+    store st+928, 0
+    store st+1624, 0
+    a944 = load st+944
+    store st+952, a944
     allow = call @ocaml_gc_allowance(st)
     budget = sdiv allow, 2
     lo = slt budget, 65536
@@ -15435,13 +15435,13 @@ L_ENTRY:
 L_B1:
     budget = 65536
 L_B2:
-    store st+1528, budget as i64
-    live = load st+96 as i64
-    bump = load st+16 as i64
+    store st+1528, budget
+    live = load st+96
+    bump = load st+16
     bumpw = lshr bump, 3
     est = add live, bumpw
     est = add est, 65536
-    store st+936, est as i64
+    store st+936, est
     call @ocaml_gc_mark_roots(st)
     br cons -> L_CONS, L_E
 L_CONS:
@@ -15460,9 +15460,9 @@ L_E:
 L_ENTRY:
     t0 = call @sa_time_instant_ns()
     c0 = call @sa_time_cpu_ns()
-    store st+1392, 0 as i64
+    store st+1392, 0
     call @ocaml_gc_mark_roots(st)
-    cons = load st+1352 as i64
+    cons = load st+1352
     br cons -> L_CONS, L_1
 L_CONS:
     call @ocaml_gc_mark_nursery(st)
@@ -15476,16 +15476,16 @@ L_1:
     call @ocaml_gc_fin_scan(st, 1)
     call @ocaml_gc_ephe_clean(st)
     call @ocaml_gc_queue_alarms(st)
-    store st+872, 0 as i64
+    store st+872, 0
     t1 = call @sa_time_instant_ns()
     pause = sub t1, t0
-    flags = load st+128 as i64
+    flags = load st+128
     verbose = and flags, 4
     br verbose -> L_V, L_E
 L_V:
     a = call @sa_io_write_all(3, &OCAML_GC_PREFIX, 13)
     b = call @sa_io_write_all(3, &OCAML_GC_E1, 10)
-    n = load st+80 as i64
+    n = load st+80
     n = add n, 1
     call @ocaml_eprint_i64(n)
     d = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
@@ -15502,28 +15502,28 @@ L_E:
 L_ENTRY:
     slots = add st, 256
     m = call @memset(&slots, 0, 520)
-    store st+136, 0 as i64
-    store st+776, 0 as i64
-    base = load st+0 as i64
-    bump = load st+16 as i64
+    store st+136, 0
+    store st+776, 0
+    base = load st+0
+    bump = load st+16
     limit = add base, bump
-    store st+920, base as i64
-    store st+984, limit as i64
-    store st+1408, 0 as i64
-    store st+1416, 0 as i64
-    store st+1424, 0 as i64
-    store st+1432, 0 as i64
-    store st+1440, 0 as i64
-    store st+1448, 0 as i64
-    store st+1456, 0 as i64
-    store st+808, 0 as i64
-    store st+816, 0 as i64
-    store st+824, 0 as i64
-    committed = load st+8 as i64
+    store st+920, base
+    store st+984, limit
+    store st+1408, 0
+    store st+1416, 0
+    store st+1424, 0
+    store st+1432, 0
+    store st+1440, 0
+    store st+1448, 0
+    store st+1456, 0
+    store st+808, 0
+    store st+816, 0
+    store st+824, 0
+    committed = load st+8
     virgin = sub committed, bump
     virgin = lshr virgin, 3
-    store st+1264, virgin as i64
-    store st+912, 2 as i64
+    store st+1264, virgin
+    store st+912, 2
     return
 
 // The end of a cycle: the tail, the numbers, the verbose line, and
@@ -15532,10 +15532,10 @@ L_ENTRY:
 // -- is promised that the pages are reusable when it moves.
 @ocaml_gc_sweep_finish(st: i64) -> void:
 L_ENTRY:
-    base = load st+0 as i64
-    flags = load st+128 as i64
-    run = load st+1408 as i64
-    run_words = load st+1416 as i64
+    base = load st+0
+    flags = load st+128
+    run = load st+1408
+    run_words = load st+1416
     z3 = eq run, 0
     br z3 -> L_TAIL, L_FE
 L_FE:
@@ -15543,68 +15543,68 @@ L_FE:
     // again, but only when nothing was bump-allocated past the sweep
     // limit meanwhile. If the bump pointer moved, the run is an
     // ordinary free block in the middle of the heap.
-    bump = load st+16 as i64
-    limit = load st+984 as i64
+    bump = load st+16
+    limit = load st+984
     limoff = sub limit, base
     same = eq bump, limoff
     br same -> L_RETREAT, L_PUSH
 L_RETREAT:
     nbump = sub run, base
-    store st+16, nbump as i64
-    free2 = load st+1264 as i64
+    store st+16, nbump
+    free2 = load st+1264
     free2 = add free2, run_words
-    store st+1264, free2 as i64
+    store st+1264, free2
     jmp L_TAIL
 L_PUSH:
     call @ocaml_gc_push_free(st, run, run_words)
-    free2 = load st+1264 as i64
+    free2 = load st+1264
     free2 = add free2, run_words
-    store st+1264, free2 as i64
-    fw = load st+1440 as i64
+    store st+1264, free2
+    fw = load st+1440
     fw = add fw, run_words
-    store st+1440, fw as i64
-    fb = load st+1448 as i64
+    store st+1440, fw
+    fb = load st+1448
     fb = add fb, 1
-    store st+1448, fb as i64
+    store st+1448, fb
 L_TAIL:
-    store st+1408, 0 as i64
+    store st+1408, 0
     noret = and flags, 18
     doit = eq noret, 0
-    rbump = load st+16 as i64
-    rcomm = load st+8 as i64
+    rbump = load st+16
+    rcomm = load st+8
     tlo = add base, rbump
     thi = add base, rcomm
     tailpg = call @ocaml_gc_return_span(st, tlo, thi, doit)
-    store st+824, tailpg as i64
-    live = load st+1424 as i64
-    store st+96, live as i64
-    lb = load st+1432 as i64
-    store st+152, lb as i64
-    fw = load st+1440 as i64
-    store st+160, fw as i64
-    fb = load st+1448 as i64
-    store st+168, fb as i64
-    lg = load st+1456 as i64
-    store st+176, lg as i64
-    awc = load st+88 as i64
-    store st+800, awc as i64
+    store st+824, tailpg
+    live = load st+1424
+    store st+96, live
+    lb = load st+1432
+    store st+152, lb
+    fw = load st+1440
+    store st+160, fw
+    fb = load st+1448
+    store st+168, fb
+    lg = load st+1456
+    store st+176, lg
+    awc = load st+88
+    store st+800, awc
     // Allocation during the cycle counts toward the next one: blocks
     // born black may already be dead, and that floating garbage is
     // exactly what space_overhead budgets for.
-    a944 = load st+944 as i64
-    astart = load st+952 as i64
+    a944 = load st+944
+    astart = load st+952
     during = sub a944, astart
     neg = slt during, 0
     br neg -> L_Z, L_KEEP
 L_Z:
     during = 0
 L_KEEP:
-    store st+944, during as i64
-    store st+912, 0 as i64
-    store st+200, 0 as i64
-    n = load st+80 as i64
+    store st+944, during
+    store st+912, 0
+    store st+200, 0
+    n = load st+80
     n = add n, 1
-    store st+80, n as i64
+    store st+80, n
     verbose = and flags, 4
     br verbose -> L_V, L_BRAKE
 L_V:
@@ -15614,18 +15614,18 @@ L_V:
     d = call @sa_io_write_all(3, &OCAML_GC_V2, 13)
     call @ocaml_eprint_i64(live)
     e = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
-    committed = load st+8 as i64
+    committed = load st+8
     hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     g = call @sa_io_write_all(3, &OCAML_GC_V4, 11)
-    cyc = load st+1624 as i64
-    t0 = load st+1632 as i64
+    cyc = load st+1624
+    t0 = load st+1632
     t1 = call @sa_time_instant_ns()
     last = sub t1, t0
     cyc = add cyc, last
     call @ocaml_eprint_i64(cyc)
     v5 = call @sa_io_write_all(3, &OCAML_GC_V5, 13)
-    vbump = load st+16 as i64
+    vbump = load st+16
     vbw = lshr vbump, 3
     call @ocaml_eprint_i64(vbw)
     v6 = call @sa_io_write_all(3, &OCAML_GC_V6, 13)
@@ -15635,13 +15635,13 @@ L_V:
     v8 = call @sa_io_write_all(3, &OCAML_GC_V8, 16)
     call @ocaml_eprint_i64(lg)
     v9 = call @sa_io_write_all(3, &OCAML_GC_V9, 18)
-    vfp = load st+808 as i64
+    vfp = load st+808
     call @ocaml_eprint_i64(vfp)
     v10 = call @sa_io_write_all(3, &OCAML_GC_V10, 18)
-    vtp = load st+824 as i64
+    vtp = load st+824
     call @ocaml_eprint_i64(vtp)
     v11 = call @sa_io_write_all(3, &OCAML_GC_V11, 17)
-    vrt = load st+816 as i64
+    vrt = load st+816
     call @ocaml_eprint_i64(vrt)
     h = call @sa_io_write_all(3, &OCAML_NL, 1)
 L_BRAKE:
@@ -15653,16 +15653,16 @@ L_BRAKE:
     // heap is not compacted every cycle for the crime of being small.
     // 0 compacts every cycle and 1000000 or more never does, as the
     // stock record promises.
-    sup = load st+1608 as i64
+    sup = load st+1608
     br sup -> L_E, L_B1
 L_B1:
-    maxoh = load st+1152 as i64
+    maxoh = load st+1152
     never = sge maxoh, 1000000
     br never -> L_E, L_B2
 L_B2:
-    committed = load st+8 as i64
+    committed = load st+8
     hw = lshr committed, 3
-    live = load st+96 as i64
+    live = load st+96
     target = call @ocaml_gc_compact_target(st, live)
     shrink = slt target, committed
     br shrink -> L_B3, L_E
@@ -15687,19 +15687,19 @@ L_E:
 // not judged.
 @ocaml_gc_sweep_slice(st: i64, budget: i64) -> i64:
 L_ENTRY:
-    base = load st+0 as i64
-    bm = load st+56 as i64
-    flags = load st+128 as i64
+    base = load st+0
+    bm = load st+56
+    flags = load st+128
     poison = and flags, 2
-    p = load st+920 as i64
-    limit = load st+984 as i64
-    run = load st+1408 as i64
-    run_words = load st+1416 as i64
-    live = load st+1424 as i64
-    live_b = load st+1432 as i64
-    free_w = load st+1440 as i64
-    free_b = load st+1448 as i64
-    largest = load st+1456 as i64
+    p = load st+920
+    limit = load st+984
+    run = load st+1408
+    run_words = load st+1416
+    live = load st+1424
+    live_b = load st+1432
+    free_w = load st+1440
+    free_b = load st+1448
+    largest = load st+1456
     work = 0
     rets = 0
     retcap = sdiv budget, 4096
@@ -15721,10 +15721,10 @@ L_ONE:
     isobj = and bv, bone
     br isobj -> L_OBJ, L_FREEBLK
 L_FREEBLK:
-    total = load p+0 as i64
+    total = load p+0
     jmp L_DEAD
 L_OBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -15752,14 +15752,14 @@ L_RUN1:
     jmp L_C
 L_LIVE:
     h2 = and hdr, -257
-    store p+0, h2 as i64
+    store p+0, h2
     z2 = eq run, 0
     br z2 -> L_NORUN, L_FLUSH
 L_FLUSH:
     call @ocaml_gc_push_free(st, run, run_words)
-    fr = load st+1264 as i64
+    fr = load st+1264
     fr = add fr, run_words
-    store st+1264, fr as i64
+    store st+1264, fr
     free_w = add free_w, run_words
     free_b = add free_b, 1
     big = sgt run_words, largest
@@ -15781,9 +15781,9 @@ L_RET:
     rbytes = mul run_words, 8
     rhi = add run, rbytes
     whole = call @ocaml_gc_return_span(st, rlo, rhi, doit)
-    fp = load st+808 as i64
+    fp = load st+808
     fp = add fp, whole
-    store st+808, fp as i64
+    store st+808, fp
 L_F2:
     run = 0
     run_words = 0
@@ -15803,16 +15803,16 @@ L_SAVE:
     z3 = eq run, 0
     br z3 -> L_SAVE1, L_SAVE0
 L_SAVE0:
-    store run+0, run_words as i64
+    store run+0, run_words
 L_SAVE1:
-    store st+920, p as i64
-    store st+1408, run as i64
-    store st+1416, run_words as i64
-    store st+1424, live as i64
-    store st+1432, live_b as i64
-    store st+1440, free_w as i64
-    store st+1448, free_b as i64
-    store st+1456, largest as i64
+    store st+920, p
+    store st+1408, run
+    store st+1416, run_words
+    store st+1424, live
+    store st+1432, live_b
+    store st+1440, free_w
+    store st+1448, free_b
+    store st+1456, largest
     done = sge p, limit
     br done -> L_FIN, L_E
 L_FIN:
@@ -15826,7 +15826,7 @@ L_E:
 // pay it -- and the end has its own verbose line for the readings.
 @ocaml_gc_slice(st: i64, budget0: i64) -> i64:
 L_ENTRY:
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_ZERO, L_1
 L_ZERO:
@@ -15841,7 +15841,7 @@ L_2:
     // The pressure knob caps every slice, the allocator's emergency
     // sweep included; only a finish (an astronomical budget) is not
     // a slice and does not answer to it.
-    knob = load st+1280 as i64
+    knob = load st+1280
     kz = sle knob, 0
     br kz -> L_3, L_K1
 L_K1:
@@ -15854,52 +15854,52 @@ L_K3:
     budget = add knob, 0
 L_3:
     t0 = call @sa_time_instant_ns()
-    store st+1632, t0 as i64
+    store st+1632, t0
     c0 = call @sa_time_cpu_ns()
     work = 0
-    phase = load st+912 as i64
+    phase = load st+912
     br phase -> L_HAVE, L_START
 L_START:
     // A cycle starts with the nursery empty; the pace road is
     // already there, an explicit slice may not be.
-    cons = load st+1352 as i64
+    cons = load st+1352
     br cons -> L_S1, L_S00
 L_S00:
-    nptr = load st+856 as i64
-    nbase = load st+840 as i64
+    nptr = load st+856
+    nbase = load st+840
     empty = eq nptr, nbase
     br empty -> L_S1, L_S0
 L_S0:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
 L_S1:
-    cons = load st+1352 as i64
+    cons = load st+1352
     call @ocaml_gc_cycle_start(st, cons)
 L_HAVE:
-    phase = load st+912 as i64
+    phase = load st+912
     marking = eq phase, 1
     br marking -> L_MARK, L_SWEEP
 L_MARK:
-    store st+1392, budget as i64
+    store st+1392, budget
     call @ocaml_gc_drain(st)
-    store st+1392, 0 as i64
-    w = load st+1400 as i64
+    store st+1392, 0
+    w = load st+1400
     work = add work, w
-    top = load st+72 as i64
+    top = load st+72
     br top -> L_DONE, L_END
 L_END:
-    cons = load st+1352 as i64
+    cons = load st+1352
     br cons -> L_E1, L_E00
 L_E00:
-    nptr = load st+856 as i64
-    nbase = load st+840 as i64
+    nptr = load st+856
+    nbase = load st+840
     empty = eq nptr, nbase
     br empty -> L_E1, L_E0
 L_E0:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     // The minor may have greyed fields of what it promoted. That is
     // mark work the end below drains to the bottom, not a reason to
     // postpone the end: the nursery is empty now, which is the
@@ -15908,7 +15908,7 @@ L_E1:
     call @ocaml_gc_cycle_end(st)
     call @ocaml_gc_sweep_init(st)
 L_SWEEP:
-    phase = load st+912 as i64
+    phase = load st+912
     sweeping = eq phase, 2
     br sweeping -> L_SW1, L_DONE
 L_SW1:
@@ -15919,31 +15919,31 @@ L_SW2:
     w = call @ocaml_gc_sweep_slice(st, rest)
     work = add work, w
 L_DONE:
-    done = load st+928 as i64
+    done = load st+928
     done = add done, work
-    store st+928, done as i64
-    ns = load st+1640 as i64
+    store st+928, done
+    ns = load st+1640
     ns = add ns, 1
-    store st+1640, ns as i64
+    store st+1640, ns
     t1 = call @sa_time_instant_ns()
     pause = sub t1, t0
-    cyc = load st+1624 as i64
+    cyc = load st+1624
     cyc = add cyc, pause
-    store st+1624, cyc as i64
-    tot = load st+104 as i64
+    store st+1624, cyc
+    tot = load st+104
     tot = add tot, pause
-    store st+104, tot as i64
-    mx = load st+112 as i64
+    store st+104, tot
+    mx = load st+112
     bigger = sgt pause, mx
     br bigger -> L_MX, L_CPU
 L_MX:
-    store st+112, pause as i64
+    store st+112, pause
 L_CPU:
     c1 = call @sa_time_cpu_ns()
     cpu = sub c1, c0
-    ct = load st+184 as i64
+    ct = load st+184
     ct = add ct, cpu
-    store st+184, ct as i64
+    store st+184, ct
     verbose = and flags, 4
     br verbose -> L_V, L_E
 L_V:
@@ -15951,7 +15951,7 @@ L_V:
     b = call @sa_io_write_all(3, &OCAML_GC_S1, 12)
     call @ocaml_eprint_i64(ns)
     d = call @sa_io_write_all(3, &OCAML_GC_S2, 8)
-    phase = load st+912 as i64
+    phase = load st+912
     call @ocaml_eprint_i64(phase)
     e = call @sa_io_write_all(3, &OCAML_GC_S3, 13)
     call @ocaml_eprint_i64(work)
@@ -15960,7 +15960,7 @@ L_V:
     i = call @sa_io_write_all(3, &OCAML_GC_M4, 9)
     call @ocaml_eprint_i64(cpu)
     j = call @sa_io_write_all(3, &OCAML_GC_V3, 13)
-    committed = load st+8 as i64
+    committed = load st+8
     hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     h = call @sa_io_write_all(3, &OCAML_NL, 1)
@@ -15972,32 +15972,32 @@ L_E:
 // cycle, the proportion.
 @ocaml_gc_pace(st: i64) -> void:
 L_ENTRY:
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_E, L_1
 L_1:
-    phase = load st+912 as i64
+    phase = load st+912
     br phase -> L_CYCLE, L_IDLE
 L_IDLE:
-    a0 = load st+944 as i64
+    a0 = load st+944
     early = slt a0, 65536
     br early -> L_E, L_IDLE1
 L_IDLE1:
     allow = call @ocaml_gc_allowance(st)
     trig = sdiv allow, 2
-    a944 = load st+944 as i64
+    a944 = load st+944
     due = sge a944, trig
     br due -> L_FIRST, L_E
 L_FIRST:
     budget = 32768
     jmp L_CAP
 L_CYCLE:
-    a944 = load st+944 as i64
-    astart = load st+952 as i64
+    a944 = load st+944
+    astart = load st+952
     alloc = sub a944, astart
-    abudget = load st+1528 as i64
-    est = load st+936 as i64
-    done = load st+928 as i64
+    abudget = load st+1528
+    est = load st+936
+    done = load st+928
     past = sge alloc, abudget
     br past -> L_FULLSLICE, L_PROP
 L_PROP:
@@ -16017,7 +16017,7 @@ L_CAP2:
 L_C2:
     budget = 262144
 L_CAP:
-    knob = load st+1280 as i64
+    knob = load st+1280
     br knob -> L_K1, L_GO
 L_K1:
     over = sgt budget, knob
@@ -16033,11 +16033,11 @@ L_E:
 // collections and the emergency use this; nothing automatic does.
 @ocaml_gc_finish_cycle(st: i64) -> void:
 L_ENTRY:
-    phase = load st+912 as i64
+    phase = load st+912
     br phase -> L_GO, L_E
 L_GO:
     w = call @ocaml_gc_slice(st, 4611686018427387904)
-    phase = load st+912 as i64
+    phase = load st+912
     br phase -> L_GO, L_E
 L_E:
     return
@@ -16047,10 +16047,10 @@ L_E:
 // name because the emergency roads still want exactly this shape.
 @ocaml_gc_major_collect(st: i64) -> void:
 L_ENTRY:
-    phase = load st+912 as i64
+    phase = load st+912
     br phase -> L_FIN, L_START
 L_START:
-    cons = load st+1352 as i64
+    cons = load st+1352
     call @ocaml_gc_cycle_start(st, cons)
 L_FIN:
     call @ocaml_gc_finish_cycle(st)
@@ -16060,9 +16060,9 @@ L_FIN:
 // nothing young hiding from it.
 @ocaml_gc_collect(st: i64) -> void:
 L_ENTRY:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     call @ocaml_gc_major_collect(st)
     return
 
@@ -16072,7 +16072,7 @@ L_ENTRY:
 // a megabyte, rounded to 64 KiB, never past the reservation.
 @ocaml_gc_compact_target(st: i64, live: i64) -> i64:
 L_ENTRY:
-    so = load st+1136 as i64
+    so = load st+1136
     lo = slt so, 1
     br lo -> L_S1, L_2
 L_S1:
@@ -16094,7 +16094,7 @@ L_3:
 L_MIN:
     bytes = 1048576
 L_CAP:
-    cap = load st+120 as i64
+    cap = load st+120
     over = sgt bytes, cap
     br over -> L_C1, L_E
 L_C1:
@@ -16116,32 +16116,32 @@ L_E:
 // loud fault instead of an old object.
 @ocaml_gc_compact(st: i64) -> void:
 L_ENTRY:
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_E0, L_1
 L_E0:
     return
 L_1:
     t0 = call @sa_time_instant_ns()
-    store st+1632, t0 as i64
+    store st+1632, t0
     c0 = call @sa_time_cpu_ns()
-    sup0 = load st+1608 as i64
-    store st+1608, 1 as i64
-    store st+1320, 1 as i64
+    sup0 = load st+1608
+    store st+1608, 1
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     call @ocaml_gc_finish_cycle(st)
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     call @ocaml_gc_cycle_start(st, 0)
-    store st+1392, 0 as i64
+    store st+1392, 0
     call @ocaml_gc_drain(st)
     call @ocaml_gc_cycle_end(st)
-    base = load st+0 as i64
-    bump = load st+16 as i64
+    base = load st+0
+    bump = load st+16
     limit = add base, bump
-    bm = load st+56 as i64
+    bm = load st+56
     live = 0
     live_b = 0
     p = add base, 0
@@ -16152,10 +16152,10 @@ L_C1:
     isobj = call @ocaml_gc_bit(st, p)
     br isobj -> L_COBJ, L_CFREE
 L_CFREE:
-    total = load p+0 as i64
+    total = load p+0
     jmp L_CSTEP
 L_COBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -16169,7 +16169,7 @@ L_CSTEP:
     p = add p, step
     jmp L_CC
 L_CDONE:
-    cap = load st+120 as i64
+    cap = load st+120
     newbase = call @ocaml_gc_mmap(cap, 0)
     target = call @ocaml_gc_compact_target(st, live)
     needb = mul live, 8
@@ -16196,10 +16196,10 @@ L_P1:
     isobj = call @ocaml_gc_bit(st, p)
     br isobj -> L_POBJ, L_PFREE
 L_PFREE:
-    total = load p+0 as i64
+    total = load p+0
     jmp L_PSTEP
 L_POBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -16209,12 +16209,12 @@ L_PLIVE:
     nb = mul total, 8
     m = call @memmove(&dst, &p, nb)
     clean = and hdr, -769
-    store dst+0, clean as i64
+    store dst+0, clean
     new = add dst, 8
     fh = shl words, 10
     fh = or fh, 249
-    store p+0, fh as i64
-    store p+8, new as i64
+    store p+0, fh
+    store p+8, new
     dst = add dst, nb
 L_PSTEP:
     step = mul total, 8
@@ -16226,14 +16226,14 @@ L_PDONE:
     // ephemeron rewrites its data and keys here -- the dead ones
     // were cleared at the cycle end -- where the minor's scan
     // deliberately never follows one.
-    store st+1472, 1 as i64
+    store st+1472, 1
     p = add newbase, 0
     nlimit = add newbase, needb
 L_FC:
     more = slt p, nlimit
     br more -> L_F1, L_FDONE
 L_F1:
-    hdr = load p+0 as i64
+    hdr = load p+0
     tag = and hdr, 255
     words = lshr hdr, 10
     total = add words, 2
@@ -16282,29 +16282,29 @@ L_FSTEP:
     jmp L_FC
 L_FDONE:
     call @ocaml_gc_minor_bounce(st)
-    shb = load st+32 as i64
-    sht = load st+40 as i64
+    shb = load st+32
+    sht = load st+40
     shn = sub sht, shb
     shn = sdiv shn, 8
     call @ocaml_gc_copy_range(st, shb, shn)
     call @ocaml_gc_minor_threads(st)
     call @ocaml_gc_minor_registry(st)
     call @ocaml_gc_minor_marshal(st)
-    store st+1472, 0 as i64
-    oldcomm = load st+8 as i64
+    store st+1472, 0
+    oldcomm = load st+8
     bmn = lshr oldcomm, 6
     bmn = add bmn, 4096
     m2 = call @memset(&bm, 0, bmn)
-    store st+0, newbase as i64
-    store st+8, target as i64
-    store st+16, needb as i64
+    store st+0, newbase
+    store st+8, target
+    store st+16, needb
     p = add newbase, 0
 L_BC:
     more = slt p, nlimit
     br more -> L_B1, L_BDONE
 L_B1:
     call @ocaml_gc_bit_set(st, p, 1)
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
@@ -16322,44 +16322,44 @@ L_BAD2:
 L_STATS:
     slots = add st, 256
     m3 = call @memset(&slots, 0, 520)
-    store st+136, 0 as i64
-    store st+776, 0 as i64
-    store st+912, 0 as i64
-    store st+872, 0 as i64
-    store st+72, 0 as i64
-    store st+200, 0 as i64
-    store st+944, 0 as i64
+    store st+136, 0
+    store st+776, 0
+    store st+912, 0
+    store st+872, 0
+    store st+72, 0
+    store st+200, 0
+    store st+944, 0
     freew = sub target, needb
     freew = lshr freew, 3
-    store st+1264, freew as i64
-    store st+96, live as i64
-    store st+152, live_b as i64
-    store st+160, 0 as i64
-    store st+168, 0 as i64
-    store st+176, 0 as i64
-    n = load st+80 as i64
+    store st+1264, freew
+    store st+96, live
+    store st+152, live_b
+    store st+160, 0
+    store st+168, 0
+    store st+176, 0
+    n = load st+80
     n = add n, 1
-    store st+80, n as i64
-    nc = load st+1008 as i64
+    store st+80, n
+    nc = load st+1008
     nc = add nc, 1
-    store st+1008, nc as i64
-    store st+1608, sup0 as i64
+    store st+1008, nc
+    store st+1608, sup0
     t1 = call @sa_time_instant_ns()
     pause = sub t1, t0
-    tot = load st+104 as i64
+    tot = load st+104
     tot = add tot, pause
-    store st+104, tot as i64
-    mx = load st+112 as i64
+    store st+104, tot
+    mx = load st+112
     bigger = sgt pause, mx
     br bigger -> L_MX, L_CPU
 L_MX:
-    store st+112, pause as i64
+    store st+112, pause
 L_CPU:
     c1 = call @sa_time_cpu_ns()
     cpu = sub c1, c0
-    ct = load st+184 as i64
+    ct = load st+184
     ct = add ct, cpu
-    store st+184, ct as i64
+    store st+184, ct
     verbose = and flags, 4
     br verbose -> L_V, L_E
 L_V:
@@ -16392,10 +16392,10 @@ L_E:
 @ocaml_gc_stat_walk() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    base = load st+0 as i64
-    bump = load st+16 as i64
+    base = load st+0
+    bump = load st+16
     limit = add base, bump
-    phase = load st+912 as i64
+    phase = load st+912
     live = 0
     live_b = 0
     free_w = 0
@@ -16410,18 +16410,18 @@ L_ONE:
     isobj = call @ocaml_gc_bit(st, p)
     br isobj -> L_OBJ, L_FREEBLK
 L_FREEBLK:
-    total = load p+0 as i64
+    total = load p+0
     bad = sle total, 0
     br bad -> L_END, L_DEAD
 L_OBJ:
-    hdr = load p+0 as i64
+    hdr = load p+0
     words = lshr hdr, 10
     total = add words, 2
     total = and total, -2
     sweeping = eq phase, 2
     br sweeping -> L_SW, L_LIVE
 L_SW:
-    sp = load st+920 as i64
+    sp = load st+920
     behind = slt p, sp
     br behind -> L_LIVE, L_SW1
 L_SW1:
@@ -16450,7 +16450,7 @@ L_L1:
     p = add p, step
     jmp L_C
 L_END:
-    committed = load st+8 as i64
+    committed = load st+8
     virgin = sub committed, bump
     virgin = lshr virgin, 3
     run = add run, virgin
@@ -16463,11 +16463,11 @@ L_FE:
 L_BIG2:
     largest = add run, 0
 L_SAVE:
-    store st+1488, live as i64
-    store st+1496, live_b as i64
-    store st+1504, free_w as i64
-    store st+1512, free_b as i64
-    store st+1520, largest as i64
+    store st+1488, live
+    store st+1496, live_b
+    store st+1504, free_w
+    store st+1512, free_b
+    store st+1520, largest
     return 1
 
 // The explicit entries. kind 0 finishes the current cycle (starting
@@ -16482,15 +16482,15 @@ L_ENTRY:
     br two -> L_COMPACT, L_1
 L_COMPACT:
     call @ocaml_gc_compact(st)
-    f = load st+1224 as i64
+    f = load st+1224
     f = add f, 1
-    store st+1224, f as i64
+    store st+1224, f
     jmp L_PEND
 L_1:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
-    phase = load st+912 as i64
+    store st+1320, 0
+    phase = load st+912
     br phase -> L_FIN, L_START
 L_START:
     call @ocaml_gc_cycle_start(st, 0)
@@ -16499,14 +16499,14 @@ L_FIN:
     one = eq kind, 1
     br one -> L_FULL, L_PEND
 L_FULL:
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
+    store st+1320, 0
     call @ocaml_gc_cycle_start(st, 0)
     call @ocaml_gc_finish_cycle(st)
-    f = load st+1224 as i64
+    f = load st+1224
     f = add f, 1
-    store st+1224, f as i64
+    store st+1224, f
 L_PEND:
     r = call @ocaml_gc_run_pending()
     return 1
@@ -16520,16 +16520,16 @@ L_PEND:
 @ocaml_gc_major_slice_now(n: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    store st+1320, 1 as i64
+    store st+1320, 1
     call @ocaml_gc_minor(st)
-    store st+1320, 0 as i64
-    phase = load st+912 as i64
+    store st+1320, 0
+    phase = load st+912
     br phase -> L_HAVE, L_START
 L_START:
-    cons = load st+1352 as i64
+    cons = load st+1352
     call @ocaml_gc_cycle_start(st, cons)
 L_HAVE:
-    est = load st+936 as i64
+    est = load st+936
     budget = sdiv est, 8
     lo = slt budget, 65536
     br lo -> L_B1, L_2
@@ -16541,7 +16541,7 @@ L_2:
 L_B2:
     budget = add n, 0
 L_3:
-    knob = load st+1280 as i64
+    knob = load st+1280
     br knob -> L_K1, L_GO
 L_K1:
     over = sgt budget, knob
@@ -16564,16 +16564,16 @@ L_GO:
 @ocaml_gc_apply_control() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    so = load st+1136 as i64
+    so = load st+1136
     lo = slt so, 1
     br lo -> L_S1, L_2
 L_S1:
-    store st+1136, 1 as i64
+    store st+1136, 1
 L_2:
-    store st+1160, 0 as i64
-    store st+1168, 2 as i64
-    verb = load st+1144 as i64
-    flags = load st+128 as i64
+    store st+1160, 0
+    store st+1168, 2
+    verb = load st+1144
+    flags = load st+128
     br verb -> L_V1, L_V0
 L_V1:
     flags = or flags, 4
@@ -16581,7 +16581,7 @@ L_V1:
 L_V0:
     flags = and flags, -5
 L_V2:
-    store st+128, flags as i64
+    store st+128, flags
     return 1
 
 // Try to satisfy total words without collecting. An exact bucket
@@ -16612,19 +16612,19 @@ L_B:
     off = mul idx, 8
     slot = add st, 256
     slot = add slot, off
-    head = load slot+0 as i64
+    head = load slot+0
     z = eq head, 0
     br z -> L_CARVE, L_POP
 L_POP:
-    nxt = load head+8 as i64
-    store slot+0, nxt as i64
+    nxt = load head+8
+    store slot+0, nxt
     return head
 L_CARVE:
-    c = load st+776 as i64
+    c = load st+776
     zc = eq c, 0
     br zc -> L_LARGE, L_CCHK
 L_CCHK:
-    size = load c+0 as i64
+    size = load c+0
     fits = sge size, total
     br fits -> L_CTAKE, L_CDROP
 L_CTAKE:
@@ -16634,40 +16634,40 @@ L_CTAKE:
 L_CREM:
     off2 = mul total, 8
     q = add c, off2
-    store q+0, rem as i64
-    store st+776, q as i64
+    store q+0, rem
+    store st+776, q
     return c
 L_CNONE:
-    store st+776, 0 as i64
+    store st+776, 0
     return c
 L_CDROP:
-    store st+776, 0 as i64
+    store st+776, 0
     call @ocaml_gc_push_free(st, c, size)
 L_LARGE:
     prev = 0
-    cur = load st+136 as i64
+    cur = load st+136
 L_C:
     z2 = eq cur, 0
     br z2 -> L_BUCKETS, L_ONE
 L_ONE:
-    size = load cur+0 as i64
+    size = load cur+0
     ok = sge size, total
     br ok -> L_TAKE, L_NEXT
 L_NEXT:
     prev = add cur, 0
-    cur = load cur+8 as i64
+    cur = load cur+8
     jmp L_C
 L_TAKE:
-    nxt = load cur+8 as i64
+    nxt = load cur+8
     z3 = eq prev, 0
     br z3 -> L_HEAD, L_MID
 L_HEAD:
-    store st+136, nxt as i64
+    store st+136, nxt
     jmp L_REFILL
 L_MID:
-    store prev+8, nxt as i64
+    store prev+8, nxt
 L_REFILL:
-    store st+776, cur as i64
+    store st+776, cur
     jmp L_CARVE
 L_BUCKETS:
     small2 = sle total, 128
@@ -16683,35 +16683,35 @@ L_BONE:
     off = mul k, 8
     slot = add st, 256
     slot = add slot, off
-    head = load slot+0 as i64
+    head = load slot+0
     z5 = eq head, 0
     br z5 -> L_BNEXT, L_BTAKE
 L_BNEXT:
     k = sub k, 1
     jmp L_BC
 L_BTAKE:
-    nxt = load head+8 as i64
-    store slot+0, nxt as i64
+    nxt = load head+8
+    store slot+0, nxt
     size = mul k, 2
-    store head+0, size as i64
-    store st+776, head as i64
+    store head+0, size
+    store st+776, head
     jmp L_CARVE
 L_BUMP:
-    bump = load st+16 as i64
-    committed = load st+8 as i64
+    bump = load st+16
+    committed = load st+8
     avail = sub committed, bump
     availw = lshr avail, 3
     fits2 = sge availw, total
     br fits2 -> L_BUMPHIT, L_NONE
 L_BUMPHIT:
-    base = load st+0 as i64
+    base = load st+0
     p = add base, bump
     small3 = sle total, 128
     br small3 -> L_CHUNK, L_BEXACT
 L_BEXACT:
     bytes = mul total, 8
     nt = add bump, bytes
-    store st+16, nt as i64
+    store st+16, nt
     return p
 L_CHUNK:
     chunk = 8192
@@ -16723,9 +16723,9 @@ L_CH2:
     chunk = and chunk, -2
     bytes = mul chunk, 8
     nt = add bump, bytes
-    store st+16, nt as i64
-    store p+0, chunk as i64
-    store st+776, p as i64
+    store st+16, nt
+    store p+0, chunk
+    store st+776, p
     jmp L_CARVE
 L_NONE:
     return 0
@@ -16743,19 +16743,19 @@ L_NONE:
 // road keeps doubling.
 @ocaml_gc_grow(st: i64, need_words: i64) -> i64:
 L_ENTRY:
-    committed = load st+8 as i64
-    cap = load st+120 as i64
-    bump = load st+16 as i64
+    committed = load st+8
+    cap = load st+120
+    bump = load st+16
     nb = mul need_words, 8
     req = add bump, nb
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_DOUBLE, L_LIVE
 L_DOUBLE:
     want = mul committed, 2
     jmp L_REQ
 L_LIVE:
-    inc = load st+1128 as i64
+    inc = load st+1128
     pct = sle inc, 1000
     br pct -> L_PCT, L_FIXED
 L_PCT:
@@ -16795,7 +16795,7 @@ L_2:
 L_NO:
     return 0
 L_GO:
-    base = load st+0 as i64
+    base = load st+0
     p = add base, committed
     len = sub want, committed
     r = call @mprotect(p, len, 3)
@@ -16806,17 +16806,17 @@ L_BAD:
     q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
     return 0
 L_OK:
-    store st+8, want as i64
-    free2 = load st+1264 as i64
+    store st+8, want
+    free2 = load st+1264
     lenw = lshr len, 3
     free2 = add free2, lenw
-    store st+1264, free2 as i64
-    top2 = load st+1016 as i64
+    store st+1264, free2
+    top2 = load st+1016
     hw2 = lshr want, 3
     bg2 = sgt hw2, top2
     br bg2 -> L_TOP2, L_NTOP2
 L_TOP2:
-    store st+1016, hw2 as i64
+    store st+1016, hw2
 L_NTOP2:
     return 1
 
@@ -16826,17 +16826,17 @@ L_ENTRY:
     b = call @sa_io_write_all(3, &OCAML_GC_OOM, 31)
     call @ocaml_eprint_i64(total)
     c = call @sa_io_write_all(3, &OCAML_GC_OOM2, 13)
-    committed = load st+8 as i64
+    committed = load st+8
     hw = lshr committed, 3
     call @ocaml_eprint_i64(hw)
     d = call @sa_io_write_all(3, &OCAML_GC_OOM3, 30)
-    live = load st+96 as i64
+    live = load st+96
     call @ocaml_eprint_i64(live)
     e = call @sa_io_write_all(3, &OCAML_GC_OOM4, 14)
-    n = load st+80 as i64
+    n = load st+80
     call @ocaml_eprint_i64(n)
     g = call @sa_io_write_all(3, &OCAML_GC_OOM5, 12)
-    cap = load st+120 as i64
+    cap = load st+120
     cw = sdiv cap, 8
     call @ocaml_eprint_i64(cw)
     h = call @sa_io_write_all(3, &OCAML_GC_OOM6, 54)
@@ -16867,10 +16867,10 @@ L_ENTRY:
     z = eq set, 0
     br z -> L_GET, L_SET
 L_SET:
-    store p+0, v as i64
+    store p+0, v
     return v
 L_GET:
-    r = load p+0 as i64
+    r = load p+0
     return r
 
 @ocaml_gc_stat_word(i: i64) -> i64:
@@ -16879,80 +16879,80 @@ L_ENTRY:
     a = eq i, 0
     br a -> L_0, L_1c
 L_0:
-    r = load st+80 as i64
+    r = load st+80
     return r
 L_1c:
     a = eq i, 1
     br a -> L_1, L_2c
 L_1:
-    r = load st+88 as i64
+    r = load st+88
     return r
 L_2c:
     a = eq i, 2
     br a -> L_2, L_3c
 L_2:
-    c = load st+8 as i64
+    c = load st+8
     r = sdiv c, 8
     return r
 L_3c:
     a = eq i, 3
     br a -> L_3, L_4c
 L_3:
-    r = load st+96 as i64
+    r = load st+96
     return r
 L_4c:
     a = eq i, 4
     br a -> L_4, L_5c
 L_4:
-    r = load st+152 as i64
+    r = load st+152
     return r
 L_5c:
     a = eq i, 5
     br a -> L_5, L_6c
 L_5:
-    r = load st+160 as i64
+    r = load st+160
     return r
 L_6c:
     a = eq i, 6
     br a -> L_6, L_7c
 L_6:
-    r = load st+168 as i64
+    r = load st+168
     return r
 L_7c:
     a = eq i, 7
     br a -> L_7, L_8c
 L_7:
-    r = load st+176 as i64
+    r = load st+176
     return r
 L_8c:
     a = eq i, 8
     br a -> L_8, L_9c
 L_8:
-    r = load st+104 as i64
+    r = load st+104
     return r
 L_9c:
     a = eq i, 9
     br a -> L_9, L_10c
 L_9:
-    r = load st+112 as i64
+    r = load st+112
     return r
 L_10c:
     a = eq i, 10
     br a -> L_10, L_11c
 L_10:
-    r = load st+144 as i64
+    r = load st+144
     return r
 L_11c:
     a = eq i, 11
     br a -> L_11, L_12c
 L_11:
-    r = load st+184 as i64
+    r = load st+184
     return r
 L_12c:
     a = eq i, 12
     br a -> L_12, L_13c
 L_12:
-    flags = load st+128 as i64
+    flags = load st+128
     v = and flags, 4
     r = sdiv v, 4
     return r
@@ -16960,19 +16960,19 @@ L_13c:
     a = eq i, 13
     br a -> L_13, L_14c
 L_13:
-    r = load st+1000 as i64
+    r = load st+1000
     return r
 L_14c:
     a = eq i, 14
     br a -> L_14, L_15c
 L_14:
-    r = load st+1272 as i64
+    r = load st+1272
     return r
 L_15c:
     a = eq i, 15
     br a -> L_15, L_16c
 L_15:
-    r = load st+992 as i64
+    r = load st+992
     return r
 L_16c:
     a = eq i, 16
@@ -16981,9 +16981,9 @@ L_16:
     // major_words as stock counts it: everything born in the major
     // plus everything promoted into it, so minor + major - promoted
     // is the total allocated.
-    tot = load st+88 as i64
-    mw = load st+1272 as i64
-    pw = load st+992 as i64
+    tot = load st+88
+    mw = load st+1272
+    pw = load st+992
     r = sub tot, mw
     r = add r, pw
     return r
@@ -16991,8 +16991,8 @@ L_17c:
     a = eq i, 17
     br a -> L_17, L_18c
 L_17:
-    base = load st+840 as i64
-    end = load st+848 as i64
+    base = load st+840
+    end = load st+848
     r = sub end, base
     r = lshr r, 3
     return r
@@ -17000,20 +17000,20 @@ L_18c:
     a = eq i, 18
     br a -> L_18, L_19c
 L_18:
-    r = load st+1016 as i64
+    r = load st+1016
     return r
 L_19c:
     a = eq i, 19
     br a -> L_19, L_20c
 L_19:
-    r = load st+1008 as i64
+    r = load st+1008
     return r
 L_20c:
     a = eq i, 20
     br a -> L_20, L_21c
 L_20:
-    top = load st+40 as i64
-    base = load st+32 as i64
+    top = load st+40
+    base = load st+32
     r = sub top, base
     r = lshr r, 3
     return r
@@ -17021,46 +17021,46 @@ L_21c:
     a = eq i, 21
     br a -> L_21, L_22c
 L_21:
-    r = load st+1224 as i64
+    r = load st+1224
     return r
 L_22c:
     a = eq i, 22
     br a -> L_22, L_23c
 L_22:
-    r = load st+1488 as i64
+    r = load st+1488
     return r
 L_23c:
     a = eq i, 23
     br a -> L_23, L_24c
 L_23:
-    r = load st+1496 as i64
+    r = load st+1496
     return r
 L_24c:
     a = eq i, 24
     br a -> L_24, L_25c
 L_24:
-    r = load st+1504 as i64
+    r = load st+1504
     return r
 L_25c:
     a = eq i, 25
     br a -> L_25, L_26c
 L_25:
-    r = load st+1512 as i64
+    r = load st+1512
     return r
 L_26c:
     a = eq i, 26
     br a -> L_26, L_27c
 L_26:
-    r = load st+1520 as i64
+    r = load st+1520
     return r
 L_27c:
     a = eq i, 27
     br a -> L_27, L_28
 L_27:
-    r = load st+912 as i64
+    r = load st+912
     return r
 L_28:
-    r = load st+1640 as i64
+    r = load st+1640
     return r
 
 @ocaml_gc_collect_now() -> i64:
@@ -17119,32 +17119,32 @@ L_ENTRY:
     br bad -> L_OUT, L_GO
 L_GO:
     st = call @ocaml_gc_state()
-    base = load st+1112 as i64
+    base = load st+1112
     idx = sub sig, 1
     off = mul idx, 16
     p = add base, off
-    store p+0, clos as i64
-    store p+8, arg as i64
+    store p+0, clos
+    store p+8, arg
     bit = shl 1, idx
-    w = load st+1104 as i64
+    w = load st+1104
     w = or w, bit
-    store st+1104, w as i64
+    store st+1104, w
 L_OUT:
     return r
 
 @ocaml_signal_clear(sig: i64) -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    base = load st+1112 as i64
+    base = load st+1112
     idx = sub sig, 1
     off = mul idx, 16
     p = add base, off
-    store p+0, 0 as i64
+    store p+0, 0
     bit = shl 1, idx
     nb = not bit
-    w = load st+1104 as i64
+    w = load st+1104
     w = and w, nb
-    store st+1104, w as i64
+    store st+1104, w
     return 0
 
 // how: 0 ignore, 1 default. Answers 0 or the negated errno.
@@ -17166,7 +17166,7 @@ L_DFL:
 @ocaml_signal_poll() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    w = load st+1104 as i64
+    w = load st+1104
     z = eq w, 0
     br z -> L_NONE, L_GO
 L_NONE:
@@ -17188,14 +17188,14 @@ L_ONE:
     hit = and mask, bit
     br hit -> L_HIT, L_N
 L_HIT:
-    base = load st+1112 as i64
+    base = load st+1112
     off = mul i, 16
     p = add base, off
-    clos = load p+0 as i64
+    clos = load p+0
     z3 = eq clos, 0
     br z3 -> L_N, L_Q
 L_Q:
-    arg = load p+8 as i64
+    arg = load p+8
     call @ocaml_gc_queue(st, clos, arg, 3)
     n = add n, 1
 L_N:
@@ -17217,36 +17217,36 @@ L_ENTRY:
     h = shl hi, 32
     mask = or lo, h
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     r = call @sa_sigprocmask(how, mask, &out)
-    old = load out+0 as i64
+    old = load out+0
     olo = and old, 4294967295
     ohi = lshr old, 32
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(r)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(olo)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(ohi)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
 @ocaml_sigpending() -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     r = call @sa_sigpending(&out)
-    m = load out+0 as i64
+    m = load out+0
     lo = and m, 4294967295
     hi = lshr m, 32
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(r)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(lo)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(hi)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -17257,8 +17257,8 @@ L_ENTRY:
 @ocaml_itimer(op: i64, which: i64, iv: i64, v: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     o2 = add out, 8
     z = eq op, 0
     br z -> L_SET, L_GET
@@ -17268,15 +17268,15 @@ L_SET:
 L_GET:
     r = call @sa_getitimer(which, &out, &o2)
 L_MK:
-    a1 = load out+0 as i64
-    a2 = load out+8 as i64
+    a1 = load out+0
+    a2 = load out+8
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(r)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(a1)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(a2)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -17296,7 +17296,7 @@ L_ENTRY:
 @ocaml_pty_master_fd(h: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, -1 as i64
+    store out+0, -1
     r = call @sa_pty_master_fd(h, &out)
     fd = load out+0 as i32
     z = eq r, 0
@@ -17336,24 +17336,24 @@ L_ENTRY:
 // end by itself.
 @ocaml_gc_pressure(st: i64) -> void:
 L_ENTRY:
-    flags = load st+128 as i64
+    flags = load st+128
     every = and flags, 8
     br every -> L_FULL, L_MEV
 L_FULL:
     call @ocaml_gc_collect(st)
     return
 L_MEV:
-    mev = load st+1232 as i64
+    mev = load st+1232
     z = eq mev, 0
     br z -> L_E, L_CNT
 L_CNT:
-    cd = load st+1240 as i64
+    cd = load st+1240
     cd = sub cd, 1
-    store st+1240, cd as i64
+    store st+1240, cd
     due = sle cd, 0
     br due -> L_FIRE, L_E
 L_FIRE:
-    store st+1240, mev as i64
+    store st+1240, mev
     call @ocaml_gc_minor(st)
 L_E:
     return
@@ -17378,9 +17378,9 @@ L_ENTRY:
     // allocation in a finaliser must not inherit this caller's
     // Out_of_memory channel and answer 0 to a site that never
     // checks it.
-    chk0 = load st+1600 as i64
-    store st+1600, 0 as i64
-    wm = load st+1104 as i64
+    chk0 = load st+1600
+    store st+1600, 0
+    wm = load st+1104
     br wm -> L_SIGC, L_PQ
 L_SIGC:
     // Signals are polled once per 1024 allocations, not once per
@@ -17393,32 +17393,32 @@ L_SIGC:
     // quantum), and every blocking exit in unix.ml still polls
     // explicitly, so an interrupted read or select hears its
     // signal at once. The countdown is state+792.
-    sc = load st+792 as i64
+    sc = load st+792
     sc = sub sc, 1
-    store st+792, sc as i64
+    store st+792, sc
     due = sle sc, 0
     br due -> L_SIG, L_PQ
 L_SIG:
-    store st+792, 1024 as i64
+    store st+792, 1024
     sr = call @ocaml_signal_poll()
 L_PQ:
-    pq = load st+232 as i64
+    pq = load st+232
     br pq -> L_PEND, L_0
 L_PEND:
     pr = call @ocaml_gc_run_pending()
 L_0:
-    store st+1600, chk0 as i64
+    store st+1600, chk0
     neg = slt n, 0
     br neg -> L_OOM0, L_1
 L_1:
     total = add n, 2
     total = and total, -2
-    cap = load st+120 as i64
+    cap = load st+120
     cw = lshr cap, 3
     huge = sgt total, cw
     br huge -> L_OOM, L_2
 L_2:
-    eflags = load st+128 as i64
+    eflags = load st+128
     every = and eflags, 72
     br every -> L_EVERY, L_2b
 L_EVERY:
@@ -17438,8 +17438,8 @@ L_2b:
     // for the road it chose (the nursery never shrinks under 16 KiB
     // and a young block is at most 258 words).
     isyoung = 0
-    hb = load st+0 as i64
-    bm0 = load st+56 as i64
+    hb = load st+0
+    bm0 = load st+56
     majorreq = and zero, 2
     br majorreq -> L_MAJOR, L_Y1
 L_Y1:
@@ -17453,21 +17453,21 @@ L_Y3:
     br off0 -> L_MAJOR, L_YOUNG
 L_YOUNG:
     isyoung = 1
-    nptr = load st+856 as i64
+    nptr = load st+856
     nbytes = mul total, 8
     nnt = add nptr, nbytes
-    nend = load st+848 as i64
+    nend = load st+848
     fits0 = sle nnt, nend
     br fits0 -> L_YHAVE, L_YMINOR
 L_YMINOR:
     call @ocaml_gc_minor(st)
-    nptr = load st+856 as i64
+    nptr = load st+856
     nnt = add nptr, nbytes
 L_YHAVE:
-    store st+856, nnt as i64
+    store st+856, nnt
     p = add nptr, 0
-    hb = load st+840 as i64
-    bm0 = load st+864 as i64
+    hb = load st+840
+    bm0 = load st+864
     jmp L_HAVE
 L_MAJOR:
     // The pace is asked before the block exists, never after: a
@@ -17476,8 +17476,8 @@ L_MAJOR:
     // Asked here, the block is simply born into whatever phase the
     // slice left behind, black during a mark.
     call @ocaml_gc_pace(st)
-    hb = load st+0 as i64
-    bm0 = load st+56 as i64
+    hb = load st+0
+    bm0 = load st+56
     // The bucket pop and the carve, written out here: they answer
     // nearly every allocation, and the call to ocaml_gc_try was
     // most of what the fast path cost once the collector stopped
@@ -17494,19 +17494,19 @@ L_FB:
     offb = mul idx, 8
     slotb = add st, 256
     slotb = add slotb, offb
-    p = load slotb+0 as i64
+    p = load slotb+0
     z = eq p, 0
     br z -> L_FC, L_FPOP
 L_FPOP:
-    nxtb = load p+8 as i64
-    store slotb+0, nxtb as i64
+    nxtb = load p+8
+    store slotb+0, nxtb
     jmp L_HAVE
 L_FC:
-    c = load st+776 as i64
+    c = load st+776
     zc = eq c, 0
     br zc -> L_FT, L_FCHK
 L_FCHK:
-    csize = load c+0 as i64
+    csize = load c+0
     fits = sge csize, total
     br fits -> L_FTAKE, L_FT
 L_FTAKE:
@@ -17516,12 +17516,12 @@ L_FTAKE:
 L_FREM:
     off2 = mul total, 8
     q = add c, off2
-    store q+0, rem as i64
-    store st+776, q as i64
+    store q+0, rem
+    store st+776, q
     p = add c, 0
     jmp L_HAVE
 L_FNONE:
-    store st+776, 0 as i64
+    store st+776, 0
     p = add c, 0
     jmp L_HAVE
 L_FT:
@@ -17529,7 +17529,7 @@ L_FT:
     z = eq p, 0
     br z -> L_SLOW, L_HAVE
 L_SLOW:
-    flags = load st+128 as i64
+    flags = load st+128
     off = and flags, 1
     br off -> L_GROW, L_PACE
 L_PACE:
@@ -17541,7 +17541,7 @@ L_PACE:
     // large string arrived. Only a capped heap pays the emergency --
     // a conservative cycle with the nursery as roots, a minor, and
     // an accurate cycle -- and only then is the request refused.
-    phase = load st+912 as i64
+    phase = load st+912
     sweeping = eq phase, 2
     br sweeping -> L_SWEEP, L_PGROW
 L_SWEEP:
@@ -17550,7 +17550,7 @@ L_SWEEP:
     z = eq p, 0
     br z -> L_SW1, L_HAVE
 L_SW1:
-    phase = load st+912 as i64
+    phase = load st+912
     sweeping = eq phase, 2
     br sweeping -> L_SWEEP, L_PGROW
 L_PGROW:
@@ -17561,9 +17561,9 @@ L_PRETRY:
     zp = eq p, 0
     br zp -> L_COLLECT, L_HAVE
 L_COLLECT:
-    store st+1352, 1 as i64
+    store st+1352, 1
     call @ocaml_gc_major_collect(st)
-    store st+1352, 0 as i64
+    store st+1352, 0
     p = call @ocaml_gc_try(st, total)
     z2 = eq p, 0
     br z2 -> L_ACCURATE, L_HAVE
@@ -17587,7 +17587,7 @@ L_OOM:
     // loud fatal with readings: an arbitrary small allocation has no
     // channel to raise on without checking every call site before
     // its fields land, and pretending otherwise would be worse.
-    chk = load st+1600 as i64
+    chk = load st+1600
     br chk -> L_OOMCHK, L_OOMFATAL
 L_OOMCHK:
     return 0
@@ -17599,14 +17599,14 @@ L_HAVE:
     hdr = or sz, tag
     br isyoung -> L_HDR, L_BLACK
 L_BLACK:
-    hb = load st+0 as i64
-    bm0 = load st+56 as i64
-    act = load st+872 as i64
+    hb = load st+0
+    bm0 = load st+56
+    act = load st+872
     br act -> L_B1, L_HDR
 L_B1:
     hdr = or hdr, 256
 L_HDR:
-    store p+0, hdr as i64
+    store p+0, hdr
     // ocaml_gc_bit_set with the bit going on, inlined, and the
     // zeroing written out for blocks up to 64 words: a call each
     // was most of what was left of the fast path once the bucket
@@ -17642,29 +17642,29 @@ L_ZC:
     zmore = slt zq, zend
     br zmore -> L_ZB, L_COUNT
 L_ZB:
-    store zq+0, 0 as i64
+    store zq+0, 0
     zq = add zq, 8
     jmp L_ZC
 L_COUNT:
-    aw = load st+88 as i64
+    aw = load st+88
     aw = add aw, total
-    store st+88, aw as i64
-    ac = load st+144 as i64
+    store st+88, aw
+    ac = load st+144
     ac = add ac, 1
-    store st+144, ac as i64
+    store st+144, ac
     br isyoung -> L_YCOUNT, L_MCOUNT
 L_YCOUNT:
-    mw = load st+1272 as i64
+    mw = load st+1272
     mw = add mw, total
-    store st+1272, mw as i64
+    store st+1272, mw
     return fields
 L_MCOUNT:
-    since2 = load st+944 as i64
+    since2 = load st+944
     since2 = add since2, total
-    store st+944, since2 as i64
-    free3 = load st+1264 as i64
+    store st+944, since2
+    free3 = load st+1264
     free3 = sub free3, total
-    store st+1264, free3 as i64
+    store st+1264, free3
     return fields
 
 // A note on the many small helpers below that allocate exactly
@@ -17684,7 +17684,7 @@ L_MCOUNT:
 // raises Invalid_argument with the stock message for that primitive.
 @ocaml_str_len(s: i64) -> i64:
 L_ENTRY:
-    hdr = load s-8 as i64
+    hdr = load s-8
     w = lshr hdr, 10
     nb = mul w, 8
     last = sub nb, 1
@@ -17716,9 +17716,9 @@ L_BAD:
     return 0
 L_OK:
     st = call @ocaml_gc_state()
-    store st+1600, 1 as i64
+    store st+1600, 1
     s = call @ocaml_bytes_alloc(n)
-    store st+1600, 0 as i64
+    store st+1600, 0
     z = eq s, 0
     br z -> L_OOM, L_E
 L_OOM:
@@ -17795,7 +17795,7 @@ L_CMP:
 @ocaml_lit_string(bounce: i64, off: i64, src: ptr, n: i64) -> i64:
 L_ENTRY:
     p = add bounce, off
-    v = load p+0 as i64
+    v = load p+0
     odd = and v, 1
     br odd -> L_MK, L_OK
 L_OK:
@@ -17803,38 +17803,38 @@ L_OK:
 L_MK:
     v = call @ocaml_bytes_alloc2(n, 3)
     r = call @memmove(&v, &src, n)
-    store p+0, v as i64
+    store p+0, v
     return v
 
 @ocaml_lit_float(bounce: i64, off: i64, bits: i64) -> i64:
 L_ENTRY:
     p = add bounce, off
-    v = load p+0 as i64
+    v = load p+0
     odd = and v, 1
     br odd -> L_MK, L_OK
 L_OK:
     return v
 L_MK:
-    st = load bounce+16576 as i64
+    st = load bounce+16576
     v = call @ocaml_alloc_st(st, 1, 253, 2)
-    store v+0, bits as i64
-    store p+0, v as i64
+    store v+0, bits
+    store p+0, v
     return v
 
 @ocaml_lit_sized(bounce: i64, off: i64, kind: i64, n: i64) -> i64:
 L_ENTRY:
     p = add bounce, off
-    v = load p+0 as i64
+    v = load p+0
     odd = and v, 1
     br odd -> L_MK, L_OK
 L_OK:
     return v
 L_MK:
-    st = load bounce+16576 as i64
+    st = load bounce+16576
     v = call @ocaml_alloc_st(st, 2, 255, 2)
-    store v+0, kind as i64
-    store v+8, n as i64
-    store p+0, v as i64
+    store v+0, kind
+    store v+8, n
+    store p+0, v
     return v
 
 @ocaml_str_cat(a: i64, b: i64) -> i64:
@@ -17843,12 +17843,12 @@ L_ENTRY:
     lb = call @ocaml_str_len(b)
     n = add la, lb
     fr = call @ocaml_gc_shadow_push(2)
-    store fr+0, a as i64
-    store fr+8, b as i64
+    store fr+0, a
+    store fr+8, b
     s = call @ocaml_bytes_alloc(n)
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_copy_bytes(s, 0, a, 0, la)
-    b = load fr+8 as i64
+    b = load fr+8
     call @ocaml_copy_bytes(s, la, b, 0, lb)
     call @ocaml_gc_shadow_restore(fr)
     return s
@@ -17857,9 +17857,9 @@ L_ENTRY:
 L_ENTRY:
     n = call @ocaml_str_len(a)
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, a as i64
+    store fr+0, a
     s = call @ocaml_bytes_alloc(n)
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_copy_bytes(s, 0, a, 0, n)
     call @ocaml_gc_shadow_restore(fr)
     return s
@@ -17889,9 +17889,9 @@ L_BAD:
     return 0
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, a as i64
+    store fr+0, a
     s = call @ocaml_bytes_alloc(n)
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_copy_bytes(s, 0, a, off, n)
     call @ocaml_gc_shadow_restore(fr)
     return s
@@ -18062,25 +18062,25 @@ L_ENTRY:
 @ocaml_raw_pair(a: i64, b: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, a as i64
+    store fr+0, a
     p = call @ocaml_alloc(2, 0)
-    a = load fr+0 as i64
-    store p+0, a as i64
+    a = load fr+0
+    store p+0, a
     t = call @ocaml_raw_tag(b)
-    store p+8, t as i64
+    store p+8, t
     call @ocaml_gc_shadow_restore(fr)
     return p
 
 @ocaml_raw_read(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, buf as i64
+    store fr+0, buf
     p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
     r = call @sa_fd_read(fd, &p, n)
     thr_e = call @sa_last_errno()
     call @ocaml_thr_acquire(thr_tok)
-    buf2 = load fr+0 as i64
+    buf2 = load fr+0
     d = add buf2, ofs
     call @ocaml_io_bounce_in(d, p, r, n)
     call @ocaml_gc_shadow_restore(fr)
@@ -18132,7 +18132,7 @@ L_ENTRY:
     n = call @ocaml_str_len(path)
     p = call @ocaml_io_bounce_out(path, n)
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_fs_open_options(&p, n, flags, perm, custom, &out)
     thr_e = call @sa_last_errno()
@@ -18146,7 +18146,7 @@ L_ERR:
     !out
     return pr
 L_OK:
-    h = load out+0 as i64
+    h = load out+0
     fd = sub h, 1000000
     t = call @ocaml_raw_tag(fd)
     pr = call @ocaml_raw_pair(t, 0)
@@ -18159,7 +18159,7 @@ L_OK:
 @ocaml_raw_seek(fd: i64, whence: i64, off: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     st = call @sa_std_fs_file_seek(fd, whence, off, &out)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -18170,7 +18170,7 @@ L_ERR:
     !out
     return p
 L_OK:
-    pos = load out+0 as i64
+    pos = load out+0
     t = call @ocaml_raw_tag(pos)
     p = call @ocaml_raw_pair(t, 0)
     !out
@@ -18248,7 +18248,7 @@ L_NO:
     s = call @ocaml_bytes_alloc(0)
     return s
 L_OK:
-    len = load d+0 as i64
+    len = load d+0
     s2 = call @ocaml_bytes_alloc(len)
     src = add d, 16
     call @ocaml_copy_bytes(s2, 0, src, 0, len)
@@ -18295,7 +18295,7 @@ L_REL:
 L_OPEN:
     p = call @ocaml_io_bounce_out(path, plen)
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_fs_open_options(&p, plen, 0, 0, 524288, &out)
     call @ocaml_thr_acquire(thr_tok)
@@ -18305,7 +18305,7 @@ L_OPEN_BAD:
     !out
     jmp L_EMPTY
 L_READ:
-    h = load out+0 as i64
+    h = load out+0
     !out
     fd = sub h, 1000000
     buf = stack_alloc 256
@@ -18372,7 +18372,7 @@ L_ZERO:
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(n, 0)
-    store fr+0, a as i64
+    store fr+0, a
     i = 0
 L_C:
     more = slt i, n
@@ -18380,14 +18380,14 @@ L_C:
 L_B:
     p = call @sys_argv(i)
     s = call @ocaml_raw_cstr(p)
-    a = load fr+0 as i64
+    a = load fr+0
     off = mul i, 8
     q = add a, off
     call @ocaml_modify(q, s)
     i = add i, 1
     jmp L_C
 L_E:
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_gc_shadow_restore(fr)
     return a
 
@@ -18400,7 +18400,7 @@ L_ENTRY:
     n = call @ocaml_str_len(path)
     p = call @ocaml_io_bounce_out(path, n)
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_fs_read_dir_entries(&p, n, 1000000, &out)
     thr_e = call @sa_last_errno()
@@ -18411,17 +18411,17 @@ L_ERR:
     e = add thr_e, 0
     fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
-    store fr+0, a0 as i64
+    store fr+0, a0
     p0 = call @ocaml_raw_pair(a0, e)
     call @ocaml_gc_shadow_restore(fr)
     !out
     return p0
 L_OK:
-    h = load out+0 as i64
+    h = load out+0
     count = call @sa_fs_dir_entries_len(h)
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(count, 0)
-    store fr+0, a as i64
+    store fr+0, a
     slot = stack_alloc 24
     i = 0
 L_C:
@@ -18432,18 +18432,18 @@ L_B:
     p2 = add slot, 8
     p3 = add slot, 16
     st2 = call @sa_fs_dir_entries_entry(h, i, &p1, &p2, &p3)
-    name = load slot+0 as i64
-    len = load slot+8 as i64
+    name = load slot+0
+    len = load slot+8
     s = call @ocaml_bytes_alloc(len)
     call @ocaml_copy_bytes(s, 0, name, 0, len)
-    a = load fr+0 as i64
+    a = load fr+0
     off = mul i, 8
     q = add a, off
     call @ocaml_modify(q, s)
     i = add i, 1
     jmp L_C
 L_E:
-    a = load fr+0 as i64
+    a = load fr+0
     pr = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !slot
@@ -18460,17 +18460,17 @@ L_E:
 L_ENTRY:
     n = call @ocaml_str_len(cmd)
     av = stack_alloc 64
-    store av+0, &OCAML_SH as i64
-    store av+8, 2 as i64
-    store av+16, &OCAML_SH_C as i64
-    store av+24, 2 as i64
-    store av+32, &OCAML_SH_DASH as i64
-    store av+40, 2 as i64
-    store av+48, cmd as i64
-    store av+56, n as i64
+    store av+0, &OCAML_SH
+    store av+8, 2
+    store av+16, &OCAML_SH_C
+    store av+24, 2
+    store av+32, &OCAML_SH_DASH
+    store av+40, 2
+    store av+48, cmd
+    store av+56, n
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     st = call @sa_std_process_spawn(&av, 4, &out)
     bad = ne st, 0
     br bad -> L_FAIL, L_OK
@@ -18479,7 +18479,7 @@ L_FAIL:
     !av
     return 32512
 L_OK:
-    h = load out+0 as i64
+    h = load out+0
     slot = add out, 8
     thr_tok = call @ocaml_thr_release()
     st2 = call @sa_std_process_wait_raw(h, &slot)
@@ -18519,49 +18519,49 @@ L_OK:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(14, 0)
-    store fr+0, a as i64
-    v = load m+0 as i64
+    store fr+0, a
+    v = load m+0
     t = call @ocaml_raw_tag(v)
-    store a+0, t as i64
-    v = load m+8 as i64
+    store a+0, t
+    v = load m+8
     t = call @ocaml_raw_tag(v)
-    store a+8, t as i64
-    v = load m+16 as i64
+    store a+8, t
+    v = load m+16
     t = call @ocaml_raw_tag(v)
-    store a+16, t as i64
+    store a+16, t
     v = load m+24 as i32
     t = call @ocaml_raw_tag(v)
-    store a+24, t as i64
+    store a+24, t
     v = load m+28 as i32
     t = call @ocaml_raw_tag(v)
-    store a+32, t as i64
+    store a+32, t
     v = load m+32 as i32
     t = call @ocaml_raw_tag(v)
-    store a+40, t as i64
-    v = load m+40 as i64
+    store a+40, t
+    v = load m+40
     t = call @ocaml_raw_tag(v)
-    store a+48, t as i64
-    v = load m+48 as i64
+    store a+48, t
+    v = load m+48
     t = call @ocaml_raw_tag(v)
-    store a+56, t as i64
-    v = load m+72 as i64
+    store a+56, t
+    v = load m+72
     t = call @ocaml_raw_tag(v)
-    store a+64, t as i64
-    v = load m+80 as i64
+    store a+64, t
+    v = load m+80
     t = call @ocaml_raw_tag(v)
-    store a+72, t as i64
-    v = load m+88 as i64
+    store a+72, t
+    v = load m+88
     t = call @ocaml_raw_tag(v)
-    store a+80, t as i64
-    v = load m+96 as i64
+    store a+80, t
+    v = load m+96
     t = call @ocaml_raw_tag(v)
-    store a+88, t as i64
-    v = load m+104 as i64
+    store a+88, t
+    v = load m+104
     t = call @ocaml_raw_tag(v)
-    store a+96, t as i64
-    v = load m+112 as i64
+    store a+96, t
+    v = load m+112
     t = call @ocaml_raw_tag(v)
-    store a+104, t as i64
+    store a+104, t
     call @ocaml_gc_shadow_restore(fr)
     return a
 
@@ -18583,7 +18583,7 @@ L_ERR:
     e = sub 0, r
     fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
-    store fr+0, a0 as i64
+    store fr+0, a0
     p0 = call @ocaml_raw_pair(a0, e)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -18591,7 +18591,7 @@ L_ERR:
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_u_stat_block(out)
-    store fr+0, a as i64
+    store fr+0, a
     p = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -18607,7 +18607,7 @@ L_ERR:
     e = sub 0, r
     fr = call @ocaml_gc_shadow_push(1)
     a0 = call @ocaml_alloc(0, 0)
-    store fr+0, a0 as i64
+    store fr+0, a0
     p0 = call @ocaml_raw_pair(a0, e)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -18615,7 +18615,7 @@ L_ERR:
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_u_stat_block(out)
-    store fr+0, a as i64
+    store fr+0, a
     p = call @ocaml_raw_pair(a, 0)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -18637,11 +18637,11 @@ L_ENTRY:
     a2 = load out+4 as i32
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(a1)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(a2)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(r)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -18693,7 +18693,7 @@ L_OK:
 L_ENTRY:
     n = call @ocaml_str_len(path)
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     isc = eq kind, 1
     br isc -> L_CAN, L_LNK
 L_LNK:
@@ -18708,16 +18708,16 @@ L_ERR:
     e = call @sa_last_errno()
     fr = call @ocaml_gc_shadow_push(1)
     s0 = call @ocaml_bytes_alloc(0)
-    store fr+0, s0 as i64
+    store fr+0, s0
     p0 = call @ocaml_raw_pair(s0, e)
     call @ocaml_gc_shadow_restore(fr)
     !out
     return p0
 L_OK:
-    d = load out+0 as i64
+    d = load out+0
     fr = call @ocaml_gc_shadow_push(1)
     s = call @ocaml_raw_desc(d)
-    store fr+0, s as i64
+    store fr+0, s
     p = call @ocaml_raw_pair(s, 0)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -18828,7 +18828,7 @@ L_OK:
 @ocaml_u_dup(fd: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     st = call @sa_std_fd_dup_raw(fd, &out)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -18843,7 +18843,7 @@ L_E:
     !out
     return r
 L_OK:
-    h = load out+0 as i64
+    h = load out+0
     d = sub h, 1000000
     !out
     return d
@@ -18851,18 +18851,18 @@ L_OK:
 @ocaml_u_isatty(fd: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     v = add fd, 1000000
     st = call @sa_std_fd_is_terminal(v, &out)
-    t = load out+0 as i64
+    t = load out+0
     !out
     return t
 
 @ocaml_u_pair() -> i64:
 L_ENTRY:
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     o2 = add out, 8
     st = call @sa_std_net_unix_pair(&out, &o2)
     bad = ne st, 0
@@ -18872,18 +18872,18 @@ L_ERR:
     q = -1
     jmp L_MK
 L_OK:
-    b1 = load out+0 as i64
-    r = load b1+0 as i64
-    b2 = load out+8 as i64
-    q = load b2+0 as i64
+    b1 = load out+0
+    r = load b1+0
+    b2 = load out+8
+    q = load b2+0
 L_MK:
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(r)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(q)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(st)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -18924,27 +18924,27 @@ L_ENTRY:
     a4 = call @sa_std_process_group_id()
     a = call @ocaml_alloc(4, 0)
     t0 = call @ocaml_raw_tag(a1)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(a2)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(a3)
-    store a+16, t2 as i64
+    store a+16, t2
     t3 = call @ocaml_raw_tag(a4)
-    store a+24, t3 as i64
+    store a+24, t3
     return a
 
 @ocaml_u_raw_enter(fd: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     v = add fd, 1000000
     st = call @sa_term_raw_enter(v, &out)
-    s = load out+0 as i64
+    s = load out+0
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(s)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(st)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
@@ -18963,7 +18963,7 @@ L_ENTRY:
 @ocaml_notty_winsize(fd: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     v = add fd, 1000000
     st = call @sa_term_winsize(v, &out)
     bad = ne st, 0
@@ -19026,7 +19026,7 @@ L_ENTRY:
 @ocaml_u_spawn(argv: i64, arg0: i64, setsid: i64) -> i64:
 L_ENTRY:
     hdr = sub argv, 8
-    h = load hdr+0 as i64
+    h = load hdr+0
     n = lshr h, 10
     big = sgt n, 512
     br big -> L_BIG, L_GO
@@ -19044,18 +19044,18 @@ L_C:
 L_B:
     off = mul i, 8
     q = add argv, off
-    s = load q+0 as i64
+    s = load q+0
     ln = call @ocaml_str_len(s)
     po = mul i, 16
     d = add av, po
-    store d+0, s as i64
-    store d+8, ln as i64
+    store d+0, s
+    store d+8, ln
     i = add i, 1
     jmp L_C
 L_E:
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     an = call @ocaml_str_len(arg0)
     has = sgt an, 0
     st = call @sa_std_process_spawn_command_ext(&av, n, &av, 0, 0, &arg0, an, has, 0, 0, setsid, &out)
@@ -19068,7 +19068,7 @@ L_FAIL:
     !av
     jmp L_MK
 L_OK:
-    z = load out+0 as i64
+    z = load out+0
     o2 = add out, 8
     st2 = call @sa_std_process_child_id(z, &o2)
     zp = load out+8 as i32
@@ -19077,11 +19077,11 @@ L_OK:
 L_MK:
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(z)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(zp)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(st)
-    store a+16, t2 as i64
+    store a+16, t2
     return a
 
 // The pid-shaped process exits, bear's sa_unix family (ada3181,
@@ -19133,16 +19133,16 @@ L_PARENT:
 @ocaml_u_waitpid(pid: i64, opts: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     r = call @sa_unix_waitpid(pid, &out, opts)
     call @ocaml_thr_acquire(thr_tok)
     raw = load out+0 as i32
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(r)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(raw)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
@@ -19222,7 +19222,7 @@ L_ENTRY:
 @ocaml_u_execve(path: i64, argv: i64, env: i64, has_env: i64) -> i64:
 L_ENTRY:
     hdr = sub argv, 8
-    h = load hdr+0 as i64
+    h = load hdr+0
     n = lshr h, 10
     big = sgt n, 1024
     br big -> L_BIG, L_GO
@@ -19237,12 +19237,12 @@ L_C:
 L_B:
     off = mul i, 8
     q = add argv, off
-    str = load q+0 as i64
+    str = load q+0
     ln = call @ocaml_str_len(str)
     po = mul i, 16
     d = add av, po
-    store d+0, str as i64
-    store d+8, ln as i64
+    store d+0, str
+    store d+8, ln
     i = add i, 1
     jmp L_C
 L_E:
@@ -19252,7 +19252,7 @@ L_E:
     br have -> L_ENV, L_CALL
 L_ENV:
     hdr2 = sub env, 8
-    h2 = load hdr2+0 as i64
+    h2 = load hdr2+0
     m = lshr h2, 10
     big2 = sgt m, 1024
     br big2 -> L_BIG2, L_EV
@@ -19268,12 +19268,12 @@ L_EC:
 L_EB:
     off = mul i, 8
     q = add env, off
-    str = load q+0 as i64
+    str = load q+0
     ln = call @ocaml_str_len(str)
     po = mul i, 16
     d = add ev, po
-    store d+0, str as i64
-    store d+8, ln as i64
+    store d+0, str
+    store d+8, ln
     i = add i, 1
     jmp L_EC
 L_CALL:
@@ -19301,7 +19301,7 @@ L_CALL:
 @ocaml_pty_spawn(file: i64, argv: i64, cols: i64, rows: i64, cwd: i64) -> i64:
 L_ENTRY:
     hdr = sub argv, 8
-    h = load hdr+0 as i64
+    h = load hdr+0
     n = lshr h, 10
     av = stack_alloc 8192
     i = 0
@@ -19311,25 +19311,25 @@ L_C:
 L_B:
     off = mul i, 8
     q = add argv, off
-    str = load q+0 as i64
+    str = load q+0
     ln = call @ocaml_str_len(str)
     po = mul i, 16
     d = add av, po
-    store d+0, str as i64
-    store d+8, ln as i64
+    store d+0, str
+    store d+8, ln
     i = add i, 1
     jmp L_C
 L_E:
     out = stack_alloc 32
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     fn = call @ocaml_str_len(file)
     cn = call @ocaml_str_len(cwd)
     st = call @sa_pty_spawn_cwd(&file, fn, &av, n, cols, rows, &cwd, cn, &out)
-    hd = load out+0 as i64
+    hd = load out+0
     o2 = add out, 8
     st2 = call @sa_pty_pid(hd, &o2)
-    pid = load out+8 as i64
+    pid = load out+8
     bad = ne st, 0
     br bad -> L_Z, L_MK
 L_Z:
@@ -19338,11 +19338,11 @@ L_Z:
 L_MK:
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(st)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(hd)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(pid)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     !av
     return a
@@ -19350,42 +19350,42 @@ L_MK:
 @ocaml_pty_read(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, buf as i64
+    store fr+0, buf
     p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_read(h, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
-    got = load out+0 as i64
-    buf2 = load fr+0 as i64
+    got = load out+0
+    buf2 = load fr+0
     d = add buf2, ofs
     call @ocaml_io_bounce_in(d, p, got, n)
     call @ocaml_gc_shadow_restore(fr)
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(got)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
 @ocaml_pty_write(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     d = add buf, ofs
     p = call @ocaml_io_bounce_out(d, n)
     thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_write(h, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
     call @ocaml_io_scratch_done()
-    got = load out+0 as i64
+    got = load out+0
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(got)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
@@ -19394,8 +19394,8 @@ L_ENTRY:
 @ocaml_pty_op(op: i64, h: i64, x: i64, y: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 32
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     o2 = add out, 8
     a1 = 0
     a2 = 0
@@ -19405,7 +19405,7 @@ L_POLL:
     thr_tok = call @ocaml_thr_release()
     st = call @sa_pty_poll(h, x, &out)
     call @ocaml_thr_acquire(thr_tok)
-    a1 = load out+0 as i64
+    a1 = load out+0
     jmp L_MK
 L_N0:
     c1 = eq op, 1
@@ -19426,8 +19426,8 @@ L_N2:
     br c3 -> L_TW, L_N3
 L_TW:
     st = call @sa_pty_try_wait(h, &out, &o2)
-    a1 = load out+0 as i64
-    a2 = load out+8 as i64
+    a1 = load out+0
+    a2 = load out+8
     jmp L_MK
 L_N3:
     c4 = eq op, 4
@@ -19440,11 +19440,11 @@ L_CLOSE:
 L_MK:
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(st)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(a1)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(a2)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -19458,15 +19458,15 @@ L_MK:
 @ocaml_u_epoll(fds: i64, wants: i64, tms: i64) -> i64:
 L_ENTRY:
     hdr = sub fds, 8
-    h = load hdr+0 as i64
+    h = load hdr+0
     n = lshr h, 10
     fr = call @ocaml_gc_shadow_push(3)
-    store fr+8, fds as i64
-    store fr+16, wants as i64
+    store fr+8, fds
+    store fr+16, wants
     a = call @ocaml_alloc(n, 0)
-    store fr+0, a as i64
-    fds = load fr+8 as i64
-    wants = load fr+16 as i64
+    store fr+0, a
+    fds = load fr+8
+    wants = load fr+16
     i = 0
 L_Z:
     more = slt i, n
@@ -19474,18 +19474,18 @@ L_Z:
 L_ZB:
     off = mul i, 8
     q = add a, off
-    store q+0, 1 as i64
+    store q+0, 1
     i = add i, 1
     jmp L_Z
 L_ZE:
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     st = call @sa_term_epoll_create(524288, &out)
     bad = ne st, 0
     br bad -> L_RET, L_EP
 L_EP:
-    ep = load out+0 as i64
+    ep = load out+0
     i = 0
     live = 0
 L_C:
@@ -19494,10 +19494,10 @@ L_C:
 L_B:
     off = mul i, 8
     q = add fds, off
-    tv = load q+0 as i64
+    tv = load q+0
     fd = ashr tv, 1
     q2 = add wants, off
-    tw = load q2+0 as i64
+    tw = load q2+0
     want = ashr tw, 1
     v = add fd, 1000000
     st = call @sa_term_epoll_ctl(ep, 1, v, want, i)
@@ -19510,7 +19510,7 @@ L_DEAD:
     neg = sub 0, st
     t = call @ocaml_raw_tag(neg)
     q3 = add a, off
-    store q3+0, t as i64
+    store q3+0, t
 L_NX:
     i = add i, 1
     jmp L_C
@@ -19529,8 +19529,8 @@ L_MX:
     thr_tok = call @ocaml_thr_release()
     st = call @sa_term_epoll_wait(ep, &ev, mx, tms, &o2)
     call @ocaml_thr_acquire(thr_tok)
-    a = load fr+0 as i64
-    cnt = load out+8 as i64
+    a = load fr+0
+    cnt = load out+8
     i = 0
 L_W:
     more = slt i, cnt
@@ -19539,11 +19539,11 @@ L_WB:
     off = mul i, 16
     q = add ev, off
     mask = load q+0 as i32
-    idx = load q+8 as i64
+    idx = load q+8
     t = call @ocaml_raw_tag(mask)
     o3 = mul idx, 8
     d = add a, o3
-    store d+0, t as i64
+    store d+0, t
     i = add i, 1
     jmp L_W
 L_WE:
@@ -19551,7 +19551,7 @@ L_WE:
 L_CLOSE:
     st = call @sa_term_epoll_close(ep)
 L_RET:
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_gc_shadow_restore(fr)
     !out
     return a
@@ -19568,8 +19568,8 @@ L_RET:
 L_ENTRY:
     n = call @ocaml_str_len(host)
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     o2 = add out, 8
     st = call @sa_std_net_tcp_listen(&host, n, port, &out, &o2)
     bad = ne st, 0
@@ -19579,17 +19579,17 @@ L_ERR:
     bp = 0
     jmp L_MK
 L_OK:
-    b = load out+0 as i64
-    fd = load b+0 as i64
+    b = load out+0
+    fd = load b+0
     bp = load out+8 as i32
 L_MK:
     a = call @ocaml_alloc(3, 0)
     t0 = call @ocaml_raw_tag(fd)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(bp)
-    store a+8, t1 as i64
+    store a+8, t1
     t2 = call @ocaml_raw_tag(st)
-    store a+16, t2 as i64
+    store a+16, t2
     !out
     return a
 
@@ -19598,7 +19598,7 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 16
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_tcp_connect(&p, n, port, &out)
     call @ocaml_thr_acquire(thr_tok)
@@ -19608,14 +19608,14 @@ L_ERR:
     fd = -1
     jmp L_MK
 L_OK:
-    b = load out+0 as i64
-    fd = load b+0 as i64
+    b = load out+0
+    fd = load b+0
 L_MK:
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(fd)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(st)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
@@ -19623,7 +19623,7 @@ L_MK:
 L_ENTRY:
     n = call @ocaml_str_len(host)
     out = stack_alloc 16
-    store out+0, 0 as i64
+    store out+0, 0
     st = call @sa_std_net_unix_listen(&host, n, &out)
     bad = ne st, 0
     br bad -> L_ERR, L_OK
@@ -19631,14 +19631,14 @@ L_ERR:
     fd = -1
     jmp L_MK
 L_OK:
-    b = load out+0 as i64
-    fd = load b+0 as i64
+    b = load out+0
+    fd = load b+0
 L_MK:
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(fd)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(st)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
@@ -19647,7 +19647,7 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 16
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_unix_connect(&p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
@@ -19657,22 +19657,22 @@ L_ERR:
     fd = -1
     jmp L_MK
 L_OK:
-    b = load out+0 as i64
-    fd = load b+0 as i64
+    b = load out+0
+    fd = load b+0
 L_MK:
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(fd)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(st)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
 @ocaml_u_accept(kind: i64, fd: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 16
-    store out+0, 0 as i64
-    store out+8, 0 as i64
+    store out+0, 0
+    store out+8, 0
     o2 = add out, 8
     v = add fd, 1000000
     isu = eq kind, 1
@@ -19691,41 +19691,41 @@ L_CHK:
 L_ERR:
     cfd = -1
     peer = call @ocaml_bytes_alloc(0)
-    store fr+8, peer as i64
+    store fr+8, peer
     jmp L_MK
 L_OK:
-    b = load out+0 as i64
-    cfd = load b+0 as i64
-    ad = load out+8 as i64
+    b = load out+0
+    cfd = load b+0
+    ad = load out+8
     z = eq ad, 0
     br z -> L_NP, L_FP
 L_NP:
     peer = call @ocaml_bytes_alloc(0)
-    store fr+8, peer as i64
+    store fr+8, peer
     jmp L_MK
 L_FP:
     buf = stack_alloc 128
     sl = stack_alloc 8
-    store sl+0, 0 as i64
+    store sl+0, 0
     st2 = call @sa_std_net_addr_format(ad, &buf, 128, &sl)
-    ln = load sl+0 as i64
+    ln = load sl+0
     peer = call @ocaml_bytes_alloc(ln)
-    store fr+8, peer as i64
+    store fr+8, peer
     call @ocaml_copy_bytes(peer, 0, buf, 0, ln)
     !sl
     !buf
 L_MK:
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(cfd)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(st)
-    store a+8, t1 as i64
-    store fr+0, a as i64
+    store a+8, t1
+    store fr+0, a
     p = call @ocaml_alloc(2, 0)
-    a = load fr+0 as i64
-    store p+0, a as i64
-    peer2 = load fr+8 as i64
-    store p+8, peer2 as i64
+    a = load fr+0
+    store p+0, a
+    peer2 = load fr+8
+    store p+8, peer2
     call @ocaml_gc_shadow_restore(fr)
     !out
     return p
@@ -19733,16 +19733,16 @@ L_MK:
 @ocaml_u_peek(fd: i64, buf: i64, ofs: i64, n: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     v = add fd, 1000000
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, buf as i64
+    store fr+0, buf
     p = call @ocaml_io_scratch(n)
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_tcp_stream_peek(v, &p, n, &out)
     call @ocaml_thr_acquire(thr_tok)
-    got = load out+0 as i64
-    buf2 = load fr+0 as i64
+    got = load out+0
+    buf2 = load fr+0
     d = add buf2, ofs
     call @ocaml_io_bounce_in(d, p, got, n)
     call @ocaml_gc_shadow_restore(fr)
@@ -19754,14 +19754,14 @@ L_ERR:
     !out
     return r2
 L_OK:
-    r = load out+0 as i64
+    r = load out+0
     !out
     return r
 
 @ocaml_u_sockopt_int(set: i64, fd: i64, level: i64, opt: i64, val: i64) -> i64:
 L_ENTRY:
     out = stack_alloc 8
-    store out+0, 0 as i64
+    store out+0, 0
     v = add fd, 1000000
     iss = ne set, 0
     br iss -> L_SET, L_GET
@@ -19775,17 +19775,17 @@ L_GET:
 L_MK:
     a = call @ocaml_alloc(2, 0)
     t0 = call @ocaml_raw_tag(st)
-    store a+0, t0 as i64
+    store a+0, t0
     t1 = call @ocaml_raw_tag(got)
-    store a+8, t1 as i64
+    store a+8, t1
     !out
     return a
 
 @ocaml_u_sockopt_time(fd: i64, opt: i64, sec: i64, usec: i64) -> i64:
 L_ENTRY:
     tv = stack_alloc 16
-    store tv+0, sec as i64
-    store tv+8, usec as i64
+    store tv+0, sec
+    store tv+8, usec
     v = add fd, 1000000
     st = call @sa_std_net_socket_setsockopt(v, 1, opt, &tv, 16)
     !tv
@@ -19802,18 +19802,18 @@ L_ENTRY:
     n = call @ocaml_str_len(host)
     p = call @ocaml_io_bounce_out(host, n)
     out = stack_alloc 32
-    store out+0, 0 as i64
+    store out+0, 0
     thr_tok = call @ocaml_thr_release()
     st = call @sa_std_net_to_socket_addr_list(&p, n, port, &out)
     call @ocaml_thr_acquire(thr_tok)
     fr = call @ocaml_gc_shadow_push(1)
     a = call @ocaml_alloc(64, 0)
-    store fr+0, a as i64
+    store fr+0, a
     cnt = 0
     bad = ne st, 0
     br bad -> L_DONE, L_GO
 L_GO:
-    lst = load out+0 as i64
+    lst = load out+0
     buf = stack_alloc 128
 L_C:
     more = slt cnt, 64
@@ -19821,21 +19821,21 @@ L_C:
 L_B:
     o2 = add out, 8
     o3 = add out, 16
-    store out+8, 0 as i64
-    store out+16, 0 as i64
+    store out+8, 0
+    store out+16, 0
     st2 = call @sa_std_net_addr_list_next(lst, &o2, &o3)
-    ok = load out+8 as i64
+    ok = load out+8
     z = eq ok, 0
     br z -> L_E, L_HAVE
 L_HAVE:
-    ad = load out+16 as i64
+    ad = load out+16
     o4 = add out, 24
-    store out+24, 0 as i64
+    store out+24, 0
     st3 = call @sa_std_net_addr_format(ad, &buf, 128, &o4)
-    ln = load out+24 as i64
+    ln = load out+24
     s = call @ocaml_bytes_alloc(ln)
     call @ocaml_copy_bytes(s, 0, buf, 0, ln)
-    a = load fr+0 as i64
+    a = load fr+0
     off = mul cnt, 8
     q = add a, off
     call @ocaml_modify(q, s)
@@ -19844,7 +19844,7 @@ L_HAVE:
 L_E:
     !buf
 L_DONE:
-    a = load fr+0 as i64
+    a = load fr+0
     pr = call @ocaml_raw_pair(a, cnt)
     call @ocaml_gc_shadow_restore(fr)
     !out
@@ -19897,7 +19897,7 @@ L_EQ:
 // sentinel and the call site raises, as with strings.
 @ocaml_array_len(a: i64) -> i64:
 L_ENTRY:
-    hdr = load a-8 as i64
+    hdr = load a-8
     n = lshr hdr, 10
     return n
 
@@ -19919,7 +19919,7 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+176 as i64
+    e = load bounce+176
     return e
 L_OK:
     tag = 0
@@ -19932,18 +19932,18 @@ L_CHK:
     br isf -> L_FLOAT, L_ALLOC
 L_FLOAT:
     tag = 254
-    bits = load v+0 as i64
+    bits = load v+0
 L_ALLOC:
     // v waits in a frame and its float bits never do: a precise
     // root scan would take a bit pattern for a value. After the
     // allocation the word to store is rebuilt from whichever of
     // the two this array is made of.
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, v as i64
+    store fr+0, v
     gst = call @ocaml_gc_state()
-    store gst+1600, 1 as i64
+    store gst+1600, 1
     a = call @ocaml_alloc(n, tag)
-    store gst+1600, 0 as i64
+    store gst+1600, 0
     za = eq a, 0
     br za -> L_OOM, L_HAVE
 L_OOM:
@@ -19956,7 +19956,7 @@ L_WBITS:
     w = add bits, 0
     jmp L_FILL
 L_WVAL:
-    w = load fr+0 as i64
+    w = load fr+0
 L_FILL:
     i = 0
 L_C:
@@ -19965,7 +19965,7 @@ L_C:
 L_B:
     off = mul i, 8
     p = add a, off
-    store p+0, w as i64
+    store p+0, w
     i = add i, 1
     jmp L_C
 L_E:
@@ -19991,9 +19991,9 @@ L_FWD:
 L_FB:
     off = mul i, 8
     sp = add s, off
-    v = load sp+0 as i64
+    v = load sp+0
     dp = add d, off
-    store dp+0, v as i64
+    store dp+0, v
     i = add i, 1
     jmp L_FWD
 L_BACK:
@@ -20005,9 +20005,9 @@ L_BB:
     i = sub i, 1
     off = mul i, 8
     sp = add s, off
-    v = load sp+0 as i64
+    v = load sp+0
     dp = add d, off
-    store dp+0, v as i64
+    store dp+0, v
     jmp L_BCOND
 L_DONE:
     return
@@ -20017,14 +20017,14 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+176 as i64
+    e = load bounce+176
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, a as i64
+    store fr+0, a
     r = call @ocaml_alloc(n, t)
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_array_copy_words(r, 0, a, off, n)
     call @ocaml_gc_remember_block0(r)
     call @ocaml_gc_shadow_restore(fr)
@@ -20054,7 +20054,7 @@ L_OK:
     isf = eq t, 254
     br isf -> L_UNBOX, L_GO
 L_UNBOX:
-    w = load v+0 as i64
+    w = load v+0
 L_GO:
     i = 0
 L_C:
@@ -20064,7 +20064,7 @@ L_B:
     t = add off, i
     bo = mul t, 8
     p = add a, bo
-    store p+0, w as i64
+    store p+0, w
     i = add i, 1
     jmp L_C
 L_E:
@@ -20113,7 +20113,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+176 as i64
+    e = load bounce+176
     return e
 L_OK:
     t = call @ocaml_block_tag(a)
@@ -20123,12 +20123,12 @@ L_TB:
     t = call @ocaml_block_tag(b)
 L_ALLOC:
     fr = call @ocaml_gc_shadow_push(2)
-    store fr+0, a as i64
-    store fr+8, b as i64
+    store fr+0, a
+    store fr+8, b
     r = call @ocaml_alloc(n, t)
-    a = load fr+0 as i64
+    a = load fr+0
     call @ocaml_array_copy_words(r, 0, a, 0, la)
-    b = load fr+8 as i64
+    b = load fr+8
     call @ocaml_array_copy_words(r, la, b, 0, lb)
     call @ocaml_gc_remember_block0(r)
     call @ocaml_gc_shadow_restore(fr)
@@ -20146,7 +20146,7 @@ L_COUNT:
     imm = and l, 1
     br imm -> L_MADE, L_ONE
 L_ONE:
-    a = load l+0 as i64
+    a = load l+0
     n = call @ocaml_array_len(a)
     nz = sgt n, 0
     br nz -> L_TAG, L_ADD
@@ -20154,29 +20154,29 @@ L_TAG:
     tag = call @ocaml_block_tag(a)
 L_ADD:
     total = add total, n
-    l = load l+8 as i64
+    l = load l+8
     jmp L_COUNT
 L_MADE:
     zero = eq total, 0
     br zero -> L_EMPTY, L_OK
 L_EMPTY:
-    e = load bounce+176 as i64
+    e = load bounce+176
     return e
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, l0 as i64
+    store fr+0, l0
     r = call @ocaml_alloc(total, tag)
     pos = 0
-    l = load fr+0 as i64
+    l = load fr+0
 L_COPY:
     imm2 = and l, 1
     br imm2 -> L_DONE, L_STEP
 L_STEP:
-    a2 = load l+0 as i64
+    a2 = load l+0
     n2 = call @ocaml_array_len(a2)
     call @ocaml_array_copy_words(r, pos, a2, 0, n2)
     pos = add pos, n2
-    l = load l+8 as i64
+    l = load l+8
     jmp L_COPY
 L_DONE:
     call @ocaml_gc_remember_block0(r)
@@ -20190,10 +20190,10 @@ L_DONE:
 @ocaml_array_matrix(sx: i64, sy: i64, v: i64, bounce: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(2)
-    store fr+0, v as i64
-    e = load bounce+176 as i64
+    store fr+0, v
+    e = load bounce+176
     res = call @ocaml_array_make(sx, e, bounce)
-    store fr+8, res as i64
+    store fr+8, res
     bad = sle res, 0
     br bad -> L_BADR, L_ROWS
 L_BADR:
@@ -20208,7 +20208,7 @@ L_C:
     more = slt i, sx
     br more -> L_B, L_E
 L_B:
-    v = load fr+0 as i64
+    v = load fr+0
     row = call @ocaml_array_make(sy, v, bounce)
     badrow = sle row, 0
     br badrow -> L_BADROW, L_STORE
@@ -20216,14 +20216,14 @@ L_BADROW:
     call @ocaml_gc_shadow_restore(fr)
     return row
 L_STORE:
-    res = load fr+8 as i64
+    res = load fr+8
     off = mul i, 8
     p = add res, off
     call @ocaml_modify(p, row)
     i = add i, 1
     jmp L_C
 L_E:
-    res = load fr+8 as i64
+    res = load fr+8
     call @ocaml_gc_shadow_restore(fr)
     return res
 
@@ -20272,8 +20272,8 @@ L_ENTRY:
     bytes = mul words, 8
     p = call @ocaml_gc_mmap(bytes, 3)
     st = call @ocaml_gc_state()
-    store st+24, p as i64
-    store st+1256, words as i64
+    store st+24, p
+    store st+1256, words
     i = 0
 L_FILL:
     more = slt i, words
@@ -20281,19 +20281,19 @@ L_FILL:
 L_FB:
     off = mul i, 8
     q = add p, off
-    store q+0, 1 as i64
+    store q+0, 1
     i = add i, 1
     jmp L_FILL
 L_SET:
-    store p+0, 0 as i64
-    store p+16, 0 as i64
-    store p+24, 0 as i64
-    store p+40, 6 as i64
-    store p+16568, 20000 as i64
-    store p+16576, st as i64
+    store p+0, 0
+    store p+16, 0
+    store p+24, 0
+    store p+40, 6
+    store p+16568, 20000
+    store p+16576, st
     thr = call @ocaml_thr_ensure()
     e = call @ocaml_alloc_major(0, 0)
-    store p+176, e as i64
+    store p+176, e
     return p
 
 @ocaml_copy_words(dst: i64, src: i64, n: i64) -> void:
@@ -20305,9 +20305,9 @@ L_C:
 L_B:
     off = mul i, 8
     sp = add src, off
-    v = load sp+0 as i64
+    v = load sp+0
     dp = add dst, off
-    store dp+0, v as i64
+    store dp+0, v
     i = add i, 1
     jmp L_C
 L_E:
@@ -20363,36 +20363,36 @@ L_ENTRY:
     // runtime's own closures (a lazy blackhole, a reraising thunk)
     // run no user code and return at once, and the general loop
     // below keeps its tick per turn for the bounces it drives.
-    st = load bounce+16576 as i64
-    fsup = load clos0+16 as i64
-    fhdr = load fsup-8 as i64
+    st = load bounce+16576
+    fsup = load clos0+16
+    fhdr = load fsup-8
     fs = lshr fhdr, 10
     br fs -> L_GENERAL0, L_F1
 L_F1:
-    finfo = load clos0+8 as i64
+    finfo = load clos0+8
     farity = ashr finfo, 56
     fexact = eq n0, farity
     br fexact -> L_FCALL, L_GENERAL0
 L_FCALL:
-    store bounce+0, 0 as i64
-    store bounce+16, 0 as i64
-    fcode = load clos0+0 as i64
-    ftop = load st+40 as i64
+    store bounce+0, 0
+    store bounce+16, 0
+    fcode = load clos0+0
+    ftop = load st+40
     fraw = call_indirect fcode(clos0, args0, bounce)
-    store st+40, ftop as i64
+    store st+40, ftop
     fres = add fraw, 0
     !fraw
-    fpend = load bounce+24 as i64
+    fpend = load bounce+24
     br fpend -> L_FRET, L_F2
 L_F2:
-    fflag = load bounce+0 as i64
+    fflag = load bounce+0
     br fflag -> L_FBOUNCE, L_FRET
 L_FRET:
     return fres
 L_FBOUNCE:
-    store bounce+0, 0 as i64
-    clos = load bounce+8 as i64
-    n = load bounce+16 as i64
+    store bounce+0, 0
+    clos = load bounce+8
+    n = load bounce+16
     args = add bounce, 8376
     r = call @ocaml_apply_general(clos, args, n, bounce, st)
     return r
@@ -20410,11 +20410,11 @@ L_GENERAL0:
 // turn, and a 20M-turn mutual tail loop came out no faster.
 @ocaml_run_bounce(bounce: i64) -> i64:
 L_ENTRY:
-    store bounce+0, 0 as i64
-    clos = load bounce+8 as i64
-    n = load bounce+16 as i64
+    store bounce+0, 0
+    clos = load bounce+8
+    n = load bounce+16
     args = add bounce, 8376
-    st = load bounce+16576 as i64
+    st = load bounce+16576
     r = call @ocaml_apply_general(clos, args, n, bounce, st)
     return r
 
@@ -20478,12 +20478,12 @@ L_ENTRY:
 @ocaml_apply_general(clos: i64, src0: i64, n: i64, bounce: i64, st: i64) -> i64:
 L_ENTRY:
 L_FRAME:
-    fr = load st+40 as i64
+    fr = load st+40
     // The fixed words are bound-checked once, here; a turn that
     // copies arguments in checks its own larger frame, and the
     // exact bounce turn below then pays no check per turn.
     fmin = add fr, 32
-    fend = load st+48 as i64
+    fend = load st+48
     fover = sgt fmin, fend
     br fover -> L_FOVER, L_INB
 L_INB:
@@ -20495,10 +20495,10 @@ L_LOOP:
     // just re-read from the frame -- and no collection point has
     // run since. Size the frame, copy everything in, and only
     // then tick.
-    supplied = load clos+16 as i64
-    shdr = load supplied-8 as i64
+    supplied = load clos+16
+    shdr = load supplied-8
     s = lshr shdr, 10
-    info = load clos+8 as i64
+    info = load clos+8
     arity = ashr info, 56
     want = sub arity, s
     fb = 0
@@ -20521,7 +20521,7 @@ L_W1:
     fbytes = mul words, 8
     fbytes = add fbytes, 32
     fnt = add fr, fbytes
-    fend = load st+48 as i64
+    fend = load st+48
     fover = sgt fnt, fend
     br fover -> L_FOVER, L_FOK
 L_FOVER:
@@ -20536,11 +20536,11 @@ L_FFATAL:
 L_FRET:
     return 1
 L_FOK:
-    store st+40, fnt as i64
-    store fr+0, clos as i64
-    store fr+8, 0 as i64
-    store fr+16, 0 as i64
-    store fr+24, 0 as i64
+    store st+40, fnt
+    store fr+0, clos
+    store fr+8, 0
+    store fr+16, 0
+    store fr+24, 0
     br fb -> L_BARGS, L_FARGS
 L_BARGS:
     args = add bounce, 8376
@@ -20556,15 +20556,15 @@ L_ZEROHEAD:
 L_COPYARGS:
     call @ocaml_copy_words(args, src0, n)
 L_BUDGET:
-    thr_b = load bounce+16568 as i64
+    thr_b = load bounce+16568
     thr_b = sub thr_b, 1
-    store bounce+16568, thr_b as i64
+    store bounce+16568, thr_b
     thr_z = sle thr_b, 0
     br thr_z -> L_TICK, L_NOTICK
 L_TICK:
     call @ocaml_thr_tick()
 L_NOTICK:
-    clos = load fr+0 as i64
+    clos = load fr+0
     lt = slt n, want
     br lt -> L_PARTIAL, L_NOTPART
 L_NOTPART:
@@ -20573,30 +20573,30 @@ L_NOTPART:
 L_PARTIAL:
     total = add s, n
     newsup = call @ocaml_alloc_st(st, total, 0, 0)
-    store fr+16, newsup as i64
-    clos = load fr+0 as i64
-    supplied = load clos+16 as i64
+    store fr+16, newsup
+    clos = load fr+0
+    supplied = load clos+16
     call @ocaml_copy_words(newsup, supplied, s)
     off = mul s, 8
     dst = add newsup, off
     call @ocaml_copy_words(dst, args, n)
-    hdr = load clos-8 as i64
+    hdr = load clos-8
     size = lshr hdr, 10
     newclos = call @ocaml_alloc_st(st, size, 247, 0)
-    clos = load fr+0 as i64
-    newsup = load fr+16 as i64
+    clos = load fr+0
+    newsup = load fr+16
     call @ocaml_copy_words(newclos, clos, size)
-    store newclos+16, newsup as i64
+    store newclos+16, newsup
     call @ocaml_gc_remember_block(st, newsup)
     call @ocaml_gc_remember_block(st, newclos)
-    store bounce+16, 0 as i64
-    store st+40, fr as i64
+    store bounce+16, 0
+    store st+40, fr
     return newclos
 L_OVER:
     remn = sub n, want
     rem = call @ocaml_alloc_st(st, remn, 0, 0)
-    store fr+8, rem as i64
-    clos = load fr+0 as i64
+    store fr+8, rem
+    clos = load fr+0
     off = mul want, 8
     src = add args, off
     call @ocaml_copy_words(rem, src, remn)
@@ -20618,17 +20618,17 @@ L_OSTAGE:
     odst = add bounce, 8376
     call @ocaml_copy_words(odst, args, want)
     args = add odst, 0
-    store bounce+16, want as i64
+    store bounce+16, want
     fnt = add fr, 32
-    store st+40, fnt as i64
+    store st+40, fnt
 L_OCALL:
     res = call @ocaml_apply(clos, args, want, bounce)
-    store fr+24, res as i64
-    pend = load bounce+24 as i64
+    store fr+24, res
+    pend = load bounce+24
     br pend -> L_RET, L_OVEROK
 L_OVEROK:
     clos = add res, 0
-    rem = load fr+8 as i64
+    rem = load fr+8
     src0 = add rem, 0
     n = add remn, 0
     inb = 0
@@ -20640,12 +20640,12 @@ L_CALL0:
     complete = add args, 0
     jmp L_CALL
 L_PREP:
-    supplied = load clos+16 as i64
+    supplied = load clos+16
     complete = add head, 0
     call @ocaml_copy_words(complete, supplied, s)
 L_CALL:
-    store bounce+0, 0 as i64
-    store bounce+16, 0 as i64
+    store bounce+0, 0
+    store bounce+16, 0
     br fb -> L_DIRECT, L_FITS
 L_FITS:
     fits = sle arity, 1024
@@ -20655,29 +20655,29 @@ L_STAGE:
     call @ocaml_copy_words(dst, complete, arity)
     complete = add dst, 0
     fnt = add fr, 32
-    store st+40, fnt as i64
+    store st+40, fnt
 L_DIRECT:
-    code = load clos+0 as i64
-    top = load st+40 as i64
+    code = load clos+0
+    top = load st+40
     raw = call_indirect code(clos, complete, bounce)
-    store st+40, top as i64
+    store st+40, top
     res = add raw, 0
-    store fr+24, res as i64
+    store fr+24, res
     !raw
-    pend = load bounce+24 as i64
+    pend = load bounce+24
     br pend -> L_RET, L_NOEXN
 L_NOEXN:
-    flag = load bounce+0 as i64
+    flag = load bounce+0
     br flag -> L_BOUNCE, L_RET
 L_BOUNCE:
-    store bounce+0, 0 as i64
-    clos = load bounce+8 as i64
-    n = load bounce+16 as i64
+    store bounce+0, 0
+    clos = load bounce+8
+    n = load bounce+16
     src0 = add bounce, 8376
     inb = 1
     jmp L_LOOP
 L_RET:
-    store st+40, fr as i64
+    store st+40, fr
     return res
 
 // Lazy values, in the shape of the installed lazy.ml and
@@ -20703,16 +20703,16 @@ L_RET:
 // which is why stock answers Undefined on the second call.
 @ocaml_lazy_undefined_fn(clos: i64, args: i64, bounce: i64) -> i64:
 L_ENTRY:
-    id = load bounce+168 as i64
-    store bounce+32, id as i64
-    store bounce+24, 1 as i64
+    id = load bounce+168
+    store bounce+32, id
+    store bounce+24, 1
     return 1
 
 @ocaml_lazy_reraise_fn(clos: i64, args: i64, bounce: i64) -> i64:
 L_ENTRY:
-    e = load clos+24 as i64
-    store bounce+32, e as i64
-    store bounce+24, 1 as i64
+    e = load clos+24
+    store bounce+32, e
+    store bounce+24, 1
     return 1
 
 // Lazy.map's thunk: captures are the function and the source, in
@@ -20721,21 +20721,21 @@ L_ENTRY:
 @ocaml_lazy_map_fn(clos: i64, args: i64, bounce: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(3)
-    fn = load clos+24 as i64
-    src = load clos+32 as i64
-    store fr+0, fn as i64
-    store fr+8, src as i64
+    fn = load clos+24
+    src = load clos+32
+    store fr+0, fn
+    store fr+8, src
     v = call @ocaml_lazy_force(src, bounce, 1)
-    store fr+16, v as i64
-    pend = load bounce+24 as i64
+    store fr+16, v
+    pend = load bounce+24
     br pend -> L_PEND, L_OK
 L_PEND:
     call @ocaml_gc_shadow_restore(fr)
     return 1
 L_OK:
-    fn = load fr+0 as i64
+    fn = load fr+0
     buf = stack_alloc 8
-    store buf+0, v as i64
+    store buf+0, v
     r = call @ocaml_apply(fn, buf, 1, bounce)
     !buf
     call @ocaml_gc_shadow_restore(fr)
@@ -20755,42 +20755,42 @@ L_OK:
 @ocaml_lazy_closure(vt: ptr, a: i64, b: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(2)
-    store fr+0, a as i64
-    store fr+8, b as i64
-    code = load vt+0 as i64
+    store fr+0, a
+    store fr+8, b
+    code = load vt+0
     st = call @ocaml_gc_state()
-    bounce = load st+24 as i64
+    bounce = load st+24
     c = call @ocaml_alloc_st(st, 5, 247, 0)
     // The shared empty array comes out of the bounce after the
     // allocation, not before it: the bounce is a root the collector
     // updates, a register loaded early is not.
-    supplied = load bounce+176 as i64
-    a = load fr+0 as i64
-    b = load fr+8 as i64
-    store c+0, code as i64
-    store c+8, 72057594037927943 as i64
-    store c+16, supplied as i64
-    store c+24, a as i64
-    store c+32, b as i64
+    supplied = load bounce+176
+    a = load fr+0
+    b = load fr+8
+    store c+0, code
+    store c+8, 72057594037927943
+    store c+16, supplied
+    store c+24, a
+    store c+32, b
     call @ocaml_gc_shadow_restore(fr)
     return c
 
 @ocaml_lazy_force(v: i64, bounce: i64, remember: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(4)
-    store fr+0, v as i64
+    store fr+0, v
     imm = and v, 1
     br imm -> L_SELF, L_BLK
 L_SELF:
     call @ocaml_gc_shadow_restore(fr)
     return v
 L_BLK:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     isf = eq tag, 250
     br isf -> L_FWD, L_CHK
 L_FWD:
-    r = load v+0 as i64
+    r = load v+0
     call @ocaml_gc_shadow_restore(fr)
     return r
 L_CHK:
@@ -20800,26 +20800,26 @@ L_SELF2:
     call @ocaml_gc_shadow_restore(fr)
     return v
 L_RUN:
-    clos = load v+0 as i64
-    store fr+8, clos as i64
+    clos = load v+0
+    store fr+8, clos
     hole = call @ocaml_lazy_closure(&VT_OCAML_LAZY_UNDEFINED, 1, 1)
-    v = load fr+0 as i64
-    clos = load fr+8 as i64
+    v = load fr+0
+    clos = load fr+8
     call @ocaml_modify(v, hole)
     buf = stack_alloc 8
-    store buf+0, 1 as i64
+    store buf+0, 1
     res = call @ocaml_apply(clos, buf, 1, bounce)
-    store fr+16, res as i64
+    store fr+16, res
     !buf
-    pend = load bounce+24 as i64
+    pend = load bounce+24
     br pend -> L_EXN, L_OK
 L_EXN:
     br remember -> L_KEEP, L_PEND
 L_KEEP:
-    e = load bounce+32 as i64
-    store fr+24, e as i64
+    e = load bounce+32
+    store fr+24, e
     again = call @ocaml_lazy_closure(&VT_OCAML_LAZY_RERAISE, e, 1)
-    v = load fr+0 as i64
+    v = load fr+0
     call @ocaml_modify(v, again)
 L_PEND:
     call @ocaml_gc_shadow_restore(fr)
@@ -20829,12 +20829,12 @@ L_OK:
     // comes back out of the frame. An old suspension learning a
     // young result is the textbook old-to-young write, so the store
     // goes through the barrier, blackhole and re-raise included.
-    v = load fr+0 as i64
+    v = load fr+0
     call @ocaml_modify(v, res)
-    old = load v-8 as i64
+    old = load v-8
     cleared = and old, -256
     fwd = or cleared, 250
-    store v-8, fwd as i64
+    store v-8, fwd
     call @ocaml_gc_shadow_restore(fr)
     return res
 
@@ -20849,7 +20849,7 @@ L_ENTRY:
 L_SELF:
     return v
 L_BLK:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     a = eq tag, 246
     br a -> L_WRAP, L_2
@@ -20863,10 +20863,10 @@ L_SELF2:
     return v
 L_WRAP:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, v as i64
+    store fr+0, v
     f = call @ocaml_alloc(1, 250)
-    v = load fr+0 as i64
-    store f+0, v as i64
+    v = load fr+0
+    store f+0, v
     call @ocaml_gc_shadow_restore(fr)
     return f
 
@@ -20877,7 +20877,7 @@ L_ENTRY:
 L_YES:
     return 1
 L_BLK:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     isl = eq tag, 246
     br isl -> L_NO, L_YES2
@@ -20890,10 +20890,10 @@ L_YES2:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(1)
     clos = call @ocaml_lazy_closure(&VT_OCAML_LAZY_MAP, fn, src)
-    store fr+0, clos as i64
+    store fr+0, clos
     s = call @ocaml_alloc(1, 246)
-    clos = load fr+0 as i64
-    store s+0, clos as i64
+    clos = load fr+0
+    store s+0, clos
     call @ocaml_gc_shadow_restore(fr)
     return s
 
@@ -20903,8 +20903,8 @@ L_ENTRY:
 @ocaml_lazy_map_val(fn: i64, src: i64, bounce: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(4)
-    store fr+0, fn as i64
-    store fr+8, src as i64
+    store fr+0, fn
+    store fr+8, src
     isv = call @ocaml_lazy_is_val(src)
     br isv -> L_NOW, L_LATER
 L_LATER:
@@ -20913,14 +20913,14 @@ L_LATER:
     return s
 L_NOW:
     v = call @ocaml_lazy_force(src, bounce, 1)
-    store fr+16, v as i64
-    fn = load fr+0 as i64
+    store fr+16, v
+    fn = load fr+0
     buf = stack_alloc 8
-    store buf+0, v as i64
+    store buf+0, v
     r = call @ocaml_apply(fn, buf, 1, bounce)
-    store fr+24, r as i64
+    store fr+24, r
     !buf
-    pend = load bounce+24 as i64
+    pend = load bounce+24
     br pend -> L_PEND, L_OK
 L_PEND:
     call @ocaml_gc_shadow_restore(fr)
@@ -20948,23 +20948,23 @@ L_ENTRY:
     ai9 = and a, 1
     br ai9 -> L_BFWD, L_AFWD
 L_AFWD:
-    ha9 = load a-8 as i64
+    ha9 = load a-8
     ta9 = and ha9, 255
     fa9 = eq ta9, 250
     br fa9 -> L_ASTEP, L_BFWD
 L_ASTEP:
-    a = load a+0 as i64
+    a = load a+0
     jmp L_ENTRY
 L_BFWD:
     bi9 = and b, 1
     br bi9 -> L_GO, L_BCHK9
 L_BCHK9:
-    hb9 = load b-8 as i64
+    hb9 = load b-8
     tb9 = and hb9, 255
     fb9 = eq tb9, 250
     br fb9 -> L_BSTEP, L_GO
 L_BSTEP:
-    b = load b+0 as i64
+    b = load b+0
     jmp L_BFWD
 L_GO:
     same9 = eq a, b
@@ -20978,12 +20978,12 @@ L_ACHK:
     bimm = and b, 1
     br bimm -> L_SAMECHK, L_TAGS
 L_TAGS:
-    ha0 = load a-8 as i64
+    ha0 = load a-8
     ta0 = and ha0, 255
     isc = eq ta0, 247
     br isc -> L_FUNC, L_BCHK
 L_BCHK:
-    hb0 = load b-8 as i64
+    hb0 = load b-8
     tb0 = and hb0, 255
     isc2 = eq tb0, 247
     br isc2 -> L_FUNC, L_SAMECHK
@@ -21015,8 +21015,8 @@ L_GT:
 L_ABLK:
     br bi -> L_GT, L_BLKS
 L_BLKS:
-    ha = load a-8 as i64
-    hb = load b-8 as i64
+    ha = load a-8
+    hb = load b-8
     ta = and ha, 255
     tb = and hb, 255
     teq = eq ta, tb
@@ -21031,24 +21031,24 @@ L_CHKF:
     isf = eq ta, 253
     br isf -> L_FCMP, L_CHKS
 L_FCMP:
-    fa = load a+0 as i64
-    fb = load b+0 as i64
+    fa = load a+0
+    fb = load b+0
     r = call @ocaml_float_compare(fa, fb, total)
     return r
 L_CHKS:
     iss = eq ta, 255
     br iss -> L_SCMP, L_SIZE
 L_SCMP:
-    ka = load a+0 as i64
-    kb = load b+0 as i64
+    ka = load a+0
+    kb = load b+0
     keq = eq ka, kb
     br keq -> L_SDATA, L_SKD
 L_SKD:
     r = call @ocaml_i64_compare(ka, kb)
     return r
 L_SDATA:
-    da = load a+8 as i64
-    db = load b+8 as i64
+    da = load a+8
+    db = load b+8
     r = call @ocaml_i64_compare(da, db)
     return r
 L_TAG:
@@ -21073,8 +21073,8 @@ L_BODY:
     off = mul i, 8
     pa = add a, off
     pb = add b, off
-    fa = load pa+0 as i64
-    fb = load pb+0 as i64
+    fa = load pa+0
+    fb = load pb+0
     isfa = eq ta, 254
     br isfa -> L_FELEM, L_ELEM
 L_FELEM:
@@ -21781,8 +21781,8 @@ L_E:
 @ocaml_list_append(a: i64, b: i64) -> i64:
 L_ENTRY:
     fr = call @ocaml_gc_shadow_push(4)
-    store fr+0, a as i64
-    store fr+8, b as i64
+    store fr+0, a
+    store fr+8, b
     odd = and a, 1
     br odd -> L_EMPTY, L_LOOP
 L_EMPTY:
@@ -21790,30 +21790,30 @@ L_EMPTY:
     return b
 L_LOOP:
     cell = call @ocaml_alloc(2, 0)
-    cur = load fr+0 as i64
-    b = load fr+8 as i64
-    head = load fr+16 as i64
-    tail = load fr+24 as i64
-    v = load cur+0 as i64
-    store cell+0, v as i64
-    store cell+8, b as i64
+    cur = load fr+0
+    b = load fr+8
+    head = load fr+16
+    tail = load fr+24
+    v = load cur+0
+    store cell+0, v
+    store cell+8, b
     first = eq head, 0
     br first -> L_FIRST, L_LINK
 L_FIRST:
     head = add cell, 0
-    store fr+16, head as i64
+    store fr+16, head
     jmp L_NEXT
 L_LINK:
     tp = add tail, 8
     call @ocaml_modify(tp, cell)
 L_NEXT:
-    store fr+24, cell as i64
-    cur = load cur+8 as i64
-    store fr+0, cur as i64
+    store fr+24, cell
+    cur = load cur+8
+    store fr+0, cur
     odd = and cur, 1
     br odd -> L_DONE, L_LOOP
 L_DONE:
-    head = load fr+16 as i64
+    head = load fr+16
     call @ocaml_gc_shadow_restore(fr)
     return head
 
@@ -21824,7 +21824,7 @@ L_ENTRY:
 L_IMM:
     return 1000
 L_BLK:
-    h = load x-8 as i64
+    h = load x-8
     t = and h, 255
     return t
 
@@ -21835,7 +21835,7 @@ L_BLK:
 // chose the runtime as the place that knows.
 @ocaml_block_tag(a: i64) -> i64:
 L_ENTRY:
-    h = load a-8 as i64
+    h = load a-8
     t = and h, 255
     return t
 
@@ -21843,7 +21843,7 @@ L_ENTRY:
 L_ENTRY:
     off = mul i, 8
     p = add a, off
-    v = load p+0 as i64
+    v = load p+0
     t = call @ocaml_block_tag(a)
     isf = eq t, 254
     br isf -> L_BOX, L_PLAIN
@@ -21853,7 +21853,7 @@ L_BOX:
     // gate can tell the two apart.
     bits = add v, 0
     b = call @ocaml_alloc(1, 253)
-    store b+0, bits as i64
+    store b+0, bits
     return b
 L_PLAIN:
     return v
@@ -21866,8 +21866,8 @@ L_ENTRY:
     p = add a, off
     br isf -> L_UNBOX, L_GO
 L_UNBOX:
-    bits = load v0+0 as i64
-    store p+0, bits as i64
+    bits = load v0+0
+    store p+0, bits
     return
 L_GO:
     call @ocaml_modify(p, v0)
@@ -21879,7 +21879,7 @@ L_ENTRY:
     zero = eq n, 0
     br zero -> L_SAME, L_CHK
 L_CHK:
-    v = load a+0 as i64
+    v = load a+0
     imm = and v, 1
     br imm -> L_SAME, L_TAG
 L_TAG:
@@ -21890,9 +21890,9 @@ L_SAME:
     return a
 L_CONV:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, a as i64
+    store fr+0, a
     r = call @ocaml_alloc(n, 254)
-    a = load fr+0 as i64
+    a = load fr+0
     i = 0
 L_C:
     more = slt i, n
@@ -21900,10 +21900,10 @@ L_C:
 L_B:
     off = mul i, 8
     sp = add a, off
-    b = load sp+0 as i64
-    bits = load b+0 as i64
+    b = load sp+0
+    bits = load b+0
     dp = add r, off
-    store dp+0, bits as i64
+    store dp+0, bits
     i = add i, 1
     jmp L_C
 L_E:
@@ -21923,13 +21923,13 @@ L_2:
 L_BAD:
     return 0
 L_EMPTY:
-    e = load bounce+176 as i64
+    e = load bounce+176
     return e
 L_OK:
     gst = call @ocaml_gc_state()
-    store gst+1600, 1 as i64
+    store gst+1600, 1
     a = call @ocaml_alloc(n, 254)
-    store gst+1600, 0 as i64
+    store gst+1600, 0
     za = eq a, 0
     br za -> L_OOM, L_HAVE
 L_OOM:
@@ -21942,7 +21942,7 @@ L_C:
 L_B:
     off = mul i, 8
     p = add a, off
-    store p+0, 0 as i64
+    store p+0, 0
     i = add i, 1
     jmp L_C
 L_E:
@@ -22017,12 +22017,12 @@ L_C:
 L_B:
     off = mul i, 8
     p = add limbs, off
-    d = load p+0 as i64
+    d = load p+0
     t = mul d, k
     t = add t, carry
     q = sdiv t, 1000000000
     r = srem t, 1000000000
-    store p+0, r as i64
+    store p+0, r
     carry = add q, 0
     i = add i, 1
     jmp L_C
@@ -22033,7 +22033,7 @@ L_CB:
     off = mul nl, 8
     p = add limbs, off
     r = srem carry, 1000000000
-    store p+0, r as i64
+    store p+0, r
     carry = sdiv carry, 1000000000
     nl = add nl, 1
     jmp L_CARRY
@@ -22065,7 +22065,7 @@ L_MDB:
     off = mul nl, 8
     p = add limbs, off
     r = srem m, 1000000000
-    store p+0, r as i64
+    store p+0, r
     m = sdiv m, 1000000000
     nl = add nl, 1
     jmp L_MDIG
@@ -22107,7 +22107,7 @@ L_LIMBS:
 L_LIMB:
     off = mul i, 8
     p = add limbs, off
-    v = load p+0 as i64
+    v = load p+0
     j = 0
 L_NINE:
     more9 = slt j, 9
@@ -22126,7 +22126,7 @@ L_NEXT:
 L_TOP:
     off = mul last, 8
     p = add limbs, off
-    v = load p+0 as i64
+    v = load p+0
 L_TOPC:
     some = sgt v, 0
     br some -> L_TOPD, L_E
@@ -22463,7 +22463,7 @@ L_IMM:
     call @ocaml_eprint_i64(n)
     return
 L_BLK:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     isstr = eq tag, 252
     br isstr -> L_STR, L_UNDER
@@ -22483,7 +22483,7 @@ L_UNDER:
 // fifteenth builtin, at bounce+160.
 @ocaml_print_exn(exn: i64, bounce: i64) -> void:
 L_ENTRY:
-    hdr = load exn-8 as i64
+    hdr = load exn-8
     tag = and hdr, 255
     isid = eq tag, 248
     br isid -> L_CONST, L_ARGS0
@@ -22492,41 +22492,41 @@ L_CONST:
     nargs = 0
     jmp L_HEAD
 L_ARGS0:
-    id = load exn+0 as i64
+    id = load exn+0
     size = lshr hdr, 10
     nargs = sub size, 1
 L_HEAD:
-    fid = load bounce+160 as i64
+    fid = load bounce+160
     isf = eq id, fid
     br isf -> L_FIN, L_NAME
 L_FIN:
     a0 = call @sa_io_write_all(3, &OCAML_FINALLY, 20)
-    inner = load exn+8 as i64
+    inner = load exn+8
     call @ocaml_print_exn(inner, bounce)
     return
 L_NAME:
-    name = load id+0 as i64
+    name = load id+0
     call @ocaml_eprint_str(name)
     has = sgt nargs, 0
     br has -> L_SOME, L_DONE
 L_SOME:
-    mid = load bounce+48 as i64
+    mid = load bounce+48
     ism = eq id, mid
     br ism -> L_LOC, L_CHKA
 L_CHKA:
-    aid = load bounce+56 as i64
+    aid = load bounce+56
     isa = eq id, aid
     br isa -> L_LOC, L_PLAIN
 L_LOC:
-    tup = load exn+8 as i64
+    tup = load exn+8
     b = call @sa_io_write_all(3, &OCAML_LPAREN, 1)
-    file = load tup+0 as i64
+    file = load tup+0
     call @ocaml_print_exn_arg(file)
     c = call @sa_io_write_all(3, &OCAML_COMMA, 2)
-    line = load tup+8 as i64
+    line = load tup+8
     call @ocaml_print_exn_arg(line)
     d = call @sa_io_write_all(3, &OCAML_COMMA, 2)
-    col = load tup+16 as i64
+    col = load tup+16
     call @ocaml_print_exn_arg(col)
     e = call @sa_io_write_all(3, &OCAML_RPAREN, 1)
     jmp L_DONE
@@ -22545,7 +22545,7 @@ L_ARG:
     w = add i, 1
     off = mul w, 8
     p = add exn, off
-    v = load p+0 as i64
+    v = load p+0
     call @ocaml_print_exn_arg(v)
     i = add i, 1
     jmp L_LOOP
@@ -22557,7 +22557,7 @@ L_DONE:
 @ocaml_uncaught(bounce: i64) -> void:
 L_ENTRY:
     a = call @sa_io_write_all(3, &OCAML_FATAL, 23)
-    exn = load bounce+32 as i64
+    exn = load bounce+32
     call @ocaml_print_exn(exn, bounce)
     z = call @sa_io_write_all(3, &OCAML_NL, 1)
     return
@@ -22576,9 +22576,9 @@ L_BAD:
     return 0
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, d as i64
+    store fr+0, d
     r = call @ocaml_bytes_alloc(32)
-    d = load fr+0 as i64
+    d = load fr+0
     i = 0
 L_C:
     more = slt i, 16
@@ -22621,9 +22621,9 @@ L_BAD:
     return 0
 L_OK:
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, s as i64
+    store fr+0, s
     r = call @ocaml_bytes_alloc(16)
-    s = load fr+0 as i64
+    s = load fr+0
     i = 0
 L_C:
     more = slt i, 16
@@ -22703,7 +22703,7 @@ L_ENTRY:
 L_NO:
     return 0
 L_OK:
-    len = load d+0 as i64
+    len = load d+0
     s = call @ocaml_bytes_alloc(len)
     src = add d, 16
     call @ocaml_copy_bytes(s, 0, src, 0, len)
@@ -22721,9 +22721,9 @@ L_ENTRY:
     // then reads through a bare pointer, so the source waits in a
     // frame and the pointer is built from the re-read address.
     fr = call @ocaml_gc_shadow_push(1)
-    store fr+0, s as i64
+    store fr+0, s
     d = call @ocaml_bytes_alloc(16)
-    s = load fr+0 as i64
+    s = load fr+0
     src = add s, ofs
     st = call @sa_md5(&src, len, &d)
     call @ocaml_gc_shadow_restore(fr)
@@ -22759,7 +22759,7 @@ L_FB:
     t = add t, pid
     off = mul i, 8
     p = add buf, off
-    store p+0, t as i64
+    store p+0, t
     i = add i, 1
     jmp L_FC
 L_HAVE:
@@ -22771,13 +22771,13 @@ L_C:
 L_B:
     off = mul i, 4
     p = add buf, off
-    w = load p+0 as i64
+    w = load p+0
     v = and w, 1073741823
     tagged = shl v, 1
     tagged = add tagged, 1
     o2 = mul i, 8
     q = add a, o2
-    store q+0, tagged as i64
+    store q+0, tagged
     i = add i, 1
     jmp L_C
 L_E:
@@ -22950,8 +22950,8 @@ L_CAP:
     limit = 256
 L_GO:
     q = stack_alloc 4096
-    store q+0, x as i64
-    store q+8, 0 as i64
+    store q+0, x
+    store q+8, 0
     head = 0
     tail = 1
     limit = sub limit, 1
@@ -22964,8 +22964,8 @@ L_CHKC:
 L_POP:
     off = mul head, 16
     p = add q, off
-    v = load p+0 as i64
-    raw = load p+8 as i64
+    v = load p+0
+    raw = load p+8
     head = add head, 1
     br raw -> L_RAW, L_FWD
 L_RAW:
@@ -22980,12 +22980,12 @@ L_IMM:
     count = sub count, 1
     jmp L_LOOP
 L_BLK:
-    hdr = load v-8 as i64
+    hdr = load v-8
     tag = and hdr, 255
     isf = eq tag, 250
     br isf -> L_STEP, L_DISP
 L_STEP:
-    v = load v+0 as i64
+    v = load v+0
     jmp L_FWD
 L_DISP:
     size = lshr hdr, 10
@@ -22999,7 +22999,7 @@ L_D1:
     t = eq tag, 253
     br t -> L_FLT, L_D2
 L_FLT:
-    bits = load v+0 as i64
+    bits = load v+0
     h = call @ocaml_hash_double(h, bits)
     count = sub count, 1
     jmp L_LOOP
@@ -23017,7 +23017,7 @@ L_FCHK:
 L_FB:
     off = mul i, 8
     p = add v, off
-    bits = load p+0 as i64
+    bits = load p+0
     h = call @ocaml_hash_double(h, bits)
     count = sub count, 1
     i = add i, 1
@@ -23026,7 +23026,7 @@ L_D3:
     t = eq tag, 248
     br t -> L_OBJ, L_D4
 L_OBJ:
-    idw = load v+8 as i64
+    idw = load v+8
     id = ashr idw, 1
     h = call @ocaml_hash_intnat(h, id)
     count = sub count, 1
@@ -23035,8 +23035,8 @@ L_D4:
     t = eq tag, 255
     br t -> L_CUS, L_D5
 L_CUS:
-    kind = load v+0 as i64
-    data = load v+8 as i64
+    kind = load v+0
+    data = load v+8
     t = eq kind, 32
     br t -> L_C32, L_C1
 L_C32:
@@ -23072,7 +23072,7 @@ L_QCHK:
 L_QB:
     off = mul i, 8
     p = add v, off
-    fld = load p+0 as i64
+    fld = load p+0
     israw = 0
     isc = eq tag, 247
     br isc -> L_QCLO, L_QPUT
@@ -23084,8 +23084,8 @@ L_QRAW:
 L_QPUT:
     o2 = mul tail, 16
     p2 = add q, o2
-    store p2+0, fld as i64
-    store p2+8, israw as i64
+    store p2+0, fld
+    store p2+8, israw
     tail = add tail, 1
     limit = sub limit, 1
     i = add i, 1
@@ -23163,27 +23163,27 @@ L_DONE:
 @ocaml_m_scratch() -> i64:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    s = load st+1216 as i64
+    s = load st+1216
     z = eq s, 0
     br z -> L_NEW, L_POP
 L_POP:
-    nxt = load s+0 as i64
-    store st+1216, nxt as i64
+    nxt = load s+0
+    store st+1216, nxt
     return s
 L_NEW:
     s = call @ocaml_gc_mmap(4096, 3)
     b8 = call @ocaml_gc_mmap(8589934592, 0)
-    store s+8, b8 as i64
-    store s+24, 8589934592 as i64
+    store s+8, b8
+    store s+24, 8589934592
     b32 = call @ocaml_gc_mmap(2147483648, 0)
-    store s+32, b32 as i64
-    store s+48, 2147483648 as i64
+    store s+32, b32
+    store s+48, 2147483648
     b56 = call @ocaml_gc_mmap(2147483648, 0)
-    store s+56, b56 as i64
-    store s+72, 2147483648 as i64
+    store s+56, b56
+    store s+72, 2147483648
     b80 = call @ocaml_gc_mmap(2147483648, 0)
-    store s+80, b80 as i64
-    store s+96, 2147483648 as i64
+    store s+80, b80
+    store s+96, 2147483648
     return s
 
 @ocaml_m_release(s: i64) -> void:
@@ -23201,45 +23201,45 @@ L_ENTRY:
     // under a MiB stay, because a program marshalling small values
     // in a loop should not pay four mmaps a call for pages it is
     // about to touch again.
-    flags = load st+128 as i64
+    flags = load st+128
     noret = and flags, 16
     br noret -> L_POOL, L_R8
 L_R8:
-    com = load s+16 as i64
+    com = load s+16
     big = sge com, 1048576
     br big -> L_R8G, L_R32
 L_R8G:
-    base = load s+8 as i64
+    base = load s+8
     hi = add base, com
     w = call @ocaml_gc_return_span(st, base, hi, 1)
 L_R32:
-    com = load s+40 as i64
+    com = load s+40
     big = sge com, 1048576
     br big -> L_R32G, L_R56
 L_R32G:
-    base = load s+32 as i64
+    base = load s+32
     hi = add base, com
     w = call @ocaml_gc_return_span(st, base, hi, 1)
 L_R56:
-    com = load s+64 as i64
+    com = load s+64
     big = sge com, 1048576
     br big -> L_R56G, L_R80
 L_R56G:
-    base = load s+56 as i64
+    base = load s+56
     hi = add base, com
     w = call @ocaml_gc_return_span(st, base, hi, 1)
 L_R80:
-    com = load s+88 as i64
+    com = load s+88
     big = sge com, 1048576
     br big -> L_R80G, L_POOL
 L_R80G:
-    base = load s+80 as i64
+    base = load s+80
     hi = add base, com
     w = call @ocaml_gc_return_span(st, base, hi, 1)
 L_POOL:
-    h = load st+1216 as i64
-    store s+0, h as i64
-    store st+1216, s as i64
+    h = load st+1216
+    store s+0, h
+    store st+1216, s
     return
 
 // Commit a region up to need bytes, doubling from 64KiB, and answer
@@ -23248,12 +23248,12 @@ L_POOL:
 @ocaml_m_ensure(s: i64, off: i64, need: i64) -> i64:
 L_ENTRY:
     r = add s, off
-    base = load r+0 as i64
-    com = load r+8 as i64
+    base = load r+0
+    com = load r+8
     ok = sge com, need
     br ok -> L_OK, L_GROW
 L_GROW:
-    res = load r+16 as i64
+    res = load r+16
     over = sgt need, res
     br over -> L_OVER, L_1
 L_OVER:
@@ -23284,7 +23284,7 @@ L_BADP:
     q = call @ocaml_gc_fatal_num(&OCAML_GC_MPROTECT, 46, e)
     return 0
 L_ST:
-    store r+8, com as i64
+    store r+8, com
 L_OK:
     return base
 
@@ -23292,19 +23292,19 @@ L_OK:
 // against the committed size and a store; growth is the rare call.
 @ocaml_m_byte(s: i64, c: i64) -> void:
 L_ENTRY:
-    len = load s+104 as i64
-    com = load s+16 as i64
+    len = load s+104
+    com = load s+16
     ok = slt len, com
     br ok -> L_OK, L_GROW
 L_GROW:
     need = add len, 1
     b = call @ocaml_m_ensure(s, 8, need)
 L_OK:
-    base = load s+8 as i64
+    base = load s+8
     p = add base, len
     store p+0, c as u8
     len = add len, 1
-    store s+104, len as i64
+    store s+104, len
     return
 
 // Big-endian, the way every multi-byte number in the format goes out except the doubles themselves.
@@ -23327,22 +23327,22 @@ L_DONE:
 // Push (value, kind) on the writer stack; kind 1 is a raw code address, not a value.
 @ocaml_m_push(s: i64, v: i64, kind: i64) -> void:
 L_ENTRY:
-    sp = load s+112 as i64
+    sp = load s+112
     need = add sp, 1
     need = shl need, 4
-    com = load s+40 as i64
+    com = load s+40
     ok = sge com, need
     br ok -> L_OK, L_GROW
 L_GROW:
     b = call @ocaml_m_ensure(s, 32, need)
 L_OK:
-    base = load s+32 as i64
+    base = load s+32
     off = shl sp, 4
     p = add base, off
-    store p+0, v as i64
-    store p+8, kind as i64
+    store p+0, v
+    store p+8, kind
     sp = add sp, 1
-    store s+112, sp as i64
+    store s+112, sp
     return
 
 // The sharing table: open addressing on the address itself, which
@@ -23356,17 +23356,17 @@ L_OK:
 // the old table stays readable while the new one fills.
 @ocaml_m_seen(s: i64, addr: i64) -> i64:
 L_ENTRY:
-    used = load s+176 as i64
-    cap = load s+168 as i64
+    used = load s+176
+    cap = load s+168
     a = add used, 1
     a = mul a, 10
     b = mul cap, 7
     full = sgt a, b
     br full -> L_REHASH, L_PROBE
 L_REHASH:
-    old = load s+160 as i64
+    old = load s+160
     oldcap = add cap, 0
-    off = load s+184 as i64
+    off = load s+184
     is56 = eq off, 56
     br is56 -> L_TO80, L_TO56
 L_TO80:
@@ -23375,12 +23375,12 @@ L_TO80:
 L_TO56:
     off = 56
 L_NEW:
-    store s+184, off as i64
+    store s+184, off
     cap = shl cap, 1
-    store s+168, cap as i64
+    store s+168, cap
     need = shl cap, 4
     base = call @ocaml_m_ensure(s, off, need)
-    store s+160, base as i64
+    store s+160, base
     m = call @memset(&base, 0, need)
     i = 0
 L_RC:
@@ -23389,17 +23389,17 @@ L_RC:
 L_RB:
     o = shl i, 4
     p = add old, o
-    k = load p+0 as i64
+    k = load p+0
     i = add i, 1
     z = eq k, 0
     br z -> L_RC, L_RPUT
 L_RPUT:
-    pos = load p+8 as i64
+    pos = load p+8
     h = call @ocaml_m_hash(k, cap)
 L_RP:
     o = shl h, 4
     q = add base, o
-    kk = load q+0 as i64
+    kk = load q+0
     z = eq kk, 0
     br z -> L_RSTORE, L_RNEXT
 L_RNEXT:
@@ -23408,17 +23408,17 @@ L_RNEXT:
     h = and h, mask
     jmp L_RP
 L_RSTORE:
-    store q+0, k as i64
-    store q+8, pos as i64
+    store q+0, k
+    store q+8, pos
     jmp L_RC
 L_PROBE:
-    base = load s+160 as i64
-    cap = load s+168 as i64
+    base = load s+160
+    cap = load s+168
     h = call @ocaml_m_hash(addr, cap)
 L_P:
     o = shl h, 4
     q = add base, o
-    k = load q+0 as i64
+    k = load q+0
     z = eq k, 0
     br z -> L_NEW2, L_CHK
 L_CHK:
@@ -23430,15 +23430,15 @@ L_NEXT:
     h = and h, mask
     jmp L_P
 L_HIT:
-    pos = load q+8 as i64
+    pos = load q+8
     return pos
 L_NEW2:
-    store q+0, addr as i64
-    objs = load s+120 as i64
-    store q+8, objs as i64
-    used = load s+176 as i64
+    store q+0, addr
+    objs = load s+120
+    store q+8, objs
+    used = load s+176
     used = add used, 1
-    store s+176, used as i64
+    store s+176, used
     return -1
 
 // Addresses are 16-aligned and clustered, so the hash drops the
@@ -23507,7 +23507,7 @@ L_64:
 // for the compat-32 refusal, 0 when the bytes went out.
 @ocaml_m_int(s: i64, n: i64) -> i64:
 L_ENTRY:
-    flags = load s+144 as i64
+    flags = load s+144
     compat = and flags, 4
     br compat -> L_CHK, L_GO
 L_CHK:
@@ -23580,35 +23580,35 @@ L_I64:
 L_ENTRY:
     s = call @ocaml_m_scratch()
     fr = call @ocaml_gc_shadow_push(2)
-    store fr+0, v0 as i64
-    store s+192, fr as i64
-    store s+144, flags as i64
-    store s+104, 20 as i64
-    store s+112, 0 as i64
-    store s+120, 0 as i64
-    store s+128, 0 as i64
-    store s+136, 0 as i64
-    store s+152, 0 as i64
-    store s+176, 0 as i64
-    store s+168, 1024 as i64
-    store s+184, 56 as i64
+    store fr+0, v0
+    store s+192, fr
+    store s+144, flags
+    store s+104, 20
+    store s+112, 0
+    store s+120, 0
+    store s+128, 0
+    store s+136, 0
+    store s+152, 0
+    store s+176, 0
+    store s+168, 1024
+    store s+184, 56
     bb = call @ocaml_m_ensure(s, 8, 65536)
     tb = call @ocaml_m_ensure(s, 56, 16384)
-    store s+160, tb as i64
+    store s+160, tb
     m = call @memset(&tb, 0, 16384)
     call @ocaml_m_push(s, v0, 0)
 L_LOOP:
-    sp = load s+112 as i64
+    sp = load s+112
     z = eq sp, 0
     br z -> L_FINISH, L_POP
 L_POP:
     sp = sub sp, 1
-    store s+112, sp as i64
-    base = load s+32 as i64
+    store s+112, sp
+    base = load s+32
     off = shl sp, 4
     p = add base, off
-    v = load p+0 as i64
-    kind = load p+8 as i64
+    v = load p+0
+    kind = load p+8
     br kind -> L_CODE, L_FWD
 L_CODE:
     call @ocaml_m_byte(s, 16)
@@ -23623,7 +23623,7 @@ L_F1:
     z = eq v, 0
     br z -> L_INT, L_F2
 L_F2:
-    h = load v-8 as i64
+    h = load v-8
     tag = and h, 255
     f = eq tag, 250
     br f -> L_F3, L_BLOCK
@@ -23632,17 +23632,17 @@ L_F3:
     a = sge size, 1
     br a -> L_F4, L_BLOCK
 L_F4:
-    v = load v+0 as i64
+    v = load v+0
     jmp L_FWD
 L_INT:
     n = ashr v, 1
     e = call @ocaml_m_int(s, n)
     br e -> L_ERR1, L_LOOP
 L_ERR1:
-    store s+152, 1 as i64
+    store s+152, 1
     jmp L_FAIL
 L_BLOCK:
-    h = load v-8 as i64
+    h = load v-8
     tag = and h, 255
     size = lshr h, 10
     z = eq size, 0
@@ -23651,7 +23651,7 @@ L_ATOM:
     call @ocaml_m_header(s, tag, 0)
     jmp L_LOOP
 L_SHARE:
-    flags = load s+144 as i64
+    flags = load s+144
     sharing = and flags, 1
     br sharing -> L_SEEN, L_EMIT
 L_SEEN:
@@ -23659,7 +23659,7 @@ L_SEEN:
     a = sge pos, 0
     br a -> L_SHARED, L_EMIT
 L_SHARED:
-    objs = load s+120 as i64
+    objs = load s+120
     d = sub objs, pos
     a = slt d, 256
     br a -> L_SH1, L_SH2C
@@ -23708,15 +23708,15 @@ L_N6:
     br a -> L_CLOS, L_N7
 L_N7:
     c1 = add size, 1
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, c1
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, c1
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_header(s, tag, size)
     i = sub size, 1
 L_PF:
@@ -23725,7 +23725,7 @@ L_PF:
 L_PFB:
     o = shl i, 3
     q = add v, o
-    fv = load q+0 as i64
+    fv = load q+0
     call @ocaml_m_push(s, fv, 0)
     i = sub i, 1
     jmp L_PF
@@ -23737,15 +23737,15 @@ L_STR:
     a64 = add len, 8
     a64 = lshr a64, 3
     a64 = add a64, 1
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, a32
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, a64
-    store s+136, t64 as i64
+    store s+136, t64
     a = slt len, 32
     br a -> L_STR1, L_STR2C
 L_STR1:
@@ -23763,46 +23763,46 @@ L_STR4:
     call @ocaml_m_byte(s, 10)
     call @ocaml_m_be(s, 4, len)
 L_STRCOPY:
-    blen = load s+104 as i64
+    blen = load s+104
     need = add blen, len
-    com = load s+16 as i64
+    com = load s+16
     ok = sge com, need
     br ok -> L_SC1, L_SCG
 L_SCG:
     bb = call @ocaml_m_ensure(s, 8, need)
 L_SC1:
-    bb = load s+8 as i64
+    bb = load s+8
     dst = add bb, blen
     r = call @memmove(&dst, &v, len)
-    store s+104, need as i64
+    store s+104, need
     jmp L_LOOP
 L_DBL:
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, 3
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, 2
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_byte(s, 12)
-    bits = load v+0 as i64
+    bits = load v+0
     call @ocaml_m_double(s, bits)
     jmp L_LOOP
 L_DARR:
     a32 = shl size, 1
     a32 = add a32, 1
     a64 = add size, 1
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, a32
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, a64
-    store s+136, t64 as i64
+    store s+136, t64
     a = slt size, 256
     br a -> L_DA1, L_DA4
 L_DA1:
@@ -23820,13 +23820,13 @@ L_DAC:
 L_DAB:
     o = shl i, 3
     q = add v, o
-    bits = load q+0 as i64
+    bits = load q+0
     call @ocaml_m_double(s, bits)
     i = add i, 1
     jmp L_DAC
 L_CUSTOM:
-    ckind = load v+0 as i64
-    n = load v+8 as i64
+    ckind = load v+0
+    n = load v+8
     call @ocaml_m_byte(s, 25)
     a = eq ckind, 32
     br a -> L_C32, L_C2
@@ -23837,48 +23837,48 @@ L_C3:
     a = eq ckind, 65
     br a -> L_C65, L_CBAD
 L_CBAD:
-    store s+152, 2 as i64
+    store s+152, 2
     jmp L_FAIL
 L_C32:
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, 3
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, 3
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_byte(s, 95)
     call @ocaml_m_byte(s, 105)
     call @ocaml_m_byte(s, 0)
     call @ocaml_m_be(s, 4, n)
     jmp L_LOOP
 L_C64:
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, 4
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, 3
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_byte(s, 95)
     call @ocaml_m_byte(s, 106)
     call @ocaml_m_byte(s, 0)
     call @ocaml_m_be(s, 8, n)
     jmp L_LOOP
 L_C65:
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, 3
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, 3
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_byte(s, 95)
     call @ocaml_m_byte(s, 110)
     call @ocaml_m_byte(s, 0)
@@ -23896,26 +23896,26 @@ L_C65L:
     call @ocaml_m_be(s, 8, n)
     jmp L_LOOP
 L_ABS:
-    store s+152, 3 as i64
+    store s+152, 3
     jmp L_FAIL
 L_CLOS:
-    flags = load s+144 as i64
+    flags = load s+144
     a = and flags, 2
     br a -> L_CLOSGO, L_CLOSBAD
 L_CLOSBAD:
-    store s+152, 4 as i64
+    store s+152, 4
     jmp L_FAIL
 L_CLOSGO:
     c1 = add size, 1
-    objs = load s+120 as i64
+    objs = load s+120
     objs = add objs, 1
-    store s+120, objs as i64
-    t32 = load s+128 as i64
+    store s+120, objs
+    t32 = load s+128
     t32 = add t32, c1
-    store s+128, t32 as i64
-    t64 = load s+136 as i64
+    store s+128, t32
+    t64 = load s+136
     t64 = add t64, c1
-    store s+136, t64 as i64
+    store s+136, t64
     call @ocaml_m_header(s, tag, size)
     i = sub size, 1
 L_CF:
@@ -23924,20 +23924,20 @@ L_CF:
 L_CFB:
     o = shl i, 3
     q = add v, o
-    fv = load q+0 as i64
+    fv = load q+0
     call @ocaml_m_push(s, fv, 0)
     i = sub i, 1
     jmp L_CF
 L_CFDONE:
-    code = load v+0 as i64
+    code = load v+0
     call @ocaml_m_push(s, code, 1)
     jmp L_LOOP
 L_FINISH:
-    blen = load s+104 as i64
+    blen = load s+104
     dlen = sub blen, 20
-    objs = load s+120 as i64
-    t32 = load s+128 as i64
-    t64 = load s+136 as i64
+    objs = load s+120
+    t32 = load s+128
+    t64 = load s+136
     a = sgt dlen, 4294967295
     br a -> L_TOOBIG, L_F8
 L_F8:
@@ -23952,10 +23952,10 @@ L_F10:
 L_F11:
     jmp L_HDR
 L_TOOBIG:
-    store s+152, 5 as i64
+    store s+152, 5
     jmp L_FAIL
 L_HDR:
-    bb = load s+8 as i64
+    bb = load s+8
     t = lshr 2224400062, 24
     t = and t, 255
     store bb+0, t as u8
@@ -23980,7 +23980,7 @@ L_HDR:
     t = lshr dlen, 0
     t = and t, 255
     store bb+7, t as u8
-    flags = load s+144 as i64
+    flags = load s+144
     sharing = and flags, 1
     br sharing -> L_H1, L_H0
 L_H0:
@@ -24023,13 +24023,13 @@ L_H1:
     t = and t, 255
     store bb+19, t as u8
     outb = call @ocaml_bytes_alloc(blen)
-    store fr+8, outb as i64
+    store fr+8, outb
     r = call @memmove(&outb, &bb, blen)
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
     return outb
 L_FAIL:
-    e = load s+152 as i64
+    e = load s+152
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
     e = shl e, 1
@@ -24043,23 +24043,23 @@ L_FAIL:
 // reaching an allocation.
 @ocaml_mi_byte(s: i64) -> i64:
 L_ENTRY:
-    pos = load s+104 as i64
-    end = load s+128 as i64
+    pos = load s+104
+    end = load s+128
     a = sge pos, end
     br a -> L_BAD, L_OK
 L_BAD:
-    store s+152, 1 as i64
+    store s+152, 1
     return 0
 L_OK:
     // The input bytes come out of the reader's frame on every
     // byte, not out of a scratch copy taken before the first
     // allocation: the frame is what a collector updates.
-    fr = load s+192 as i64
-    bb = load fr+8 as i64
+    fr = load s+192
+    bb = load fr+8
     p = add bb, pos
     c = load p+0 as u8
     pos = add pos, 1
-    store s+104, pos as i64
+    store s+104, pos
     return c
 
 @ocaml_mi_be(s: i64, nbytes: i64) -> i64:
@@ -24113,13 +24113,13 @@ L_DONE:
 @ocaml_m_unregister(s: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
-    head = load st+976 as i64
+    head = load st+976
     mine = eq head, s
     br mine -> L_HEAD, L_WALK
 L_HEAD:
-    nxt = load s+200 as i64
-    store st+976, nxt as i64
-    store s+200, 0 as i64
+    nxt = load s+200
+    store st+976, nxt
+    store s+200, 0
     return
 L_WALK:
     cur = add head, 0
@@ -24127,16 +24127,16 @@ L_C:
     z = eq cur, 0
     br z -> L_E, L_B
 L_B:
-    nxt = load cur+200 as i64
+    nxt = load cur+200
     hit = eq nxt, s
     br hit -> L_CUT, L_N
 L_N:
     cur = add nxt, 0
     jmp L_C
 L_CUT:
-    nxt2 = load s+200 as i64
-    store cur+200, nxt2 as i64
-    store s+200, 0 as i64
+    nxt2 = load s+200
+    store cur+200, nxt2
+    store s+200, 0
 L_E:
     return
 
@@ -24149,7 +24149,7 @@ L_ENTRY:
     // because the reader has no clean way to abandon half a graph;
     // that line is stated in the design and here.
     gst = call @ocaml_gc_state()
-    cap = load gst+120 as i64
+    cap = load gst+120
     capw = lshr cap, 3
     lb = mul nobjs, 2
     db = lshr dlen, 3
@@ -24162,10 +24162,10 @@ L_OOM:
 L_GO:
     s = call @ocaml_m_scratch()
     fr = call @ocaml_gc_shadow_push(4)
-    store fr+8, buf as i64
-    store fr+16, atoms as i64
-    store fr+24, errb as i64
-    store s+192, fr as i64
+    store fr+8, buf
+    store fr+16, atoms
+    store fr+24, errb
+    store s+192, fr
     // s+200 and s+208 used to copy the input and the atom table
     // into scratch, where no collector would ever update them.
     // Both live only in the frame now and every use reads them
@@ -24180,19 +24180,19 @@ L_GO:
     // its own; counts start at zero below before any allocation
     // can collect, and both exits unlink before releasing.
     mst = call @ocaml_gc_state()
-    store s+120, 0 as i64
-    store s+112, 0 as i64
-    mhead = load mst+976 as i64
-    store s+200, mhead as i64
-    store mst+976, s as i64
-    store s+104, start as i64
+    store s+120, 0
+    store s+112, 0
+    mhead = load mst+976
+    store s+200, mhead
+    store mst+976, s
+    store s+104, start
     end = add start, dlen
-    store s+128, end as i64
-    store s+136, nobjs as i64
-    store s+120, 0 as i64
-    store s+112, 0 as i64
-    store s+152, 0 as i64
-    store s+216, 0 as i64
+    store s+128, end
+    store s+136, nobjs
+    store s+120, 0
+    store s+112, 0
+    store s+152, 0
+    store s+216, 0
     need = shl nobjs, 3
     a = slt need, 4096
     br a -> L_N1, L_N2
@@ -24202,16 +24202,16 @@ L_N2:
     ob = call @ocaml_m_ensure(s, 8, need)
     sb = call @ocaml_m_ensure(s, 32, 65536)
 L_LOOP:
-    have = load s+216 as i64
+    have = load s+216
     z = eq have, 0
     br z -> L_HEAD, L_L1
 L_L1:
-    sp = load s+112 as i64
+    sp = load s+112
     z = eq sp, 0
     br z -> L_DONE, L_HEAD
 L_HEAD:
     c = call @ocaml_mi_byte(s)
-    e = load s+152 as i64
+    e = load s+152
     br e -> L_FAIL, L_H1
 L_H1:
     a = sge c, 128
@@ -24302,7 +24302,7 @@ L_D36:
     br a -> L_CUST, L_D37
 L_D37:
 L_BAD:
-    store s+152, 1 as i64
+    store s+152, 1
     jmp L_FAIL
 L_SMALLBLK:
     tag = and c, 15
@@ -24311,10 +24311,10 @@ L_SMALLBLK:
     z = eq size, 0
     br z -> L_SB0, L_SB1
 L_SB0:
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    hv = load q+0 as i64
+    hv = load q+0
     a = and hv, 1
     br a -> L_AT38, L_ATM40
 L_ATM40:
@@ -24322,35 +24322,35 @@ L_ATM40:
     br z -> L_AT38, L_ATD39
 L_AT38:
     hv = call @ocaml_alloc_major(0, tag)
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    store q+0, hv as i64
+    store q+0, hv
 L_ATD39:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_SB1:
     hv = call @ocaml_alloc(size, tag)
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG41, L_REGD42
 L_REG41:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD42:
-    store s+224, 2 as i64
-    store s+232, size as i64
+    store s+224, 2
+    store s+232, size
     jmp L_DELIVER
 L_SMALLINT:
     n = and c, 63
     hv = shl n, 1
     hv = or hv, 1
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_SMALLSTR:
     len = and c, 31
@@ -24361,7 +24361,7 @@ L_I8:
     n = ashr n, 56
     hv = shl n, 1
     hv = or hv, 1
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_I16:
     n = call @ocaml_mi_be(s, 2)
@@ -24369,7 +24369,7 @@ L_I16:
     n = ashr n, 48
     hv = shl n, 1
     hv = or hv, 1
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_I32:
     n = call @ocaml_mi_be(s, 4)
@@ -24377,7 +24377,7 @@ L_I32:
     n = ashr n, 32
     hv = shl n, 1
     hv = or hv, 1
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_I64:
     n = call @ocaml_mi_be(s, 8)
@@ -24385,7 +24385,7 @@ L_I64:
     n = ashr n, 1
     hv = shl n, 1
     hv = or hv, 1
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_SH1:
     d = call @ocaml_mi_byte(s)
@@ -24402,7 +24402,7 @@ L_SH8:
     d = ashr d, 1
     jmp L_SHARED
 L_SHARED:
-    nreg = load s+120 as i64
+    nreg = load s+120
     a = sle d, 0
     br a -> L_BAD, L_SHC1
 L_SHC1:
@@ -24410,11 +24410,11 @@ L_SHC1:
     a = slt pos2, 0
     br a -> L_BAD, L_SHC2
 L_SHC2:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl pos2, 3
     q = add ob, o
-    hv = load q+0 as i64
-    store s+224, 0 as i64
+    hv = load q+0
+    store s+224, 0
     jmp L_DELIVER
 L_BLK32:
     hh = call @ocaml_mi_be(s, 4)
@@ -24429,8 +24429,8 @@ L_BLK:
     a = slt size, 0
     br a -> L_BAD, L_B1
 L_B1:
-    pos = load s+104 as i64
-    end = load s+128 as i64
+    pos = load s+104
+    end = load s+128
     rem = sub end, pos
     a = sgt size, rem
     br a -> L_BAD, L_B2
@@ -24438,10 +24438,10 @@ L_B2:
     z = eq size, 0
     br z -> L_B0, L_B3
 L_B0:
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    hv = load q+0 as i64
+    hv = load q+0
     a = and hv, 1
     br a -> L_AT43, L_ATM45
 L_ATM45:
@@ -24449,32 +24449,32 @@ L_ATM45:
     br z -> L_AT43, L_ATD44
 L_AT43:
     hv = call @ocaml_alloc_major(0, tag)
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    store q+0, hv as i64
+    store q+0, hv
 L_ATD44:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_B3:
     a = sge tag, 251
     br a -> L_BAD, L_B4
 L_B4:
     hv = call @ocaml_alloc(size, tag)
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG46, L_REGD47
 L_REG46:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD47:
-    store s+224, 2 as i64
-    store s+232, size as i64
+    store s+224, 2
+    store s+232, size
     jmp L_DELIVER
 L_STR1:
     len = call @ocaml_mi_byte(s)
@@ -24490,35 +24490,35 @@ L_STRING:
     a = slt len, 0
     br a -> L_BAD, L_ST1
 L_ST1:
-    pos = load s+104 as i64
-    end = load s+128 as i64
+    pos = load s+104
+    end = load s+128
     rem = sub end, pos
     a = sgt len, rem
     br a -> L_BAD, L_ST2
 L_ST2:
-    e = load s+152 as i64
+    e = load s+152
     br e -> L_FAIL, L_ST3
 L_ST3:
     hv = call @ocaml_bytes_alloc(len)
-    bb = load fr+8 as i64
-    pos = load s+104 as i64
+    bb = load fr+8
+    pos = load s+104
     src = add bb, pos
     r = call @memmove(&hv, &src, len)
     pos = add pos, len
-    store s+104, pos as i64
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    store s+104, pos
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG48, L_REGD49
 L_REG48:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD49:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_DBLB:
     bits = call @ocaml_mi_double(s, 0)
@@ -24527,20 +24527,20 @@ L_DBLL:
     bits = call @ocaml_mi_double(s, 1)
 L_DBL:
     hv = call @ocaml_alloc(1, 253)
-    store hv+0, bits as i64
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    store hv+0, bits
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG50, L_REGD51
 L_REG50:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD51:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_DA:
     little = 0
@@ -24584,8 +24584,8 @@ L_DAGO:
     a = slt n, 0
     br a -> L_BAD, L_DAG1
 L_DAG1:
-    pos = load s+104 as i64
-    end = load s+128 as i64
+    pos = load s+104
+    end = load s+128
     rem = sub end, pos
     rem = lshr rem, 3
     a = sgt n, rem
@@ -24595,10 +24595,10 @@ L_DAG2:
     br z -> L_DA0, L_DAG3
 L_DA0:
     tag = 0
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    hv = load q+0 as i64
+    hv = load q+0
     a = and hv, 1
     br a -> L_AT55, L_ATM57
 L_ATM57:
@@ -24606,26 +24606,26 @@ L_ATM57:
     br z -> L_AT55, L_ATD56
 L_AT55:
     hv = call @ocaml_alloc_major(0, tag)
-    at = load fr+16 as i64
+    at = load fr+16
     o = shl tag, 3
     q = add at, o
-    store q+0, hv as i64
+    store q+0, hv
 L_ATD56:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_DAG3:
     hv = call @ocaml_alloc(n, 254)
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG58, L_REGD59
 L_REG58:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD59:
     i = 0
 L_DAF:
@@ -24635,11 +24635,11 @@ L_DAFB:
     bits = call @ocaml_mi_double(s, little)
     o = shl i, 3
     q = add hv, o
-    store q+0, bits as i64
+    store q+0, bits
     i = add i, 1
     jmp L_DAF
 L_DAFD:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_CODE:
     x = call @ocaml_mi_be(s, 4)
@@ -24648,10 +24648,10 @@ L_CODE:
     a = eq marker, 8026366083498603361
     br a -> L_CODEOK, L_CODEBAD
 L_CODEBAD:
-    store s+152, 3 as i64
+    store s+152, 3
     jmp L_FAIL
 L_CODEOK:
-    store s+224, 1 as i64
+    store s+224, 1
     jmp L_DELIVER
 L_CUSTF:
     fixed = 1
@@ -24696,7 +24696,7 @@ L_CK4:
     a = eq ch1, 110
     br a -> L_CN, L_CUNKNOWN
 L_CUNKNOWN:
-    store s+152, 2 as i64
+    store s+152, 2
     jmp L_FAIL
 L_CI:
     n = call @ocaml_mi_be(s, 4)
@@ -24726,45 +24726,45 @@ L_CN2:
     ckind = 65
 L_CMAKE:
     hv = call @ocaml_alloc(2, 255)
-    store hv+0, ckind as i64
-    store hv+8, n as i64
-    nreg = load s+120 as i64
-    ocap = load s+136 as i64
+    store hv+0, ckind
+    store hv+8, n
+    nreg = load s+120
+    ocap = load s+136
     a = slt nreg, ocap
     br a -> L_REG60, L_REGD61
 L_REG60:
-    ob = load s+8 as i64
+    ob = load s+8
     o = shl nreg, 3
     q = add ob, o
-    store q+0, hv as i64
+    store q+0, hv
     nreg = add nreg, 1
-    store s+120, nreg as i64
+    store s+120, nreg
 L_REGD61:
-    store s+224, 0 as i64
+    store s+224, 0
     jmp L_DELIVER
 L_DELIVER:
-    e = load s+152 as i64
+    e = load s+152
     br e -> L_FAIL, L_DV1
 L_DV1:
-    hkind = load s+224 as i64
-    sp = load s+112 as i64
+    hkind = load s+224
+    sp = load s+112
     z = eq sp, 0
     br z -> L_ROOT, L_PARENT
 L_ROOT:
     a = eq hkind, 1
     br a -> L_BAD, L_ROOT1
 L_ROOT1:
-    store fr+0, hv as i64
-    store s+216, 1 as i64
+    store fr+0, hv
+    store s+216, 1
     jmp L_AFTER
 L_PARENT:
     top = sub sp, 1
-    sb = load s+32 as i64
+    sb = load s+32
     o = shl top, 5
     p = add sb, o
-    b = load p+0 as i64
-    k = load p+8 as i64
-    fsize = load p+16 as i64
+    b = load p+0
+    k = load p+8
+    fsize = load p+16
     o = shl k, 3
     q = add b, o
     // The parent may have been promoted while its later fields
@@ -24774,7 +24774,7 @@ L_PARENT:
     code = eq hkind, 1
     br code -> L_CODEW, L_MODW
 L_CODEW:
-    store q+0, hv as i64
+    store q+0, hv
     jmp L_K
 L_MODW:
     call @ocaml_modify(q, hv)
@@ -24783,42 +24783,42 @@ L_K:
     a = sge k, fsize
     br a -> L_POPF, L_KEEPF
 L_POPF:
-    store s+112, top as i64
+    store s+112, top
     jmp L_AFTER
 L_KEEPF:
-    store p+8, k as i64
+    store p+8, k
 L_AFTER:
     a = eq hkind, 2
     br a -> L_PUSHF, L_LOOP
 L_PUSHF:
-    sp = load s+112 as i64
+    sp = load s+112
     need = add sp, 1
     need = shl need, 5
-    com = load s+40 as i64
+    com = load s+40
     ok = sge com, need
     br ok -> L_PF1, L_PFG
 L_PFG:
     sb = call @ocaml_m_ensure(s, 32, need)
 L_PF1:
-    sb = load s+32 as i64
+    sb = load s+32
     o = shl sp, 5
     p = add sb, o
-    store p+0, hv as i64
-    store p+8, 0 as i64
-    hsize = load s+232 as i64
-    store p+16, hsize as i64
+    store p+0, hv
+    store p+8, 0
+    hsize = load s+232
+    store p+16, hsize
     sp = add sp, 1
-    store s+112, sp as i64
+    store s+112, sp
     jmp L_LOOP
 L_DONE:
-    root = load fr+0 as i64
+    root = load fr+0
     call @ocaml_m_unregister(s)
     call @ocaml_m_release(s)
     call @ocaml_gc_shadow_restore(fr)
     return root
 L_FAIL:
-    e = load s+152 as i64
-    errb = load fr+24 as i64
+    e = load s+152
+    errb = load fr+24
     store errb+0, e as u8
     call @ocaml_m_unregister(s)
     call @ocaml_m_release(s)
@@ -25138,7 +25138,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
              (fun i id ->
                let v = rename (Ident.name id) in
                Hashtbl.add g.carry_fields v (carry_param, 8 * i);
-               emit_value g "%s = load %s+%d as i64" v carry_param (8 * i);
+               emit_value g "%s = load %s+%d" v carry_param (8 * i);
                (id, Reg v))
              ids);
     let progressed = ref false in
@@ -25304,12 +25304,20 @@ let drop_settled_bounce_tests facts text =
       | _ -> None
     in
     let flag_load s =
-      match find s " = load " with
-      | Some i when starts_at s 0 "    " && ends s "+0 as i64" ->
+      (* The flag load spells its width or not: the frontend stopped
+         writing the default i64 suffix, but text recorded before
+         that still carries it, and this recognizer reads both. *)
+      let suffix =
+        if ends s "+0 as i64" then Some "+0 as i64"
+        else if ends s "+0" then Some "+0"
+        else None
+      in
+      match (find s " = load ", suffix) with
+      | Some i, Some suffix when starts_at s 0 "    " ->
           let j = i + String.length " = load " in
           Some
             ( String.sub s 4 (i - 4),
-              String.sub s j (String.length s - String.length "+0 as i64" - j) )
+              String.sub s j (String.length s - String.length suffix - j) )
       | _ -> None
     in
     let bounce_branch s =
@@ -25480,13 +25488,13 @@ let drain_bodies () =
       List.mapi
         (fun i id ->
           let v = rename (Ident.name id) in
-          emit_value g "%s = load %s+%d as i64" v clos (8 * (3 + i));
+          emit_value g "%s = load %s+%d" v clos (8 * (3 + i));
           (id, Reg v))
         cd.cd_captures
     in
     let regs = List.map (fun p -> rename p.p_name) cd.cd_params in
     List.iteri
-      (fun i r -> emit_value g "%s = load %s+%d as i64" r argp (8 * i))
+      (fun i r -> emit_value g "%s = load %s+%d" r argp (8 * i))
       regs;
     let env =
       List.filter_map
@@ -25587,7 +25595,7 @@ let drain_bodies () =
        shrinks away takes the check with it. *)
     if g.shadow_n > 0 then
       Printf.bprintf bodies
-        "    v_shs = load %s+16576 as i64\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
+        "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
         bounce g.shadow_n;
     Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
@@ -25603,9 +25611,9 @@ let drain_bodies () =
          let lt = fresh_label g "TICK" and lo = fresh_label g "TICKOK" in
          let tick =
            Printf.sprintf
-             "    %s = load %s+16568 as i64\n\
+             "    %s = load %s+16568\n\
               \    %s = sub %s, 1\n\
-              \    store %s+16568, %s as i64\n\
+              \    store %s+16568, %s\n\
               \    %s = sle %s, 0\n\
               \    br %s -> %s, %s\n\
               %s:\n\
@@ -25646,7 +25654,7 @@ let print_init_func out (name, gb, carry_param, g) =
     Printf.bprintf out "    v_ab = stack_alloc %d\n" (8 * g.max_args);
   if g.shadow_n > 0 then
     Printf.bprintf out
-      "    v_shs = load %s+16576 as i64\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
+      "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
       gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (insert_reloads g (func_text g))
@@ -25839,7 +25847,7 @@ let link ~source_name ?layout_file fragments =
   List.iteri
     (fun i (_, display, unique) ->
       let id = make_exn_id f display (Some unique) in
-      emit f "store %s+%d, %s as i64" bounce (builtin_base_off + (8 * i)) id)
+      emit f "store %s+%d, %s" bounce (builtin_base_off + (8 * i)) id)
     builtins;
   f.handler <- Some "L_UNCAUGHT";
   let segment_funcs = ref [] in
@@ -25924,8 +25932,8 @@ let link ~source_name ?layout_file fragments =
   emit f "return 0";
   label f "L_UNCAUGHT";
   let saved_exn = fresh f in
-  emit_value f "%s = load %s+%d as i64" saved_exn bounce exn_val_off;
-  emit f "store %s+%d, 0 as i64" bounce exn_flag_off;
+  emit_value f "%s = load %s+%d" saved_exn bounce exn_val_off;
+  emit f "store %s+%d, 0" bounce exn_flag_off;
   f.handler <- None;
   (* Which printer reports an uncaught exception depends on whether
      the program mentions Printexc, because that is what stock does
@@ -25956,7 +25964,7 @@ let link ~source_name ?layout_file fragments =
          apply_regs f (runtime_value f Location.none "uncaught_cleanup")
            [ unit_reg f ]
        in
-       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "store %s+%d, %s" bounce exn_val_off saved_exn;
        emit f "call @ocaml_uncaught(%s)" bounce
    | Some l ->
        let clos = load_locn f [] Location.none l in
@@ -25974,7 +25982,7 @@ let link ~source_name ?layout_file fragments =
          apply_regs f (runtime_value f Location.none "uncaught_cleanup")
            [ unit_reg f ]
        in
-       emit f "store %s+%d, %s as i64" bounce exn_val_off saved_exn;
+       emit f "store %s+%d, %s" bounce exn_val_off saved_exn;
        emit f "call @ocaml_uncaught(%s)" bounce;
        label f l_done);
   emit f "call @ocaml_thr_exit_process(2)";
@@ -29912,6 +29920,108 @@ let library_cmi_dir () =
     (fun d -> Sys.file_exists (Filename.concat d "notty.cmi"))
     candidates
 
+
+(* Readable SA is a spelling, not a second compiler. The reserved
+   registers and labels spell short by default -- that is the
+   shipping, fast-compile form (18.1MB of ococ 0.1.181's SA was
+   spelling) -- and --readable-names (or OCAML_SA_READABLE_NAMES=1)
+   expands them back at the output boundary for debugging:
+   v_sh to v_shadow and its kin, v_ab to v_argbuf, v_gc to
+   v_gcstate, the L_SH_ and L_XR/L_XO_ labels to their long forms,
+   and the bounce parameter v_b_N to v_bounce_N. Expanding here,
+   after generation and DCE, keeps one spelling inside every cache,
+   digest and summary, so the two forms can never mix in a build;
+   the price is that the split index, which is byte offsets into
+   the short text, does not describe the expanded text, so a
+   readable build drops it and the splitter reads the text, slow
+   and correct. Whole identifiers only, and string literals and
+   comments pass through untouched, so a program that prints
+   "v_sh" still prints v_sh. The v_b_N expansion cannot collide
+   with a user binding named bounce: rename numbers are unique
+   within a unit, so v_bounce_N with that N was never minted. *)
+let readable_expand text =
+  let n = String.length text in
+  let b = Buffer.create (n + (n / 8)) in
+  let ident_start c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+  in
+  let ident_char c = ident_start c || (c >= '0' && c <= '9') in
+  let exact =
+    [ ("v_sh", "v_shadow"); ("v_shs", "v_shadow_st");
+      ("v_sht", "v_shadow_top"); ("v_shn", "v_shadow_nt");
+      ("v_she", "v_shadow_end"); ("v_sho", "v_shadow_over");
+      ("v_ab", "v_argbuf"); ("v_gc", "v_gcstate");
+      ("L_SH_OVER", "L_SHADOW_OVER"); ("L_SH_OK", "L_SHADOW_OK");
+      ("L_SH_DONE", "L_SHADOW_DONE"); ("L_SH_GO", "L_SHADOW_GO");
+      ("L_SH_RET", "L_SHADOW_RET"); ("L_XR", "L_EXNRET") ]
+  in
+  let digits_from word k =
+    let m = String.length word in
+    if k >= m then None
+    else begin
+      let rec all i =
+        i >= m || (word.[i] >= '0' && word.[i] <= '9' && all (i + 1))
+      in
+      if all k then Some (String.sub word k (m - k)) else None
+    end
+  in
+  let replacement word =
+    match List.assoc_opt word exact with
+    | Some r -> r
+    | None ->
+        if String.length word > 5 && String.sub word 0 5 = "L_XO_" then
+          match digits_from word 5 with
+          | Some d -> "L_EXNOK_" ^ d
+          | None -> word
+        else if String.length word > 4 && String.sub word 0 4 = "v_b_" then
+          match digits_from word 4 with
+          | Some d -> "v_bounce_" ^ d
+          | None -> word
+        else word
+  in
+  let rec loop i =
+    if i < n then begin
+      match text.[i] with
+      | '"' ->
+          Buffer.add_char b '"';
+          let rec str j =
+            if j >= n then j
+            else begin
+              Buffer.add_char b text.[j];
+              if text.[j] = '\\' && j + 1 < n then begin
+                Buffer.add_char b text.[j + 1];
+                str (j + 2)
+              end
+              else if text.[j] = '"' then j + 1
+              else str (j + 1)
+            end
+          in
+          loop (str (i + 1))
+      | '/' when i + 1 < n && text.[i + 1] = '/' ->
+          let rec com j =
+            if j < n && text.[j] <> '\n' then begin
+              Buffer.add_char b text.[j];
+              com (j + 1)
+            end
+            else j
+          in
+          loop (com i)
+      | c when ident_start c ->
+          let rec scan j =
+            if j < n && ident_char text.[j] then scan (j + 1) else j
+          in
+          let j = scan i in
+          Buffer.add_string b
+            (replacement (String.sub text i (j - i)));
+          loop j
+      | c ->
+          Buffer.add_char b c;
+          loop (i + 1)
+    end
+  in
+  loop 0;
+  Buffer.contents b
+
 let () =
   (* The edit build's frontend is a Marshal reader: 262 unit
      fragments and a few thousand DCE summaries land in this heap
@@ -29948,6 +30058,7 @@ let () =
   let dce = ref (not (env_on "OCAML_SA_NO_DCE")) in
   let dce_stats = ref (env_on "OCAML_SA_DCE_STATS") in
   let dce_only = ref false in
+  let readable_names = ref (env_on "OCAML_SA_READABLE_NAMES") in
   (* Stream the split index and the SA to stdout for the splitter,
      instead of writing the whole .sa beside the binary. On the big
      target that file is 150MB whose only reader was the splitter,
@@ -29979,6 +30090,7 @@ let () =
     | "--dce" :: rest -> dce := true; parse rest
     | "--dce-stats" :: rest -> dce_stats := true; parse rest
     | "--dce-only" :: rest -> dce_only := true; parse rest
+    | "--readable-names" :: rest -> readable_names := true; parse rest
     | "--split-stream" :: rest -> split_stream := true; parse rest
     | "--unit-cache" :: d :: rest -> unit_cache := Some d; parse rest
     | "--deps" :: d :: rest -> deps_file := Some d; parse rest
@@ -30007,7 +30119,7 @@ let () =
         parse rest
     | ("-h" | "--help") :: _ ->
         print_endline
-          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--split-stream] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
+          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--split-stream] [--readable-names] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
         exit 0
     | ("-version" | "--version") :: _ ->
         (* Keep in step with VERSION at the repository root: 0.1.0 was
@@ -30045,7 +30157,8 @@ let () =
       List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
       if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
       let oc = open_out_bin output in
-      output_string oc sa;
+      output_string oc
+        (if !readable_names then readable_expand sa else sa);
       close_out oc;
       exit 0
     end;
@@ -33101,24 +33214,36 @@ let () =
              first so the splitter slices rather than scans. An
              index DCE could not spell travels as length zero and
              the splitter reads the text, slow and correct, exactly
-             as a missing .idx did. *)
-          let index = Option.value split_index ~default:"" in
-          Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
-            (String.length index) (Buffer.length sa);
-          output_string stdout index;
-          Buffer.output_buffer stdout sa;
+             as a missing .idx did. A readable-names build drops
+             the index the same way: its offsets describe the
+             short spelling, not the expanded text. *)
+          if !readable_names then begin
+            let text = readable_expand (Buffer.contents sa) in
+            Printf.printf "ocaml-sa-split-stream 1 0 %d\n"
+              (String.length text);
+            output_string stdout text
+          end
+          else begin
+            let index = Option.value split_index ~default:"" in
+            Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
+              (String.length index) (Buffer.length sa);
+            output_string stdout index;
+            Buffer.output_buffer stdout sa
+          end;
           flush stdout)
     else
       time_it "write-sa" (fun () ->
           let oc = open_out_bin output in
-          Buffer.output_buffer oc sa;
+          if !readable_names then
+            output_string oc (readable_expand (Buffer.contents sa))
+          else Buffer.output_buffer oc sa;
           close_out oc;
           (* The split index travels with the .sa it describes, and a
              build that cannot spell one removes the last build's
              rather than leaving the splitter a stale map. The splitter
              checks the digest either way. *)
           let idx = output ^ ".idx" in
-          match split_index with
+          match (if !readable_names then None else split_index) with
           | Some index ->
               let oc = open_out_bin idx in
               output_string oc index;

@@ -238,9 +238,9 @@ TOP = re.compile(r"^    v_sht = add v_sh, (\d+)$")
 DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.*)$")
 CALL = re.compile(r"call @([A-Za-z0-9_]+)")
 REG = re.compile(r"\b(v_[A-Za-z0-9_]+|t\d+)\b")
-MIRROR_REG = re.compile(r"^store v_sh\+(\d+), ([A-Za-z_][A-Za-z0-9_]*) as i64$")
+MIRROR_REG = re.compile(r"^store v_sh\+(\d+), ([A-Za-z_][A-Za-z0-9_]*)$")
 RELOAD_REG = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_]*) = load v_sh\+(\d+) as i64$")
+    r"^([A-Za-z_][A-Za-z0-9_]*) = load v_sh\+(\d+)$")
 
 
 def check_shadow_reuse(name, func, body, fails):
@@ -477,10 +477,10 @@ def check_shadow_reuse(name, func, body, fails):
     return shared
 
 
-ENTRY_LOAD = "v_sh = load v_shs+40 as i64"
+ENTRY_LOAD = "v_sh = load v_shs+40"
 PUSH_STRIPPED = re.compile(
     r"^v_sh = call @ocaml_gc_shadow_push(?:_st\(v_shs, |\()(\d+)\)$")
-ZERO_STORE = re.compile(r"^store v_sh\+(\d+), 0 as i64$")
+ZERO_STORE = re.compile(r"^store v_sh\+(\d+), 0$")
 
 
 def check_shadow_entry(name, func, body, fails):
@@ -540,15 +540,15 @@ def check_shadow_entry(name, func, body, fails):
     n = int(m.group(1)) // 8
     want = [ENTRY_LOAD,
             f"v_shn = add v_sh, {8 * n}",
-            "v_she = load v_shs+48 as i64",
+            "v_she = load v_shs+48",
             "v_sho = sgt v_shn, v_she",
             "br v_sho -> L_SH_OVER, L_SH_OK",
             "L_SH_OVER:",
             f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {n})",
             "jmp L_SH_DONE",
             "L_SH_OK:",
-            "store v_shs+40, v_shn as i64",
-            ] + [f"store v_sh+{8 * slot}, 0 as i64"
+            "store v_shs+40, v_shn",
+            ] + [f"store v_sh+{8 * slot}, 0"
                  for slot in range(n)] + ["L_SH_DONE:",
             "br v_sh -> L_SH_GO, L_SH_RET",
             "L_SH_RET:", "return 1", "L_SH_GO:"]
@@ -671,14 +671,14 @@ def check_reload_counterexamples(fails):
     def body(bslot, reload=True):
         lines = ["L_ENTRY:",
                  "v_a = call @ocaml_alloc(1)",
-                 "store v_sh+0, v_a as i64",
+                 "store v_sh+0, v_a",
                  "t1 = call @ocaml_apply(v_a)",
                  "v_b = add t1, 0",
-                 f"store v_sh+{8 * bslot}, v_b as i64"]
+                 f"store v_sh+{8 * bslot}, v_b"]
         if reload:
-            lines.append("v_a = load v_sh+0 as i64")
-        lines += ["t2 = load v_a+0 as i64",
-                  "t3 = load v_b+0 as i64",
+            lines.append("v_a = load v_sh+0")
+        lines += ["t2 = load v_a+0",
+                  "t3 = load v_b+0",
                   "t4 = add t2, t3",
                   "return t4"]
         return lines
@@ -695,7 +695,7 @@ def check_reload_counterexamples(fails):
     if not any("stale v_a" in f for f in stale):
         fails.append(f"self: a stale use without a reload passed: {stale}")
     wrong = body(1)
-    wrong[6] = "v_a = load v_sh+8 as i64"
+    wrong[6] = "v_a = load v_sh+8"
     bad2 = []
     check_shadow_reuse("self", "wrong_slot", wrong, bad2)
     if not any("not its own" in f for f in bad2):
@@ -791,7 +791,7 @@ let () = print_int (deep 2000000); print_newline ()
     else:
         sa = open(full).read()
         evil = ("\n@ocaml_evil_scan(b: i64) -> i64:\nL_ENTRY:\n"
-                "    g = add b, 16584\n    v = load g+0 as i64\n"
+                "    g = add b, 16584\n    v = load g+0\n"
                 "    return v\n")
         sa = sa.replace("\n@main() -> i32:\nL_ENTRY:\n",
                         "\n@main() -> i32:\nL_ENTRY:\n"

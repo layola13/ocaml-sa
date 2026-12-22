@@ -601,7 +601,7 @@ def partition_chunk_pieces(chunk, preamble, view):
         head = bytes(view[foreign[i + 1]:foreign[i + 2]])
         if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
-        out.append(b"@extern " + head[1:-1])
+        out.append(b"@export " + head[1:-1])
     out.append(b"")
     spans = chunk["const_spans"]
     for i in range(0, len(spans), 2):
@@ -910,7 +910,7 @@ def chunk_identity(chunk, preamble, funcs, consts, externs, vt, orders,
         head = bytes(funcs[name].head_piece(view))
         if not head.endswith(b":"):
             die("function header without its colon: %r" % head[:120])
-        lines.append(b"@extern " + head[1:-1])
+        lines.append(b"@export " + head[1:-1])
     wanted = sorted(wanted_consts, key=in_order)
     lines.append(str(len(wanted)).encode())
     for name in wanted:
@@ -977,7 +977,7 @@ def chunk_pieces(chunk, preamble, funcs, consts, externs, vt, orders,
             die("function header without its colon: %r" % head[:120])
         # The definition's own header, so the signature cannot drift
         # from the body in the other object.
-        out.append(b"@extern " + head[1:-1])
+        out.append(b"@export " + head[1:-1])
     out.append(b"")
     for name in in_order(wanted_consts):
         out.append(consts[name].head_piece(view))

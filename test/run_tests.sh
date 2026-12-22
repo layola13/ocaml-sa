@@ -195,6 +195,17 @@ for snap in "snapshot prog.sa.expected snapshot.sa" "snapshot-dce prog.dce.sa.ex
     fail=$((fail+1)); failed="$failed $1"
   fi
 done
+# The readable-names switch: short reserved spellings by default,
+# long ones on --readable-names / OCAML_SA_READABLE_NAMES=1, expanded
+# at the output boundary so caches keep one spelling. The test holds
+# both forms, the string-literal exemption, the dropped split index
+# and a readable separate build.
+if python3 "$HERE/test/readable_names.py" > "$WORK/readable_names.log" 2>&1; then
+  echo "ok   $(cat "$WORK/readable_names.log")"; pass=$((pass+1))
+else
+  echo "FAIL readable-names"; sed 's/^/  /' "$WORK/readable_names.log"
+  fail=$((fail+1)); failed="$failed readable-names"
+fi
 # Dead-code elimination where it could be wrong: closures inside
 # blocks, functors, first-class packages, exception identifiers,
 # initialization effects, outlined data, Marshal closures, weak and

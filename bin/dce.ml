@@ -1541,7 +1541,9 @@ let store_shape line =
         Option.map (fun (off, _) -> (base, off)) (offset_at s (j + 1))
     | _ -> None
 
-(* "load base+off as ty" as a right-hand side. *)
+(* "load base+off" as a right-hand side, with the width spelled
+   ("as ty") only where it is not the default i64, which the
+   frontend no longer writes; recorded text may still carry it. *)
 let load_shape rhs =
   if not (starts_with rhs "load ") then None
   else
@@ -1550,8 +1552,10 @@ let load_shape rhs =
       when j < String.length rhs && (rhs.[j] = '+' || rhs.[j] = '-') -> (
         match offset_at rhs (j + 1) with
         | Some (off, k)
-          when k + 4 <= String.length rhs && rhs.[k] = ' '
-               && rhs.[k + 1] = 'a' && rhs.[k + 2] = 's' && rhs.[k + 3] = ' ' ->
+          when k = String.length rhs
+               || (k + 4 <= String.length rhs && rhs.[k] = ' '
+                   && rhs.[k + 1] = 'a' && rhs.[k + 2] = 's'
+                   && rhs.[k + 3] = ' ') ->
             Some (base, off)
         | _ -> None)
     | _ -> None
@@ -1902,11 +1906,12 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         j >= 0 && j < b
         && (String.unsafe_get text j = '+' || String.unsafe_get text j = '-')
         && offset_span (j + 1) b
-        && !off_end + 4 <= b
-        && String.unsafe_get text !off_end = ' '
-        && String.unsafe_get text (!off_end + 1) = 'a'
-        && String.unsafe_get text (!off_end + 2) = 's'
-        && String.unsafe_get text (!off_end + 3) = ' '
+        && (!off_end = b
+            || (!off_end + 4 <= b
+                && String.unsafe_get text !off_end = ' '
+                && String.unsafe_get text (!off_end + 1) = 'a'
+                && String.unsafe_get text (!off_end + 2) = 's'
+                && String.unsafe_get text (!off_end + 3) = ' '))
       then begin
         ld_a.(k) <- x + 5;
         ld_b.(k) <- j;
@@ -2388,10 +2393,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
              would have put at the head counted if there were one. *)
           let i = if def_e.(k) >= 0 then 1 else 2 in
           if
-            (* The constant is no token at all, so the register's
-               place holds "as"; the line's own spelling settles it. *)
-            ntok > i && !tok_b.(i) = !tok_a.(i) + 2
-            && text.[!tok_a.(i)] = 'a' && text.[!tok_a.(i) + 1] = 's'
+            (* The constant is no token at all: with the width
+               spelled, the register's place holds "as"; without
+               it, the place is simply absent. Either spelling
+               settles it. *)
+            ntok <= i
+            || (!tok_b.(i) = !tok_a.(i) + 2
+                && text.[!tok_a.(i)] = 'a' && text.[!tok_a.(i) + 1] = 's')
           then
             (* A slot clear before an explicit collection, the
                generator saying this root is dead. It keeps the
@@ -2401,12 +2409,11 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                register shares would erase that mirror, so a frame
                that collects explicitly keeps one slot a register. *)
             (cls_clear, -1)
-          else if ntok > i then
+          else
             ( cls_shadow,
               reg_of
                 (if !tok_e.(i) >= 0 then !tok_e.(i)
                  else nt_intern_span names text !tok_a.(i) !tok_b.(i)) )
-          else (cls_root, 0)
         else if
           st_e.(k) = bounce_e && bounce_e >= 0
           && (st_slot_b.(k) >= 0 || st_off.(k) >= globals_base)
@@ -4503,7 +4510,7 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
                 let head = head_of e in
                 let n = String.length head in
                 if n = 0 || head.[n - 1] <> ':' then fail ();
-                let decl = "@extern " ^ String.sub head 1 (n - 2) in
+                let decl = "@export " ^ String.sub head 1 (n - 2) in
                 foreign_decls.(e.e_id) <- Some decl;
                 add_line decl)
           foreign_items;
@@ -5384,9 +5391,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                        is_integer rhs || call_target rhs = Some "ocaml_alloc"
                        || call_target rhs = Some "ocaml_alloc_st"
                        || (starts_with rhs "load "
-                           && String.length rhs > 14
-                           && String.sub rhs (String.length rhs - 14) 14
-                              = "+16576 as i64")
+                           && String.length rhs > 6
+                           && String.sub rhs (String.length rhs - 6) 6
+                              = "+16576")
                        (* The end of the chunk's own shadow frame,
                           which the prologue names for direct calls
                           that may not have survived. Arithmetic on a
@@ -5751,10 +5758,16 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         else begin
                           let d = i + String.length pat in
                           digits d z;
+                          (* The offset ends the line now that the
+                             default i64 width goes unspelled;
+                             recorded text still puts a space and
+                             the width after it. Either ending is
+                             the reload this scan knows. *)
                           if
                             !dig_v < 0 || !dig_v mod 8 <> 0
-                            || !dig_v / 8 >= size || !dig_e >= z
-                            || String.unsafe_get text !dig_e <> ' '
+                            || !dig_v / 8 >= size || !dig_e > z
+                            || (!dig_e < z
+                                && String.unsafe_get text !dig_e <> ' ')
                           then ok := false
                           else record b (!dig_v / 8) a d !dig_e z
                         end
@@ -5837,21 +5850,21 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   in
                   let inline_text () =
                     if !next = 0 then
-                      ("    v_sh = load v_shs+40 as i64\n", 1)
+                      ("    v_sh = load v_shs+40\n", 1)
                     else begin
                       let b = Buffer.create 512 in
                       Buffer.add_string b
-                        "    v_sh = load v_shs+40 as i64\n    v_shn = add v_sh, ";
+                        "    v_sh = load v_shs+40\n    v_shn = add v_sh, ";
                       add_int b (8 * !next);
                       Buffer.add_string b
-                        "\n    v_she = load v_shs+48 as i64\n    v_sho = sgt v_shn, v_she\n    br v_sho -> L_SH_OVER, L_SH_OK\nL_SH_OVER:\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, ";
+                        "\n    v_she = load v_shs+48\n    v_sho = sgt v_shn, v_she\n    br v_sho -> L_SH_OVER, L_SH_OK\nL_SH_OVER:\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, ";
                       add_int b !next;
                       Buffer.add_string b
-                        ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn as i64\n";
+                        ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn\n";
                       for slot = 0 to !next - 1 do
                         Buffer.add_string b "    store v_sh+";
                         add_int b (8 * slot);
-                        Buffer.add_string b ", 0 as i64\n"
+                        Buffer.add_string b ", 0\n"
                       done;
                       Buffer.add_string b "L_SH_DONE:\n";
                       (Buffer.contents b, 11 + !next)

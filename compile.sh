@@ -19,7 +19,13 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm 15c5217, raised from cf62ab5
+# The backend pin is bear-ocaml-asm fa494bc, raised from 15c5217
+# for the dual-alias extern contract: cross-unit declarations are
+# colon-less @export and name the sa_f_ symbol, ordinary definitions
+# no longer emit bare aliases, and the backend's synthesized
+# ocaml_modify_slow call names sa_f_ocaml_modify_slow even when the
+# chunk never declares it. muse ruled the raise in relay 79333.
+# Below that, 15c5217 was raised from cf62ab5
 # after the candidate chain past cf62ab5 was read segment by
 # segment (gate plus listening three rounds each): every segment
 # 231 passed / 1 failed with the one red the expected sweep red,
@@ -63,7 +69,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-15c5217/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-fa494bc/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)

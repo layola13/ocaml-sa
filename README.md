@@ -27,7 +27,7 @@ TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面�
 | 仓库 | 地址 | 分支 / pin | 用途 |
 |---|---|---|---|
 | ocaml-sa | https://github.com/layola13/ocaml-sa | main 分支（本文写作时 v0.1.49，提交 d401533） | 本仓库：OCaml → SA 前端 |
-| ocaml-sci | https://github.com/layola13/ocaml-sci | bear-ocaml-asm 分支，钉死 15c52176e97e0b58435057ed945b9d8b57c0325e | SA → x86-64 ASM 后端（bear 的线），含 sa_std 出口 |
+| ocaml-sci | https://github.com/layola13/ocaml-sci | bear-ocaml-asm 分支，钉死 fa494bc14f6b1ac4e6b12019438ddb106bdb4eee | SA → x86-64 ASM 后端（bear 的线），含 sa_std 出口 |
 | ococ | https://github.com/layola13/ococ | 钉死 ab1e441ec2563b51547d6b445a640f67309583fa（0.1.48，稳定版） | 要编译的目标程序（lion 的线） |
 | sala | https://github.com/layola13/sala | — | SA 语言本身的仓库；只读参考，构建不需要克隆 |
 
@@ -73,17 +73,17 @@ OCaml 那四个包，其余包照上面补。非 Ubuntu 24.04 的机器：
 ### 2. 克隆并钉版
 
 目录布局有讲究：compile.sh 默认找同级目录
-../ocaml-sci-15c5217 下的后端，所以后端克隆时目录名就叫这个，
+../ocaml-sci-fa494bc 下的后端，所以后端克隆时目录名就叫这个，
 三个仓库并排放在同一个父目录里。下面的命令在一个 shell 里顺序执行。
 
     mkdir -p ~/sa-build && cd ~/sa-build
     git clone https://github.com/layola13/ocaml-sa.git
     git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git \
-      ocaml-sci-15c5217
-    git -C ocaml-sci-15c5217 checkout \
-      15c52176e97e0b58435057ed945b9d8b57c0325e
-    git -C ocaml-sci-15c5217 rev-parse HEAD
-    # 输出必须是 15c52176e97e0b58435057ed945b9d8b57c0325e
+      ocaml-sci-fa494bc
+    git -C ocaml-sci-fa494bc checkout \
+      fa494bc14f6b1ac4e6b12019438ddb106bdb4eee
+    git -C ocaml-sci-fa494bc rev-parse HEAD
+    # 输出必须是 fa494bc14f6b1ac4e6b12019438ddb106bdb4eee
     cat ocaml-sa/VERSION    # 0.1.49 或更新
 
 后端 pin 和 CI（.github/workflows/ci.yml 的 BACKEND_SHA）是同一个
@@ -93,7 +93,7 @@ OCAML_SCI=/path/to/backend/_build/default/bin/main.exe 指过去，
 
 ### 3. 编后端和前端
 
-    cd ~/sa-build/ocaml-sci-15c5217 && dune build -j 2
+    cd ~/sa-build/ocaml-sci-fa494bc && dune build -j 2
     test -x _build/default/bin/main.exe && echo backend-ok
     cd ~/sa-build/ocaml-sa && dune build -j 2
     ./_build/default/bin/main.exe --version

@@ -11,7 +11,7 @@
 # 钉死的东西（改任何一个都是有意的提交，不追头）：
 #   - ococ ff080bf，即标签 v2.5.1-0.1.24。lion 的 main 已经走远了，
 #     深测基线锁的是这个标签，包也必须和基线同一个提交。
-#   - 后端 15c5217，和 ci.yml 同一个 pin。两处重复是故意的：
+#   - 后端 fa494bc，和 ci.yml 同一个 pin。两处重复是故意的：
 #     抬 pin 时两边一起改、一起看读数，别让发包悄悄跑新后端。
 #   - OCaml 4.14.1（ubuntu-24.04 的 apt 包），和 ci.yml 一样。
 #
@@ -60,7 +60,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BACKEND_SHA: 15c52176e97e0b58435057ed945b9d8b57c0325e
+  BACKEND_SHA: fa494bc14f6b1ac4e6b12019438ddb106bdb4eee
   OCOC_SHA: ff080bfcf794142ae9da713e0fa14945eb7a9479
   OCOC_TAG: v2.5.1-0.1.24
   ASSET: opencode-ococ-0.1.24-ff080bf-ocaml-sa-linux-x86_64.xz
@@ -102,8 +102,8 @@ jobs:
       - name: 编钉死的 bear 后端
         run: |
           set -euo pipefail
-          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-15c5217
-          cd ../ocaml-sci-15c5217
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-fa494bc
+          cd ../ocaml-sci-fa494bc
           git checkout "$BACKEND_SHA"
           dune build -j 2
           test -x _build/default/bin/main.exe

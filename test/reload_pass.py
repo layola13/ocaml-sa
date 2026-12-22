@@ -55,7 +55,7 @@ let wide =
   let b = Buffer.create 4096 in
   for i = 1 to 150 do Printf.bprintf b "    t%d = %d\n" i i done;
   Buffer.add_string b "    t900 = call @f(t1)\n";
-  for i = 150 downto 1 do Printf.bprintf b "    store v_x, t%d as i64\n" i done;
+  for i = 150 downto 1 do Printf.bprintf b "    store v_x, t%d\n" i done;
   Buffer.add_string b "    return t1\n";
   (mk (regs @ [ raw "t900"; raw "v_x" ]) slots [], Buffer.contents b)
 
@@ -64,7 +64,7 @@ let cases : (string * func * string) list =
     ("no-regs", mk [ raw "t1" ] [] [], "    t1 = 1\n    return t1\n");
     ( "basic-lazy",
       mk [ v "t1"; v "t2"; raw "t3" ] [ ("t1", 0); ("t2", 1) ] [],
-      "    t1 = 1\n    store v_sh+0, t1 as i64\n    t2 = call @g(t1)\n\
+      "    t1 = 1\n    store v_sh+0, t1\n    t2 = call @g(t1)\n\
       \    t3 = add t1, t2\n    t3 = add t1, t3\n    return t3\n" );
     ( "no-trailing-newline",
       mk [ v "t1" ] [ ("t1", 0) ] [],
@@ -84,7 +84,7 @@ let cases : (string * func * string) list =
       \    return t1\nL_C:\n    return t1\n" );
     ( "derived-ok",
       mk [ v "t1"; raw "t2"; raw "t3" ] [ ("t1", 0) ] [],
-      "    t1 = 1\n    t2 = add t1, 8\n    t3 = load t2+0 as i64\n\
+      "    t1 = 1\n    t2 = add t1, 8\n    t3 = load t2+0\n\
       \    t9 = call @h()\n    return t1\n" );
     ( "derived-zero-not-derived",
       mk [ v "t1"; raw "t2" ] [ ("t1", 0) ] [],
@@ -97,13 +97,13 @@ let cases : (string * func * string) list =
       "    t1 = 1\n    t2 = add t1, 8\n    jmp L_GONE\n    return t2\n" );
     ( "derived-redefined",
       mk [ v "t1"; v "t5"; raw "t2" ] [ ("t1", 0); ("t5", 1) ] [],
-      "    t1 = 1\n    t5 = 2\n    t2 = add t1, 8\n    t3 = load t2+0 as i64\n\
+      "    t1 = 1\n    t5 = 2\n    t2 = add t1, 8\n    t3 = load t2+0\n\
       \    t2 = add t5, 16\n    t9 = call @h()\n    return t2\n" );
     ( "carry",
       mk [ v "v_carry"; v "t1"; v "t2" ]
         [ ("v_carry", 0); ("t2", 1) ]
         [ ("t1", ("v_carry", 16)) ],
-      "    t1 = load v_carry+16 as i64\n    t2 = call @g()\n\
+      "    t1 = load v_carry+16\n    t2 = call @g()\n\
       \    t3 = add t1, t2\n    return t3\n" );
     ( "carry-fallback",
       mk [ v "v_carry"; v "t1" ] [ ("v_carry", 0) ]
@@ -146,7 +146,7 @@ let cases : (string * func * string) list =
       "    t1 = 1\n    jmp L_A\nL_A:\n    t8 = call @h()\nL_A:\n    return t1\n" );
     ( "symbolic-slot-skip",
       mk [ v "t1" ] [ ("t1", 0) ] [],
-      "    t1 = 1\n    t8 = call @h()\n    store \x01t1\x02, 0 as i64\n\
+      "    t1 = 1\n    t8 = call @h()\n    store \x01t1\x02, 0\n\
       \    return t1\n" );
     ( "undeclared-def",
       mk [ v "t1" ] [ ("t1", 0) ] [],
@@ -166,7 +166,7 @@ let cases : (string * func * string) list =
       mk [ v "t1" ] [ ("t1", 0) ] [], "    return\n" );
     ( "call-in-store",
       mk [ v "t1" ] [ ("t1", 0) ] [],
-      "    t1 = 1\n    store v_x, t1 as i64\n    t8 = call @h(t1, t1)\n\
+      "    t1 = 1\n    store v_x, t1\n    t8 = call @h(t1, t1)\n\
       \    return t1\n" ) ]
 
 let () =
