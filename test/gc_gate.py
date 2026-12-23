@@ -341,6 +341,8 @@ VALUES = {
     # and validp is a stack slot.
     "ocaml_aes_gcm_sa": V("key", "nonce", "aad", "data", "out", "pair"),
     "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
+    "ocaml_ecdsa_p384_verify_sa": V("pk", "msg", "sig", "pair"),
+    "ocaml_x25519_sa": V("scalar", "u", "out", "pair"),
     "ocaml_marshal_out": V("v0", "v", "fv", "outb"),
     "ocaml_marshal_in": V("buf", "atoms", "errb", "hv", "at", "bb", "b", "root"),
     # bear's crypto exits. aes_gcm roots key, nonce, aad, data and
@@ -351,6 +353,8 @@ VALUES = {
     # st and valid are scalars, validp a stack buffer.
     "ocaml_aes_gcm_sa": V("key", "nonce", "aad", "data", "out", "pair"),
     "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
+    "ocaml_ecdsa_p384_verify_sa": V("pk", "msg", "sig", "pair"),
+    "ocaml_x25519_sa": V("scalar", "u", "out", "pair"),
 }
 
 stale_sites = 0
