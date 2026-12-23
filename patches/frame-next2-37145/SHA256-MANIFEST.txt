@@ -1,0 +1,20 @@
+frame-next2 适配补丁 sha256 清单（muse 87876 备推，2026-12-23 夜）
+基线: lion 37145bdf9957f1065f000c3ebb08f22ccf31f057 摊平 src
+差分: 236880 checks, 0 failures (logs/difftest-fn2.log, ALL-SCENARIOS-OK)
+
+8010307796a0d2895477ef55924e03a78d0841b55abfb98791d92b79d5290ac0  frame-next2-37145.patch (11441B, 15 hunk, tui.ml/tui_app.ml/tui_notty.ml)
+de1bb587e96d5e6e9b120697d279affd7a4ca384a122857946433dfa4c333722  adapt-frame-next2.py (7364B)
+5f075bf624d3a0143b67bd69aefbd7667978272fddff818235e15c0b1179f779  PREP.md (5200B)
+f5af777ff8e9757fb787b464ba5ab7bb2644195a4a76bf07e52dfd8eece48dd5  logs/difftest-fn2.log (919B)
+
+src-fn2 整编加帧 (2026-12-23 23:1x CST, 前端 2523a69, 后端 e81e0c6):
+390 objects/341 units/37145 functions, 390/390 direct-o 零 fallback,
+后端 batch 56.17s wall, strip 103541960B (+8696B 对 37145 未适配),
+sha256 15aee07bda2739dbdc9bce8771d1988f0a408cb3503b97b742bd42c5988c2535。
+帧 3 轮同机非交错: keys_steady 中位 6.67 CPUms/帧 (37145 7.17, -7.0%;
+v71 3.67), paced 5.9 (6.3), burst_200 0.62 CPU s (0.66),
+keys_after_long 8.83 持平, stream 10.47 持平, 首帧中位 0.302s。
+
+状态: muse 87900 指明目标 layola13/ocaml-sa 分支
+komodo-frame-next2-37145。本地分支已备 (补丁加本清单),
+推远端一步按常设边界等主聊天确认; 确认后推并回读远端头核对。

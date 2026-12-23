@@ -1,0 +1,305 @@
+--- a/tui.ml
++++ b/tui.ml
+@@ -436,12 +436,25 @@
+ 
+ (* One width scan in the common fits case (was truncate's scan
+    plus pad's re-scan of the same line, per row per frame). *)
++(* Blank rows are the frame's most-repeated line (home spacers,
++   slot padding): one physical string per width, so the row
++   memos downstream hit on identity instead of memcmp. *)
++let pad_blank_cache : (int * string) ref = ref (-1, "")
++
+ let pad width s =
+-  let w = text_width s in
+-  if w <= width then s ^ String.make (width - w) ' '
++  if s = "" then
++    match !pad_blank_cache with
++    | w, row when w = width -> row
++    | _ ->
++        let row = String.make (max 0 width) ' ' in
++        pad_blank_cache := (width, row);
++        row
+   else
+-    let s = Tui_util.take_width s width in
+-    s ^ String.make (max 0 (width - text_width s)) ' '
++    let w = text_width s in
++    if w <= width then s ^ String.make (width - w) ' '
++    else
++      let s = Tui_util.take_width s width in
++      s ^ String.make (max 0 (width - text_width s)) ' '
+ 
+ let center width s =
+   let left = max 0 ((width - text_width s) / 2) in
+@@ -577,7 +590,8 @@
+   else if width < 44 then 19
+   else 39
+ 
+-let logo_block ?color ?terminal_width ?terminal_height ~width ~height state =
++let logo_block_uncached ?color ?terminal_width ?terminal_height ~width ~height
++    state =
+   let term_w = Option.value terminal_width ~default:width in
+   let term_h = Option.value terminal_height ~default:height in
+   if term_h < 12 then []
+@@ -606,6 +620,43 @@
+   else
+     List.mapi (fun index _ -> logo_line ?color ~width state index) logo_left
+ 
++(* The logo is a pure function of geometry, color enablement
++   and the three theme colors logo_segment reads (text_muted,
++   text_base, background_base for the shadow tint), yet it was
++   rebuilt char by char with a styled call per glyph every
++   frame. Single-entry memo; theme/geometry changes rebuild. *)
++let logo_block_cache :
++    ((int * int * int * int * bool * Tui_theme.color * Tui_theme.color
++      * Tui_theme.color)
++     * string list)
++      option
++      ref =
++  ref None
++
++let logo_block ?color ?terminal_width ?terminal_height ~width ~height state =
++  let enabled = Option.value color ~default:state.color_enabled in
++  let term_w = Option.value terminal_width ~default:width in
++  let term_h = Option.value terminal_height ~default:height in
++  let key =
++    ( width,
++      height,
++      term_w,
++      term_h,
++      enabled,
++      state.theme.text_muted,
++      state.theme.text_base,
++      state.theme.background_base )
++  in
++  match !logo_block_cache with
++  | Some (cached_key, lines) when cached_key = key -> lines
++  | _ ->
++      let lines =
++        logo_block_uncached ?color ~terminal_width:term_w
++          ~terminal_height:term_h ~width ~height state
++      in
++      logo_block_cache := Some (key, lines);
++      lines
++
+ (* Prompt box: left border, padding 2 (1 under width 44), input line,
+    metadata line, bottom-left ╹. See component/prompt/index.tsx. *)
+ let metadata_segments_layout ?color ?(muted = false) state layout =
+--- a/tui_app.ml
++++ b/tui_app.ml
+@@ -18267,6 +18267,31 @@
+ (* Prompt area from the input state: multiline textarea lines
+    (maxHeight max(6, height/3), component/prompt), metadata row,
+    bottomLeft ╹. Same border/padding/background as Tui.prompt_lines. *)
++(* Prompt bottom border: a pure function of width, color
++   enablement and the raised bg it is drawn in, rebuilt as a
++   width-long glyph concat every frame. Single-entry memo,
++   shared by the prompt and find bar (same shape). *)
++let prompt_bottom_cache :
++    ((int * bool * Tui_theme.color) * string) option ref =
++  ref None
++
++let prompt_bottom_line ?color ~width ~bg state =
++  let enabled =
++    Option.value color ~default:(tui state).Tui.color_enabled
++  in
++  let key = (width, enabled, bg) in
++  match !prompt_bottom_cache with
++  | Some (cached_key, line) when cached_key = key -> line
++  | _ ->
++      let line =
++        styled ?color state ~fg:bg
++          ("\u{2579}"
++          ^ String.concat ""
++              (List.init (max 0 (width - 1)) (fun _ -> "\u{2580}")))
++      in
++      prompt_bottom_cache := Some (key, line);
++      line
++
+ let prompt_lines ?color ~width ~height:_height state =
+   let tui = tui state in
+   let theme = tui.Tui.theme in
+@@ -18411,9 +18436,8 @@
+     Tui.metadata_layout ~width:inner
+       ~terminal_width:state.live.app.width tui
+   in
+-  let metadata_visible =
+-    Tui.truncate inner (Tui.metadata_layout_text metadata_layout)
+-  in
++  let metadata_text = Tui.metadata_layout_text metadata_layout in
++  let metadata_visible = Tui.truncate inner metadata_text in
+   (* component/prompt: textarea padding rows above/below the input;
+      placeholder shows only while the input is empty, typing replaces
+      it (textarea placeholder semantics) *)
+@@ -18421,14 +18445,12 @@
+   @ [
+       line "" "";
+       line metadata_visible
+-        (if metadata_visible = Tui.metadata_layout_text metadata_layout then
++        (if metadata_visible = metadata_text then
+            Tui.metadata_segments_layout ?color ~muted:leader_muted tui
+              metadata_layout
+          else
+            styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
+-      styled ?color state ~fg:bg
+-        ("╹"
+-        ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
++      prompt_bottom_line ?color ~width ~bg state;
+     ]
+ 
+ 
+@@ -18511,8 +18533,7 @@
+     line query_visible query_rendered;
+     line "" "";
+     line counter_visible counter_rendered;
+-    styled ?color state ~fg:bg
+-      ("╹" ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
++    prompt_bottom_line ?color ~width ~bg state;
+   ]
+ 
+ (* FindBar footer: enter next / shift+enter previous (width >=
+@@ -18546,16 +18567,42 @@
+    siblings, replace takeover or prepend+children+append, after
+    siblings. Claim text carries the host-extracted JSX layout and
+    ANSI style. *)
++(* slot_compose calls this per slot per frame; the resolution
++   is a pure function of the claims list and the route flags.
++   State updates share the claims list physically while it is
++   unchanged, so identity is the exact invalidation key. The
++   sidebar flag is the layout-derived bool resolve actually
++   consumes, so keying on it is exact whatever layout reads. *)
++let slot_resolved_cache :
++    (((string * string * string) list * bool * bool)
++     * Tui_slot.resolved)
++      option
++      ref =
++  ref None
++
+ let slot_resolved state =
+-  Tui_slot.resolve
+-    ~paths:
+-      (Tui_slot.mounted_paths ~home:(is_home state)
+-         ~sidebar:
+-           (let layout = layout state in
+-            layout.sidebar_width > 0 || layout.sidebar_overlay))
+-    (List.map
+-       (fun (placement, path, text) -> { Tui_slot.placement; path; text })
+-       state.screens.plugin_slot_texts)
++  let home = is_home state in
++  let sidebar =
++    let layout = layout state in
++    layout.sidebar_width > 0 || layout.sidebar_overlay
++  in
++  let texts = state.screens.plugin_slot_texts in
++  match !slot_resolved_cache with
++  | Some ((cached_texts, cached_home, cached_sidebar), resolved)
++    when cached_texts == texts && cached_home = home
++         && cached_sidebar = sidebar ->
++      resolved
++  | _ ->
++      let resolved =
++        Tui_slot.resolve
++          ~paths:(Tui_slot.mounted_paths ~home ~sidebar)
++          (List.map
++             (fun (placement, path, text) ->
++               { Tui_slot.placement; path; text })
++             texts)
++      in
++      slot_resolved_cache := Some ((texts, home, sidebar), resolved);
++      resolved
+ 
+ let slot_compose state path children =
+   Tui_slot.compose_lines (slot_resolved state) path children
+@@ -19741,11 +19788,11 @@
+     let center_prompt lines =
+       if prompt_width = width then lines
+       else
+-        List.map
+-          (fun line ->
+-            String.make prompt_left ' ' ^ line
+-            ^ String.make (max 0 (width - prompt_left - prompt_width)) ' ')
+-          lines
++        let left_pad = String.make prompt_left ' ' in
++        let right_pad =
++          String.make (max 0 (width - prompt_left - prompt_width)) ' '
++        in
++        List.map (fun line -> left_pad ^ line ^ right_pad) lines
+     in
+     (* prompt unmounted under form/permission/dialog: a stale
+        autocomplete must not overlay the transcript *)
+--- a/tui_notty.ml
++++ b/tui_notty.ml
+@@ -636,10 +636,27 @@
+    answer, only terminals known to implement it are wrapped.
+    OPENCODE_SYNC_OUTPUT=1/0 overrides either way; the row diff
+    alone prevents ghosting everywhere else. *)
++(* Capability env vars are launch-time constants (nothing in
++   ococ putenvs them; proxy/TZ putenvs are other names), but
++   synchronized_output/truecolor_terminal re-read about forty
++   of them every frame, term_has allocating a TERM copy per
++   probe. Cache each name's first answer; the reported-capability
++   refs below stay live, so terminal replies still flip the
++   result exactly as before. *)
++let caps_env_cache : (string * string option) list ref = ref []
++
++let caps_getenv name =
++  match List.assoc_opt name !caps_env_cache with
++  | Some value -> value
++  | None ->
++      let value = Sys.getenv_opt name in
++      caps_env_cache := (name, value) :: !caps_env_cache;
++      value
++
+ let env_set name =
+-  match Sys.getenv_opt name with Some "" | None -> false | Some _ -> true
++  match caps_getenv name with Some "" | None -> false | Some _ -> true
+ 
+-let term_name () = Option.value (Sys.getenv_opt "TERM") ~default:""
++let term_name () = Option.value (caps_getenv "TERM") ~default:""
+ 
+ let term_has prefix =
+   let term = term_name () in
+@@ -790,7 +807,7 @@
+   ^ "\027[c"
+ 
+ let synchronized_output () =
+-  match Sys.getenv_opt "OPENCODE_SYNC_OUTPUT" with
++  match caps_getenv "OPENCODE_SYNC_OUTPUT" with
+   | Some ("1" | "true") -> true
+   | Some ("0" | "false") -> false
+   | _ ->
+@@ -806,7 +823,7 @@
+                   "contour"; "rio"; "tabby" ]
+               || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+               || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+-              || (match Sys.getenv_opt "TERM_PROGRAM" with
++              || (match caps_getenv "TERM_PROGRAM" with
+                  | Some ("iTerm.app" | "WezTerm" | "ghostty" | "vscode") ->
+                      true
+                  | _ -> false)
+@@ -831,7 +848,7 @@
+    a full tab-switch frame carries hundreds of them. *)
+ let truecolor_terminal () =
+   if
+-    match Sys.getenv_opt "OPENTUI_FORCE_TRUECOLOR" with
++    match caps_getenv "OPENTUI_FORCE_TRUECOLOR" with
+     | Some ("1" | "true") -> true
+     | _ -> false
+   then true
+@@ -839,7 +856,7 @@
+     false
+   else if !truecolor_reported then true
+   else
+-    match Sys.getenv_opt "COLORTERM" with
++    match caps_getenv "COLORTERM" with
+     | Some ("truecolor" | "24bit" | "yes") -> true
+     | _ ->
+         if remote_session () then false
+@@ -850,7 +867,7 @@
+           || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+           || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+           || env_set "ALACRITTY_WINDOW_ID" || env_set "ALACRITTY_SOCKET"
+-          || (match Sys.getenv_opt "TERM_PROGRAM" with
++          || (match caps_getenv "TERM_PROGRAM" with
+              | Some
+                  ("iTerm.app" | "WezTerm" | "ghostty" | "vscode"
+                  | "WarpTerminal" | "Tabby") ->
