@@ -2959,17 +2959,45 @@ let raise_value f v =
    thread between a heap value landing in a register and its mirror
    reaching the shadow stack. The call only happens when the budget
    runs out, and ocaml_thr_tick decides from the clock and the queue
-   whether a switch is actually owed. *)
+   whether a switch is actually owed.
+
+   The budget word is positive before every decrement and zero is
+   the only way it runs out, so the branch reads the decremented
+   word itself and the sle line the tick used to spend at every
+   site is gone. Every writer was read: the buffer is born at
+   20000, ocaml_thr_tick refills 20000 or the alone-thread
+   astronomical value, spawning and thread creation reset it, and
+   ocaml_thr_restore stores 20000 on the way back in, which is the
+   path a switched-out thread resumes through -- so no site can
+   decrement past zero, because the site that lands on zero calls
+   the refill before anything else decrements. The three decrement
+   sites are this one, the entry tick drain_bodies splices in, and
+   the apply loop's L_BUDGET in the runtime text, and they all
+   branch on the word now. ococ 0.1.187 carried 25,140 tick sites
+   after DCE, so the sle was 25,140 lines and one compare per
+   function entry and loop back edge. OCAML_SA_NO_TICK_SLIM
+   restores the sle shape at the generated sites for one-binary
+   measurement; the runtime site keeps the slim shape either way,
+   one line. The fresh name and the line count are spent either
+   way, for the reason const_reg spends its own. *)
+let tick_slim = Sys.getenv_opt "OCAML_SA_NO_TICK_SLIM" = None
+
 let emit_tick f =
   let b = fresh f in
   emit_raw f "%s = load %s+16568" b f.bounce;
   emit f "%s = sub %s, 1" b b;
   emit f "store %s+16568, %s" f.bounce b;
   let z = fresh f in
-  emit f "%s = sle %s, 0" z b;
   let lt = fresh_label f "TICK" in
   let lok = fresh_label f "TICKOK" in
-  emit f "br %s -> %s, %s" z lt lok;
+  if tick_slim then begin
+    f.lines <- f.lines + 1;
+    emit f "br %s -> %s, %s" b lok lt
+  end
+  else begin
+    emit f "%s = sle %s, 0" z b;
+    emit f "br %s -> %s, %s" z lt lok
+  end;
   label f lt;
   emit f "call @ocaml_thr_tick()";
   emit f "jmp %s" lok;
@@ -20624,8 +20652,7 @@ L_BUDGET:
     thr_b = load bounce+16568
     thr_b = sub thr_b, 1
     store bounce+16568, thr_b
-    thr_z = sle thr_b, 0
-    br thr_z -> L_TICK, L_NOTICK
+    br thr_b -> L_NOTICK, L_TICK
 L_TICK:
     call @ocaml_thr_tick()
 L_NOTICK:
@@ -25794,16 +25821,27 @@ let drain_bodies () =
          let b = fresh g and z = fresh g in
          let lt = fresh_label g "TICK" and lo = fresh_label g "TICKOK" in
          let tick =
-           Printf.sprintf
-             "    %s = load %s+16568\n\
-              \    %s = sub %s, 1\n\
-              \    store %s+16568, %s\n\
-              \    %s = sle %s, 0\n\
-              \    br %s -> %s, %s\n\
-              %s:\n\
-              \    call @ocaml_thr_tick()\n\
-              %s:\n"
-             b bounce b b bounce b z b z lt lo lt lo
+           if tick_slim then
+             Printf.sprintf
+               "    %s = load %s+16568\n\
+                \    %s = sub %s, 1\n\
+                \    store %s+16568, %s\n\
+                \    br %s -> %s, %s\n\
+                %s:\n\
+                \    call @ocaml_thr_tick()\n\
+                %s:\n"
+               b bounce b b bounce b b lo lt lt lo
+           else
+             Printf.sprintf
+               "    %s = load %s+16568\n\
+                \    %s = sub %s, 1\n\
+                \    store %s+16568, %s\n\
+                \    %s = sle %s, 0\n\
+                \    br %s -> %s, %s\n\
+                %s:\n\
+                \    call @ocaml_thr_tick()\n\
+                %s:\n"
+               b bounce b b bounce b z b z lt lo lt lo
          in
          (* The tick goes in before the reload pass, because it is
             a collection point like any other: a thread switch there
@@ -30978,6 +31016,12 @@ let () =
              stdlib.cmi if it moves anything a unit can read. *)
           file_digest (Filename.concat Config.standard_library "stdlib.cmi");
           String.concat "," !exits_enabled;
+          (* The tick shape is generation, not elimination, so the
+             switch belongs in this key: without it a unit cached
+             under one shape serves the other, which an A/B build
+             caught -- the base side came out with the slim tick
+             because the slim side had warmed the shared cache. *)
+          (if tick_slim then "tick-slim" else "tick-sle");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with

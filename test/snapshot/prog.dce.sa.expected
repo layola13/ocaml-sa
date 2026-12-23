@@ -5847,8 +5847,7 @@ L_BUDGET:
     thr_b = load bounce+16568
     thr_b = sub thr_b, 1
     store bounce+16568, thr_b
-    thr_z = sle thr_b, 0
-    br thr_z -> L_TICK, L_NOTICK
+    br thr_b -> L_NOTICK, L_TICK
 L_TICK:
     call @ocaml_thr_tick()
 L_NOTICK:
@@ -6721,8 +6720,7 @@ L_SH_GO:
     t11 = load v_b_845+16568
     t11 = sub t11, 1
     store v_b_845+16568, t11
-    t12 = sle t11, 0
-    br t12 -> L_TICK_6, L_TICKOK_7
+    br t11 -> L_TICKOK_7, L_TICK_6
 L_TICK_6:
     call @ocaml_thr_tick()
 L_TICKOK_7:
@@ -6802,8 +6800,7 @@ L_SH_GO:
     t27 = load v_b_917+16568
     t27 = sub t27, 1
     store v_b_917+16568, t27
-    t28 = sle t27, 0
-    br t28 -> L_TICK_12, L_TICKOK_13
+    br t27 -> L_TICKOK_13, L_TICK_12
 L_TICK_12:
     call @ocaml_thr_tick()
 L_TICKOK_13:
@@ -6886,8 +6883,7 @@ L_SH_GO:
     t13 = load v_b_938+16568
     t13 = sub t13, 1
     store v_b_938+16568, t13
-    t14 = sle t13, 0
-    br t14 -> L_TICK_5, L_TICKOK_6
+    br t13 -> L_TICKOK_6, L_TICK_5
 L_TICK_5:
     call @ocaml_thr_tick()
 L_TICKOK_6:
@@ -7069,8 +7065,7 @@ L_SH_GO:
     t117 = load v_b_1183+16568
     t117 = sub t117, 1
     store v_b_1183+16568, t117
-    t118 = sle t117, 0
-    br t118 -> L_TICK_41, L_TICKOK_42
+    br t117 -> L_TICKOK_42, L_TICK_41
 L_TICK_41:
     call @ocaml_thr_tick()
 L_TICKOK_42:
@@ -7295,8 +7290,7 @@ L_SH_GO:
     t27 = load v_b_1198+16568
     t27 = sub t27, 1
     store v_b_1198+16568, t27
-    t28 = sle t27, 0
-    br t28 -> L_TICK_13, L_TICKOK_14
+    br t27 -> L_TICKOK_14, L_TICK_13
 L_TICK_13:
     call @ocaml_thr_tick()
 L_TICKOK_14:
@@ -7378,8 +7372,7 @@ L_SH_GO:
     t31 = load v_b_1218+16568
     t31 = sub t31, 1
     store v_b_1218+16568, t31
-    t32 = sle t31, 0
-    br t32 -> L_TICK_14, L_TICKOK_15
+    br t31 -> L_TICKOK_15, L_TICK_14
 L_TICK_14:
     call @ocaml_thr_tick()
 L_TICKOK_15:
@@ -7431,8 +7424,7 @@ L_XO_8:
     t22 = load v_b_1218+16568
     t22 = sub t22, 1
     store v_b_1218+16568, t22
-    t23 = sle t22, 0
-    br t23 -> L_TICK_9, L_TICKOK_10
+    br t22 -> L_TICKOK_10, L_TICK_9
 L_TICK_9:
     call @ocaml_thr_tick()
 L_TICKOK_10:
@@ -7484,8 +7476,7 @@ L_SH_GO:
     t47 = load v_b_1229+16568
     t47 = sub t47, 1
     store v_b_1229+16568, t47
-    t48 = sle t47, 0
-    br t48 -> L_TICK_10, L_TICKOK_11
+    br t47 -> L_TICKOK_11, L_TICK_10
 L_TICK_10:
     call @ocaml_thr_tick()
 L_TICKOK_11:
@@ -7721,8 +7712,7 @@ L_SH_GO:
     t44 = load v_b_1253+16568
     t44 = sub t44, 1
     store v_b_1253+16568, t44
-    t45 = sle t44, 0
-    br t45 -> L_TICK_11, L_TICKOK_12
+    br t44 -> L_TICKOK_12, L_TICK_11
 L_TICK_11:
     call @ocaml_thr_tick()
 L_TICKOK_12:
@@ -7926,8 +7916,7 @@ L_SH_GO:
     t73 = load v_b_1275+16568
     t73 = sub t73, 1
     store v_b_1275+16568, t73
-    t74 = sle t73, 0
-    br t74 -> L_TICK_23, L_TICKOK_24
+    br t73 -> L_TICKOK_24, L_TICK_23
 L_TICK_23:
     call @ocaml_thr_tick()
 L_TICKOK_24:
@@ -8134,8 +8123,7 @@ L_SH_GO:
     t12 = load v_b_1301+16568
     t12 = sub t12, 1
     store v_b_1301+16568, t12
-    t13 = sle t12, 0
-    br t13 -> L_TICK_7, L_TICKOK_8
+    br t12 -> L_TICKOK_8, L_TICK_7
 L_TICK_7:
     call @ocaml_thr_tick()
 L_TICKOK_8:
@@ -8195,8 +8183,7 @@ L_SH_GO:
     t28 = load v_b_1649+16568
     t28 = sub t28, 1
     store v_b_1649+16568, t28
-    t29 = sle t28, 0
-    br t29 -> L_TICK_6, L_TICKOK_7
+    br t28 -> L_TICKOK_7, L_TICK_6
 L_TICK_6:
     call @ocaml_thr_tick()
 L_TICKOK_7:
@@ -8312,8 +8299,7 @@ L_SH_GO:
     t12 = load v_b_1687+16568
     t12 = sub t12, 1
     store v_b_1687+16568, t12
-    t13 = sle t12, 0
-    br t13 -> L_TICK_7, L_TICKOK_8
+    br t12 -> L_TICKOK_8, L_TICK_7
 L_TICK_7:
     call @ocaml_thr_tick()
 L_TICKOK_8:
@@ -8385,8 +8371,7 @@ L_SH_GO:
     t9 = load v_b_1865+16568
     t9 = sub t9, 1
     store v_b_1865+16568, t9
-    t10 = sle t9, 0
-    br t10 -> L_TICK_6, L_TICKOK_7
+    br t9 -> L_TICKOK_7, L_TICK_6
 L_TICK_6:
     call @ocaml_thr_tick()
 L_TICKOK_7:
@@ -8513,8 +8498,7 @@ L_SH_GO:
     t30 = load v_b_3055+16568
     t30 = sub t30, 1
     store v_b_3055+16568, t30
-    t31 = sle t30, 0
-    br t31 -> L_TICK_14, L_TICKOK_15
+    br t30 -> L_TICKOK_15, L_TICK_14
 L_TICK_14:
     call @ocaml_thr_tick()
 L_TICKOK_15:
@@ -8644,8 +8628,7 @@ L_SH_GO:
     t87 = load v_b_3173+16568
     t87 = sub t87, 1
     store v_b_3173+16568, t87
-    t88 = sle t87, 0
-    br t88 -> L_TICK_16, L_TICKOK_17
+    br t87 -> L_TICKOK_17, L_TICK_16
 L_TICK_16:
     call @ocaml_thr_tick()
 L_TICKOK_17:
@@ -8775,8 +8758,7 @@ L_TELSE_7:
     t85 = load v_b_3173+16568
     t85 = sub t85, 1
     store v_b_3173+16568, t85
-    t86 = sle t85, 0
-    br t86 -> L_TICK_14, L_TICKOK_15
+    br t85 -> L_TICKOK_15, L_TICK_14
 L_TICK_14:
     call @ocaml_thr_tick()
 L_TICKOK_15:
@@ -8831,8 +8813,7 @@ L_SH_GO:
     t46 = load v_b_3189+16568
     t46 = sub t46, 1
     store v_b_3189+16568, t46
-    t47 = sle t46, 0
-    br t47 -> L_TICK_10, L_TICKOK_11
+    br t46 -> L_TICKOK_11, L_TICK_10
 L_TICK_10:
     call @ocaml_thr_tick()
 L_TICKOK_11:
@@ -8908,8 +8889,7 @@ L_TELSE_7:
     t44 = load v_b_3189+16568
     t44 = sub t44, 1
     store v_b_3189+16568, t44
-    t45 = sle t44, 0
-    br t45 -> L_TICK_8, L_TICKOK_9
+    br t44 -> L_TICKOK_9, L_TICK_8
 L_TICK_8:
     call @ocaml_thr_tick()
 L_TICKOK_9:
@@ -8960,8 +8940,7 @@ L_SH_GO:
     t79 = load v_b_3201+16568
     t79 = sub t79, 1
     store v_b_3201+16568, t79
-    t80 = sle t79, 0
-    br t80 -> L_TICK_17, L_TICKOK_18
+    br t79 -> L_TICKOK_18, L_TICK_17
 L_TICK_17:
     call @ocaml_thr_tick()
 L_TICKOK_18:
@@ -9086,8 +9065,7 @@ L_JOIN_11:
     t77 = load v_b_3201+16568
     t77 = sub t77, 1
     store v_b_3201+16568, t77
-    t78 = sle t77, 0
-    br t78 -> L_TICK_15, L_TICKOK_16
+    br t77 -> L_TICKOK_16, L_TICK_15
 L_TICK_15:
     call @ocaml_thr_tick()
 L_TICKOK_16:
@@ -9184,8 +9162,7 @@ L_XO_6:
     t14 = load v_b_3340+16568
     t14 = sub t14, 1
     store v_b_3340+16568, t14
-    t15 = sle t14, 0
-    br t15 -> L_TICK_7, L_TICKOK_8
+    br t14 -> L_TICKOK_8, L_TICK_7
 L_TICK_7:
     call @ocaml_thr_tick()
 L_TICKOK_8:
@@ -9239,8 +9216,7 @@ L_SH_GO:
     t40 = load v_b_3348+16568
     t40 = sub t40, 1
     store v_b_3348+16568, t40
-    t41 = sle t40, 0
-    br t41 -> L_TICK_19, L_TICKOK_20
+    br t40 -> L_TICKOK_20, L_TICK_19
 L_TICK_19:
     call @ocaml_thr_tick()
 L_TICKOK_20:
@@ -9309,8 +9285,7 @@ L_TJOIN_6:
     t28 = load v_b_3348+16568
     t28 = sub t28, 1
     store v_b_3348+16568, t28
-    t29 = sle t28, 0
-    br t29 -> L_TICK_15, L_TICKOK_16
+    br t28 -> L_TICKOK_16, L_TICK_15
 L_TICK_15:
     call @ocaml_thr_tick()
 L_TICKOK_16:
@@ -9440,8 +9415,7 @@ L_SH_GO:
     t47 = load v_b_156+16568
     t47 = sub t47, 1
     store v_b_156+16568, t47
-    t48 = sle t47, 0
-    br t48 -> L_TICK_21, L_TICKOK_22
+    br t47 -> L_TICKOK_22, L_TICK_21
 L_TICK_21:
     call @ocaml_thr_tick()
 L_TICKOK_22:
@@ -9543,8 +9517,7 @@ L_FSTEP_14:
     t44 = load v_b_156+16568
     t44 = sub t44, 1
     store v_b_156+16568, t44
-    t45 = sle t44, 0
-    br t45 -> L_TICK_19, L_TICKOK_20
+    br t44 -> L_TICKOK_20, L_TICK_19
 L_TICK_19:
     call @ocaml_thr_tick()
 L_TICKOK_20:
@@ -9660,8 +9633,7 @@ L_ARRJOIN_8:
     t49 = load v_b_10+16568
     t49 = sub t49, 1
     store v_b_10+16568, t49
-    t50 = sle t49, 0
-    br t50 -> L_TICK_9, L_TICKOK_10
+    br t49 -> L_TICKOK_10, L_TICK_9
 L_TICK_9:
     call @ocaml_thr_tick()
 L_TICKOK_10:

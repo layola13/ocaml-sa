@@ -332,6 +332,7 @@ let shadow_outline_max =
    saving. OCAML_SA_NO_SHADOW_LEAF=1 keeps the older entry for the
    same one-binary measurement. *)
 let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
+
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
