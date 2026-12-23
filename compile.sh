@@ -19,7 +19,11 @@ set -euo pipefail
 # that walk tail-recursive; the gap went to the relay.
 ulimit -s 262144 || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# The backend pin is bear-ocaml-asm e81e0c6, raised from fa494bc
+# The backend pin is bear-ocaml-asm 81e801c, raised from e81e0c6
+# for the TLS handshake exits (sa_x25519, sa_ecdsa_p384_verify
+# and its prehashed form) plus the mulmod first cut behind
+# P-384; e81e0c6 stays an ancestor, so the epoll root fix
+# rides along. Below that, e81e0c6 was raised from fa494bc
 # for the epoll root fix (fd-encoded epoll handles, the 16-slot
 # table dropped): with it the frontend select gate that kept the
 # backend below its blindness threshold comes out, muse ruled in
@@ -74,7 +78,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # constant propagation and the template data. Batch mode is
 # load-bearing below, so an older backend fails loudly in the
 # splitter rather than quietly taking a slower path.
-SA="${OCAML_SCI:-$HERE/../ocaml-sci-e81e0c6/_build/default/bin/main.exe}"
+SA="${OCAML_SCI:-$HERE/../ocaml-sci-81e801c/_build/default/bin/main.exe}"
 # Constant propagation stays off, now for compile time rather than
 # correctness. It was off because the backend's strength
 # reduction for a signed remainder by a power of two (6f6596c)
