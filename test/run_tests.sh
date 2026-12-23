@@ -474,6 +474,15 @@ else
   echo "FAIL bundle-overlap"; sed 's/^/  /' "$WORK/bundle_overlap.log"
   fail=$((fail+1)); failed="$failed bundle-overlap"
 fi
+# ocaml_sa_aes_gcm in the mainline frontend: bear's exits behind the
+# sqrequest seam, vectors and loud statuses held, inputs rooted
+# across the output allocation under churn.
+if python3 "$HERE/test/aes_gcm.py" > "$WORK/aes_gcm.log" 2>&1; then
+  echo "ok   $(cat "$WORK/aes_gcm.log")"; pass=$((pass+1))
+else
+  echo "FAIL aes-gcm"; sed 's/^/  /' "$WORK/aes_gcm.log"
+  fail=$((fail+1)); failed="$failed aes-gcm"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.

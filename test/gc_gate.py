@@ -333,8 +333,24 @@ VALUES = {
     # frame. b is the parent block loaded from the scratch stack --
     # fresh as a register, and the stack itself is the root region
     # the minor collector's section registers.
+    # Crypto seams. aes_gcm roots key/nonce/aad/data/out in its
+    # frame across both allocations and re-reads them after the
+    # output block lands; mode, the lengths and the status are
+    # scalars, olenp is a stack slot. ecdsa allocates only the
+    # answer pair, after the inputs are dead; valid/st are scalars
+    # and validp is a stack slot.
+    "ocaml_aes_gcm_sa": V("key", "nonce", "aad", "data", "out", "pair"),
+    "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
     "ocaml_marshal_out": V("v0", "v", "fv", "outb"),
     "ocaml_marshal_in": V("buf", "atoms", "errb", "hv", "at", "bb", "b", "root"),
+    # bear's crypto exits. aes_gcm roots key, nonce, aad, data and
+    # out in its shadow frame across both allocations and re-reads
+    # them after each; mode, the lengths and the status are
+    # scalars, olenp a stack buffer. ecdsa allocates only the
+    # answer pair, after the call, when pk, msg and sig are dead;
+    # st and valid are scalars, validp a stack buffer.
+    "ocaml_aes_gcm_sa": V("key", "nonce", "aad", "data", "out", "pair"),
+    "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
 }
 
 stale_sites = 0

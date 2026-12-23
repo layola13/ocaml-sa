@@ -3733,3 +3733,180 @@ let term_restore_set_active_stub active =
     ignore (u_term_restore_set_active (if active then 1 else 0))
   else
     no_signal_exit "term_restore_set_active (sa_term_restore_set_active)"
+
+(* sqrequest's brotli/zstd decoder (sqrequest/sq_stubs.c,
+   sq_decode_dl). The C stub dlopens libbrotlidec.so.1 or
+   libzstd.so.1 only when a server actually sends that encoding,
+   pulls compressed bytes through the caller's read callback and
+   pushes decompressed chunks through its write callback, and
+   fails the one request loudly when the library is absent. A
+   statically linked SA binary has no dlopen to offer, and the
+   backend exports no brotli or zstd exit yet (the gap belongs to
+   bear, with the tree-sitter and QUIC dynamic loaders as the
+   precedent), so this layer keeps the stub's contract with the
+   system's decoder programs instead: the same "system provides
+   the codec, loaded on first use, loud when missing" shape, one
+   process boundary further out. gzip and deflate never come here;
+   sqrequest inflates those itself in OCaml.
+
+   Discovery mirrors the C's library names in program terms.
+   zstd is zstd or unzstd; brotli is the brotli CLI, and because
+   Ubuntu ships libbrotlidec1 everywhere but the brotli package
+   hardly anywhere, a python3 with the brotli module (the same
+   system library through its binding, Decompressor.process is
+   genuinely streaming) stands behind it. No decoder at all is a
+   Failure naming what was looked for, never identity bytes
+   passed off as decoded -- a caller that advertised br must not
+   be handed compressed bytes wearing a decoded label.
+
+   The pump is the part that can deadlock, so it never blocks on
+   the decoder in one direction while the other could be full.
+   Both pipes are nonblocking and select decides; the only
+   blocking call is the caller's own read, made when nothing is
+   pending to feed, and a decoder that fills its output pipe
+   during that read simply waits until the next select drains it.
+   The caller's exceptions (a cancelled request, a dead socket)
+   kill the decoder and go back up unchanged, which is what the
+   C does with its stored exception. A decoder that exits nonzero
+   -- corrupt input, truncated stream -- becomes a Failure after
+   the output drains, so the caller sees every byte that decoded
+   cleanly before it sees the error. *)
+let sq_decode_dl_stub kind read_fn write_fn =
+  let candidates =
+    match kind with
+    | "zstd" ->
+        [ ("zstd", [| "zstd"; "-d"; "-c"; "-q" |]);
+          ("unzstd", [| "unzstd"; "-c"; "-q" |]) ]
+    | "br" ->
+        [ ("brotli", [| "brotli"; "-d"; "-c" |]);
+          ( "python3",
+            [| "python3"; "-c";
+               "import brotli,sys\n\
+                d=brotli.Decompressor()\n\
+                r=sys.stdin.buffer; w=sys.stdout.buffer\n\
+                while True:\n\
+                \ c=r.read(65536)\n\
+                \ if not c: break\n\
+                \ o=d.process(c)\n\
+                \ if o: w.write(o); w.flush()\n\
+                if not d.is_finished(): sys.exit(1)\n" |] ) ]
+    | _ -> failwith "sqrequest: unknown dl decoder kind"
+  in
+  let env = environment () in
+  let rec pick = function
+    | [] -> None
+    | (prog, args) :: rest -> (
+        match
+          (try Some (find_prog "sq_decode_dl" prog env true)
+           with Unix_error _ -> None)
+        with
+        | Some real -> Some (real, args)
+        | None -> pick rest)
+  in
+  let prog, args =
+    match pick candidates with
+    | Some p -> p
+    | None ->
+        failwith
+          ("sqrequest: no system " ^ kind
+           ^ " decoder found (looked for "
+           ^ String.concat ", " (List.map fst candidates)
+           ^ " on PATH); the C stub dlopens the system library \
+              and the SA backend has no brotli/zstd exit yet, so \
+              this request cannot be decoded here")
+  in
+  let ir, iw = pipe ~cloexec:true () in
+  let or_, ow = pipe ~cloexec:true () in
+  let pid =
+    try spawn "create_process" prog args None 0 (ir, ow, 2)
+    with exn ->
+      List.iter
+        (fun d -> ignore (raw_close d); cloexec_set d false)
+        [ ir; iw; or_; ow ];
+      raise exn
+  in
+  List.iter (fun d -> ignore (raw_close d); cloexec_set d false) [ ir; ow ];
+  set_nonblock iw;
+  set_nonblock or_;
+  let in_buf = Bytes.create 65536 in
+  let out_buf = Bytes.create 65536 in
+  let pending = ref 0 (* bytes in in_buf *) in
+  let sent = ref 0 in
+  let input_done = ref false in
+  let output_done = ref false in
+  let cleanup () =
+    List.iter
+      (fun d -> ignore (raw_close d); cloexec_set d false)
+      [ iw; or_ ]
+  in
+  let reap () =
+    try snd (waitpid [] pid) with Unix_error _ -> WEXITED 0
+  in
+  (try
+     while not !output_done do
+       if !pending = !sent && not !input_done then begin
+         let n = read_fn in_buf in
+         if n <= 0 then begin
+           input_done := true;
+           ignore (raw_close iw);
+           cloexec_set iw false
+         end
+         else begin
+           pending := min n (Bytes.length in_buf);
+           sent := 0
+         end
+       end;
+       let writes =
+         if (not !input_done) && !sent < !pending then [ iw ] else []
+       in
+       let readable, writable, _ =
+         try select [ or_ ] writes [] (-1.0)
+         with Unix_error (EINTR, _, _) -> ([], [], [])
+       in
+       if readable <> [] then begin
+         match
+           (try `N (read or_ out_buf 0 (Bytes.length out_buf))
+            with
+            | Unix_error (EAGAIN, _, _) | Unix_error (EINTR, _, _) -> `Again)
+         with
+         | `Again -> ()
+         | `N 0 -> output_done := true
+         | `N n -> write_fn (Bytes.sub_string out_buf 0 n)
+       end;
+       if writable <> [] && not !input_done then
+         match
+           (try `N (single_write iw in_buf !sent (!pending - !sent))
+            with
+            | Unix_error (EAGAIN, _, _) | Unix_error (EINTR, _, _) -> `Again
+            | Unix_error (EPIPE, _, _) -> `Gone)
+         with
+         | `Again -> ()
+         | `Gone ->
+             (* The decoder died mid-stream. Stop feeding it and let
+                the drain finish; its exit status carries the error. *)
+             input_done := true;
+             pending := !sent;
+             ignore (raw_close iw);
+             cloexec_set iw false
+         | `N n -> sent := !sent + n
+     done
+   with exn ->
+     (try kill pid 9 with Unix_error _ -> ());
+     ignore (reap ());
+     cleanup ();
+     raise exn);
+  let status = reap () in
+  cleanup ();
+  match status with
+  | WEXITED 0 -> ()
+  | WEXITED n ->
+      failwith
+        (Printf.sprintf
+           "sqrequest: %s decoder (%s) exited %d; the response body \
+            did not decode cleanly"
+           kind prog n)
+  | WSIGNALED n ->
+      failwith
+        (Printf.sprintf "sqrequest: %s decoder (%s) killed by signal %d"
+           kind prog n)
+  | WSTOPPED _ -> ()

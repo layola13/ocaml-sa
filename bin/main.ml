@@ -535,7 +535,9 @@ let call_kinds =
       "ocaml_lazy_force"; "ocaml_lazy_from_val"; "ocaml_lazy_map";
       "ocaml_lazy_map_val"; "ocaml_list_append"; "ocaml_lit_float";
       "ocaml_lit_sized"; "ocaml_lit_string"; "ocaml_marshal_in";
-      "ocaml_marshal_out"; "ocaml_md5_string"; "ocaml_pty_op";
+      "ocaml_aes_gcm_sa"; "ocaml_ecdsa_p256_verify_sa";
+      "ocaml_marshal_out"; "ocaml_md5_string";
+      "ocaml_pty_op";
       "ocaml_pty_read"; "ocaml_pty_spawn"; "ocaml_pty_write";
       "ocaml_random_seed"; "ocaml_raw_argv"; "ocaml_raw_exe";
       "ocaml_raw_getcwd"; "ocaml_raw_open"; "ocaml_raw_readdir";
@@ -7659,6 +7661,44 @@ and external_prims : (string * prim_entry) list =
          | [ b; ofs; n ] ->
              call f "ocaml_md5_string" [ b; untag f ofs; untag f n ]
          | _ -> assert false));
+    (* bear's sa_aes_gcm_encrypt/decrypt exits (52bbf83, in the
+       backend pin since 15c5217) for sqrequest's aes_gcm_crypt
+       seam: the SA build side replaces the pure-OCaml bitwise
+       GHASH, which measured about 120KB/s on the data plane.
+       One entry takes the direction plus key, nonce, aad and
+       data, and answers the backend status beside the output
+       string, so the caller can refuse loudly on any status it
+       did not expect instead of trusting bytes. This lived only
+       in the sq fork until muse's 84536 order; mainline now, so
+       sqrequest builds with the stock frontend. *)
+    ("ocaml_sa_aes_gcm", ary 5 (fun f -> function
+         | [ m; k; n; a; d ] -> call f "ocaml_aes_gcm_sa" [ untag f m; k; n; a; d ]
+         | _ -> assert false));
+    (* The other two sq-fork rows, ported with aes_gcm under the
+       same order: eliminating the fork means sqrequest builds
+       whole with the mainline frontend, and it also calls these.
+       bear's sa_ecdsa_p256_verify exit (in the pin since
+       fa494bc) for the CertificateVerify check, one of three
+       ECDSA verifications in an EC-chain handshake where the
+       pure bignum path pays hundreds of milliseconds on SA.
+       Raw public point (64 bytes, X beside Y), message, raw
+       signature (64 bytes, r beside s); answers (status, valid)
+       so the caller maps a bad point to a plain verification
+       failure and refuses loudly on anything else. *)
+    ("ocaml_sa_ecdsa_p256_verify", ary 3 (fun f -> function
+         | [ pk; msg; sig_ ] ->
+             call f "ocaml_ecdsa_p256_verify_sa" [ pk; msg; sig_ ]
+         | _ -> assert false));
+    (* sqrequest's one C stub (sqrequest/sq_stubs.c): streaming
+       brotli/zstd decode through dlopen of the system library,
+       pulled and pushed through the caller's callbacks. The SA
+       binary is static and the backend has no codec exit yet, so
+       unix.ml keeps the contract with the system's decoder
+       programs and refuses by name when none exists; the gap
+       itself goes to bear. *)
+    ("sq_decode_dl", { prim_arity = 3;
+       prim_gen = (fun f _ loc rs ->
+         apply_unit f loc "Unix" "sq_decode_dl_stub" rs) });
     (* Raw value access for the marshal code in the OCaml runtime
        unit. These are the only doors into the representation, and
        they are deliberately dumb: tag, size, field, raw word, a
@@ -10882,6 +10922,9 @@ let runtime = {|
 @extern memcmp(&a: ptr, &b: ptr, n: u64) -> i64
 @extern sa_env_get(&name: ptr, nlen: u64) -> i64
 @extern sa_md5(&data: ptr, len: u64, &out: ptr) -> i64
+@extern sa_aes_gcm_encrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &pt: ptr, pt_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_aes_gcm_decrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &ct: ptr, ct_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ecdsa_p256_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32
 @extern sa_crypto_random_bytes(&buf: ptr, len: u64) -> i64
 @extern sa_time_unix_ns() -> i64
 @extern sa_time_instant_ns() -> i64
@@ -22728,6 +22771,123 @@ L_ENTRY:
     st = call @sa_md5(&src, len, &d)
     call @ocaml_gc_shadow_restore(fr)
     return d
+
+// bear's sa_aes_gcm_encrypt/decrypt (52bbf83 word-level GHASH),
+// the sqrequest aes_gcm_crypt seam. The signature and statuses
+// were read out of the pin itself (interp.ml and the emit_asm
+// wrappers agree) and then probed, not taken on trust: key 16
+// or 32 bytes only, the nonce is read as exactly twelve bytes
+// with no length argument, encrypt writes ciphertext beside
+// the sixteen-byte tag, decrypt takes that pair back and
+// answers 4 on a tag mismatch, 1 on a bad key length or a
+// ciphertext shorter than the tag, and 9 when the capacity is
+// short, with the needed length in out_len either way. Here
+// the capacity is always exact, so 9 cannot arise unless the
+// backend's arithmetic moved, and the caller treats every
+// unexpected status as a loud failure rather than falling back
+// silently. mode 1 encrypts, mode 0 decrypts; the answer is
+// (status, output). The fixed twelve-byte nonce read is why a
+// short nonce is answered as status 1 here without calling
+// through: a short string must never be read past its block.
+// Inputs and output wait in a shadow frame across both
+// allocations, because either can collect and move them; the
+// sq fork rooted only the output across the pair allocation,
+// which the generational collector no longer allows.
+@ocaml_aes_gcm_sa(mode: i64, key: i64, nonce: i64, aad: i64, data: i64) -> i64:
+L_ENTRY:
+    klen = call @ocaml_str_len(key)
+    nlen = call @ocaml_str_len(nonce)
+    alen = call @ocaml_str_len(aad)
+    dlen = call @ocaml_str_len(data)
+    enc = eq mode, 1
+    br enc -> L_ENC_LEN, L_DEC_LEN
+L_ENC_LEN:
+    olen = add dlen, 16
+    jmp L_HAVE_LEN
+L_DEC_LEN:
+    short = slt dlen, 16
+    br short -> L_ZERO_LEN, L_SUB_LEN
+L_ZERO_LEN:
+    olen = 0
+    jmp L_HAVE_LEN
+L_SUB_LEN:
+    olen = sub dlen, 16
+L_HAVE_LEN:
+    fr = call @ocaml_gc_shadow_push(5)
+    store fr+0, key as i64
+    store fr+8, nonce as i64
+    store fr+16, aad as i64
+    store fr+24, data as i64
+    out = call @ocaml_bytes_alloc(olen)
+    store fr+32, out as i64
+    key = load fr+0
+    nonce = load fr+8
+    aad = load fr+16
+    data = load fr+24
+    nok = sge nlen, 12
+    br nok -> L_CALL, L_BADNONCE
+L_BADNONCE:
+    st = 1
+    jmp L_PAIR
+L_CALL:
+    olenp = stack_alloc 8
+    store olenp+0, 0 as i64
+    br enc -> L_ENC, L_DEC
+L_ENC:
+    st = call @sa_aes_gcm_encrypt(&key, klen, &nonce, &aad, alen, &data, dlen, &out, olen, &olenp)
+    jmp L_PAIR
+L_DEC:
+    st = call @sa_aes_gcm_decrypt(&key, klen, &nonce, &aad, alen, &data, dlen, &out, olen, &olenp)
+L_PAIR:
+    pair = call @ocaml_alloc(2, 0)
+    out = load fr+32
+    t = call @ocaml_raw_tag(st)
+    store pair+0, t as i64
+    store pair+8, out as i64
+    call @ocaml_gc_shadow_restore(fr)
+    return pair
+
+// bear's sa_ecdsa_p256_verify (in pin fa494bc), the sqrequest
+// ecdsa_verify seam. Signature read out of the pin itself
+// (test_sci.ml ecverify_src and the emit_asm wrapper agree):
+// the public point is sixty-four raw bytes X beside Y with no
+// length argument, the signature is sixty-four raw bytes r
+// beside s, the message is hashed with SHA-256 inside, and
+// out_valid is a dword written before any check. Status 0
+// with valid 1 or 0 is the verdict; status 1 is a bad point
+// or a null argument. The fixed sixty-four-byte reads are
+// why the lengths are checked here and answered as status 1
+// without calling through: a short string must never be
+// read past its block. No allocation happens before the
+// call, and the pair allocation after it cannot hurt the
+// inputs, which are dead by then.
+@ocaml_ecdsa_p256_verify_sa(pk: i64, msg: i64, sig: i64) -> i64:
+L_ENTRY:
+    pklen = call @ocaml_str_len(pk)
+    siglen = call @ocaml_str_len(sig)
+    msglen = call @ocaml_str_len(msg)
+    pkok = eq pklen, 64
+    br pkok -> L_SIGLEN, L_BADLEN
+L_SIGLEN:
+    sigok = eq siglen, 64
+    br sigok -> L_CALL, L_BADLEN
+L_BADLEN:
+    st = 1
+    valid = 0
+    jmp L_PAIR
+L_CALL:
+    validp = stack_alloc 8
+    store validp+0, 0 as i64
+    st = call @sa_ecdsa_p256_verify(&pk, &msg, msglen, &sig, &validp)
+    valid = load validp+0 as i32
+    !validp
+L_PAIR:
+    pair = call @ocaml_alloc(2, 0)
+    t = call @ocaml_raw_tag(st)
+    store pair+0, t as i64
+    t2 = call @ocaml_raw_tag(valid)
+    store pair+8, t2 as i64
+    return pair
 
 // caml_sys_random_seed: an int array of real entropy.
 // sa_crypto_random_bytes issues getrandom and loops over partial
