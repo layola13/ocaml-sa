@@ -99,6 +99,27 @@ export SA_NO_CONSTPROP="${SA_NO_CONSTPROP:-1}"
 # removed at this pin, because the raise itself is this
 # section's variable. The backend cache key carries it.
 export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
+# Density switches (bear's hark selective port, in the e81e0c6 pin,
+# all opt-in upstream) are on by default here. Measured whole on
+# ococ 0.1.187 (374 chunks, jobs=1, no backend cache, strip):
+# base 111,170,288B; SA_SLOT_SHARE+SA_IMM32_MOV 103,235,216B
+# (-7.14%); adding SA_NO_INLINE 88,695,016B (-20.22%) with the
+# backend faster too (55.3s against 79.1s, load noted in the
+# report) and frame CPU level (keys_steady 4.84 against 4.92
+# ms/frame, paced_30ms 4.05 both). Each switch opts out on its
+# own: SA_SLOT_SHARE=0, SA_IMM32_MOV=0, SA_NO_INLINE=0.
+# Cache safety: the splitter's stamp and the frontend hot cutoff
+# carry every SA_* variable, but bear's backend cache key at this
+# pin names SA_NO_INLINE and not SA_SLOT_SHARE/SA_IMM32_MOV, so a
+# stamp change alone could still be served the other setting's
+# object from the backend cache. scripts/split_units.py therefore
+# namespaces the backend cache directory by the SA_* digest, and
+# the single-file path below does the same; calling the backend
+# directly with --cache-dir outside this script is not covered
+# until bear adds the two switches to his cache tag.
+export SA_SLOT_SHARE="${SA_SLOT_SHARE:-1}"
+export SA_IMM32_MOV="${SA_IMM32_MOV:-1}"
+export SA_NO_INLINE="${SA_NO_INLINE:-1}"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -300,8 +321,14 @@ else
     # backend's own fingerprint, so recompiling an unchanged
     # program copies the .s instead of re-emitting it. Batch
     # mode names the output after the input, which is $OUT.s by
-    # construction, and refuses -o for that reason.
-    "$SA" build-asm --jobs 1 --cache-dir "$HERE/_build/backend-cache" "$OUT.sa"
+    # construction, and refuses -o for that reason. The cache
+    # directory is namespaced by every SA_* variable, spelled the
+    # same as scripts/split_units.py's sa_env_digest, because
+    # bear's cache key at this pin does not name
+    # SA_SLOT_SHARE/SA_IMM32_MOV and this path has no stamp.
+    SA_ENV_DIGEST="$(python3 -c 'import hashlib, json, os; print(hashlib.sha256(json.dumps(sorted((k, v) for k, v in os.environ.items() if k.startswith("SA_"))).encode()).hexdigest()[:16])')"
+    mkdir -p "$HERE/_build/backend-cache/saenv-$SA_ENV_DIGEST"
+    "$SA" build-asm --jobs 1 --cache-dir "$HERE/_build/backend-cache/saenv-$SA_ENV_DIGEST" "$OUT.sa"
   fi
   as -o "$OUT.o" "$OUT.s"
   ld -o "$OUT" "$OUT.o"

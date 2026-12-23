@@ -1344,9 +1344,12 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
     33.70s CPU, cold cache 31.50s / 34.85s, hot cache 3.18s /
     1.26s with 320/320 hits), so at the 5333edd pin the cache
     is back on by default and OCAML_SA_NO_CACHE=1 is the off
-    switch for comparison. Correctness never depended on it;
-    a hit and a recompile are the same object by construction
-    of the key. The switch is deliberately not in any stamp:
+    switch for comparison. A hit and a recompile are the same
+    object by construction of the key plus the SA_* namespace
+    below: bear's key at the e81e0c6 pin does not name
+    SA_SLOT_SHARE/SA_IMM32_MOV, so the cache directory is split
+    by the full SA_* digest before the backend sees it. The
+    switch is deliberately not in any stamp:
     stamps name outputs, and this switch does not change one.
 
     --timing is on so the summary can say hits and misses instead
@@ -1383,7 +1386,18 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
         if mode == "object+direct-o":
             cmd.append("--emit-obj")
     if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
-        cmd += ["--cache-dir", cache_dir]
+        # Namespace by every SA_* variable: bear's cache key at the
+        # e81e0c6 pin names SA_NO_INLINE but not the density
+        # switches SA_SLOT_SHARE/SA_IMM32_MOV (compile.sh turns all
+        # three on by default), so without this a stamp change
+        # could still be served the other setting's object. Each
+        # setting keeps its own cache and switching back hits it.
+        namespaced = os.path.join(cache_dir,
+                                  "saenv-" + sa_env_digest()[:16])
+        # The backend creates the cache directory with a plain
+        # mkdir, so the namespace's parent has to exist first.
+        os.makedirs(namespaced, exist_ok=True)
+        cmd += ["--cache-dir", namespaced]
     cmd += paths
     t0 = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True)
