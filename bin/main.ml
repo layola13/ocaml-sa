@@ -536,6 +536,7 @@ let call_kinds =
       "ocaml_lazy_map_val"; "ocaml_list_append"; "ocaml_lit_float";
       "ocaml_lit_sized"; "ocaml_lit_string"; "ocaml_marshal_in";
       "ocaml_aes_gcm_sa"; "ocaml_ecdsa_p256_verify_sa";
+      "ocaml_ecdsa_p384_verify_sa"; "ocaml_x25519_sa";
       "ocaml_marshal_out"; "ocaml_md5_string";
       "ocaml_pty_op";
       "ocaml_pty_read"; "ocaml_pty_spawn"; "ocaml_pty_write";
@@ -7689,6 +7690,28 @@ and external_prims : (string * prim_entry) list =
          | [ pk; msg; sig_ ] ->
              call f "ocaml_ecdsa_p256_verify_sa" [ pk; msg; sig_ ]
          | _ -> assert false));
+    (* bear's sa_ecdsa_p384_verify exit (6e96e58, on top of pin
+       e81e0c6), the other two ECDSA verifications in an EC-chain
+       handshake: the P-384 root and intermediate links, about
+       880ms of the 1.20s handshake on the pure path. Same shape
+       as the P-256 entry scaled up: raw public point (96 bytes,
+       X beside Y), message hashed with SHA-384 inside, raw
+       signature (96 bytes, r beside s), answers (status, valid). *)
+    ("ocaml_sa_ecdsa_p384_verify", ary 3 (fun f -> function
+         | [ pk; msg; sig_ ] ->
+             call f "ocaml_ecdsa_p384_verify_sa" [ pk; msg; sig_ ]
+         | _ -> assert false));
+    (* bear's sa_x25519 exit (6e96e58): the three key-share
+       multiplications per handshake (MLKEM768's embedded share,
+       the standalone X25519 share, and the agree), about 130ms
+       pure. Scalar and u are 32 bytes each; clamping and the
+       u top-bit mask happen inside, and an all-zero output for
+       a small-order u comes back as-is for the caller to
+       reject, so the answer is (status, shared) and the seam
+       checks both. *)
+    ("ocaml_sa_x25519", ary 2 (fun f -> function
+         | [ scalar; u ] -> call f "ocaml_x25519_sa" [ scalar; u ]
+         | _ -> assert false));
     (* sqrequest's one C stub (sqrequest/sq_stubs.c): streaming
        brotli/zstd decode through dlopen of the system library,
        pulled and pushed through the caller's callbacks. The SA
@@ -10925,6 +10948,8 @@ let runtime = {|
 @extern sa_aes_gcm_encrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &pt: ptr, pt_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
 @extern sa_aes_gcm_decrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &ct: ptr, ct_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
 @extern sa_ecdsa_p256_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32
+@extern sa_ecdsa_p384_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32
+@extern sa_x25519(&scalar: ptr, &u: ptr, &out: ptr) -> i32
 @extern sa_crypto_random_bytes(&buf: ptr, len: u64) -> i64
 @extern sa_time_unix_ns() -> i64
 @extern sa_time_instant_ns() -> i64
@@ -22887,6 +22912,94 @@ L_PAIR:
     store pair+0, t as i64
     t2 = call @ocaml_raw_tag(valid)
     store pair+8, t2 as i64
+    return pair
+
+// bear's sa_ecdsa_p384_verify (6e96e58, direct child of pin
+// e81e0c6), the sqrequest chain-link seam. Signature read out
+// of the backend itself (interp call_builtin and the emit_asm
+// wrapper agree): the public point is ninety-six raw bytes X
+// beside Y with no length argument, the signature is
+// ninety-six raw bytes r beside s, the message is hashed
+// with SHA-384 inside, and out_valid is a dword written
+// before any check. Status 0 with valid 1 or 0 is the
+// verdict; status 1 is a bad point or a null argument. Same
+// length discipline as the P-256 wrapper above: short
+// strings answer status 1 without calling through, and no
+// allocation happens before the call.
+@ocaml_ecdsa_p384_verify_sa(pk: i64, msg: i64, sig: i64) -> i64:
+L_ENTRY:
+    pklen = call @ocaml_str_len(pk)
+    siglen = call @ocaml_str_len(sig)
+    msglen = call @ocaml_str_len(msg)
+    pkok = eq pklen, 96
+    br pkok -> L_SIGLEN, L_BADLEN
+L_SIGLEN:
+    sigok = eq siglen, 96
+    br sigok -> L_CALL, L_BADLEN
+L_BADLEN:
+    st = 1
+    valid = 0
+    jmp L_PAIR
+L_CALL:
+    validp = stack_alloc 8
+    store validp+0, 0 as i64
+    st = call @sa_ecdsa_p384_verify(&pk, &msg, msglen, &sig, &validp)
+    valid = load validp+0 as i32
+    !validp
+L_PAIR:
+    pair = call @ocaml_alloc(2, 0)
+    t = call @ocaml_raw_tag(st)
+    store pair+0, t as i64
+    t2 = call @ocaml_raw_tag(valid)
+    store pair+8, t2 as i64
+    return pair
+
+// bear's sa_x25519 (6e96e58), the sqrequest key-share seam.
+// Scalar and u are thirty-two raw bytes each with no length
+// arguments; clamping and the u top-bit mask happen inside
+// per RFC 7748, and an all-zero output for a small-order u
+// is returned as-is for the caller to reject. Status 0 is
+// success, status 1 a null argument. Lengths are checked
+// here and answered as status 1 with a zeroed output,
+// without calling through, so a short string is never read
+// past its block. The multiplication runs into a stack
+// buffer before any allocation, so the inputs cannot be
+// collected out from under the extern; the output block is
+// then rooted across the pair allocation, which can collect,
+// and re-read from the frame after it, since the collector
+// may have moved it and the register copy is stale.
+@ocaml_x25519_sa(scalar: i64, u: i64) -> i64:
+L_ENTRY:
+    slen = call @ocaml_str_len(scalar)
+    ulen = call @ocaml_str_len(u)
+    buf = stack_alloc 32
+    store buf+0, 0 as i64
+    store buf+8, 0 as i64
+    store buf+16, 0 as i64
+    store buf+24, 0 as i64
+    sok = eq slen, 32
+    br sok -> L_ULEN, L_BADLEN
+L_ULEN:
+    uok = eq ulen, 32
+    br uok -> L_CALL, L_BADLEN
+L_BADLEN:
+    st = 1
+    jmp L_OUT
+L_CALL:
+    st = call @sa_x25519(&scalar, &u, &buf)
+L_OUT:
+    fr = call @ocaml_gc_shadow_push(1)
+    out = call @ocaml_bytes_alloc(32)
+    store fr+0, out as i64
+    mv = call @memmove(&out, &buf, 32)
+    !mv
+    !buf
+    pair = call @ocaml_alloc(2, 0)
+    out = load fr+0
+    t = call @ocaml_raw_tag(st)
+    store pair+0, t as i64
+    store pair+8, out as i64
+    call @ocaml_gc_shadow_restore(fr)
     return pair
 
 // caml_sys_random_seed: an int array of real entropy.

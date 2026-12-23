@@ -26,6 +26,10 @@ external aes_gcm : int -> string -> string -> string -> string -> int * string
   = "ocaml_sa_aes_gcm"
 external ecdsa_verify : string -> string -> string -> int * int
   = "ocaml_sa_ecdsa_p256_verify"
+external ecdsa384_verify : string -> string -> string -> int * int
+  = "ocaml_sa_ecdsa_p384_verify"
+external x25519 : string -> string -> int * string
+  = "ocaml_sa_x25519"
 external decode_dl : string -> (Bytes.t -> int) -> (string -> unit) -> unit
   = "sq_decode_dl"
 
@@ -93,6 +97,44 @@ let () =
   Printf.printf "ecdsa-badmsg %d %d\n" stv2 valid2;
   let stv3, valid3 = ecdsa_verify (zeros 63) "hello" sig_ in
   Printf.printf "ecdsa-shortpk %d %d\n" stv3 valid3;
+  (* P-384 generator point (private key 1), signature over "hello"
+     with SHA-384 made and checked with node's crypto. *)
+  let pk384 = unhex "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" in
+  let sig384 = unhex "cd2c2745239f887be16b24bdeaf571a8f1b891d815cf021965109f7ec8526804e10abca0a7c73ede7b87f9904edeeaac5d602d4c7a9295dc49355af44a0d107635b617bb7fbfa9fbd0ea07d633fe8a5782220deb7463635659296bfbae281cdd" in
+  let stv4, valid4 = ecdsa384_verify pk384 "hello" sig384 in
+  Printf.printf "ecdsa384 %d %d\n" stv4 valid4;
+  let stv5, valid5 = ecdsa384_verify pk384 "hellp" sig384 in
+  Printf.printf "ecdsa384-badmsg %d %d\n" stv5 valid5;
+  let stv6, valid6 = ecdsa384_verify (zeros 95) "hello" sig384 in
+  Printf.printf "ecdsa384-shortpk %d %d\n" stv6 valid6;
+  (* RFC 7748: Alice's scalar, her public key from the base point,
+     and the shared secret with Bob's public key. A small-order u
+     answers all zero for the caller to reject, and a short scalar
+     is status 1 with a zeroed output, never read past its block.
+     The churn loop re-checks the shared secret under allocation
+     pressure, because the wrapper roots its output across the
+     pair allocation and must re-read it from the frame after. *)
+  let alice = unhex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a" in
+  let base9 = unhex "0900000000000000000000000000000000000000000000000000000000000000" in
+  let bobpub = unhex "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" in
+  let stx, alicepub = x25519 alice base9 in
+  Printf.printf "x25519-pub %d %s\n" stx (hex alicepub);
+  let stx2, shared = x25519 alice bobpub in
+  Printf.printf "x25519-shared %d %s\n" stx2 (hex shared);
+  let stx3, small = x25519 alice (zeros 32) in
+  Printf.printf "x25519-smallorder %d %s\n" stx3 (hex small);
+  let stx4, shortout = x25519 (zeros 31) bobpub in
+  Printf.printf "x25519-short %d %s\n" stx4 (hex shortout);
+  for i = 1 to 200 do
+    let junk = Array.init 2000 (fun j -> String.make 64 (Char.chr ((i + j) land 0xff))) in
+    acc := !acc + String.length junk.(i mod 2000);
+    let stc, sharedc = x25519 alice bobpub in
+    if stc <> 0 || sharedc <> shared then begin
+      Printf.printf "x25519 churn FAIL round %d st %d\n" i stc;
+      exit 1
+    end
+  done;
+  Printf.printf "x25519-churn ok %d\n" !acc;
   (try
      decode_dl "bogus" (fun _ -> 0) (fun _ -> ());
      Printf.printf "decode-bogus accepted\n"
@@ -112,6 +154,14 @@ WANT = [
     "ecdsa 0 1",
     "ecdsa-badmsg 0 0",
     "ecdsa-shortpk 1 0",
+    "ecdsa384 0 1",
+    "ecdsa384-badmsg 0 0",
+    "ecdsa384-shortpk 1 0",
+    "x25519-pub 0 8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "x25519-shared 0 4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+    "x25519-smallorder 0 " + "00" * 32,
+    "x25519-short 1 " + "00" * 32,
+    "x25519-churn ok 25600",
     "decode-bogus sqrequest: unknown dl decoder kind",
 ]
 
@@ -140,7 +190,7 @@ def main():
             print("  lines want %d got %d" % (len(WANT), len(got)))
         print(run.stderr[-2000:])
         return 1
-    print("aes-gcm: %d checks ok (128/256 vectors, statuses, churn, ecdsa, decode_dl)"
+    print("aes-gcm: %d checks ok (128/256 vectors, statuses, churn, ecdsa p256/p384, x25519, decode_dl)"
           % len(WANT))
     return 0
 
