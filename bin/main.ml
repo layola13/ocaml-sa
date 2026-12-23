@@ -11611,10 +11611,26 @@ L_OK:
 // generated function, and the sim profile put gc_state plus the
 // scan at a tenth of startup. Runtime helpers that hold no buffer
 // keep the wrapper above.
+//
+// The width's sign is the zeroing contract. A positive width is
+// the whole push, memset included, and wide frames keep it. A
+// negative width pushes that many slots without zeroing them:
+// emission outlines a small frame's check segment into this call
+// and writes the zeroing out itself, one store a slot after the
+// entry's Stack_overflow check, because the check segment was
+// megabytes of repeated text and the stores are not. The caller
+// zeroes every slot before anything can collect, and the bound
+// check and the overflow answer are the same either way, so the
+// sign changes who zeroes and nothing else.
 @ocaml_gc_shadow_push_st(st: i64, n: i64) -> i64:
 L_ENTRY:
     top = load st+40
     bytes = mul n, 8
+    neg = slt bytes, 0
+    br neg -> L_NEG, L_HAVE
+L_NEG:
+    bytes = sub 0, bytes
+L_HAVE:
     nt = add top, bytes
     shend = load st+48
     over = sgt nt, shend
@@ -11624,7 +11640,8 @@ L_OVER:
     // on the exception channel and the push answers 0; every
     // generated entry checks that answer (the inlined entry calls
     // this function on its overflow branch and then checks, the
-    // plain call is followed by the same check) and returns at once,
+    // outlined and plain calls are followed by the same check) and
+    // returns at once,
     // so the caller's shadow restore hands the handler the whole
     // stack above its own frame. The shadow limit sits well before
     // the machine stack by design (see main's own stack below), so
@@ -11639,12 +11656,17 @@ L_RET:
     return 0
 L_OK:
     store st+40, nt
-    // memset even for small frames, unlike ocaml_alloc's zeroing:
+    // A negative width leaves the zeroing to the caller's stores,
+    // which land before anything can collect. A positive width
+    // memsets even for small frames, unlike ocaml_alloc's zeroing:
     // a shadow frame mirrors every register a function touches, so
     // it is usually far wider than a heap block, and a word loop in
     // SA -- every variable round-tripping a stack slot -- measured
     // slower than the call it was meant to save.
+    br neg -> L_DONE, L_ZERO
+L_ZERO:
     m = call @memset(&top, 0, bytes)
+L_DONE:
     return top
 
 @ocaml_gc_shadow_top() -> i64:
@@ -25751,8 +25773,10 @@ let drain_bodies () =
        overflowed push answers 0 with the exception already pending,
        and the entry returns at once so the caller can restore its
        shadow top and hand the handler room. DCE's inlined entry
-       replaces the call line and keeps this check, and a frame DCE
-       shrinks away takes the check with it. *)
+       replaces the call line and keeps this check, its outlined
+       entry respells the call with a negative width and hangs the
+       zeroing on the check's tail, and a frame DCE shrinks away
+       takes the check with it. *)
     if g.shadow_n > 0 then
       Printf.bprintf bodies
         "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"

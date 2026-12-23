@@ -478,28 +478,35 @@ def check_shadow_reuse(name, func, body, fails):
 
 
 ENTRY_LOAD = "v_sh = load v_shs+40"
+LEAF_LOAD = "v_sht = load v_shs+40"
 PUSH_STRIPPED = re.compile(
-    r"^v_sh = call @ocaml_gc_shadow_push(?:_st\(v_shs, |\()(\d+)\)$")
+    r"^v_sh = call @ocaml_gc_shadow_push(?:_st\(v_shs, |\()(-?\d+)\)$")
 ZERO_STORE = re.compile(r"^store v_sh\+(\d+), 0$")
 
 
 def check_shadow_entry(name, func, body, fails):
     """One function's frame entry, read exactly, and its width.
 
-    A frame now arrives three ways: the call it always made, the
-    bump and bound check written out at the entry with a store per
+    A frame now arrives four ways: the call it always made, the
+    same call with a negative width -- the outlined entry, where
+    the helper bumps and bound-checks and the zeroing stays here,
+    one store a slot after the Stack_overflow check -- the bump
+    and bound check written out at the entry with a store per
     slot to zero it, or -- for a frame of no slots kept only
-    because the function names a top -- the top load alone. The
-    inlined shape has to be checked line for line rather than
-    recognised loosely, because every way it can be wrong is
-    quiet: a bump that does not match the width hands the next
-    frame the tail of this one, a missing bound check writes past
-    the reservation on deep recursion, a slot nobody zeroed roots
-    whatever the last frame left there, and an overflow branch
-    that calls with a different width is a second frame nobody
-    audited. So the whole sequence must be the runtime push's own
-    shape at one width, the only push call in the function must be
-    the overflow branch's, and no zeroing store may sit outside
+    because the function names a top -- the top load alone, into
+    v_sh or, for a leaf that roots nothing, straight into v_sht
+    with no check at all. Each shape has to be checked line for
+    line rather than recognised loosely, because every way it can
+    be wrong is quiet: a bump that does not match the width hands
+    the next frame the tail of this one, a missing bound check
+    writes past the reservation on deep recursion, a slot nobody
+    zeroed roots whatever the last frame left there, an outlined
+    zeroing store ahead of the check stores through a failed
+    push's zero, and an overflow branch that calls with a
+    different width is a second frame nobody audited. So the
+    whole sequence must be the runtime push's own shape at one
+    width, the only push call in the function must be the entry's
+    or the overflow branch's, and no zeroing store may sit outside
     the entry. Returns (width, kind), with width None when the
     function has no frame at all."""
     loads = [k for k, line in enumerate(body) if line == ENTRY_LOAD]
@@ -510,6 +517,44 @@ def check_shadow_entry(name, func, body, fails):
         fails.append(f"{name}: {func} enters its frame twice")
         return None, None
     if not loads:
+        leaf = [k for k, line in enumerate(body) if line == LEAF_LOAD]
+        if leaf:
+            # The leaf entry is the top load and nothing else: no
+            # push, no zeroing, no check on a value that cannot be
+            # zero, and the state pointer loaded ahead of it.
+            if len(leaf) > 1 or calls or zeros:
+                fails.append(
+                    f"{name}: {func} loads a leaf top and also pushes "
+                    f"or zeroes")
+            if "br v_sh -> L_SH_GO, L_SH_RET" in body:
+                fails.append(
+                    f"{name}: {func} keeps the check its leaf frame "
+                    f"deleted")
+            if not any(line.startswith("v_shs = load ")
+                       for line in body[:leaf[0]]):
+                fails.append(
+                    f"{name}: {func} loads a leaf top without a state "
+                    f"pointer")
+            return 0, "leaf"
+        if calls and calls[0][1] < 0:
+            # The outlined entry: the negative width is the
+            # helper's bump-without-zeroing contract, so the
+            # zeroing is here, exactly the frame's slots, and only
+            # after the check -- ahead of it, a failed push's zero
+            # is the store address.
+            k, n = calls[0][0], -calls[0][1]
+            want = [f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
+                    "br v_sh -> L_SH_GO, L_SH_RET",
+                    "L_SH_RET:", "return 1", "L_SH_GO:"] + \
+                   [f"store v_sh+{8 * slot}, 0" for slot in range(n)]
+            if body[k:k + len(want)] != want:
+                fails.append(
+                    f"{name}: {func} outlined entry of {n} slots "
+                    f"breaks: {body[k:k + len(want)]!r}")
+            if zeros[:n] != list(range(k + 5, k + 5 + n)):
+                fails.append(
+                    f"{name}: {func} zeroes outside its outlined entry")
+            return n, "outline"
         # Zero stores here are slot clears before an explicit
         # collection, not entry zeroing; the frame came from the
         # push call below, and check_shadow_frames holds their
@@ -587,12 +632,15 @@ def check_shadow_frames(name, sa, fails):
     the slots are still exactly 0..n-1 -- and check_shadow_reuse
     holds the part width alone cannot say, that no store clobbers
     a root still in danger. The entry itself is
-    check_shadow_entry's: a small frame's bump, bound check and
-    zeroing now sit in the function, and the zeroing stores are
-    deliberately not mirrors here -- counting them would make the
-    slots check pass on a frame nobody mirrors into."""
+    check_shadow_entry's: a small frame's zeroing sits in the
+    function whether its check segment is inlined or outlined into
+    the helper, and the zeroing stores are deliberately not
+    mirrors here -- counting them would make the slots check pass
+    on a frame nobody mirrors into."""
     func, slots, top, body = None, set(), None, []
-    seen = [0, 0, 0, 0]
+    seen = [0, 0, 0, 0, 0, 0]
+    outlined_width = 0
+    entry_zeros_left = 0
 
     def flush():
         if func is None:
@@ -614,6 +662,10 @@ def check_shadow_frames(name, sa, fails):
             seen[1] += 1
         if kind == "inline":
             seen[3] += 1
+        if kind == "outline":
+            seen[4] += 1
+        if kind == "leaf":
+            seen[5] += 1
         seen[2] += check_shadow_reuse(name, func, body, fails)
 
     for line in sa.splitlines():
@@ -621,21 +673,32 @@ def check_shadow_frames(name, sa, fails):
             flush()
             func, slots, top, body = \
                 line[1:line.index("(")], set(), None, []
+            outlined_width = 0
+            entry_zeros_left = 0
             continue
         stripped = line.strip()
         if stripped and not stripped.startswith("//"):
             body.append(stripped)
+        pm = PUSH_STRIPPED.match(stripped)
+        if pm and int(pm.group(1)) < 0:
+            outlined_width = -int(pm.group(1))
+        elif stripped == "L_SH_GO:" and outlined_width:
+            entry_zeros_left = outlined_width
+            outlined_width = 0
         zm = ZERO_STORE.match(stripped)
         if zm:
             # Entry zeroing covers the whole frame, so counting it
-            # would make the slots check vacuous for inlined frames;
-            # a clear before an explicit collection is the one zero
-            # store that can name a slot no mirror survived in, and
-            # the entry shape check has already separated the two by
-            # position. Functions with an inlined entry and a clear
-            # keep the clear's slot in the frame either way, which is
-            # what the width check reads here.
-            if "L_SH_DONE:" in body or not any(
+            # would make the slots check vacuous for inlined and
+            # outlined frames; a clear before an explicit
+            # collection is the one zero store that can name a slot
+            # no mirror survived in, and the entry shape check has
+            # already separated the two by position. Functions with
+            # such an entry and a clear keep the clear's slot in
+            # the frame either way, which is what the width check
+            # reads here.
+            if entry_zeros_left > 0:
+                entry_zeros_left -= 1
+            elif "L_SH_DONE:" in body or not any(
                     "v_shn" in l for l in body):
                 slots.add(int(zm.group(1)) // 8)
             continue
@@ -702,9 +765,56 @@ def check_reload_counterexamples(fails):
         fails.append(f"self: a reload from the wrong slot passed: {bad2}")
 
 
+def check_entry_counterexamples(fails):
+    """The entry checker, against the shapes it exists for.
+
+    An outlined entry that zeroes one slot short roots whatever
+    the last frame left there, one that zeroes ahead of the check
+    stores through a failed push's zero, and a leaf that kept the
+    check kept the lines the leaf entry exists to delete. Each
+    broken body must fail and the whole ones must pass, or the
+    checker is decoration."""
+    outlined = ["L_ENTRY:",
+                "v_shs = load v_b+16576",
+                "v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)",
+                "br v_sh -> L_SH_GO, L_SH_RET",
+                "L_SH_RET:", "return 1", "L_SH_GO:",
+                "store v_sh+0, 0", "store v_sh+8, 0",
+                "v_sht = add v_sh, 16",
+                "return 1"]
+    good = []
+    if check_shadow_entry("self", "outlined", outlined, good) != (2, "outline") \
+            or good:
+        fails.append(f"self: the outlined entry failed: {good}")
+    short = outlined[:8] + outlined[9:]
+    bad = []
+    check_shadow_entry("self", "outlined_short", short, bad)
+    if not any("outlined entry" in f for f in bad):
+        fails.append(f"self: a short outlined zeroing passed: {bad}")
+    early = outlined[:3] + outlined[7:9] + outlined[3:7] + outlined[9:]
+    bad = []
+    check_shadow_entry("self", "outlined_early", early, bad)
+    if not any("outlined entry" in f for f in bad):
+        fails.append(f"self: zeroing ahead of the check passed: {bad}")
+    leaf = ["L_ENTRY:",
+            "v_shs = load v_b+16576",
+            "v_sht = load v_shs+40",
+            "return 1"]
+    good = []
+    if check_shadow_entry("self", "leaf", leaf, good) != (0, "leaf") or good:
+        fails.append(f"self: the leaf entry failed: {good}")
+    checked = leaf[:3] + ["br v_sh -> L_SH_GO, L_SH_RET",
+                          "L_SH_RET:", "return 1", "L_SH_GO:"] + leaf[3:]
+    bad = []
+    check_shadow_entry("self", "leaf_checked", checked, bad)
+    if not any("keeps the check" in f for f in bad):
+        fails.append(f"self: a leaf keeping its check passed: {bad}")
+
+
 def main():
     fails = []
     check_reload_counterexamples(fails)
+    check_entry_counterexamples(fails)
     for name, (source, absent, present) in sorted(CASES.items()):
         path = os.path.join(WORK, name + ".ml")
         with open(path, "w") as fh:
@@ -732,21 +842,23 @@ def main():
         for needle in present:
             if needle not in sa:
                 fails.append(f"{name}: {needle!r} missing from the .sa")
-        frames, _zero, shared, inlined = check_shadow_frames(name, sa, fails)
+        frames, _zero, shared, _inlined, outlined, _leaf = \
+            check_shadow_frames(name, sa, fails)
         if frames == 0:
             fails.append(f"{name}: no shadow frames to check")
-        if inlined == 0:
-            fails.append(f"{name}: no entry is inlined, so the shape "
+        if outlined == 0:
+            fails.append(f"{name}: no entry is outlined, so the shape "
                          "this file checks never ran")
         if shared == 0:
             fails.append(f"{name}: no slot is shared, so reuse did not run")
-    # The bound check, exercised rather than only read. An inlined
-    # entry that forgot it would write past the reservation on deep
+    # The bound check, exercised rather than only read. An entry
+    # that forgot it would write past the reservation on deep
     # recursion and say nothing, so recurse past the shadow limit
     # with the machine stack raised out of the way, and insist on an
-    # uncaught Stack_overflow: the overflow branch calls the push,
-    # and the push raises on the ordinary channel now rather than
-    # exiting. test/gc_policy.py holds the catchable half.
+    # uncaught Stack_overflow: the outlined entry's helper raises
+    # on the ordinary channel now rather than exiting, and the
+    # zeroing stores behind the check never see its zero.
+    # test/gc_policy.py holds the catchable half.
     over = os.path.join(WORK, "shadow_overflow.ml")
     with open(over, "w") as fh:
         fh.write("""
@@ -770,9 +882,9 @@ let () = print_int (deep 2000000); print_newline ()
     else:
         sa = open(os.path.join(WORK, "shadow_overflow.sa")).read()
         deep = sa[sa.index("\n@ocaml_fn_deep__"):]
-        if "L_SH_OVER:" not in deep[:2000]:
-            fails.append("overflow: deep's entry is not inlined, so "
-                         "this run would test the call instead")
+        if "ocaml_gc_shadow_push_st(v_shs, -" not in deep[:2000]:
+            fails.append("overflow: deep's entry is not outlined, so "
+                         "this run would test another shape instead")
         env = dict(os.environ, OCAML_SA_STACK_KB="1048576")
         got = subprocess.run([os.path.join(WORK, "shadow_overflow")],
                              capture_output=True, timeout=120, env=env)

@@ -281,6 +281,57 @@ let shadow_inline_max =
       | _ ->
           failwith
             ("OCAML_SA_SHADOW_INLINE_MAX is not a frame width: " ^ v))
+
+(* The inlined entry's check segment, outlined back into the helper
+   it came from. Inlining bought settle time with binary size, and
+   the size audit priced that trade from the other side at 6.4MB
+   gross for the bump, the bound check and the overflow branch.
+   The default entry is the helper again, but not quite the entry
+   inlining replaced: the call carries a negative width, which is
+   ocaml_gc_shadow_push_st's contract for "bump and bound-check, do
+   not zero", and the zeroing stays written out after the
+   Stack_overflow check, one store a slot, because the memset call
+   inside the old push was part of the bill inlining removed and a
+   store a slot is not. What comes back is one call a function
+   entry; what stays gone is the second call and the wide zeroing.
+   Measured on ococ 0.1.187 at the density defaults, one binary and
+   the switch alternating: 26,963 entries outline, the SA loses
+   269,987 lines and the stripped binary 1.66MB of 88.70MB, less
+   than the audit's 3-4MB because a density-default entry line is
+   some six bytes and the zeroing stores stay; backend batch falls
+   about 1.8s, frame CPU rises about 3% over two interleaved
+   rounds, and startup readings sit inside their noise.
+   OCAML_SA_NO_SHADOW_OUTLINE=1 restores the inlined entry whole,
+   which is how the two sides of the measurement ran out of one
+   binary, and OCAML_SA_SHADOW_OUTLINE_MAX moves the width past
+   which the zeroing is wide enough to go back to memset inside
+   the helper, the same pricing the inline threshold already
+   carried. *)
+let shadow_outline = Sys.getenv_opt "OCAML_SA_NO_SHADOW_OUTLINE" = None
+
+let shadow_outline_max =
+  match Sys.getenv_opt "OCAML_SA_SHADOW_OUTLINE_MAX" with
+  | None -> 16
+  | Some v -> (
+      match int_of_string_opt v with
+      | Some n when n >= 0 -> n
+      | _ ->
+          failwith
+            ("OCAML_SA_SHADOW_OUTLINE_MAX is not a frame width: " ^ v))
+
+(* A frame with no surviving mirror that still names a top -- the
+   leaf that makes direct calls and roots nothing across them --
+   keeps no frame at all now, only the top itself. It used to load
+   the top into v_sh, run the Stack_overflow check on a value that
+   cannot be zero, and add zero to name the top; the entry is the
+   one load that names it, straight into v_sht. The census behind
+   this cut found no such frame on ococ 0.1.187 or in the gate
+   corpus -- a direct call mirrors its closure and reloads it, so
+   the shape is unreachable in generated code today -- and the
+   entry is kept exact and checked rather than claimed as a
+   saving. OCAML_SA_NO_SHADOW_LEAF=1 keeps the older entry for the
+   same one-binary measurement. *)
+let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -5575,7 +5626,27 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      function of the final width, which the span and the kept
      bitmap already pin, so the digest version and the two
      switches say everything; spelling 25,000 entries into the
-     extras would pay again for a fact the bitmap holds. The pre-scan reads the kept
+     extras would pay again for a fact the bitmap holds.
+
+     The outlined entry and the leaf entry ride the same licence.
+     Outlining is the push line respelled with a negative width --
+     the helper's bump-without-zeroing contract -- and the zeroing
+     stores hung on the check's own L_SH_GO line, after the branch
+     that keeps a failed push's zero out of the store addresses.
+     It is taken only when the check is exactly the four lines the
+     printer writes and all four survived, because the zeroing's
+     place in the entry is the check's tail; anything else keeps
+     the inlined or plain entry it already had. The index needs
+     nothing new for the same reason the inlined entry did not:
+     the outlined call names the push the original line named. A
+     leaf with a top and no mirror deletes the push and its check
+     and rewrites the top line into the load that names the top
+     directly; v_sh has no other kept use in such a function,
+     because every other use is a mirror, a reload or a clear and
+     a frame of no slots has none of the three. The state load
+     stays, since the top load reads through it.
+
+     The pre-scan reads the kept
      and class bytes for every body line and touches the text only
      for mirrors and the prologue window, because emission had
      stopped examining ordinary lines on purpose and this change
@@ -5838,15 +5909,68 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         incr next
                       end
                     done;
-                  (* The inlined entry, when this frame earns one.
-                     [extra] is what it adds past the line it
-                     replaces, which is what the size rule has to
-                     afford. *)
+                  (* The Stack_overflow check the printer wrote right
+                     after the push, when it is exactly that shape and
+                     all four lines survived. The leaf entry deletes
+                     it with the frame, the outlined entry hangs its
+                     zeroing on its tail, and neither may guess at a
+                     check some other shape wrote. *)
+                  let check_ok =
+                    is_st && push_b + 4 < n
+                    && Bytes.unsafe_get g.g_kept (push_b + 1) <> '\x00'
+                    && Bytes.unsafe_get g.g_kept (push_b + 2) <> '\x00'
+                    && Bytes.unsafe_get g.g_kept (push_b + 3) <> '\x00'
+                    && Bytes.unsafe_get g.g_kept (push_b + 4) <> '\x00'
+                    &&
+                    let line_is b pat =
+                      let a, z = line_range text p (it.i_head + 1 + b) in
+                      z - a = String.length pat && span_starts a z pat
+                    in
+                    line_is (push_b + 1) "    br v_sh -> L_SH_GO, L_SH_RET"
+                    && line_is (push_b + 2) "L_SH_RET:"
+                    && line_is (push_b + 3) "    return 1"
+                    && line_is (push_b + 4) "L_SH_GO:"
+                  in
+                  (* The outlined entry, when this frame earns one:
+                     the helper takes the check segment, the zeroing
+                     stays here, and the size rule has to afford the
+                     zeroing lines past the call it replaces. *)
+                  let outline =
+                    shadow_outline && check_ok && !state_load >= 0
+                    && !next > 0 && !next <= shadow_outline_max
+                    && n + !next + 2 <= 2000
+                  in
+                  (* The leaf entry: no mirror survived, a top is
+                     still named, and the whole prologue past the
+                     state load is the one load that names it. *)
+                  let leaf =
+                    shadow_leaf && check_ok && !state_load >= 0
+                    && !next = 0
+                    &&
+                    match !top with
+                    | Some (top_b, _, _, _, _) ->
+                        Bytes.unsafe_get g.g_kept top_b <> '\x00'
+                    | None -> false
+                  in
+                  (* The inlined entry, when this frame earns one and
+                     neither slimmer entry took it. [extra] is what
+                     it adds past the line it replaces, which is
+                     what the size rule has to afford. *)
                   let extra = if !next = 0 then 0 else 10 + !next in
                   let inline =
-                    shadow_inline && is_st && !state_load >= 0
+                    (not outline) && (not leaf) && shadow_inline && is_st
+                    && !state_load >= 0
                     && !next <= shadow_inline_max
                     && n + extra + 2 <= 2000
+                  in
+                  let zero_stores () =
+                    let b = Buffer.create 256 in
+                    for slot = 0 to !next - 1 do
+                      Buffer.add_string b "    store v_sh+";
+                      add_int b (8 * slot);
+                      Buffer.add_string b ", 0\n"
+                    done;
+                    Buffer.contents b
                   in
                   let inline_text () =
                     if !next = 0 then
@@ -5861,36 +5985,39 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                       add_int b !next;
                       Buffer.add_string b
                         ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn\n";
-                      for slot = 0 to !next - 1 do
-                        Buffer.add_string b "    store v_sh+";
-                        add_int b (8 * slot);
-                        Buffer.add_string b ", 0\n"
-                      done;
+                      Buffer.add_string b (zero_stores ());
                       Buffer.add_string b "L_SH_DONE:\n";
                       (Buffer.contents b, 11 + !next)
                     end
                   in
-                  if !next = size && not inline then [||]
-                  else if !next = 0 && !top = None then begin
-                    (* The Stack_overflow check the printer wrote right
-                       after the push goes with the frame: four lines,
-                       branch, label, return, label, and only when
-                       they are exactly that shape. *)
-                    let check =
-                      if is_st && push_b + 4 < n then begin
-                        let line b =
-                          let a, z = line_range text p (it.i_head + 1 + b) in
-                          String.sub text a (z - a)
+                  if leaf then begin
+                    (* The push and its check go, and the top line
+                       becomes the load that names the top. The push
+                       names no call in the index any more, for the
+                       reason a deleted push never did. *)
+                    match !top with
+                    | Some (top_b, _, _, _, _) ->
+                        let a =
+                          Array.of_list
+                            [ (push_b, false, `Delete);
+                              (push_b + 1, false, `Delete);
+                              (push_b + 2, false, `Delete);
+                              (push_b + 3, false, `Delete);
+                              (push_b + 4, false, `Delete);
+                              ( top_b, false,
+                                `Text ("    v_sht = load v_shs+40\n", 1) ) ]
                         in
-                        if
-                          line (push_b + 1)
-                          = "    br v_sh -> L_SH_GO, L_SH_RET"
-                          && line (push_b + 2) = "L_SH_RET:"
-                          && line (push_b + 3) = "    return 1"
-                          && line (push_b + 4) = "L_SH_GO:"
-                        then [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
-                        else []
-                      end
+                        Array.sort (fun (x, _, _) (y, _, _) -> compare x y) a;
+                        a
+                    | None -> [||]
+                  end
+                  else if !next = size && not inline && not outline then [||]
+                  else if !next = 0 && !top = None then begin
+                    (* The Stack_overflow check goes with the frame,
+                       and only when it is exactly the shape above. *)
+                    let check =
+                      if check_ok then
+                        [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
                       else []
                     in
                     let rs =
@@ -5919,27 +6046,45 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                            branch still calls the push, a frame of no
                            slots calls nothing. *)
                         (push_b, !next > 0, `Text (inline_text ()))
+                      else if outline then
+                        (* The negative width is the helper's
+                           bump-without-zeroing contract; the zeroing
+                           rides the check's tail below, past the
+                           branch that keeps a failed push's zero out
+                           of the store addresses. *)
+                        ( push_b, true,
+                          `Pieces (push_pa, push_pb, - !next, push_e, push_z) )
                       else
                         ( push_b, true,
                           `Pieces (push_pa, push_pb, !next, push_e, push_z) )
+                    in
+                    let go_rw =
+                      if outline then
+                        [ ( push_b + 4, false,
+                            `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + !next) )
+                        ]
+                      else []
                     in
                     (* A frame that kept its width keeps its top and
                        its mirrors exactly as written -- the
                        colouring may have permuted slots it did not
                        narrow, and the original numbering is as
-                       correct as the permutation. *)
-                    if !next = size then [| push_rw |]
+                       correct as the permutation. The outlined
+                       zeroing is not the frame's width, so it lands
+                       either way. *)
+                    if !next = size then Array.of_list (push_rw :: go_rw)
                     else begin
                       let prologue =
-                        match !top with
-                        | Some (top_b, _, pa, pb, z) ->
-                            let top_rw =
-                              ( top_b, false,
-                                `Pieces (pa, pb, 8 * !next, z, z) )
-                            in
-                            if top_b < push_b then [ top_rw; push_rw ]
-                            else [ push_rw; top_rw ]
-                        | None -> [ push_rw ]
+                        let top_rw =
+                          match !top with
+                          | Some (top_b, _, pa, pb, z) ->
+                              [ ( top_b, false,
+                                  `Pieces (pa, pb, 8 * !next, z, z) ) ]
+                          | None -> []
+                        in
+                        List.sort
+                          (fun (x, _, _) (y, _, _) -> compare x y)
+                          (push_rw :: (go_rw @ top_rw))
                       in
                       let moved = ref 0 in
                       for i = 0 to !nmir - 1 do
@@ -6080,6 +6225,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       ^ (if shadow_reuse then "" else "-noreuse")
       ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
          else "-noinl")
+      ^ (if shadow_outline then "-outl" ^ string_of_int shadow_outline_max
+         else "")
+      ^ (if shadow_leaf then "-leaf" else "")
       ^ "\n"
   in
   let kept_digest p digest_off g pending_ranges extras =
@@ -6097,9 +6245,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
        different text now, because the colouring and the entry are
        functions of the function's own text, and each switch that
        keeps an older frame has to say so here or the settings
-       would share chunk stamps. The threshold is spelled out
-       rather than implied by the version, since it is a knob and
-       not a shape. *)
+       would share chunk stamps. The thresholds are spelled out
+       rather than implied by the version, since they are knobs and
+       not shapes, and the outlined and leaf entries spell
+       themselves the same way, so a build with both off keeps the
+       identity it always had. *)
     Buffer.add_string b kept_version;
     Buffer.add_subbytes b p.p_digests digest_off 32;
     Buffer.add_char b '\n';
