@@ -333,6 +333,26 @@ let shadow_outline_max =
    same one-binary measurement. *)
 let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
 
+(* The entry zeroing, minus the slots the prologue itself mirrors.
+   The outlined and inlined entries zero every slot after the push,
+   then the invariants mirror closure, environment and arguments
+   straight-line into some of those slots before the first label,
+   branch or call -- 91,802 of 144,808 zero stores on ococ 0.1.187
+   are overwritten before any safepoint. Collection runs only
+   inside ocaml_alloc or an explicit Gc call, stop-the-world, so
+   between the push and the first call nothing scans the frame:
+   the outlined entry already publishes the bumped top inside the
+   helper and zeroes after it returns, which is the same window.
+   A slot mirrored in that straight-line window therefore needs
+   no zero; a slot first mirrored later keeps it, because a call
+   may intervene. The scan stops at the first label, branch,
+   return, call or trapping division, and only kept mirror stores
+   count. OCAML_SA_NO_SHADOW_ZERO_ELIDE=1 keeps every zero store,
+   which is how the two sides of the measurement run out of one
+   binary; the kept digest carries the switch. *)
+let shadow_zero_elide =
+  Sys.getenv_opt "OCAML_SA_NO_SHADOW_ZERO_ELIDE" = None
+
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -5964,12 +5984,74 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                     && !next <= shadow_inline_max
                     && n + extra + 2 <= 2000
                   in
+                  (* Compacted slots the straight-line prologue
+                     mirrors before the first label, branch, return,
+                     call or trapping division: their zero store is
+                     overwritten before any safepoint (see
+                     shadow_zero_elide above). *)
+                  let zero_elided =
+                    let elided = Bytes.make !next '\x00' in
+                    if shadow_zero_elide && (outline || inline) then begin
+                      let b = ref (push_b + 5) in
+                      let stop = ref false in
+                      while (not !stop) && !b < n do
+                        if Bytes.unsafe_get g.g_kept !b = '\x00' then
+                          incr b
+                        else begin
+                          let a, z =
+                            line_range text p (it.i_head + 1 + !b)
+                          in
+                          let starts pat = span_starts a z pat in
+                          let contains pat =
+                            let lp = String.length pat in
+                            let rec go i =
+                              i + lp <= z
+                              && (span_starts i z pat || go (i + 1))
+                            in
+                            go a
+                          in
+                          if
+                            (z > a && String.unsafe_get text (z - 1) = ':')
+                            || starts "    br " || starts "    jmp "
+                            || starts "    return" || starts "    call "
+                            || contains " call " || contains " = div "
+                            || contains " = rem "
+                          then stop := true
+                          else begin
+                            if starts "    store v_sh+" then begin
+                              digits (a + 15) z;
+                              if
+                                !dig_v >= 0 && !dig_v mod 8 = 0
+                                && !dig_v / 8 < size
+                              then begin
+                                let c = mapping.(!dig_v / 8) in
+                                if c >= 0 && c < !next then
+                                  Bytes.unsafe_set elided c '\x01'
+                              end
+                            end;
+                            incr b
+                          end
+                        end
+                      done
+                    end;
+                    elided
+                  in
+                  let zero_kept =
+                    let k = ref 0 in
+                    for slot = 0 to !next - 1 do
+                      if Bytes.unsafe_get zero_elided slot = '\x00' then
+                        incr k
+                    done;
+                    !k
+                  in
                   let zero_stores () =
                     let b = Buffer.create 256 in
                     for slot = 0 to !next - 1 do
-                      Buffer.add_string b "    store v_sh+";
-                      add_int b (8 * slot);
-                      Buffer.add_string b ", 0\n"
+                      if Bytes.unsafe_get zero_elided slot = '\x00' then begin
+                        Buffer.add_string b "    store v_sh+";
+                        add_int b (8 * slot);
+                        Buffer.add_string b ", 0\n"
+                      end
                     done;
                     Buffer.contents b
                   in
@@ -5988,7 +6070,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                         ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn\n";
                       Buffer.add_string b (zero_stores ());
                       Buffer.add_string b "L_SH_DONE:\n";
-                      (Buffer.contents b, 11 + !next)
+                      (Buffer.contents b, 11 + zero_kept)
                     end
                   in
                   if leaf then begin
@@ -6062,7 +6144,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                     let go_rw =
                       if outline then
                         [ ( push_b + 4, false,
-                            `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + !next) )
+                            `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + zero_kept) )
                         ]
                       else []
                     in
@@ -6229,6 +6311,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
       ^ (if shadow_outline then "-outl" ^ string_of_int shadow_outline_max
          else "")
       ^ (if shadow_leaf then "-leaf" else "")
+      ^ (if shadow_zero_elide then "-zelide" else "")
       ^ "\n"
   in
   let kept_digest p digest_off g pending_ranges extras =

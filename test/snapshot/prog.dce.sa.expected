@@ -6388,8 +6388,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     v_k1 = 1
     v_a0_663 = load v_args_661+0
     store v_sh+0, v_a0_663
@@ -6432,7 +6430,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     v_a0_711 = load v_args_709+0
     v_a1_712 = load v_args_709+8
     store v_sh+0, v_a1_712
@@ -6708,8 +6705,6 @@ L_SH_RET:
     return 1
 L_SH_GO:
     store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
     v_gc = load v_b_845+16576
     v_sht = add v_sh, 24
     v_k1 = 1
@@ -6783,9 +6778,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
     store v_sh+24, 0
     v_gc = load v_b_917+16576
     v_sht = add v_sh, 32
@@ -6873,7 +6865,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     v_gc = load v_b_938+16576
     v_sht = add v_sh, 8
     v_k1 = 1
@@ -6987,9 +6978,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
     v_gc = load v_b_1043+16576
     v_k1 = 1
     v_k2 = 72057594037927943
@@ -7034,13 +7022,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
     store v_sh+56, 0
     v_gc = load v_b_1183+16576
     v_sht = add v_sh, 64
@@ -7268,11 +7249,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
     v_gc = load v_b_1198+16576
     v_sht = add v_sh, 40
     v_k1 = 1
@@ -7346,12 +7322,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
     v_gc = load v_b_1218+16576
     v_sht = add v_sh, 48
     v_k1 = -7
@@ -7456,10 +7426,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
     store v_sh+32, 0
     v_gc = load v_b_1229+16576
     v_sht = add v_sh, 40
@@ -7564,10 +7530,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
     v_gc = load v_b_1237+16576
     v_k1 = 72057594037927943
     v_with_chan_1238 = load v_clos_1235+24
@@ -7610,13 +7572,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
     v_gc = load v_b_1243+16576
     v_k1 = 1
     v_k2 = 72057594037927943
@@ -7677,15 +7632,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
-    store v_sh+56, 0
-    store v_sh+64, 0
     v_gc = load v_b_1253+16576
     v_sht = add v_sh, 72
     v_k1 = 1
@@ -7822,13 +7768,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
     v_gc = load v_b_1266+16576
     v_k1 = 72057594037927943
     v_with_chan_1267 = load v_clos_1264+24
@@ -7884,14 +7823,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
-    store v_sh+56, 0
     v_gc = load v_b_1275+16576
     v_sht = add v_sh, 64
     v_k1 = 1
@@ -8050,11 +7981,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
     v_gc = load v_b_1287+16576
     v_k1 = 72057594037927943
     v_with_chan_1288 = load v_clos_1285+24
@@ -8102,11 +8028,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
     v_gc = load v_b_1301+16576
     v_sht = add v_sh, 40
     v_k1 = 1
@@ -8167,9 +8088,7 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
-    store v_sh+16, 0
     store v_sh+24, 0
     v_gc = load v_b_1649+16576
     v_sht = add v_sh, 32
@@ -8251,8 +8170,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     v_output_string_1676 = load v_clos_1673+24
     store v_sh+0, v_output_string_1676
     v_stdout_1677 = load v_clos_1673+32
@@ -8278,11 +8195,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
     v_gc = load v_b_1687+16576
     v_sht = add v_sh, 40
     v_k1 = 21
@@ -8362,7 +8274,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     v_gc = load v_b_1865+16576
     v_sht = add v_sh, 8
     v_k1 = 1
@@ -8410,7 +8321,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     v_gc = load v_b_2797+16576
     v_a0_2798 = load v_args_2796+0
@@ -8481,9 +8391,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
     v_gc = load v_b_3055+16576
     v_sht = add v_sh, 24
     v_k1 = 1
@@ -8605,11 +8512,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
     store v_sh+40, 0
     store v_sh+48, 0
     v_gc = load v_b_3173+16576
@@ -8785,13 +8687,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
     store v_sh+56, 0
     v_gc = load v_b_3189+16576
     v_sht = add v_sh, 64
@@ -8908,14 +8803,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
-    store v_sh+32, 0
-    store v_sh+40, 0
-    store v_sh+48, 0
-    store v_sh+56, 0
     store v_sh+64, 0
     store v_sh+72, 0
     store v_sh+80, 0
@@ -9111,8 +8998,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     store v_sh+16, 0
     v_gc = load v_b_3340+16576
     v_k1 = 41
@@ -9201,8 +9086,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     store v_sh+16, 0
     v_gc = load v_b_3348+16576
     v_sht = add v_sh, 24
@@ -9346,7 +9229,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     v_gc = load v_b_87+16576
     v_a0_88 = load v_args_86+0
@@ -9394,10 +9276,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
-    store v_sh+24, 0
     store v_sh+32, 0
     store v_sh+40, 0
     v_gc = load v_b_156+16576
@@ -9536,9 +9414,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
-    store v_sh+16, 0
     v_gc = load v_b_10+16576
     v_k1 = 3
     v_a_12 = load v_args_9+0
@@ -9970,9 +9845,7 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
-    store v_sh+16, 0
     store v_sh+24, 0
     store v_sh+32, 0
     store v_sh+40, 0
@@ -10301,7 +10174,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     store v_sh+16, 0
     store v_sh+24, 0
@@ -10670,8 +10542,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     store v_sh+16, 0
     store v_sh+24, 0
     v_gc = load v_b_169+16576
@@ -10940,7 +10810,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     store v_sh+16, 0
     v_gc = load v_b_252+16576
@@ -11168,7 +11037,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     store v_sh+16, 0
     v_gc = load v_b_339+16576
@@ -11345,7 +11213,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     v_gc = load v_b_428+16576
     v_sht = add v_sh, 8
     v_k1 = 1
@@ -11787,8 +11654,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
-    store v_sh+8, 0
     v_gc = load v_b_594+16576
     v_sht = add v_sh, 16
     v_k1 = 1
@@ -12469,7 +12334,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+0, 0
     store v_sh+8, 0
     store v_sh+16, 0
     v_gc = load v_b_1+16576

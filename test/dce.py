@@ -482,6 +482,24 @@ LEAF_LOAD = "v_sht = load v_shs+40"
 PUSH_STRIPPED = re.compile(
     r"^v_sh = call @ocaml_gc_shadow_push(?:_st\(v_shs, |\()(-?\d+)\)$")
 ZERO_STORE = re.compile(r"^store v_sh\+(\d+), 0$")
+MIRROR_STORE = re.compile(r"^store v_sh\+(\d+), ")
+
+
+def prologue_mirrored(body, start):
+    """Slots mirrored straight-line from [start]: no label, branch,
+    return, call or trapping division intervenes, so no safepoint
+    can scan the frame before these stores land."""
+    slots = set()
+    for line in body[start:]:
+        if (line.endswith(":") or line.startswith(("br ", "jmp ", "return",
+                                                    "call "))
+                or " call " in line or " = div " in line
+                or " = rem " in line):
+            break
+        m = MIRROR_STORE.match(line)
+        if m and int(m.group(1)) % 8 == 0:
+            slots.add(int(m.group(1)) // 8)
+    return slots
 
 
 def check_shadow_entry(name, func, body, fails):
@@ -492,7 +510,10 @@ def check_shadow_entry(name, func, body, fails):
     the helper bumps and bound-checks and the zeroing stays here,
     one store a slot after the Stack_overflow check -- the bump
     and bound check written out at the entry with a store per
-    slot to zero it, or -- for a frame of no slots kept only
+    slot to zero it -- minus the slots the straight-line prologue
+    mirrors before any label, branch or call, whose zero store
+    would be overwritten before a safepoint could scan it -- or
+    -- for a frame of no slots kept only
     because the function names a top -- the top load alone, into
     v_sh or, for a leaf that roots nothing, straight into v_sht
     with no check at all. Each shape has to be checked line for
@@ -543,15 +564,23 @@ def check_shadow_entry(name, func, body, fails):
             # after the check -- ahead of it, a failed push's zero
             # is the store address.
             k, n = calls[0][0], -calls[0][1]
-            want = [f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
+            head = [f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
                     "br v_sh -> L_SH_GO, L_SH_RET",
-                    "L_SH_RET:", "return 1", "L_SH_GO:"] + \
-                   [f"store v_sh+{8 * slot}, 0" for slot in range(n)]
-            if body[k:k + len(want)] != want:
+                    "L_SH_RET:", "return 1", "L_SH_GO:"]
+            entry_zeros = []
+            j = k + 5
+            while j < len(body) and ZERO_STORE.match(body[j]):
+                entry_zeros.append(int(ZERO_STORE.match(body[j]).group(1)) // 8)
+                j += 1
+            mirrored = prologue_mirrored(body, j)
+            if (body[k:k + 5] != head
+                    or entry_zeros != sorted(set(entry_zeros))
+                    or any(slot >= n for slot in entry_zeros)
+                    or set(entry_zeros) | mirrored != set(range(n))):
                 fails.append(
                     f"{name}: {func} outlined entry of {n} slots "
-                    f"breaks: {body[k:k + len(want)]!r}")
-            if zeros[:n] != list(range(k + 5, k + 5 + n)):
+                    f"breaks: {body[k:j]!r} mirrored {sorted(mirrored)}")
+            if zeros[:len(entry_zeros)] != list(range(k + 5, j)):
                 fails.append(
                     f"{name}: {func} zeroes outside its outlined entry")
             return n, "outline"
@@ -583,7 +612,7 @@ def check_shadow_entry(name, func, body, fails):
         fails.append(f"{name}: {func} bumps by {body[i + 1]!r}")
         return None, None
     n = int(m.group(1)) // 8
-    want = [ENTRY_LOAD,
+    head = [ENTRY_LOAD,
             f"v_shn = add v_sh, {8 * n}",
             "v_she = load v_shs+48",
             "v_sho = sgt v_shn, v_she",
@@ -593,23 +622,27 @@ def check_shadow_entry(name, func, body, fails):
             "jmp L_SH_DONE",
             "L_SH_OK:",
             "store v_shs+40, v_shn",
-            ] + [f"store v_sh+{8 * slot}, 0"
-                 for slot in range(n)] + ["L_SH_DONE:",
+            ]
+    entry_zeros = []
+    j = i + 10
+    while j < len(body) and ZERO_STORE.match(body[j]):
+        entry_zeros.append(int(ZERO_STORE.match(body[j]).group(1)) // 8)
+        j += 1
+    tail = ["L_SH_DONE:",
             "br v_sh -> L_SH_GO, L_SH_RET",
             "L_SH_RET:", "return 1", "L_SH_GO:"]
-    if body[i:i + len(want)] != want:
-        got = body[i:i + len(want)]
-        at = next((k for k in range(max(len(got), len(want)))
-                   if k >= len(got) or k >= len(want)
-                   or got[k] != want[k]), 0)
+    mirrored = prologue_mirrored(body, j + len(tail))
+    if (body[i:i + 10] != head or body[j:j + len(tail)] != tail
+            or entry_zeros != sorted(set(entry_zeros))
+            or any(slot >= n for slot in entry_zeros)
+            or set(entry_zeros) | mirrored != set(range(n))):
         fails.append(
-            f"{name}: {func} entry of {n} slots breaks at "
-            f"{got[at] if at < len(got) else 'end of body'!r}, "
-            f"wanted {want[at] if at < len(want) else 'nothing'!r}")
+            f"{name}: {func} entry of {n} slots breaks: "
+            f"{body[i:j + len(tail)]!r} mirrored {sorted(mirrored)}")
         return n, "inline"
     if calls != [(i + 6, n)]:
         fails.append(f"{name}: {func} pushes outside its overflow branch")
-    if zeros[:n] != list(range(i + 10, i + 10 + n)):
+    if zeros[:len(entry_zeros)] != list(range(i + 10, j)):
         fails.append(f"{name}: {func} zeroes outside its entry")
     return n, "inline"
 
@@ -791,6 +824,17 @@ def check_entry_counterexamples(fails):
     check_shadow_entry("self", "outlined_short", short, bad)
     if not any("outlined entry" in f for f in bad):
         fails.append(f"self: a short outlined zeroing passed: {bad}")
+    elided = outlined[:8] + ["store v_sh+8, v_a"] + outlined[9:]
+    good = []
+    if check_shadow_entry("self", "outlined_elided", elided, good) \
+            != (2, "outline") or good:
+        fails.append(f"self: the elided outlined entry failed: {good}")
+    late = outlined[:8] + ["t = call @f(v_a)", "store v_sh+8, v_a"] \
+        + outlined[9:]
+    bad = []
+    check_shadow_entry("self", "outlined_late", late, bad)
+    if not any("outlined entry" in f for f in bad):
+        fails.append(f"self: a mirror after a call covered a slot: {bad}")
     early = outlined[:3] + outlined[7:9] + outlined[3:7] + outlined[9:]
     bad = []
     check_shadow_entry("self", "outlined_early", early, bad)
