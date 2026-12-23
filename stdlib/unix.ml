@@ -379,101 +379,6 @@ let rec update_table table f =
 let fail errno fn arg = raise (Unix_error (error_of_errno errno, fn, arg))
 let fail_e e fn arg = raise (Unix_error (e, fn, arg))
 
-(* The epoll gate select waits through, against a backend defect
-   found 2026-12-22 through ococ's build_data.light: once sixteen
-   or so threads are parked in u_epoll, a further u_epoll answers
-   immediately with an empty result -- no readiness, no hangup, no
-   refused descriptor, whatever is actually ready -- so a caller
-   looping on select (ococ's sqlite pump, holding the sqlite
-   mutex) spun a whole core and still never saw its reply until
-   the parked waiters settled. Sleep-and-retry alone cannot fix
-   that, because the retry is just as blind. What restores the
-   semantics from the frontend is keeping the backend below the
-   threshold: at most [epoll_gate_cap] threads inside u_epoll at
-   once, each wait sliced to [epoll_slice_ms] so the slots rotate
-   and a gated waiter is admitted within a slice or two, at the
-   price of a few dozen wakeups a second per parked waiter. The
-   threshold measured sixteen concurrent u_epoll calls answering
-   normally and seventeen blind (fifteen parked waiters plus a
-   probe ready, sixteen parked plus a probe blind; threads in
-   Thread.delay do not count), so the cap sits at sixteen. An
-   epoll user this unit cannot see would push the backend over
-   the threshold anyway; the early-empty retry in select then
-   keeps the answer honest at the price of waiting for the
-   parked waiters to settle, which is the pre-gate behavior
-   without the spin. When bear root-fixes
-   u_epoll, the gate and the slicing both come out. The state
-   lives here, ahead of fork, because after_fork_child resets it:
-   the child has none of the parent's waiters, and a copied count
-   or a copied locked mutex would gate its first select forever. *)
-external thr_mutex_create : unit -> int = "ocaml_sa_thr_mutex_create"
-external thr_mutex_lock : int -> unit = "ocaml_sa_thr_mutex_lock"
-external thr_mutex_unlock : int -> unit = "ocaml_sa_thr_mutex_unlock"
-
-let epoll_gate_mutex = ref (thr_mutex_create ())
-let epoll_gate_count = ref 0
-let epoll_gate_cap = 16
-let epoll_slice_ms = 8
-
-(* Admission, waiting in backoff sleeps until a slot frees, the
-   admission deadline passes, or a signal lands. The backoff
-   starts at a quarter of a millisecond -- a fresh arrival like
-   the sqlite pump is admitted within a slice-release or two --
-   and doubles to four, so a waiter gated for seconds polls a
-   few hundred times a second rather than thousands; measured,
-   the flat half-millisecond poll was most of the gate's CPU. A
-   condition-queue version (newest first, aged waiters first)
-   measured better in a round-trip micro and worse in ococ
-   itself (build_data.light 3.3-5.0s against 1.3-1.4s polling,
-   20 sleep MCP), so polling is what ships.
-   [deadline_ns] is -1 for no deadline; [eintr_ok] is false only
-   for a zero-timeout probe, where stock does not raise EINTR.
-   Answers false when the deadline passed while gated, which the
-   caller reads as a timeout-shaped empty answer. *)
-let epoll_acquire deadline_ns eintr_ok =
-  let rec go backoff_ns =
-    thr_mutex_lock !epoll_gate_mutex;
-    if !epoll_gate_count < epoll_gate_cap then begin
-      incr epoll_gate_count;
-      thr_mutex_unlock !epoll_gate_mutex;
-      true
-    end else begin
-      thr_mutex_unlock !epoll_gate_mutex;
-      if deadline_ns >= 0 && u_now_ns () >= deadline_ns then false
-      else begin
-        ignore (u_sleep_ns backoff_ns);
-        if eintr_ok && signal_poll () > 0 then fail 4 "select" "";
-        go (min 4_000_000 (backoff_ns * 2))
-      end
-    end
-  in
-  go 250_000
-
-let epoll_release () =
-  thr_mutex_lock !epoll_gate_mutex;
-  decr epoll_gate_count;
-  thr_mutex_unlock !epoll_gate_mutex
-
-(* One gated u_epoll round. signal_poll is the very next thing
-   after the wait, before the slot is released: any allocation in
-   between is a safe point that delivers the signal first and
-   leaves the count at zero, which is how a handler once ran and
-   select still called it a timeout. *)
-let epoll_call deadline_ns eintr_ok fds wants slice_ms =
-  if not (epoll_acquire deadline_ns eintr_ok) then None
-  else
-    match
-      let m = u_epoll fds wants slice_ms in
-      let delivered = signal_poll () in
-      (m, delivered)
-    with
-    | r ->
-        epoll_release ();
-        Some r
-    | exception e ->
-        epoll_release ();
-        raise e
-
 (* A missing backend exit, said out loud where it is needed. This
    is Failure rather than Unix_error on purpose: ococ catches
    Unix_error around half its process code and degrades, and a
@@ -1607,9 +1512,7 @@ let _exit code = raw_exit code
 let after_fork_child () =
   thr_after_fork_child ();
   children := [];
-  alarm_deadline := 0;
-  epoll_gate_count := 0;
-  epoll_gate_mutex := thr_mutex_create ()
+  alarm_deadline := 0
 
 let fork () =
   let r = u_fork () in
@@ -2071,31 +1974,9 @@ let close_process_full (ic, oc, ec) =
    stock has it. A signal that lands during the wait is EINTR, as
    stock has it: the backend folds the interruption into zero
    events, and signal_poll right after the wait tells the two
-   apart.
-
-   One backend defect is defended against here rather than waited
-   out (2026-12-22, ococ build_data.light): with sixteen or so
-   threads parked in select, u_epoll answers a further wait with
-   an immediate empty result -- readiness, hangup and refused
-   descriptors all masked -- so a caller looping on select
-   (ococ's sqlite pump, holding the sqlite mutex) spun a whole
-   core and still never saw its reply until the parked waiters
-   settled. The epoll gate above keeps the backend below that
-   threshold and slices every wait so the slots rotate; this
-   loop is the second half of the defense, treating an empty
-   answer that arrives ahead of its deadline as no answer: it
-   sleeps a short backoff (a quarter of a millisecond doubling
-   to one, which also hands the slot to a gated waiter) and
-   asks again,
-   until something is ready, a signal lands, or the deadline
-   passes. Should the backend still answer blind -- an epoll
-   user this unit cannot see pushing it over the threshold --
-   the same defect masks the refused descriptors in the first
-   probe, so on the first empty slice the set is classified once
-   by fstat -- regular files, directories, block devices and
-   the memory character devices are the ones stock always calls
-   ready -- and a refused descriptor answers ready at once
-   instead of waiting out the timeout. *)
+   apart. No frontend gate or slicing: the backend epoll table
+   defect that once blinded concurrent waiters is root-fixed in
+   the pinned backend (e81e0c6), so select waits directly. *)
 let select reads writes excepts timeout =
   let all =
     let add acc fd bit =
@@ -2149,90 +2030,26 @@ let select reads writes excepts timeout =
           if d < 0 then fail_e EBADF "select" "" else ignore (raw_close d)
         end)
       all;
-    let deadline_ns =
-      if tms < 0 then -1 else u_now_ns () + tms * 1_000_000
-    in
     (* A first zero-timeout round finds the descriptors epoll
-       refuses, so their readiness does not wait out the timeout.
-       It goes through the gate like every round: ungated, it is
-       exactly the call the backend answers blind under load. A
-       zero-timeout select may wait up to a hundred milliseconds
-       for admission rather than answer blind; a timed one waits
-       to its deadline, an infinite one until admitted. *)
+       refuses, so their readiness does not wait out the timeout. *)
     ignore (signal_poll ());
-    let first =
-      let admission_deadline =
-        if tms < 0 then -1
-        else if tms = 0 then u_now_ns () + 100_000_000
-        else deadline_ns
-      in
-      match epoll_call admission_deadline (tms <> 0) fds wants 0 with
-      | Some (m, _) -> m
-      | None -> Array.make (Array.length fds) 0
-    in
+    let first = u_epoll fds wants 0 in
     let any_refused = Array.exists (fun m -> m < 0) first in
     let masks =
       if any_refused || tms = 0 || Array.exists (fun m -> m > 0) first
       then first
       else begin
-        (* The refused classification the first probe could not
-           make under load, asked once on the first early empty
-           answer. Status 6 is the backend's own refused answer,
-           so the masks below read exactly like a healthy probe. *)
-        let refused_checked = ref false in
-        let refused_masks () =
-          if !refused_checked then None
-          else begin
-            refused_checked := true;
-            let is_refused fd =
-              match u_fstat fd with
-              | a, 0 ->
-                  (match a.(3) land 0o170000 with
-                   | 0o100000 | 0o040000 | 0o060000 -> true
-                   | 0o020000 ->
-                       a.(6) lsr 8 = 1
-                       && (match a.(6) land 0xff with
-                           | 1 | 3 | 5 | 7 | 8 | 9 -> true
-                           | _ -> false)
-                   | _ -> false)
-              | _ -> false
-            in
-            let ms =
-              Array.map (fun fd -> if is_refused fd then -6 else 0) fds
-            in
-            if Array.exists (fun m -> m < 0) ms then Some ms else None
-          end
-        in
-        let rec wait backoff_ns =
-          let slice_ms =
-            if tms < 0 then epoll_slice_ms
-            else
-              let left_ns = deadline_ns - u_now_ns () in
-              if left_ns <= 0 then 0
-              else min epoll_slice_ms ((left_ns + 999_999) / 1_000_000)
-          in
-          match epoll_call deadline_ns true fds wants slice_ms with
-          | None -> Array.make (Array.length fds) 0
-          | Some (m, delivered) ->
-              if Array.exists (fun x -> x <> 0) m then m
-              else if delivered > 0 then fail 4 "select" ""
-              else
-                let left_ns =
-                  if tms < 0 then max_int else deadline_ns - u_now_ns ()
-                in
-                if left_ns <= 0 then m
-                else
-                  match refused_masks () with
-                  | Some ms -> ms
-                  | None ->
-                      ignore (u_sleep_ns (min backoff_ns left_ns));
-                      (* A signal that landed during the backoff
-                         sleep interrupts the wait just as one
-                         landing in epoll does. *)
-                      if signal_poll () > 0 then fail 4 "select" "";
-                      wait (min 1_000_000 (backoff_ns * 2))
-        in
-        wait 250_000
+        let m = u_epoll fds wants tms in
+        (* The poll has to be the very next thing, because any
+           allocation in between -- the closure for Array.exists,
+           say -- is a safe point that delivers the signal first
+           and leaves this count at zero. The smoke caught exactly
+           that: the handler had run and select still called it a
+           timeout. *)
+        let delivered = signal_poll () in
+        if Array.exists (fun x -> x <> 0) m then m
+        else if delivered > 0 then fail 4 "select" ""
+        else m
       end
     in
     (* A bad descriptor is EBADF, and an out-of-range one EINVAL,
