@@ -229,6 +229,21 @@ let content_digest s = content_digest_substring s 0 (String.length s)
    build. *)
 let content_digest_bytes b = content_digest (Bytes.unsafe_to_string b)
 
+(* A file's identity, read whole: the driver digests the frontend
+   binary itself (some 16MB), every .cmi it keys on and the sources
+   the driver's own digest file did not name, each run. That was
+   Digest.file -- MD5 again, about 69ms a run for the binary alone
+   on this machine against about 24ms here, read included.
+   Whole-read is what
+   binary_digest already did; the files named are build inputs, not
+   streams. Raises as Digest.file did, and the callers that wrapped
+   that in a "missing" spelling wrap this the same way. *)
+let content_digest_file path =
+  let ic = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr ic)
+    (fun () -> content_digest (really_input_string ic (in_channel_length ic)))
+
 let starts_with s p = String.starts_with ~prefix:p s
 
 let trim s =
@@ -3815,14 +3830,7 @@ let stats_to_string s =
    the summary shape itself. *)
 let summary_version = "dce-summary-11"
 let binary_digest =
-  lazy
-    (try
-       let ic = open_in_bin Sys.executable_name in
-       Fun.protect
-         ~finally:(fun () -> close_in_noerr ic)
-         (fun () ->
-           content_digest (really_input_string ic (in_channel_length ic)))
-     with _ -> "nobin")
+  lazy (try content_digest_file Sys.executable_name with _ -> "nobin")
 
 let cache_key parts =
   content_digest

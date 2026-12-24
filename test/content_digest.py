@@ -3,7 +3,8 @@
 
 bin/dce.ml's content_digest replaced MD5 for section digests,
 per-function span digests, the kept-digest composition, summary
-cache keys and the binary digest: same 32-hex shape, no cryptographic
+cache keys, the binary digest and the driver's file/table/key
+digests: same 32-hex shape, no cryptographic
 claim. What has to hold is what cache keys and chunk stamps rely
 on -- deterministic, sensitive to every byte and to length (a
 trailing zero is a different text), and the substring form equal
@@ -70,6 +71,11 @@ let () =
        Bytes.set b 99999 (Char.chr (Char.code (Bytes.get b 99999) lxor 1));
        Dce.content_digest_bytes b <> before);
       ("binary-digest", String.length (Lazy.force Dce.binary_digest) = 32);
+      ("file", Dce.content_digest_file Sys.argv.(1) = d big);
+      ("file-empty", Dce.content_digest_file Sys.argv.(2) = d "");
+      ("file-missing-raises",
+       try ignore (Dce.content_digest_file Sys.argv.(3)); false
+       with Sys_error _ -> true);
       ("cache-key", String.length (Dce.cache_key [ "parse"; d big ]) = 32
        && Dce.cache_key [ "parse"; d big ] = Dce.cache_key [ "parse"; d big ]
        && Dce.cache_key [ "parse"; d big ] <> Dce.cache_key [ "later"; d big ]) ]
@@ -94,8 +100,15 @@ def main():
         capture_output=True, text=True)
     check("harness builds", r.returncode == 0, r.stderr[-300:])
     if r.returncode == 0:
-        out = subprocess.run([os.path.join(WORK, "harness")],
-                             capture_output=True, text=True).stdout
+        big_path = os.path.join(WORK, "big.bin")
+        with open(big_path, "wb") as f:
+            f.write(bytes((i * 31) % 251 for i in range(100000)))
+        empty_path = os.path.join(WORK, "empty.bin")
+        open(empty_path, "wb").close()
+        out = subprocess.run(
+            [os.path.join(WORK, "harness"), big_path, empty_path,
+             os.path.join(WORK, "no-such-file")],
+            capture_output=True, text=True).stdout
         for line in out.splitlines():
             parts = line.split(None, 1)
             if len(parts) == 2:

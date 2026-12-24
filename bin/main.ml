@@ -2359,7 +2359,7 @@ let table_digest name =
   | None ->
       let d =
         Option.map
-          (fun t -> Digest.to_hex (Digest.string (Marshal.to_string t [])))
+          (fun t -> Dce.content_digest (Marshal.to_string t []))
           (List.assoc_opt name !unit_modules)
       in
       Hashtbl.add table_digests name d;
@@ -30842,9 +30842,7 @@ let () =
                 with
                 | Some _, Some table ->
                     ( n,
-                      Some
-                        (Digest.to_hex
-                           (Digest.string (Marshal.to_string table []))) )
+                      Some (Dce.content_digest (Marshal.to_string table [])) )
                 | _ -> (n, d))
               ctx.uc_consulted)
         pending;
@@ -31070,7 +31068,12 @@ let () =
           !warm_queued !warm_at_drain !warm_children
           (Unix.gettimeofday () -. t0) !idle_slot_seconds
     in
-    let digest_of_string s = Digest.to_hex (Digest.string s) in
+    (* Identity, not cryptography: the same content_digest the DCE
+       side keys its summaries with. The spelling change is the
+       version move -- old .unit names, cmi-index keys and recorded
+       digests simply never match a new key, so a stale cache is a
+       miss and a recompute, never a misread. *)
+    let digest_of_string s = Dce.content_digest s in
     (* Memoised for the run: a unit's key digests its dependencies'
        .cmi files, so a popular interface was read and hashed once
        per dependent -- on the big target, thousands of times for
@@ -31112,7 +31115,7 @@ let () =
       match Hashtbl.find_opt file_digests f with
       | Some d -> d
       | None ->
-          let d = try Digest.to_hex (Digest.file f) with _ -> "missing" in
+          let d = try Dce.content_digest_file f with _ -> "missing" in
           Hashtbl.add file_digests f d;
           d
     in
@@ -31971,7 +31974,7 @@ let () =
         in
         let cmi_path name = Filename.concat dir (base_of name ^ ".cmi") in
         let fresh_digest f =
-          try Digest.to_hex (Digest.file f) with _ -> "missing"
+          try Dce.content_digest_file f with _ -> "missing"
         in
         (* Nodes are strings, I:Name for an interface and M:Name for
            an implementation, because the scheduler only ever asks
