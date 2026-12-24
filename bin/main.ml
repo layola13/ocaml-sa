@@ -32992,20 +32992,91 @@ let () =
         (* A .cmi cache hit is an index entry whose key matches and
            whose file still hashes to the recorded digest, which is
            what catches a worker killed mid-write and a build
-           directory someone pruned by hand. *)
+           directory someone pruned by hand. Hashing every .cmi on
+           every build was the largest slice of parent plan on the
+           big target (294 files, 4.1MB, about 0.04s CPU of a 0.083s
+           plan), so the recorded digest carries the file's stat
+           stamp -- size, mtime, inode, device -- after an [@], and
+           a stamp that still matches is the hit without the read.
+           A torn write moves size or mtime, a pruned directory
+           fails the stat, and anything the stamp does not vouch
+           for falls back to the full hash, which also re-stamps
+           the entry (a touched or copied .cmi keeps its hit). The
+           stamp is only taken when the stat stands still across
+           the hash, so it never describes a file the digest did
+           not. The digest handed on is the plain hex either way,
+           so dependency keys do not move, and an old entry without
+           a stamp verifies by hash once and upgrades in place.
+           OCAML_SA_NO_CMI_STAT=1 forces the hash every time, so an
+           A/B runs one binary against itself. *)
+        let cmi_stat_on = not (env_on "OCAML_SA_NO_CMI_STAT") in
+        let stat_stamp path =
+          try
+            let st = Unix.stat path in
+            Some
+              (Printf.sprintf "%d:%Ld:%d:%d" st.Unix.st_size
+                 (Int64.bits_of_float st.Unix.st_mtime) st.Unix.st_ino
+                 st.Unix.st_dev)
+          with _ -> None
+        in
+        let stamped_digest path =
+          let before = stat_stamp path in
+          let d = fresh_digest path in
+          match (before, stat_stamp path) with
+          | Some s, Some s' when s = s' -> d ^ "@" ^ s
+          | _ -> d
+        in
         let cmi_hit entry key name =
           time_it "parent:cmi-hit" (fun () ->
           match Hashtbl.find_opt cmi_index entry with
-          | Some (k, d)
-            when k = key && Sys.file_exists (cmi_path name)
-                 && fresh_digest (cmi_path name) = d ->
-              incr cmi_cached;
-              Some d
+          | Some (k, stored) when k = key ->
+              let path = cmi_path name in
+              let d, stamp =
+                match String.index_opt stored '@' with
+                | Some i ->
+                    ( String.sub stored 0 i,
+                      Some
+                        (String.sub stored (i + 1)
+                           (String.length stored - i - 1)) )
+                | None -> (stored, None)
+              in
+              let stamp_ok =
+                cmi_stat_on
+                &&
+                match stamp with
+                | Some s -> stat_stamp path = Some s
+                | None -> false
+              in
+              if stamp_ok then begin
+                incr cmi_cached;
+                Some d
+              end
+              else if Sys.file_exists path then begin
+                let stored = stamped_digest path in
+                let fresh =
+                  match String.index_opt stored '@' with
+                  | Some i -> String.sub stored 0 i
+                  | None -> stored
+                in
+                if fresh = d then begin
+                  Hashtbl.replace cmi_index entry (key, stored);
+                  incr cmi_cached;
+                  Some d
+                end
+                else None
+              end
+              else None
           | _ -> None)
         in
         let record_cmi entry key name =
-          let d = fresh_digest (cmi_path name) in
-          Hashtbl.replace cmi_index entry (key, d);
+          let path = cmi_path name in
+          let stored = stamped_digest path in
+          let d =
+            match String.index_opt stored '@' with
+            | Some i -> String.sub stored 0 i
+            | None -> stored
+          in
+          Hashtbl.replace cmi_index entry (key, stored);
           Hashtbl.replace cmi_digests name d
         in
         (* What a ready node needs, decided when it becomes ready,

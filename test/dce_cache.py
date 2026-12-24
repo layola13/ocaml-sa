@@ -183,7 +183,7 @@ def main():
     # The splitter, both ways over the same .sa.
     backend = os.environ.get(
         "OCAML_SCI",
-        os.path.join(HERE, "..", "ocaml-sci-pin53-cf62ab5", "_build", "default",
+        os.path.join(HERE, "..", "ocaml-sci-81e801c", "_build", "default",
                      "bin", "main.exe"))
     # Direct splitter calls bypass compile.sh, which is where the
     # backend switches normally live: constprop off for compile
@@ -366,6 +366,58 @@ def main():
           r.returncode == 0 and "dce warmer:" not in r.stderr
           and open(warm_out + ".sa", "rb").read() == warmed_sa,
           r.stderr[-300:] if r.returncode else "")
+
+    # The .cmi index trusts a stat stamp (size, mtime, inode,
+    # device) recorded beside the digest, and only hashes when
+    # the stamp does not vouch for the file. A touched .cmi keeps
+    # its hit through the hash; a torn or pruned one must not.
+    def cmi_counts(stderr):
+        import re
+        m = re.search(r"single typing: (\d+) .cmi written, "
+                      r"(\d+) .cmi cache hits", stderr)
+        return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+
+    r = build({"OCAML_SA_TIMING": "1"})
+    expected_out = run([out]).stdout
+    written, hits = cmi_counts(r.stderr)
+    check("cmi stamp: warm build writes no .cmi",
+          r.returncode == 0 and written == 0 and hits >= 3,
+          "%d written / %d hits" % (written, hits))
+    lib_cmi = os.path.join(proj, "_ocaml_sa_build", "lib.cmi")
+    st = os.stat(lib_cmi)
+    os.utime(lib_cmi, (st.st_atime + 2, st.st_mtime + 2))
+    r = build({"OCAML_SA_TIMING": "1"})
+    written, hits = cmi_counts(r.stderr)
+    check("cmi stamp: touched .cmi still hits by hash",
+          r.returncode == 0 and written == 0 and hits >= 3
+          and run([out]).stdout == expected_out,
+          "%d written / %d hits" % (written, hits))
+    data = bytearray(open(lib_cmi, "rb").read())
+    data[len(data) // 2] ^= 0xFF
+    with open(lib_cmi, "wb") as f:
+        f.write(data)
+    r = build({"OCAML_SA_TIMING": "1"})
+    written, hits = cmi_counts(r.stderr)
+    check("cmi stamp: same-size corrupted .cmi is rewritten",
+          r.returncode == 0 and written >= 1
+          and run([out]).stdout == expected_out,
+          "%d written / %d hits" % (written, hits))
+    side_cmi = os.path.join(proj, "_ocaml_sa_build", "side.cmi")
+    with open(side_cmi, "r+b") as f:
+        f.truncate(4)
+    r = build({"OCAML_SA_TIMING": "1"})
+    written, hits = cmi_counts(r.stderr)
+    check("cmi stamp: truncated .cmi is rewritten",
+          r.returncode == 0 and written >= 1
+          and run([out]).stdout == expected_out,
+          "%d written / %d hits" % (written, hits))
+    os.remove(lib_cmi)
+    r = build({"OCAML_SA_TIMING": "1"})
+    written, hits = cmi_counts(r.stderr)
+    check("cmi stamp: pruned .cmi is rewritten",
+          r.returncode == 0 and written >= 1
+          and run([out]).stdout == expected_out,
+          "%d written / %d hits" % (written, hits))
 
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
