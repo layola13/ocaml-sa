@@ -6050,31 +6050,37 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
           (fun id -> mem_ident id rec_ids)
           (free_vars vb.vb_expr)
       in
+      (* Cons onto reversed buckets and reverse once at the end:
+         appending per binding is quadratic in the group size, and
+         generated code carries let rec groups in the hundreds. *)
       let cyclic, discarded, plain =
-        List.fold_left
-          (fun (cyc, disc, plain) vb ->
-            if not (mentions vb) then (cyc, disc, plain @ [ vb ])
-            else
-              match vb.vb_pat.pat_desc with
-              | Tpat_any -> (cyc, disc @ [ vb ], plain)
-              | Tpat_var (id, _) -> (
-                  match rec_block_size [] vb.vb_expr with
-                  | Some n -> (cyc @ [ (id, vb, n) ], disc, plain)
-                  | None ->
-                      unsupported vb.vb_loc
-                        "recursive value %s (it mentions the group, but \
-                         its block width is not known before the \
-                         right-hand side runs; constructors, tuples, \
-                         records, arrays, ref cells, functions and lazy \
-                         values under let, sequence and open work, while \
-                         an immediate, a first-class module, a partial \
-                         application with holes and the shared empty \
-                         array do not yet)"
-                        (Ident.name id))
-              | _ ->
-                  unsupported vb.vb_loc
-                    "recursive pattern that mentions its own group")
-          ([], [], []) others
+        let cyc, disc, plain =
+          List.fold_left
+            (fun (cyc, disc, plain) vb ->
+              if not (mentions vb) then (cyc, disc, vb :: plain)
+              else
+                match vb.vb_pat.pat_desc with
+                | Tpat_any -> (cyc, vb :: disc, plain)
+                | Tpat_var (id, _) -> (
+                    match rec_block_size [] vb.vb_expr with
+                    | Some n -> ((id, vb, n) :: cyc, disc, plain)
+                    | None ->
+                        unsupported vb.vb_loc
+                          "recursive value %s (it mentions the group, but \
+                           its block width is not known before the \
+                           right-hand side runs; constructors, tuples, \
+                           records, arrays, ref cells, functions and lazy \
+                           values under let, sequence and open work, while \
+                           an immediate, a first-class module, a partial \
+                           application with holes and the shared empty \
+                           array do not yet)"
+                          (Ident.name id))
+                | _ ->
+                    unsupported vb.vb_loc
+                      "recursive pattern that mentions its own group")
+            ([], [], []) others
+        in
+        (List.rev cyc, List.rev disc, List.rev plain)
       in
       let env = List.fold_left (fun acc vb -> gen_binding f env acc vb) env plain in
       (* The placeholders. Tag 0 and the zeros ocaml_alloc promises
@@ -7178,16 +7184,19 @@ and gen_apply f env loc fn args =
          type checker will fill with Some or a ghost None, and a
          reused wrapper reapplies the original closure per call, so
          a default runs per call exactly as stock runs it. *)
+      (* Cons and reverse once: appending per supplied argument is
+         quadratic in the arity, same for captures and params
+         below. *)
       let rec split acc = function
-        | Some e :: rest -> split (acc @ [ e ]) rest
-        | rest -> (acc, rest)
+        | Some e :: rest -> split (e :: acc) rest
+        | rest -> (List.rev acc, rest)
       in
       let prefix, rest = split [] args in
       let regs = gen_right_to_left gen f env prefix in
       let clos = gen f env fn in
       let clos = if prefix = [] then clos else apply_regs f clos regs in
       let fn_id = Ident.create_local "fn" in
-      let captures = ref [ (fn_id, clos) ] in
+      let captures = ref [] in
       let params = ref [] in
       let row =
         List.map
@@ -7195,22 +7204,23 @@ and gen_apply f env loc fn args =
             | Some e ->
                 let r = gen f env e in
                 let id = Ident.create_local "given" in
-                captures := !captures @ [ (id, r) ];
+                captures := (id, r) :: !captures;
                 id
             | None ->
                 let id = Ident.create_local "hole" in
                 params :=
-                  !params
-                  @ [ { p_id = Some id; p_name = "hole"; p_loc = loc;
-                        p_pat = None; p_default = None } ];
+                  { p_id = Some id; p_name = "hole"; p_loc = loc;
+                    p_pat = None; p_default = None }
+                  :: !params;
                 id)
           rest
       in
+      let captures = (fn_id, clos) :: List.rev !captures in
       let cd =
-        register_code ~self:None ~display:"labels" !params
-          (Apply_row (fn_id, row)) (List.map fst !captures)
+        register_code ~self:None ~display:"labels" (List.rev !params)
+          (Apply_row (fn_id, row)) (List.map fst captures)
       in
-      emit_closure f cd (List.map snd !captures)
+      emit_closure f cd (List.map snd captures)
 
 
 (* The primitive table. One row per primitive: the name it answers
