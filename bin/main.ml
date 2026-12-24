@@ -2074,12 +2074,21 @@ type unit_ctx = {
      invalidation precise rather than "something upstream moved". *)
   mutable uc_consulted : (string * string option) list;
   mutable uc_vqueries : (string * bool) list;
+  (* Membership beside the two lists above. The lists are cache-key
+     material and their order is part of the key, so they stay; the
+     question "already recorded" was a linear scan of them on every
+     unit_table and vendored_mem call, which on ococ is hundreds of
+     names asked hundreds of thousands of times. *)
+  uc_consulted_set : (string, unit) Hashtbl.t;
+  uc_vqueries_set : (string, unit) Hashtbl.t;
 }
 
 let make_ctx uc_key =
   { uc_key; uc_var = 0; uc_code = 0; uc_const = 0; uc_slots = 0;
     uc_init = 0; uc_consts_rev = []; uc_const_names = Hashtbl.create 256;
-    uc_code_names_rev = []; uc_consulted = []; uc_vqueries = [] }
+    uc_code_names_rev = []; uc_consulted = []; uc_vqueries = [];
+    uc_consulted_set = Hashtbl.create 64;
+    uc_vqueries_set = Hashtbl.create 16 }
 
 let main_ctx = make_ctx "main"
 let current_ctx = ref main_ctx
@@ -2373,6 +2382,19 @@ let library_units =
    unit is in this set, so a user's own List unit is never mistaken
    for the standard library one. *)
 let vendored_included : string list ref = ref []
+let vendored_included_set : (string, unit) Hashtbl.t = Hashtbl.create 64
+let set_vendored_included names =
+  vendored_included := names;
+  Hashtbl.clear vendored_included_set;
+  List.iter (fun m -> Hashtbl.replace vendored_included_set m ()) names
+let vendored_module_set : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 64 in
+  List.iter (fun (m, _) -> Hashtbl.replace t m ()) vendored_modules;
+  t
+let library_unit_set : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 16 in
+  List.iter (fun (m, _) -> Hashtbl.replace t m ()) library_units;
+  t
 
 (* Backend exits the frontend is written against but cannot assume.
    The signal, sigmask, itimer, ioctl and pty-fd exits are specified
@@ -2421,10 +2443,12 @@ let exits_mask () =
    recorded answers are how it knows which units would have
    generated differently against the exact set -- usually none. *)
 let vendored_mem m =
-  let r = List.mem m !vendored_included in
+  let r = Hashtbl.mem vendored_included_set m in
   let ctx = !current_ctx in
-  if not (List.mem_assoc m ctx.uc_vqueries) then
-    ctx.uc_vqueries <- (m, r) :: ctx.uc_vqueries;
+  if not (Hashtbl.mem ctx.uc_vqueries_set m) then begin
+    Hashtbl.add ctx.uc_vqueries_set m ();
+    ctx.uc_vqueries <- (m, r) :: ctx.uc_vqueries
+  end;
   r
 
 let vendored_unit_name m =
@@ -2601,7 +2625,10 @@ let alloc_slot () =
   slot_ref ctx.uc_key idx
 
 let module_idents : (Ident.t * module_runtime) list ref = ref []
-let unit_modules : (string * module_runtime) list ref = ref []
+(* Hashed by name: on ococ this holds some 294 tables and every
+   resolve through unit_table used to assoc-scan it. First
+   registration wins, as List.assoc_opt on the old list did. *)
+let unit_modules : (string, module_runtime) Hashtbl.t = Hashtbl.create 256
 
 (* The one door to another unit's table. Digests are memoised by name
    because a large table marshals to real bytes and a unit may ask
@@ -2616,19 +2643,26 @@ let table_digest name =
       let d =
         Option.map
           (fun t -> Digest.to_hex (Digest.string (Marshal.to_string t [])))
-          (List.assoc_opt name !unit_modules)
+          (Hashtbl.find_opt unit_modules name)
       in
       Hashtbl.add table_digests name d;
       d
 
 let unit_table name =
   let ctx = !current_ctx in
-  if not (List.mem_assoc name ctx.uc_consulted) then
-    ctx.uc_consulted <- (name, table_digest name) :: ctx.uc_consulted;
-  List.assoc_opt name !unit_modules
+  if not (Hashtbl.mem ctx.uc_consulted_set name) then begin
+    Hashtbl.add ctx.uc_consulted_set name ();
+    ctx.uc_consulted <- (name, table_digest name) :: ctx.uc_consulted
+  end;
+  Hashtbl.find_opt unit_modules name
 
 let install_unit_modules tables =
-  unit_modules := tables;
+  Hashtbl.clear unit_modules;
+  List.iter
+    (fun (name, table) ->
+      if not (Hashtbl.mem unit_modules name) then
+        Hashtbl.add unit_modules name table)
+    tables;
   Hashtbl.clear table_digests
 
 (* Module identifiers that are runtime words in an environment.
@@ -5090,7 +5124,7 @@ let fast_printf_plan fn args =
                       && (not mid
                           || kind = "sprintf" || kind = "bprintf")
                       && (kind <> "bprintf"
-                          || List.mem_assoc "Buffer" !unit_modules) ->
+                          || Hashtbl.mem unit_modules "Buffer") ->
                    Some { fp_kind = kind; fp_target = target;
                           fp_spec = spec; fp_flush = flush && not mid;
                           fp_args = conv }
@@ -25643,7 +25677,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
   let unit_prefix =
     if
       vendored_here
-      && not (List.mem_assoc unit_name library_units)
+      && not (Hashtbl.mem library_unit_set unit_name)
       && unit_name <> "Unix"
       && not (String.starts_with ~prefix:"Camlinternal" unit_name)
     then "Stdlib." ^ unit_name
@@ -26711,8 +26745,8 @@ let link ~source_name ?layout_file fragments =
      finished initializing, when its slot still holds the immediate
      the buffer starts with and there is no closure to call yet. *)
   let printexc_handler =
-    if List.mem "Printexc" !vendored_included then
-      Option.bind (List.assoc_opt "Printexc" !unit_modules) (fun t ->
+    if Hashtbl.mem vendored_included_set "Printexc" then
+      Option.bind (Hashtbl.find_opt unit_modules "Printexc") (fun t ->
           value_locn "handle_uncaught_exception" t)
     else None
   in
@@ -30492,6 +30526,7 @@ let typecheck_interface ~includes ~unit ~cmi_path input =
    module references do. *)
 let referenced_vendored structures =
   let found = ref [] in
+  let found_set = Hashtbl.create 16 in
   let note path =
     let m =
       match qualified path with
@@ -30530,7 +30565,7 @@ let referenced_vendored structures =
          only mentions Notty_unix.Term still names Notty_unix here,
          and the closure brings Notty and uutf behind it, so the
          scan does not need to see the library's own references. *)
-      | Some (m :: _) when List.mem_assoc m library_units -> Some m
+      | Some (m :: _) when Hashtbl.mem library_unit_set m -> Some m
       (* The threads units are top-level too, and their .cmi files
          sit in the threads subdirectory on this install, which the
          include dirs below now know about. *)
@@ -30540,7 +30575,9 @@ let referenced_vendored structures =
     in
     match m with
     | Some m
-      when List.mem_assoc m vendored_modules && not (List.mem m !found) ->
+      when Hashtbl.mem vendored_module_set m
+           && not (Hashtbl.mem found_set m) ->
+        Hashtbl.add found_set m ();
         found := m :: !found
     | _ -> ()
   in
@@ -30984,6 +31021,7 @@ let () =
       if not project then None
       else
         let found = ref [] and ok = ref true and cmi_of = ref [] in
+        let found_set = Hashtbl.create 16 in
         List.iter
           (fun input ->
             let base = Filename.remove_extension (Filename.basename input) in
@@ -31019,9 +31057,12 @@ let () =
                         | n -> n
                       in
                       if
-                        List.mem_assoc name vendored_modules
-                        && not (List.mem name !found)
-                      then found := name :: !found)
+                        Hashtbl.mem vendored_module_set name
+                        && not (Hashtbl.mem found_set name)
+                      then begin
+                        Hashtbl.add found_set name ();
+                        found := name :: !found
+                      end)
                     info.Cmi_format.cmi_crcs
                 with _ -> ok := false))
           inputs;
@@ -31083,6 +31124,7 @@ let () =
     let single_candidate () =
       let mods, mlis = Lazy.force deps_data in
       let found = ref [] in
+      let found_set = Hashtbl.create 16 in
       let note name =
         let name =
           match name with
@@ -31093,8 +31135,13 @@ let () =
           | "UnixLabels" -> "Unix"
           | n -> n
         in
-        if List.mem_assoc name vendored_modules && not (List.mem name !found)
-        then found := name :: !found
+        if
+          Hashtbl.mem vendored_module_set name
+          && not (Hashtbl.mem found_set name)
+        then begin
+          Hashtbl.add found_set name ();
+          found := name :: !found
+        end
       in
       List.iter
         (fun name ->
@@ -31212,8 +31259,8 @@ let () =
                must not take the vendored unit's place in the table;
                project unit names are unique, so first registration
                winning costs nothing there. *)
-            if not (List.mem_assoc name !unit_modules) then begin
-              unit_modules := (name, table) :: !unit_modules;
+            if not (Hashtbl.mem unit_modules name) then begin
+              Hashtbl.add unit_modules name table;
               Hashtbl.remove table_digests name
             end;
             (ctx, name, init_names, init_funcs, table))
@@ -31236,7 +31283,7 @@ let () =
         List.map
           (fun (ctx, name, init_names, init_funcs, table) ->
             let installed =
-              match List.assoc_opt name !unit_modules with
+              match Hashtbl.find_opt unit_modules name with
               | Some t -> t == table
               | None -> false
             in
@@ -31247,10 +31294,7 @@ let () =
       List.iter
         (fun (_, name, _, _, table, installed) ->
           if installed then begin
-            unit_modules :=
-              List.map
-                (fun (n, t) -> if n = name then (n, table) else (n, t))
-                !unit_modules;
+            Hashtbl.replace unit_modules name table;
             Hashtbl.remove table_digests name
           end)
         pending;
@@ -31778,7 +31822,7 @@ let () =
       | None ->
           bundle_stats := "bundle miss";
           let compute () =
-          vendored_included := vendored;
+          set_vendored_included vendored;
           install_unit_modules [];
           (* Vendored first, runtime second, as the old driver had
              it: type-checking CamlinternalFormatBasics after the
@@ -31995,7 +32039,7 @@ let () =
             Sys.rename tmp f
       in
       let run_user vendored bundle =
-        vendored_included := vendored;
+        set_vendored_included vendored;
         let bundle_tables =
           List.map (fun fr -> (fr.uf_name, fr.uf_table)) bundle
         in
@@ -32339,7 +32383,7 @@ let () =
          every key, so a new binary rechecks rather than mixing. *)
       let run_user_single vendored bundle =
         let dir = match !cmi_dir with Some d -> d | None -> assert false in
-        vendored_included := vendored;
+        set_vendored_included vendored;
         let mods_tbl, mlis_tbl = Lazy.force deps_data in
         with_section "parent:preload" (fun () ->
             time_it "parent:preload" (fun () ->
@@ -33848,7 +33892,7 @@ let () =
             (* The exact set is a subset and nobody's answers move:
                drop the spare fragments and put the rest back in the
                scan's order, exactly as the serial driver did. *)
-            vendored_included := exact;
+            set_vendored_included exact;
             let runtime_fr =
               List.find (fun fr -> fr.uf_name = runtime_unit_name) bundle
             in
@@ -33900,7 +33944,7 @@ let () =
              too, so the output shape does not depend on the path. *)
           let scanned = typecheck_units ~phase:"user-pass1-scan" () in
           let needed = exact_needed scanned in
-          vendored_included := needed;
+          set_vendored_included needed;
           let checked = typecheck_vendored needed in
           let runtime = typecheck_runtime () in
           let stdlib_units =
