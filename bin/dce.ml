@@ -4422,6 +4422,552 @@ type gfunc = {
   g_refs_w : int;
 }
 
+let int_scratch = Bytes.create 20
+
+let rec add_int_go n pos =
+  Bytes.unsafe_set int_scratch pos (Char.unsafe_chr (48 + (n mod 10)));
+  if n >= 10 then add_int_go (n / 10) (pos - 1) else pos
+
+let add_int_buf buf n =
+  let first = add_int_go (abs n) 19 in
+  if n < 0 then Buffer.add_char buf '-';
+  Buffer.add_subbytes buf int_scratch first (20 - first)
+let mir = ref (Array.make (6 * 256) 0)
+let shadow_rewrites text p it g =
+  if not shadow_shrink then [||]
+  else
+    match g.g_cls with
+    | None -> [||]
+    | Some c ->
+        let n = Bytes.length g.g_kept in
+        let span_starts a b pat = span_starts text a b pat in
+        let dig_v = ref (-1) and dig_e = ref 0 in
+        let rec digits_go i b v =
+          if
+            i < b
+            && String.unsafe_get text i >= '0'
+            && String.unsafe_get text i <= '9'
+          then
+            digits_go (i + 1) b
+              ((v * 10) + Char.code (String.unsafe_get text i) - 48)
+          else begin
+            dig_v := v;
+            dig_e := i
+          end
+        in
+        let digits a b =
+          (* An integer at [a] in [dig_v], -1 when there is not
+             one, and where it ends in [dig_e]. *)
+          if
+            a < b
+            && String.unsafe_get text a >= '0'
+            && String.unsafe_get text a <= '9'
+          then digits_go a b 0
+          else begin
+            dig_v := -1;
+            dig_e := a
+          end
+        in
+        let push = ref None and state_load = ref (-1) in
+        let top = ref None in
+        (* The prologue sits at the head of the body in every
+           printer: entry label, argument buffer, state load,
+           push, then the invariants, whose shadow top comes
+           before any constant. Main puts the bootstrap and the
+           bounce buffer first and still lands inside this
+           window. A push past it is a shape this pass has not
+           audited, and the frame stays whole. *)
+        for b = 0 to min n 16 - 1 do
+          if Bytes.unsafe_get g.g_kept b <> '\x00' then begin
+            let a, z = line_range text p (it.i_head + 1 + b) in
+            if span_starts a z "    v_sh" then begin
+              let st_pat =
+                "    v_sh = call @ocaml_gc_shadow_push_st(v_shs, "
+              in
+              let plain_pat = "    v_sh = call @ocaml_gc_shadow_push(" in
+              if span_starts a z st_pat then begin
+                digits (a + String.length st_pat) z;
+                if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
+                  push := Some (b, !dig_v, a, a + String.length st_pat, !dig_e, z, true)
+              end
+              else if span_starts a z plain_pat then begin
+                digits (a + String.length plain_pat) z;
+                if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
+                  push := Some (b, !dig_v, a, a + String.length plain_pat, !dig_e, z, false)
+              end
+              else if span_starts a z "    v_shs = load " then
+                state_load := b
+              else if
+                span_starts a z "    v_sht = add v_sh, "
+              then begin
+                let pat = "    v_sht = add v_sh, " in
+                digits (a + String.length pat) z;
+                if !dig_v >= 0 && !dig_e = z then
+                  top := Some (b, !dig_v, a, a + String.length pat, z)
+              end
+            end
+          end
+        done;
+        match !push with
+        | None -> [||]
+        | Some (push_b, size, push_pa, push_pb, push_e, push_z, is_st) ->
+            if
+              (match !top with
+               | Some (_, bytes, _, _, _) -> bytes <> 8 * size
+               | None -> false)
+              || size = 0
+            then [||]
+            else begin
+              let present = Bytes.make size '\x00' in
+              let ok = ref true in
+              (* One scan of the kept and class bytes, into the
+                 flat buffers above. This was two scans, on the
+                 grounds that holding a tuple and a finished
+                 string a mirror was most of what the shrink
+                 added to emission -- but reloads have since
+                 joined mirrors here, some 1.4M kept lines
+                 between them on ococ 0.1.181, and the second
+                 scan re-read every one, searched each reload's
+                 line for its pattern again and cut its prefix
+                 out of the text a second time, the first copy
+                 having been thrown away unread. Flat integers
+                 are not the tuple the old comment refused: a
+                 rewrite still carries only what printing it
+                 needs, and the prefix is a span of the original
+                 line rather than a string. *)
+              let nmir = ref 0 in
+              let () =
+                (* Mirrors and reloads in one scan, because they
+                   name the same slots and a renumbering that
+                   moved one without the other would have the
+                   reload reading a neighbour's value. A slot
+                   only a reload names still counts as present:
+                   the mirror walk should have kept its mirror,
+                   and if some other pass deleted it the frame
+                   must not shrink the slot away underneath the
+                   load. *)
+                let record b slot pa pb e z =
+                  if 6 * (!nmir + 1) > Array.length !mir then begin
+                    let bigger = Array.make (2 * Array.length !mir) 0 in
+                    Array.blit !mir 0 bigger 0 (6 * !nmir);
+                    mir := bigger
+                  end;
+                  let o = 6 * !nmir in
+                  !mir.(o) <- b;
+                  !mir.(o + 1) <- slot;
+                  !mir.(o + 2) <- pa;
+                  !mir.(o + 3) <- pb;
+                  !mir.(o + 4) <- e;
+                  !mir.(o + 5) <- z;
+                  incr nmir;
+                  Bytes.unsafe_set present slot '\x01'
+                in
+                for b = 0 to n - 1 do
+                  let tag = Char.code (Bytes.unsafe_get c.c_blob b) in
+                  if
+                    Bytes.unsafe_get g.g_kept b <> '\x00'
+                    && (tag = cls_shadow || tag = cls_reload
+                        || tag = cls_clear)
+                  then begin
+                    let li = it.i_head + 1 + b in
+                    let a = packed_get p.p_off li in
+                    let z =
+                      if li + 1 < p.p_nlines then packed_get p.p_off (li + 1) - 1
+                      else if p.p_ends_nl then String.length text - 1
+                      else String.length text
+                    in
+                    if tag = cls_shadow || tag = cls_clear then begin
+                      let pat = "    store v_sh+" in
+                      if not (span_starts a z pat) then ok := false
+                      else begin
+                        digits (a + String.length pat) z;
+                        if
+                          !dig_v < 0 || !dig_v mod 8 <> 0
+                          || !dig_v / 8 >= size || !dig_e >= z
+                          || String.unsafe_get text !dig_e <> ','
+                        then ok := false
+                        else
+                          record b (!dig_v / 8) a
+                            (a + String.length pat) !dig_e z
+                      end
+                    end
+                    else begin
+                      let pat = " = load v_sh+" in
+                      let rec find i =
+                        if i + String.length pat > z then -1
+                        else if
+                          String.unsafe_get text i = ' '
+                          && span_starts i z pat
+                        then i
+                        else find (i + 1)
+                      in
+                      let i = find a in
+                      if i < 0 then ok := false
+                      else begin
+                        let d = i + String.length pat in
+                        digits d z;
+                        (* The offset ends the line now that the
+                           default i64 width goes unspelled;
+                           recorded text still puts a space and
+                           the width after it. Either ending is
+                           the reload this scan knows. *)
+                        if
+                          !dig_v < 0 || !dig_v mod 8 <> 0
+                          || !dig_v / 8 >= size || !dig_e > z
+                          || (!dig_e < z
+                              && String.unsafe_get text !dig_e <> ' ')
+                        then ok := false
+                        else record b (!dig_v / 8) a d !dig_e z
+                      end
+                    end
+                  end
+                done
+              in
+              if not !ok then [||]
+              else begin
+                let mapping = Array.make size (-1) in
+                let next = ref 0 in
+                (* Reuse, when the classifier coloured this frame
+                   and the colouring covers every slot that
+                   survived. The worklist only deleted mirrors
+                   since the colouring, so the survivors are a
+                   subset of its nodes and their colours still
+                   keep interfering slots apart; the colours that
+                   remain get recompacted, because a colour whose
+                   slots all died would otherwise leave a hole in
+                   the frame. A surviving slot the table does not
+                   cover -- an empty table, a zero entry -- turns
+                   the whole frame back to compaction alone. The
+                   licence and the pricing live with the walk that
+                   coloured it. *)
+                let coloured =
+                  if not shadow_reuse then false
+                  else begin
+                    let off = c.c_shadow_off in
+                    let w = packed_width c.c_blob off in
+                    let len = (Bytes.length c.c_blob - off - 1) / w in
+                    let ok = ref (len > 0) and top_c = ref 0 in
+                    for slot = 0 to size - 1 do
+                      if Bytes.unsafe_get present slot <> '\x00' then
+                        if slot >= len then ok := false
+                        else begin
+                          let col = packed_get_w c.c_blob off w slot in
+                          if col = 0 then ok := false
+                          else if col > !top_c then top_c := col
+                        end
+                    done;
+                    if not !ok then false
+                    else begin
+                      let colour_map = Array.make (!top_c + 1) (-1) in
+                      for slot = 0 to size - 1 do
+                        if Bytes.unsafe_get present slot <> '\x00' then
+                          colour_map.(packed_get_w c.c_blob off w slot) <-
+                            0
+                      done;
+                      for col = 1 to !top_c do
+                        if colour_map.(col) = 0 then begin
+                          colour_map.(col) <- !next;
+                          incr next
+                        end
+                      done;
+                      for slot = 0 to size - 1 do
+                        if Bytes.unsafe_get present slot <> '\x00' then
+                          mapping.(slot) <-
+                            colour_map.(packed_get_w c.c_blob off w slot)
+                      done;
+                      true
+                    end
+                  end
+                in
+                if not coloured then
+                  for slot = 0 to size - 1 do
+                    if Bytes.unsafe_get present slot <> '\x00' then begin
+                      mapping.(slot) <- !next;
+                      incr next
+                    end
+                  done;
+                (* The Stack_overflow check the printer wrote right
+                   after the push, when it is exactly that shape and
+                   all four lines survived. The leaf entry deletes
+                   it with the frame, the outlined entry hangs its
+                   zeroing on its tail, and neither may guess at a
+                   check some other shape wrote. *)
+                let check_ok =
+                  is_st && push_b + 4 < n
+                  && Bytes.unsafe_get g.g_kept (push_b + 1) <> '\x00'
+                  && Bytes.unsafe_get g.g_kept (push_b + 2) <> '\x00'
+                  && Bytes.unsafe_get g.g_kept (push_b + 3) <> '\x00'
+                  && Bytes.unsafe_get g.g_kept (push_b + 4) <> '\x00'
+                  &&
+                  let line_is b pat =
+                    let a, z = line_range text p (it.i_head + 1 + b) in
+                    z - a = String.length pat && span_starts a z pat
+                  in
+                  line_is (push_b + 1) "    br v_sh -> L_SH_GO, L_SH_RET"
+                  && line_is (push_b + 2) "L_SH_RET:"
+                  && line_is (push_b + 3) "    return 1"
+                  && line_is (push_b + 4) "L_SH_GO:"
+                in
+                (* The outlined entry, when this frame earns one:
+                   the helper takes the check segment, the zeroing
+                   stays here, and the size rule has to afford the
+                   zeroing lines past the call it replaces. *)
+                let outline =
+                  shadow_outline && check_ok && !state_load >= 0
+                  && !next > 0 && !next <= shadow_outline_max
+                  && n + !next + 2 <= 2000
+                in
+                (* The leaf entry: no mirror survived, a top is
+                   still named, and the whole prologue past the
+                   state load is the one load that names it. *)
+                let leaf =
+                  shadow_leaf && check_ok && !state_load >= 0
+                  && !next = 0
+                  &&
+                  match !top with
+                  | Some (top_b, _, _, _, _) ->
+                      Bytes.unsafe_get g.g_kept top_b <> '\x00'
+                  | None -> false
+                in
+                (* The inlined entry, when this frame earns one and
+                   neither slimmer entry took it. [extra] is what
+                   it adds past the line it replaces, which is
+                   what the size rule has to afford. *)
+                let extra = if !next = 0 then 0 else 10 + !next in
+                let inline =
+                  (not outline) && (not leaf) && shadow_inline && is_st
+                  && !state_load >= 0
+                  && !next <= shadow_inline_max
+                  && n + extra + 2 <= 2000
+                in
+                (* Compacted slots the straight-line prologue
+                   mirrors before the first label, branch, return,
+                   call or trapping division: their zero store is
+                   overwritten before any safepoint (see
+                   shadow_zero_elide above). *)
+                let zero_elided =
+                  let elided = Bytes.make !next '\x00' in
+                  if shadow_zero_elide && (outline || inline) then begin
+                    let b = ref (push_b + 5) in
+                    let stop = ref false in
+                    while (not !stop) && !b < n do
+                      if Bytes.unsafe_get g.g_kept !b = '\x00' then
+                        incr b
+                      else begin
+                        let a, z =
+                          line_range text p (it.i_head + 1 + !b)
+                        in
+                        let starts pat = span_starts a z pat in
+                        let contains pat =
+                          let lp = String.length pat in
+                          let rec go i =
+                            i + lp <= z
+                            && (span_starts i z pat || go (i + 1))
+                          in
+                          go a
+                        in
+                        if
+                          (z > a && String.unsafe_get text (z - 1) = ':')
+                          || starts "    br " || starts "    jmp "
+                          || starts "    return" || starts "    call "
+                          || contains " call " || contains " = div "
+                          || contains " = rem "
+                        then stop := true
+                        else begin
+                          if starts "    store v_sh+" then begin
+                            digits (a + 15) z;
+                            if
+                              !dig_v >= 0 && !dig_v mod 8 = 0
+                              && !dig_v / 8 < size
+                            then begin
+                              let c = mapping.(!dig_v / 8) in
+                              if c >= 0 && c < !next then
+                                Bytes.unsafe_set elided c '\x01'
+                            end
+                          end;
+                          incr b
+                        end
+                      end
+                    done
+                  end;
+                  elided
+                in
+                let zero_kept =
+                  let k = ref 0 in
+                  for slot = 0 to !next - 1 do
+                    if Bytes.unsafe_get zero_elided slot = '\x00' then
+                      incr k
+                  done;
+                  !k
+                in
+                let zero_stores () =
+                  let b = Buffer.create 256 in
+                  for slot = 0 to !next - 1 do
+                    if Bytes.unsafe_get zero_elided slot = '\x00' then begin
+                      Buffer.add_string b "    store v_sh+";
+                      add_int_buf b (8 * slot);
+                      Buffer.add_string b ", 0\n"
+                    end
+                  done;
+                  Buffer.contents b
+                in
+                let inline_text () =
+                  if !next = 0 then
+                    ("    v_sh = load v_shs+40\n", 1)
+                  else begin
+                    let b = Buffer.create 512 in
+                    Buffer.add_string b
+                      "    v_sh = load v_shs+40\n    v_shn = add v_sh, ";
+                    add_int_buf b (8 * !next);
+                    Buffer.add_string b
+                      "\n    v_she = load v_shs+48\n    v_sho = sgt v_shn, v_she\n    br v_sho -> L_SH_OVER, L_SH_OK\nL_SH_OVER:\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, ";
+                    add_int_buf b !next;
+                    Buffer.add_string b
+                      ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn\n";
+                    Buffer.add_string b (zero_stores ());
+                    Buffer.add_string b "L_SH_DONE:\n";
+                    (Buffer.contents b, 11 + zero_kept)
+                  end
+                in
+                if leaf then begin
+                  (* The push and its check go, and the top line
+                     becomes the load that names the top. The push
+                     names no call in the index any more, for the
+                     reason a deleted push never did. *)
+                  match !top with
+                  | Some (top_b, _, _, _, _) ->
+                      let a =
+                        Array.of_list
+                          [ (push_b, false, `Delete);
+                            (push_b + 1, false, `Delete);
+                            (push_b + 2, false, `Delete);
+                            (push_b + 3, false, `Delete);
+                            (push_b + 4, false, `Delete);
+                            ( top_b, false,
+                              `Text ("    v_sht = load v_shs+40\n", 1) ) ]
+                      in
+                      Array.sort (fun (x, _, _) (y, _, _) -> compare x y) a;
+                      a
+                  | None -> [||]
+                end
+                else if !next = size && not inline && not outline then [||]
+                else if !next = 0 && !top = None then begin
+                  (* The Stack_overflow check goes with the frame,
+                     and only when it is exactly the shape above. *)
+                  let check =
+                    if check_ok then
+                      [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
+                    else []
+                  in
+                  let rs =
+                    ref
+                      ((push_b, false, `Delete)
+                      :: List.map (fun b -> (b, false, `Delete)) check)
+                  in
+                  if !state_load >= 0 then
+                    rs := (!state_load, false, `Delete) :: !rs;
+                  let a = Array.of_list !rs in
+                  Array.sort
+                    (fun (x, _, _) (y, _, _) -> compare x y)
+                    a;
+                  a
+                end
+                else begin
+                  (* The mirrors are already in line order and the
+                     prologue contributes at most two lines, so the
+                     rewrites merge rather than sort: a list consed
+                     backwards, an array of it and a sort a
+                     function were a visible slice of emission for
+                     an order the scan had in hand. *)
+                  let push_rw =
+                    if inline then
+                      (* References follow the shape: the overflow
+                         branch still calls the push, a frame of no
+                         slots calls nothing. *)
+                      (push_b, !next > 0, `Text (inline_text ()))
+                    else if outline then
+                      (* The negative width is the helper's
+                         bump-without-zeroing contract; the zeroing
+                         rides the check's tail below, past the
+                         branch that keeps a failed push's zero out
+                         of the store addresses. *)
+                      ( push_b, true,
+                        `Pieces (push_pa, push_pb, - !next, push_e, push_z) )
+                    else
+                      ( push_b, true,
+                        `Pieces (push_pa, push_pb, !next, push_e, push_z) )
+                  in
+                  let go_rw =
+                    if outline then
+                      [ ( push_b + 4, false,
+                          `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + zero_kept) )
+                      ]
+                    else []
+                  in
+                  (* A frame that kept its width keeps its top and
+                     its mirrors exactly as written -- the
+                     colouring may have permuted slots it did not
+                     narrow, and the original numbering is as
+                     correct as the permutation. The outlined
+                     zeroing is not the frame's width, so it lands
+                     either way. *)
+                  if !next = size then Array.of_list (push_rw :: go_rw)
+                  else begin
+                    let prologue =
+                      let top_rw =
+                        match !top with
+                        | Some (top_b, _, pa, pb, z) ->
+                            [ ( top_b, false,
+                                `Pieces (pa, pb, 8 * !next, z, z) ) ]
+                        | None -> []
+                      in
+                      List.sort
+                        (fun (x, _, _) (y, _, _) -> compare x y)
+                        (push_rw :: (go_rw @ top_rw))
+                    in
+                    let moved = ref 0 in
+                    for i = 0 to !nmir - 1 do
+                      let slot = !mir.(6 * i + 1) in
+                      if mapping.(slot) <> slot then incr moved
+                    done;
+                    let a =
+                      Array.make (List.length prologue + !moved) push_rw
+                    in
+                    let w = ref 0 and pending = ref prologue in
+                    let put rw =
+                      a.(!w) <- rw;
+                      incr w
+                    in
+                    for i = 0 to !nmir - 1 do
+                      let o = 6 * i in
+                      let slot = !mir.(o + 1) in
+                      if mapping.(slot) <> slot then begin
+                        while
+                          match !pending with
+                          | (b, _, _) :: _ -> b < !mir.(o)
+                          | [] -> false
+                        do
+                          match !pending with
+                          | rw :: rest ->
+                              put rw;
+                              pending := rest
+                          | [] -> ()
+                        done;
+                        put
+                          ( !mir.(o), false,
+                            `Pieces
+                              ( !mir.(o + 2), !mir.(o + 3),
+                                8 * mapping.(slot), !mir.(o + 4),
+                                !mir.(o + 5) ) )
+                      end
+                    done;
+                    List.iter put !pending;
+                    a
+                  end
+                end
+              end
+            end
+
 (* ---------- the partition, handed to the splitter ----------
 
    Streamed to the splitter, the index used to be item-shaped text
@@ -5147,9 +5693,28 @@ type shape_state = {
   ss_heads : (string * string) list;
   ss_func_digests : (string * string) list;
   ss_out_len : int;
+  (* Segment splice: the emitted program beside the state, cut at
+     fragment boundaries, and the per-fragment tables emission of
+     one fragment needs without the program's summaries. The
+     layout digest pins slot resolution, which segment bytes have
+     already baked in. *)
+  ss_layout : string;
+  ss_seg_file : string;
+  ss_seg_bounds : int array;
+  ss_seg_lines : int array;
+  ss_frag_nlines : int array;
+  ss_item_func : int array array;
+  ss_item_const : int array array;
+  ss_item_extern : int array array;
+  ss_cls_contexts : string array;
+  ss_pending_bytes : string array;
+  ss_pending_digests : string list array;
+  ss_pending_extras : string array;
+  ss_preamble_end : int;
+  ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-2"
+let shape_state_version = "shape-state-3"
 let shape_state_name = "shape-state.dce"
 
 let shape_load cache_dir =
@@ -5164,8 +5729,990 @@ let shape_save cache_dir st =
   | None -> ()
   | Some dir -> cache_write dir shape_state_name st
 
+(* The emitted program, stored raw beside the state under a name
+   its own digest spells: a state can never point at a segment
+   file another build wrote, and a torn write never lands under
+   the final name. Old segment files are removed on save; the
+   state is written after the segments, so a crash between the
+   two leaves the old state naming a file that may be gone, which
+   the splice reads as a miss, not as wrong bytes. *)
+let seg_write dir out =
+  let text = Buffer.contents out in
+  let name = "emit-segments-" ^ content_digest text ^ ".dce" in
+  let path = Filename.concat dir name in
+  if not (Sys.file_exists path) then begin
+    let tmp = Printf.sprintf "%s.tmp%d" path (Unix.getpid ()) in
+    let oc = open_out_bin tmp in
+    output_string oc text;
+    close_out oc;
+    Sys.rename tmp path
+  end;
+  (try
+     Array.iter
+       (fun f ->
+         if f <> name && String.starts_with ~prefix:"emit-segments-" f
+         then try Sys.remove (Filename.concat dir f) with _ -> ())
+       (Sys.readdir dir)
+   with _ -> ());
+  name
+
+let seg_read dir name len =
+  try
+    let fd = Unix.openfile (Filename.concat dir name) [ Unix.O_RDONLY ] 0 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        if (Unix.fstat fd).Unix.st_size <> len then None
+        else begin
+          let buf = Bytes.create len in
+          let rec fill off =
+            if off < len then begin
+              let r = Unix.read fd buf off (len - off) in
+              if r = 0 then failwith "short segments";
+              fill (off + r)
+            end
+          in
+          fill 0;
+          Some buf
+        end)
+  with _ -> None
+
 let bool_bytes a =
   Bytes.init (Array.length a) (fun i -> if a.(i) then '\x01' else '\x00')
+
+
+let partition_reuse st out preamble_end item_offsets heads digests =
+  match st.ss_partition with
+  | None -> None
+  | Some saved ->
+      if Buffer.length out <> st.ss_out_len
+         || item_offsets <> st.ss_item_offsets
+      then begin
+        Printf.eprintf
+          "ocaml-sa: dce shape: partition recomputed (output offsets \
+           moved)\n";
+        None
+      end
+      else begin
+        let head_of_name = Hashtbl.create 4096 in
+        let digest_of_name = Hashtbl.create 4096 in
+        List.iter
+          (fun (n, hd) -> Hashtbl.replace head_of_name n hd)
+          heads;
+        List.iter
+          (fun (n, d) -> Hashtbl.replace digest_of_name n d)
+          digests;
+        let preamble_lines =
+          if preamble_end = 0 then []
+          else
+            let text = Buffer.sub out 0 preamble_end in
+            let lines = String.split_on_char '\n' text in
+            match List.rev lines with
+            | "" :: rest -> List.rev rest
+            | _ -> lines
+        in
+        let preamble_segment =
+          let b = Buffer.create 1024 in
+          Buffer.add_char b '\n';
+          Buffer.add_string b (string_of_int (List.length preamble_lines));
+          List.iter
+            (fun line ->
+              Buffer.add_char b '\n';
+              Buffer.add_string b line)
+            preamble_lines;
+          Buffer.contents b
+        in
+        let index_bytes = Bytes.of_string saved in
+        let ok = ref true in
+        (* Only chunks naming a moved head or digest recompose
+           their identity; the rest keep the saved digest bytes,
+           which is most of the partition saving. *)
+        let changed_names = Hashtbl.create 64 in
+        List.iter
+          (fun (n, hd) ->
+            match Hashtbl.find_opt head_of_name n with
+            | Some cur when cur = hd -> ()
+            | _ -> Hashtbl.replace changed_names n ())
+          st.ss_heads;
+        List.iter
+          (fun (n, d) ->
+            match Hashtbl.find_opt digest_of_name n with
+            | Some cur when cur = d -> ()
+            | _ -> Hashtbl.replace changed_names n ())
+          st.ss_func_digests;
+        let affected names =
+          List.exists (fun n -> Hashtbl.mem changed_names n) names
+        in
+        List.iter
+          (fun (digest_off, name, used, foreign, wanted, chunk_funcs) ->
+            if
+              not
+                (affected used || affected foreign || affected wanted
+                || affected chunk_funcs)
+            then ()
+            else begin
+            let lines = Buffer.create 4096 in
+            let first = ref true in
+            let add_line s =
+              if !first then first := false
+              else Buffer.add_char lines '\n';
+              Buffer.add_string lines s
+            in
+            let head n =
+              match Hashtbl.find_opt head_of_name n with
+              | Some hd -> hd
+              | None ->
+                  ok := false;
+                  ""
+            in
+            add_line name;
+            Buffer.add_string lines preamble_segment;
+            add_line (string_of_int (List.length used));
+            List.iter (fun n -> add_line (head n)) used;
+            add_line (string_of_int (List.length foreign));
+            List.iter
+              (fun n ->
+                let hd = head n in
+                let len = String.length hd in
+                if len = 0 || hd.[len - 1] <> ':' then ok := false
+                else add_line ("@export " ^ String.sub hd 1 (len - 2)))
+              foreign;
+            add_line (string_of_int (List.length wanted));
+            List.iter (fun n -> add_line (head n)) wanted;
+            add_line (string_of_int (List.length chunk_funcs));
+            List.iter
+              (fun n ->
+                match Hashtbl.find_opt digest_of_name n with
+                | Some d -> add_line d
+                | None ->
+                    ok := false;
+                    add_line "-")
+              chunk_funcs;
+            if digest_off + 16 <= Bytes.length index_bytes then
+              Bytes.blit_string
+                (Digest.string (Buffer.contents lines))
+                0 index_bytes digest_off 16
+            else ok := false
+            end)
+          st.ss_chunk_meta;
+        if !ok then Some (Bytes.to_string index_bytes)
+        else begin
+          Printf.eprintf
+            "ocaml-sa: dce shape: partition recomputed (saved chunk \
+             metadata did not resolve)\n";
+          None
+        end
+      end
+
+(* ---------- segment splice emission ----------
+
+   One fragment's emitted segment, reproduced without the
+   program's summaries: the kept bitmaps, live sets and rewrites
+   come from the saved shape state, the fragment's own parse and
+   classification summaries are the only ones read, and the
+   pending trivia inherited from the previous fragment travels
+   as the bytes the full pass emitted for it plus the digests
+   its kept identity hashes. Calls and amps are not collected:
+   the partition is reused from the state and only heads, kept
+   digests and item offsets are recomposed, so the index facts
+   emission usually gathers have no reader here. Anything this
+   cannot spell exactly -- an unknown item, a duplicate, a
+   const with a body -- raises [Splice_miss] and the caller
+   runs the full pass, loudly. The bytes must match the full
+   emit loop's for the same fragment; test/shape_dce.py holds
+   the two to each other. *)
+
+exception Splice_miss of string
+
+let kept_version_str =
+  if not shadow_shrink then "ocaml-sa-kept-7-noshadow\n"
+  else
+    "ocaml-sa-kept-7"
+    ^ (if shadow_reuse then "" else "-noreuse")
+    ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
+       else "-noinl")
+    ^ (if shadow_outline then "-outl" ^ string_of_int shadow_outline_max
+       else "")
+    ^ (if shadow_leaf then "-leaf" else "")
+    ^ (if shadow_zero_elide then "-zelide" else "")
+    ^ "\n"
+
+type splice_item = {
+  si_name : string;
+  si_start : int;
+  si_head_start : int;
+  si_head_end : int;
+  si_end : int;
+  si_nbody : int;
+  si_nlines : int;
+  si_head : string;
+  si_digest : string;
+}
+
+let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
+    ~item_extern ~func_of_id ~live_consts ~live_externs ~rewrites
+    ~has_rewrite ~pending_bytes ~pending_digests ~pending_extras
+    ~include_preamble ~out =
+  let lines = ref 0 in
+  let extras = Buffer.create 256 in
+  let in_func = ref false in
+  let note_extra tag s =
+    if !in_func then begin
+      Buffer.add_char extras tag;
+      add_int_buf extras (String.length s);
+      Buffer.add_char extras ':';
+      Buffer.add_string extras s
+    end
+  in
+  let emit_line i =
+    if Bytes.get p.p_slot_ref i <> '\x00' then begin
+      let resolved = resolve (line_string text p i) in
+      note_extra 'S' resolved;
+      Buffer.add_string out resolved
+    end
+    else begin
+      let a, b = line_range text p i in
+      Buffer.add_substring out text a (b - a)
+    end;
+    Buffer.add_char out '\n';
+    incr lines
+  in
+  let emit_run a b =
+    if b > a then begin
+      let start = packed_get p.p_off a in
+      let stop =
+        if b < p.p_nlines then packed_get p.p_off b
+        else String.length text
+      in
+      Buffer.add_substring out text start (stop - start);
+      if b = p.p_nlines && not p.p_ends_nl then Buffer.add_char out '\n';
+      lines := !lines + (b - a)
+    end
+  in
+  let emit_range (a, b) =
+    let run = ref a in
+    for i = a to b - 1 do
+      if Bytes.get p.p_slot_ref i <> '\x00' then begin
+        emit_run !run i;
+        emit_line i;
+        run := i + 1
+      end
+    done;
+    emit_run !run b
+  in
+  (* The pending trivia this fragment hands on: its tail, resolved
+     the way emission resolves it, and the raw range's digest for
+     the next fragment's first kept identity. A fragment with no
+     items accumulates instead of replacing. *)
+  let tail_pending () =
+    let a, b = p.p_tail in
+    if b <= a then ("", [], "")
+    else begin
+      let buf = Buffer.create 256 in
+      let saved_lines = !lines in
+      let saved_in_func = !in_func in
+      in_func := false;
+      (* Emit into a side buffer by swapping: emit_range writes to
+         [out], so spell the range here directly. *)
+      let run = ref a in
+      let flush upto =
+        if upto > !run then begin
+          let start = packed_get p.p_off !run in
+          let stop =
+            if upto < p.p_nlines then packed_get p.p_off upto
+            else String.length text
+          in
+          Buffer.add_substring buf text start (stop - start);
+          if upto = p.p_nlines && not p.p_ends_nl then
+            Buffer.add_char buf '\n'
+        end
+      in
+      let textras = Buffer.create 64 in
+      for i = a to b - 1 do
+        if Bytes.get p.p_slot_ref i <> '\x00' then begin
+          flush i;
+          let resolved = resolve (line_string text p i) in
+          Buffer.add_char textras 'S';
+          add_int_buf textras (String.length resolved);
+          Buffer.add_char textras ':';
+          Buffer.add_string textras resolved;
+          Buffer.add_string buf resolved;
+          Buffer.add_char buf '\n';
+          run := i + 1
+        end
+      done;
+      flush b;
+      lines := saved_lines;
+      in_func := saved_in_func;
+      let start = packed_get p.p_off a in
+      let stop =
+        if b < p.p_nlines then packed_get p.p_off b
+        else String.length text
+      in
+      ( Buffer.contents buf,
+        [ Digest.to_hex (Digest.substring text start (stop - start)) ],
+        Buffer.contents textras )
+    end
+  in
+  if include_preamble then emit_range p.p_preamble;
+  let items = ref [] in
+  let func_seen = ref 0 in
+  if Array.length p.p_items = 0 then begin
+    let tb, td, te = tail_pending () in
+    ( [],
+      !lines,
+      (pending_bytes ^ tb, pending_digests @ td, pending_extras ^ te) )
+  end
+  else begin
+    Array.iteri
+      (fun ii it ->
+        let digest_off =
+          if it.i_kind = Func then begin
+            let off = !func_seen * 32 in
+            incr func_seen;
+            off
+          end
+          else -1
+        in
+        let keep, item_id =
+          match it.i_kind with
+          | Func ->
+              let id = item_func.(ii) in
+              if id < 0 then raise (Splice_miss "duplicate function");
+              ((func_of_id id).g_live, id)
+          | Const when it.i_end = it.i_head + 1 ->
+              let id = item_const.(ii) in
+              (Bytes.get live_consts id <> '\x00', id)
+          | Extern when it.i_end = it.i_head + 1 ->
+              let id = item_extern.(ii) in
+              (Bytes.get live_externs id <> '\x00', id)
+          | _ -> raise (Splice_miss "item shape the splice cannot spell")
+        in
+        if keep then begin
+          let id = item_func.(ii) in
+          if it.i_kind = Func && id >= 0 then begin
+            Buffer.clear extras;
+            if ii = 0 then Buffer.add_string extras pending_extras;
+            in_func := true
+          end;
+          let start = Buffer.length out in
+          let pending_lines =
+            if ii = 0 then begin
+              (* Pending trivia is emitted before the first item's
+                 own trivia; its line count is the newlines in the
+                 bytes the full pass spelled for it. *)
+              let n = ref 0 in
+              String.iter
+                (fun c -> if c = '\n' then incr n)
+                pending_bytes;
+              Buffer.add_string out pending_bytes;
+              lines := !lines + !n;
+              !n
+            end
+            else 0
+          in
+          emit_range (it.i_trivia, it.i_head);
+          let head_start = Buffer.length out in
+          emit_line it.i_head;
+          let head_end = Buffer.length out - 1 in
+          let head = Buffer.sub out head_start (head_end - head_start) in
+          let nbody = ref 0 in
+          if it.i_kind = Func && id >= 0 then begin
+            let g = func_of_id id in
+            let fp = Option.get it.i_func in
+            let run = ref (-1) in
+            let flush upto =
+              if !run >= 0 then begin
+                emit_run (it.i_head + 1 + !run) (it.i_head + 1 + upto);
+                run := -1
+              end
+            in
+            let shadow = shadow_rewrites text p it g in
+            let sj = ref 0 in
+            let emit_shadow (b, _refs, repl) =
+              flush b;
+              (match repl with
+               | `Delete -> decr nbody
+               | `Pieces (pa, pb, number, ea, ez) ->
+                   Buffer.add_substring out text pa (pb - pa);
+                   add_int_buf out number;
+                   Buffer.add_substring out text ea (ez - ea);
+                   Buffer.add_char out '\n';
+                   incr lines
+               | `Text (text', lines') ->
+                   Buffer.add_string out text';
+                   nbody := !nbody + lines' - 1;
+                   lines := !lines + lines');
+              run := b + 1
+            in
+            if Hashtbl.mem has_rewrite id then begin
+              for b = 0 to Bytes.length g.g_kept - 1 do
+                if Bytes.unsafe_get g.g_kept b = '\x00' then flush b
+                else begin
+                  incr nbody;
+                  if !sj < Array.length shadow
+                     && (let x, _, _ = shadow.(!sj) in x = b)
+                  then begin
+                    let r = shadow.(!sj) in
+                    incr sj;
+                    emit_shadow r;
+                    run := -1
+                  end
+                  else
+                    match Hashtbl.find_opt rewrites (id, b) with
+                    | Some res ->
+                        flush b;
+                        note_extra 'R' (string_of_int b ^ ":" ^ res);
+                        Printf.bprintf out "    %s = 1\n" res;
+                        incr lines
+                    | None ->
+                        if Bytes.get p.p_slot_ref (it.i_head + 1 + b)
+                           <> '\x00'
+                        then begin
+                          flush b;
+                          emit_line (it.i_head + 1 + b)
+                        end
+                        else if !run < 0 then run := b
+                end
+              done;
+              flush (Bytes.length g.g_kept)
+            end
+            else begin
+              let n = Bytes.length g.g_kept in
+              let emit_w = packed_width fp.fp_blob fp.fp_emit_off in
+              let nemit =
+                (Bytes.length fp.fp_blob - fp.fp_emit_off - 1) / emit_w
+              in
+              let ej = ref 0 in
+              let prev_end = ref 0 in
+              let segment s e =
+                nbody := !nbody + (e - s);
+                if !run >= 0 && s > !prev_end then flush !prev_end;
+                if !run < 0 then run := s;
+                while
+                  !ej < nemit
+                  && packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej < s
+                do
+                  incr ej
+                done;
+                let rec events () =
+                  let be =
+                    if !ej < nemit then
+                      packed_get_w fp.fp_blob fp.fp_emit_off emit_w !ej
+                    else max_int
+                  in
+                  let bs =
+                    if !sj < Array.length shadow then
+                      let x, _, _ = shadow.(!sj) in
+                      x
+                    else max_int
+                  in
+                  if bs < e && bs <= be then begin
+                    if bs = be then incr ej;
+                    let r = shadow.(!sj) in
+                    incr sj;
+                    emit_shadow r;
+                    events ()
+                  end
+                  else if be < e then begin
+                    incr ej;
+                    if Bytes.get p.p_slot_ref (it.i_head + 1 + be)
+                       <> '\x00'
+                    then begin
+                      flush be;
+                      emit_line (it.i_head + 1 + be);
+                      run := be + 1
+                    end;
+                    events ()
+                  end
+                in
+                events ();
+                prev_end := e
+              in
+              let byte_scan lo hi =
+                let b = ref lo in
+                while !b < hi do
+                  if Bytes.unsafe_get g.g_kept !b = '\x00' then incr b
+                  else begin
+                    let s = !b in
+                    while
+                      !b < hi
+                      && Bytes.unsafe_get g.g_kept !b <> '\x00'
+                    do
+                      incr b
+                    done;
+                    segment s !b
+                  end
+                done
+              in
+              let ones = 0x0101010101010101L in
+              let b = ref 0 in
+              while !b < n do
+                if !b + 8 <= n then begin
+                  let w = Bytes.get_int64_le g.g_kept !b in
+                  if w = 0L then b := !b + 8
+                  else if w = ones then begin
+                    let s = !b in
+                    b := !b + 8;
+                    while
+                      !b + 8 <= n
+                      && Bytes.get_int64_le g.g_kept !b = ones
+                    do
+                      b := !b + 8
+                    done;
+                    segment s !b
+                  end
+                  else begin
+                    byte_scan !b (!b + 8);
+                    b := !b + 8
+                  end
+                end
+                else begin
+                  byte_scan !b n;
+                  b := n
+                end
+              done;
+              if !run >= 0 then flush !prev_end
+            end
+          end
+          else begin
+            if it.i_kind = Func then
+              raise (Splice_miss "function without a table id");
+            nbody := it.i_end - it.i_head - 1;
+            emit_range (it.i_head + 1, it.i_end)
+          end;
+          in_func := false;
+          let digest =
+            if it.i_kind = Func && id >= 0 then begin
+              let b = Buffer.create 160 in
+              Buffer.add_string b kept_version_str;
+              Buffer.add_subbytes b p.p_digests digest_off 32;
+              Buffer.add_char b '\n';
+              if ii = 0 then
+                List.iter
+                  (fun hex ->
+                    Buffer.add_char b 'P';
+                    Buffer.add_string b hex;
+                    Buffer.add_char b '\n')
+                  pending_digests;
+              Buffer.add_char b 'K';
+              Buffer.add_string b (Digest.to_hex (Digest.bytes (func_of_id id).g_kept));
+              Buffer.add_string b "\nE";
+              if Buffer.length extras = 0 then Buffer.add_char b '-'
+              else
+                Buffer.add_string b
+                  (Digest.to_hex (Digest.string (Buffer.contents extras)));
+              Buffer.add_char b '\n';
+              Digest.to_hex (Digest.string (Buffer.contents b))
+            end
+            else "-"
+          in
+          ignore item_id;
+          items :=
+            {
+              si_name = it.i_name;
+              si_start = start;
+              si_head_start = head_start;
+              si_head_end = head_end;
+              si_end = Buffer.length out - 1;
+              si_nbody = !nbody;
+              si_nlines = pending_lines + (it.i_head - it.i_trivia) + 1 + !nbody;
+              si_head = head;
+              si_digest = digest;
+            }
+            :: !items
+        end)
+      p.p_items;
+    (List.rev !items, !lines, tail_pending ())
+  end
+
+
+(* The splice attempt, before any summary is read: unchanged
+   fragments keep the segment bytes the last full pass emitted,
+   changed fragments and the fragment after each (whose head
+   carries the changed fragment's tail trivia) are re-emitted
+   from their own summaries and the saved kept set. Every
+   condition that could make a reused segment stale is checked
+   -- projections, layout, segment lengths, item offsets, the
+   pending trivia handed to the next reused segment -- and any
+   failure is a loud miss into the full pass. *)
+let parse_cls_context context =
+  if context = "" then []
+  else
+    List.map
+      (fun entry ->
+        let lt = String.index entry '<' in
+        let gt = String.index entry '>' in
+        let name = String.sub entry 0 lt in
+        let src = String.sub entry (lt + 1) (gt - lt - 1) in
+        let succ =
+          String.sub entry (gt + 1) (String.length entry - gt - 1) = "true"
+        in
+        (name, ((if src = "-" then None else Some src), succ)))
+      (String.split_on_char ';' context)
+
+let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
+    digests =
+  let nfrag = Array.length texts in
+  match (cache_dir, partition_budgets) with
+  | Some dir, Some _ when shape_enabled && layout <> "" -> (
+      let miss why =
+        Printf.eprintf "ocaml-sa: dce splice: miss (%s)\n" why;
+        None
+      in
+      try
+        match shape_load cache_dir with
+        | None -> miss "no saved state"
+        | Some st ->
+            if st.ss_version <> shape_state_version then miss "state version"
+            else if st.ss_binary <> Lazy.force binary_digest then
+              miss "frontend binary changed"
+            else if st.ss_switches <> shape_switches then
+              miss "shadow switches changed"
+            else if st.ss_budgets <> partition_budgets then
+              miss "chunk budgets changed"
+            else if st.ss_layout <> layout then miss "slot layout changed"
+            else if Array.length st.ss_seg_bounds <> nfrag + 1
+                    || Array.length st.ss_digests <> nfrag
+            then miss "fragment count changed"
+            else begin
+              let changed =
+                let acc = ref [] in
+                for fi = nfrag - 1 downto 0 do
+                  if st.ss_digests.(fi) <> digests.(fi) then
+                    acc := fi :: !acc
+                done;
+                !acc
+              in
+              if List.length changed > 8 then
+                miss "too many fragments changed"
+              else
+                match seg_read dir st.ss_seg_file st.ss_out_len with
+                | None -> miss "segment file missing or wrong size"
+                | Some seg -> begin
+                    (* Re-emit changed fragments and the fragment
+                       after each run, extending past item-less
+                       fragments whose pending trivia accumulates
+                       into the next segment's head. *)
+                    let reemit = Array.make nfrag false in
+                    List.iter
+                      (fun c ->
+                        reemit.(c) <- true;
+                        let j = ref (c + 1) in
+                        while !j < nfrag && not reemit.(!j) do
+                          reemit.(!j) <- true;
+                          if Array.length st.ss_item_func.(!j) > 0 then
+                            j := nfrag
+                          else incr j
+                        done)
+                      changed;
+                    let reemit_list =
+                      let acc = ref [] in
+                      for fi = nfrag - 1 downto 0 do
+                        if reemit.(fi) then acc := fi :: !acc
+                      done;
+                      !acc
+                    in
+                    let parsed_of = Hashtbl.create 16 in
+                    let classified_of = Hashtbl.create 16 in
+                    (match reemit_list with
+                     | [] -> ()
+                     | _ ->
+                         let idx = Array.of_list reemit_list in
+                         let parsed =
+                           fetch ~cache_dir ~jobs
+                             (Array.map
+                                (fun fi ->
+                                  ( "parse-"
+                                    ^ cache_key
+                                        [ (if fi = 0 then "first"
+                                           else "later");
+                                          digests.(fi) ]
+                                    ^ ".dce",
+                                    String.length texts.(fi),
+                                    fun () ->
+                                      parse_fragment ~first:(fi = 0)
+                                        texts.(fi) ))
+                                idx)
+                         in
+                         Array.iteri
+                           (fun k fi ->
+                             Hashtbl.replace parsed_of fi parsed.(k))
+                           idx;
+                         let classified =
+                           fetch ~cache_dir ~jobs
+                             (Array.map
+                                (fun fi ->
+                                  let p = Hashtbl.find parsed_of fi in
+                                  ( "cls-"
+                                    ^ cache_key
+                                        [ digests.(fi);
+                                          st.ss_cls_contexts.(fi) ]
+                                    ^ ".dce",
+                                    String.length texts.(fi),
+                                    fun () ->
+                                      classify_fragment texts.(fi) p
+                                        ~edges:
+                                          (parse_cls_context
+                                             st.ss_cls_contexts.(fi)) ))
+                                idx)
+                         in
+                         Array.iteri
+                           (fun k fi ->
+                             Hashtbl.replace classified_of fi
+                               classified.(k))
+                           idx);
+                    dce_mark "splice summaries";
+                    List.iter
+                      (fun fi ->
+                        let p = Hashtbl.find parsed_of fi in
+                        let cl = Hashtbl.find classified_of fi in
+                        if p.p_lead_body && nfrag > 1 then
+                          raise (Splice_miss "lead body fragment");
+                        if fragment_projection p cl
+                           <> st.ss_projections.(fi)
+                        then
+                          raise
+                            (Splice_miss
+                               (Printf.sprintf
+                                  "projection changed in fragment %d" fi));
+                        if Array.length p.p_items
+                           <> Array.length st.ss_item_func.(fi)
+                        then
+                          raise (Splice_miss "item count changed"))
+                      changed;
+                    let kept_off = Array.make (st.ss_nfuncs + 1) 0 in
+                    for i = 0 to st.ss_nfuncs - 1 do
+                      kept_off.(i + 1) <-
+                        kept_off.(i) + st.ss_kept_lens.(i)
+                    done;
+                    let rewrites = Hashtbl.create 16 in
+                    let has_rewrite = Hashtbl.create 16 in
+                    List.iter
+                      (fun (caller, k, res) ->
+                        Hashtbl.replace has_rewrite caller ();
+                        Hashtbl.replace rewrites (caller, k) res)
+                      st.ss_rewrites;
+                    let out = Buffer.create (max 65536 st.ss_out_len) in
+                    let overrides = Hashtbl.create 64 in
+                    let seg_lines = Array.copy st.ss_seg_lines in
+                    let pending = ref ("", [], "") in
+                    for fi = 0 to nfrag - 1 do
+                      if not reemit.(fi) then begin
+                        let a = st.ss_seg_bounds.(fi) in
+                        let b = st.ss_seg_bounds.(fi + 1) in
+                        Buffer.add_subbytes out seg a (b - a)
+                      end
+                      else begin
+                        if fi = 0 || not reemit.(fi - 1) then
+                          pending :=
+                            ( st.ss_pending_bytes.(fi),
+                              st.ss_pending_digests.(fi),
+                              st.ss_pending_extras.(fi) );
+                        let pb, pd, pe = !pending in
+                        let p = Hashtbl.find parsed_of fi in
+                        let cl = Hashtbl.find classified_of fi in
+                        let item_of_func = Hashtbl.create 256 in
+                        Array.iteri
+                          (fun k v ->
+                            if v >= 0 then
+                              Hashtbl.replace item_of_func v k)
+                          st.ss_item_func.(fi);
+                        let func_of_id id =
+                          let ii =
+                            match Hashtbl.find_opt item_of_func id with
+                            | Some ii -> ii
+                            | None ->
+                                raise
+                                  (Splice_miss
+                                     "function not in fragment")
+                          in
+                          let it = p.p_items.(ii) in
+                          let cls = cl.cl_funcs.(ii) in
+                          let fp = Option.get it.i_func in
+                          { g_frag = fi; g_item = ii; g_cls = cls;
+                            g_fp = fp;
+                            g_live =
+                              Bytes.get st.ss_live_funcs id <> '\x00';
+                            g_kept =
+                              Bytes.sub st.ss_kept kept_off.(id)
+                                st.ss_kept_lens.(id);
+                            g_needed = Bytes.create 0;
+                            g_pa_pure = [||]; g_guards = true;
+                            g_op_w =
+                              (match cls with
+                               | Some c ->
+                                   packed_width c.c_blob c.c_op_start_off
+                               | None -> 0);
+                            g_operands_w =
+                              (match cls with
+                               | Some c ->
+                                   packed_width c.c_blob c.c_operands_off
+                               | None -> 0);
+                            g_load_w =
+                              (match cls with
+                               | Some c ->
+                                   packed_width c.c_blob c.c_load_off
+                               | None -> 0);
+                            g_byreg_start_w =
+                              (match cls with
+                               | Some c ->
+                                   packed_width c.c_blob
+                                     c.c_by_reg_start_off
+                               | None -> 0);
+                            g_byreg_w =
+                              (match cls with
+                               | Some c ->
+                                   packed_width c.c_blob c.c_by_reg_off
+                               | None -> 0);
+                            g_refstart_w = packed_width fp.fp_blob 0;
+                            g_refs_w =
+                              packed_width fp.fp_blob fp.fp_refs_off }
+                        in
+                        let seg_start = Buffer.length out in
+                        let items, lines, pending_out =
+                          emit_fragment_splice ~resolve
+                            ~text:texts.(fi) ~p
+                            ~item_func:st.ss_item_func.(fi)
+                            ~item_const:st.ss_item_const.(fi)
+                            ~item_extern:st.ss_item_extern.(fi)
+                            ~func_of_id
+                            ~live_consts:st.ss_live_consts
+                            ~live_externs:st.ss_live_externs ~rewrites
+                            ~has_rewrite ~pending_bytes:pb
+                            ~pending_digests:pd ~pending_extras:pe
+                            ~include_preamble:(fi = 0) ~out
+                        in
+                        let lines =
+                          if fi = nfrag - 1 then begin
+                            let pb', _, _ = pending_out in
+                            Buffer.add_string out pb';
+                            let n = ref 0 in
+                            String.iter
+                              (fun c -> if c = '\n' then incr n)
+                              pb';
+                            lines + !n
+                          end
+                          else lines
+                        in
+                        if Buffer.length out - seg_start
+                           <> st.ss_seg_bounds.(fi + 1)
+                              - st.ss_seg_bounds.(fi)
+                        then
+                          raise
+                            (Splice_miss
+                               "segment length moved (output offsets \
+                                moved)");
+                        seg_lines.(fi) <- lines;
+                        List.iter
+                          (fun si ->
+                            Hashtbl.replace overrides si.si_name si)
+                          items;
+                        pending := pending_out;
+                        if fi + 1 < nfrag && not reemit.(fi + 1) then begin
+                          let pb', pd', pe' = pending_out in
+                          if pb' <> st.ss_pending_bytes.(fi + 1)
+                             || pd' <> st.ss_pending_digests.(fi + 1)
+                             || pe' <> st.ss_pending_extras.(fi + 1)
+                          then
+                            raise
+                              (Splice_miss
+                                 "pending trivia into reused segment \
+                                  moved")
+                        end
+                      end
+                    done;
+                    dce_mark "splice emit";
+                    if Buffer.length out <> st.ss_out_len then
+                      miss "output length moved"
+                    else begin
+                      let item_offsets =
+                        List.map
+                          (fun ((name, a, b, c, d, e, f) as entry) ->
+                            match Hashtbl.find_opt overrides name with
+                            | None -> entry
+                            | Some si ->
+                                if si.si_start <> a
+                                   || si.si_head_start <> b
+                                   || si.si_head_end <> c
+                                   || si.si_end <> d || si.si_nbody <> e
+                                   || si.si_nlines <> f
+                                then
+                                  raise
+                                    (Splice_miss
+                                       "item offsets moved");
+                                entry)
+                          st.ss_item_offsets
+                      in
+                      let heads =
+                        List.map
+                          (fun (name, hd) ->
+                            match Hashtbl.find_opt overrides name with
+                            | Some si -> (name, si.si_head)
+                            | None -> (name, hd))
+                          st.ss_heads
+                      in
+                      let digests' =
+                        List.map
+                          (fun (name, d) ->
+                            match Hashtbl.find_opt overrides name with
+                            | Some si -> (name, si.si_digest)
+                            | None -> (name, d))
+                          st.ss_func_digests
+                      in
+                      match
+                        partition_reuse st out st.ss_preamble_end
+                          item_offsets heads digests'
+                      with
+                      | None -> miss "partition reuse refused"
+                      | Some index ->
+                          Printf.eprintf
+                            "ocaml-sa: dce splice: hit (segments \
+                             reused, %d fragments changed, %d \
+                             re-emitted)\n"
+                            (List.length changed)
+                            (List.length reemit_list);
+                          let count_bytes b =
+                            let n = ref 0 in
+                            Bytes.iter
+                              (fun c -> if c <> '\x00' then incr n)
+                              b;
+                            !n
+                          in
+                          Some
+                            ( out,
+                              { lines_before =
+                                  Array.fold_left ( + ) 0
+                                    st.ss_frag_nlines;
+                                lines_after =
+                                  Array.fold_left ( + ) 0 seg_lines;
+                                funcs_before = st.ss_nfuncs;
+                                funcs_after =
+                                  count_bytes st.ss_live_funcs;
+                                consts_before = st.ss_nconsts;
+                                consts_after =
+                                  count_bytes st.ss_live_consts;
+                                externs_before = st.ss_nexterns;
+                                externs_after =
+                                  count_bytes st.ss_live_externs;
+                                slots_live =
+                                  (if st.ss_slots_all then
+                                     count_bytes st.ss_slots_seen
+                                   else count_bytes st.ss_slots_live);
+                                slots_total =
+                                  count_bytes st.ss_slots_seen;
+                                init_removed = st.ss_init_removed;
+                                warnings = st.ss_warnings;
+                                summaries_hit = !summary_hits;
+                                summaries_missed = !summary_misses },
+                              Some index )
+                    end
+                  end
+            end
+      with
+      | Splice_miss why -> miss why
+      | exn -> miss ("exception: " ^ Printexc.to_string exn))
+  | _ -> None
 
 
 (* [digests] runs parallel to [texts]: the digest of each section,
@@ -5184,7 +6731,7 @@ let bool_bytes a =
    version 4 partition above instead of version 3 items, and a
    partition this pass cannot spell travels as no index at all. *)
 let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
-    ?partition_budgets ~jobs ~resolve texts =
+    ?partition_budgets ?(layout = "") ~jobs ~resolve texts =
   let pairs =
     match digests with
     | Some ds when List.length ds = List.length texts ->
@@ -5202,8 +6749,8 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
     | t :: rest -> t.[String.length t - 1] = '\n' && boundaries_ok rest
   in
   if not (boundaries_ok texts) then
-    eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
-      [ String.concat "" texts ]
+    eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~layout ~jobs
+      ~resolve [ String.concat "" texts ]
   else begin
     dce_t0 := Sys.time (); dce_w0 := Unix.gettimeofday ();
     dce_a0 := Gc.allocated_bytes ();
@@ -5221,6 +6768,12 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
            pairs)
     in
     dce_mark "digest";
+    match
+      try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve
+        texts digests
+    with
+    | Some result -> result
+    | None ->
     let parsed =
       fetch ~cache_dir ~jobs
         (Array.mapi
@@ -5237,15 +6790,15 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
       nfrag > 1
       && Array.exists (fun p -> p.p_lead_body) parsed
     then
-      eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
-        [ String.concat "" (Array.to_list texts) ]
+      eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~layout
+        ~jobs ~resolve [ String.concat "" (Array.to_list texts) ]
     else
-      eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs ~resolve
-        texts digests parsed
+      eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
+        ~jobs ~resolve texts digests parsed
   end
 
-and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
-    ~resolve texts digests parsed =
+and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
+    ~jobs ~resolve texts digests parsed =
   let nfrag = Array.length texts in
   let warnings = ref [] in
   let warn w = if not (List.mem w !warnings) then warnings := w :: !warnings in
@@ -5403,6 +6956,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   (* Classification, with the fragment's carry context spelled out in
      the key. A fragment whose chunks chain the same way in another
      program shares its summary; one whose chain moved does not. *)
+  let cls_contexts = Array.make nfrag "" in
   let classified =
     fetch ~cache_dir ~jobs
       (Array.mapi
@@ -5411,6 +6965,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
              classify_context parsed.(fi) (fun name ->
                  (Hashtbl.find_opt edge_in name, Hashtbl.mem edge_out name))
            in
+           cls_contexts.(fi) <- context;
            ( "cls-" ^ cache_key [ digests.(fi); context ] ^ ".dce",
              String.length t,
              fun () -> classify_fragment t parsed.(fi) ~edges ))
@@ -6189,543 +7744,6 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   (* One function's mirrors and reloads, flat, in buffers the emit
      reuses: line, slot, the prefix span up to the number, and
      where the rest of the line sits. *)
-  let mir = ref (Array.make (6 * 256) 0) in
-  let shadow_rewrites fi it g =
-    if not shadow_shrink then [||]
-    else
-      match g.g_cls with
-      | None -> [||]
-      | Some c ->
-          let text = texts.(fi) and p = parsed.(fi) in
-          let n = Bytes.length g.g_kept in
-          let span_starts a b pat = span_starts text a b pat in
-          let dig_v = ref (-1) and dig_e = ref 0 in
-          let rec digits_go i b v =
-            if
-              i < b
-              && String.unsafe_get text i >= '0'
-              && String.unsafe_get text i <= '9'
-            then
-              digits_go (i + 1) b
-                ((v * 10) + Char.code (String.unsafe_get text i) - 48)
-            else begin
-              dig_v := v;
-              dig_e := i
-            end
-          in
-          let digits a b =
-            (* An integer at [a] in [dig_v], -1 when there is not
-               one, and where it ends in [dig_e]. *)
-            if
-              a < b
-              && String.unsafe_get text a >= '0'
-              && String.unsafe_get text a <= '9'
-            then digits_go a b 0
-            else begin
-              dig_v := -1;
-              dig_e := a
-            end
-          in
-          let push = ref None and state_load = ref (-1) in
-          let top = ref None in
-          (* The prologue sits at the head of the body in every
-             printer: entry label, argument buffer, state load,
-             push, then the invariants, whose shadow top comes
-             before any constant. Main puts the bootstrap and the
-             bounce buffer first and still lands inside this
-             window. A push past it is a shape this pass has not
-             audited, and the frame stays whole. *)
-          for b = 0 to min n 16 - 1 do
-            if Bytes.unsafe_get g.g_kept b <> '\x00' then begin
-              let a, z = line_range text p (it.i_head + 1 + b) in
-              if span_starts a z "    v_sh" then begin
-                let st_pat =
-                  "    v_sh = call @ocaml_gc_shadow_push_st(v_shs, "
-                in
-                let plain_pat = "    v_sh = call @ocaml_gc_shadow_push(" in
-                if span_starts a z st_pat then begin
-                  digits (a + String.length st_pat) z;
-                  if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
-                    push := Some (b, !dig_v, a, a + String.length st_pat, !dig_e, z, true)
-                end
-                else if span_starts a z plain_pat then begin
-                  digits (a + String.length plain_pat) z;
-                  if !dig_v >= 0 && !dig_e + 1 = z && text.[!dig_e] = ')' then
-                    push := Some (b, !dig_v, a, a + String.length plain_pat, !dig_e, z, false)
-                end
-                else if span_starts a z "    v_shs = load " then
-                  state_load := b
-                else if
-                  span_starts a z "    v_sht = add v_sh, "
-                then begin
-                  let pat = "    v_sht = add v_sh, " in
-                  digits (a + String.length pat) z;
-                  if !dig_v >= 0 && !dig_e = z then
-                    top := Some (b, !dig_v, a, a + String.length pat, z)
-                end
-              end
-            end
-          done;
-          match !push with
-          | None -> [||]
-          | Some (push_b, size, push_pa, push_pb, push_e, push_z, is_st) ->
-              if
-                (match !top with
-                 | Some (_, bytes, _, _, _) -> bytes <> 8 * size
-                 | None -> false)
-                || size = 0
-              then [||]
-              else begin
-                let present = Bytes.make size '\x00' in
-                let ok = ref true in
-                (* One scan of the kept and class bytes, into the
-                   flat buffers above. This was two scans, on the
-                   grounds that holding a tuple and a finished
-                   string a mirror was most of what the shrink
-                   added to emission -- but reloads have since
-                   joined mirrors here, some 1.4M kept lines
-                   between them on ococ 0.1.181, and the second
-                   scan re-read every one, searched each reload's
-                   line for its pattern again and cut its prefix
-                   out of the text a second time, the first copy
-                   having been thrown away unread. Flat integers
-                   are not the tuple the old comment refused: a
-                   rewrite still carries only what printing it
-                   needs, and the prefix is a span of the original
-                   line rather than a string. *)
-                let nmir = ref 0 in
-                let () =
-                  (* Mirrors and reloads in one scan, because they
-                     name the same slots and a renumbering that
-                     moved one without the other would have the
-                     reload reading a neighbour's value. A slot
-                     only a reload names still counts as present:
-                     the mirror walk should have kept its mirror,
-                     and if some other pass deleted it the frame
-                     must not shrink the slot away underneath the
-                     load. *)
-                  let record b slot pa pb e z =
-                    if 6 * (!nmir + 1) > Array.length !mir then begin
-                      let bigger = Array.make (2 * Array.length !mir) 0 in
-                      Array.blit !mir 0 bigger 0 (6 * !nmir);
-                      mir := bigger
-                    end;
-                    let o = 6 * !nmir in
-                    !mir.(o) <- b;
-                    !mir.(o + 1) <- slot;
-                    !mir.(o + 2) <- pa;
-                    !mir.(o + 3) <- pb;
-                    !mir.(o + 4) <- e;
-                    !mir.(o + 5) <- z;
-                    incr nmir;
-                    Bytes.unsafe_set present slot '\x01'
-                  in
-                  for b = 0 to n - 1 do
-                    let tag = Char.code (Bytes.unsafe_get c.c_blob b) in
-                    if
-                      Bytes.unsafe_get g.g_kept b <> '\x00'
-                      && (tag = cls_shadow || tag = cls_reload
-                          || tag = cls_clear)
-                    then begin
-                      let li = it.i_head + 1 + b in
-                      let a = packed_get p.p_off li in
-                      let z =
-                        if li + 1 < p.p_nlines then packed_get p.p_off (li + 1) - 1
-                        else if p.p_ends_nl then String.length text - 1
-                        else String.length text
-                      in
-                      if tag = cls_shadow || tag = cls_clear then begin
-                        let pat = "    store v_sh+" in
-                        if not (span_starts a z pat) then ok := false
-                        else begin
-                          digits (a + String.length pat) z;
-                          if
-                            !dig_v < 0 || !dig_v mod 8 <> 0
-                            || !dig_v / 8 >= size || !dig_e >= z
-                            || String.unsafe_get text !dig_e <> ','
-                          then ok := false
-                          else
-                            record b (!dig_v / 8) a
-                              (a + String.length pat) !dig_e z
-                        end
-                      end
-                      else begin
-                        let pat = " = load v_sh+" in
-                        let rec find i =
-                          if i + String.length pat > z then -1
-                          else if
-                            String.unsafe_get text i = ' '
-                            && span_starts i z pat
-                          then i
-                          else find (i + 1)
-                        in
-                        let i = find a in
-                        if i < 0 then ok := false
-                        else begin
-                          let d = i + String.length pat in
-                          digits d z;
-                          (* The offset ends the line now that the
-                             default i64 width goes unspelled;
-                             recorded text still puts a space and
-                             the width after it. Either ending is
-                             the reload this scan knows. *)
-                          if
-                            !dig_v < 0 || !dig_v mod 8 <> 0
-                            || !dig_v / 8 >= size || !dig_e > z
-                            || (!dig_e < z
-                                && String.unsafe_get text !dig_e <> ' ')
-                          then ok := false
-                          else record b (!dig_v / 8) a d !dig_e z
-                        end
-                      end
-                    end
-                  done
-                in
-                if not !ok then [||]
-                else begin
-                  let mapping = Array.make size (-1) in
-                  let next = ref 0 in
-                  (* Reuse, when the classifier coloured this frame
-                     and the colouring covers every slot that
-                     survived. The worklist only deleted mirrors
-                     since the colouring, so the survivors are a
-                     subset of its nodes and their colours still
-                     keep interfering slots apart; the colours that
-                     remain get recompacted, because a colour whose
-                     slots all died would otherwise leave a hole in
-                     the frame. A surviving slot the table does not
-                     cover -- an empty table, a zero entry -- turns
-                     the whole frame back to compaction alone. The
-                     licence and the pricing live with the walk that
-                     coloured it. *)
-                  let coloured =
-                    if not shadow_reuse then false
-                    else begin
-                      let off = c.c_shadow_off in
-                      let w = packed_width c.c_blob off in
-                      let len = (Bytes.length c.c_blob - off - 1) / w in
-                      let ok = ref (len > 0) and top_c = ref 0 in
-                      for slot = 0 to size - 1 do
-                        if Bytes.unsafe_get present slot <> '\x00' then
-                          if slot >= len then ok := false
-                          else begin
-                            let col = packed_get_w c.c_blob off w slot in
-                            if col = 0 then ok := false
-                            else if col > !top_c then top_c := col
-                          end
-                      done;
-                      if not !ok then false
-                      else begin
-                        let colour_map = Array.make (!top_c + 1) (-1) in
-                        for slot = 0 to size - 1 do
-                          if Bytes.unsafe_get present slot <> '\x00' then
-                            colour_map.(packed_get_w c.c_blob off w slot) <-
-                              0
-                        done;
-                        for col = 1 to !top_c do
-                          if colour_map.(col) = 0 then begin
-                            colour_map.(col) <- !next;
-                            incr next
-                          end
-                        done;
-                        for slot = 0 to size - 1 do
-                          if Bytes.unsafe_get present slot <> '\x00' then
-                            mapping.(slot) <-
-                              colour_map.(packed_get_w c.c_blob off w slot)
-                        done;
-                        true
-                      end
-                    end
-                  in
-                  if not coloured then
-                    for slot = 0 to size - 1 do
-                      if Bytes.unsafe_get present slot <> '\x00' then begin
-                        mapping.(slot) <- !next;
-                        incr next
-                      end
-                    done;
-                  (* The Stack_overflow check the printer wrote right
-                     after the push, when it is exactly that shape and
-                     all four lines survived. The leaf entry deletes
-                     it with the frame, the outlined entry hangs its
-                     zeroing on its tail, and neither may guess at a
-                     check some other shape wrote. *)
-                  let check_ok =
-                    is_st && push_b + 4 < n
-                    && Bytes.unsafe_get g.g_kept (push_b + 1) <> '\x00'
-                    && Bytes.unsafe_get g.g_kept (push_b + 2) <> '\x00'
-                    && Bytes.unsafe_get g.g_kept (push_b + 3) <> '\x00'
-                    && Bytes.unsafe_get g.g_kept (push_b + 4) <> '\x00'
-                    &&
-                    let line_is b pat =
-                      let a, z = line_range text p (it.i_head + 1 + b) in
-                      z - a = String.length pat && span_starts a z pat
-                    in
-                    line_is (push_b + 1) "    br v_sh -> L_SH_GO, L_SH_RET"
-                    && line_is (push_b + 2) "L_SH_RET:"
-                    && line_is (push_b + 3) "    return 1"
-                    && line_is (push_b + 4) "L_SH_GO:"
-                  in
-                  (* The outlined entry, when this frame earns one:
-                     the helper takes the check segment, the zeroing
-                     stays here, and the size rule has to afford the
-                     zeroing lines past the call it replaces. *)
-                  let outline =
-                    shadow_outline && check_ok && !state_load >= 0
-                    && !next > 0 && !next <= shadow_outline_max
-                    && n + !next + 2 <= 2000
-                  in
-                  (* The leaf entry: no mirror survived, a top is
-                     still named, and the whole prologue past the
-                     state load is the one load that names it. *)
-                  let leaf =
-                    shadow_leaf && check_ok && !state_load >= 0
-                    && !next = 0
-                    &&
-                    match !top with
-                    | Some (top_b, _, _, _, _) ->
-                        Bytes.unsafe_get g.g_kept top_b <> '\x00'
-                    | None -> false
-                  in
-                  (* The inlined entry, when this frame earns one and
-                     neither slimmer entry took it. [extra] is what
-                     it adds past the line it replaces, which is
-                     what the size rule has to afford. *)
-                  let extra = if !next = 0 then 0 else 10 + !next in
-                  let inline =
-                    (not outline) && (not leaf) && shadow_inline && is_st
-                    && !state_load >= 0
-                    && !next <= shadow_inline_max
-                    && n + extra + 2 <= 2000
-                  in
-                  (* Compacted slots the straight-line prologue
-                     mirrors before the first label, branch, return,
-                     call or trapping division: their zero store is
-                     overwritten before any safepoint (see
-                     shadow_zero_elide above). *)
-                  let zero_elided =
-                    let elided = Bytes.make !next '\x00' in
-                    if shadow_zero_elide && (outline || inline) then begin
-                      let b = ref (push_b + 5) in
-                      let stop = ref false in
-                      while (not !stop) && !b < n do
-                        if Bytes.unsafe_get g.g_kept !b = '\x00' then
-                          incr b
-                        else begin
-                          let a, z =
-                            line_range text p (it.i_head + 1 + !b)
-                          in
-                          let starts pat = span_starts a z pat in
-                          let contains pat =
-                            let lp = String.length pat in
-                            let rec go i =
-                              i + lp <= z
-                              && (span_starts i z pat || go (i + 1))
-                            in
-                            go a
-                          in
-                          if
-                            (z > a && String.unsafe_get text (z - 1) = ':')
-                            || starts "    br " || starts "    jmp "
-                            || starts "    return" || starts "    call "
-                            || contains " call " || contains " = div "
-                            || contains " = rem "
-                          then stop := true
-                          else begin
-                            if starts "    store v_sh+" then begin
-                              digits (a + 15) z;
-                              if
-                                !dig_v >= 0 && !dig_v mod 8 = 0
-                                && !dig_v / 8 < size
-                              then begin
-                                let c = mapping.(!dig_v / 8) in
-                                if c >= 0 && c < !next then
-                                  Bytes.unsafe_set elided c '\x01'
-                              end
-                            end;
-                            incr b
-                          end
-                        end
-                      done
-                    end;
-                    elided
-                  in
-                  let zero_kept =
-                    let k = ref 0 in
-                    for slot = 0 to !next - 1 do
-                      if Bytes.unsafe_get zero_elided slot = '\x00' then
-                        incr k
-                    done;
-                    !k
-                  in
-                  let zero_stores () =
-                    let b = Buffer.create 256 in
-                    for slot = 0 to !next - 1 do
-                      if Bytes.unsafe_get zero_elided slot = '\x00' then begin
-                        Buffer.add_string b "    store v_sh+";
-                        add_int b (8 * slot);
-                        Buffer.add_string b ", 0\n"
-                      end
-                    done;
-                    Buffer.contents b
-                  in
-                  let inline_text () =
-                    if !next = 0 then
-                      ("    v_sh = load v_shs+40\n", 1)
-                    else begin
-                      let b = Buffer.create 512 in
-                      Buffer.add_string b
-                        "    v_sh = load v_shs+40\n    v_shn = add v_sh, ";
-                      add_int b (8 * !next);
-                      Buffer.add_string b
-                        "\n    v_she = load v_shs+48\n    v_sho = sgt v_shn, v_she\n    br v_sho -> L_SH_OVER, L_SH_OK\nL_SH_OVER:\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, ";
-                      add_int b !next;
-                      Buffer.add_string b
-                        ")\n    jmp L_SH_DONE\nL_SH_OK:\n    store v_shs+40, v_shn\n";
-                      Buffer.add_string b (zero_stores ());
-                      Buffer.add_string b "L_SH_DONE:\n";
-                      (Buffer.contents b, 11 + zero_kept)
-                    end
-                  in
-                  if leaf then begin
-                    (* The push and its check go, and the top line
-                       becomes the load that names the top. The push
-                       names no call in the index any more, for the
-                       reason a deleted push never did. *)
-                    match !top with
-                    | Some (top_b, _, _, _, _) ->
-                        let a =
-                          Array.of_list
-                            [ (push_b, false, `Delete);
-                              (push_b + 1, false, `Delete);
-                              (push_b + 2, false, `Delete);
-                              (push_b + 3, false, `Delete);
-                              (push_b + 4, false, `Delete);
-                              ( top_b, false,
-                                `Text ("    v_sht = load v_shs+40\n", 1) ) ]
-                        in
-                        Array.sort (fun (x, _, _) (y, _, _) -> compare x y) a;
-                        a
-                    | None -> [||]
-                  end
-                  else if !next = size && not inline && not outline then [||]
-                  else if !next = 0 && !top = None then begin
-                    (* The Stack_overflow check goes with the frame,
-                       and only when it is exactly the shape above. *)
-                    let check =
-                      if check_ok then
-                        [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
-                      else []
-                    in
-                    let rs =
-                      ref
-                        ((push_b, false, `Delete)
-                        :: List.map (fun b -> (b, false, `Delete)) check)
-                    in
-                    if !state_load >= 0 then
-                      rs := (!state_load, false, `Delete) :: !rs;
-                    let a = Array.of_list !rs in
-                    Array.sort
-                      (fun (x, _, _) (y, _, _) -> compare x y)
-                      a;
-                    a
-                  end
-                  else begin
-                    (* The mirrors are already in line order and the
-                       prologue contributes at most two lines, so the
-                       rewrites merge rather than sort: a list consed
-                       backwards, an array of it and a sort a
-                       function were a visible slice of emission for
-                       an order the scan had in hand. *)
-                    let push_rw =
-                      if inline then
-                        (* References follow the shape: the overflow
-                           branch still calls the push, a frame of no
-                           slots calls nothing. *)
-                        (push_b, !next > 0, `Text (inline_text ()))
-                      else if outline then
-                        (* The negative width is the helper's
-                           bump-without-zeroing contract; the zeroing
-                           rides the check's tail below, past the
-                           branch that keeps a failed push's zero out
-                           of the store addresses. *)
-                        ( push_b, true,
-                          `Pieces (push_pa, push_pb, - !next, push_e, push_z) )
-                      else
-                        ( push_b, true,
-                          `Pieces (push_pa, push_pb, !next, push_e, push_z) )
-                    in
-                    let go_rw =
-                      if outline then
-                        [ ( push_b + 4, false,
-                            `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + zero_kept) )
-                        ]
-                      else []
-                    in
-                    (* A frame that kept its width keeps its top and
-                       its mirrors exactly as written -- the
-                       colouring may have permuted slots it did not
-                       narrow, and the original numbering is as
-                       correct as the permutation. The outlined
-                       zeroing is not the frame's width, so it lands
-                       either way. *)
-                    if !next = size then Array.of_list (push_rw :: go_rw)
-                    else begin
-                      let prologue =
-                        let top_rw =
-                          match !top with
-                          | Some (top_b, _, pa, pb, z) ->
-                              [ ( top_b, false,
-                                  `Pieces (pa, pb, 8 * !next, z, z) ) ]
-                          | None -> []
-                        in
-                        List.sort
-                          (fun (x, _, _) (y, _, _) -> compare x y)
-                          (push_rw :: (go_rw @ top_rw))
-                      in
-                      let moved = ref 0 in
-                      for i = 0 to !nmir - 1 do
-                        let slot = !mir.(6 * i + 1) in
-                        if mapping.(slot) <> slot then incr moved
-                      done;
-                      let a =
-                        Array.make (List.length prologue + !moved) push_rw
-                      in
-                      let w = ref 0 and pending = ref prologue in
-                      let put rw =
-                        a.(!w) <- rw;
-                        incr w
-                      in
-                      for i = 0 to !nmir - 1 do
-                        let o = 6 * i in
-                        let slot = !mir.(o + 1) in
-                        if mapping.(slot) <> slot then begin
-                          while
-                            match !pending with
-                            | (b, _, _) :: _ -> b < !mir.(o)
-                            | [] -> false
-                          do
-                            match !pending with
-                            | rw :: rest ->
-                                put rw;
-                                pending := rest
-                            | [] -> ()
-                          done;
-                          put
-                            ( !mir.(o), false,
-                              `Pieces
-                                ( !mir.(o + 2), !mir.(o + 3),
-                                  8 * mapping.(slot), !mir.(o + 4),
-                                  !mir.(o + 5) ) )
-                        end
-                      done;
-                      List.iter put !pending;
-                      a
-                    end
-                  end
-                end
-              end
-  in
   let emit_line fi i =
     let p = parsed.(fi) in
     if Bytes.get p.p_slot_ref i <> '\x00' then begin
@@ -6815,19 +7833,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     done;
     Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
   in
-  let kept_version =
-    if not shadow_shrink then "ocaml-sa-kept-7-noshadow\n"
-    else
-      "ocaml-sa-kept-7"
-      ^ (if shadow_reuse then "" else "-noreuse")
-      ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
-         else "-noinl")
-      ^ (if shadow_outline then "-outl" ^ string_of_int shadow_outline_max
-         else "")
-      ^ (if shadow_leaf then "-leaf" else "")
-      ^ (if shadow_zero_elide then "-zelide" else "")
-      ^ "\n"
-  in
+  let kept_version = kept_version_str in
   let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
        and extras: Digest.bytes hashes the bitmap where it stands,
@@ -6971,7 +7977,70 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      77k items allocating one each was GC pressure in a phase whose
      heap already carries the summaries. *)
   let extras = Buffer.create 256 in
+  (* Segment boundaries for the splice: where each fragment's
+     emitted bytes start, the lines snapshot there, and the
+     pending trivia spelled the way emission spells it, so a
+     later build can reuse every segment it does not re-emit. *)
+  let seg_bounds = Array.make (nfrag + 1) 0 in
+  let seg_snap = Array.make (nfrag + 1) 0 in
+  let pending_bytes_a = Array.make nfrag "" in
+  let pending_digests_a = Array.make nfrag [] in
+  let pending_extras_a = Array.make nfrag "" in
+  let pending_spell ranges =
+    let buf = Buffer.create 256 in
+    let xbuf = Buffer.create 64 in
+    let digests = ref [] in
+    List.iter
+      (fun (f, a, b) ->
+        if b > a then begin
+          let p = parsed.(f) in
+          let start = packed_get p.p_off a in
+          let stop =
+            if b < p.p_nlines then packed_get p.p_off b
+            else String.length texts.(f)
+          in
+          digests :=
+            Digest.to_hex
+              (Digest.substring texts.(f) start (stop - start))
+            :: !digests;
+          let run = ref a in
+          let flush upto =
+            if upto > !run then begin
+              let st = packed_get p.p_off !run in
+              let sp =
+                if upto < p.p_nlines then packed_get p.p_off upto
+                else String.length texts.(f)
+              in
+              Buffer.add_substring buf texts.(f) st (sp - st);
+              if upto = p.p_nlines && not p.p_ends_nl then
+                Buffer.add_char buf '\n'
+            end
+          in
+          for i = a to b - 1 do
+            if Bytes.get p.p_slot_ref i <> '\x00' then begin
+              flush i;
+              let resolved = resolve (line_string texts.(f) p i) in
+              Buffer.add_char xbuf 'S';
+              add_int_buf xbuf (String.length resolved);
+              Buffer.add_char xbuf ':';
+              Buffer.add_string xbuf resolved;
+              Buffer.add_string buf resolved;
+              Buffer.add_char buf '\n';
+              run := i + 1
+            end
+          done;
+          flush b
+        end)
+      ranges;
+    (Buffer.contents buf, List.rev !digests, Buffer.contents xbuf)
+  in
   for fi = 0 to nfrag - 1 do
+    seg_bounds.(fi) <- (if fi = 0 then 0 else Buffer.length out);
+    seg_snap.(fi) <- (if fi = 0 then 0 else !lines_after);
+    let pb, pd, pe = pending_spell !pending in
+    pending_bytes_a.(fi) <- pb;
+    pending_digests_a.(fi) <- pd;
+    pending_extras_a.(fi) <- pe;
     let p = parsed.(fi) in
     let ref_stamp = Array.make (Array.length p.p_ref_names) 0 in
     (* Digests sit in [p_digests] in item order, functions only, so
@@ -7081,7 +8150,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                   end
                 done
               in
-              let shadow = shadow_rewrites fi it g in
+              let shadow = shadow_rewrites texts.(fi) parsed.(fi) it g in
               let sj = ref 0 in
               (* One shrunk line, wherever the walk meets it: the run
                  ends before it, a replacement prints alone, a
@@ -7307,6 +8376,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     end
   done;
   List.iter (fun (f, a, b) -> emit_range f (a, b)) !pending;
+  seg_bounds.(nfrag) <- Buffer.length out;
+  seg_snap.(nfrag) <- !lines_after;
+  let seg_lines =
+    Array.init nfrag (fun fi -> seg_snap.(fi + 1) - seg_snap.(fi))
+  in
   dce_mark "emit";
   (* The program leaves as the buffer it was emitted into. Copying
      it into a string first was another 150MB pass on an edit build,
@@ -7333,137 +8407,25 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      offsets to match the saved ones exactly; a literal that
      changed length shifts them and the partition is recomputed,
      said out loud. *)
-  let partition_reuse st =
-    match st.ss_partition with
-    | None -> None
-    | Some saved ->
-        if Buffer.length out <> st.ss_out_len
-           || item_offsets <> st.ss_item_offsets
-        then begin
-          Printf.eprintf
-            "ocaml-sa: dce shape: partition recomputed (output offsets \
-             moved)\n";
-          None
-        end
-        else begin
-          let head_of_name = Hashtbl.create 4096 in
-          let digest_of_name = Hashtbl.create 4096 in
-          Array.iter
-            (fun e ->
-              Hashtbl.replace head_of_name e.e_name
-                (Buffer.sub out e.e_head_start
-                   (e.e_head_end - e.e_head_start));
-              if e.e_kind = Func then
-                Hashtbl.replace digest_of_name e.e_name e.e_digest)
-            emitted;
-          let preamble_lines =
-            if preamble_end = 0 then []
-            else
-              let text = Buffer.sub out 0 preamble_end in
-              let lines = String.split_on_char '\n' text in
-              match List.rev lines with
-              | "" :: rest -> List.rev rest
-              | _ -> lines
-          in
-          let preamble_segment =
-            let b = Buffer.create 1024 in
-            Buffer.add_char b '\n';
-            Buffer.add_string b (string_of_int (List.length preamble_lines));
-            List.iter
-              (fun line ->
-                Buffer.add_char b '\n';
-                Buffer.add_string b line)
-              preamble_lines;
-            Buffer.contents b
-          in
-          let index_bytes = Bytes.of_string saved in
-          let ok = ref true in
-          (* Only chunks naming a moved head or digest recompose
-             their identity; the rest keep the saved digest bytes,
-             which is most of the partition saving. *)
-          let changed_names = Hashtbl.create 64 in
-          List.iter
-            (fun (n, hd) ->
-              match Hashtbl.find_opt head_of_name n with
-              | Some cur when cur = hd -> ()
-              | _ -> Hashtbl.replace changed_names n ())
-            st.ss_heads;
-          List.iter
-            (fun (n, d) ->
-              match Hashtbl.find_opt digest_of_name n with
-              | Some cur when cur = d -> ()
-              | _ -> Hashtbl.replace changed_names n ())
-            st.ss_func_digests;
-          let affected names =
-            List.exists (fun n -> Hashtbl.mem changed_names n) names
-          in
-          List.iter
-            (fun (digest_off, name, used, foreign, wanted, chunk_funcs) ->
-              if
-                not
-                  (affected used || affected foreign || affected wanted
-                  || affected chunk_funcs)
-              then ()
-              else begin
-              let lines = Buffer.create 4096 in
-              let first = ref true in
-              let add_line s =
-                if !first then first := false
-                else Buffer.add_char lines '\n';
-                Buffer.add_string lines s
-              in
-              let head n =
-                match Hashtbl.find_opt head_of_name n with
-                | Some hd -> hd
-                | None ->
-                    ok := false;
-                    ""
-              in
-              add_line name;
-              Buffer.add_string lines preamble_segment;
-              add_line (string_of_int (List.length used));
-              List.iter (fun n -> add_line (head n)) used;
-              add_line (string_of_int (List.length foreign));
-              List.iter
-                (fun n ->
-                  let hd = head n in
-                  let len = String.length hd in
-                  if len = 0 || hd.[len - 1] <> ':' then ok := false
-                  else add_line ("@export " ^ String.sub hd 1 (len - 2)))
-                foreign;
-              add_line (string_of_int (List.length wanted));
-              List.iter (fun n -> add_line (head n)) wanted;
-              add_line (string_of_int (List.length chunk_funcs));
-              List.iter
-                (fun n ->
-                  match Hashtbl.find_opt digest_of_name n with
-                  | Some d -> add_line d
-                  | None ->
-                      ok := false;
-                      add_line "-")
-                chunk_funcs;
-              if digest_off + 16 <= Bytes.length index_bytes then
-                Bytes.blit_string
-                  (Digest.string (Buffer.contents lines))
-                  0 index_bytes digest_off 16
-              else ok := false
-              end)
-            st.ss_chunk_meta;
-          if !ok then Some (Bytes.to_string index_bytes)
-          else begin
-            Printf.eprintf
-              "ocaml-sa: dce shape: partition recomputed (saved chunk \
-               metadata did not resolve)\n";
-            None
-          end
-        end
-  in
   let split_index, chunk_meta =
     if not !index_ok then (None, [])
     else
       match partition_budgets with
       | Some (budget_lines, budget_funcs) -> (
-          match Option.bind shape_hit partition_reuse with
+          match
+            Option.bind shape_hit (fun st ->
+                partition_reuse st out preamble_end item_offsets
+                  (Array.to_list
+                     (Array.map
+                        (fun e ->
+                          ( e.e_name,
+                            Buffer.sub out e.e_head_start
+                              (e.e_head_end - e.e_head_start) ))
+                        emitted))
+                  (Array.to_list
+                     (Array.map (fun e -> (e.e_name, e.e_digest)) emitted)
+                   |> List.filter (fun (_, d) -> d <> "-")))
+          with
           | Some index -> (Some index, (Option.get shape_hit).ss_chunk_meta)
           | None -> (
               try
@@ -7489,7 +8451,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   (* Save the state the next literal edit reuses. Only the streamed
      partition path saves: the file path's index is item-shaped and
      its offsets are the file's, a different contract. *)
-  if shape_enabled && shape_hit = None && cache_dir <> None
+  (* A shape hit re-saves too: it only runs when the splice
+     missed (a length moved, the layout moved), and leaving the
+     old state in place would make every later edit miss the
+     splice against digests that no longer describe the program. *)
+  if shape_enabled && cache_dir <> None
      && partition_budgets <> None && split_index <> None
   then begin
     let kept =
@@ -7539,6 +8505,23 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             (Array.map (fun e -> (e.e_name, e.e_digest)) emitted)
           |> List.filter (fun (_, d) -> d <> "-");
         ss_out_len = Buffer.length out;
+        ss_layout = layout;
+        ss_seg_file =
+          (match cache_dir with
+           | Some dir -> seg_write dir out
+           | None -> "");
+        ss_seg_bounds = seg_bounds;
+        ss_seg_lines = seg_lines;
+        ss_frag_nlines = Array.map (fun p -> p.p_nlines) parsed;
+        ss_item_func = item_func;
+        ss_item_const = item_const;
+        ss_item_extern = item_extern;
+        ss_cls_contexts = cls_contexts;
+        ss_pending_bytes = pending_bytes_a;
+        ss_pending_digests = pending_digests_a;
+        ss_pending_extras = pending_extras_a;
+        ss_preamble_end = preamble_end;
+        ss_lines_after = !lines_after;
       };
     dce_mark "shape-save"
   end;
