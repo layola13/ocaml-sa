@@ -707,14 +707,30 @@ let mirror f said line =
                 | None -> n - r0
               in
               let op p = String.length p = wlen && starts p in
+              (* The same table, bucketed by word length: this runs
+                 on every definition line that is not a call, load
+                 or copy, and the flat scan asked up to 36 length
+                 questions a line to answer one. A length no bucket
+                 holds is not scalar, exactly as before. *)
               let scalar =
-                List.exists op
-                  [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem";
-                    "and"; "or"; "xor"; "shl"; "lshr"; "ashr"; "eq"; "ne";
-                    "slt"; "sle"; "sgt"; "sge"; "ult"; "ule"; "ugt"; "uge";
-                    "not"; "fadd"; "fsub"; "fmul"; "fdiv"; "fneg"; "fptosi";
-                    "sitofp"; "fcmp_gt"; "fcmp_lt"; "fcmp_le"; "fcmp_eq";
-                    "stack_alloc"; "arena_alloc"; "alloc" ]
+                match wlen with
+                | 2 -> op "or" || op "eq" || op "ne"
+                | 3 ->
+                    op "add" || op "sub" || op "mul" || op "and"
+                    || op "xor" || op "shl" || op "slt" || op "sle"
+                    || op "sgt" || op "sge" || op "ult" || op "ule"
+                    || op "ugt" || op "uge" || op "not"
+                | 4 ->
+                    op "sdiv" || op "srem" || op "udiv" || op "urem"
+                    || op "lshr" || op "ashr" || op "fadd" || op "fsub"
+                    || op "fmul" || op "fdiv" || op "fneg"
+                | 5 -> op "alloc"
+                | 6 -> op "fptosi" || op "sitofp"
+                | 7 ->
+                    op "fcmp_gt" || op "fcmp_lt" || op "fcmp_le"
+                    || op "fcmp_eq"
+                | 11 -> op "stack_alloc" || op "arena_alloc"
+                | _ -> false
               in
               let c = line.[r0] in
               if
