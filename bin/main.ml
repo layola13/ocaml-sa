@@ -25620,10 +25620,10 @@ type unit_fragment = {
   uf_slots : int;
   uf_inits : string list; (* init chunks, in the order main calls them *)
   uf_fn_names : string list;
-  uf_vtables : string;
-  uf_consts : string;
-  uf_bodies : string;
-  uf_init_text : string;
+  uf_vtables : Dce.section;
+  uf_consts : Dce.section;
+  uf_bodies : Dce.section;
+  uf_init_text : Dce.section;
   (* The four sections' digests, in that order, computed where the
      fragment is finished -- in a worker, in parallel, on the build
      that generates the unit -- and carried through the unit cache.
@@ -26471,8 +26471,11 @@ let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
   let digest s = Dce.content_digest s in
   { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
     uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
-    uf_vtables = vtables; uf_consts = consts;
-    uf_bodies = bodies; uf_init_text = init_text;
+    uf_vtables = Dce.section_of_string ~digest:(digest vtables) vtables;
+    uf_consts = Dce.section_of_string ~digest:(digest consts) consts;
+    uf_bodies = Dce.section_of_string ~digest:(digest bodies) bodies;
+    uf_init_text =
+      Dce.section_of_string ~digest:(digest init_text) init_text;
     uf_digests = (digest vtables, digest consts, digest bodies, digest init_text);
     uf_table = table;
     uf_consulted = ctx.uc_consulted; uf_vqueries = ctx.uc_vqueries }
@@ -26866,12 +26869,12 @@ let link ~source_name ?layout_file fragments =
      checks the boundaries rather than trusting them. *)
   let all = fragments @ [ main_fr ] in
   let section pick = List.map pick all in
-  ( runtime_text
+  ( Dce.section_of_string runtime_text
     :: (section (fun fr -> fr.uf_vtables)
         @ section (fun fr -> fr.uf_consts)
         @ section (fun fr -> fr.uf_bodies)
         @ section (fun fr -> fr.uf_init_text)
-        @ [ Buffer.contents out ]),
+        @ [ Dce.section_of_string (Buffer.contents out) ]),
     (* Section digests in the same order, for DCE's summary keys.
        The runtime depends on the slot total and main is generated
        here, so those two are [None] and DCE hashes them itself;
@@ -31408,8 +31411,9 @@ let () =
     let warm_running : int list ref = ref [] in
     let warm_queued = ref 0 and warm_children = ref 0 in
     let fragment_bytes fr =
-      String.length fr.uf_vtables + String.length fr.uf_consts
-      + String.length fr.uf_bodies + String.length fr.uf_init_text
+      Dce.section_length fr.uf_vtables + Dce.section_length fr.uf_consts
+      + Dce.section_length fr.uf_bodies
+      + Dce.section_length fr.uf_init_text
     in
     let fragment_sections fr =
       let a, b, c, d = fr.uf_digests in
@@ -31619,63 +31623,117 @@ let () =
                     (List.sort compare (Array.to_list (Sys.readdir d))))
            | _ -> "-") ]
     in
-    (* Read whole with Unix into a reused buffer and decode from
-       the bytes, the shape bin/dce.ml's summary reader landed on:
-       on the big target's steady edit the parent reads 261 unit
-       fragments back, and Marshal.from_channel over a fresh
-       open_in_bin a file was 0.22-0.27s of its user-units CPU,
-       ahead of specs and validity together. The header length is
-       checked against the file's size before decoding, because
-       the reused buffer still holds the previous fragment past a
-       torn file's end and the decoder would otherwise read into
-       a neighbour's facts; a torn or missing entry is a miss and
-       a recompute, exactly as before. *)
-    let cache_read_buf = ref (Bytes.create 65536) in
-    let cache_read name =
-      match cache_dir with
-      | None -> None
-      | Some d -> (
-          try
-            let fd =
-              Unix.openfile (Filename.concat d name) [ Unix.O_RDONLY ] 0
-            in
-            Fun.protect
-              ~finally:(fun () -> Unix.close fd)
-              (fun () ->
-                let size = (Unix.fstat fd).Unix.st_size in
-                if size < Marshal.header_size then None
-                else begin
-                  if Bytes.length !cache_read_buf < size then
-                    cache_read_buf := Bytes.create size;
-                  let rec fill off =
-                    if off < size then begin
-                      let r =
-                        Unix.read fd !cache_read_buf off (size - off)
-                      in
-                      if r = 0 then failwith "short unit cache entry";
-                      fill (off + r)
-                    end
-                  in
-                  fill 0;
-                  if
-                    Marshal.header_size
-                    + Marshal.data_size !cache_read_buf 0
-                    <> size
-                  then None
-                  else Some (Marshal.from_bytes !cache_read_buf 0)
-                end)
-          with _ -> None)
+    (* Fragment cache entries split meta from text: a header line,
+       the Marshal meta (every section a slice naming this file),
+       then the section texts raw in fragment order. Reading an
+       entry decodes meta alone -- tables, names, digests, lengths
+       -- and a splice hit forces only the changed fragments'
+       sections (Dce.section_force). The old shape Marshal-decoded
+       207MB of text into the parent on every edit build,
+       cache-read 0.941s of a 1.017s plan. Slices name the final
+       path, not the tmp the write lands through, and the meta
+       length is a fixed point of the offsets it spells, settled
+       by iterating the marshal until the base stands still. An
+       entry without the magic, or whose slices do not tile the
+       file's tail, is a miss and a recompute, as a torn entry
+       always was. *)
+    let map_fragment_sections f fr =
+      { fr with
+        uf_vtables = f fr.uf_vtables; uf_consts = f fr.uf_consts;
+        uf_bodies = f fr.uf_bodies; uf_init_text = f fr.uf_init_text }
     in
-    let cache_write name v =
+    let cache_write_fragments name fragments wrap =
       match cache_dir with
       | None -> ()
       | Some d ->
-          let f = Filename.concat d name in
-          let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+          let path = Filename.concat d name in
+          let rec settle base =
+            let texts = ref [] in
+            let off = ref base in
+            let meta_fragments =
+              List.map
+                (map_fragment_sections (fun sec ->
+                     let text = Dce.section_force sec in
+                     texts := text :: !texts;
+                     let slice =
+                       Dce.section_slice ~len:(Dce.section_length sec)
+                         ~digest:
+                           (Option.value (Dce.section_digest sec)
+                              ~default:(Dce.content_digest text))
+                         ~last:(Dce.section_last sec) path !off
+                     in
+                     off := !off + Dce.section_length sec;
+                     slice))
+                fragments
+            in
+            let meta = Marshal.to_string (wrap meta_fragments) [] in
+            let header =
+              Printf.sprintf "OCAML_SA_FRAG1 %d\n" (String.length meta)
+            in
+            let actual = String.length header + String.length meta in
+            if actual <> base then settle actual
+            else (header, meta, List.rev !texts)
+          in
+          let header, meta, texts = settle 0 in
+          let tmp = Printf.sprintf "%s.tmp%d" path (Unix.getpid ()) in
           let oc = open_out_bin tmp in
-          Marshal.to_channel oc v [];
+          output_string oc header;
+          output_string oc meta;
+          List.iter (output_string oc) texts;
           close_out oc;
-          Sys.rename tmp f
+          Sys.rename tmp path
+    in
+    let cache_read_fragments name extract =
+      match cache_dir with
+      | None -> None
+      | Some d -> (
+          let path = Filename.concat d name in
+          try
+            let ic = open_in_bin path in
+            Fun.protect
+              ~finally:(fun () -> close_in ic)
+              (fun () ->
+                let size = in_channel_length ic in
+                let header = input_line ic in
+                let magic = "OCAML_SA_FRAG1 " in
+                if not (String.starts_with ~prefix:magic header) then None
+                else
+                  let meta_len =
+                    int_of_string
+                      (String.sub header (String.length magic)
+                         (String.length header - String.length magic))
+                  in
+                  let base = pos_in ic + meta_len in
+                  if meta_len < 0 || base > size then None
+                  else begin
+                    let meta = really_input_string ic meta_len in
+                    let value = Marshal.from_string meta 0 in
+                    let ok =
+                      List.for_all
+                        (fun fr ->
+                          List.for_all
+                            (fun sec ->
+                              match sec.Dce.sec_source with
+                              | Dce.Slice (p, off) ->
+                                  p = path && off >= base
+                                  && off + Dce.section_length sec <= size
+                                  && Dce.section_digest sec <> None
+                              | Dce.Inline _ -> false)
+                            [ fr.uf_vtables; fr.uf_consts; fr.uf_bodies;
+                              fr.uf_init_text ])
+                        (extract value)
+                    in
+                    if ok then Some value else None
+                  end)
+          with _ -> None)
+    in
+    let cache_write_unit name result =
+      cache_write_fragments name [ fst result ] (function
+        | [ fr ] -> (fr, snd result)
+        | _ -> assert false)
+    in
+    let cache_read_unit name =
+      cache_read_fragments name (fun (fr, _) -> [ fr ])
     in
     (* The runtime and the vendored units, cached as a bundle keyed
        by the set. They are a second and a half of type-checking and
@@ -31734,7 +31792,8 @@ let () =
                 (try Sys.remove f with _ -> ());
                 fragments
             | None -> (
-                match (cache_read job.bj_key : unit_fragment list option) with
+                match (cache_read_fragments job.bj_key (fun x -> x)
+                 : unit_fragment list option) with
                 | Some fragments -> fragments
                 | None ->
                     Printf.eprintf
@@ -31815,7 +31874,9 @@ let () =
             (flags_key ^ "\n" ^ String.concat "," (vendored_order vendored) ^ "\n" ^ sources)
         ^ ".unit"
       in
-      match (cache_read key : unit_fragment list option) with
+      match
+        (cache_read_fragments key (fun x -> x) : unit_fragment list option)
+      with
       | Some fragments ->
           bundle_stats := "bundle hit";
           `Ready fragments
@@ -31847,7 +31908,7 @@ let () =
           in
           if !cmi_dir = None then begin
             let fragments = compute () in
-            cache_write key fragments;
+            cache_write_fragments key fragments (fun x -> x);
             `Ready fragments
           end
           else begin
@@ -31934,7 +31995,8 @@ let () =
                         let oc = open_out_bin f in
                         Marshal.to_channel oc fragments [];
                         close_out oc
-                    | None -> cache_write key fragments);
+                    | None ->
+                        cache_write_fragments key fragments (fun x -> x));
                    exit 0
                  with
                  | Unsupported (loc, msg) ->
@@ -32160,7 +32222,7 @@ let () =
         let cache_name (_, _, key, _, key1) = key ^ "-" ^ key1 ^ ".unit" in
         let try_cache spec =
           match time_it "user:cache-read" (fun () ->
-                  (cache_read (cache_name spec)
+                  (cache_read_unit (cache_name spec)
                    : (unit_fragment * string list) option)) with
           | Some (fr, referenced)
             when time_it "user:valid" (fun () ->
@@ -32242,7 +32304,7 @@ let () =
                       let oc = open_out_bin f in
                       Marshal.to_channel oc result [];
                       close_out oc
-                  | None -> cache_write (cache_name spec) result);
+                  | None -> cache_write_unit (cache_name spec) result);
                  exit 0
                with
                | Unsupported (loc, msg) ->
@@ -32273,7 +32335,7 @@ let () =
                      incr stats_compiled;
                      if jobs <= 1 then begin
                        let result = generate spec in
-                       cache_write (cache_name spec) result;
+                       cache_write_unit (cache_name spec) result;
                        finish spec result
                      end
                      else if List.length !running < jobs then
@@ -32314,7 +32376,7 @@ let () =
                           (try Sys.remove f with _ -> ());
                           Some r
                       | None ->
-                          (cache_read (cache_name spec)
+                          (cache_read_unit (cache_name spec)
                            : (unit_fragment * string list) option)
                     in
                     match result with
@@ -32633,13 +32695,14 @@ let () =
            what catches a worker killed mid-write and a build
            directory someone pruned by hand. *)
         let cmi_hit entry key name =
+          time_it "parent:cmi-hit" (fun () ->
           match Hashtbl.find_opt cmi_index entry with
           | Some (k, d)
             when k = key && Sys.file_exists (cmi_path name)
                  && fresh_digest (cmi_path name) = d ->
               incr cmi_cached;
               Some d
-          | _ -> None
+          | _ -> None)
         in
         let record_cmi entry key name =
           let d = fresh_digest (cmi_path name) in
@@ -32722,10 +32785,13 @@ let () =
             else
             let fragment =
               match
-                (cache_read cache_name
-                 : (unit_fragment * string list) option)
+                time_it "parent:cache-read" (fun () ->
+                    (cache_read_unit cache_name
+                     : (unit_fragment * string list) option))
               with
-              | Some (fr, refs) when fragment_valid ~tables:tables_tbl fr ->
+              | Some (fr, refs)
+                when time_it "parent:valid" (fun () ->
+                         fragment_valid ~tables:tables_tbl fr) ->
                   Some (fr, refs)
               | _ -> None
             in
@@ -32738,7 +32804,7 @@ let () =
                 `Inline
                   (fun () ->
                     incr stats_hits;
-                    warm_fragment (fst result);
+                    time_it "parent:warm" (fun () -> warm_fragment (fst result));
                     Hashtbl.replace cmi_digests name d;
                     Hashtbl.replace done_tbl name result;
                     Hashtbl.replace tables_tbl name (fst result).uf_table)
@@ -32875,7 +32941,7 @@ let () =
                       let oc = open_out_bin f in
                       Marshal.to_channel oc result [];
                       close_out oc
-                  | None -> cache_write cache_name result);
+                  | None -> cache_write_unit cache_name result);
               exit 0
         in
         let dependents = Hashtbl.create 512 in
@@ -33191,7 +33257,6 @@ let () =
                     List.iter
                       (fun (_, w, r) -> Unix.close w; Unix.close r)
                       !servers;
-                    cache_read_buf := Bytes.create 0;
                     if (Gc.quick_stat ()).Gc.heap_words > 8_388_608 then
                       Gc.compact ();
                     ignore (send_msg resp_w (Gc.quick_stat ()).Gc.heap_words);
@@ -33565,7 +33630,7 @@ let () =
               | [] -> ()
               | node :: rest ->
                   ready := rest;
-                  (match plan node with
+                  (match time_it "parent:plan" (fun () -> plan node) with
                    | `Defer -> deferred := node :: !deferred
                    | `Inline apply -> apply (); finish node
                    | `Work job -> queued := (node, job) :: !queued);
@@ -33642,7 +33707,7 @@ let () =
                            close_in ic;
                            Some r
                        | None ->
-                           (cache_read cache_name
+                           (cache_read_unit cache_name
                             : (unit_fragment * string list) option)
                      in
                      match result with
@@ -33976,7 +34041,7 @@ let () =
         "ocaml-sa: timing: units: %s, %d cache hits, %d compiled, %d \
          jobs\n"
         !bundle_stats !stats_hits !stats_compiled jobs;
-    let texts, text_digests, regions =
+    let texts, _text_digests, regions =
       time_it "link" (fun () ->
           install_unit_modules
             (List.map (fun fr -> (fr.uf_name, fr.uf_table)) fragments);
@@ -33990,7 +34055,10 @@ let () =
     if !dce then time_it "dce-warm-wait" warm_finish;
     let sa, split_index =
       if not !dce then
-        (let text = resolve_slots regions (String.concat "" texts) in
+        (let text =
+           resolve_slots regions
+             (String.concat "" (List.map Dce.section_force texts))
+         in
          let b = Buffer.create (String.length text) in
          Buffer.add_string b text;
          (Dce.output_of_buffer b, None))
@@ -34015,7 +34083,7 @@ let () =
         in
         let sa, st, index =
           time_it "dce" (fun () ->
-              Dce.eliminate_texts ?cache_dir:dce_cache ~digests:text_digests
+              Dce.eliminate_texts ?cache_dir:dce_cache
                 ~sa_digest:(not !split_stream) ?partition_budgets
                 ~layout:
                   (Digest.to_hex
