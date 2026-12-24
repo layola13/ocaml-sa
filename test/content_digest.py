@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The fast content digest, tested for the ways an identity can lie.
 
-bin/dce.ml's content_digest replaced MD5 for section digests and
-per-function span digests: same 32-hex shape, no cryptographic
+bin/dce.ml's content_digest replaced MD5 for section digests,
+per-function span digests, the kept-digest composition, summary
+cache keys and the binary digest: same 32-hex shape, no cryptographic
 claim. What has to hold is what cache keys and chunk stamps rely
 on -- deterministic, sensitive to every byte and to length (a
 trailing zero is a different text), and the substring form equal
@@ -60,7 +61,18 @@ let () =
        && sub "hello world" 6 5 = d "world");
       ("substring-empty", sub big 10 0 = d "");
       ("order", d "ab" <> d "ba"
-       && d "0123456789abcdef" <> d "89abcdef01234567") ]
+       && d "0123456789abcdef" <> d "89abcdef01234567");
+      ("bytes", Dce.content_digest_bytes (Bytes.of_string big) = d big
+       && Dce.content_digest_bytes (Bytes.create 0) = d "");
+      ("bytes-sensitivity",
+       let b = Bytes.of_string big in
+       let before = Dce.content_digest_bytes b in
+       Bytes.set b 99999 (Char.chr (Char.code (Bytes.get b 99999) lxor 1));
+       Dce.content_digest_bytes b <> before);
+      ("binary-digest", String.length (Lazy.force Dce.binary_digest) = 32);
+      ("cache-key", String.length (Dce.cache_key [ "parse"; d big ]) = 32
+       && Dce.cache_key [ "parse"; d big ] = Dce.cache_key [ "parse"; d big ]
+       && Dce.cache_key [ "parse"; d big ] <> Dce.cache_key [ "later"; d big ]) ]
   in
   List.iter
     (fun (name, ok) -> Printf.printf "%s %s\n" (if ok then "ok" else "FAIL") name)

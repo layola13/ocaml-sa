@@ -203,11 +203,31 @@ let content_digest_substring s start len =
     h2 := mul (logxor !h2 (rotl !v 29)) 0x100000001b3L
   end;
   let n = of_int len in
-  Printf.sprintf "%016Lx%016Lx"
-    (avalanche (logxor !h1 n))
-    (avalanche (logxor !h2 (mul n 0x9e3779b97f4a7c15L)))
+  (* Spelled by hand, not Printf: most digests here are over a few
+     hundred bytes (a kept bitmap, an extras buffer), where the
+     format machinery cost more than the hash. Same 32 hex digits,
+     zero-padded, as the sprintf it replaces. *)
+  let out = Bytes.create 32 in
+  let hex = "0123456789abcdef" in
+  let spell off v =
+    for k = 0 to 15 do
+      let nibble =
+        to_int (logand (shift_right_logical v (60 - (4 * k))) 0xfL)
+      in
+      Bytes.unsafe_set out (off + k) hex.[nibble]
+    done
+  in
+  spell 0 (avalanche (logxor !h1 n));
+  spell 16 (avalanche (logxor !h2 (mul n 0x9e3779b97f4a7c15L)));
+  Bytes.unsafe_to_string out
 
 let content_digest s = content_digest_substring s 0 (String.length s)
+
+(* The kept bitmap is bytes and hashing it where it stands is the
+   point: the unsafe view is read synchronously and never retained,
+   so no copy of five megabytes of bitmaps crosses the heap per
+   build. *)
+let content_digest_bytes b = content_digest (Bytes.unsafe_to_string b)
 
 let starts_with s p = String.starts_with ~prefix:p s
 
@@ -3793,15 +3813,20 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-10"
+let summary_version = "dce-summary-11"
 let binary_digest =
   lazy
-    (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
+    (try
+       let ic = open_in_bin Sys.executable_name in
+       Fun.protect
+         ~finally:(fun () -> close_in_noerr ic)
+         (fun () ->
+           content_digest (really_input_string ic (in_channel_length ic)))
+     with _ -> "nobin")
 
 let cache_key parts =
-  Digest.to_hex
-    (Digest.string
-       (String.concat "\n" (summary_version :: Lazy.force binary_digest :: parts)))
+  content_digest
+    (String.concat "\n" (summary_version :: Lazy.force binary_digest :: parts))
 
 (* Reading a summary off a channel was the expensive way to do it:
    profiling the big target's 2394 summaries (89.9MB) put raw file
@@ -6340,20 +6365,10 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      stale object -- is the one this composition is audited
      against, input by input, in test/chunk_identity.py. *)
   let digest_scratch = Buffer.create 160 in
-  let hex_scratch = Bytes.create 32 in
-  let add_hex buf digest =
-    let hex = "0123456789abcdef" in
-    for i = 0 to String.length digest - 1 do
-      let v = Char.code digest.[i] in
-      Bytes.unsafe_set hex_scratch (2 * i) hex.[v lsr 4];
-      Bytes.unsafe_set hex_scratch (2 * i + 1) hex.[v land 15]
-    done;
-    Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
-  in
   let kept_version =
-    if not shadow_shrink then "ocaml-sa-kept-7-noshadow\n"
+    if not shadow_shrink then "ocaml-sa-kept-8-noshadow\n"
     else
-      "ocaml-sa-kept-7"
+      "ocaml-sa-kept-8"
       ^ (if shadow_reuse then "" else "-noreuse")
       ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
          else "-noinl")
@@ -6365,12 +6380,15 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
   in
   let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
-       and extras: Digest.bytes hashes the bitmap where it stands,
-       and emit's heap is already carrying the summaries, so
-       copying five megabytes of bitmaps through a scratch buffer
-       per build showed up as GC in this phase. Each component is
+       and extras: the bitmap hashes where it stands, and emit's
+       heap is already carrying the summaries, so copying five
+       megabytes of bitmaps through a scratch buffer per build
+       showed up as GC in this phase. Each component is
        fixed-width hex or a tagged line, so the composition is
-       unambiguous. *)
+       unambiguous. Version 8 is this composition over
+       content_digest where version 7 nested MD5: same inputs,
+       same shape, a stamp from either spelling never reads as
+       the other. *)
     let b = digest_scratch in
     Buffer.clear b;
     (* Version 2 was the shadow shrink, version 3 slot reuse and
@@ -6396,17 +6414,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
             else String.length texts.(f)
           in
           Buffer.add_char b 'P';
-          add_hex b (Digest.substring texts.(f) start (stop - start));
+          Buffer.add_string b
+            (content_digest_substring texts.(f) start (stop - start));
           Buffer.add_char b '\n'
         end)
       pending_ranges;
     Buffer.add_char b 'K';
-    add_hex b (Digest.bytes g.g_kept);
+    Buffer.add_string b (content_digest_bytes g.g_kept);
     Buffer.add_string b "\nE";
     if Buffer.length extras = 0 then Buffer.add_char b '-'
-    else add_hex b (Digest.string (Buffer.contents extras));
+    else Buffer.add_string b (content_digest (Buffer.contents extras));
     Buffer.add_char b '\n';
-    Digest.to_hex (Digest.string (Buffer.contents b))
+    content_digest (Buffer.contents b)
   in
   (* Streamed with budgets, the emit loop's per-item facts are kept
      as records for the partition instead of spelled as version 3
