@@ -1136,6 +1136,88 @@ let entry_invariants f =
 
 let reload_stats = ref (0, 0, 0) (* reloads, fallbacks, functions *)
 
+(* Grow-only scratch for insert_reloads: every function used to
+   allocate a dozen arrays sized by its line count, which at six
+   million lines is the common cost under every stage. One set of
+   buffers per process, reused across calls; a nested call (none
+   today) falls back to fresh arrays. *)
+let rl_scratch_on = ref false
+let rl_int_scratch = Array.make 32 [||]
+let rl_bool_scratch = Array.make 8 [||]
+let rl_str_scratch = Array.make 8 [||]
+let rl_list_scratch : string list array array = Array.make 2 [||]
+let rl_get slot need init =
+  if not !rl_scratch_on then Array.make need init
+  else begin
+    let a = rl_int_scratch.(slot) in
+    let a =
+      if Array.length a >= need then a
+      else begin
+        let a2 = Array.make (max need (2 * Array.length a)) init in
+        rl_int_scratch.(slot) <- a2;
+        a2
+      end
+    in
+    Array.fill a 0 need init;
+    a
+  end
+let rl_get_raw slot need =
+  if not !rl_scratch_on then Array.make need 0
+  else begin
+    let a = rl_int_scratch.(slot) in
+    if Array.length a >= need then a
+    else begin
+      let a2 = Array.make (max need (2 * Array.length a)) 0 in
+      rl_int_scratch.(slot) <- a2;
+      a2
+    end
+  end
+let rl_get_bool slot need init =
+  if not !rl_scratch_on then Array.make need init
+  else begin
+    let a = rl_bool_scratch.(slot) in
+    let a =
+      if Array.length a >= need then a
+      else begin
+        let a2 = Array.make (max need (2 * Array.length a)) init in
+        rl_bool_scratch.(slot) <- a2;
+        a2
+      end
+    in
+    Array.fill a 0 need init;
+    a
+  end
+let rl_get_str slot need =
+  if not !rl_scratch_on then Array.make need ""
+  else begin
+    let a = rl_str_scratch.(slot) in
+    let a =
+      if Array.length a >= need then a
+      else begin
+        let a2 = Array.make (max need (2 * Array.length a)) "" in
+        rl_str_scratch.(slot) <- a2;
+        a2
+      end
+    in
+    Array.fill a 0 need "";
+    a
+  end
+let rl_get_list slot need =
+  if not !rl_scratch_on then Array.make need []
+  else begin
+    let a = rl_list_scratch.(slot) in
+    let a =
+      if Array.length a >= need then a
+      else begin
+        let a2 = Array.make (max need (2 * Array.length a)) [] in
+        rl_list_scratch.(slot) <- a2;
+        a2
+      end
+    in
+    Array.fill a 0 need [];
+    a
+  end
+
 (* The pass reads the body as slices of the one string it was handed,
    never as copies of it. The first version split every function
    into line strings, trimmed each into another string, re-parsed
@@ -1220,21 +1302,24 @@ let insert_reloads_inner f text =
      first character has to match before anything else is looked
      at. A trailing newline makes no empty last line, and a body
      without one keeps its last partial line, as the split did. *)
-  let cap = ref (max 16 (len / 16)) in
-  let lstart = ref (Array.make !cap 0) in
-  let lstop = ref (Array.make !cap 0) in
+  let lstart0 = rl_get_raw 0 (max 16 (len / 16)) in
+  let lstop0 = rl_get_raw 1 (max 16 (len / 16)) in
+  let cap = ref (Array.length lstart0) in
+  let lstart = ref lstart0 in
+  let lstop = ref lstop0 in
   let n = ref 0 in
   let may_collect = ref false in
   let add_line a b =
     if !n = !cap then begin
       cap := !cap * 2;
-      let grow arr =
+      let grow slot arr =
         let a2 = Array.make !cap 0 in
         Array.blit arr 0 a2 0 !n;
+        if !rl_scratch_on then rl_int_scratch.(slot) <- a2;
         a2
       in
-      lstart := grow !lstart;
-      lstop := grow !lstop
+      lstart := grow 0 !lstart;
+      lstop := grow 1 !lstop
     end;
     !lstart.(!n) <- a;
     !lstop.(!n) <- b;
@@ -1258,7 +1343,7 @@ let insert_reloads_inner f text =
   if n = 0 then text
   else begin
     (* Where each line's text really begins, spaces skipped. *)
-    let tstart = Array.make n 0 in
+    let tstart = rl_get_raw 2 n in
     for k = 0 to n - 1 do
       tstart.(k) <- skip_spaces lstart.(k) lstop.(k)
     done;
@@ -1269,14 +1354,14 @@ let insert_reloads_inner f text =
        Derived addresses join the tracked set later, in line
        order. *)
     let nentries = Hashtbl.length f.reg_kind in
-    let ename = Array.make (max 1 nentries) "" in
-    let evalue = Array.make (max 1 nentries) false in
-    let etracked = Array.make (max 1 nentries) (-1) in
-    let names = Array.make (max 1 nentries) "" in
+    let ename = rl_get_str 0 (max 1 nentries) in
+    let evalue = rl_get_bool 0 (max 1 nentries) false in
+    let etracked = rl_get 3 (max 1 nentries) (-1) in
+    let names = rl_get_str 1 (max 1 nentries) in
     let nregs = ref 0 in
     let reg_size = table_size (4 * nentries) in
     let reg_mask = reg_size - 1 in
-    let reg_slots = Array.make reg_size 0 in
+    let reg_slots = rl_get 4 reg_size 0 in
     let rec reg_probe i stop slot =
       let e = reg_slots.(slot) in
       if e = 0 then -1
@@ -1319,8 +1404,8 @@ let insert_reloads_inner f text =
        table lookups also missed) and where the right-hand side
        begins. The shape is the old one exactly -- first [=], a
        space before it, something after it. *)
-    let defreg = Array.make n (-1) in
-    let defrhs = Array.make n (-1) in
+    let defreg = rl_get 5 n (-1) in
+    let defrhs = rl_get 6 n (-1) in
     for k = 0 to n - 1 do
       let a = tstart.(k) and b = lstop.(k) in
       let i = find_char a b '=' in
@@ -1334,7 +1419,7 @@ let insert_reloads_inner f text =
        register offset; a register defined that way twice keeps
        its first tracked index and its last source, as the hash
        table's replace left it. *)
-    let derived_src = Array.make (max 1 nentries) "" in
+    let derived_src = rl_get_str 2 (max 1 nentries) in
     for k = 0 to n - 1 do
       let e = defreg.(k) in
       if e >= 0 && not evalue.(e) then begin
@@ -1369,10 +1454,10 @@ let insert_reloads_inner f text =
        nobody tracks cannot be reloaded, but its base still counts
        as a base when liveness decides what may be cleared, which
        is what folding the whole table used to say. *)
-    let carry_base = Array.make (max 1 nentries) "" in
-    let carry_off = Array.make (max 1 nentries) 0 in
-    let carry_base_reg = Array.make (max 1 nentries) (-1) in
-    let is_carry_base = Array.make (max 1 nentries) false in
+    let carry_base = rl_get_str 3 (max 1 nentries) in
+    let carry_off = rl_get_raw 7 (max 1 nentries) in
+    let carry_base_reg = rl_get 8 (max 1 nentries) (-1) in
+    let is_carry_base = rl_get_bool 1 (max 1 nentries) false in
     let rec name_probe name slot =
       let e = reg_slots.(slot) in
       if e = 0 then -1
@@ -1400,13 +1485,18 @@ let insert_reloads_inner f text =
     if nregs = 0 then text
     else begin
       let words = (nregs + 59) / 60 in
-      let rword = Array.init nregs (fun r -> r / 60) in
-      let rbit = Array.init nregs (fun r -> 1 lsl (r mod 60)) in
-      let defs = Array.make n (-1) in
-      let collects = Array.make n false in
-      let use_start = Array.make (n + 1) 0 in
-      let ucap = ref (max 16 (2 * n)) in
-      let uses = ref (Array.make !ucap 0) in
+      let rword = rl_get_raw 9 nregs in
+      let rbit = rl_get_raw 10 nregs in
+      for r = 0 to nregs - 1 do
+        rword.(r) <- r / 60;
+        rbit.(r) <- 1 lsl (r mod 60)
+      done;
+      let defs = rl_get 11 n (-1) in
+      let collects = rl_get_bool 2 n false in
+      let use_start = rl_get_raw 12 (n + 1) in
+      let uses0 = rl_get_raw 13 (max 16 (2 * n)) in
+      let ucap = ref (Array.length uses0) in
+      let uses = ref uses0 in
       let nuses = ref 0 in
       let rec use_seen u stop r =
         u < stop && (!uses.(u) = r || use_seen (u + 1) stop r)
@@ -1464,6 +1554,7 @@ let insert_reloads_inner f text =
                     ucap := !ucap * 2;
                     let a2 = Array.make !ucap 0 in
                     Array.blit !uses 0 a2 0 !nuses;
+                    if !rl_scratch_on then rl_int_scratch.(13) <- a2;
                     uses := a2
                   end;
                   !uses.(!nuses) <- r;
@@ -1490,7 +1581,7 @@ let insert_reloads_inner f text =
       in
       let lab_size = table_size (2 * n) in
       let lab_mask = lab_size - 1 in
-      let lab_slots = Array.make lab_size 0 in
+      let lab_slots = rl_get 14 lab_size 0 in
       let rec lab_eq_go i a j m =
         j = m || (text.[i + j] = text.[a + j] && lab_eq_go i a (j + 1) m)
       in
@@ -1522,7 +1613,7 @@ let insert_reloads_inner f text =
           done
         end
       done;
-      let term = Array.make n 0 in
+      let term = rl_get_raw 15 n in
       for k = 0 to n - 1 do
         let a = tstart.(k) and b = lstop.(k) in
         term.(k) <-
@@ -1532,7 +1623,8 @@ let insert_reloads_inner f text =
                    || starts_slice a b "return " then 3
            else 0)
       done;
-      let bstart = Array.make (n + 1) 0 in
+      let bstart = rl_get_raw 16 (n + 1) in
+      bstart.(0) <- 0;
       let nb = ref 1 in
       for k = 1 to n - 1 do
         if is_label k || term.(k - 1) <> 0 then begin
@@ -1542,15 +1634,15 @@ let insert_reloads_inner f text =
       done;
       let nb = !nb in
       let bstop b = if b + 1 < nb then bstart.(b + 1) else n in
-      let block_of = Array.make n 0 in
+      let block_of = rl_get_raw 17 n in
       for b = 0 to nb - 1 do
         for k = bstart.(b) to bstop b - 1 do block_of.(k) <- b done
       done;
       let ok = ref true in
       (* At most two successors, so two arrays and -1 for none,
          rather than a list a block. *)
-      let succ1 = Array.make nb (-1) in
-      let succ2 = Array.make nb (-1) in
+      let succ1 = rl_get 18 nb (-1) in
+      let succ2 = rl_get 19 nb (-1) in
       for b = 0 to nb - 1 do
         let last = bstop b - 1 in
         let a = tstart.(last) and e = lstop.(last) in
@@ -1581,7 +1673,7 @@ let insert_reloads_inner f text =
       done;
       (* A register's reload line is the same every time it is
          needed, so it is spelled once. *)
-      let reload_lines = Array.make nregs "" in
+      let reload_lines = rl_get_str 4 nregs in
       let reload_line r =
         if reload_lines.(r) = "" then begin
           let name = names.(r) in
@@ -1603,7 +1695,7 @@ let insert_reloads_inner f text =
         end;
         reload_lines.(r)
       in
-      let insertions = Array.make n [] in
+      let insertions = rl_get_list 0 n in
       let nreload = ref 0 in
       let inserted = ref 0 in
       let insert k line =
@@ -1618,7 +1710,7 @@ let insert_reloads_inner f text =
          records the reloads; the fixpoint walks with it off,
          because a reload planned against a smaller entry set is
          not an answer yet. *)
-      let stale = Array.make words 0 in
+      let stale = rl_get_raw 20 words in
       let walk src off b plan =
         Array.blit src off stale 0 words;
         for k = bstart.(b) to bstop b - 1 do
@@ -1684,7 +1776,7 @@ let insert_reloads_inner f text =
            list's cons did. The visit order cannot change a least
            fixpoint, but keeping it means the pass that was checked
            byte for byte is the pass that runs. *)
-        let pred_start = Array.make (nb + 1) 0 in
+        let pred_start = rl_get 21 (nb + 1) 0 in
         for b = 0 to nb - 1 do
           if succ1.(b) >= 0 then
             pred_start.(succ1.(b) + 1) <- pred_start.(succ1.(b) + 1) + 1;
@@ -1694,8 +1786,9 @@ let insert_reloads_inner f text =
         for b = 0 to nb - 1 do
           pred_start.(b + 1) <- pred_start.(b + 1) + pred_start.(b)
         done;
-        let preds = Array.make pred_start.(nb) 0 in
-        let cursor = Array.copy pred_start in
+        let preds = rl_get_raw 22 pred_start.(nb) in
+        let cursor = rl_get_raw 23 (nb + 1) in
+        Array.blit pred_start 0 cursor 0 (nb + 1);
         for b = 0 to nb - 1 do
           if succ1.(b) >= 0 then begin
             preds.(cursor.(succ1.(b))) <- b;
@@ -1706,11 +1799,12 @@ let insert_reloads_inner f text =
             cursor.(succ2.(b)) <- cursor.(succ2.(b)) + 1
           end
         done;
-        let stale_in = Array.make (nb * words) 0 in
-        let stale_out = Array.make (nb * words) 0 in
-        let stack = Array.init nb (fun i -> nb - 1 - i) in
+        let stale_in = rl_get_raw 24 (nb * words) in
+        let stale_out = rl_get 25 (nb * words) 0 in
+        let stack = rl_get_raw 26 nb in
+        for i = 0 to nb - 1 do stack.(i) <- nb - 1 - i done;
         let top = ref nb in
-        let inqueue = Array.make nb true in
+        let inqueue = rl_get_bool 3 nb true in
         let push s =
           if s >= 0 && not inqueue.(s) then begin
             inqueue.(s) <- true;
@@ -1877,7 +1971,8 @@ let insert_reloads_inner f text =
         done;
         emit_span len;
         if tail = 1 then Bytes.set buf !opos '\n';
-        Bytes.unsafe_to_string buf
+        let r = Bytes.unsafe_to_string buf in
+        r
       end
     end
   end
@@ -1901,7 +1996,15 @@ let insert_reloads_inner f text =
    return, behind a jump over it, rather than after it: appending
    [return 1] there would have hidden the carry and kept every
    carry field in the program alive. *)
-let insert_reloads f text = time_it "gen:reloads" (fun () -> insert_reloads_inner f text)
+let insert_reloads f text =
+  time_it "gen:reloads" (fun () ->
+      if !rl_scratch_on then insert_reloads_inner f text
+      else begin
+        rl_scratch_on := true;
+        match insert_reloads_inner f text with
+        | r -> rl_scratch_on := false; r
+        | exception e -> rl_scratch_on := false; raise e
+      end)
 
 let emit_exn_ret f =
   if f.exn_ret then begin
