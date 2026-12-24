@@ -4618,34 +4618,64 @@ module Expr_tbl = Hashtbl.Make (struct
   let equal a b = a == b
   let hash e =
     let l = e.exp_loc in
-    Hashtbl.hash
-      (l.Location.loc_start.Lexing.pos_cnum,
-       l.Location.loc_end.Lexing.pos_cnum)
+    (l.Location.loc_start.Lexing.pos_cnum * 1000003)
+    lxor l.Location.loc_end.Lexing.pos_cnum
 end)
 
 let expr_weight_tbl : (int * bool) Expr_tbl.t = Expr_tbl.create 4096
+
+(* One iterator for every node, not one per node: the walk used to
+   build a fresh iterator record and its closures for each of the
+   918,616 cache misses an ococ build makes, which priced the
+   allocation above the counting. The iterator reads the current
+   root and accumulators from these refs instead, and a child
+   recursion saves and restores them around itself, so the walk
+   counts exactly what the per-node iterator counted. The table
+   is cleared per generation group (see gen_group): keys are
+   physical expressions of one group, nothing in a later group
+   can hit an earlier entry, and keeping every group's
+   Typedtrees alive only made the table -- and its cache misses
+   -- grow for the whole build. *)
+let weight_root : expression option ref = ref None
+let weight_n = ref 0
+let weight_unsafe = ref false
 
 let rec expr_weight_pair e =
   match Expr_tbl.find_opt expr_weight_tbl e with
   | Some r -> r
   | None ->
-      let n = ref 0 and unsafe = ref false in
-      let it =
-        { Tast_iterator.default_iterator with
-          Tast_iterator.expr =
-            (fun it x ->
-              if x != e then begin
-                let cn, cu = expr_weight_pair x in
-                n := !n + cn;
-                if cu then unsafe := true
-              end
-              else begin
-                incr n;
-                match x.exp_desc with
+      let saved_root = !weight_root
+      and saved_n = !weight_n
+      and saved_unsafe = !weight_unsafe in
+      weight_root := Some e;
+      weight_n := 0;
+      weight_unsafe := false;
+      weight_it.Tast_iterator.expr weight_it e;
+      let r = (!weight_n, !weight_unsafe) in
+      weight_root := saved_root;
+      weight_n := saved_n;
+      weight_unsafe := saved_unsafe;
+      count_add "weight-nodes" 1;
+      Expr_tbl.add expr_weight_tbl e r;
+      r
+
+and weight_it =
+  { Tast_iterator.default_iterator with
+    Tast_iterator.expr =
+      (fun it x ->
+        match !weight_root with
+        | Some root when x != root ->
+            let cn, cu = expr_weight_pair x in
+            weight_n := !weight_n + cn;
+            if cu then weight_unsafe := true
+        | _ ->
+            begin
+              incr weight_n;
+              match x.exp_desc with
                 (* A nested function or suspension is already its own
                    code definition; only building the closure lands here. *)
                 | Texp_function _ | Texp_lazy _ -> ()
-                | Texp_letmodule _ | Texp_pack _ -> unsafe := true
+                | Texp_letmodule _ | Texp_pack _ -> weight_unsafe := true
                 | Texp_record { fields; _ } ->
                     (* Kept fields are not expressions, so the iterator
                        cannot see them, but generation pays for every
@@ -4660,25 +4690,19 @@ let rec expr_weight_pair e =
                        field count is the weight the budget was missing;
                        overridden expressions still count through the
                        walk below. *)
-                    n := !n + Array.length fields;
+                    weight_n := !weight_n + Array.length fields;
                     Tast_iterator.default_iterator.Tast_iterator.expr it x
                 | Texp_open (od, _) ->
                     (match od.open_expr.mod_desc with
                      | Tmod_ident _ ->
                          Tast_iterator.default_iterator.Tast_iterator.expr it x
-                     | _ -> unsafe := true)
+                     | _ -> weight_unsafe := true)
                 | _ -> Tast_iterator.default_iterator.Tast_iterator.expr it x
-              end);
-          Tast_iterator.pat =
-            (fun it p ->
-              incr n;
-              Tast_iterator.default_iterator.Tast_iterator.pat it p) }
-      in
-      it.Tast_iterator.expr it e;
-      count_add "weight-nodes" 1;
-      let r = (!n, !unsafe) in
-      Expr_tbl.add expr_weight_tbl e r;
-      r
+            end);
+    Tast_iterator.pat =
+      (fun it p ->
+        incr weight_n;
+        Tast_iterator.default_iterator.Tast_iterator.pat it p) }
 
 let expr_weight e =
   count_add "weight-calls" 1;
@@ -31070,6 +31094,9 @@ let () =
         (user_includes @ unix_include_dirs () @ [ Config.standard_library ])
     in
     let gen_group units =
+      (* Weight keys are this group's physical expressions; an
+         earlier group's entries can never hit again. *)
+      Expr_tbl.clear expr_weight_tbl;
       time_it "gen:restore-path" restore_load_path;
       let pending =
         time_it "gen:init" (fun () -> List.map
