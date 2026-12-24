@@ -5792,12 +5792,20 @@ type shape_state = {
   ss_rewrites : (int * int * string) list;
   ss_warnings : string list;
   ss_partition : string option;
+  (* Item names interned once: heads, item offsets, chunk
+     references and func digests all name the same emitted items,
+     and spelling the name in each table was most of the state's
+     bytes after the heads themselves. [ss_heads] and the flat
+     six-ints-per-item [ss_item_offsets] run parallel to
+     [ss_names]; chunk references and func digests carry indices
+     into it, digests as raw 16 bytes, not hex. [ss_kept] above
+     is the kept bitmaps bit-packed, one bit per 0/1 byte. *)
+  ss_names : string array;
   ss_chunk_meta :
-    (int * string * string list * string list * string list * string list)
-    list;
-  ss_item_offsets : (string * int * int * int * int * int * int) list;
-  ss_heads : (string * string) list;
-  ss_func_digests : (string * string) list;
+    (int * string * int list * int list * int list * int list) list;
+  ss_item_offsets : int array;
+  ss_heads : string array;
+  ss_func_digests : (int * string) array;
   ss_out_len : int;
   (* Segment splice: the emitted program beside the state, cut at
      fragment boundaries, and the per-fragment tables emission of
@@ -5820,7 +5828,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-3"
+let shape_state_version = "shape-state-4"
 let shape_state_name = "shape-state.dce"
 
 let shape_load cache_dir =
@@ -5834,6 +5842,69 @@ let shape_save cache_dir st =
   match cache_dir with
   | None -> ()
   | Some dir -> cache_write dir shape_state_name st
+
+(* Kept bitmaps are 0/1 bytes by construction; the state carries
+   them bit-packed and only the slices a path actually reads are
+   unpacked back to the exact 0/1 bytes their digests name. *)
+let kept_packed_len total = (total + 7) / 8
+
+let kept_pack_funcs funcs =
+  let total =
+    Array.fold_left (fun a g -> a + Bytes.length g.g_kept) 0 funcs
+  in
+  let packed = Bytes.make (kept_packed_len total) '\x00' in
+  let off = ref 0 in
+  Array.iter
+    (fun g ->
+      for i = 0 to Bytes.length g.g_kept - 1 do
+        if Bytes.unsafe_get g.g_kept i <> '\x00' then begin
+          let k = !off + i in
+          Bytes.unsafe_set packed (k / 8)
+            (Char.chr
+               (Char.code (Bytes.unsafe_get packed (k / 8))
+                lor (1 lsl (k mod 8))))
+        end
+      done;
+      off := !off + Bytes.length g.g_kept)
+    funcs;
+  packed
+
+let kept_unpack_into packed off dst =
+  for i = 0 to Bytes.length dst - 1 do
+    let k = off + i in
+    Bytes.unsafe_set dst i
+      (if Char.code (Bytes.unsafe_get packed (k / 8)) land (1 lsl (k mod 8))
+          <> 0
+       then '\x01'
+       else '\x00')
+  done
+
+let kept_unpack_slice packed off len =
+  let dst = Bytes.make len '\x00' in
+  kept_unpack_into packed off dst;
+  dst
+
+(* The interned tables must agree with each other before either
+   reuse path trusts an index; a torn or foreign state misses
+   loudly instead of indexing out of the tables. *)
+let state_shape_ok st =
+  let n = Array.length st.ss_names in
+  let idx_ok i = i >= 0 && i < n in
+  Array.length st.ss_heads = n
+  && Array.length st.ss_item_offsets = 6 * n
+  && Array.for_all (fun (i, _) -> idx_ok i) st.ss_func_digests
+  && List.for_all
+       (fun (_, _, u, f, w, c) ->
+         List.for_all idx_ok u && List.for_all idx_ok f
+         && List.for_all idx_ok w && List.for_all idx_ok c)
+       st.ss_chunk_meta
+
+let chunk_meta_of_state st =
+  List.map
+    (fun (off, name, u, f, w, c) ->
+      let names = List.map (Array.get st.ss_names) in
+      (off, name, names u, names f, names w, names c))
+    st.ss_chunk_meta
 
 (* The emitted program, stored raw beside the state under a name
    its own digest spells: a state can never point at a segment
@@ -5876,27 +5947,23 @@ let bool_bytes a =
   Bytes.init (Array.length a) (fun i -> if a.(i) then '\x01' else '\x00')
 
 
-let partition_reuse st out_len preamble item_offsets heads digests =
+(* [changed] holds the indices into [ss_names] whose head or kept
+   digest moved this build; [head_of]/[digest_of] resolve an index
+   to this build's head text / hex digest. Only chunks naming a
+   changed index recompose their identity; the rest keep the saved
+   digest bytes, which is most of the partition saving. *)
+let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
+    ~digest_of =
   match st.ss_partition with
   | None -> None
   | Some saved ->
-      if out_len <> st.ss_out_len
-         || item_offsets <> st.ss_item_offsets
-      then begin
+      if out_len <> st.ss_out_len || not offsets_ok then begin
         Printf.eprintf
           "ocaml-sa: dce shape: partition recomputed (output offsets \
            moved)\n";
         None
       end
       else begin
-        let head_of_name = Hashtbl.create 4096 in
-        let digest_of_name = Hashtbl.create 4096 in
-        List.iter
-          (fun (n, hd) -> Hashtbl.replace head_of_name n hd)
-          heads;
-        List.iter
-          (fun (n, d) -> Hashtbl.replace digest_of_name n d)
-          digests;
         let preamble_lines =
           if preamble = "" then []
           else
@@ -5918,24 +5985,8 @@ let partition_reuse st out_len preamble item_offsets heads digests =
         in
         let index_bytes = Bytes.of_string saved in
         let ok = ref true in
-        (* Only chunks naming a moved head or digest recompose
-           their identity; the rest keep the saved digest bytes,
-           which is most of the partition saving. *)
-        let changed_names = Hashtbl.create 64 in
-        List.iter
-          (fun (n, hd) ->
-            match Hashtbl.find_opt head_of_name n with
-            | Some cur when cur = hd -> ()
-            | _ -> Hashtbl.replace changed_names n ())
-          st.ss_heads;
-        List.iter
-          (fun (n, d) ->
-            match Hashtbl.find_opt digest_of_name n with
-            | Some cur when cur = d -> ()
-            | _ -> Hashtbl.replace changed_names n ())
-          st.ss_func_digests;
-        let affected names =
-          List.exists (fun n -> Hashtbl.mem changed_names n) names
+        let affected idxs =
+          List.exists (fun i -> Hashtbl.mem changed i) idxs
         in
         List.iter
           (fun (digest_off, name, used, foreign, wanted, chunk_funcs) ->
@@ -5952,8 +6003,8 @@ let partition_reuse st out_len preamble item_offsets heads digests =
               else Buffer.add_char lines '\n';
               Buffer.add_string lines s
             in
-            let head n =
-              match Hashtbl.find_opt head_of_name n with
+            let head i =
+              match head_of i with
               | Some hd -> hd
               | None ->
                   ok := false;
@@ -5962,21 +6013,21 @@ let partition_reuse st out_len preamble item_offsets heads digests =
             add_line name;
             Buffer.add_string lines preamble_segment;
             add_line (string_of_int (List.length used));
-            List.iter (fun n -> add_line (head n)) used;
+            List.iter (fun i -> add_line (head i)) used;
             add_line (string_of_int (List.length foreign));
             List.iter
-              (fun n ->
-                let hd = head n in
+              (fun i ->
+                let hd = head i in
                 let len = String.length hd in
                 if len = 0 || hd.[len - 1] <> ':' then ok := false
                 else add_line ("@export " ^ String.sub hd 1 (len - 2)))
               foreign;
             add_line (string_of_int (List.length wanted));
-            List.iter (fun n -> add_line (head n)) wanted;
+            List.iter (fun i -> add_line (head i)) wanted;
             add_line (string_of_int (List.length chunk_funcs));
             List.iter
-              (fun n ->
-                match Hashtbl.find_opt digest_of_name n with
+              (fun i ->
+                match digest_of i with
                 | Some d -> add_line d
                 | None ->
                     ok := false;
@@ -6475,6 +6526,8 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
             else if Array.length st.ss_seg_bounds <> nfrag + 1
                     || Array.length st.ss_digests <> nfrag
             then miss "fragment count changed"
+            else if not (state_shape_ok st) then
+              miss "state tables disagree"
             else begin
               let changed =
                 let acc = ref [] in
@@ -6643,7 +6696,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             g_live =
                               Bytes.get st.ss_live_funcs id <> '\x00';
                             g_kept =
-                              Bytes.sub st.ss_kept kept_off.(id)
+                              kept_unpack_slice st.ss_kept kept_off.(id)
                                 st.ss_kept_lens.(id);
                             g_needed = Bytes.create 0;
                             g_pa_pure = [||]; g_guards = true;
@@ -6743,40 +6796,54 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                     if !out_len <> st.ss_out_len then
                       miss "output length moved"
                     else begin
-                      let item_offsets =
-                        List.map
-                          (fun ((name, a, b, c, d, e, f) as entry) ->
-                            match Hashtbl.find_opt overrides name with
-                            | None -> entry
-                            | Some si ->
-                                if si.si_start <> a
-                                   || si.si_head_start <> b
-                                   || si.si_head_end <> c
-                                   || si.si_end <> d || si.si_nbody <> e
-                                   || si.si_nlines <> f
-                                then
-                                  raise
-                                    (Splice_miss
-                                       "item offsets moved");
-                                entry)
-                          st.ss_item_offsets
-                      in
-                      let heads =
-                        List.map
-                          (fun (name, hd) ->
-                            match Hashtbl.find_opt overrides name with
-                            | Some si -> (name, si.si_head)
-                            | None -> (name, hd))
-                          st.ss_heads
-                      in
-                      let digests' =
-                        List.map
-                          (fun (name, d) ->
-                            match Hashtbl.find_opt overrides name with
-                            | Some si -> (name, si.si_digest)
-                            | None -> (name, d))
-                          st.ss_func_digests
-                      in
+                      (* Only re-emitted items can have moved: verify
+                         their offsets against the saved table and
+                         mark the ones whose head or digest actually
+                         changed, instead of rebuilding three
+                         whole-program lists to compare. *)
+                      let name_idx = Hashtbl.create 4096 in
+                      Array.iteri
+                        (fun i n -> Hashtbl.replace name_idx n i)
+                        st.ss_names;
+                      let saved_digest = Hashtbl.create 4096 in
+                      Array.iter
+                        (fun (i, d) -> Hashtbl.replace saved_digest i d)
+                        st.ss_func_digests;
+                      let changed_idx = Hashtbl.create 64 in
+                      Hashtbl.iter
+                        (fun name si ->
+                          match Hashtbl.find_opt name_idx name with
+                          | None ->
+                              raise
+                                (Splice_miss
+                                   "re-emitted item not in saved state")
+                          | Some i ->
+                              let o = 6 * i in
+                              if si.si_start <> st.ss_item_offsets.(o)
+                                 || si.si_head_start
+                                    <> st.ss_item_offsets.(o + 1)
+                                 || si.si_head_end
+                                    <> st.ss_item_offsets.(o + 2)
+                                 || si.si_end <> st.ss_item_offsets.(o + 3)
+                                 || si.si_nbody
+                                    <> st.ss_item_offsets.(o + 4)
+                                 || si.si_nlines
+                                    <> st.ss_item_offsets.(o + 5)
+                              then
+                                raise
+                                  (Splice_miss "item offsets moved");
+                              if si.si_head <> st.ss_heads.(i) then
+                                Hashtbl.replace changed_idx i ();
+                              (match Hashtbl.find_opt saved_digest i with
+                               | Some d
+                                 when Digest.to_hex d = si.si_digest ->
+                                   ()
+                               | Some _ ->
+                                   Hashtbl.replace changed_idx i ()
+                               | None ->
+                                   if si.si_digest <> "-" then
+                                     Hashtbl.replace changed_idx i ()))
+                        overrides;
                       let rope =
                         { o_len = !out_len;
                           o_pieces = List.rev !pieces }
@@ -6784,7 +6851,23 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                       match
                         partition_reuse st !out_len
                           (output_sub rope 0 st.ss_preamble_end)
-                          item_offsets heads digests'
+                          ~offsets_ok:true ~changed:changed_idx
+                          ~head_of:(fun i ->
+                            match
+                              Hashtbl.find_opt overrides st.ss_names.(i)
+                            with
+                            | Some si -> Some si.si_head
+                            | None -> Some st.ss_heads.(i))
+                          ~digest_of:(fun i ->
+                            match
+                              Hashtbl.find_opt overrides st.ss_names.(i)
+                            with
+                            | Some si ->
+                                if si.si_digest = "-" then None
+                                else Some si.si_digest
+                            | None ->
+                                Option.map Digest.to_hex
+                                  (Hashtbl.find_opt saved_digest i))
                       with
                       | None -> miss "partition reuse refused"
                       | Some index ->
@@ -7461,7 +7544,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                    (fun g n -> Bytes.length g.g_kept = n)
                    funcs st.ss_kept_lens
               && Bytes.length st.ss_kept
-                 = Array.fold_left ( + ) 0 st.ss_kept_lens
+                 = kept_packed_len
+                     (Array.fold_left ( + ) 0 st.ss_kept_lens)
+              && state_shape_ok st
             in
             if !proj_diff >= 0 then
               miss
@@ -7473,8 +7558,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
               Array.iteri
                 (fun id g ->
                   g.g_live <- Bytes.get st.ss_live_funcs id <> '\x00';
-                  Bytes.blit st.ss_kept !off g.g_kept 0
-                    (Bytes.length g.g_kept);
+                  kept_unpack_into st.ss_kept !off g.g_kept;
                   off := !off + Bytes.length g.g_kept)
                 funcs;
               Array.iteri
@@ -8511,14 +8595,6 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
      which a saved .sa still carries, needs the bytes as a string,
      and only that path pays for the copy. *)
   let emitted = Array.of_list (List.rev !emitted_items) in
-  let item_offsets =
-    Array.to_list
-      (Array.map
-         (fun e ->
-           ( e.e_name, e.e_start, e.e_head_start, e.e_head_end, e.e_end,
-             e.e_nbody, e.e_nlines ))
-         emitted)
-  in
   (* Partition reuse on a shape hit: the chunk cut is a function of
      the projection and the kept set, both unchanged, so the saved
      index stands once each chunk's content digest is recomposed
@@ -8536,20 +8612,59 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
       | Some (budget_lines, budget_funcs) -> (
           match
             Option.bind shape_hit (fun st ->
+                let head_of_name = Hashtbl.create 4096 in
+                let digest_of_name = Hashtbl.create 4096 in
+                Array.iter
+                  (fun e ->
+                    Hashtbl.replace head_of_name e.e_name
+                      (Buffer.sub out e.e_head_start
+                         (e.e_head_end - e.e_head_start));
+                    if e.e_digest <> "-" then
+                      Hashtbl.replace digest_of_name e.e_name e.e_digest)
+                  emitted;
+                let changed_idx = Hashtbl.create 64 in
+                Array.iteri
+                  (fun i n ->
+                    match Hashtbl.find_opt head_of_name n with
+                    | Some hd when hd = st.ss_heads.(i) -> ()
+                    | _ -> Hashtbl.replace changed_idx i ())
+                  st.ss_names;
+                Array.iter
+                  (fun (i, d) ->
+                    match
+                      Hashtbl.find_opt digest_of_name st.ss_names.(i)
+                    with
+                    | Some cur when cur = Digest.to_hex d -> ()
+                    | _ -> Hashtbl.replace changed_idx i ())
+                  st.ss_func_digests;
+                let offsets_ok =
+                  Array.length emitted = Array.length st.ss_names
+                  &&
+                  let ok = ref true in
+                  Array.iteri
+                    (fun i e ->
+                      let o = 6 * i in
+                      if e.e_name <> st.ss_names.(i)
+                         || e.e_start <> st.ss_item_offsets.(o)
+                         || e.e_head_start <> st.ss_item_offsets.(o + 1)
+                         || e.e_head_end <> st.ss_item_offsets.(o + 2)
+                         || e.e_end <> st.ss_item_offsets.(o + 3)
+                         || e.e_nbody <> st.ss_item_offsets.(o + 4)
+                         || e.e_nlines <> st.ss_item_offsets.(o + 5)
+                      then ok := false)
+                    emitted;
+                  !ok
+                in
                 partition_reuse st (Buffer.length out)
-                  (Buffer.sub out 0 preamble_end) item_offsets
-                  (Array.to_list
-                     (Array.map
-                        (fun e ->
-                          ( e.e_name,
-                            Buffer.sub out e.e_head_start
-                              (e.e_head_end - e.e_head_start) ))
-                        emitted))
-                  (Array.to_list
-                     (Array.map (fun e -> (e.e_name, e.e_digest)) emitted)
-                   |> List.filter (fun (_, d) -> d <> "-")))
+                  (Buffer.sub out 0 preamble_end) ~offsets_ok
+                  ~changed:changed_idx
+                  ~head_of:(fun i ->
+                    Hashtbl.find_opt head_of_name st.ss_names.(i))
+                  ~digest_of:(fun i ->
+                    Hashtbl.find_opt digest_of_name st.ss_names.(i)))
           with
-          | Some index -> (Some index, (Option.get shape_hit).ss_chunk_meta)
+          | Some index ->
+              (Some index, chunk_meta_of_state (Option.get shape_hit))
           | None -> (
               try
                 let index, meta =
@@ -8581,11 +8696,29 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
   if shape_enabled && cache_dir <> None
      && partition_budgets <> None && split_index <> None
   then begin
-    let kept =
-      let b = Buffer.create 4096 in
-      Array.iter (fun g -> Buffer.add_bytes b g.g_kept) funcs;
-      Buffer.to_bytes b
+    let name_idx = Hashtbl.create 4096 in
+    Array.iteri (fun i e -> Hashtbl.replace name_idx e.e_name i) emitted;
+    let chunk_meta_idx =
+      try
+        Some
+          (List.map
+             (fun (off, name, u, f, w, c) ->
+               let conv =
+                 List.map (fun n ->
+                     match Hashtbl.find_opt name_idx n with
+                     | Some i -> i
+                     | None -> raise Not_found)
+               in
+               (off, name, conv u, conv f, conv w, conv c))
+             chunk_meta)
+      with Not_found -> None
     in
+    (match chunk_meta_idx with
+     | None ->
+         Printf.eprintf
+           "ocaml-sa: dce shape: state not saved (chunk metadata \
+            names an unknown item)\n"
+     | Some chunk_meta_idx ->
     shape_save cache_dir
       {
         ss_version = shape_state_version;
@@ -8603,7 +8736,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
               if funcs.(i).g_live then '\x01' else '\x00');
         ss_live_consts = bool_bytes live_consts;
         ss_live_externs = bool_bytes live_externs;
-        ss_kept = kept;
+        ss_kept = kept_pack_funcs funcs;
         ss_kept_lens = Array.map (fun g -> Bytes.length g.g_kept) funcs;
         ss_slots_live = bool_bytes live_slots;
         ss_slots_seen = bool_bytes seen_slots;
@@ -8613,20 +8746,37 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
           Hashtbl.fold (fun (c, k) res acc -> (c, k, res) :: acc) rewrites [];
         ss_warnings = List.rev !warnings;
         ss_partition = split_index;
-        ss_chunk_meta = chunk_meta;
-        ss_item_offsets = item_offsets;
+        ss_names = Array.map (fun e -> e.e_name) emitted;
+        ss_chunk_meta = chunk_meta_idx;
+        ss_item_offsets =
+          (let a = Array.make (6 * Array.length emitted) 0 in
+           Array.iteri
+             (fun i e ->
+               let o = 6 * i in
+               a.(o) <- e.e_start;
+               a.(o + 1) <- e.e_head_start;
+               a.(o + 2) <- e.e_head_end;
+               a.(o + 3) <- e.e_end;
+               a.(o + 4) <- e.e_nbody;
+               a.(o + 5) <- e.e_nlines)
+             emitted;
+           a);
         ss_heads =
-          Array.to_list
-            (Array.map
-               (fun e ->
-                 ( e.e_name,
-                   Buffer.sub out e.e_head_start
-                     (e.e_head_end - e.e_head_start) ))
-               emitted);
+          Array.map
+            (fun e ->
+              Buffer.sub out e.e_head_start
+                (e.e_head_end - e.e_head_start))
+            emitted;
         ss_func_digests =
-          Array.to_list
-            (Array.map (fun e -> (e.e_name, e.e_digest)) emitted)
-          |> List.filter (fun (_, d) -> d <> "-");
+          Array.of_list
+            (Array.fold_right
+               (fun e acc ->
+                 if e.e_digest = "-" then acc
+                 else
+                   (Hashtbl.find name_idx e.e_name,
+                    Digest.from_hex e.e_digest)
+                   :: acc)
+               emitted []);
         ss_out_len = Buffer.length out;
         ss_layout = layout;
         ss_seg_file =
@@ -8645,7 +8795,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ss_pending_extras = pending_extras_a;
         ss_preamble_end = preamble_end;
         ss_lines_after = !lines_after;
-      };
+      });
     dce_mark "shape-save"
   end;
   let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
