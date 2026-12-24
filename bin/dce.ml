@@ -5818,8 +5818,17 @@ type shape_state = {
      used, foreign, wanted and chunk-func index runs inside
      [ss_chunk_refs]. Func digests are parallel packed tables:
      item index int32s in emitted (ascending) order and the
-     raw 16-byte digests. *)
-  ss_names : string array;
+     raw 16-byte digests. The names themselves are one blob
+     with packed int32 offsets (n+1 of them) and a packed
+     index of item numbers sorted by name: a string array of
+     105k names was 5.1MB of decode heap, and the splice then
+     built a 105k-entry hash table over it just to resolve the
+     few re-emitted items. Readers materialise only the names
+     they touch, compare slices in place, and binary-search
+     the sorted index for a name's item number. *)
+  ss_names : bytes;
+  ss_name_offs : bytes;
+  ss_name_sorted : bytes;
   ss_chunk_names : string array;
   ss_chunk_heads : bytes;
   ss_chunk_refs : bytes;
@@ -5849,7 +5858,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-6"
+let shape_state_version = "shape-state-7"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
@@ -5866,6 +5875,69 @@ let i32_pack_array a =
 
 let item_off st i k = i32_get st.ss_item_offsets (6 * i + k)
 let kept_len st i = i32_get st.ss_kept_lens i
+
+(* Name blob access. [name_at] is the only materialising
+   reader; [name_eq]/[name_find] work on the slice in place.
+   [state_shape_ok] has already checked the offsets are
+   monotone and land inside the blob before either reuse path
+   calls these. *)
+let name_count st = i32_len st.ss_name_offs - 1
+let name_start st i = i32_get st.ss_name_offs i
+let name_len st i = i32_get st.ss_name_offs (i + 1) - name_start st i
+let name_at st i = Bytes.sub_string st.ss_names (name_start st i) (name_len st i)
+
+let name_cmp st i s =
+  let a = name_start st i in
+  let la = name_len st i and lb = String.length s in
+  let m = min la lb in
+  let r = ref 0 and k = ref 0 in
+  while !r = 0 && !k < m do
+    let ca = Char.code (Bytes.unsafe_get st.ss_names (a + !k)) in
+    let cb = Char.code (String.unsafe_get s !k) in
+    if ca <> cb then r := ca - cb else incr k
+  done;
+  if !r <> 0 then !r else la - lb
+
+let name_eq st i s = name_cmp st i s = 0
+
+(* Item number for a name, by binary search over the sorted
+   index; [None] when the saved state never emitted it, which
+   the splice reads as a miss. *)
+let name_find st s =
+  let lo = ref 0 and hi = ref (i32_len st.ss_name_sorted - 1) in
+  let found = ref None in
+  while !lo <= !hi && !found = None do
+    let mid = (!lo + !hi) / 2 in
+    let i = i32_get st.ss_name_sorted mid in
+    let c = name_cmp st i s in
+    if c = 0 then found := Some i
+    else if c < 0 then lo := mid + 1
+    else hi := mid - 1
+  done;
+  !found
+
+(* Blob, offsets and sorted index for the emitted names, in
+   emitted order; the sort runs on the save side only. *)
+let pack_names emitted =
+  let n = Array.length emitted in
+  let total =
+    Array.fold_left (fun a e -> a + String.length e.e_name) 0 emitted
+  in
+  let blob = Bytes.create total in
+  let offs = Bytes.create (4 * (n + 1)) in
+  let pos = ref 0 in
+  Array.iteri
+    (fun i e ->
+      i32_set offs i !pos;
+      Bytes.blit_string e.e_name 0 blob !pos (String.length e.e_name);
+      pos := !pos + String.length e.e_name)
+    emitted;
+  i32_set offs n !pos;
+  let sorted = Array.init n (fun i -> i) in
+  Array.sort
+    (fun a b -> String.compare emitted.(a).e_name emitted.(b).e_name)
+    sorted;
+  (blob, offs, i32_pack_array sorted)
 
 (* The state is one large file, not thousands of summaries, so
    it decodes straight off the channel: reading it whole first
@@ -5934,7 +6006,7 @@ let kept_unpack_slice packed off len =
    reuse path trusts an index; a torn or foreign state misses
    loudly instead of indexing out of the tables. *)
 let state_shape_ok st =
-  let n = Array.length st.ss_names in
+  let n = name_count st in
   let idx_ok i = i >= 0 && i < n in
   let packed_ok b =
     Bytes.length b mod 4 = 0
@@ -5945,7 +6017,18 @@ let state_shape_ok st =
     done;
     !ok
   in
-  Bytes.length st.ss_head_digests = 16 * n
+  n >= 0
+  && Bytes.length st.ss_name_offs mod 4 = 0
+  && Bytes.length st.ss_name_sorted = 4 * n
+  && packed_ok st.ss_name_sorted
+  &&
+  (let ok = ref (i32_get st.ss_name_offs 0 = 0) in
+   for i = 0 to n - 1 do
+     if i32_get st.ss_name_offs (i + 1) < i32_get st.ss_name_offs i then
+       ok := false
+   done;
+   !ok && i32_get st.ss_name_offs n = Bytes.length st.ss_names)
+  && Bytes.length st.ss_head_digests = 16 * n
   && Bytes.length st.ss_item_offsets = 24 * n
   && Bytes.length st.ss_kept_lens = 4 * st.ss_nfuncs
   && Bytes.length st.ss_func_digests = 4 * Bytes.length st.ss_func_digest_idx
@@ -6006,7 +6089,7 @@ let chunk_meta_of_state st =
   let names c k =
     let off = i32_get st.ss_chunk_heads (9 * c + 1 + 2 * k) in
     let len = i32_get st.ss_chunk_heads (9 * c + 2 + 2 * k) in
-    List.init len (fun j -> st.ss_names.(i32_get st.ss_chunk_refs (off + j)))
+    List.init len (fun j -> name_at st (i32_get st.ss_chunk_refs (off + j)))
   in
   List.init (Array.length st.ss_chunk_names) (fun c ->
       ( i32_get st.ss_chunk_heads (9 * c),
@@ -6926,14 +7009,10 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                          mark the ones whose head or digest actually
                          changed, instead of rebuilding three
                          whole-program lists to compare. *)
-                      let name_idx = Hashtbl.create 4096 in
-                      Array.iteri
-                        (fun i n -> Hashtbl.replace name_idx n i)
-                        st.ss_names;
                       let changed_idx = Hashtbl.create 64 in
                       Hashtbl.iter
                         (fun name si ->
-                          match Hashtbl.find_opt name_idx name with
+                          match name_find st name with
                           | None ->
                               raise
                                 (Splice_miss
@@ -6969,13 +7048,13 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                           ~offsets_ok:true ~changed:changed_idx
                           ~head_of:(fun i ->
                             match
-                              Hashtbl.find_opt overrides st.ss_names.(i)
+                              Hashtbl.find_opt overrides (name_at st i)
                             with
                             | Some si -> Some si.si_head
                             | None -> seg_head_text st seg_ic i)
                           ~digest_of:(fun i ->
                             match
-                              Hashtbl.find_opt overrides st.ss_names.(i)
+                              Hashtbl.find_opt overrides (name_at st i)
                             with
                             | Some si ->
                                 if si.si_digest = "-" then None
@@ -8738,15 +8817,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                       Hashtbl.replace digest_of_name e.e_name e.e_digest)
                   emitted;
                 let changed_idx = Hashtbl.create 64 in
-                Array.iteri
-                  (fun i n ->
-                    match Hashtbl.find_opt head_of_name n with
-                    | Some hd when head_digest_eq st i hd -> ()
-                    | _ -> Hashtbl.replace changed_idx i ())
-                  st.ss_names;
+                for i = 0 to name_count st - 1 do
+                  match Hashtbl.find_opt head_of_name (name_at st i) with
+                  | Some hd when head_digest_eq st i hd -> ()
+                  | _ -> Hashtbl.replace changed_idx i ()
+                done;
                 for k = 0 to i32_len st.ss_func_digest_idx - 1 do
                   let i = i32_get st.ss_func_digest_idx k in
-                  match Hashtbl.find_opt digest_of_name st.ss_names.(i) with
+                  match Hashtbl.find_opt digest_of_name (name_at st i) with
                   | Some cur
                     when cur
                          = Digest.to_hex
@@ -8756,12 +8834,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                   | _ -> Hashtbl.replace changed_idx i ()
                 done;
                 let offsets_ok =
-                  Array.length emitted = Array.length st.ss_names
+                  Array.length emitted = name_count st
                   &&
                   let ok = ref true in
                   Array.iteri
                     (fun i e ->
-                      if e.e_name <> st.ss_names.(i)
+                      if not (name_eq st i e.e_name)
                          || e.e_start <> item_off st i 0
                          || e.e_head_start <> item_off st i 1
                          || e.e_head_end <> item_off st i 2
@@ -8776,9 +8854,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                   (Buffer.sub out 0 preamble_end) ~offsets_ok
                   ~changed:changed_idx
                   ~head_of:(fun i ->
-                    Hashtbl.find_opt head_of_name st.ss_names.(i))
+                    Hashtbl.find_opt head_of_name (name_at st i))
                   ~digest_of:(fun i ->
-                    Hashtbl.find_opt digest_of_name st.ss_names.(i)))
+                    Hashtbl.find_opt digest_of_name (name_at st i)))
           with
           | Some index ->
               (Some index, chunk_meta_of_state (Option.get shape_hit))
@@ -8836,6 +8914,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
            "ocaml-sa: dce shape: state not saved (chunk metadata \
             names an unknown item)\n"
      | Some chunk_meta_idx ->
+    let names_blob, name_offs, name_sorted = pack_names emitted in
     shape_save cache_dir
       {
         ss_version = shape_state_version;
@@ -8864,7 +8943,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
           Hashtbl.fold (fun (c, k) res acc -> (c, k, res) :: acc) rewrites [];
         ss_warnings = List.rev !warnings;
         ss_partition = split_index;
-        ss_names = Array.map (fun e -> e.e_name) emitted;
+        ss_names = names_blob;
+        ss_name_offs = name_offs;
+        ss_name_sorted = name_sorted;
         ss_chunk_names =
           Array.of_list (List.map (fun (_, n, _, _, _, _) -> n) chunk_meta_idx);
         ss_chunk_heads =
