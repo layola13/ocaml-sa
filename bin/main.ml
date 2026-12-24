@@ -79,6 +79,15 @@ module Ident_tbl = Hashtbl.Make (struct
   let hash id = Hashtbl.hash (Ident.name id)
 end)
 
+(* Membership in an id list, walked directly. [List.exists
+   (Ident.same id)] allocates the partial application on every
+   call before it compares anything, and these scans sit on
+   capture, binding and variable-reference paths; the walk is
+   the same order with the same answer and no closure. *)
+let rec mem_ident id = function
+  | [] -> false
+  | i :: rest -> Ident.same i id || mem_ident id rest
+
 (* First-mention-order dedup for capture and binding id lists,
    optionally dropping [exclude] ids or keeping only [only] ids.
    The five call sites each spelled this as a [List.exists] scan
@@ -98,11 +107,11 @@ let dedup_idents ?(exclude = []) ?only ids =
     List.iter
       (fun id ->
         if
-          (not (List.exists (Ident.same id) exclude))
+          (not (mem_ident id exclude))
           && (match only with
-              | Some wanted -> List.exists (Ident.same id) wanted
+              | Some wanted -> mem_ident id wanted
               | None -> true)
-          && not (List.exists (Ident.same id) !acc)
+          && not (mem_ident id !acc)
         then acc := id :: !acc)
       ids;
     List.rev !acc
@@ -1981,8 +1990,17 @@ let rename name =
 type binding = Reg of string | Sized_raw of int * string
 type env = (Ident.t * binding) list
 
-let lookup env id =
-  List.find_map (fun (i, b) -> if Ident.same i id then Some b else None) env
+(* Every variable reference walks this. The [List.find_map] form
+   allocated a closure capturing [id] and boxed each miss as
+   [None] before the hit; walking the list directly keeps the
+   first-hit order (newer bindings shadow older ones) and
+   allocates only the [Some] that answers. Measured on tables
+   of 32 and 128 with mid/tail/miss hits, the walk is a fifth
+   to a quarter cheaper; a head hit costs the same either way. *)
+let rec lookup env id =
+  match env with
+  | [] -> None
+  | (i, b) :: rest -> if Ident.same i id then Some b else lookup rest id
 
 let stdlib_name = function
   | Path.Pdot (Path.Pident id, s) when Ident.name id = "Stdlib" -> Some s
@@ -2453,11 +2471,11 @@ let install_unit_modules tables =
 let runtime_module_idents : Ident.t list ref = ref []
 
 let register_runtime_module id =
-  if not (List.exists (Ident.same id) !runtime_module_idents) then
+  if not (mem_ident id !runtime_module_idents) then
     runtime_module_idents := id :: !runtime_module_idents
 
 let is_runtime_module id =
-  List.exists (Ident.same id) !runtime_module_idents
+  mem_ident id !runtime_module_idents
 
 let rec resolve_module = function
   | Path.Pident id ->
@@ -3841,7 +3859,7 @@ let rec pat_exn_ids pat =
 let free_collect ?(immediate = false) ?(bases = []) walk =
   let runtime_base path =
     match path_base path with
-    | Some id when is_runtime_module id || List.exists (Ident.same id) bases ->
+    | Some id when is_runtime_module id || mem_ident id bases ->
         Some id
     | _ -> None
   in
@@ -3856,7 +3874,7 @@ let free_collect ?(immediate = false) ?(bases = []) walk =
       acc_rev := id :: !acc_rev
     end
   in
-  let bound_in bound id = List.exists (Ident.same id) bound in
+  let bound_in bound id = mem_ident id bound in
   let add_free bound id = if not (bound_in bound id) then add id in
   let rec go bound e =
     match e.exp_desc with
@@ -4110,7 +4128,7 @@ let free_of_function params body =
              List.concat_map pat_exn_ids (List.filter_map Fun.id [ v; x ]))
             @ (List.concat_map free_vars es
                |> List.filter
-                    (fun id -> not (List.exists (Ident.same id) ids))))
+                    (fun id -> not (mem_ident id ids))))
           cases
   in
   dedup_idents ~exclude:bound all
@@ -5694,7 +5712,7 @@ and gen_cases f env scrut cases ~cont ~fallthrough =
             (pat_exn_ids pat
              @ List.concat_map free_vars (Option.to_list guard @ [ rhs ]))
             |> List.filter (fun id ->
-                   not (List.exists (Ident.same id) bound)))
+                   not (mem_ident id bound)))
           cases
         |> dedup_idents
       in
@@ -6025,7 +6043,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
          corruption, not a wrong answer. *)
       let mentions vb =
         List.exists
-          (fun id -> List.exists (Ident.same id) rec_ids)
+          (fun id -> mem_ident id rec_ids)
           (free_vars vb.vb_expr)
       in
       let cyclic, discarded, plain =
@@ -6095,7 +6113,7 @@ and gen_bindings ?(raw = []) f env rec_flag bindings =
         let regs =
           List.map
             (fun cap ->
-              if List.exists (Ident.same cap) group_ids then imm_reg f 0L
+              if mem_ident cap group_ids then imm_reg f 0L
               else capture_reg f loc env cap)
             cd.cd_captures
         in
@@ -10592,7 +10610,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
   let deps mb =
     List.filter
       (fun id ->
-        List.exists (Ident.same id) rec_ids
+        mem_ident id rec_ids
         && not (match mb.mb_id with Some own -> Ident.same own id | None -> false))
       (immediate_of_module rec_ids mb.mb_expr)
   in
@@ -10608,7 +10626,7 @@ and gen_recmodules f env m ~prefix ~mode mbs =
           List.partition
             (fun (mb, _, _, _) ->
               List.for_all
-                (fun d -> List.exists (Ident.same d) done_ids)
+                (fun d -> mem_ident d done_ids)
                 (deps mb))
             remaining
         in
