@@ -395,7 +395,7 @@ def main():
     # stamp's size-plus-seconds could not tell them apart.
     backend = os.environ.get(
         "OCAML_SCI",
-        os.path.join(HERE, "..", "ocaml-sci-pin53-cf62ab5", "_build", "default",
+        os.path.join(HERE, "..", "ocaml-sci-81e801c", "_build", "default",
                      "bin", "main.exe"))
     copy = os.path.join(WORK, "backend-copy")
     shutil.copyfile(backend, copy)
