@@ -80,7 +80,7 @@ let digest_of index name =
   go (String.split_on_char '\n' index)
 
 let run label resolve texts =
-  let _out, _st, index = Dce.eliminate_texts ~jobs:1 ~resolve texts in
+  let _out, _st, index = Dce.eliminate_texts ~jobs:1 ~resolve (List.map Dce.section_of_string texts) in
   let index = Bytes.to_string (Option.value index ~default:Bytes.empty) in
   Printf.printf "%s main=%s helper=%s fn=%s init=%s\n%!" label
     (digest_of index "main") (digest_of index "helper")

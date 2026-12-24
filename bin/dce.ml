@@ -209,6 +209,83 @@ let content_digest_substring s start len =
 
 let content_digest s = content_digest_substring s 0 (String.length s)
 
+(* One fragment section, lazy: length, digest and last byte are
+   meta the splice and the summary keys read without the text;
+   the text itself is inline for a fragment this build generated
+   and a slice of its unit-cache file for one read back. The
+   parent used to Marshal-decode all 207MB of section text on
+   every edit build (cache-read 0.941s of a 1.017s plan) though
+   a splice hit touches only the changed fragments' text. The
+   record is plain data -- no closure -- so Marshal carries the
+   slice through worker results and cache meta alike; forcing
+   reads the slice back and checks it against the digest, so a
+   torn or foreign cache file fails loudly instead of emitting
+   somebody else's text. *)
+type section_source =
+  | Inline of string
+  | Slice of string * int (* cache file, offset; length is below *)
+
+type section = {
+  sec_len : int;
+  sec_digest : string option;
+  sec_last : char option;
+  sec_source : section_source;
+  mutable sec_forced : string option;
+}
+
+let section_of_string ?digest text =
+  { sec_len = String.length text;
+    sec_digest =
+      (match digest with
+       | Some _ -> digest
+       | None -> Some (content_digest text));
+    sec_last =
+      (if text = "" then None else Some text.[String.length text - 1]);
+    sec_source = Inline text; sec_forced = Some text }
+
+let section_slice ~len ~digest ~last path off =
+  { sec_len = len; sec_digest = Some digest; sec_last = last;
+    sec_source = Slice (path, off); sec_forced = None }
+
+let section_length s = s.sec_len
+let section_digest s = s.sec_digest
+let section_last s = s.sec_last
+
+let section_force s =
+  match s.sec_forced with
+  | Some text -> text
+  | None -> (
+      match s.sec_source with
+      | Inline text -> text
+      | Slice (path, off) ->
+          let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+          let text =
+            Fun.protect
+              ~finally:(fun () -> Unix.close fd)
+              (fun () ->
+                ignore (Unix.lseek fd off Unix.SEEK_SET);
+                let buf = Bytes.create s.sec_len in
+                let rec fill got =
+                  if got < s.sec_len then begin
+                    let r = Unix.read fd buf got (s.sec_len - got) in
+                    if r = 0 then
+                      failwith
+                        ("ocaml-sa: unit cache section shrank in " ^ path);
+                    fill (got + r)
+                  end
+                in
+                fill 0;
+                Bytes.unsafe_to_string buf)
+          in
+          (match s.sec_digest with
+           | Some d when content_digest text <> d ->
+               failwith
+                 ("ocaml-sa: unit cache section digest mismatch in "
+                  ^ path)
+           | _ -> ());
+          s.sec_forced <- Some text;
+          text)
+
 let starts_with s p = String.starts_with ~prefix:p s
 
 let trim s =
@@ -4425,11 +4502,12 @@ let predicted_context ~inits ~is_init =
                     (Option.value i ~default:"-") o))
     |> String.concat ";"
 
-(* Sections are [(text, digest, is_init)]. *)
+(* Sections are [(section, digest, is_init)]; presence reads meta
+   only, warming forces a section only on a summary miss. *)
 let summaries_present ~cache_dir ~inits sections =
   List.for_all
-    (fun (text, digest, is_init) ->
-      text = ""
+    (fun (sec, digest, is_init) ->
+      section_length sec = 0
       || (Sys.file_exists (Filename.concat cache_dir (parse_key digest))
           && Sys.file_exists
                (Filename.concat cache_dir
@@ -4441,8 +4519,9 @@ let warm_sections ~cache_dir ~inits sections =
   let lookup = chain_lookup inits in
   let read_buf = ref (Bytes.create 65536) in
   List.iter
-    (fun (text, digest, _is_init) ->
-      if text <> "" then begin
+    (fun (sec, digest, _is_init) ->
+      if section_length sec > 0 then begin
+        let text = section_force sec in
         let pkey = parse_key digest in
         let parsed =
           match cache_read read_buf cache_dir pkey with
@@ -6859,10 +6938,10 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                                            else "later");
                                           digests.(fi) ]
                                     ^ ".dce",
-                                    String.length texts.(fi),
+                                    section_length texts.(fi),
                                     fun () ->
                                       parse_fragment ~first:(fi = 0)
-                                        texts.(fi) ))
+                                        (section_force texts.(fi)) ))
                                 idx)
                          in
                          Array.iteri
@@ -6879,9 +6958,10 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                                         [ digests.(fi);
                                           st.ss_cls_contexts.(fi) ]
                                     ^ ".dce",
-                                    String.length texts.(fi),
+                                    section_length texts.(fi),
                                     fun () ->
-                                      classify_fragment texts.(fi) p
+                                      classify_fragment
+                                        (section_force texts.(fi)) p
                                         ~edges:
                                           (parse_cls_context
                                              st.ss_cls_contexts.(fi)) ))
@@ -7014,7 +7094,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         in
                         let items, lines, pending_out =
                           emit_fragment_splice ~resolve
-                            ~text:texts.(fi) ~p
+                            ~text:(section_force texts.(fi)) ~p
                             ~item_func:st.ss_item_func.(fi)
                             ~item_const:st.ss_item_const.(fi)
                             ~item_extern:st.ss_item_extern.(fi)
@@ -7179,8 +7259,8 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
   | _ -> None
 
 
-(* [digests] runs parallel to [texts]: the digest of each section,
-   when the caller already knows it. The link's sections are unit
+(* Each section carries its digest when the caller already knows
+   it. The link's sections are unit
    fragments, and a fragment that came out of the unit cache carries
    its sections' digests with it, so an edit build does not re-hash
    170MB of text that has not moved just to learn which summaries to
@@ -7194,42 +7274,38 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
    the splitter with those chunk budgets: the index is then the
    version 4 partition above instead of version 3 items, and a
    partition this pass cannot spell travels as no index at all. *)
-let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
-    ?partition_budgets ?(layout = "") ~jobs ~resolve texts =
-  let pairs =
-    match digests with
-    | Some ds when List.length ds = List.length texts ->
-        List.combine texts ds
-    | _ -> List.map (fun t -> (t, None)) texts
+let rec eliminate_texts ?cache_dir ?(sa_digest = true)
+    ?partition_budgets ?(layout = "") ~jobs ~resolve sections =
+  let sections = List.filter (fun s -> section_length s > 0) sections in
+  let sections =
+    if sections = [] then [ section_of_string "" ] else sections
   in
-  let pairs = List.filter (fun (t, _) -> t <> "") pairs in
-  let pairs = if pairs = [] then [ ("", None) ] else pairs in
-  let texts = List.map fst pairs in
   (* Fragments meet at line boundaries in everything the link emits.
      If one ever does not, the concatenated file has a line no
      fragment has, and the honest move is to analyse that file. *)
   let rec boundaries_ok = function
     | [] | [ _ ] -> true
-    | t :: rest -> t.[String.length t - 1] = '\n' && boundaries_ok rest
+    | t :: rest -> section_last t = Some '\n' && boundaries_ok rest
   in
-  if not (boundaries_ok texts) then
+  if not (boundaries_ok sections) then
     eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~layout ~jobs
-      ~resolve [ String.concat "" texts ]
+      ~resolve
+      [ section_of_string
+          (String.concat "" (List.map section_force sections)) ]
   else begin
     dce_t0 := Sys.time (); dce_w0 := Unix.gettimeofday ();
     dce_a0 := Gc.allocated_bytes ();
     summary_hits := 0;
     summary_misses := 0;
-    let texts = Array.of_list texts in
+    let texts = Array.of_list sections in
     let nfrag = Array.length texts in
     let digests =
-      Array.of_list
-        (List.map
-           (fun (t, d) ->
-             match d with
-             | Some d -> d
-             | None -> content_digest t)
-           pairs)
+      Array.map
+        (fun s ->
+          match section_digest s with
+          | Some d -> d
+          | None -> content_digest (section_force s))
+        texts
     in
     dce_mark "digest";
     match
@@ -7238,6 +7314,10 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
     with
     | Some result -> result
     | None ->
+    (* The full pass reads every section; forcing here, after the
+       splice has had its chance, is what keeps a hit from paying
+       for text it never touches. *)
+    let texts = Array.map section_force texts in
     let parsed =
       fetch ~cache_dir ~jobs
         (Array.mapi
@@ -7255,7 +7335,8 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
       && Array.exists (fun p -> p.p_lead_body) parsed
     then
       eliminate_texts ?cache_dir ~sa_digest ?partition_budgets ~layout
-        ~jobs ~resolve [ String.concat "" (Array.to_list texts) ]
+        ~jobs ~resolve
+        [ section_of_string (String.concat "" (Array.to_list texts)) ]
     else
       eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ~jobs ~resolve texts digests parsed
@@ -9144,6 +9225,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
    and the reference the fragment path has to match byte for byte. *)
 let eliminate sa =
   let out, st, _ =
-    eliminate_texts ~jobs:1 ~resolve:(fun s -> s) [ sa ]
+    eliminate_texts ~jobs:1 ~resolve:(fun s -> s)
+      [ section_of_string sa ]
   in
   (output_contents out, st)
