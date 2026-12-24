@@ -5792,19 +5792,25 @@ type shape_state = {
   ss_rewrites : (int * int * string) list;
   ss_warnings : string list;
   ss_partition : string option;
-  (* Item names interned once: heads, item offsets, chunk
-     references and func digests all name the same emitted items,
-     and spelling the name in each table was most of the state's
-     bytes after the heads themselves. [ss_heads] and the flat
-     six-ints-per-item [ss_item_offsets] run parallel to
+  (* Item names interned once: item offsets, chunk references
+     and func digests all name the same emitted items, and
+     spelling the name in each table was most of the state's
+     bytes after the heads themselves. The flat
+     six-ints-per-item [ss_item_offsets] runs parallel to
      [ss_names]; chunk references and func digests carry indices
      into it, digests as raw 16 bytes, not hex. [ss_kept] above
-     is the kept bitmaps bit-packed, one bit per 0/1 byte. *)
+     is the kept bitmaps bit-packed, one bit per 0/1 byte.
+     Heads are not spelled at all: [ss_head_digests] is one raw
+     16-byte digest per item, enough to tell whether a head
+     moved, and the text itself is read back from the segment
+     file at the item's head offsets when a chunk identity has
+     to be recomposed -- the segment bytes are the same output
+     the offsets name, and the digest verifies the slice. *)
   ss_names : string array;
   ss_chunk_meta :
     (int * string * int list * int list * int list * int list) list;
   ss_item_offsets : int array;
-  ss_heads : string array;
+  ss_head_digests : bytes;
   ss_func_digests : (int * string) array;
   ss_out_len : int;
   (* Segment splice: the emitted program beside the state, cut at
@@ -5828,7 +5834,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-4"
+let shape_state_version = "shape-state-5"
 let shape_state_name = "shape-state.dce"
 
 let shape_load cache_dir =
@@ -5890,7 +5896,7 @@ let kept_unpack_slice packed off len =
 let state_shape_ok st =
   let n = Array.length st.ss_names in
   let idx_ok i = i >= 0 && i < n in
-  Array.length st.ss_heads = n
+  Bytes.length st.ss_head_digests = 16 * n
   && Array.length st.ss_item_offsets = 6 * n
   && Array.for_all (fun (i, _) -> idx_ok i) st.ss_func_digests
   && List.for_all
@@ -5898,6 +5904,26 @@ let state_shape_ok st =
          List.for_all idx_ok u && List.for_all idx_ok f
          && List.for_all idx_ok w && List.for_all idx_ok c)
        st.ss_chunk_meta
+
+let head_digest_eq st i hd =
+  Digest.string hd = Bytes.sub_string st.ss_head_digests (16 * i) 16
+
+(* One saved head's text, read from the segment file at the
+   offsets the state names and checked against its digest; a
+   short or foreign slice is [None], which the partition reuse
+   reads as a loud refusal, never as the head. *)
+let seg_head_text st seg_ic i =
+  let o = 6 * i in
+  let start = st.ss_item_offsets.(o + 1) in
+  let len = st.ss_item_offsets.(o + 2) - start in
+  if len < 0 then None
+  else
+    try
+      let ic = Lazy.force seg_ic in
+      seek_in ic start;
+      let hd = really_input_string ic len in
+      if head_digest_eq st i hd then Some hd else None
+    with _ -> None
 
 let chunk_meta_of_state st =
   List.map
@@ -6832,8 +6858,8 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                               then
                                 raise
                                   (Splice_miss "item offsets moved");
-                              if si.si_head <> st.ss_heads.(i) then
-                                Hashtbl.replace changed_idx i ();
+                              if not (head_digest_eq st i si.si_head)
+                              then Hashtbl.replace changed_idx i ();
                               (match Hashtbl.find_opt saved_digest i with
                                | Some d
                                  when Digest.to_hex d = si.si_digest ->
@@ -6848,6 +6874,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         { o_len = !out_len;
                           o_pieces = List.rev !pieces }
                       in
+                      let seg_ic = lazy (open_in_bin seg_path) in
                       match
                         partition_reuse st !out_len
                           (output_sub rope 0 st.ss_preamble_end)
@@ -6857,7 +6884,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                               Hashtbl.find_opt overrides st.ss_names.(i)
                             with
                             | Some si -> Some si.si_head
-                            | None -> Some st.ss_heads.(i))
+                            | None -> seg_head_text st seg_ic i)
                           ~digest_of:(fun i ->
                             match
                               Hashtbl.find_opt overrides st.ss_names.(i)
@@ -8626,7 +8653,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                 Array.iteri
                   (fun i n ->
                     match Hashtbl.find_opt head_of_name n with
-                    | Some hd when hd = st.ss_heads.(i) -> ()
+                    | Some hd when head_digest_eq st i hd -> ()
                     | _ -> Hashtbl.replace changed_idx i ())
                   st.ss_names;
                 Array.iter
@@ -8761,12 +8788,17 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                a.(o + 5) <- e.e_nlines)
              emitted;
            a);
-        ss_heads =
-          Array.map
-            (fun e ->
-              Buffer.sub out e.e_head_start
-                (e.e_head_end - e.e_head_start))
-            emitted;
+        ss_head_digests =
+          (let a = Bytes.make (16 * Array.length emitted) '\x00' in
+           Array.iteri
+             (fun i e ->
+               Bytes.blit_string
+                 (Digest.string
+                    (Buffer.sub out e.e_head_start
+                       (e.e_head_end - e.e_head_start)))
+                 0 a (16 * i) 16)
+             emitted;
+           a);
         ss_func_digests =
           Array.of_list
             (Array.fold_right
