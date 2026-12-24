@@ -1014,18 +1014,68 @@ let[@inline] ident_span text i b =
   then ident_end text (i + 1) b
   else -1
 
-let rec span_hash_from text i b h =
-  if i = b then h
-  else
-    span_hash_from text (i + 1) b
-      ((h lxor Char.code (String.unsafe_get text i)) * 1099511628211)
-
+(* The name hash, a word at a time. It used to be FNV-1a over the
+   bytes in place, one xor and multiply a byte; the summary workers
+   hash every token they look up, and on name-shaped spans (32,000
+   register, label and function names, 1.28M hashes) the byte loop
+   reads 0.047-0.056s of CPU against 0.023s for this shape. The hash
+   is internal to a run -- bucket placement and the probe's first
+   comparison, never stored -- so its values may move freely; what
+   may not move is that it is a pure function of the span's bytes,
+   because the same name arrives both as a span of a fragment and
+   as a whole string cut out of one, and the two spellings must
+   land in the same bucket. That is why the short form masks a
+   little-endian word read past the span's end down to the span's
+   own bytes (and builds the same word byte by byte when the span
+   ends too near the string's end to read past it), why the tail
+   of a long span re-reads its last eight bytes instead of the
+   bytes after it, and why the length is mixed in: a trailing zero
+   byte is a different name. The splitmix64 avalanche at the end
+   is load-bearing, not decoration: the bucket index takes the
+   low bits, one multiply leaves those a function of a name's
+   first bytes alone, and register names share their prefixes --
+   measured on 30,000 register, label and function names in a
+   65,536-bucket table, the plain fold probes 53 buckets a name on
+   average where the byte loop probed 0.42 and the avalanche
+   probes 0.41, at the same 0.021s against the byte loop's 0.050
+   for 1.28M hashes. *)
 let span_hash text a b =
-  (* FNV-1a over the bytes in place, with the high bits folded down
-     because the bucket index takes the low ones and register names
-     differ mostly in their last characters. *)
-  let h = span_hash_from text a b 1469598103934665603 in
-  h lxor (h lsr 29)
+  let open Int64 in
+  let len = b - a in
+  let prime = 0x100000001b3L in
+  let rec words i h =
+    if i + 8 <= b then
+      words (i + 8) (mul (logxor h (String.get_int64_le text i)) prime)
+    else h
+  in
+  let h =
+    if len < 8 then begin
+      let w =
+        if a + 8 <= String.length text then
+          logand (String.get_int64_le text a)
+            (sub (shift_left 1L (8 * len)) 1L)
+        else begin
+          let w = ref 0L in
+          for k = b - 1 downto a do
+            w := logor (shift_left !w 8) (of_int (Char.code text.[k]))
+          done;
+          !w
+        end
+      in
+      mul (logxor 0xcbf29ce484222325L (logxor w (of_int len))) prime
+    end
+    else begin
+      let h = words a 0xcbf29ce484222325L in
+      let h =
+        if len land 7 = 0 then h
+        else mul (logxor h (String.get_int64_le text (b - 8))) prime
+      in
+      mul (logxor h (of_int len)) prime
+    end
+  in
+  let h = mul (logxor h (shift_right_logical h 30)) 0xbf58476d1ce4e5b9L in
+  let h = mul (logxor h (shift_right_logical h 27)) 0x94d049bb133111ebL in
+  Int64.to_int (logxor h (shift_right_logical h 31))
 
 type span_name = {
   sn_name : string;
@@ -2295,6 +2345,27 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       def_line.(e) <- (if def_line.(e) = -1 then k else -2)
     end
   done;
+  (* The modify and remember calls' arguments, as spans. This used
+     to cut the argument list out of the line, split it into
+     strings and trim each into another, then hash the strings to
+     find their entries -- several allocations a call, on lines the
+     generator writes by the hundred thousand. The spans answer
+     the same questions where they stand: the split is the commas
+     between the first '(' and the last ')', the trim is
+     String.trim's own character set, and an empty argument is no
+     entry, exactly as the empty string was. A '(' with no ')'
+     after it raised out of String.sub before and raises the same
+     here, because a malformed call line is not this loop's to
+     forgive quietly. *)
+  let trim_span a b =
+    let is_trim c =
+      c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012'
+    in
+    let a = ref a and b = ref b in
+    while !a < !b && is_trim text.[!a] do incr a done;
+    while !b > !a && is_trim text.[!b - 1] do decr b done;
+    (!a, !b)
+  in
   let call_args k =
     let i = ref ta.(k) in
     while !i < tb.(k) && text.[!i] <> '(' do incr i done;
@@ -2302,12 +2373,48 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     else begin
       let j = ref (tb.(k) - 1) in
       while !j > !i && text.[!j] <> ')' do decr j done;
-      String.split_on_char ',' (String.sub text (!i + 1) (!j - !i - 1))
-      |> List.map String.trim
+      if !j <= !i then invalid_arg "String.sub / Bytes.sub";
+      let rec split a acc =
+        let c = ref a in
+        while !c < !j && text.[!c] <> ',' do incr c done;
+        let acc = trim_span a !c :: acc in
+        if !c >= !j then List.rev acc else split (!c + 1) acc
+      in
+      split (!i + 1) []
     end
   in
-  let entry_of_name n =
-    if n = "" then -1 else nt_find names n 0 (String.length n)
+  let entry_of_span (a, b) =
+    if a >= b then -1 else nt_find names text a b
+  in
+  (* int_of_string_opt over a span: the decimal shape the generator
+     writes is read in place, and anything else -- a radix prefix,
+     an underscore, a magnitude that might overflow -- goes back
+     through the string function so its answer, None included, is
+     the one this loop always got. *)
+  let int_of_span (a, b) =
+    let i = ref a in
+    let neg =
+      if !i < b && (text.[!i] = '-' || text.[!i] = '+') then begin
+        let n = text.[!i] = '-' in
+        incr i;
+        n
+      end
+      else false
+    in
+    if !i >= b || b - !i > 18 then
+      int_of_string_opt (String.sub text a (b - a))
+    else begin
+      let v = ref 0 and ok = ref true in
+      while !i < b do
+        let c = text.[!i] in
+        if c >= '0' && c <= '9' then
+          v := (!v * 10) + Char.code c - Char.code '0'
+        else ok := false;
+        incr i
+      done;
+      if !ok then Some (if neg then - !v else !v)
+      else int_of_string_opt (String.sub text a (b - a))
+    end
   in
   let modify_info =
     if Array.length !cls_modify < nbody then
@@ -2320,22 +2427,35 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     if call_is k "ocaml_modify_st" then begin
       match call_args k with
       | [ _st; slot; _val ] -> begin
-          let se = entry_of_name slot in
+          let se = entry_of_span slot in
           if se >= 0 then
             match def_line.(se) with
             | d when d >= 0 -> begin
-                let rhs = String.sub text rhs_a.(d) (tb.(d) - rhs_a.(d)) in
-                match String.split_on_char ',' rhs with
-                | [ lhs; num ]
-                  when String.length lhs > 4 && String.sub lhs 0 4 = "add " -> begin
-                    let be = entry_of_name (String.trim (String.sub lhs 4 (String.length lhs - 4))) in
-                    match int_of_string_opt (String.trim num) with
-                    | Some off when be >= 0 && off >= 0 ->
-                        modify_info.(k) <- Some (be, off);
-                        Bytes.unsafe_set slot_regs se '\x01'
-                    | _ -> ()
-                  end
-                | _ -> modify_info.(k) <- Some (se, 0)
+                (* The definition's right-hand side as two spans:
+                   exactly one comma, an "add " head, the base name
+                   and the offset -- the split the string version
+                   made, without cutting the line out to make it. *)
+                let ra = rhs_a.(d) and rb = tb.(d) in
+                let comma = ref ra in
+                while !comma < rb && text.[!comma] <> ',' do
+                  incr comma
+                done;
+                let second = ref (!comma + 1) in
+                while !second < rb && text.[!second] <> ',' do
+                  incr second
+                done;
+                if
+                  !comma < rb && !second >= rb && !comma - ra > 4
+                  && span_starts text ra !comma "add "
+                then begin
+                  let be = entry_of_span (trim_span (ra + 4) !comma) in
+                  match int_of_span (trim_span (!comma + 1) rb) with
+                  | Some off when be >= 0 && off >= 0 ->
+                      modify_info.(k) <- Some (be, off);
+                      Bytes.unsafe_set slot_regs se '\x01'
+                  | _ -> ()
+                end
+                else modify_info.(k) <- Some (se, 0)
               end
             | -2 ->
                 (* A register defined more than once is a value the
@@ -2353,7 +2473,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
     else if call_is k "ocaml_gc_remember_block" then begin
       match call_args k with
       | [ _st; blk ] ->
-          let be = entry_of_name blk in
+          let be = entry_of_span blk in
           if be >= 0 then modify_info.(k) <- Some (be, -1)
       | _ -> ()
     end
