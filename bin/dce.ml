@@ -160,6 +160,55 @@
 (* ---------- small string helpers (no Str; the binary does not
    link it, and these shapes are regular enough not to want it) ---- *)
 
+(* Content identity for cache keys and chunk stamps: 128 bits, 32
+   hex chars, the shape the MD5 it replaces had, so every consumer
+   that spells a digest keeps its spelling. MD5 was the wrong tool
+   twice over -- cryptographic strength nobody here needs (the text
+   is our own generator's output, and a collision costs a stale
+   cache entry, not a forgery), at a price the summary workers
+   measured: about 0.60s of CPU hashing every function span on
+   ococ 0.1.42, plus the section digests hashing the whole
+   fragment text again in the unit workers. Two 64-bit FNV-style
+   lanes over eight-byte words, the second lane reading each word
+   rotated so the lanes do not track, length mixed in, and a
+   splitmix64 avalanche on each lane at the end: on this machine
+   100MB hashes in about 0.04s against MD5's 0.28s. The summary
+   and kept-digest versions move with the change, so a cache or a
+   chunk stamp written by the MD5 spelling is never read as this
+   one. *)
+let content_digest_substring s start len =
+  let open Int64 in
+  let rotl v r = logor (shift_left v r) (shift_right_logical v (64 - r)) in
+  let avalanche h =
+    let h = mul (logxor h (shift_right_logical h 30)) 0xbf58476d1ce4e5b9L in
+    let h = mul (logxor h (shift_right_logical h 27)) 0x94d049bb133111ebL in
+    logxor h (shift_right_logical h 31)
+  in
+  let h1 = ref 0xcbf29ce484222325L in
+  let h2 = ref 0x84222325cbf29ce4L in
+  let stop = start + len in
+  let i = ref start in
+  while !i + 8 <= stop do
+    let v = String.get_int64_ne s !i in
+    h1 := mul (logxor !h1 v) 0x100000001b3L;
+    h2 := mul (logxor !h2 (rotl v 29)) 0x100000001b3L;
+    i := !i + 8
+  done;
+  if !i < stop then begin
+    let v = ref 0L in
+    for k = stop - 1 downto !i do
+      v := logor (shift_left !v 8) (of_int (Char.code s.[k]))
+    done;
+    h1 := mul (logxor !h1 !v) 0x100000001b3L;
+    h2 := mul (logxor !h2 (rotl !v 29)) 0x100000001b3L
+  end;
+  let n = of_int len in
+  Printf.sprintf "%016Lx%016Lx"
+    (avalanche (logxor !h1 n))
+    (avalanche (logxor !h2 (mul n 0x9e3779b97f4a7c15L)))
+
+let content_digest s = content_digest_substring s 0 (String.length s)
+
 let starts_with s p = String.starts_with ~prefix:p s
 
 let trim s =
@@ -1469,7 +1518,7 @@ let parse_fragment ~first text =
         let start = p_off.(trivia) in
         let stop = if upto < !count then p_off.(upto) else n in
         (let __d = if dce_subtiming then Sys.time () else 0. in
-         let v = Digest.to_hex (Digest.substring text start (stop - start)) in
+         let v = content_digest_substring text start (stop - start) in
          if dce_subtiming then
            dce_sub.(3) <- dce_sub.(3) +. (Sys.time () -. __d);
          v)
@@ -3744,7 +3793,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-9"
+let summary_version = "dce-summary-10"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -4808,7 +4857,7 @@ let rec eliminate_texts ?cache_dir ?digests ?(sa_digest = true)
            (fun (t, d) ->
              match d with
              | Some d -> d
-             | None -> Digest.to_hex (Digest.string t))
+             | None -> content_digest t)
            pairs)
     in
     dce_mark "digest";
@@ -6302,9 +6351,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
     Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
   in
   let kept_version =
-    if not shadow_shrink then "ocaml-sa-kept-6-noshadow\n"
+    if not shadow_shrink then "ocaml-sa-kept-7-noshadow\n"
     else
-      "ocaml-sa-kept-6"
+      "ocaml-sa-kept-7"
       ^ (if shadow_reuse then "" else "-noreuse")
       ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
          else "-noinl")

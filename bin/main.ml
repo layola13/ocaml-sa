@@ -26011,7 +26011,7 @@ let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
      bodies would key their caches on a program nobody compiles. *)
   let bodies = drop_settled_bounce_tests facts bodies in
   let init_text = drop_settled_bounce_tests facts (Buffer.contents it) in
-  let digest s = Digest.to_hex (Digest.string s) in
+  let digest s = Dce.content_digest s in
   { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
     uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
     uf_vtables = vtables; uf_consts = consts;
