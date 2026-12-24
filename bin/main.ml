@@ -3673,7 +3673,10 @@ let is_default_let e =
     (fun (a : Parsetree.attribute) -> a.attr_name.txt = "#default")
     e.exp_attributes
 
-let rec collect_params acc e =
+(* [acc] is the group so far in reverse, [has_default] whether any
+   parameter in it carries a default: appending each parameter and
+   rescanning the group for a default made wide groups quadratic. *)
+let rec collect_params acc has_default e =
   match e.exp_desc with
   | Texp_function { param; cases; _ } -> (
       match cases with
@@ -3713,23 +3716,21 @@ let rec collect_params acc e =
              stock ends the group there, and the default's effect
              timing and rerun count are observable. *)
           let default_veto =
-            pat_has_alias_any c_lhs
-            && (default <> None
-                || List.exists (fun q -> q.p_default <> None) acc)
+            pat_has_alias_any c_lhs && (default <> None || has_default)
           in
           if simple_pat c_lhs && not default_veto then
-            collect_params (acc @ [ p ]) rest
-          else (acc @ [ p ], Expr rest)
+            collect_params (p :: acc) (has_default || default <> None) rest
+          else (List.rev (p :: acc), Expr rest)
       | _ ->
           let p = { p_id = Some param; p_name = "arg"; p_loc = e.exp_loc;
                     p_pat = None; p_default = None } in
-          ( acc @ [ p ],
+          ( List.rev (p :: acc),
             Match_param
               ( param, e.exp_loc,
                 List.map
                   (fun c -> { c with c_lhs = as_computation_pattern c.c_lhs })
                   cases ) ))
-  | _ -> (acc, Expr e)
+  | _ -> (List.rev acc, Expr e)
 
 let rec arrows env n t =
   if n = 0 then ([], t)
@@ -4246,7 +4247,7 @@ let validate_function_types ~display e params =
    as idents here; the caller decides what register each one gets,
    which is what lets a recursive group backpatch its own closures. *)
 let prepare_function ~self ~display e =
-  let params, body = collect_params [] e in
+  let params, body = collect_params [] false e in
   if params = [] then invalid_arg "prepare_function: not a function";
   validate_function_types ~display e params;
   register_code ~self ~display params body (free_of_function params body)
@@ -4472,15 +4473,18 @@ let stdlib_closure f fn =
 
 let case_tuple c = (c.c_lhs, c.c_guard, c.c_rhs)
 
+(* Cons and reverse at the end: appending each case made a wide
+   match quadratic in its case count, and generated matches are
+   the widest ones this compiler sees. Order is unchanged. *)
 let split_cases cases =
   let values = ref [] and exns = ref [] in
   List.iter
     (fun c ->
       let v, x = split_pat c.c_lhs in
-      Option.iter (fun pat -> values := !values @ [ (pat, c.c_guard, c.c_rhs) ]) v;
-      Option.iter (fun pat -> exns := !exns @ [ (pat, c.c_guard, c.c_rhs) ]) x)
+      Option.iter (fun pat -> values := (pat, c.c_guard, c.c_rhs) :: !values) v;
+      Option.iter (fun pat -> exns := (pat, c.c_guard, c.c_rhs) :: !exns) x)
     cases;
-  (!values, !exns)
+  (List.rev !values, List.rev !exns)
 
 (* One row of the primitive table, defined with the table itself
    further down: arity, and how the primitive lowers from evaluated
@@ -5935,7 +5939,7 @@ and rec_block_size locals e =
       rec_block_size locals e
   | Texp_ident (Path.Pident id, _, _) -> lookup_local id
   | Texp_function _ ->
-      let params, body = collect_params [] e in
+      let params, body = collect_params [] false e in
       if params = [] then None
       else Some (3 + List.length (free_of_function params body))
   | Texp_lazy inner ->
@@ -6762,7 +6766,7 @@ and iter_arity = function
    means a shape outlining refuses to move, a let-module and its
    kin, and it refuses here too. *)
 and callback_weight cb =
-  let _, body = collect_params [] cb in
+  let _, body = collect_params [] false cb in
   match body with
   | Expr e -> expr_weight e
   | Match_param (_, _, cases) ->
@@ -6789,7 +6793,7 @@ and inline_stdlib_call f fn args =
       let arity = Option.get (iter_arity c) in
       (match cb.exp_desc with
        | Texp_function _ ->
-           let params, _ = collect_params [] cb in
+           let params, _ = collect_params [] false cb in
            let w = callback_weight cb in
            if List.length params = arity
               && List.for_all (fun p -> p.p_default = None) params
@@ -6939,7 +6943,7 @@ and gen_buffer_call f env loc name args =
 and iter_callback f env cb arity =
   match cb.exp_desc with
   | Texp_function _ ->
-      let params, body = collect_params [] cb in
+      let params, body = collect_params [] false cb in
       fun regs ->
         let env =
           List.filter_map
