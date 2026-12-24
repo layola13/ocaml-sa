@@ -512,8 +512,39 @@ def main():
         capture_output=True, cwd=proj, env=env)
     header, _, rest = stream.stdout.partition(b"\n")
     hparts = header.split(b" ")
-    index_len = int(hparts[2]) if len(hparts) == 4 else 0
-    index_bytes, sa_bytes = rest[:index_len], rest[index_len:]
+    index_len = int(hparts[2]) if len(hparts) in (4, 5) else 0
+    index_bytes = rest[:index_len]
+    if len(hparts) == 5:
+        # Stream version 2 (splice rope): manifest plus inline
+        # pieces; assemble the SA the way the splitter's rope
+        # would, and keep the original payload to feed it whole.
+        import struct as _struct
+        manifest_len = int(hparts[4])
+        manifest = rest[index_len:index_len + manifest_len]
+        inline = rest[index_len + manifest_len:]
+        n_pieces, = _struct.unpack_from("<I", manifest, 0)
+        mpos, inline_off, assembled = 4, 0, bytearray()
+        for _ in range(n_pieces):
+            kind = manifest[mpos]; mpos += 1
+            sa_off, plen = _struct.unpack_from("<QQ", manifest, mpos)
+            mpos += 16
+            assert sa_off == len(assembled), "pieces tile the SA"
+            if kind == 0:
+                assembled += inline[inline_off:inline_off + plen]
+                inline_off += plen
+            else:
+                seg_off, path_len = _struct.unpack_from(
+                    "<QI", manifest, mpos)
+                mpos += 12
+                path = manifest[mpos:mpos + path_len].decode()
+                mpos += path_len
+                with open(path, "rb") as f:
+                    f.seek(seg_off)
+                    assembled += f.read(plen)
+        assert inline_off == len(inline)
+        sa_bytes = bytes(assembled)
+    else:
+        sa_bytes = rest[index_len:]
     check("frontend streams a version 4 partition index",
           stream.returncode == 0
           and index_bytes.startswith(b"ocaml-sa-split-index 4 "),
@@ -530,6 +561,21 @@ def main():
             input=payload, capture_output=True, env=env)
         return rr, d
 
+    if len(hparts) == 5:
+        # The version 2 payload itself, whole: segment slices by
+        # reference must cut the same chunks as the kept .sa.
+        d2 = os.path.join(WORK, "v2prog.units")
+        rr = subprocess.run(
+            ["python3", split, "-", "--backend", backend,
+             "--out", os.path.join(WORK, "v2prog"), "--dir", d2,
+             "--stats"], input=stream.stdout, capture_output=True,
+            env=env)
+        check("v2 splice stream: chunks match the kept-.sa chunks",
+              rr.returncode == 0 and b"items from partition" in rr.stderr
+              and chunk_bytes(d2) == chunks_v3
+              and run([os.path.join(WORK, "v2prog")]).stdout
+              == "122 entry-data-longer side\n",
+              rr.stderr[-200:].decode("utf-8", "replace"))
     r4, d4 = do_stream("v4prog", index_bytes)
     check("v4 stream: partition chunks match the kept-.sa chunks",
           r4.returncode == 0 and b"items from partition" in r4.stderr

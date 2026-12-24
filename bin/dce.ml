@@ -4124,6 +4124,67 @@ let output_sub o start len =
 
 let output_contents o = output_sub o 0 o.o_len
 
+(* Split-stream version 2: when the output is a splice rope, the
+   unchanged fragments already sit in the segment file the splitter
+   could mmap itself, so streaming them through the pipe only to
+   have the splitter drain 167MB into a buffer and slice one stale
+   chunk out of it is the write-stream/split wall on an edit build.
+   Version 2 sends the partition index, a binary piece manifest
+   (kind, SA offset, length, and for a segment slice its file
+   offset and path), then only the in-memory pieces' bytes. The
+   splitter validates the pieces tile the SA exactly and slices
+   stale chunks out of the mmap; anything it cannot place (a
+   refused partition index) materialises the rope from the same
+   pieces, loudly, and reads the text as before. Version 1 stays
+   for a full-pass buffer, readable names, and no index. *)
+let output_has_seg o =
+  List.exists (function Seg_slice _ -> true | Buf_piece _ -> false)
+    o.o_pieces
+
+let output_write_split_stream oc index o =
+  let man = Buffer.create 1024 in
+  let add_u32 v =
+    let b = Bytes.create 4 in
+    Bytes.set_int32_le b 0 (Int32.of_int v);
+    Buffer.add_bytes man b
+  in
+  let add_u64 v =
+    let b = Bytes.create 8 in
+    Bytes.set_int64_le b 0 (Int64.of_int v);
+    Buffer.add_bytes man b
+  in
+  add_u32 (List.length o.o_pieces);
+  let pos = ref 0 in
+  List.iter
+    (function
+      | Buf_piece b ->
+          Buffer.add_char man '\000';
+          add_u64 !pos;
+          add_u64 (Buffer.length b);
+          pos := !pos + Buffer.length b
+      | Seg_slice (path, off, len) ->
+          Buffer.add_char man '\001';
+          add_u64 !pos;
+          add_u64 len;
+          add_u64 off;
+          add_u32 (String.length path);
+          Buffer.add_string man path;
+          pos := !pos + len)
+    o.o_pieces;
+  Printf.fprintf oc "ocaml-sa-split-stream 2 %d %d %d\n"
+    (String.length index) o.o_len (Buffer.length man);
+  output_string oc index;
+  Buffer.output_buffer oc man;
+  flush oc;
+  let fd = Unix.descr_of_out_channel oc in
+  List.iter
+    (function
+      | Buf_piece b ->
+          let bytes = Buffer.to_bytes b in
+          write_all fd bytes 0 (Bytes.length bytes)
+      | Seg_slice _ -> ())
+    o.o_pieces
+
 type stats = {
   lines_before : int;
   lines_after : int;

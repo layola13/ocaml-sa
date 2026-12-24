@@ -130,6 +130,16 @@ index goes straight to chunking, the build's identity is the chunk
 digests in link order, and unchanged chunks skip ld. The file path
 stays for a saved .sa, a single file, and OCAML_SA_KEEP_SA=1.
 
+Stream version 2 is the splice shape: when DCE reused segment
+slices, the frontend sends the partition index, a piece manifest
+(segment slices by file path and offset, re-emitted pieces inline)
+and only the inline bytes, so an edit build no longer pushes the
+whole SA through the pipe for the splitter to drain and slice one
+stale chunk out of. The pieces must tile the SA exactly; segment
+files are mmap'd and stale chunks slice out of the mapping. A
+refused partition index materialises the rope from the same pieces
+and reads the text, loudly, exactly as version 1 would.
+
 The stream is read in two parts so the index parse overlaps the
 SA's trip through the pipe: the header and index are read first, a
 drain thread copies the SA while this process reads the index, and
@@ -181,6 +191,8 @@ usage: split_units.py (PROG.sa | -) --backend PATH --out PROG
                       [--budget-funcs N] [--stats]
 """
 import argparse
+import bisect
+import mmap
 import concurrent.futures
 import shutil
 import threading
@@ -284,6 +296,118 @@ class Item:
         if self._head is not None:
             return self._head
         return view[self._head_span[0]:self._head_span[1]]
+
+
+class RopeView:
+    """The SA as splice pieces: segment-file mmaps plus the inline
+    re-emitted bytes, addressed by absolute SA offset. Slicing is
+    the only operation the partition path needs (preamble, extern
+    heads, a stale chunk's spans), so unchanged chunks cost no
+    pipe bytes, no drain buffer and no copy; materialise() is the
+    loud fallback for a refused partition index."""
+
+    def __init__(self, pieces, sa_len):
+        # pieces: (sa_off, length, source_bytes_or_mmap, src_off)
+        self.pieces = pieces
+        self.starts = [p[0] for p in pieces]
+        self.sa_len = sa_len
+
+    def __len__(self):
+        return self.sa_len
+
+    def __getitem__(self, sl):
+        if not isinstance(sl, slice) or sl.step not in (None, 1):
+            raise TypeError("RopeView slices only")
+        a = 0 if sl.start is None else sl.start
+        b = self.sa_len if sl.stop is None else sl.stop
+        if a < 0:
+            a += self.sa_len
+        if b < 0:
+            b += self.sa_len
+        a = max(0, min(a, self.sa_len))
+        b = max(a, min(b, self.sa_len))
+        if a == b:
+            return b""
+        i = bisect.bisect_right(self.starts, a) - 1
+        out = []
+        pos = a
+        while pos < b:
+            off, length, src, src_off = self.pieces[i]
+            end = off + length
+            take = min(b, end)
+            out.append(bytes(src[src_off + pos - off:
+                                   src_off + take - off]))
+            pos = take
+            i += 1
+        return out[0] if len(out) == 1 else b"".join(out)
+
+    def materialise(self):
+        buf = bytearray(self.sa_len)
+        for off, length, src, src_off in self.pieces:
+            buf[off:off + length] = src[src_off:src_off + length]
+        return buf
+
+
+def load_rope(manifest, inline, sa_len):
+    """Validate a version 2 piece manifest and mmap its segments.
+    Anything that does not tile the SA exactly dies loudly: the
+    bytes were not sent, so there is no text to fall back to, and
+    chunking a program the manifest does not describe is the one
+    outcome worse than stopping."""
+    try:
+        if len(manifest) < 4:
+            raise ValueError("manifest too short")
+        n, = struct.unpack_from("<I", manifest, 0)
+        pos = 4
+        pieces = []
+        expect = 0
+        inline_off = 0
+        mmaps = {}
+        for _ in range(n):
+            kind = manifest[pos]
+            pos += 1
+            sa_off, length = struct.unpack_from("<QQ", manifest, pos)
+            pos += 16
+            if sa_off != expect or length < 0 \
+                    or sa_off + length > sa_len:
+                raise ValueError("pieces do not tile the SA at %d"
+                                 % expect)
+            if kind == 0:
+                if inline_off + length > len(inline):
+                    raise ValueError("inline bytes short")
+                pieces.append((sa_off, length,
+                               inline[inline_off:inline_off + length],
+                               0))
+                inline_off += length
+            elif kind == 1:
+                seg_off, path_len = struct.unpack_from("<QI", manifest,
+                                                       pos)
+                pos += 12
+                path = manifest[pos:pos + path_len].decode()
+                pos += path_len
+                if path not in mmaps:
+                    f = open(path, "rb")
+                    if os.fstat(f.fileno()).st_size < seg_off + length:
+                        raise ValueError("segment file %s shrank"
+                                         % path)
+                    mmaps[path] = mmap.mmap(f.fileno(), 0,
+                                            access=mmap.ACCESS_READ)
+                elif len(mmaps[path]) < seg_off + length:
+                    raise ValueError("segment file %s shrank" % path)
+                pieces.append((sa_off, length, mmaps[path], seg_off))
+            else:
+                raise ValueError("piece kind %d" % kind)
+            expect += length
+        if expect != sa_len or pos != len(manifest) \
+                or inline_off != len(inline):
+            raise ValueError("manifest ends at %d of %d SA bytes"
+                             % (expect, sa_len))
+        return RopeView(pieces, sa_len)
+    except (ValueError, IndexError, UnicodeDecodeError, OSError,
+            struct.error) as e:
+        die("split stream version 2 manifest unusable (%s); the "
+            "segment bytes were not sent, so there is no text to "
+            "fall back to" % e)
 
 
 def load_index(index_bytes, sa, sa_digest, sa_len=None):
@@ -1781,47 +1905,88 @@ def main():
         stream = sys.stdin.buffer
         header = stream.readline()
         head = header.split()
-        if len(head) != 4 or head[0] != b"ocaml-sa-split-stream" \
-                or head[1] != b"1":
+        if (len(head) not in (4, 5)
+                or head[0] != b"ocaml-sa-split-stream"
+                or head[1] not in (b"1", b"2")
+                or (head[1] == b"1") != (len(head) == 4)):
             die("stdin is not an ocaml-sa split stream (header %r); "
                 "the frontend writes it with --split-stream"
                 % header[:80])
         index_len, sa_len = int(head[2]), int(head[3])
-        index_bytes = b""
-        while len(index_bytes) < index_len:
-            part = stream.read(index_len - len(index_bytes))
-            if not part:
-                break
-            index_bytes += part
-        if len(index_bytes) != index_len:
-            die("split stream truncated: header promises %d index + "
-                "%d SA bytes, stdin gave %d index bytes"
-                % (index_len, sa_len, len(index_bytes)))
+        manifest_len = int(head[4]) if head[1] == b"2" else 0
+
+        def read_exact(n, what):
+            buf = b""
+            while len(buf) < n:
+                part = stream.read(n - len(buf))
+                if not part:
+                    break
+                buf += part
+            if len(buf) != n:
+                die("split stream truncated: header promises %d "
+                    "index + %d SA bytes, stdin gave %d %s bytes"
+                    % (index_len, sa_len, len(buf), what))
+            return buf
+
+        index_bytes = read_exact(index_len, "index")
+        if manifest_len:
+            # Version 2: manifest, then only the inline pieces.
+            # The segment slices stay in their file; load_rope
+            # mmaps them and validates the tiling.
+            manifest = read_exact(manifest_len, "manifest")
+            inline_len = 0
+            try:
+                n_pieces, = struct.unpack_from("<I", manifest, 0)
+                mpos = 4
+                for _ in range(n_pieces):
+                    kind = manifest[mpos]
+                    mpos += 1
+                    _, plen = struct.unpack_from("<QQ", manifest, mpos)
+                    mpos += 16
+                    if kind == 0:
+                        inline_len += plen
+                    elif kind == 1:
+                        _, path_len = struct.unpack_from(
+                            "<QI", manifest, mpos)
+                        mpos += 12 + path_len
+                    else:
+                        raise ValueError("piece kind %d" % kind)
+            except (ValueError, IndexError, struct.error) as e:
+                die("split stream version 2 manifest unreadable "
+                    "(%s)" % e)
+            inline = read_exact(inline_len, "inline")
+            t0 = time.time()
+            sa_bytes = load_rope(manifest, inline, sa_len)
+            sa_digest = None
+            build_stamp = None
+            drain = None
+            # fall through to the partition phase below
+        else:
         # The clock starts when the index lands: reading stdin
         # before that waits on the frontend, and counting its wall
         # as split time would make the stats lie in exactly the
         # builds this path exists to speed up. What follows --
         # parse, partition, and whatever of the SA transfer they
         # did not cover -- is this process's wall to report.
-        t0 = time.time()
-        sa_buf = bytearray(sa_len)
-        drained = [0]
+            t0 = time.time()
+            sa_buf = bytearray(sa_len)
+            drained = [0]
 
-        def drain_sa():
-            view = memoryview(sa_buf)
-            off = 0
-            while off < sa_len:
-                n = stream.readinto(view[off:])
-                if not n:
-                    break
-                off += n
-            drained[0] = off
+            def drain_sa():
+                view = memoryview(sa_buf)
+                off = 0
+                while off < sa_len:
+                    n = stream.readinto(view[off:])
+                    if not n:
+                        break
+                    off += n
+                drained[0] = off
 
-        drain = threading.Thread(target=drain_sa, daemon=True)
-        drain.start()
-        sa_bytes = None
-        sa_digest = None
-        build_stamp = None  # decided by the chunk digests below
+            drain = threading.Thread(target=drain_sa, daemon=True)
+            drain.start()
+            sa_bytes = None
+            sa_digest = None
+            build_stamp = None  # decided by the chunk digests below
     else:
         sa_bytes = open(a.sa, "rb").read()
         sa_len = len(sa_bytes)
@@ -1892,6 +2057,12 @@ def main():
         notes = partitioned["notes"]
         preamble = partitioned["preamble_end"]
     else:
+        if isinstance(sa_bytes, RopeView):
+            sys.stderr.write(
+                "ocaml-sa: separate: partition index refused on a "
+                "splice stream; materialising the SA from its "
+                "segment pieces and reading the text\n")
+            sa_bytes = sa_bytes.materialise()
         loaded = load_index(index_bytes, sa_bytes, sa_digest, sa_len)
         mark("load_index")
         source = "index" if loaded else "text"
@@ -1927,7 +2098,8 @@ def main():
         for it in items:
             it._sa = sa_bytes
     orders = None if partitioned else {it.name: it.order for it in items}
-    view = memoryview(sa_bytes)
+    view = sa_bytes if isinstance(sa_bytes, RopeView) \
+        else memoryview(sa_bytes)
     extern_names_all = None
 
     def all_extern_names():
