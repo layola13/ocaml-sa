@@ -79,6 +79,61 @@ module Ident_tbl = Hashtbl.Make (struct
   let hash id = Hashtbl.hash (Ident.name id)
 end)
 
+(* First-mention-order dedup for capture and binding id lists,
+   optionally dropping [exclude] ids or keeping only [only] ids.
+   The five call sites each spelled this as a [List.exists] scan
+   of the accumulator plus a tail append, quadratic in the id
+   count both ways. Small lists keep the scan (a table costs more
+   than it saves under a few dozen mentions, measured) but cons
+   onto a reversed accumulator instead of appending; past that
+   the seen/exclude/only sets move into tables. Order and
+   membership semantics are the old fold's exactly. *)
+let dedup_idents ?(exclude = []) ?only ids =
+  let mentions =
+    List.length ids + List.length exclude
+    + (match only with Some wanted -> List.length wanted | None -> 0)
+  in
+  if mentions <= 48 then begin
+    let acc = ref [] in
+    List.iter
+      (fun id ->
+        if
+          (not (List.exists (Ident.same id) exclude))
+          && (match only with
+              | Some wanted -> List.exists (Ident.same id) wanted
+              | None -> true)
+          && not (List.exists (Ident.same id) !acc)
+        then acc := id :: !acc)
+      ids;
+    List.rev !acc
+  end
+  else begin
+    let seen = Ident_tbl.create 64 in
+    List.iter (fun id -> Ident_tbl.replace seen id ()) exclude;
+    let wanted =
+      Option.map
+        (fun wanted ->
+          let tbl = Ident_tbl.create 64 in
+          List.iter (fun id -> Ident_tbl.replace tbl id ()) wanted;
+          tbl)
+        only
+    in
+    let acc = ref [] in
+    List.iter
+      (fun id ->
+        if
+          (match wanted with
+           | Some tbl -> Ident_tbl.mem tbl id
+           | None -> true)
+          && not (Ident_tbl.mem seen id)
+        then begin
+          Ident_tbl.add seen id ();
+          acc := id :: !acc
+        end)
+      ids;
+    List.rev !acc
+  end
+
 let timing_counters : (string, int ref) Hashtbl.t = Hashtbl.create 16
 let count_add label n =
   if timing_on then
@@ -4058,12 +4113,7 @@ let free_of_function params body =
                     (fun id -> not (List.exists (Ident.same id) ids))))
           cases
   in
-  List.fold_left
-    (fun acc id ->
-      if List.exists (Ident.same id) bound
-         || List.exists (Ident.same id) acc
-      then acc else acc @ [ id ])
-    [] all
+  dedup_idents ~exclude:bound all
 
 type code_def = {
   cd_ctx : unit_ctx;
@@ -5646,10 +5696,7 @@ and gen_cases f env scrut cases ~cont ~fallthrough =
             |> List.filter (fun id ->
                    not (List.exists (Ident.same id) bound)))
           cases
-        |> List.fold_left
-             (fun a id ->
-               if List.exists (Ident.same id) a then a else a @ [ id ])
-             []
+        |> dedup_idents
       in
       if List.exists (fun id -> lookup env id = None) caps then
         gen_cases_here f env scrut cases ~cont ~fallthrough
@@ -6449,14 +6496,8 @@ and gen_array_fill f env a items =
     List.fold_left
       (fun a chunk ->
         let caps =
-          List.fold_left
-            (fun acc (_, e) ->
-              List.fold_left
-                (fun acc id ->
-                  if List.exists (Ident.same id) acc then acc
-                  else acc @ [ id ])
-                acc (free_vars e))
-            [] chunk
+          dedup_idents
+            (List.concat_map (fun (_, e) -> free_vars e) chunk)
         in
         if List.exists (fun id -> lookup env id = None) caps then
           (* The outline's rule: a capture that is not a register
@@ -10329,9 +10370,7 @@ and gen_structure ?(m0 = empty_module) f env ~prefix ~mode structure =
           let env = gen_bindings f env rec_flag bindings in
           let ids =
             List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings
-            |> List.fold_left
-                 (fun a id -> if List.exists (Ident.same id) a then a else a @ [id])
-                 []
+            |> dedup_idents
           in
           let m =
             List.fold_left
@@ -25522,14 +25561,7 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
           free_of_items (List.concat_map (fun fr -> fr.fr_items) !stack)
         in
         let ids =
-          List.fold_left
-            (fun a (id, _) ->
-              if
-                List.exists (Ident.same id) a
-                || not (List.exists (Ident.same id) wanted)
-              then a
-              else a @ [ id ])
-            [] !env
+          dedup_idents ~only:wanted (List.map fst !env)
         in
         carry := Some ids;
         alloc_block g 0
