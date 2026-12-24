@@ -404,6 +404,15 @@ else
   echo "FAIL dce-cache"; sed 's/^/  /' "$WORK/dce_cache.log"
   fail=$((fail+1)); failed="$failed dce-cache"
 fi
+# Shape-gated DCE reuse: a literal edit reuses the saved kept set
+# and partition while the new literal lands in the product, and a
+# call-target edit moves the projection and falls back loudly.
+if python3 "$HERE/test/shape_dce.py" > "$WORK/shape_dce.log" 2>&1; then
+  echo "ok   shape-dce: $(tail -n 1 "$WORK/shape_dce.log")"; pass=$((pass+1))
+else
+  echo "FAIL shape-dce"; sed 's/^/  /' "$WORK/shape_dce.log"
+  fail=$((fail+1)); failed="$failed shape-dce"
+fi
 # Chunk identity from kept digests (index v3): every input the
 # identity might miss is a silent stale object, so the corpus walks
 # them -- body and dead-line edits, kept-set moves, slot regions,
