@@ -1996,7 +1996,305 @@ let insert_reloads_inner f text =
    return, behind a jump over it, rather than after it: appending
    [return 1] there would have hidden the carry and kept every
    carry field in the program alive. *)
+(* The add-x-0 copy, propagated where the text proves it is only a
+   name. A census of ococ 0.1.192's final SA (37,425 functions,
+   6.42M instruction lines) put the frontend fixed tax at 3.17M
+   lines, and the largest pool a frontend pass can still take
+   whole is the copy: 158,532 [dest = add src, 0] lines, each
+   binding a named value register to a temp the generator had just
+   computed, with 91,745 mirror stores and 115,781 reload loads
+   riding on the destination name. The backend's copy propagation
+   can drop the line in the regalloc tier, but it cannot know
+   which copies carry a GC root and which carry an immediate, so
+   the mirror and reload cascade is frontend knowledge or nobody's.
+
+   This pass runs on the finished body, before the reload pass,
+   where the kinds and slots are still in hand. Two subsets, both
+   proved from the text of this one function:
+
+   - Rename. [dest] is defined once, by the copy; [src] is never
+     used or defined after it. Every later use of [dest] spells
+     [src], the copy line goes, and the root duty moves with the
+     name: [src] takes [dest]'s shadow slot (or keeps its own, and
+     [dest]'s mirror store goes as the duplicate it then is), and
+     [src]'s kind becomes the value kind the copy declared. The
+     reload pass then reloads [src] exactly where it would have
+     reloaded [dest], from the same slot. Chains resolve to the
+     first temp. 90,558 of the 158,532 copies qualify on the final
+     text; the rest are join registers defined in both arms, a
+     source still in use, or a shared constant.
+   - Immediate. [src] is provably a tagged immediate -- an odd
+     constant register, an odd literal, a tag pattern
+     ([shl] then [add 1], or [or 1]), or a copy of one of those --
+     and [dest] is defined once. An immediate does not move, so it
+     needs no root and no reload: the copy and [dest]'s mirror
+     store go, later uses spell [src], and [dest] leaves the kind
+     and slot tables so the reload pass never refreshes it. The
+     register itself is preserved across calls by the backend's
+     own slot, and the bits are the same bits after any collection.
+     Most immediate copies are join registers (one arm constant,
+     one arm a block) and stay; the single-definition subset is
+     about 5,400 copies with 2,800 mirror stores and 4,200 reload
+     loads on the final text.
+
+   The line count is spent either way, as the call-facts deletions
+   spend theirs, so no function changes outlining shape because its
+   copies got slimmer. OCAML_SA_NO_COPY_PROP=1 keeps every copy,
+   which is how the two sides of the measurement run out of one
+   binary; the switch is in the unit-cache flags key and the
+   frontend cache's environment list for the same reason the tick
+   shape is. *)
+let copy_prop_on = Sys.getenv_opt "OCAML_SA_NO_COPY_PROP" = None
+
+let copy_prop f text =
+  if not copy_prop_on then text
+  else begin
+    let lines = Array.of_list (String.split_on_char '\n' text) in
+    let n = Array.length lines in
+    let is_start c =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+    in
+    let is_ident c = is_start c || (c >= '0' && c <= '9') in
+    (* Per-register facts read off the text once: definition count,
+       last definition and use lines, and the definitions
+       themselves for the immediate proof. *)
+    let def_count = Hashtbl.create 64 in
+    let last_def = Hashtbl.create 64 in
+    let last_use = Hashtbl.create 64 in
+    let defs = Hashtbl.create 64 in
+    let mirror_lines = Hashtbl.create 64 in
+    let copies = ref [] in
+    let bump tbl k =
+      Hashtbl.replace tbl k (1 + Option.value (Hashtbl.find_opt tbl k) ~default:0)
+    in
+    for i = 0 to n - 1 do
+      let s = lines.(i) in
+      let len = String.length s in
+      let a = ref 0 in
+      while !a < len && s.[!a] = ' ' do incr a done;
+      (* Uses: every identifier token on the line. Call targets and
+         labels land in the table too; they are never copy sources,
+         so the extra entries cost a hash slot and nothing else. A
+         line with a quote is left alone entirely: a name inside a
+         literal is not a use, and renaming it would edit data. *)
+      if not (String.contains s '"') then begin
+        let j = ref !a in
+        while !j < len do
+          if is_start s.[!j] then begin
+            let k = ref !j in
+            while !k < len && is_ident s.[!k] do incr k done;
+            Hashtbl.replace last_use (String.sub s !j (!k - !j)) i;
+            j := !k
+          end
+          else incr j
+        done;
+        (* Definition: [reg = rhs] with the generator's spacing. *)
+        if !a < len && is_start s.[!a] then begin
+          let k = ref !a in
+          while !k < len && is_ident s.[!k] do incr k done;
+          if !k + 3 < len && s.[!k] = ' ' && s.[!k + 1] = '='
+             && s.[!k + 2] = ' ' then begin
+            let reg = String.sub s !a (!k - !a) in
+            let rhs = String.sub s (!k + 3) (len - !k - 3) in
+            bump def_count reg;
+            Hashtbl.replace last_def reg i;
+            let old =
+              Option.value (Hashtbl.find_opt defs reg) ~default:[]
+            in
+            Hashtbl.replace defs reg ((i, rhs) :: old);
+            if starts_at rhs 0 "add " && String.length rhs > 8
+               && starts_at rhs (String.length rhs - 3) ", 0" then begin
+              let src =
+                String.sub rhs 4 (String.length rhs - 7)
+              in
+              if String.length src > 0 && is_start src.[0]
+                 && String.for_all is_ident src then
+                copies := (i, reg, src) :: !copies
+            end
+          end
+        end;
+        (* Mirror store: [store v_sh+N, reg] and nothing else. *)
+        if starts_at s !a "store v_sh+" then begin
+          match String.index_from_opt s !a ',' with
+          | Some c when c + 2 < len ->
+              let reg = String.sub s (c + 2) (len - c - 2) in
+              if String.length reg > 0 && String.for_all is_ident reg
+              then begin
+                let old =
+                  Option.value (Hashtbl.find_opt mirror_lines reg)
+                    ~default:[]
+                in
+                Hashtbl.replace mirror_lines reg (i :: old)
+              end
+          | _ -> ()
+        end
+      end
+    done;
+    match !copies with
+    | [] -> text
+    | copies ->
+        let reserved r =
+          r = "v_gc" || r = "v_sh" || r = "v_shs" || r = "v_sht"
+          || r = "v_ab" || r = f.bounce
+          || starts_at r 0 "v_args_"
+        in
+        let const_val = Hashtbl.create 8 in
+        Hashtbl.iter
+          (fun v name -> Hashtbl.replace const_val name v) f.const_regs;
+        let last_def_before r before =
+          match Hashtbl.find_opt defs r with
+          | None -> None
+          | Some ds ->
+              List.find_opt (fun (i, _) -> i < before) ds
+        in
+        let rec imm_src r before depth =
+          if depth > 8 then false
+          else
+            match Hashtbl.find_opt const_val r with
+            | Some v -> Int64.rem v 2L <> 0L
+            | None -> (
+                match last_def_before r before with
+                | None -> false
+                | Some (i, rhs) -> (
+                    match Int64.of_string_opt rhs with
+                    | Some v -> Int64.rem v 2L <> 0L
+                    | None ->
+                        if starts_at rhs 0 "or "
+                           && starts_at rhs (String.length rhs - 3) ", 1"
+                        then true
+                        else if starts_at rhs 0 "add "
+                                && starts_at rhs
+                                     (String.length rhs - 3) ", 0"
+                        then
+                          imm_src
+                            (String.sub rhs 4 (String.length rhs - 7))
+                            i (depth + 1)
+                        else if starts_at rhs 0 "add "
+                                && starts_at rhs
+                                     (String.length rhs - 3) ", 1"
+                        then
+                          let x =
+                            String.sub rhs 4 (String.length rhs - 7)
+                          in
+                          match last_def_before x i with
+                          | Some (_, xrhs) ->
+                              starts_at xrhs 0 "shl "
+                              && starts_at xrhs
+                                   (String.length xrhs - 3) ", 1"
+                          | None -> false
+                        else false))
+        in
+        (* dest -> (src, copy line, immediate?) for the copies that
+           qualify. *)
+        let rename = Hashtbl.create 64 in
+        List.iter
+          (fun (i, dest, src) ->
+            let dest_kind = Hashtbl.find_opt f.reg_kind dest in
+            let src_kind = Hashtbl.find_opt f.reg_kind src in
+            let common =
+              Option.value (Hashtbl.find_opt def_count dest) ~default:0
+              = 1
+              && dest <> src && not (reserved dest)
+              && not (starts_at dest 0 "v_k")
+              && not (Hashtbl.mem f.carry_fields dest)
+              && dest_kind <> None && not (reserved src)
+              && Option.value (Hashtbl.find_opt last_def src) ~default:(-1)
+                 <= i
+            in
+            if common then begin
+              if imm_src src i 0 then
+                Hashtbl.replace rename dest (src, i, true)
+              else if
+                (not (starts_at src 0 "v_k"))
+                && Option.value (Hashtbl.find_opt last_use src) ~default:(-1)
+                   = i
+                && not (src_kind = Some Value && dest_kind = Some Raw)
+              then Hashtbl.replace rename dest (src, i, false)
+            end)
+          copies;
+        if Hashtbl.length rename = 0 then text
+        else begin
+          let rec ultimate r depth =
+            if depth > 64 then r
+            else
+              match Hashtbl.find_opt rename r with
+              | Some (src, _, _) -> ultimate src (depth + 1)
+              | None -> r
+          in
+          let deleted = Array.make n false in
+          (* Slot and kind duty, settled before the text moves. A
+             rename chain's ultimate source takes the first slot any
+             destination in the chain held, unless it already has
+             one of its own; an immediate destination's slot is
+             simply vacated for DCE's colouring to reuse. *)
+          let ult_slot_taken = Hashtbl.create 16 in
+          let entries =
+            Hashtbl.fold (fun dest v acc -> (dest, v) :: acc) rename []
+            |> List.sort (fun (_, (_, a, _)) (_, (_, b, _)) -> compare a b)
+          in
+          List.iter
+            (fun (dest, (src, i, imm)) ->
+              deleted.(i) <- true;
+              let ult = ultimate src 0 in
+              let mirrors =
+                Option.value (Hashtbl.find_opt mirror_lines dest)
+                  ~default:[]
+              in
+              if imm then List.iter (fun m -> deleted.(m) <- true) mirrors
+              else if Hashtbl.mem f.shadow_slots ult then
+                List.iter (fun m -> deleted.(m) <- true) mirrors
+              else begin
+                match Hashtbl.find_opt f.shadow_slots dest with
+                | Some slot when not (Hashtbl.mem ult_slot_taken ult) ->
+                    Hashtbl.add ult_slot_taken ult ();
+                    Hashtbl.replace f.shadow_slots ult slot
+                | _ -> ()
+              end;
+              if not imm
+                 && Hashtbl.find_opt f.reg_kind dest = Some Value then
+                Hashtbl.replace f.reg_kind ult Value;
+              Hashtbl.remove f.reg_kind dest;
+              Hashtbl.remove f.shadow_slots dest)
+            entries;
+          (* Rewrite: drop the deleted lines, spell every renamed
+             destination as its ultimate source after the copy. *)
+          let b = Buffer.create (String.length text) in
+          for i = 0 to n - 1 do
+            if not deleted.(i) then begin
+              let s = lines.(i) in
+              if String.contains s '"' then begin
+                Buffer.add_string b s;
+                if i < n - 1 then Buffer.add_char b '\n'
+              end
+              else begin
+                let len = String.length s in
+                let j = ref 0 in
+                while !j < len do
+                  if is_start s.[!j] then begin
+                    let k = ref !j in
+                    while !k < len && is_ident s.[!k] do incr k done;
+                    let tok = String.sub s !j (!k - !j) in
+                    (match Hashtbl.find_opt rename tok with
+                     | Some (_, ci, _) when i > ci ->
+                         Buffer.add_string b (ultimate tok 0)
+                     | _ -> Buffer.add_substring b s !j (!k - !j));
+                    j := !k
+                  end
+                  else begin
+                    Buffer.add_char b s.[!j];
+                    incr j
+                  end
+                done;
+                if i < n - 1 then Buffer.add_char b '\n'
+              end
+            end
+          done;
+          Buffer.contents b
+        end
+  end
+
 let insert_reloads f text =
+  let text = copy_prop f text in
   time_it "gen:reloads" (fun () ->
       if !rl_scratch_on then insert_reloads_inner f text
       else begin
@@ -31613,6 +31911,7 @@ let () =
              reason: a unit cached with the restore and check
              dropped must not serve the side that keeps them. *)
           (if call_facts then "call-facts" else "no-call-facts");
+          (if copy_prop_on then "copy-prop" else "no-copy-prop");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with

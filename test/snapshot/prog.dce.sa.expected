@@ -6685,8 +6685,7 @@ L_POK_66:
     t66 = call @ocaml_lit_string(v_b_840, 19632, &OCAML_STR_Ocaml_sa_runtime_33, 19)
     return t66
 L_NEXT_65:
-    v_n_842 = add v_arg_841, 0
-    t68 = ashr v_n_842, 1
+    t68 = ashr v_arg_841, 1
     t67 = call @ocaml_i64_to_string(t68)
     store v_sh+0, t67
     t69 = call @ocaml_lit_string(v_b_840, 19640, &OCAML_STR_Ocaml_sa_runtime_34, 14)
@@ -6813,12 +6812,10 @@ L_POK_4:
     br t6 -> L_POK_5, L_NEXT_3
 L_POK_5:
     t7 = load v_a_919+0
+    store v_sh+16, t7
     t8 = load v_a_919+8
-    v_x_921 = add t7, 0
-    store v_sh+16, v_x_921
-    v_r_922 = add t8, 0
-    store v_sh+24, v_r_922
-    store v_ab+0, v_r_922
+    store v_sh+24, t8
+    store v_ab+0, t8
     v_b_920 = load v_sh+8
     store v_ab+8, v_b_920
     v_thr_append_918 = load v_sh+0
@@ -6826,8 +6823,8 @@ L_POK_5:
     store v_sh+0, t11
     store v_gc+40, v_sht
     t15 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
-    v_x_921 = load v_sh+16
-    store t15+0, v_x_921
+    t7 = load v_sh+16
+    store t15+0, t7
     t11 = load v_sh+0
     store t15+8, t11
     return t15
@@ -6932,15 +6929,13 @@ L_POK_4:
 L_POK_5:
     t16 = load t1+0
     t17 = load t1+8
-    v_id_946 = add t16, 0
-    v_rest_947 = add t17, 0
     t18 = add v_m_945, 24
-    call @ocaml_modify_st(v_gc, t18, v_rest_947)
+    call @ocaml_modify_st(v_gc, t18, t17)
     t21 = add v_m_945, 8
-    call @ocaml_modify_st(v_gc, t21, v_id_946)
+    call @ocaml_modify_st(v_gc, t21, t16)
     t25 = add v_m_945, 16
     call @ocaml_modify_st(v_gc, t25, v_k3)
-    store v_b_943+8376, v_id_946
+    store v_b_943+8376, t16
     store v_b_943+8, v_thr_wake_raw_944
     store v_b_943+16, 1
     store v_b_943+0, 1
@@ -7002,11 +6997,10 @@ L_SH_GO:
 L_XO_1:
     t9 = add t7, 32
     call @ocaml_modify_st(v_gc, t9, t7)
-    v_go_1046 = add t7, 0
     v_thr_vanished_1044 = load v_sh+0
     t11 = load v_thr_vanished_1044+0
     store v_b_1043+8376, t11
-    store v_b_1043+8, v_go_1046
+    store v_b_1043+8, t7
     store v_b_1043+16, 1
     store v_b_1043+0, 1
     return 1
@@ -7034,15 +7028,15 @@ L_SH_GO:
     v_thr_is_vanished_1185 = load v_clos_1181+32
     store v_sh+40, v_thr_is_vanished_1185
     v_thr_append_1186 = load v_clos_1181+40
-    store v_sh+16, v_thr_append_1186
+    store v_sh+24, v_thr_append_1186
     v_thr_park_raw_1187 = load v_clos_1181+48
-    store v_sh+24, v_thr_park_raw_1187
+    store v_sh+32, v_thr_park_raw_1187
     v_thr_mutex_release_1188 = load v_clos_1181+56
-    store v_sh+8, v_thr_mutex_release_1188
+    store v_sh+0, v_thr_mutex_release_1188
     v_c_1189 = load v_args_1182+0
-    store v_sh+32, v_c_1189
+    store v_sh+16, v_c_1189
     v_f_1190 = load v_args_1182+8
-    store v_sh+0, v_f_1190
+    store v_sh+8, v_f_1190
     t117 = load v_b_1183+16568
     t117 = sub t117, 1
     store v_b_1183+16568, t117
@@ -7050,35 +7044,33 @@ L_SH_GO:
 L_TICK_41:
     call @ocaml_thr_tick()
 L_TICKOK_42:
-    v_c_1189 = load v_sh+32
+    v_c_1189 = load v_sh+16
     t1 = load v_c_1189+48
-    v_m_1191 = add t1, 0
-    store v_sh+32, v_m_1191
+    store v_sh+16, t1
     store v_ab+0, v_k1
     v_thr_current_id_1184 = load v_sh+48
     t5 = call @ocaml_fn_thr_current_id__Ocaml_sa_runtime_49(v_thr_current_id_1184, v_ab, v_b_1183)
+    store v_sh+48, t5
     store v_gc+40, v_sht
     t7 = load v_b_1183+24
     br t7 -> L_XR, L_XO_3
 L_XO_3:
-    v_me_1192 = add t5, 0
-    store v_sh+48, v_me_1192
-    v_m_1191 = load v_sh+32
-    t9 = load v_m_1191+8
+    t1 = load v_sh+16
+    t9 = load t1+8
     t10 = sge t9, v_k1
     t11 = shl t10, 1
     t12 = add t11, 1
     t13 = ashr t12, 1
     br t13 -> L_RHS_4, L_SHORT_5
 L_RHS_4:
-    t15 = load v_m_1191+8
-    t16 = ne t15, v_me_1192
+    t15 = load t1+8
+    t16 = ne t15, t5
     t17 = shl t16, 1
     t18 = add t17, 1
     t19 = ashr t18, 1
     br t19 -> L_RHS_7, L_SHORT_8
 L_RHS_7:
-    t21 = load v_m_1191+8
+    t21 = load t1+8
     store v_sh+56, t21
     store v_ab+0, t21
     v_thr_is_vanished_1185 = load v_sh+40
@@ -7105,26 +7097,26 @@ L_JOIN_6:
     t27 = ashr t14, 1
     br t27 -> L_THEN_13, L_ELSE_14
 L_THEN_13:
-    v_m_1191 = load v_sh+32
-    t30 = add v_m_1191, 8
+    t1 = load v_sh+16
+    t30 = add t1, 8
     call @ocaml_modify_st(v_gc, t30, v_k2)
-    t34 = add v_m_1191, 16
+    t34 = add t1, 16
     call @ocaml_modify_st(v_gc, t34, v_k1)
-    t38 = add v_m_1191, 24
+    t38 = add t1, 24
     call @ocaml_modify_st(v_gc, t38, v_k1)
     jmp L_JOIN_15
 L_ELSE_14:
 L_JOIN_15:
-    v_m_1191 = load v_sh+32
-    t42 = load v_m_1191+8
-    v_me_1192 = load v_sh+48
-    t43 = eq t42, v_me_1192
+    t1 = load v_sh+16
+    t42 = load t1+8
+    t5 = load v_sh+48
+    t43 = eq t42, t5
     t44 = shl t43, 1
     t45 = add t44, 1
     t46 = ashr t45, 1
     br t46 -> L_THEN_16, L_ELSE_17
 L_THEN_16:
-    t49 = load v_m_1191+16
+    t49 = load t1+16
     t50 = ashr t49, 1
     t51 = ashr v_k3, 1
     t52 = add t50, t51
@@ -7132,47 +7124,47 @@ L_THEN_16:
     t54 = ashr t53, 1
     t55 = shl t54, 1
     t56 = add t55, 1
-    t57 = add v_m_1191, 16
+    t57 = add t1, 16
     call @ocaml_modify_st(v_gc, t57, t56)
     jmp L_JOIN_18
 L_ELSE_17:
-    t61 = load v_m_1191+8
+    t61 = load t1+8
     t62 = slt t61, v_k1
     t63 = shl t62, 1
     t64 = add t63, 1
     t65 = ashr t64, 1
     br t65 -> L_THEN_19, L_ELSE_20
 L_THEN_19:
-    t67 = add v_m_1191, 8
-    call @ocaml_modify_st(v_gc, t67, v_me_1192)
-    t71 = add v_m_1191, 16
+    t67 = add t1, 8
+    call @ocaml_modify_st(v_gc, t67, t5)
+    t71 = add t1, 16
     call @ocaml_modify_st(v_gc, t71, v_k3)
     jmp L_JOIN_21
 L_ELSE_20:
     t76 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
     store v_sh+40, t76
-    v_me_1192 = load v_sh+48
-    store t76+0, v_me_1192
+    t5 = load v_sh+48
+    store t76+0, t5
     store t76+8, v_k1
     t77 = load v_b_1183+24
     br t77 -> L_XR, L_XO_22
 L_XO_22:
-    v_m_1191 = load v_sh+32
-    t78 = load v_m_1191+24
+    t1 = load v_sh+16
+    t78 = load t1+24
     store v_sh+48, t78
     store v_ab+0, t78
     store v_ab+8, t76
-    v_thr_append_1186 = load v_sh+16
+    v_thr_append_1186 = load v_sh+24
     t81 = call @ocaml_fn_thr_append__Ocaml_sa_runtime_56(v_thr_append_1186, v_ab, v_b_1183)
     store v_gc+40, v_sht
     t83 = load v_b_1183+24
     br t83 -> L_XR, L_XO_25
 L_XO_25:
-    v_m_1191 = load v_sh+32
-    t84 = add v_m_1191, 24
+    t1 = load v_sh+16
+    t84 = add t1, 24
     call @ocaml_modify_st(v_gc, t84, t81)
     store v_ab+0, v_k1
-    v_thr_park_raw_1187 = load v_sh+24
+    v_thr_park_raw_1187 = load v_sh+32
     t90 = call @ocaml_fn_thr_park_raw__Ocaml_sa_runtime_47(v_thr_park_raw_1187, v_ab, v_b_1183)
     store v_gc+40, v_sht
 L_JOIN_21:
@@ -7180,47 +7172,44 @@ L_JOIN_18:
     t93 = &VT_ocaml_fn_unlock__Ocaml_sa_runtime_326
     t94 = load t93+0
     t95 = load v_b_1183+176
-    store v_sh+16, t95
+    store v_sh+32, t95
     t98 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+24, t98
     store t98+0, t94
     store t98+8, v_k4
-    t95 = load v_sh+16
+    t95 = load v_sh+32
     store t98+16, t95
-    v_m_1191 = load v_sh+32
-    store t98+24, v_m_1191
-    v_thr_mutex_release_1188 = load v_sh+8
+    t1 = load v_sh+16
+    store t98+24, t1
+    v_thr_mutex_release_1188 = load v_sh+0
     store t98+32, v_thr_mutex_release_1188
     t99 = load v_b_1183+24
     br t99 -> L_XR, L_XO_29
 L_XO_29:
-    v_unlock_1193 = add t98, 0
-    store v_sh+8, v_unlock_1193
     store v_ab+0, v_k1
-    v_f_1190 = load v_sh+0
+    v_f_1190 = load v_sh+8
     t101 = call @ocaml_apply(v_f_1190, v_ab, 1, v_b_1183)
+    store v_sh+0, t101
     t102 = load v_b_1183+24
     br t102 -> L_MHANDLER_30, L_XO_31
 L_XO_31:
-    v_v_1194 = add t101, 0
-    store v_sh+0, v_v_1194
     store v_ab+0, v_k1
-    v_unlock_1193 = load v_sh+8
-    t106 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(v_unlock_1193, v_ab, v_b_1183)
+    t98 = load v_sh+24
+    t106 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(t98, v_ab, v_b_1183)
     t107 = load v_b_1183+0
     br t107 -> L_BOUNCE_33, L_BOUNCEOK_34
 L_BOUNCE_33:
     t106 = call @ocaml_run_bounce(v_b_1183)
 L_BOUNCEOK_34:
-    v_v_1194 = load v_sh+0
-    return v_v_1194
+    t101 = load v_sh+0
+    return t101
 L_MHANDLER_30:
     store v_b_1183+24, 0
     t109 = load v_b_1183+32
-    v_e_1195 = add t109, 0
-    store v_sh+0, v_e_1195
+    store v_sh+0, t109
     store v_ab+0, v_k1
-    v_unlock_1193 = load v_sh+8
-    t113 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(v_unlock_1193, v_ab, v_b_1183)
+    t98 = load v_sh+24
+    t113 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(t98, v_ab, v_b_1183)
     t114 = load v_b_1183+0
     br t114 -> L_BOUNCE_37, L_BOUNCEOK_38
 L_BOUNCE_37:
@@ -7229,8 +7218,8 @@ L_BOUNCEOK_38:
     t115 = load v_b_1183+24
     br t115 -> L_XR, L_XO_39
 L_XO_39:
-    v_e_1195 = load v_sh+0
-    store v_b_1183+32, v_e_1195
+    t109 = load v_sh+0
+    store v_b_1183+32, t109
     store v_b_1183+24, 1
     return 1
 L_DEAD_40:
@@ -7279,8 +7268,7 @@ L_TICKOK_14:
     br t7 -> L_XR, L_XO_3
 L_XO_3:
     t8 = load t5+0
-    v_pos_1204 = add t8, 0
-    store v_sh+24, v_pos_1204
+    store v_sh+24, t8
     store v_ab+0, v_k1
     v_thr_mutex_create_1202 = load v_sh+32
     t13 = call @ocaml_fn_thr_mutex_create__Ocaml_sa_runtime_59(v_thr_mutex_create_1202, v_ab, v_b_1198)
@@ -7300,8 +7288,8 @@ L_XO_8:
     store t25+0, v_fd_1203
     t21 = load v_sh+8
     store t25+8, t21
-    v_pos_1204 = load v_sh+24
-    store t25+16, v_pos_1204
+    t8 = load v_sh+24
+    store t25+16, t8
     store t25+24, v_k1
     store t25+32, v_k1
     store t25+40, v_k2
@@ -7359,8 +7347,7 @@ L_RECUR:
     t5 = load v_b_1218+24
     br t5 -> L_XR, L_XO_3
 L_XO_3:
-    v_r_1226 = add t3, 0
-    t7 = eq v_r_1226, v_k1
+    t7 = eq t3, v_k1
     t8 = shl t7, 1
     t9 = add t8, 1
     t10 = ashr t9, 1
@@ -7398,7 +7385,7 @@ L_TICK_9:
 L_TICKOK_10:
     jmp L_RECUR
 L_TELSE_5:
-    t25 = eq v_r_1226, v_k3
+    t25 = eq t3, v_k3
     t26 = shl t25, 1
     t27 = add t26, 1
     t28 = ashr t27, 1
@@ -7411,7 +7398,7 @@ L_TTHEN_11:
 L_DEAD_13:
     return v_k2
 L_TELSE_12:
-    return v_r_1226
+    return t3
 L_XR:
     return 1
 
@@ -7419,24 +7406,25 @@ L_XR:
 L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_1229+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -6)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
 L_SH_GO:
     store v_sh+32, 0
+    store v_sh+40, 0
     v_gc = load v_b_1229+16576
-    v_sht = add v_sh, 40
+    v_sht = add v_sh, 48
     v_k1 = 1
     v_k2 = 72057594037927943
     v_write_once_1230 = load v_clos_1227+24
-    store v_sh+8, v_write_once_1230
+    store v_sh+0, v_write_once_1230
     v_bytes_blit_1231 = load v_clos_1227+32
-    store v_sh+16, v_bytes_blit_1231
+    store v_sh+8, v_bytes_blit_1231
     v_sys_error_1232 = load v_clos_1227+40
-    store v_sh+24, v_sys_error_1232
+    store v_sh+16, v_sys_error_1232
     v_oc_1233 = load v_args_1228+0
-    store v_sh+0, v_oc_1233
+    store v_sh+24, v_oc_1233
     t47 = load v_b_1229+16568
     t47 = sub t47, 1
     store v_b_1229+16568, t47
@@ -7444,7 +7432,7 @@ L_SH_GO:
 L_TICK_10:
     call @ocaml_thr_tick()
 L_TICKOK_11:
-    v_oc_1233 = load v_sh+0
+    v_oc_1233 = load v_sh+24
     t2 = load v_oc_1233+0
     t3 = slt t2, v_k1
     t4 = shl t3, 1
@@ -7471,17 +7459,18 @@ L_TELSE_5:
     t18 = load v_b_1229+176
     store v_sh+32, t18
     t21 = call @ocaml_alloc_st(v_gc, 8, 247, 0)
+    store v_sh+40, t21
     store t21+0, t17
     store t21+8, v_k2
     t18 = load v_sh+32
     store t21+16, t18
-    v_oc_1233 = load v_sh+0
+    v_oc_1233 = load v_sh+24
     store t21+24, v_oc_1233
-    v_write_once_1230 = load v_sh+8
+    v_write_once_1230 = load v_sh+0
     store t21+32, v_write_once_1230
-    v_bytes_blit_1231 = load v_sh+16
+    v_bytes_blit_1231 = load v_sh+8
     store t21+40, v_bytes_blit_1231
-    v_sys_error_1232 = load v_sh+24
+    v_sys_error_1232 = load v_sh+16
     store t21+48, v_sys_error_1232
     store t21+56, v_k1
     t22 = load v_b_1229+24
@@ -7489,10 +7478,8 @@ L_TELSE_5:
 L_XO_6:
     t23 = add t21, 56
     call @ocaml_modify_st(v_gc, t23, t21)
-    v_go_1234 = add t21, 0
-    store v_sh+8, v_go_1234
     store v_ab+0, v_k1
-    t28 = call @ocaml_fn_go__Ocaml_sa_runtime_327(v_go_1234, v_ab, v_b_1229)
+    t28 = call @ocaml_fn_go__Ocaml_sa_runtime_327(t21, v_ab, v_b_1229)
     store v_gc+40, v_sht
     t29 = load v_b_1229+0
     br t29 -> L_BOUNCE_7, L_BOUNCEOK_8
@@ -7502,7 +7489,7 @@ L_BOUNCEOK_8:
     t30 = load v_b_1229+24
     br t30 -> L_XR, L_XO_9
 L_XO_9:
-    v_oc_1233 = load v_sh+0
+    v_oc_1233 = load v_sh+24
     t31 = load v_oc_1233+24
     t32 = load v_oc_1233+16
     t33 = ashr t32, 1
@@ -7612,9 +7599,8 @@ L_SH_GO:
 L_XO_1:
     t9 = add t7, 72
     call @ocaml_modify_st(v_gc, t9, t7)
-    v_go_1250 = add t7, 0
     store v_b_1243+8376, v_k1
-    store v_b_1243+8, v_go_1250
+    store v_b_1243+8, t7
     store v_b_1243+16, 1
     store v_b_1243+0, 1
     return 1
@@ -7749,9 +7735,8 @@ L_TELSE_6:
 L_XO_10:
     t41 = add t39, 80
     call @ocaml_modify_st(v_gc, t41, t39)
-    v_go_1263 = add t39, 0
     store v_b_1253+8376, v_k1
-    store v_b_1253+8, v_go_1263
+    store v_b_1253+8, t39
     store v_b_1253+16, 1
     store v_b_1253+0, 1
     return 1
@@ -7872,13 +7857,12 @@ L_TTHEN_3:
     store v_ab+0, v_k3
     v_bytes_create_1277 = load v_sh+40
     t14 = call @ocaml_fn_bytes_create__Ocaml_sa_runtime_1(v_bytes_create_1277, v_ab, v_b_1275)
+    store v_sh+32, t14
     store v_gc+40, v_sht
     t16 = load v_b_1275+24
     br t16 -> L_XR, L_XO_7
 L_XO_7:
-    v_b_1284 = add t14, 0
-    store v_sh+32, v_b_1284
-    store v_ab+0, v_b_1284
+    store v_ab+0, t14
     store v_ab+8, v_k1
     v_c_1283 = load v_sh+16
     store v_ab+16, v_c_1283
@@ -7886,8 +7870,8 @@ L_XO_7:
     t20 = call @ocaml_fn_bytes_unsafe_set__Ocaml_sa_runtime_4(v_bytes_unsafe_set_1278, v_ab, v_b_1275)
     v_oc_1282 = load v_sh+8
     store v_ab+0, v_oc_1282
-    v_b_1284 = load v_sh+32
-    store v_ab+8, v_b_1284
+    t14 = load v_sh+32
+    store v_ab+8, t14
     store v_ab+16, v_k1
     store v_ab+24, v_k3
     v_write_all_1279 = load v_sh+24
@@ -8063,22 +8047,23 @@ L_XR:
 L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_1649+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
 L_SH_GO:
-    store v_sh+8, 0
+    store v_sh+0, 0
     store v_sh+24, 0
+    store v_sh+32, 0
     v_gc = load v_b_1649+16576
-    v_sht = add v_sh, 32
+    v_sht = add v_sh, 40
     v_k1 = 1
     v_k2 = 144115188075855879
     v_k3 = 72057594037927943
     v_flush_1650 = load v_clos_1647+24
-    store v_sh+16, v_flush_1650
+    store v_sh+8, v_flush_1650
     v_out_channels_1651 = load v_clos_1647+32
-    store v_sh+0, v_out_channels_1651
+    store v_sh+16, v_out_channels_1651
     t28 = load v_b_1649+16568
     t28 = sub t28, 1
     store v_b_1649+16568, t28
@@ -8089,11 +8074,12 @@ L_TICKOK_7:
     t2 = &VT_ocaml_fn_rev__Ocaml_sa_runtime_346
     t3 = load t2+0
     t4 = load v_b_1649+176
-    store v_sh+8, t4
+    store v_sh+24, t4
     t7 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+0, t7
     store t7+0, t3
     store t7+8, v_k2
-    t4 = load v_sh+8
+    t4 = load v_sh+24
     store t7+16, t4
     store t7+24, v_k1
     t8 = load v_b_1649+24
@@ -8101,18 +8087,17 @@ L_TICKOK_7:
 L_XO_1:
     t9 = add t7, 24
     call @ocaml_modify_st(v_gc, t9, t7)
-    v_rev_1653 = add t7, 0
-    store v_sh+8, v_rev_1653
     t12 = &VT_ocaml_fn_go__Ocaml_sa_runtime_347
     t13 = load t12+0
     t14 = load v_b_1649+176
-    store v_sh+24, t14
+    store v_sh+32, t14
     t17 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+24, t17
     store t17+0, t13
     store t17+8, v_k3
-    t14 = load v_sh+24
+    t14 = load v_sh+32
     store t17+16, t14
-    v_flush_1650 = load v_sh+16
+    v_flush_1650 = load v_sh+8
     store t17+24, v_flush_1650
     store t17+32, v_k1
     t18 = load v_b_1649+24
@@ -8120,22 +8105,20 @@ L_XO_1:
 L_XO_2:
     t19 = add t17, 32
     call @ocaml_modify_st(v_gc, t19, t17)
-    v_go_1654 = add t17, 0
-    store v_sh+16, v_go_1654
-    v_out_channels_1651 = load v_sh+0
+    v_out_channels_1651 = load v_sh+16
     t21 = load v_out_channels_1651+0
-    store v_sh+0, t21
+    store v_sh+8, t21
     store v_ab+0, v_k1
     store v_ab+8, t21
-    v_rev_1653 = load v_sh+8
-    t25 = call @ocaml_fn_rev__Ocaml_sa_runtime_346(v_rev_1653, v_ab, v_b_1649)
+    t7 = load v_sh+0
+    t25 = call @ocaml_fn_rev__Ocaml_sa_runtime_346(t7, v_ab, v_b_1649)
     store v_gc+40, v_sht
     t27 = load v_b_1649+24
     br t27 -> L_XR, L_XO_5
 L_XO_5:
     store v_b_1649+8376, t25
-    v_go_1654 = load v_sh+16
-    store v_b_1649+8, v_go_1654
+    t17 = load v_sh+24
+    store v_b_1649+8, t17
     store v_b_1649+16, 1
     store v_b_1649+0, 1
     return 1
@@ -8403,17 +8386,15 @@ L_POK_4:
 L_POK_5:
     t8 = load v_arg_3058+0
     t9 = load v_arg_3058+8
-    v_x_3059 = add t8, 0
-    v_r_3060 = add t9, 0
-    store v_sh+16, v_r_3060
+    store v_sh+16, t9
     v_id_3056 = load v_sh+0
-    t10 = eq v_x_3059, v_id_3056
+    t10 = eq t8, v_id_3056
     t11 = shl t10, 1
     t12 = add t11, 1
     t13 = ashr t12, 1
     br t13 -> L_SHORT_7, L_RHS_6
 L_RHS_6:
-    store v_ab+0, v_r_3060
+    store v_ab+0, t9
     v_go_3057 = load v_sh+8
     t17 = call @ocaml_fn_go__Ocaml_sa_runtime_312(v_go_3057, v_ab, v_b_3055)
     store v_gc+40, v_sht
@@ -8541,13 +8522,12 @@ L_TELSE_2:
     store v_ab+24, t13
     v_write_once_3175 = load v_sh+32
     t18 = call @ocaml_fn_write_once__Ocaml_sa_runtime_99(v_write_once_3175, v_ab, v_b_3173)
+    store v_sh+40, t18
     store v_gc+40, v_sht
     t20 = load v_b_3173+24
     br t20 -> L_XR, L_XO_5
 L_XO_5:
-    v_r_3180 = add t18, 0
-    store v_sh+40, v_r_3180
-    t22 = slt v_r_3180, v_k1
+    t22 = slt t18, v_k1
     t23 = shl t22, 1
     t24 = add t23, 1
     t25 = ashr t24, 1
@@ -8609,8 +8589,8 @@ L_XO_13:
     jmp L_JOIN_10
 L_ELSE_9:
 L_JOIN_10:
-    v_r_3180 = load v_sh+40
-    t71 = ashr v_r_3180, 1
+    t18 = load v_sh+40
+    t71 = ashr t18, 1
     t72 = sub 0, t71
     t73 = shl t72, 1
     t74 = ashr t73, 1
@@ -8625,14 +8605,13 @@ L_JOIN_10:
 L_TELSE_7:
     v_k_3179 = load v_sh+24
     t77 = ashr v_k_3179, 1
-    t78 = ashr v_r_3180, 1
+    t78 = ashr t18, 1
     t79 = add t77, t78
     t80 = shl t79, 1
     t81 = ashr t80, 1
     t82 = shl t81, 1
     t83 = add t82, 1
-    t84 = add t83, 0
-    v_k_3179 = add t84, 0
+    v_k_3179 = add t83, 0
     store v_sh+24, v_k_3179
     t85 = load v_b_3173+16568
     t85 = sub t85, 1
@@ -8727,14 +8706,13 @@ L_TTHEN_1:
     t24 = load v_b_3189+24
     br t24 -> L_XR, L_XO_5
 L_XO_5:
-    v_r_3198 = add t22, 0
-    t26 = slt v_r_3198, v_k1
+    t26 = slt t22, v_k1
     t27 = shl t26, 1
     t28 = add t27, 1
     t29 = ashr t28, 1
     br t29 -> L_TTHEN_6, L_TELSE_7
 L_TTHEN_6:
-    t30 = ashr v_r_3198, 1
+    t30 = ashr t22, 1
     t31 = sub 0, t30
     t32 = shl t31, 1
     t33 = ashr t32, 1
@@ -8749,14 +8727,13 @@ L_TTHEN_6:
 L_TELSE_7:
     v_k_3197 = load v_sh+48
     t36 = ashr v_k_3197, 1
-    t37 = ashr v_r_3198, 1
+    t37 = ashr t22, 1
     t38 = add t36, t37
     t39 = shl t38, 1
     t40 = ashr t39, 1
     t41 = shl t40, 1
     t42 = add t41, 1
-    t43 = add t42, 0
-    v_k_3197 = add t43, 0
+    v_k_3197 = add t42, 0
     store v_sh+48, v_k_3197
     t44 = load v_b_3189+16568
     t44 = sub t44, 1
@@ -8827,7 +8804,6 @@ L_TTHEN_1:
     t10 = ashr t9, 1
     t11 = shl t10, 1
     t12 = add t11, 1
-    v_room_3211 = add t12, 0
     t13 = ashr v_n_3202, 1
     t14 = ashr v_k_3210, 1
     t15 = sub t13, t14
@@ -8835,13 +8811,14 @@ L_TTHEN_1:
     t17 = ashr t16, 1
     t18 = shl t17, 1
     t19 = add t18, 1
-    t20 = slt v_room_3211, t19
+    t20 = slt t12, t19
     t21 = shl t20, 1
     t22 = add t21, 1
     t23 = ashr t22, 1
     br t23 -> L_THEN_3, L_ELSE_4
 L_THEN_3:
-    t24 = add v_room_3211, 0
+    t24 = add t12, 0
+    store v_sh+64, t24
     jmp L_JOIN_5
 L_ELSE_4:
     t25 = ashr v_n_3202, 1
@@ -8852,9 +8829,8 @@ L_ELSE_4:
     t30 = shl t29, 1
     t31 = add t30, 1
     t24 = add t31, 0
+    store v_sh+64, t24
 L_JOIN_5:
-    v_m_3212 = add t24, 0
-    store v_sh+64, v_m_3212
     t32 = load v_oc_3204+24
     store v_sh+72, t32
     t33 = load v_oc_3204+8
@@ -8872,7 +8848,7 @@ L_JOIN_5:
     store v_ab+8, t40
     store v_ab+16, t33
     store v_ab+24, t32
-    store v_ab+32, v_m_3212
+    store v_ab+32, t24
     v_bytes_blit_3205 = load v_sh+24
     t43 = call @ocaml_fn_bytes_blit__Ocaml_sa_runtime_5(v_bytes_blit_3205, v_ab, v_b_3201)
     store v_gc+40, v_sht
@@ -8882,8 +8858,8 @@ L_XO_8:
     v_oc_3204 = load v_sh+16
     t46 = load v_oc_3204+24
     t47 = ashr t46, 1
-    v_m_3212 = load v_sh+64
-    t48 = ashr v_m_3212, 1
+    t24 = load v_sh+64
+    t48 = ashr t24, 1
     t49 = add t47, t48
     t50 = shl t49, 1
     t51 = ashr t50, 1
@@ -8916,15 +8892,14 @@ L_ELSE_10:
 L_JOIN_11:
     v_k_3210 = load v_sh+56
     t69 = ashr v_k_3210, 1
-    v_m_3212 = load v_sh+64
-    t70 = ashr v_m_3212, 1
+    t24 = load v_sh+64
+    t70 = ashr t24, 1
     t71 = add t69, t70
     t72 = shl t71, 1
     t73 = ashr t72, 1
     t74 = shl t73, 1
     t75 = add t74, 1
-    t76 = add t75, 0
-    v_k_3210 = add t76, 0
+    v_k_3210 = add t75, 0
     store v_sh+56, v_k_3210
     t77 = load v_b_3201+16568
     t77 = sub t77, 1
@@ -9001,25 +8976,21 @@ L_POK_4:
     br t6 -> L_POK_5, L_NEXT_3
 L_POK_5:
     t7 = load v_arg_3343+0
+    store v_sh+8, t7
     t8 = load v_arg_3343+8
-    v_x_3344 = add t7, 0
-    store v_sh+8, v_x_3344
-    v_r_3345 = add t8, 0
-    store v_sh+16, v_r_3345
+    store v_sh+16, t8
     t10 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
-    v_x_3344 = load v_sh+8
-    store t10+0, v_x_3344
+    t7 = load v_sh+8
+    store t10+0, t7
     v_acc_3342 = load v_sh+0
     store t10+8, v_acc_3342
     t11 = load v_b_3340+24
     br t11 -> L_XR, L_XO_6
 L_XO_6:
-    t12 = add t10, 0
-    v_r_3345 = load v_sh+16
-    t13 = add v_r_3345, 0
-    v_acc_3342 = add t12, 0
+    v_acc_3342 = add t10, 0
     store v_sh+0, v_acc_3342
-    v_arg_3343 = add t13, 0
+    t8 = load v_sh+16
+    v_arg_3343 = add t8, 0
     store v_sh+8, v_arg_3343
     t14 = load v_b_3340+16568
     t14 = sub t14, 1
@@ -9097,12 +9068,10 @@ L_POK_4:
     br t7 -> L_POK_5, L_NEXT_3
 L_POK_5:
     t8 = load v_arg_3351+0
+    store v_sh+8, t8
     t9 = load v_arg_3351+8
-    v_oc_3352 = add t8, 0
-    store v_sh+8, v_oc_3352
-    v_rest_3353 = add t9, 0
-    store v_sh+16, v_rest_3353
-    store v_ab+0, v_oc_3352
+    store v_sh+16, t9
+    store v_ab+0, t8
     v_flush_3349 = load v_sh+0
     t13 = call @ocaml_fn_flush__Ocaml_sa_runtime_101(v_flush_3349, v_ab, v_b_3348)
     store v_gc+40, v_sht
@@ -9138,9 +9107,8 @@ L_NEXT_11:
     store v_b_3348+24, 1
     return 1
 L_TJOIN_6:
-    v_rest_3353 = load v_sh+16
-    t27 = add v_rest_3353, 0
-    v_arg_3351 = add t27, 0
+    t9 = load v_sh+16
+    v_arg_3351 = add t9, 0
     store v_sh+8, v_arg_3351
     t28 = load v_b_3348+16568
     t28 = sub t28, 1
@@ -9248,23 +9216,22 @@ L_XR:
 L_ENTRY:
     v_ab = stack_alloc 24
     v_shs = load v_b_156+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -6)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
 L_SH_GO:
     store v_sh+32, 0
-    store v_sh+40, 0
     v_gc = load v_b_156+16576
-    v_sht = add v_sh, 48
+    v_sht = add v_sh, 40
     v_k1 = 1
     v_k2 = 3
     v_create_157 = load v_clos_154+24
-    store v_sh+16, v_create_157
+    store v_sh+24, v_create_157
     v_unsafe_set_158 = load v_clos_154+32
     store v_sh+0, v_unsafe_set_158
     v_l_159 = load v_args_155+0
-    store v_sh+24, v_l_159
+    store v_sh+16, v_l_159
     v_f_160 = load v_args_155+8
     store v_sh+8, v_f_160
     t47 = load v_b_156+16568
@@ -9274,7 +9241,7 @@ L_SH_GO:
 L_TICK_21:
     call @ocaml_thr_tick()
 L_TICKOK_22:
-    v_l_159 = load v_sh+24
+    v_l_159 = load v_sh+16
     t2 = eq v_l_159, v_k1
     t3 = shl t2, 1
     t4 = add t3, 1
@@ -9315,18 +9282,17 @@ L_TELSE_4:
     t20 = load v_b_156+24
     br t20 -> L_XR, L_XO_7
 L_XO_7:
-    v_l_159 = load v_sh+24
+    v_l_159 = load v_sh+16
     store v_ab+0, v_l_159
     store v_ab+8, t19
-    v_create_157 = load v_sh+16
+    v_create_157 = load v_sh+24
     t23 = call @ocaml_fn_create__Array_7(v_create_157, v_ab, v_b_156)
+    store v_sh+24, t23
     store v_gc+40, v_sht
     t25 = load v_b_156+24
     br t25 -> L_XR, L_XO_10
 L_XO_10:
-    v_res_161 = add t23, 0
-    store v_sh+16, v_res_161
-    v_l_159 = load v_sh+24
+    v_l_159 = load v_sh+16
     t27 = ashr v_l_159, 1
     t28 = sub t27, 1
     t29 = shl t28, 1
@@ -9334,37 +9300,33 @@ L_XO_10:
     t31 = shl t30, 1
     t32 = add t31, 1
     v_i_162 = add v_k2, 0
-    store v_sh+24, v_i_162
-    t33 = add t32, 0
-    store v_sh+32, t33
+    store v_sh+16, v_i_162
 L_FCOND_11:
-    v_i_162 = load v_sh+24
-    t33 = load v_sh+32
-    t34 = sle v_i_162, t33
+    v_i_162 = load v_sh+16
+    t34 = sle v_i_162, t32
     br t34 -> L_FBODY_12, L_FEND_13
 L_FBODY_12:
     store v_ab+0, v_i_162
     v_f_160 = load v_sh+8
     t35 = call @ocaml_apply(v_f_160, v_ab, 1, v_b_156)
-    store v_sh+40, t35
+    store v_sh+32, t35
     t36 = load v_b_156+24
     br t36 -> L_XR, L_XO_15
 L_XO_15:
-    v_res_161 = load v_sh+16
-    store v_ab+0, v_res_161
-    v_i_162 = load v_sh+24
+    t23 = load v_sh+24
+    store v_ab+0, t23
+    v_i_162 = load v_sh+16
     store v_ab+8, v_i_162
     store v_ab+16, t35
     v_unsafe_set_158 = load v_sh+0
     t39 = call @ocaml_fn_unsafe_set__Array_5(v_unsafe_set_158, v_ab, v_b_156)
-    v_i_162 = load v_sh+24
-    t33 = load v_sh+32
-    t42 = eq v_i_162, t33
+    v_i_162 = load v_sh+16
+    t42 = eq v_i_162, t32
     br t42 -> L_FEND_13, L_FSTEP_14
 L_FSTEP_14:
     t43 = add v_i_162, 2
     v_i_162 = add t43, 0
-    store v_sh+24, v_i_162
+    store v_sh+16, v_i_162
     t44 = load v_b_156+16568
     t44 = sub t44, 1
     store v_b_156+16568, t44
@@ -9374,8 +9336,8 @@ L_TICK_19:
 L_TICKOK_20:
     jmp L_FCOND_11
 L_FEND_13:
-    v_res_161 = load v_sh+16
-    return v_res_161
+    t23 = load v_sh+24
+    return t23
 L_XR:
     return 1
 
@@ -9470,13 +9432,11 @@ L_ARRJOIN_8:
     t45 = add t44, 1
     v_a_12 = load v_sh+0
     t46 = add v_a_12, 0
-    t47 = add t45, 0
-    t48 = add t37, 0
     v_a_12 = add t46, 0
     store v_sh+0, v_a_12
-    v_i_13 = add t47, 0
+    v_i_13 = add t45, 0
     store v_sh+8, v_i_13
-    v_acc_14 = add t48, 0
+    v_acc_14 = add t37, 0
     store v_sh+16, v_acc_14
     t49 = load v_b_10+16568
     t49 = sub t49, 1
@@ -9504,7 +9464,7 @@ L_ENTRY:
 @ocaml_init_Ocaml_sa_runtime_1(v_b_1: i64, v_carry_2: i64) -> i64:
 L_ENTRY:
     v_shs = load v_b_1+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, 19)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, 20)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
@@ -9737,34 +9697,32 @@ L_XO_40:
     t281 = &VT_ocaml_fn_strerror__Ocaml_sa_runtime_41
     t282 = load t281+0
     t283 = load v_b_1+176
-    store v_sh+136, t283
+    store v_sh+144, t283
     t286 = call @ocaml_alloc_st(v_gc, 3, 247, 0)
+    store v_sh+136, t286
     store t286+0, t282
     store t286+8, v_k1
-    t283 = load v_sh+136
+    t283 = load v_sh+144
     store t286+16, t283
     t287 = load v_b_1+24
     br t287 -> L_XR, L_XO_41
 L_XO_41:
-    v_strerror_3 = add t286, 0
-    store v_sh+136, v_strerror_3
     t288 = &VT_ocaml_fn_sys_error__Ocaml_sa_runtime_42
     t289 = load t288+0
     t290 = load v_b_1+176
-    store v_sh+144, t290
+    store v_sh+152, t290
     t293 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+144, t293
     store t293+0, t289
     store t293+8, v_k1
-    t290 = load v_sh+144
+    t290 = load v_sh+152
     store t293+16, t290
-    v_strerror_3 = load v_sh+136
-    store t293+24, v_strerror_3
+    t286 = load v_sh+136
+    store t293+24, t286
     t294 = load v_b_1+24
     br t294 -> L_XR, L_XO_42
 L_XO_42:
-    v_sys_error_4 = add t293, 0
-    store v_sh+144, v_sys_error_4
-    v_strerror_3 = load v_sh+136
+    t286 = load v_sh+136
     t301 = load v_b_1+24
     br t301 -> L_XR, L_XO_43
 L_XO_43:
@@ -9780,9 +9738,9 @@ L_XO_45:
     br t322 -> L_XR, L_XO_46
 L_XO_46:
     t324 = call @ocaml_alloc_st(v_gc, 44, 0, 0)
-    v_sys_error_4 = load v_sh+144
-    store t324+32, v_sys_error_4
-    v_strerror_3 = load v_sh+136
+    t293 = load v_sh+144
+    store t324+32, t293
+    t286 = load v_sh+136
     t279 = load v_sh+128
     store t324+48, t279
     t195 = load v_sh+112
@@ -9813,7 +9771,7 @@ L_RET_48:
 L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_8+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -14)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -15)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
@@ -9830,8 +9788,9 @@ L_SH_GO:
     store v_sh+88, 0
     store v_sh+96, 0
     store v_sh+104, 0
+    store v_sh+112, 0
     v_gc = load v_b_8+16576
-    v_sht = add v_sh, 112
+    v_sht = add v_sh, 120
     v_k1 = 72057594037927943
     v_k3 = 1
     v_k4 = 144115188075855879
@@ -9917,11 +9876,12 @@ L_XO_9:
     t68 = &VT_ocaml_fn_thr_append__Ocaml_sa_runtime_56
     t69 = load t68+0
     t70 = load v_b_8+176
-    store v_sh+56, t70
+    store v_sh+64, t70
     t73 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+56, t73
     store t73+0, t69
     store t73+8, v_k4
-    t70 = load v_sh+56
+    t70 = load v_sh+64
     store t73+16, t70
     store t73+24, v_k3
     t74 = load v_b_8+24
@@ -9929,8 +9889,6 @@ L_XO_9:
 L_XO_10:
     t75 = add t73, 24
     call @ocaml_modify_st(v_gc, t75, t73)
-    v_thr_append_55 = add t73, 0
-    store v_sh+56, v_thr_append_55
     t84 = load v_b_8+24
     br t84 -> L_XR, L_XO_11
 L_XO_11:
@@ -9940,37 +9898,35 @@ L_XO_12:
     t94 = &VT_ocaml_fn_thr_mutex_create__Ocaml_sa_runtime_59
     t95 = load t94+0
     t96 = load v_b_8+176
-    store v_sh+64, t96
+    store v_sh+80, t96
     t99 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+72, t99
     store t99+0, t95
     store t99+8, v_k1
-    t96 = load v_sh+64
+    t96 = load v_sh+80
     store t99+16, t96
     t41 = load v_sh+40
     store t99+24, t41
     t100 = load v_b_8+24
     br t100 -> L_XR, L_XO_13
 L_XO_13:
-    v_thr_mutex_create_58 = add t99, 0
-    store v_sh+64, v_thr_mutex_create_58
     t101 = &VT_ocaml_fn_thr_mutex_release__Ocaml_sa_runtime_60
     t102 = load t101+0
     t103 = load v_b_8+176
-    store v_sh+72, t103
+    store v_sh+88, t103
     t106 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+80, t106
     store t106+0, t102
     store t106+8, v_k1
-    t103 = load v_sh+72
+    t103 = load v_sh+88
     store t106+16, t103
     t13 = load v_sh+16
     store t106+24, t13
     t107 = load v_b_8+24
     br t107 -> L_XR, L_XO_14
 L_XO_14:
-    v_thr_mutex_release_59 = add t106, 0
-    store v_sh+72, v_thr_mutex_release_59
     t20 = load v_sh+24
-    v_thr_append_55 = load v_sh+56
+    t73 = load v_sh+56
     t6 = load v_sh+8
     t114 = load v_b_8+24
     br t114 -> L_XR, L_XO_15
@@ -9980,7 +9936,7 @@ L_XO_15:
     br t121 -> L_XR, L_XO_16
 L_XO_16:
     t20 = load v_sh+24
-    v_thr_mutex_release_59 = load v_sh+72
+    t106 = load v_sh+80
     t128 = load v_b_8+24
     br t128 -> L_XR, L_XO_17
 L_XO_17:
@@ -9989,14 +9945,14 @@ L_XO_17:
     br t135 -> L_XR, L_XO_18
 L_XO_18:
     t20 = load v_sh+24
-    v_thr_append_55 = load v_sh+56
-    v_thr_mutex_release_59 = load v_sh+72
+    t73 = load v_sh+56
+    t106 = load v_sh+80
     t6 = load v_sh+8
     t142 = load v_b_8+24
     br t142 -> L_XR, L_XO_19
 L_XO_19:
     t13 = load v_sh+16
-    v_thr_append_55 = load v_sh+56
+    t73 = load v_sh+56
     t149 = load v_b_8+24
     br t149 -> L_XR, L_XO_20
 L_XO_20:
@@ -10006,37 +9962,17 @@ L_XO_21:
     t163 = load v_b_8+24
     br t163 -> L_XR, L_XO_22
 L_XO_22:
-    t166 = call @ocaml_alloc_st(v_gc, 1, 0, 0)
-    store t166+0, v_k3
     t167 = load v_b_8+24
     br t167 -> L_XR, L_XO_23
 L_XO_23:
-    v_thr_registry_68 = add t166, 0
-    store v_sh+80, v_thr_registry_68
     store v_ab+0, v_k3
     t41 = load v_sh+40
     t174 = call @ocaml_fn_thr_token_raw__Ocaml_sa_runtime_52(t41, v_ab, v_b_8)
-    store v_sh+88, t174
     store v_gc+40, v_sht
-    t178 = call @ocaml_alloc_st(v_gc, 4, 0, 0)
-    t174 = load v_sh+88
-    store t178+0, t174
-    store t178+8, v_k3
-    store t178+16, v_k3
-    store t178+24, v_k3
-    v_r_69 = add t178, 0
-    store v_sh+88, v_r_69
-    t182 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
-    v_r_69 = load v_sh+88
-    store t182+0, v_r_69
-    store t182+8, v_k3
     t183 = load v_b_8+24
     br t183 -> L_XR, L_XO_28
 L_XO_28:
-    v_thr_registry_68 = load v_sh+80
-    call @ocaml_modify_st(v_gc, v_thr_registry_68, t182)
     t20 = load v_sh+24
-    v_thr_registry_68 = load v_sh+80
     t192 = load v_b_8+24
     br t192 -> L_XR, L_XO_29
 L_XO_29:
@@ -10049,7 +9985,6 @@ L_XO_30:
 L_XO_31:
     t41 = load v_sh+40
     v_carry_9 = load v_sh+0
-    v_thr_registry_68 = load v_sh+80
     t213 = load v_b_8+24
     br t213 -> L_XR, L_XO_32
 L_XO_32:
@@ -10059,50 +9994,46 @@ L_XO_32:
     br t220 -> L_XR, L_XO_33
 L_XO_33:
     t223 = call @ocaml_alloc_st(v_gc, 1, 0, 0)
+    store v_sh+104, t223
     store t223+0, v_k3
     t224 = load v_b_8+24
     br t224 -> L_XR, L_XO_34
 L_XO_34:
-    v_thr_vanished_76 = add t223, 0
-    store v_sh+96, v_thr_vanished_76
     t225 = &VT_ocaml_fn_thr_is_vanished__Ocaml_sa_runtime_74
     t226 = load t225+0
     t227 = load v_b_8+176
-    store v_sh+104, t227
+    store v_sh+112, t227
     t230 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+96, t230
     store t230+0, t226
     store t230+8, v_k1
-    t227 = load v_sh+104
+    t227 = load v_sh+112
     store t230+16, t227
-    v_thr_vanished_76 = load v_sh+96
-    store t230+24, v_thr_vanished_76
+    t223 = load v_sh+104
+    store t230+24, t223
     t231 = load v_b_8+24
     br t231 -> L_XR, L_XO_35
 L_XO_35:
-    v_thr_is_vanished_77 = add t230, 0
-    store v_sh+104, v_thr_is_vanished_77
     t20 = load v_sh+24
-    v_thr_is_vanished_77 = load v_sh+104
-    v_thr_vanished_76 = load v_sh+96
-    v_thr_registry_68 = load v_sh+80
+    t230 = load v_sh+96
+    t223 = load v_sh+104
     t238 = load v_b_8+24
     br t238 -> L_XR, L_XO_36
 L_XO_36:
-    v_thr_is_vanished_77 = load v_sh+104
-    v_thr_registry_68 = load v_sh+80
+    t230 = load v_sh+96
     v_carry_9 = load v_sh+0
     t245 = load v_b_8+24
     br t245 -> L_XR, L_XO_37
 L_XO_37:
     t247 = call @ocaml_alloc_st(v_gc, 55, 0, 0)
-    v_thr_is_vanished_77 = load v_sh+104
-    store t247+0, v_thr_is_vanished_77
-    v_thr_mutex_release_59 = load v_sh+72
-    store t247+8, v_thr_mutex_release_59
-    v_thr_mutex_create_58 = load v_sh+64
-    store t247+16, v_thr_mutex_create_58
-    v_thr_append_55 = load v_sh+56
-    store t247+40, v_thr_append_55
+    t230 = load v_sh+96
+    store t247+0, t230
+    t106 = load v_sh+80
+    store t247+8, t106
+    t99 = load v_sh+72
+    store t247+16, t99
+    t73 = load v_sh+56
+    store t247+40, t73
     t41 = load v_sh+40
     t20 = load v_sh+24
     store t247+80, t20
@@ -10142,7 +10073,7 @@ L_RET_39:
 L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_80+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -11)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -12)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
@@ -10157,8 +10088,9 @@ L_SH_GO:
     store v_sh+64, 0
     store v_sh+72, 0
     store v_sh+80, 0
+    store v_sh+88, 0
     v_gc = load v_b_80+16576
-    v_sht = add v_sh, 88
+    v_sht = add v_sh, 96
     v_k1 = 72057594037927943
     v_k2 = 144115188075855879
     v_k3 = 131073
@@ -10264,11 +10196,12 @@ L_XO_19:
     t134 = &VT_ocaml_fn_with_chan__Ocaml_sa_runtime_96
     t135 = load t134+0
     t136 = load v_b_80+176
-    store v_sh+8, t136
+    store v_sh+16, t136
     t139 = call @ocaml_alloc_st(v_gc, 8, 247, 0)
+    store v_sh+8, t139
     store t139+0, t135
     store t139+8, v_k2
-    t136 = load v_sh+8
+    t136 = load v_sh+16
     store t139+16, t136
     v_carry_81 = load v_sh+0
     v_thr_current_id_92 = load v_carry_81+80
@@ -10284,22 +10217,18 @@ L_XO_19:
     t140 = load v_b_80+24
     br t140 -> L_XR, L_XO_20
 L_XO_20:
-    v_with_chan_156 = add t139, 0
-    store v_sh+8, v_with_chan_156
-    v_buffer_size_157 = add v_k3, 0
-    store v_sh+16, v_buffer_size_157
     t144 = call @ocaml_alloc_st(v_gc, 1, 0, 0)
+    store v_sh+16, t144
     store t144+0, v_k4
     t145 = load v_b_80+24
     br t145 -> L_XR, L_XO_21
 L_XO_21:
-    v_out_channels_158 = add t144, 0
-    store v_sh+24, v_out_channels_158
     t146 = &VT_ocaml_fn_make_chan__Ocaml_sa_runtime_97
     t147 = load t146+0
     t148 = load v_b_80+176
     store v_sh+32, t148
     t151 = call @ocaml_alloc_st(v_gc, 7, 247, 0)
+    store v_sh+24, t151
     store t151+0, t147
     store t151+8, v_k1
     t148 = load v_sh+32
@@ -10309,54 +10238,49 @@ L_XO_21:
     store t151+24, v_raw_seek_120
     v_bytes_create_136 = load v_carry_81+432
     store t151+32, v_bytes_create_136
-    v_buffer_size_157 = load v_sh+16
-    store t151+40, v_buffer_size_157
+    store t151+40, v_k3
     v_thr_mutex_create_84 = load v_carry_81+16
     store t151+48, v_thr_mutex_create_84
     t152 = load v_b_80+24
     br t152 -> L_XR, L_XO_22
 L_XO_22:
-    v_make_chan_159 = add t151, 0
-    store v_sh+32, v_make_chan_159
     store v_ab+0, v_k4
-    t156 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(v_make_chan_159, v_ab, v_b_80)
+    t156 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(t151, v_ab, v_b_80)
     store v_gc+40, v_sht
     t158 = load v_b_80+24
     br t158 -> L_XR, L_XO_25
 L_XO_25:
     store v_ab+0, v_k5
-    v_make_chan_159 = load v_sh+32
-    t162 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(v_make_chan_159, v_ab, v_b_80)
+    t151 = load v_sh+24
+    t162 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(t151, v_ab, v_b_80)
+    store v_sh+40, t162
     store v_gc+40, v_sht
     t164 = load v_b_80+24
     br t164 -> L_XR, L_XO_28
 L_XO_28:
-    v_stdout_161 = add t162, 0
-    store v_sh+40, v_stdout_161
     store v_ab+0, v_k6
-    v_make_chan_159 = load v_sh+32
-    t168 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(v_make_chan_159, v_ab, v_b_80)
+    t151 = load v_sh+24
+    t168 = call @ocaml_fn_make_chan__Ocaml_sa_runtime_97(t151, v_ab, v_b_80)
+    store v_sh+48, t168
     store v_gc+40, v_sht
     t170 = load v_b_80+24
     br t170 -> L_XR, L_XO_31
 L_XO_31:
-    v_stderr_162 = add t168, 0
-    store v_sh+48, v_stderr_162
     t173 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
     store v_sh+56, t173
-    v_stdout_161 = load v_sh+40
-    store t173+0, v_stdout_161
+    t162 = load v_sh+40
+    store t173+0, t162
     store t173+8, v_k4
     t176 = call @ocaml_alloc_st(v_gc, 2, 0, 0)
-    v_stderr_162 = load v_sh+48
-    store t176+0, v_stderr_162
+    t168 = load v_sh+48
+    store t176+0, t168
     t173 = load v_sh+56
     store t176+8, t173
     t177 = load v_b_80+24
     br t177 -> L_XR, L_XO_33
 L_XO_33:
-    v_out_channels_158 = load v_sh+24
-    call @ocaml_modify_st(v_gc, v_out_channels_158, t176)
+    t144 = load v_sh+16
+    call @ocaml_modify_st(v_gc, t144, t176)
     v_carry_81 = load v_sh+0
     v_signal_poll_99 = load v_carry_81+136
     t187 = load v_b_80+24
@@ -10365,11 +10289,12 @@ L_XO_34:
     t191 = &VT_ocaml_fn_write_once__Ocaml_sa_runtime_99
     t192 = load t191+0
     t193 = load v_b_80+176
-    store v_sh+64, t193
+    store v_sh+72, t193
     t196 = call @ocaml_alloc_st(v_gc, 6, 247, 0)
+    store v_sh+64, t196
     store t196+0, t192
     store t196+8, v_k7
-    t193 = load v_sh+64
+    t193 = load v_sh+72
     store t196+16, t193
     v_carry_81 = load v_sh+0
     v_raw_write_123 = load v_carry_81+328
@@ -10382,19 +10307,18 @@ L_XO_34:
 L_XO_35:
     t198 = add t196, 40
     call @ocaml_modify_st(v_gc, t198, t196)
-    v_write_once_164 = add t196, 0
-    store v_sh+64, v_write_once_164
     t200 = &VT_ocaml_fn_flush_locked__Ocaml_sa_runtime_100
     t201 = load t200+0
     t202 = load v_b_80+176
     store v_sh+72, t202
     t205 = call @ocaml_alloc_st(v_gc, 6, 247, 0)
+    store v_sh+80, t205
     store t205+0, t201
     store t205+8, v_k1
     t202 = load v_sh+72
     store t205+16, t202
-    v_write_once_164 = load v_sh+64
-    store t205+24, v_write_once_164
+    t196 = load v_sh+64
+    store t205+24, t196
     v_carry_81 = load v_sh+0
     v_bytes_blit_132 = load v_carry_81+400
     store t205+32, v_bytes_blit_132
@@ -10403,87 +10327,80 @@ L_XO_35:
     t206 = load v_b_80+24
     br t206 -> L_XR, L_XO_36
 L_XO_36:
-    v_flush_locked_165 = add t205, 0
-    store v_sh+72, v_flush_locked_165
     t207 = &VT_ocaml_fn_flush__Ocaml_sa_runtime_101
     t208 = load t207+0
     t209 = load v_b_80+176
-    store v_sh+80, t209
+    store v_sh+88, t209
     t212 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+72, t212
     store t212+0, t208
     store t212+8, v_k1
-    t209 = load v_sh+80
+    t209 = load v_sh+88
     store t212+16, t209
-    v_with_chan_156 = load v_sh+8
-    store t212+24, v_with_chan_156
-    v_flush_locked_165 = load v_sh+72
-    store t212+32, v_flush_locked_165
+    t139 = load v_sh+8
+    store t212+24, t139
+    t205 = load v_sh+80
+    store t212+32, t205
     t213 = load v_b_80+24
     br t213 -> L_XR, L_XO_37
 L_XO_37:
-    v_flush_166 = add t212, 0
-    store v_sh+72, v_flush_166
     t214 = &VT_ocaml_fn_write_all__Ocaml_sa_runtime_102
     t215 = load t214+0
     t216 = load v_b_80+176
-    store v_sh+80, t216
+    store v_sh+88, t216
     t219 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+80, t219
     store t219+0, t215
     store t219+8, v_k7
-    t216 = load v_sh+80
+    t216 = load v_sh+88
     store t219+16, t216
-    v_write_once_164 = load v_sh+64
-    store t219+24, v_write_once_164
+    t196 = load v_sh+64
+    store t219+24, t196
     v_carry_81 = load v_sh+0
     v_sys_error_98 = load v_carry_81+128
     store t219+32, v_sys_error_98
     t220 = load v_b_80+24
     br t220 -> L_XR, L_XO_38
 L_XO_38:
-    v_write_all_167 = add t219, 0
-    store v_sh+64, v_write_all_167
     t221 = &VT_ocaml_fn_putblock_locked__Ocaml_sa_runtime_103
     t222 = load t221+0
     t223 = load v_b_80+176
-    store v_sh+80, t223
+    store v_sh+64, t223
     t226 = call @ocaml_alloc_st(v_gc, 8, 247, 0)
+    store v_sh+88, t226
     store t226+0, t222
     store t226+8, v_k7
-    t223 = load v_sh+80
+    t223 = load v_sh+64
     store t226+16, t223
     v_carry_81 = load v_sh+0
     v_sys_error_98 = load v_carry_81+128
     store t226+24, v_sys_error_98
-    v_write_all_167 = load v_sh+64
-    store t226+32, v_write_all_167
-    v_buffer_size_157 = load v_sh+16
-    store t226+40, v_buffer_size_157
+    t219 = load v_sh+80
+    store t226+32, t219
+    store t226+40, v_k3
     v_bytes_blit_132 = load v_carry_81+400
     store t226+48, v_bytes_blit_132
-    v_flush_166 = load v_sh+72
-    store t226+56, v_flush_166
+    t212 = load v_sh+72
+    store t226+56, t212
     t227 = load v_b_80+24
     br t227 -> L_XR, L_XO_39
 L_XO_39:
-    v_putblock_locked_168 = add t226, 0
-    store v_sh+80, v_putblock_locked_168
     t229 = call @ocaml_alloc_st(v_gc, 50, 0, 0)
-    v_putblock_locked_168 = load v_sh+80
-    store t229+0, v_putblock_locked_168
-    v_write_all_167 = load v_sh+64
-    store t229+8, v_write_all_167
-    v_flush_166 = load v_sh+72
-    store t229+16, v_flush_166
-    v_stderr_162 = load v_sh+48
-    v_stdout_161 = load v_sh+40
-    store t229+40, v_stdout_161
-    v_make_chan_159 = load v_sh+32
-    v_out_channels_158 = load v_sh+24
-    store t229+64, v_out_channels_158
-    v_buffer_size_157 = load v_sh+16
-    store t229+72, v_buffer_size_157
-    v_with_chan_156 = load v_sh+8
-    store t229+80, v_with_chan_156
+    t226 = load v_sh+88
+    store t229+0, t226
+    t219 = load v_sh+80
+    store t229+8, t219
+    t212 = load v_sh+72
+    store t229+16, t212
+    t168 = load v_sh+48
+    t162 = load v_sh+40
+    store t229+40, t162
+    t151 = load v_sh+24
+    t144 = load v_sh+16
+    store t229+64, t144
+    store t229+72, v_k3
+    t139 = load v_sh+8
+    store t229+80, t139
     v_carry_81 = load v_sh+0
     v_sys_error_98 = load v_carry_81+128
     store t229+112, v_sys_error_98
@@ -10510,13 +10427,14 @@ L_RET_41:
 @ocaml_init_Ocaml_sa_runtime_4(v_b_169: i64, v_carry_170: i64) -> i64:
 L_ENTRY:
     v_shs = load v_b_169+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
 L_SH_GO:
     store v_sh+16, 0
     store v_sh+24, 0
+    store v_sh+32, 0
     v_gc = load v_b_169+16576
     v_k1 = 288230376151711751
     v_k2 = 144115188075855879
@@ -10540,6 +10458,7 @@ L_SH_GO:
     t3 = load v_b_169+176
     store v_sh+8, t3
     t6 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+32, t6
     store t6+0, t2
     store t6+8, v_k1
     t3 = load v_sh+8
@@ -10552,13 +10471,12 @@ L_SH_GO:
     t7 = load v_b_169+24
     br t7 -> L_XR, L_XO_1
 L_XO_1:
-    v_putblock_221 = add t6, 0
-    store v_sh+24, v_putblock_221
     t8 = &VT_ocaml_fn_output_char_locked__Ocaml_sa_runtime_105
     t9 = load t8+0
     t10 = load v_b_169+176
     store v_sh+8, t10
     t13 = call @ocaml_alloc_st(v_gc, 9, 247, 0)
+    store v_sh+16, t13
     store t13+0, t9
     store t13+8, v_k2
     t10 = load v_sh+8
@@ -10579,28 +10497,25 @@ L_XO_1:
     t14 = load v_b_169+24
     br t14 -> L_XR, L_XO_2
 L_XO_2:
-    v_output_char_locked_222 = add t13, 0
-    store v_sh+8, v_output_char_locked_222
     t15 = &VT_ocaml_fn_output_char__Ocaml_sa_runtime_106
     t16 = load t15+0
     t17 = load v_b_169+176
-    store v_sh+16, t17
+    store v_sh+24, t17
     t20 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+8, t20
     store t20+0, t16
     store t20+8, v_k2
-    t17 = load v_sh+16
+    t17 = load v_sh+24
     store t20+16, t17
     v_carry_170 = load v_sh+0
     v_with_chan_181 = load v_carry_170+80
     store t20+24, v_with_chan_181
-    v_output_char_locked_222 = load v_sh+8
-    store t20+32, v_output_char_locked_222
+    t13 = load v_sh+16
+    store t20+32, t13
     t21 = load v_b_169+24
     br t21 -> L_XR, L_XO_3
 L_XO_3:
-    v_output_char_223 = add t20, 0
-    store v_sh+8, v_output_char_223
-    v_output_char_223 = load v_sh+8
+    t20 = load v_sh+8
     v_carry_170 = load v_sh+0
     t28 = load v_b_169+24
     br t28 -> L_XR, L_XO_4
@@ -10608,14 +10523,15 @@ L_XO_4:
     t29 = &VT_ocaml_fn_output_string__Ocaml_sa_runtime_108
     t30 = load t29+0
     t31 = load v_b_169+176
-    store v_sh+16, t31
+    store v_sh+24, t31
     t34 = call @ocaml_alloc_st(v_gc, 6, 247, 0)
+    store v_sh+16, t34
     store t34+0, t30
     store t34+8, v_k2
-    t31 = load v_sh+16
+    t31 = load v_sh+24
     store t34+16, t31
-    v_putblock_221 = load v_sh+24
-    store t34+24, v_putblock_221
+    t6 = load v_sh+32
+    store t34+24, t6
     v_carry_170 = load v_sh+0
     v_bytes_of_string_213 = load v_carry_170+336
     store t34+32, v_bytes_of_string_213
@@ -10624,26 +10540,24 @@ L_XO_4:
     t35 = load v_b_169+24
     br t35 -> L_XR, L_XO_5
 L_XO_5:
-    v_output_string_225 = add t34, 0
-    store v_sh+16, v_output_string_225
-    v_putblock_221 = load v_sh+24
+    t6 = load v_sh+32
     v_carry_170 = load v_sh+0
     t42 = load v_b_169+24
     br t42 -> L_XR, L_XO_6
 L_XO_6:
     v_carry_170 = load v_sh+0
-    v_putblock_221 = load v_sh+24
+    t6 = load v_sh+32
     t49 = load v_b_169+24
     br t49 -> L_XR, L_XO_7
 L_XO_7:
     v_carry_170 = load v_sh+0
     v_string_length_212 = load v_carry_170+328
-    v_putblock_221 = load v_sh+24
+    t6 = load v_sh+32
     v_bytes_of_string_213 = load v_carry_170+336
     t56 = load v_b_169+24
     br t56 -> L_XR, L_XO_8
 L_XO_8:
-    v_output_char_223 = load v_sh+8
+    t20 = load v_sh+8
     v_carry_170 = load v_sh+0
     t63 = load v_b_169+24
     br t63 -> L_XR, L_XO_9
@@ -10747,10 +10661,10 @@ L_XO_30:
     br t220 -> L_XR, L_XO_31
 L_XO_31:
     t222 = call @ocaml_alloc_st(v_gc, 53, 0, 0)
-    v_output_string_225 = load v_sh+16
-    store t222+40, v_output_string_225
-    v_output_char_223 = load v_sh+8
-    store t222+48, v_output_char_223
+    t34 = load v_sh+16
+    store t222+40, t34
+    t20 = load v_sh+8
+    store t222+48, t20
     v_carry_170 = load v_sh+0
     v_flush_173 = load v_carry_170+16
     store t222+56, v_flush_173
@@ -10871,11 +10785,12 @@ L_XO_19:
     t134 = &VT_ocaml_fn_flush_all__Ocaml_sa_runtime_154
     t135 = load t134+0
     t136 = load v_b_252+176
-    store v_sh+8, t136
+    store v_sh+16, t136
     t139 = call @ocaml_alloc_st(v_gc, 5, 247, 0)
+    store v_sh+8, t139
     store t139+0, t135
     store t139+8, v_k2
-    t136 = load v_sh+8
+    t136 = load v_sh+16
     store t139+16, t136
     v_carry_253 = load v_sh+0
     v_flush_261 = load v_carry_253+56
@@ -10885,8 +10800,6 @@ L_XO_19:
     t140 = load v_b_252+24
     br t140 -> L_XR, L_XO_20
 L_XO_20:
-    v_flush_all_326 = add t139, 0
-    store v_sh+8, v_flush_all_326
     v_carry_253 = load v_sh+0
     v_output_char_260 = load v_carry_253+48
     v_stdout_263 = load v_carry_253+72
@@ -10921,8 +10834,7 @@ L_XO_23:
     t168 = load v_b_252+24
     br t168 -> L_XR, L_XO_24
 L_XO_24:
-    v_print_int_330 = add t167, 0
-    store v_b_252+17904, v_print_int_330
+    store v_b_252+17904, t167
     v_carry_253 = load v_sh+0
     v_output_string_259 = load v_carry_253+40
     v_stdout_263 = load v_carry_253+72
@@ -10950,8 +10862,7 @@ L_XO_25:
     t182 = load v_b_252+24
     br t182 -> L_XR, L_XO_26
 L_XO_26:
-    v_print_endline_332 = add t181, 0
-    store v_b_252+17920, v_print_endline_332
+    store v_b_252+17920, t181
     v_carry_253 = load v_sh+0
     v_output_char_260 = load v_carry_253+48
     v_stdout_263 = load v_carry_253+72
@@ -10984,8 +10895,8 @@ L_XO_31:
     br t224 -> L_XR, L_XO_32
 L_XO_32:
     t226 = call @ocaml_alloc_st(v_gc, 54, 0, 0)
-    v_flush_all_326 = load v_sh+8
-    store t226+0, v_flush_all_326
+    t139 = load v_sh+8
+    store t226+0, t139
     v_carry_253 = load v_sh+0
     v_output_string_259 = load v_carry_253+40
     v_output_char_260 = load v_carry_253+48
@@ -11005,13 +10916,14 @@ L_RET_34:
 @ocaml_init_Ocaml_sa_runtime_6(v_b_339: i64, v_carry_340: i64) -> i64:
 L_ENTRY:
     v_shs = load v_b_339+16576
-    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
+    v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
     br v_sh -> L_SH_GO, L_SH_RET
 L_SH_RET:
     return 1
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+16, 0
+    store v_sh+24, 0
     v_gc = load v_b_339+16576
     v_k1 = 72057594037927943
     store v_sh+0, v_carry_340
@@ -11072,36 +10984,34 @@ L_XO_15:
     br t112 -> L_XR, L_XO_16
 L_XO_16:
     t114 = call @ocaml_alloc_st(v_gc, 1, 0, 0)
+    store v_sh+16, t114
     v_carry_340 = load v_sh+0
     v_flush_all_341 = load v_carry_340+0
     store t114+0, v_flush_all_341
     t115 = load v_b_339+24
     br t115 -> L_XR, L_XO_17
 L_XO_17:
-    v_exit_function_411 = add t114, 0
-    store v_sh+8, v_exit_function_411
-    v_exit_function_411 = load v_sh+8
+    t114 = load v_sh+16
     t122 = load v_b_339+24
     br t122 -> L_XR, L_XO_18
 L_XO_18:
     t123 = &VT_ocaml_fn_do_at_exit__Ocaml_sa_runtime_184
     t124 = load t123+0
     t125 = load v_b_339+176
-    store v_sh+16, t125
+    store v_sh+24, t125
     t128 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+8, t128
     store t128+0, t124
     store t128+8, v_k1
-    t125 = load v_sh+16
+    t125 = load v_sh+24
     store t128+16, t125
-    v_exit_function_411 = load v_sh+8
-    store t128+24, v_exit_function_411
+    t114 = load v_sh+16
+    store t128+24, t114
     t129 = load v_b_339+24
     br t129 -> L_XR, L_XO_19
 L_XO_19:
-    v_do_at_exit_413 = add t128, 0
-    store v_sh+8, v_do_at_exit_413
-    store v_b_339+18120, v_do_at_exit_413
-    v_do_at_exit_413 = load v_sh+8
+    store v_b_339+18120, t128
+    t128 = load v_sh+8
     v_carry_340 = load v_sh+0
     t136 = load v_b_339+24
     br t136 -> L_XR, L_XO_20
@@ -11115,13 +11025,12 @@ L_XO_20:
     store t142+8, v_k1
     t139 = load v_sh+16
     store t142+16, t139
-    v_do_at_exit_413 = load v_sh+8
-    store t142+24, v_do_at_exit_413
+    t128 = load v_sh+8
+    store t142+24, t128
     t143 = load v_b_339+24
     br t143 -> L_XR, L_XO_21
 L_XO_21:
-    v_uncaught_cleanup_415 = add t142, 0
-    store v_b_339+18136, v_uncaught_cleanup_415
+    store v_b_339+18136, t142
     v_carry_340 = load v_sh+0
     t150 = load v_b_339+24
     br t150 -> L_XR, L_XO_22
@@ -11594,15 +11503,14 @@ L_XO_35:
     store v_ab+8, t249
     t230 = load v_sh+24
     t255 = call @ocaml_fn_arr_make__Ocaml_sa_runtime_283(t230, v_ab, v_b_551)
+    store v_sh+24, t255
     store v_gc+40, v_sht
     t257 = load v_b_551+24
     br t257 -> L_XR, L_XO_41
 L_XO_41:
-    v_m_atoms_593 = add t255, 0
-    store v_sh+24, v_m_atoms_593
     t259 = call @ocaml_alloc_st(v_gc, 26, 0, 0)
-    v_m_atoms_593 = load v_sh+24
-    store t259+0, v_m_atoms_593
+    t255 = load v_sh+24
+    store t259+0, t255
     t244 = load v_sh+40
     store t259+8, t244
     t216 = load v_sh+16
@@ -12147,8 +12055,7 @@ L_XO_19:
     t140 = load v_b_1+24
     br t140 -> L_XR, L_XO_20
 L_XO_20:
-    v_init_4 = add t139, 0
-    store v_b_1+23256, v_init_4
+    store v_b_1+23256, t139
     t48 = load v_sh+16
     t34 = load v_sh+0
     t147 = load v_b_1+24
@@ -12311,6 +12218,7 @@ L_SH_GO:
     t4 = load v_b_1+176
     store v_sh+0, t4
     t7 = call @ocaml_alloc_st(v_gc, 4, 247, 0)
+    store v_sh+8, t7
     store t7+0, t3
     store t7+8, v_k2
     t4 = load v_sh+0
@@ -12321,8 +12229,6 @@ L_SH_GO:
 L_XO_1:
     t9 = add t7, 24
     call @ocaml_modify_st(v_gc, t9, t7)
-    v_sum_3 = add t7, 0
-    store v_sh+8, v_sum_3
     t11 = &VT_ocaml_fn_fun__Prog_2
     t12 = load t11+0
     t13 = load v_b_1+176
@@ -12341,14 +12247,13 @@ L_XO_2:
     store v_ab+0, v_k4
     store v_ab+8, t16
     t22 = call @ocaml_fn_init__Array_20(t19, v_ab, v_b_1)
+    store v_sh+0, t22
     store v_gc+40, v_sht
     t24 = load v_b_1+24
     br t24 -> L_XR, L_XO_5
 L_XO_5:
-    v_a_4 = add t22, 0
-    store v_sh+0, v_a_4
     t27 = ashr v_k1, 1
-    t28 = load v_a_4-8
+    t28 = load t22-8
     t29 = lshr t28, 10
     t30 = add t27, 1
     t31 = sgt t30, t29
@@ -12373,11 +12278,11 @@ L_XO_8:
     store v_b_1+24, 1
     return 1
 L_RAISEOK_7:
-    t40 = load v_a_4-8
+    t40 = load t22-8
     t41 = and t40, 255
     t42 = eq t41, 254
     t43 = mul t27, 8
-    t44 = add v_a_4, t43
+    t44 = add t22, t43
     br t42 -> L_ARRUNBOX_9, L_ARRGO_10
 L_ARRUNBOX_9:
     t45 = load v_k5+0
@@ -12387,7 +12292,7 @@ L_ARRGO_10:
     call @ocaml_modify_st(v_gc, t44, v_k5)
 L_ARRSTORE_11:
     t50 = ashr v_k6, 1
-    t51 = load v_a_4-8
+    t51 = load t22-8
     t52 = lshr t51, 10
     t53 = add t50, 1
     t54 = sgt t53, t52
@@ -12413,8 +12318,8 @@ L_XO_16:
     jmp L_HANDLER_13
 L_RAISEOK_15:
     t63 = mul t50, 8
-    t64 = add v_a_4, t63
-    t65 = load v_a_4-8
+    t64 = add t22, t63
+    t65 = load t22-8
     t66 = and t65, 255
     t67 = eq t66, 254
     br t67 -> L_ARRBOX_17, L_ARRPLAIN_18
@@ -12429,12 +12334,12 @@ L_ARRPLAIN_18:
     t68 = load t64+0
     store v_sh+16, t68
 L_ARRJOIN_19:
-    v_a_4 = load v_sh+0
-    store v_ab+0, v_a_4
+    t22 = load v_sh+0
+    store v_ab+0, t22
     store v_ab+8, v_k1
     store v_ab+16, v_k1
-    v_sum_3 = load v_sh+8
-    t76 = call @ocaml_fn_sum__Prog_1(v_sum_3, v_ab, v_b_1)
+    t7 = load v_sh+8
+    t76 = call @ocaml_fn_sum__Prog_1(t7, v_ab, v_b_1)
     store v_gc+40, v_sht
     t78 = load v_b_1+24
     br t78 -> L_HANDLER_13, L_XO_22
@@ -12479,11 +12384,10 @@ L_POK_28:
     br t100 -> L_POK_29, L_NEXT_26
 L_POK_29:
     t101 = load t92+8
-    v_s_5 = add t101, 0
-    store v_sh+8, v_s_5
+    store v_sh+8, t101
     t102 = load v_b_1+17920
     store v_sh+16, t102
-    store v_ab+0, v_s_5
+    store v_ab+0, t101
     t105 = call @ocaml_fn_print_endline__Ocaml_sa_runtime_160(t102, v_ab, v_b_1)
     store v_gc+40, v_sht
     t106 = load v_b_1+0
@@ -12500,27 +12404,25 @@ L_NEXT_26:
     store v_b_1+24, 1
     return 1
 L_TJOIN_12:
-    v_a_4 = load v_sh+0
-    t109 = call @ocaml_array_len(v_a_4)
+    t22 = load v_sh+0
+    t109 = call @ocaml_array_len(t22)
     t110 = eq t109, 5
     br t110 -> L_POK_35, L_NEXT_34
 L_POK_35:
-    v_a_4 = load v_sh+0
-    t111 = call @ocaml_array_get_word(v_a_4, 0)
+    t22 = load v_sh+0
+    t111 = call @ocaml_array_get_word(t22, 0)
     store v_sh+8, t111
-    v_a_4 = load v_sh+0
-    t112 = call @ocaml_array_get_word(v_a_4, 1)
-    v_a_4 = load v_sh+0
-    t113 = call @ocaml_array_get_word(v_a_4, 2)
-    v_a_4 = load v_sh+0
-    t114 = call @ocaml_array_get_word(v_a_4, 3)
-    v_a_4 = load v_sh+0
-    t115 = call @ocaml_array_get_word(v_a_4, 4)
+    t22 = load v_sh+0
+    t112 = call @ocaml_array_get_word(t22, 1)
+    t22 = load v_sh+0
+    t113 = call @ocaml_array_get_word(t22, 2)
+    t22 = load v_sh+0
+    t114 = call @ocaml_array_get_word(t22, 3)
+    t22 = load v_sh+0
+    t115 = call @ocaml_array_get_word(t22, 4)
     t111 = load v_sh+8
-    v_x_6 = add t111, 0
-    v_y_7 = add t115, 0
-    t116 = ashr v_x_6, 1
-    t117 = ashr v_y_7, 1
+    t116 = ashr t111, 1
+    t117 = ashr t115, 1
     t118 = add t116, t117
     t119 = shl t118, 1
     t120 = ashr t119, 1
