@@ -416,6 +416,16 @@ else
   echo "FAIL chunk-identity"; sed 's/^/  /' "$WORK/chunk_identity.log"
   fail=$((fail+1)); failed="$failed chunk-identity"
 fi
+# The fast content digest that replaced MD5 for section and span
+# identity: shape, determinism, byte and length sensitivity, and
+# substring agreement, because a digest that misses an input is a
+# silent stale cache entry.
+if python3 "$HERE/test/content_digest.py" > "$WORK/content_digest.log" 2>&1; then
+  echo "ok   content-digest: $(tail -n 1 "$WORK/content_digest.log")"; pass=$((pass+1))
+else
+  echo "FAIL content-digest"; sed 's/^/  /' "$WORK/content_digest.log"
+  fail=$((fail+1)); failed="$failed content-digest"
+fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
 # and raw input on a real pty, and the two honest gaps (no recorded
