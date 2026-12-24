@@ -4294,11 +4294,108 @@ let stats_to_string s =
 
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
-   the summary shape itself. *)
+   the summary shape itself.
+
+   The identity is the ELF GNU build-id when the executable carries
+   one: the linker hashes the linked output into that note, so it
+   changes exactly when the classifier's code does, and reading it
+   is a few hundred bytes at the head of the file. Hashing the whole
+   16.5MB frontend with Digest.file cost about 0.044s of CPU on
+   every build, which the splice accounting showed as nearly all of
+   its 0.050s segments phase -- the state tables it was blamed on
+   are a few milliseconds. A binary without a build-id (another
+   platform, a linker that writes none) falls back to the full-file
+   digest, so the key never gets weaker than it was, only slower.
+   Stripping keeps the build-id and does not change classifier
+   code, so a stripped copy rightly shares summaries. *)
 let summary_version = "dce-summary-11"
+
+let elf_build_id path =
+  let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+  Fun.protect
+    ~finally:(fun () -> Unix.close fd)
+    (fun () ->
+      let read_at off len =
+        let buf = Bytes.create len in
+        ignore (Unix.lseek fd off Unix.SEEK_SET);
+        let rec fill got =
+          if got = len then buf
+          else
+            let n = Unix.read fd buf got (len - got) in
+            if n = 0 then raise End_of_file else fill (got + n)
+        in
+        fill 0
+      in
+      let ehdr = read_at 0 64 in
+      (* ELF64, little-endian, the only shape this frontend ships
+         as; anything else answers None and the caller hashes. *)
+      if Bytes.sub_string ehdr 0 4 <> "\x7fELF"
+         || Bytes.get ehdr 4 <> '\x02'
+         || Bytes.get ehdr 5 <> '\x01'
+      then None
+      else
+        let phoff = Int64.to_int (Bytes.get_int64_le ehdr 32) in
+        let phentsize = Bytes.get_uint16_le ehdr 54 in
+        let phnum = Bytes.get_uint16_le ehdr 56 in
+        if phoff <= 0 || phentsize < 56 || phnum <= 0 || phnum > 256
+        then None
+        else
+          let phdrs = read_at phoff (phentsize * phnum) in
+          let found = ref None in
+          for i = 0 to phnum - 1 do
+            if !found = None then begin
+              let base = i * phentsize in
+              (* PT_NOTE = 4 *)
+              if Bytes.get_int32_le phdrs base = 4l then begin
+                let off =
+                  Int64.to_int (Bytes.get_int64_le phdrs (base + 8))
+                in
+                let filesz =
+                  Int64.to_int (Bytes.get_int64_le phdrs (base + 32))
+                in
+                if off > 0 && filesz > 0 && filesz <= 65536 then begin
+                  let notes = read_at off filesz in
+                  let pos = ref 0 in
+                  while !found = None && !pos + 12 <= filesz do
+                    let namesz =
+                      Int32.to_int (Bytes.get_int32_le notes !pos)
+                    in
+                    let descsz =
+                      Int32.to_int (Bytes.get_int32_le notes (!pos + 4))
+                    in
+                    let ntype = Bytes.get_int32_le notes (!pos + 8) in
+                    let name_at = !pos + 12 in
+                    let desc_at = name_at + ((namesz + 3) land lnot 3) in
+                    if namesz < 0 || descsz < 0
+                       || desc_at + descsz > filesz
+                    then pos := filesz
+                    else begin
+                      (* NT_GNU_BUILD_ID = 3, owner "GNU\0" *)
+                      if ntype = 3l && namesz = 4
+                         && Bytes.sub_string notes name_at 4 = "GNU\x00"
+                         && descsz > 0
+                      then
+                        found :=
+                          Some
+                            ("buildid:"
+                            ^ Digest.to_hex
+                                (Bytes.sub_string notes desc_at descsz));
+                      pos := desc_at + ((descsz + 3) land lnot 3)
+                    end
+                  done
+                end
+              end
+            end
+          done;
+          !found)
+
 let binary_digest =
   lazy
-    (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
+    (try
+       match elf_build_id Sys.executable_name with
+       | Some id -> id
+       | None -> Digest.to_hex (Digest.file Sys.executable_name)
+     with _ -> "nobin")
 
 let cache_key parts =
   Digest.to_hex
