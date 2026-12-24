@@ -185,6 +185,10 @@ on PATH (OCAML_SA_LD overrides): on the big target it links the
 326 objects in about 0.15s against GNU ld's 0.4s warm, at about a
 megabyte of binary size, and the build stamp carries the linker so
 switching relinks instead of reusing the other linker's output.
+ld.lld also gets --threads=2 by default (OCAML_SA_LD_THREADS
+overrides, 0 passes no flag): its all-hardware-threads default
+measured slower than two on the big target, where the link is
+page-cache IO, not computation.
 
 usage: split_units.py (PROG.sa | -) --backend PATH --out PROG
                       [--dir DIR] [--jobs N] [--budget-lines N]
@@ -1631,6 +1635,41 @@ def choose_linker():
             or shutil.which("ld.lld") or "ld")
 
 
+def linker_args(linker):
+    # ld.lld defaults to every hardware thread, and on the big
+    # target that is slower than two: same 371 objects, output on
+    # the workspace disk, five interleaved rounds, default wall
+    # median 0.279s against --threads=2 at 0.190s, --threads=4 at
+    # 0.213s and --threads=1 at 0.612s (2026-12-24 ld accounting;
+    # user time is only about 0.1s, the rest is reading 110MB of
+    # objects and writing the 91.6MB output through the page
+    # cache, so extra threads mostly contend). Two is the default
+    # regardless of --jobs: jobs sizes the frontend/backend pools
+    # that have already drained by link time. OCAML_SA_LD_THREADS
+    # overrides the count, 0 restores lld's own default by passing
+    # no flag, and anything else dies loudly rather than silently
+    # linking some other way. GNU ld takes no such flag, so the
+    # default simply does not apply to it; asking for threads
+    # explicitly with a non-lld linker is a contradiction and
+    # dies. Thread count does not change the output, so it stays
+    # out of the build stamp.
+    raw = os.environ.get("OCAML_SA_LD_THREADS")
+    if "lld" not in os.path.basename(linker):
+        if raw is not None:
+            die("OCAML_SA_LD_THREADS=%s but the linker is %s, "
+                "which takes no --threads flag" % (raw, linker))
+        return []
+    if raw is None:
+        return ["--threads=2"]
+    try:
+        n = int(raw)
+    except ValueError:
+        die("OCAML_SA_LD_THREADS=%r is not a thread count" % raw)
+    if n < 0:
+        die("OCAML_SA_LD_THREADS=%d is not a thread count" % n)
+    return ["--threads=%d" % n] if n else []
+
+
 def backend_identity(path, st):
     # Device, inode, size and nanosecond mtime: a backend rebuilt
     # in place moves the mtime, one replaced by rename moves the
@@ -1760,7 +1799,7 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     if prelude_o:
         objects = [prelude_o] + objects
-    t_ld = run([linker, "-o", a.out] + objects)
+    t_ld = run([linker] + linker_args(linker) + ["-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
     return backend_batch, t_ld, prelude_info
 
