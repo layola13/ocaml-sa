@@ -32633,13 +32633,14 @@ let () =
            what catches a worker killed mid-write and a build
            directory someone pruned by hand. *)
         let cmi_hit entry key name =
+          time_it "parent:cmi-hit" (fun () ->
           match Hashtbl.find_opt cmi_index entry with
           | Some (k, d)
             when k = key && Sys.file_exists (cmi_path name)
                  && fresh_digest (cmi_path name) = d ->
               incr cmi_cached;
               Some d
-          | _ -> None
+          | _ -> None)
         in
         let record_cmi entry key name =
           let d = fresh_digest (cmi_path name) in
@@ -32722,10 +32723,13 @@ let () =
             else
             let fragment =
               match
-                (cache_read cache_name
-                 : (unit_fragment * string list) option)
+                time_it "parent:cache-read" (fun () ->
+                    (cache_read cache_name
+                     : (unit_fragment * string list) option))
               with
-              | Some (fr, refs) when fragment_valid ~tables:tables_tbl fr ->
+              | Some (fr, refs)
+                when time_it "parent:valid" (fun () ->
+                         fragment_valid ~tables:tables_tbl fr) ->
                   Some (fr, refs)
               | _ -> None
             in
@@ -32738,7 +32742,7 @@ let () =
                 `Inline
                   (fun () ->
                     incr stats_hits;
-                    warm_fragment (fst result);
+                    time_it "parent:warm" (fun () -> warm_fragment (fst result));
                     Hashtbl.replace cmi_digests name d;
                     Hashtbl.replace done_tbl name result;
                     Hashtbl.replace tables_tbl name (fst result).uf_table)
@@ -33565,7 +33569,7 @@ let () =
               | [] -> ()
               | node :: rest ->
                   ready := rest;
-                  (match plan node with
+                  (match time_it "parent:plan" (fun () -> plan node) with
                    | `Defer -> deferred := node :: !deferred
                    | `Inline apply -> apply (); finish node
                    | `Work job -> queued := (node, job) :: !queued);
