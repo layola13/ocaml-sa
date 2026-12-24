@@ -396,6 +396,44 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
                  drained the body uses it to take the flag test back
                  out of call sites that never needed one. *)
               mutable bounced : bool;
+              (* Whether this body can return with the exception
+                 flag set, witnessed where it becomes true: a
+                 raise store, a check after a call that may have
+                 set the flag, or a call to a helper that is not
+                 on the audited non-raising list in [emit_with].
+                 A direct call to generated code does not set it
+                 by itself, because the check [apply_known] writes
+                 after it is the witness, and where that check is
+                 dropped the callee's own fact is the licence.
+                 The shadow push is the other half and needs no
+                 field: a body with a frame can return the
+                 Stack_overflow the push raised, so the drained
+                 fact folds [shadow_n] in. What the fact buys is
+                 in [apply_known]: a callee that cannot raise and
+                 cannot bounce owes no flag check, and a callee
+                 that pushes no frame owes no shadow-top restore,
+                 because nothing it or its callees do moves the
+                 top without putting it back -- the trampoline,
+                 the bounce loop and the runtime helpers that
+                 push all restore, which is the same sentence the
+                 restore store itself rests on. *)
+              mutable may_raise : bool;
+              (* Whether the body contains a call DCE counts as a
+                 collection point -- every call except the shadow
+                 pushes, the write barrier and its remembered-set
+                 kin, and the sa_math_ externs, which is the
+                 classifier's own list. It is half of the pushes
+                 fact: the generator mirrors every value register
+                 and counts a frame for it, but a body with no
+                 collection point has every mirror pruned and its
+                 frame shrunk to nothing, push and Stack_overflow
+                 check included, so it pushes no frame in the text
+                 that ships however wide the generator counted.
+                 A body with a collection point may still shrink
+                 to nothing when no mirror is in danger there;
+                 the fact stays conservative and keeps the
+                 caller's lines. *)
+              mutable collects : bool;
               (* Entry invariants, recorded while the body generates
                  and written once in the prologue. The GC state
                  pointer belongs to the process and the shared buffer
@@ -454,6 +492,7 @@ let new_func bounce =
     carry_fields = Hashtbl.create 8; reload_n = 0;
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
     exn_ret = false; recur_at = None; recur_used = false; bounced = false;
+    may_raise = false; collects = false;
     uses_gc_state = false; uses_shadow_top = false;
     const_regs = Hashtbl.create 8; consts_rev = [];
     calls_generated = false }
@@ -814,28 +853,85 @@ let emit_with said f fmt =
               ^ s ^ "); the register is shared by the whole function, \
                  so the caller needs a fresh one of its own")
        end);
-      (if not f.calls_generated then
-         (* The four shapes the tick cares about, found where they are
-            written. [String.index_from_opt] walks in C and the line
-            is short, so this costs a fraction of asking the finished
-            function the same question. *)
-         (* Only a line naming a symbol can call generated code,
-            and the at-sign is one C scan against the old walk over
-            every 'c' in the line -- bounce registers alone gave
-            that walk two false starts a load. *)
+      (if not (f.calls_generated && f.may_raise && f.collects) then begin
+         (* The shapes the tick and the may-raise fact care about,
+            found where they are written. [String.index_from_opt]
+            walks in C and the line is short, so this costs a
+            fraction of asking the finished function the same
+            question. Only a line naming a symbol can call
+            anything, and the at-sign is one C scan against the old
+            walk over every 'c' in the line -- bounce registers
+            alone gave that walk two false starts a load.
+            A call to generated code marks the tick fact and not
+            the raise fact: the check after it, or the callee's
+            drained fact where the check is dropped, is the
+            witness either way. A call to a helper on the
+            non-raising list marks neither: each was read in the
+            runtime text and none sets the exception flag, calls
+            generated code, allocates or polls signals -- the
+            write barrier, the copy helpers, the tick (a switch
+            only; handlers run at allocation, not here), and the
+            pure length, tag, compare and range helpers. Every
+            other call marks may-raise, externs included: a name
+            nobody audited is a claim nobody made. A raise store
+            marks it too; the spelling is the flag word at +24
+            stored 1, and a heap field that happens to share the
+            spelling only over-approximates. *)
+         let non_raising_call name =
+           List.mem name
+             [ "ocaml_modify_st"; "ocaml_copy_bytes"; "ocaml_copy_words";
+               "ocaml_thr_tick"; "ocaml_array_len"; "ocaml_array_set_word";
+               "ocaml_str_eq_const"; "ocaml_str_len"; "ocaml_float_compare";
+               "ocaml_bytes_get_ne"; "ocaml_bytes_set_ne"; "ocaml_obj_tag";
+               "ocaml_check_range"; "ocaml_lazy_is_val";
+               "ocaml_gc_shadow_top"; "ocaml_gc_shadow_restore" ]
+         in
          let rec find i =
            match String.index_from_opt s i '@' with
            | None -> ()
            | Some i ->
-               if i >= 5 && starts_at s (i - 5) "call "
-                  && (starts_at s i "@ocaml_fn_"
-                      || starts_at s i "@ocaml_apply("
-                      || starts_at s i "@ocaml_lazy_force"
-                      || starts_at s i "@ocaml_run_bounce")
-               then f.calls_generated <- true
+               if i >= 5 && starts_at s (i - 5) "call " then begin
+                 let j = ref (i + 1) in
+                 while
+                   !j < String.length s
+                   && (let c = s.[!j] in
+                       (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                       || (c >= '0' && c <= '9') || c = '_')
+                 do
+                   incr j
+                 done;
+                 let name = String.sub s (i + 1) (!j - i - 1) in
+                 if
+                   not
+                     (List.mem name
+                        [ "ocaml_gc_shadow_push"; "ocaml_gc_shadow_push_st";
+                          "ocaml_modify_st"; "ocaml_gc_remember_block";
+                          "ocaml_gc_remember_range"; "ocaml_ephe_set" ]
+                      || starts_at name 0 "sa_math_")
+                 then f.collects <- true;
+                 if starts_at name 0 "ocaml_fn_"
+                    || starts_at name 0 "ocaml_init_"
+                 then f.calls_generated <- true
+                 else if
+                   name = "ocaml_apply" || name = "ocaml_lazy_force"
+                   || name = "ocaml_run_bounce"
+                 then begin
+                   f.calls_generated <- true;
+                   f.may_raise <- true
+                 end
+                 else if not (non_raising_call name) then
+                   f.may_raise <- true;
+                 find (i + 1)
+               end
                else find (i + 1)
          in
-         find 0);
+         find 0;
+         if
+           not f.may_raise && starts_at s 0 "store "
+           && String.length s >= 6
+           && starts_at s (String.length s - 6) "+24, 1"
+         then f.may_raise <- true
+       end);
       if starts_at s 0 "jmp " then begin
         let t = String.sub s 4 (String.length s - 4) in
         Hashtbl.replace f.refs t ();
@@ -2266,19 +2362,26 @@ type functor_info = {
    exist yet, so neither is a code name this compiler can swear
    to.
 
-   The third field says whether the code can return with the bounce
-   flag set, which is what decides whether a direct call site owes
-   the flag test and the trampoline behind it. Registration answers
-   true, because the body does not exist yet and a caller in the
-   same group -- an init chunk, a recursive group's earlier member,
-   a vendored neighbour -- may well be generated first. The group
-   that drains the body then knows better: it patches the test out
-   of its own text and writes the real answer into the table, so a
-   later unit reads the fact from the entry beside the slot and
-   never emits the test at all. An alias or an include copies the
-   whole triple, so the bounce answer travels with the code name it
-   describes, exactly as the arity does. *)
-type known_code = string * int * bool
+   The last three fields say whether the code can return with the
+   bounce flag set, whether it can return with the exception flag
+   set, and whether it pushes a shadow frame. They decide what a
+   direct call site owes after the call: the bounce test and the
+   trampoline behind it, the exception check, and the shadow-top
+   restore. Registration answers true to all three, because the
+   body does not exist yet and a caller in the same group -- an
+   init chunk, a recursive group's earlier member, a vendored
+   neighbour -- may well be generated first. The group that drains
+   the body then knows better: it patches the unowed lines out of
+   its own text and writes the real answers into the table, so a
+   later unit reads the facts from the entry beside the slot and
+   never emits the lines at all. An alias or an include copies the
+   whole tuple, so the answers travel with the code name they
+   describe, exactly as the arity does. OCAML_SA_NO_CALL_FACTS=1
+   keeps the restore and the check at every site for one-binary
+   measurement; the bounce test keeps its older rule either way. *)
+type known_code = string * int * bool * bool * bool
+
+let call_facts = Sys.getenv_opt "OCAML_SA_NO_CALL_FACTS" = None
 
 type module_runtime = {
   mr_values : (string * locn * known_code option) list;
@@ -2625,6 +2728,11 @@ let exn_val_off = 32
    (see [emit_exn_ret]) -- where it used to name a trampoline built
    for this check alone. *)
 let check_exn f =
+  (* The check is the witness that something before it may have
+     set the flag, so this body may return with it set -- a handler
+     that catches everything still leaves the fact conservative,
+     which is the safe direction for a caller's dropped check. *)
+  f.may_raise <- true;
   let flag = fresh f in
   emit_raw f "%s = load %s+%d" flag f.bounce exn_flag_off;
   let lok = fresh_label f "XO" in
@@ -4089,7 +4197,8 @@ let register_code ~self ~display params body captures =
      pure-helper rule reads exactly that shape to learn that a dead
      data table is dead. *)
   Option.iter
-    (fun id -> note_known id (cd.cd_name, List.length params, true))
+    (fun id ->
+      note_known id (cd.cd_name, List.length params, true, true, true))
     self;
   cd
 
@@ -6270,10 +6379,8 @@ and apply_regs f clos regs =
    callee from an earlier unit carries the answer in its table entry
    and the test is never written; a callee in this group is assumed
    to bounce here and the group patches the test out once the bodies
-   exist, which is [drop_settled_bounce_tests]. The shadow top stays
-   either way: the callee pushes a frame whether or not it bounces,
-   and nobody else puts the top back. *)
-and apply_known f (name, _arity, bounces) clos regs =
+   exist, which is [drop_settled_call_facts]. *)
+and apply_known f (name, _arity, bounces, raises, pushes) clos regs =
   f.max_args <- max f.max_args (List.length regs);
   List.iteri
     (fun i r -> emit f "store v_ab+%d, %s" (8 * i) r)
@@ -6293,7 +6400,15 @@ and apply_known f (name, _arity, bounces) clos regs =
   let top = "v_sht" in
   let r = fresh f in
   emit f "%s = call @%s(%s, v_ab, %s)" r name clos f.bounce;
-  emit f "store %s+40, %s" st top;
+  (* A callee that pushes no frame never moved the top: its own
+     callees restore around their calls, the trampoline restores
+     around the bounce it settles, and a thread switch carries the
+     top whole. The restore store would write the value already
+     there, so it goes; the line count and the shadow-top
+     invariant stay spent either way, for the serial/parallel
+     identity the bounce test below already keeps. *)
+  if pushes || not call_facts then emit f "store %s+40, %s" st top
+  else f.lines <- f.lines + 1;
   let flag = fresh f in
   let lb = fresh_label f "BOUNCE" in
   let lo = fresh_label f "BOUNCEOK" in
@@ -6315,7 +6430,35 @@ and apply_known f (name, _arity, bounces) clos regs =
        before the test went, so no function changes shape because
        its callees got slimmer. *)
     f.lines <- f.lines + 6;
-  check_exn f;
+  (* A callee that cannot raise and cannot bounce leaves the
+     exception flag as it found it, which is clear: every path
+     that sets it branches to a handler or the shared exit before
+     another call is reached. The check would read zero and fall
+     through, so it goes. Bouncing is the disqualifier beside
+     raising because the trampoline above runs code nobody here
+     can swear to. A check whose destination is a local handler
+     stays even then: deleting it would leave the handler block
+     standing with no branch into it, its reloads reading slots
+     the mirror pass then rightly prunes, which is a shape the
+     gate refuses and dead weight besides. The fresh name, the
+     label, the line count and
+     the label references are spent either way, so a site whose
+     callee a table described and a site the settled-facts pass
+     patched afterwards leave the same text behind. *)
+  if raises || bounces || not call_facts || f.handler <> None then
+    check_exn f
+  else begin
+    ignore (fresh f);
+    let lok = fresh_label f "XO" in
+    let lraise =
+      match f.handler with
+      | Some l -> l
+      | None -> f.exn_ret <- true; "L_XR"
+    in
+    Hashtbl.replace f.refs lraise ();
+    Hashtbl.replace f.refs lok ();
+    f.lines <- f.lines + 3
+  end;
   r
 
 (* The compiler's own calls into a unit table -- the runtime unit's
@@ -6332,7 +6475,7 @@ and apply_table_entry f unit name clos regs =
     Option.bind (unit_table unit) (fun t ->
         Option.bind (find_value name t) snd)
   with
-  | Some (_, arity, _) as k when arity = List.length regs ->
+  | Some (_, arity, _, _, _) as k when arity = List.length regs ->
       apply_known f (Option.get k) clos regs
   | _ -> apply_regs f clos regs
 
@@ -6911,7 +7054,7 @@ and iter_callback f env cb arity =
         match cb.exp_desc with
         | Texp_ident (path, _, _) -> (
             match known_code_of_path env path with
-            | Some (_, a, _) as k when a = arity -> k
+            | Some (_, a, _, _, _) as k when a = arity -> k
             | _ -> None)
         | _ -> None
       in
@@ -7072,7 +7215,7 @@ and gen_apply f env loc fn args =
              match fn.exp_desc with
              | Texp_ident (path, _, _) -> (
                  match known_code_of_path env path with
-                 | Some (_, arity, _) as k when arity = List.length args -> k
+                 | Some (_, arity, _, _, _) as k when arity = List.length args -> k
                  | _ -> None)
              | _ -> None
            in
@@ -25530,46 +25673,57 @@ let gen_unit_init ~vendored_here ctx unit_name structure =
   done;
   (List.rev !init_names, List.rev !init_funcs, root.fr_m)
 
-(* Which bodies in a group can return with the bounce flag set, and
-   what that answer is good for once the bodies exist.
+(* Which bodies in a group can return with the bounce flag set,
+   which with the exception flag set, and which push a shadow
+   frame, and what those answers are good for once the bodies
+   exist.
 
    A caller is often generated before its callee: init chunks run
    before any body drains, a recursive group registers all its
    members before generating one, a body registers the inner
    function it is about to call, and the vendored bundle drains only
    after every vendored init. Those sites therefore carry the flag
-   test on the assumption that the callee bounces, and this pass
-   takes the test back out where the drained body proves otherwise.
-   Generating the group twice would learn the same fact at the price
-   of the frontend's whole cold bill, and predicting it from the
-   Typedtree would have to re-derive the outlining budget, which
-   bounces a big tail expression for reasons no syntax walk can see;
-   the emitted text is the only exact witness, and [emit_bounce]
-   already marks it as it writes.
+   test, the exception check and the shadow-top restore on the
+   assumption that the callee bounces, raises and pushes, and this
+   pass takes back out whichever lines the drained body proves
+   unowed. Generating the group twice would learn the facts at the
+   price of the frontend's whole cold bill, and predicting them
+   from the Typedtree would have to re-derive the outlining budget,
+   which bounces a big tail expression for reasons no syntax walk
+   can see; the emitter is the exact witness, and it already marks
+   each fact where it becomes true -- [emit_bounce] for the bounce
+   flag, the may-raise witness in [emit_with] and [check_exn] for
+   the exception flag, and the shadow slot count for the frame.
 
-   The shape removed is the one [apply_known] writes and nothing
-   looser: the direct call, its shadow mirror and the shadow-top
-   restore stay, and the six lines after them go only when they are
-   the flag load, the branch, both labels, the trampoline call on
-   the same buffer into the same register, and its mirror. A
-   L_BOUNCE_ branch in any other shape refuses loudly rather than
-   being kept quietly, because that would mean the emission moved
-   and this pass is reading a compiler that no longer exists. A
-   callee the group did not drain keeps its test: an earlier unit's
-   table already said whether it bounces, so a test still standing
-   for one is a test its body earned.
+   The shapes removed are the ones [apply_known] writes and nothing
+   looser: the direct call and its shadow mirror stay; the restore
+   line before the test goes only when the callee pushes no frame;
+   the six test lines go only when they are the flag load, the
+   branch, both labels, the trampoline call on the same buffer into
+   the same register, and its mirror; and the three exception-check
+   lines after the test go only when they are the flag load, the
+   branch and the fallthrough label, and only for a callee that
+   neither raises nor bounces. A L_BOUNCE_ branch in any other
+   shape refuses loudly rather than being kept quietly, because
+   that would mean the emission moved and this pass is reading a
+   compiler that no longer exists. A callee the group did not drain
+   keeps its lines: an earlier unit's table already said what it
+   owes, so a line still standing for one is a line its body
+   earned. Every same-group site carries the bounce test shape to
+   anchor the scan on, because registration assumes bouncing; a
+   table-described site never needed the pass.
 
-   The table gets the same answers, which is what carries the fact
+   The table gets the same answers, which is what carries the facts
    across units. Entries naming code this group drained take the
-   drained answer; entries naming an earlier unit's code -- an
-   alias, an include, a re-export -- keep the answer they arrived
+   drained answers; entries naming an earlier unit's code -- an
+   alias, an include, a re-export -- keep the answers they arrived
    with, because that unit's group already patched it. The digest
    of the table therefore moves when a body starts or stops
-   bouncing, and a dependent unit's cache entry refuses the hit and
-   regenerates its sites, which is exactly the correctness the fact
-   needs: a site without a test is only right while the callee
-   really cannot bounce. *)
-let patch_bounce_facts facts table =
+   bouncing, raising or pushing, and a dependent unit's cache entry
+   refuses the hit and regenerates its sites, which is exactly the
+   correctness the facts need: a site without a line is only right
+   while the callee really does not owe it. *)
+let patch_call_facts facts table =
   let rec go m =
     { m with
       mr_values =
@@ -25577,17 +25731,17 @@ let patch_bounce_facts facts table =
           (fun (n, l, c) ->
             ( n, l,
               Option.map
-                (fun (name, arity, bounces) ->
-                  ( name, arity,
-                    Option.value (Hashtbl.find_opt facts name)
-                      ~default:bounces ))
+                (fun (name, arity, bounces, raises, pushes) ->
+                  match Hashtbl.find_opt facts name with
+                  | Some (b, r, p) -> (name, arity, b, r, p)
+                  | None -> (name, arity, bounces, raises, pushes))
                 c ))
           m.mr_values;
       mr_modules = List.map (fun (n, sub) -> (n, go sub)) m.mr_modules }
   in
   go table
 
-let drop_settled_bounce_tests facts text =
+let drop_settled_call_facts facts text =
   let contains p =
     let n = String.length p in
     let rec go i =
@@ -25697,17 +25851,28 @@ let drop_settled_bounce_tests facts text =
           (match bounce_branch (line br) with
            | None -> scan (line_end br + 1)
            | Some (tested, lb, lo) ->
+               (* The restore line is present unless a table already
+                  said the callee pushes no frame, in which case
+                  apply_known never wrote it and the mirror stands
+                  directly before the flag load. Both shapes are
+                  the ones apply_known writes; anything else
+                  refuses below. *)
                let shape =
                  match before br with
                  | Some l3 -> (
                      match before l3 with
-                     | Some l2 -> (
-                         match before l2 with
-                         | Some l1 -> (
-                             match before l1 with
-                             | Some l0 -> Some (l0, l1, l2, l3)
-                             | None -> None)
-                         | None -> None)
+                     | Some l2 ->
+                         if line l2 = "    store v_gc+40, v_sht" then (
+                           match before l2 with
+                           | Some l1 -> (
+                               match before l1 with
+                               | Some l0 -> Some (l0, l1, Some l2, l3)
+                               | None -> None)
+                           | None -> None)
+                         else (
+                           match before l2 with
+                           | Some l0 -> Some (l0, l2, None, l3)
+                           | None -> None)
                      | None -> None)
                  | None -> None
                in
@@ -25726,23 +25891,102 @@ let drop_settled_bounce_tests facts text =
                  | None -> None
                in
                (match (shape, rest) with
-                | Some (l0, l1, l2, l3), Some (l5, l6, l7, l8) -> (
+                | Some (l0, l1, restore, l3), Some (l5, l6, l7, l8) -> (
                     match (direct_call (line l0), flag_load (line l3)) with
                     | Some (reg, callee), Some (flag, bounce)
                       when shadow (line l1)
-                           && starts_at (line l2) 0 "    store "
-                           && find (line l2) "+40, " <> None
                            && tested = flag && line l5 = lb ^ ":"
                            && line l8 = lo ^ ":"
                            && starts_at (line l6) 0
                                 (Printf.sprintf
                                    "    %s = call @ocaml_run_bounce(%s)" reg
                                    bounce)
-                           && shadow (line l7) ->
-                        if Hashtbl.find_opt facts callee = Some false then
-                          deletions :=
-                            (l3, min n (line_end l8 + 1)) :: !deletions;
-                        scan (line_end l8 + 1)
+                           && shadow (line l7) -> (
+                        (match Hashtbl.find_opt facts callee with
+                         | None -> ()
+                         | Some (bounces, raises, pushes) ->
+                             if not bounces then
+                               deletions :=
+                                 (l3, min n (line_end l8 + 1)) :: !deletions;
+                             if call_facts && not pushes then
+                               Option.iter
+                                 (fun l2 ->
+                                   deletions :=
+                                     (l2, min n (line_end l2 + 1))
+                                     :: !deletions)
+                                 restore;
+                             if call_facts && not raises && not bounces
+                             then begin
+                               (* The exception check stands right
+                                  after the bounce test's closing
+                                  label, in the one shape check_exn
+                                  writes: the flag load, the branch
+                                  to the handler or the shared exit
+                                  and the fallthrough label. Any
+                                  other shape refuses loudly, for
+                                  the reason the bounce shape does. *)
+                               match after l8 with
+                               | Some l9 -> (
+                                   match after l9 with
+                                   | Some l10 -> (
+                                       match after l10 with
+                                       | Some l11 ->
+                                           let load = line l9 in
+                                           let brl = line l10 in
+                                           let lab = line l11 in
+                                           if
+                                             starts_at load 0 "    "
+                                             && find load " = load " <> None
+                                             && ends load "+24"
+                                             && starts_at brl 0 "    br "
+                                             && find brl ", L_XO_" <> None
+                                             && starts_at lab 0 "L_XO_"
+                                             && ends lab ":"
+                                           then begin
+                                             (* A handler destination
+                                                keeps its check, for
+                                                the reason apply_known
+                                                states; only the
+                                                shared-exit check
+                                                goes. *)
+                                             if
+                                               find brl "-> L_XR, L_XO_"
+                                               <> None
+                                             then
+                                               deletions :=
+                                                 (l9, min n (line_end l11 + 1))
+                                                 :: !deletions
+                                           end
+                                           else
+                                             failwith
+                                               ("ocaml-sa: an exception \
+                                                 check stands in a shape \
+                                                 check_exn does not write \
+                                                 (" ^ brl
+                                               ^ "), so the settled-facts \
+                                                  pass refuses to guess \
+                                                  at it")
+                                       | None ->
+                                           failwith
+                                             "ocaml-sa: an exception check \
+                                              stands where the text around \
+                                              it runs out, so the \
+                                              settled-facts pass refuses \
+                                              to guess at it")
+                                   | None ->
+                                       failwith
+                                         "ocaml-sa: an exception check \
+                                          stands where the text around it \
+                                          runs out, so the settled-facts \
+                                          pass refuses to guess at it")
+                               | None ->
+                                   failwith
+                                     "ocaml-sa: an exception check stands \
+                                      where the text around it runs out, \
+                                      so the settled-facts pass refuses \
+                                      to guess at it"
+                             end);
+                        scan (line_end l8 + 1))
                     | _ ->
                         failwith
                           ("ocaml-sa: a bounce branch stands in a shape \
@@ -25757,7 +26001,7 @@ let drop_settled_bounce_tests facts text =
                           at it")))
     in
     scan 0;
-    match List.rev !deletions with
+    match List.sort compare !deletions with
     | [] -> text
     | deletions ->
         let b = Buffer.create n in
@@ -25896,7 +26140,9 @@ let drain_bodies () =
        needs nothing after it. Only a body left standing on a label
        or an instruction gets the dummy return SA requires. *)
     finish_body g;
-    Hashtbl.replace facts cd.cd_name g.bounced;
+    let pushes = g.shadow_n > 0 && g.collects in
+    Hashtbl.replace facts cd.cd_name
+      (g.bounced, g.may_raise || pushes, pushes);
     if g.lines > fn_limit then
       unsupported Location.none
         "generated function %s still has %d lines after outlining \
@@ -26009,8 +26255,8 @@ let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
   (* The digests below describe the patched text, because that is
      the text DCE and the backend read; a digest of the unpatched
      bodies would key their caches on a program nobody compiles. *)
-  let bodies = drop_settled_bounce_tests facts bodies in
-  let init_text = drop_settled_bounce_tests facts (Buffer.contents it) in
+  let bodies = drop_settled_call_facts facts bodies in
+  let init_text = drop_settled_call_facts facts (Buffer.contents it) in
   let digest s = Dce.content_digest s in
   { uf_key = ctx.uc_key; uf_name = unit_name; uf_slots = ctx.uc_slots;
     uf_inits = init_names; uf_fn_names = List.rev ctx.uc_code_names_rev;
@@ -30815,7 +31061,7 @@ let () =
               | None -> false
             in
             ( ctx, name, init_names, init_funcs,
-              patch_bounce_facts facts table, installed ))
+              patch_call_facts facts table, installed ))
           pending
       in
       List.iter
@@ -31135,6 +31381,10 @@ let () =
              caught -- the base side came out with the slim tick
              because the slim side had warmed the shared cache. *)
           (if tick_slim then "tick-slim" else "tick-sle");
+          (* The call-facts shape is generation too, for the same
+             reason: a unit cached with the restore and check
+             dropped must not serve the side that keeps them. *)
+          (if call_facts then "call-facts" else "no-call-facts");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with

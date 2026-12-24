@@ -7206,7 +7206,6 @@ L_XO_31:
     store v_ab+0, v_k1
     v_unlock_1193 = load v_sh+8
     t106 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(v_unlock_1193, v_ab, v_b_1183)
-    store v_gc+40, v_sht
     t107 = load v_b_1183+0
     br t107 -> L_BOUNCE_33, L_BOUNCEOK_34
 L_BOUNCE_33:
@@ -7222,7 +7221,6 @@ L_MHANDLER_30:
     store v_ab+0, v_k1
     v_unlock_1193 = load v_sh+8
     t113 = call @ocaml_fn_unlock__Ocaml_sa_runtime_326(v_unlock_1193, v_ab, v_b_1183)
-    store v_gc+40, v_sht
     t114 = load v_b_1183+0
     br t114 -> L_BOUNCE_37, L_BOUNCEOK_38
 L_BOUNCE_37:
@@ -7886,10 +7884,6 @@ L_XO_7:
     store v_ab+16, v_c_1283
     v_bytes_unsafe_set_1278 = load v_sh+0
     t20 = call @ocaml_fn_bytes_unsafe_set__Ocaml_sa_runtime_4(v_bytes_unsafe_set_1278, v_ab, v_b_1275)
-    store v_gc+40, v_sht
-    t22 = load v_b_1275+24
-    br t22 -> L_XR, L_XO_10
-L_XO_10:
     v_oc_1282 = load v_sh+8
     store v_ab+0, v_oc_1282
     v_b_1284 = load v_sh+32
@@ -7954,10 +7948,6 @@ L_JOIN_16:
     store v_ab+16, v_c_1283
     v_bytes_unsafe_set_1278 = load v_sh+0
     t58 = call @ocaml_fn_bytes_unsafe_set__Ocaml_sa_runtime_4(v_bytes_unsafe_set_1278, v_ab, v_b_1275)
-    store v_gc+40, v_sht
-    t60 = load v_b_1275+24
-    br t60 -> L_XR, L_XO_22
-L_XO_22:
     v_oc_1282 = load v_sh+8
     t62 = load v_oc_1282+24
     t63 = ashr t62, 1
@@ -8028,8 +8018,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    v_gc = load v_b_1301+16576
-    v_sht = add v_sh, 40
     v_k1 = 1
     v_putblock_1302 = load v_clos_1299+24
     store v_sh+0, v_putblock_1302
@@ -8053,18 +8041,10 @@ L_TICKOK_8:
     v_string_length_1304 = load v_sh+32
     t3 = call @ocaml_fn_string_length__Ocaml_sa_runtime_9(v_string_length_1304, v_ab, v_b_1301)
     store v_sh+32, t3
-    store v_gc+40, v_sht
-    t5 = load v_b_1301+24
-    br t5 -> L_XR, L_XO_3
-L_XO_3:
     v_s_1306 = load v_sh+24
     store v_ab+0, v_s_1306
     v_bytes_of_string_1303 = load v_sh+8
     t9 = call @ocaml_fn_bytes_of_string__Ocaml_sa_runtime_8(v_bytes_of_string_1303, v_ab, v_b_1301)
-    store v_gc+40, v_sht
-    t11 = load v_b_1301+24
-    br t11 -> L_XR, L_XO_6
-L_XO_6:
     v_oc_1305 = load v_sh+16
     store v_b_1301+8376, v_oc_1305
     store v_b_1301+8384, t9
@@ -8274,8 +8254,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    v_gc = load v_b_1865+16576
-    v_sht = add v_sh, 8
     v_k1 = 1
     v_do_at_exit_1866 = load v_clos_1863+24
     store v_sh+0, v_do_at_exit_1866
@@ -8289,7 +8267,6 @@ L_TICKOK_7:
     store v_ab+0, v_k1
     v_do_at_exit_1866 = load v_sh+0
     t4 = call @ocaml_fn_do_at_exit__Ocaml_sa_runtime_184(v_do_at_exit_1866, v_ab, v_b_1865)
-    store v_gc+40, v_sht
     t5 = load v_b_1865+0
     br t5 -> L_BOUNCE_2, L_BOUNCEOK_3
 L_BOUNCE_2:
@@ -9380,10 +9357,6 @@ L_XO_15:
     store v_ab+16, t35
     v_unsafe_set_158 = load v_sh+0
     t39 = call @ocaml_fn_unsafe_set__Array_5(v_unsafe_set_158, v_ab, v_b_156)
-    store v_gc+40, v_sht
-    t41 = load v_b_156+24
-    br t41 -> L_XR, L_XO_18
-L_XO_18:
     v_i_162 = load v_sh+24
     t33 = load v_sh+32
     t42 = eq v_i_162, t33
@@ -11617,10 +11590,6 @@ L_XO_35:
     t216 = load v_sh+16
     t249 = call @ocaml_fn_val_of_int__Ocaml_sa_runtime_281(t216, v_ab, v_b_551)
     store v_sh+48, t249
-    store v_gc+40, v_sht
-    t251 = load v_b_551+24
-    br t251 -> L_XR, L_XO_38
-L_XO_38:
     store v_ab+0, v_k6
     store v_ab+8, t249
     t230 = load v_sh+24
@@ -11654,8 +11623,6 @@ L_ENTRY:
 L_SH_RET:
     return 1
 L_SH_GO:
-    v_gc = load v_b_594+16576
-    v_sht = add v_sh, 16
     v_k1 = 1
     store v_sh+0, v_carry_595
     v_m_atoms_596 = load v_carry_595+0
@@ -11666,10 +11633,6 @@ L_SH_GO:
     store v_ab+0, t1
     t4 = call @ocaml_fn_raw_of__Ocaml_sa_runtime_269(v_raw_of_609, v_ab, v_b_594)
     store v_sh+8, t4
-    store v_gc+40, v_sht
-    t6 = load v_b_594+24
-    br t6 -> L_XR, L_XO_3
-L_XO_3:
     v_carry_595 = load v_sh+0
     v_m_atoms_596 = load v_carry_595+0
     store v_ab+0, v_m_atoms_596
@@ -11677,7 +11640,6 @@ L_XO_3:
     store v_ab+16, t4
     v_aset_597 = load v_carry_595+8
     t10 = call @ocaml_fn_aset__Ocaml_sa_runtime_285(v_aset_597, v_ab, v_b_594)
-    store v_gc+40, v_sht
     v_carry_595 = load v_sh+0
     v_m_atoms_596 = load v_carry_595+0
     v_aset_597 = load v_carry_595+8
