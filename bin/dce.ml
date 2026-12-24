@@ -4172,8 +4172,8 @@ let output_write_split_stream oc index o =
           pos := !pos + len)
     o.o_pieces;
   Printf.fprintf oc "ocaml-sa-split-stream 2 %d %d %d\n"
-    (String.length index) o.o_len (Buffer.length man);
-  output_string oc index;
+    (Bytes.length index) o.o_len (Buffer.length man);
+  output_bytes oc index;
   Buffer.output_buffer oc man;
   flush oc;
   let fd = Unix.descr_of_out_channel oc in
@@ -5798,7 +5798,7 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
           List.map (fun e -> e.e_name) chunk_funcs ))
       chunks records
   in
-  (Buffer.contents b, meta)
+  (Buffer.to_bytes b, meta)
 
 (* ---------- shape-gated reuse of kept and partition ----------
 
@@ -5855,7 +5855,7 @@ type shape_state = {
   ss_init_removed : string list;
   ss_rewrites : (int * int * string) list;
   ss_warnings : string list;
-  ss_partition : string option;
+  ss_partition : bytes option;
   (* Item names interned once: item offsets, chunk references
      and func digests all name the same emitted items, and
      spelling the name in each table was most of the state's
@@ -5919,7 +5919,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-7"
+let shape_state_version = "shape-state-8"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
@@ -6237,7 +6237,13 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
             preamble_lines;
           Buffer.contents b
         in
-        let index_bytes = Bytes.of_string saved in
+        (* Patch the saved bytes in place: the state was decoded
+           fresh this build and each reuse path loads its own, so a
+           refusal discards the half-patched copy and the fallback
+           recomputes or reloads. Copying the 2.4MB index to bytes
+           and back to a string was two whole-index copies a leaf
+           edit paid for a handful of 16-byte digest patches. *)
+        let index_bytes = saved in
         let ok = ref true in
         for c = 0 to Array.length st.ss_chunk_names - 1 do
           let digest_off = i32_get st.ss_chunk_heads (9 * c) in
@@ -6309,7 +6315,7 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
             else ok := false
           end
         done;
-        if !ok then Some (Bytes.to_string index_bytes)
+        if !ok then Some index_bytes
         else begin
           Printf.eprintf
             "ocaml-sa: dce shape: partition recomputed (saved chunk \
@@ -8933,12 +8939,13 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
               with Partition_fallback -> (None, [])))
       | None ->
           ( Some
-              (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
+              (Bytes.of_string
+                 (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
                  (Buffer.length out)
                  (if sa_digest then
                     Digest.to_hex (Digest.string (Buffer.contents out))
                   else "-")
-                 preamble_end (Buffer.contents index)),
+                   preamble_end (Buffer.contents index))),
             [] )
   in
   dce_mark (if partition_budgets = None then "index digest" else "partition");

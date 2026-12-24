@@ -81,7 +81,7 @@ let digest_of index name =
 
 let run label resolve texts =
   let _out, _st, index = Dce.eliminate_texts ~jobs:1 ~resolve texts in
-  let index = Option.value index ~default:"" in
+  let index = Bytes.to_string (Option.value index ~default:Bytes.empty) in
   Printf.printf "%s main=%s helper=%s fn=%s init=%s\n%!" label
     (digest_of index "main") (digest_of index "helper")
     (digest_of index "ocaml_fn_h_1")
