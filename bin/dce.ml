@@ -2426,8 +2426,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let cls = scratch_bytes 3 nbody '\x01' in
   let arg = scratch_int 19 nbody 0 in
   let load = scratch_int 20 nbody 0 in
-  let carry_loads = ref [] in
-  let pa = ref [] in
+  (* The index a consed entry will hold once the list is reversed
+     into its array is the count before the cons, so the count is
+     kept beside the list: asking [List.length] for it on every
+     outlined apply and every carry load made a big function's
+     classification quadratic in exactly the lines it has most of. *)
+  let carry_loads = ref [] and ncarry_loads = ref 0 in
+  let pa = ref [] and npa = ref 0 in
   let op_start = scratch_int 21 (nbody + 1) 0 in
   let operands = cls_operands and nop = ref 0 in
   if Array.length !operands < 2 * nbody then
@@ -2594,7 +2599,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           else (
             match outlined_apply k with
             | Some target ->
-                let i = List.length !pa in
+                let i = !npa in
+                incr npa;
                 pa := (reg_of def_e.(k), target) :: !pa;
                 (cls_apply, i)
             | None -> (cls_root, 0))
@@ -2643,7 +2649,8 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
        else if
          carry_param_e >= 0 && ld_e.(k) = carry_param_e && ld_slot_b.(k) < 0
        then begin
-         let i = List.length !carry_loads in
+         let i = !ncarry_loads in
+         incr ncarry_loads;
          carry_loads := ld_off.(k) :: !carry_loads;
          load.(k) <- -(i + 1)
        end);
@@ -4406,6 +4413,11 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
   (* Units in first-init order, each with its init ids as a stack:
      consed in program order, so the head is the last init, which
      is the splitter's list-and-pop order exactly. *)
+  (* Each unit's stack lives in its own ref cell, consed in place:
+     rebuilding the whole table as an array and back for every init
+     of an already-seen unit, and appending for every new one, made
+     this quadratic in the unit count for a table that only ever
+     grows at the end and conses in the middle. *)
   let unit_index = Hashtbl.create 256 in
   let unit_names = ref [] in
   let inits_of = ref [] in
@@ -4413,17 +4425,17 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
     (fun e ->
       let unit = Option.get (init_unit e.e_name) in
       match Hashtbl.find_opt unit_index unit with
-      | Some ui ->
-          let arr = Array.of_list !inits_of in
-          arr.(ui) <- e.e_id :: arr.(ui);
-          inits_of := Array.to_list arr
+      | Some cell -> cell := e.e_id :: !cell
       | None ->
-          Hashtbl.add unit_index unit (List.length !unit_names);
+          let cell = ref [ e.e_id ] in
+          Hashtbl.add unit_index unit cell;
           unit_names := unit :: !unit_names;
-          inits_of := !inits_of @ [ [ e.e_id ] ])
+          inits_of := cell :: !inits_of)
     inits;
   let unit_names = Array.of_list (List.rev !unit_names) in
-  let inits_of = Array.of_list !inits_of in
+  let inits_of =
+    Array.of_list (List.rev_map (fun cell -> !cell) !inits_of)
+  in
   let owner = Array.make nfuncs (-1) in
   let notes = ref [] in
   Array.iteri
