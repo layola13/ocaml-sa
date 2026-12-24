@@ -816,6 +816,10 @@ type parsed = {
   p_ref_names : string array; (* the fragment's distinct @/& names *)
   p_tail : int * int;
   p_lead_body : bool;
+  p_projection : string;
+    (* Shape projection of this fragment's parse facts, computed
+       where the summary is so an edit build reads it instead of
+       re-hashing the tables. See [parse_projection]. *)
     (* Lines before the first item that are neither trivia nor an
        item. In a whole file they join the preamble; in a later
        fragment they would have been the previous item's body, so
@@ -825,7 +829,137 @@ type parsed = {
 type classified = {
   cl_slots : string array; (* "key:index", or "#<byte offset>" *)
   cl_funcs : classification option array; (* per item *)
+  cl_projection : string;
 }
+
+type shape_hash = { mutable sh1 : int; mutable sh2 : int }
+
+let sh_new () = { sh1 = 0x2545F491; sh2 = 0x9E3779B9 }
+
+(* Native ints, not Int64: the projection hashes tens of megabytes
+   of summary tables and boxed 64-bit arithmetic allocated about a
+   gigabyte doing it, more than the worklist it saves. *)
+let sh_word h w =
+  h.sh1 <- (h.sh1 lxor w) * 0x1000193;
+  h.sh2 <- (h.sh2 lxor (w lxor (h.sh1 lsr 29))) * 0x1000193
+
+let sh_int h n = sh_word h n
+
+let sh_bytes h b =
+  let n = Bytes.length b in
+  sh_int h n;
+  let i = ref 0 in
+  while !i + 8 <= n do
+    let j = !i in
+    sh_word h
+      (Char.code (Bytes.unsafe_get b j)
+       lor (Char.code (Bytes.unsafe_get b (j + 1)) lsl 8)
+       lor (Char.code (Bytes.unsafe_get b (j + 2)) lsl 16)
+       lor (Char.code (Bytes.unsafe_get b (j + 3)) lsl 24)
+       lor (Char.code (Bytes.unsafe_get b (j + 4)) lsl 32)
+       lor (Char.code (Bytes.unsafe_get b (j + 5)) lsl 40)
+       lor (Char.code (Bytes.unsafe_get b (j + 6)) lsl 48));
+    i := !i + 8
+  done;
+  if !i < n then begin
+    let w = ref 0 in
+    for k = n - 1 downto !i do
+      w := (!w lsl 8) lor Char.code (Bytes.unsafe_get b k)
+    done;
+    sh_word h !w
+  end
+
+let sh_string h s = sh_bytes h (Bytes.unsafe_of_string s)
+
+let sh_opt_string h = function
+  | None -> sh_int h (-1)
+  | Some s ->
+      sh_int h 1;
+      sh_string h s
+
+let sh_hex h = Printf.sprintf "%016x%016x" h.sh1 h.sh2
+
+let parse_projection (p : parsed) =
+  let h = sh_new () in
+  sh_int h p.p_nlines;
+  sh_int h (fst p.p_preamble);
+  sh_int h (snd p.p_preamble);
+  sh_int h (fst p.p_tail);
+  sh_int h (snd p.p_tail);
+  sh_int h (if p.p_lead_body then 1 else 0);
+  sh_bytes h p.p_slot_ref;
+  sh_bytes h p.p_head_ref_start;
+  sh_bytes h p.p_head_refs;
+  Array.iter (sh_string h) p.p_ref_names;
+  Array.iter
+    (fun it ->
+      sh_int h
+        (match it.i_kind with
+         | Extern -> 0
+         | Const -> 1
+         | Func -> 2
+         | Unknown -> 3);
+      sh_string h it.i_name;
+      sh_int h (it.i_head - it.i_trivia);
+      sh_int h (it.i_end - it.i_head);
+      sh_int h it.i_vtable;
+      List.iter
+        (fun (k, name) ->
+          sh_int h k;
+          sh_string h name)
+        it.i_body_refs;
+      match it.i_func with
+      | None -> sh_int h (-1)
+      | Some fp ->
+          sh_bytes h fp.fp_blob;
+          sh_int h fp.fp_refs_off;
+          sh_int h fp.fp_kind_off;
+          sh_int h fp.fp_emit_off;
+          List.iter
+            (fun (k, res, callee, carry) ->
+              sh_int h k;
+              sh_string h res;
+              sh_string h callee;
+              sh_string h carry)
+            fp.fp_init_calls;
+          sh_opt_string h fp.fp_return_reg;
+          sh_int h fp.fp_globals_line)
+    p.p_items;
+  sh_hex h
+
+let classify_projection (cl : classified) =
+  let h = sh_new () in
+  Array.iter (sh_string h) cl.cl_slots;
+  Array.iter
+    (function
+      | None -> sh_int h (-1)
+      | Some c ->
+          sh_bytes h c.c_blob;
+          sh_int h c.c_arg_off;
+          sh_int h c.c_op_start_off;
+          sh_int h c.c_operands_off;
+          sh_int h c.c_load_off;
+          sh_int h c.c_carry_loads_off;
+          sh_int h c.c_by_reg_start_off;
+          sh_int h c.c_by_reg_off;
+          sh_int h c.c_shadow_off;
+          Array.iter
+            (fun (r, name) ->
+              sh_int h r;
+              sh_string h name)
+            c.c_pa;
+          sh_int h c.c_nregs;
+          sh_opt_string h c.c_slot_guard;
+          List.iter
+            (fun (a, b) ->
+              sh_string h a;
+              sh_string h b)
+            c.c_carry_guards;
+          sh_int h (if c.c_pure_base then 1 else 0);
+          List.iter (sh_string h) c.c_pure_deps)
+    cl.cl_funcs;
+  sh_hex h
+
 
 let item_head line =
   if starts_with line "@extern " then
@@ -1618,10 +1752,10 @@ let parse_fragment ~first text =
     p_digests = Buffer.to_bytes digests;
     p_ref_names =
       Array.init intern_tbl.nt_count (fun i -> intern_tbl.nt_entries.(i).sn_name);
-    p_tail = tail; p_lead_body = !lead_body }
+    p_tail = tail; p_lead_body = !lead_body; p_projection = "" }
   in
   dce_lap __t 4;
-  __r
+  { __r with p_projection = parse_projection __r }
 
 (* ---------- classification: what each instruction is ---------- *)
 
@@ -3876,7 +4010,11 @@ let classify_fragment text p ~edges =
         | _ -> None)
       p.p_items
   in
-  { cl_slots = Array.of_list (List.rev !slots); cl_funcs = funcs }
+  let cl =
+    { cl_slots = Array.of_list (List.rev !slots); cl_funcs = funcs;
+      cl_projection = "" }
+  in
+  { cl with cl_projection = classify_projection cl }
 
 (* ---------- the summary cache, and workers for its misses ---------- *)
 
@@ -3913,7 +4051,7 @@ let stats_to_string s =
 (* The binary is in every key, because a classifier that changed must
    not read summaries the old one wrote. The version beside it is for
    the summary shape itself. *)
-let summary_version = "dce-summary-10"
+let summary_version = "dce-summary-11"
 let binary_digest =
   lazy
     (try Digest.to_hex (Digest.file Sys.executable_name) with _ -> "nobin")
@@ -4926,7 +5064,109 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
       offset := !offset + String.length r)
     records;
   List.iter (Buffer.add_string b) records;
-  Buffer.contents b
+  (* Chunk metadata for the shape-state reuse below: where each
+     chunk's content digest sits in the index bytes, and the names
+     its identity lines are composed from, so a later build whose
+     projection is unchanged can recompose the digest from the new
+     heads and kept digests and patch it in place. *)
+  let meta =
+    let off = ref (String.length header + prefix_len) in
+    List.map2
+      (fun ( name, _, _, _, _, used_items, foreign_items, wanted_items,
+             chunk_funcs, _, _ )
+           record ->
+        let digest_off = !off + 20 in
+        off := !off + String.length record;
+        ( digest_off,
+          name,
+          List.map (fun e -> e.e_name) used_items,
+          List.map (fun e -> e.e_name) foreign_items,
+          List.map (fun e -> e.e_name) wanted_items,
+          List.map (fun e -> e.e_name) chunk_funcs ))
+      chunks records
+  in
+  (Buffer.contents b, meta)
+
+(* ---------- shape-gated reuse of kept and partition ----------
+
+   A literal edit -- a version digit, a buffer size -- moves no
+   reference, no classification and no line count, so the worklist
+   recomputes the samefixed point it computed last build and the
+   partition cuts the same chunks. The projection below is the
+   per-fragment shape that decides those answers: items, reference
+   names, function parse tables, classification tables, guards and
+   slot names, hashed without the text literals themselves and
+   without line offsets or original-span digests, which are the
+   parts a literal edit moves. When every fragment's projection
+   matches the state the last full pass saved beside the summaries,
+   the kept bitmaps, live sets, rewrites and partition index are
+   that pass's answers to the same equations, and only emission --
+   which reads the new text, so the literal lands in the product
+   and in every kept digest -- runs again. Anything else is a full
+   pass, said out loud with the reason. The state carries the
+   binary, the chunk budgets and the shadow switches, because each
+   of those changes what the saved answers mean. *)
+
+let shape_enabled = Sys.getenv_opt "OCAML_SA_SHAPE_DCE" <> Some "0"
+
+let shape_switches =
+  Printf.sprintf "%b/%b/%b/%d/%b/%d/%b/%b" shadow_shrink shadow_reuse
+    shadow_inline shadow_inline_max shadow_outline shadow_outline_max
+    shadow_leaf shadow_zero_elide
+
+let fragment_projection (p : parsed) (cl : classified) =
+  p.p_projection ^ cl.cl_projection
+
+type shape_state = {
+  ss_version : string;
+  ss_binary : string;
+  ss_switches : string;
+  ss_budgets : (int * int) option;
+  ss_projections : string array;
+  ss_digests : string array;
+  ss_nfuncs : int;
+  ss_nconsts : int;
+  ss_nexterns : int;
+  ss_nslots : int;
+  ss_live_funcs : bytes;
+  ss_live_consts : bytes;
+  ss_live_externs : bytes;
+  ss_kept : bytes;
+  ss_kept_lens : int array;
+  ss_slots_live : bytes;
+  ss_slots_seen : bytes;
+  ss_slots_all : bool;
+  ss_init_removed : string list;
+  ss_rewrites : (int * int * string) list;
+  ss_warnings : string list;
+  ss_partition : string option;
+  ss_chunk_meta :
+    (int * string * string list * string list * string list * string list)
+    list;
+  ss_item_offsets : (string * int * int * int * int * int * int) list;
+  ss_heads : (string * string) list;
+  ss_func_digests : (string * string) list;
+  ss_out_len : int;
+}
+
+let shape_state_version = "shape-state-2"
+let shape_state_name = "shape-state.dce"
+
+let shape_load cache_dir =
+  match cache_dir with
+  | None -> None
+  | Some dir ->
+      let buf = ref (Bytes.create 65536) in
+      (try cache_read buf dir shape_state_name with _ -> None)
+
+let shape_save cache_dir st =
+  match cache_dir with
+  | None -> ()
+  | Some dir -> cache_write dir shape_state_name st
+
+let bool_bytes a =
+  Bytes.init (Array.length a) (fun i -> if a.(i) then '\x01' else '\x00')
+
 
 (* [digests] runs parallel to [texts]: the digest of each section,
    when the caller already knows it. The link's sections are unit
@@ -5485,6 +5725,112 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
                      (it.i_head + 1 + fp.fp_globals_line))));
         push_func_refs fi fp
   in
+  (* Shape-gated reuse: projections first, then the saved state.
+     A hit installs the saved fixed point and skips the roots, the
+     worklist and init-removal below; a miss says why and runs
+     them. Emission runs either way on the new text. *)
+  let projections =
+    Array.mapi
+      (fun fi p -> fragment_projection p classified.(fi))
+      parsed
+  in
+  dce_mark "shape-projection";
+  let removed_init = ref [] in
+  let rewrites = Hashtbl.create 16 in
+  let has_rewrite = Array.make (Array.length funcs) false in
+  let shape_hit =
+    if not shape_enabled then begin
+      if cache_dir <> None then
+        Printf.eprintf "ocaml-sa: dce shape: off (OCAML_SA_SHAPE_DCE=0)\n";
+      None
+    end
+    else if cache_dir = None || partition_budgets = None then None
+    else
+      match shape_load cache_dir with
+      | None ->
+          Printf.eprintf "ocaml-sa: dce shape: miss (no saved state)\n";
+          None
+      | Some st ->
+          let miss why =
+            Printf.eprintf "ocaml-sa: dce shape: miss (%s)\n" why;
+            None
+          in
+          if st.ss_version <> shape_state_version then miss "state version"
+          else if st.ss_binary <> Lazy.force binary_digest then
+            miss "frontend binary changed"
+          else if st.ss_switches <> shape_switches then
+            miss "shadow switches changed"
+          else if st.ss_budgets <> partition_budgets then
+            miss "chunk budgets changed"
+          else if Array.length st.ss_projections <> nfrag then
+            miss "fragment count changed"
+          else if st.ss_nfuncs <> Array.length funcs
+                  || st.ss_nconsts <> Array.length consts_at
+                  || st.ss_nexterns <> Array.length externs_at
+                  || st.ss_nslots <> !nslots
+          then miss "program tables changed size"
+          else begin
+            let changed = ref 0 in
+            let proj_diff = ref (-1) in
+            for fi = 0 to nfrag - 1 do
+              if st.ss_digests.(fi) <> digests.(fi) then incr changed;
+              if st.ss_projections.(fi) <> projections.(fi)
+                 && !proj_diff < 0
+              then proj_diff := fi
+            done;
+            let kept_lens_ok =
+              Array.length st.ss_kept_lens = Array.length funcs
+              && Array.for_all2
+                   (fun g n -> Bytes.length g.g_kept = n)
+                   funcs st.ss_kept_lens
+              && Bytes.length st.ss_kept
+                 = Array.fold_left ( + ) 0 st.ss_kept_lens
+            in
+            if !proj_diff >= 0 then
+              miss
+                (Printf.sprintf "projection changed in fragment %d"
+                   !proj_diff)
+            else if not kept_lens_ok then miss "kept bitmap shape changed"
+            else begin
+              let off = ref 0 in
+              Array.iteri
+                (fun id g ->
+                  g.g_live <- Bytes.get st.ss_live_funcs id <> '\x00';
+                  Bytes.blit st.ss_kept !off g.g_kept 0
+                    (Bytes.length g.g_kept);
+                  off := !off + Bytes.length g.g_kept)
+                funcs;
+              Array.iteri
+                (fun i _ ->
+                  live_consts.(i) <- Bytes.get st.ss_live_consts i <> '\x00')
+                live_consts;
+              Array.iteri
+                (fun i _ ->
+                  live_externs.(i) <-
+                    Bytes.get st.ss_live_externs i <> '\x00')
+                live_externs;
+              Array.iteri
+                (fun i _ ->
+                  live_slots.(i) <- Bytes.get st.ss_slots_live i <> '\x00';
+                  seen_slots.(i) <- Bytes.get st.ss_slots_seen i <> '\x00')
+                live_slots;
+              slots_all := st.ss_slots_all;
+              removed_init := st.ss_init_removed;
+              List.iter
+                (fun (caller, k, res) ->
+                  has_rewrite.(caller) <- true;
+                  Hashtbl.replace rewrites (caller, k) res)
+                st.ss_rewrites;
+              List.iter warn st.ss_warnings;
+              Printf.eprintf
+                "ocaml-sa: dce shape: hit (kept+partition reused, %d \
+                 fragments changed)\n"
+                !changed;
+              Some st
+            end
+          end
+  in
+  if shape_hit = None then begin
   (* Unknown items are roots with all their references, so a shape a
      later section adds -- a Marshal code table is the obvious one --
      keeps whatever it names until someone teaches this pass what it
@@ -5586,6 +5932,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
           (packed_get_signed_at c.c_blob c.c_carry_loads_off (-load - 1))
     end
   done;
+  end;
   dce_mark "worklist";
 
   (* Initialization chunks with nothing left in them. The criteria are
@@ -5597,13 +5944,11 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      Replacing the call with the immediate is safe because the only
      reader of the result is the next chunk's carry loads, and those
      are dead by the time the chunk is empty. *)
-  let removed_init = ref [] in
-  let rewrites = Hashtbl.create 16 in
-  (* Which functions contain a rewrite at all -- main and its
-     segments, a handful. The emit loop asks per kept line, and a
-     hash lookup with a fresh tuple key for each of five million
-     lines to learn "no" was a visible slice of emit. *)
-  let has_rewrite = Array.make (Array.length funcs) false in
+  (* [removed_init], [rewrites] and [has_rewrite] are defined with
+     the shape decision above: a hit installs the saved ones, and
+     this scan -- which functions contain a rewrite at all, main
+     and its segments, a handful -- runs only on a miss. *)
+  if shape_hit = None then
   List.iter
     (fun (caller, _, k, res, callee, _) ->
       match Hashtbl.find_opt func_id callee with
@@ -6969,29 +7314,234 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~jobs
      writes the buffer out the same way. Only the index digest,
      which a saved .sa still carries, needs the bytes as a string,
      and only that path pays for the copy. *)
-  let split_index =
-    if not !index_ok then None
+  let emitted = Array.of_list (List.rev !emitted_items) in
+  let item_offsets =
+    Array.to_list
+      (Array.map
+         (fun e ->
+           ( e.e_name, e.e_start, e.e_head_start, e.e_head_end, e.e_end,
+             e.e_nbody, e.e_nlines ))
+         emitted)
+  in
+  (* Partition reuse on a shape hit: the chunk cut is a function of
+     the projection and the kept set, both unchanged, so the saved
+     index stands once each chunk's content digest is recomposed
+     from this build's heads and kept digests -- a literal edit
+     moves those, and a digest that missed the move would serve the
+     old chunk object. The spans in the saved records name offsets
+     in the old output, so reuse also needs this output's item
+     offsets to match the saved ones exactly; a literal that
+     changed length shifts them and the partition is recomputed,
+     said out loud. *)
+  let partition_reuse st =
+    match st.ss_partition with
+    | None -> None
+    | Some saved ->
+        if Buffer.length out <> st.ss_out_len
+           || item_offsets <> st.ss_item_offsets
+        then begin
+          Printf.eprintf
+            "ocaml-sa: dce shape: partition recomputed (output offsets \
+             moved)\n";
+          None
+        end
+        else begin
+          let head_of_name = Hashtbl.create 4096 in
+          let digest_of_name = Hashtbl.create 4096 in
+          Array.iter
+            (fun e ->
+              Hashtbl.replace head_of_name e.e_name
+                (Buffer.sub out e.e_head_start
+                   (e.e_head_end - e.e_head_start));
+              if e.e_kind = Func then
+                Hashtbl.replace digest_of_name e.e_name e.e_digest)
+            emitted;
+          let preamble_lines =
+            if preamble_end = 0 then []
+            else
+              let text = Buffer.sub out 0 preamble_end in
+              let lines = String.split_on_char '\n' text in
+              match List.rev lines with
+              | "" :: rest -> List.rev rest
+              | _ -> lines
+          in
+          let preamble_segment =
+            let b = Buffer.create 1024 in
+            Buffer.add_char b '\n';
+            Buffer.add_string b (string_of_int (List.length preamble_lines));
+            List.iter
+              (fun line ->
+                Buffer.add_char b '\n';
+                Buffer.add_string b line)
+              preamble_lines;
+            Buffer.contents b
+          in
+          let index_bytes = Bytes.of_string saved in
+          let ok = ref true in
+          (* Only chunks naming a moved head or digest recompose
+             their identity; the rest keep the saved digest bytes,
+             which is most of the partition saving. *)
+          let changed_names = Hashtbl.create 64 in
+          List.iter
+            (fun (n, hd) ->
+              match Hashtbl.find_opt head_of_name n with
+              | Some cur when cur = hd -> ()
+              | _ -> Hashtbl.replace changed_names n ())
+            st.ss_heads;
+          List.iter
+            (fun (n, d) ->
+              match Hashtbl.find_opt digest_of_name n with
+              | Some cur when cur = d -> ()
+              | _ -> Hashtbl.replace changed_names n ())
+            st.ss_func_digests;
+          let affected names =
+            List.exists (fun n -> Hashtbl.mem changed_names n) names
+          in
+          List.iter
+            (fun (digest_off, name, used, foreign, wanted, chunk_funcs) ->
+              if
+                not
+                  (affected used || affected foreign || affected wanted
+                  || affected chunk_funcs)
+              then ()
+              else begin
+              let lines = Buffer.create 4096 in
+              let first = ref true in
+              let add_line s =
+                if !first then first := false
+                else Buffer.add_char lines '\n';
+                Buffer.add_string lines s
+              in
+              let head n =
+                match Hashtbl.find_opt head_of_name n with
+                | Some hd -> hd
+                | None ->
+                    ok := false;
+                    ""
+              in
+              add_line name;
+              Buffer.add_string lines preamble_segment;
+              add_line (string_of_int (List.length used));
+              List.iter (fun n -> add_line (head n)) used;
+              add_line (string_of_int (List.length foreign));
+              List.iter
+                (fun n ->
+                  let hd = head n in
+                  let len = String.length hd in
+                  if len = 0 || hd.[len - 1] <> ':' then ok := false
+                  else add_line ("@export " ^ String.sub hd 1 (len - 2)))
+                foreign;
+              add_line (string_of_int (List.length wanted));
+              List.iter (fun n -> add_line (head n)) wanted;
+              add_line (string_of_int (List.length chunk_funcs));
+              List.iter
+                (fun n ->
+                  match Hashtbl.find_opt digest_of_name n with
+                  | Some d -> add_line d
+                  | None ->
+                      ok := false;
+                      add_line "-")
+                chunk_funcs;
+              if digest_off + 16 <= Bytes.length index_bytes then
+                Bytes.blit_string
+                  (Digest.string (Buffer.contents lines))
+                  0 index_bytes digest_off 16
+              else ok := false
+              end)
+            st.ss_chunk_meta;
+          if !ok then Some (Bytes.to_string index_bytes)
+          else begin
+            Printf.eprintf
+              "ocaml-sa: dce shape: partition recomputed (saved chunk \
+               metadata did not resolve)\n";
+            None
+          end
+        end
+  in
+  let split_index, chunk_meta =
+    if not !index_ok then (None, [])
     else
       match partition_budgets with
-      | Some (budget_lines, budget_funcs) ->
-          (try
-             Some
-               (partition_index ~budget_lines ~budget_funcs ~out
-                  ~preamble_end ~nfuncs:(Array.length funcs)
-                  ~nconsts:(Array.length consts_at)
-                  ~nexterns:(Array.length externs_at) ~func_id
-                  (Array.of_list (List.rev !emitted_items)))
-           with Partition_fallback -> None)
+      | Some (budget_lines, budget_funcs) -> (
+          match Option.bind shape_hit partition_reuse with
+          | Some index -> (Some index, (Option.get shape_hit).ss_chunk_meta)
+          | None -> (
+              try
+                let index, meta =
+                  partition_index ~budget_lines ~budget_funcs ~out
+                    ~preamble_end ~nfuncs:(Array.length funcs)
+                    ~nconsts:(Array.length consts_at)
+                    ~nexterns:(Array.length externs_at) ~func_id emitted
+                in
+                (Some index, meta)
+              with Partition_fallback -> (None, [])))
       | None ->
-          Some
-            (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
-               (Buffer.length out)
-               (if sa_digest then
-                  Digest.to_hex (Digest.string (Buffer.contents out))
-                else "-")
-               preamble_end (Buffer.contents index))
+          ( Some
+              (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
+                 (Buffer.length out)
+                 (if sa_digest then
+                    Digest.to_hex (Digest.string (Buffer.contents out))
+                  else "-")
+                 preamble_end (Buffer.contents index)),
+            [] )
   in
   dce_mark (if partition_budgets = None then "index digest" else "partition");
+  (* Save the state the next literal edit reuses. Only the streamed
+     partition path saves: the file path's index is item-shaped and
+     its offsets are the file's, a different contract. *)
+  if shape_enabled && shape_hit = None && cache_dir <> None
+     && partition_budgets <> None && split_index <> None
+  then begin
+    let kept =
+      let b = Buffer.create 4096 in
+      Array.iter (fun g -> Buffer.add_bytes b g.g_kept) funcs;
+      Buffer.to_bytes b
+    in
+    shape_save cache_dir
+      {
+        ss_version = shape_state_version;
+        ss_binary = Lazy.force binary_digest;
+        ss_switches = shape_switches;
+        ss_budgets = partition_budgets;
+        ss_projections = projections;
+        ss_digests = digests;
+        ss_nfuncs = Array.length funcs;
+        ss_nconsts = Array.length consts_at;
+        ss_nexterns = Array.length externs_at;
+        ss_nslots = !nslots;
+        ss_live_funcs =
+          Bytes.init (Array.length funcs) (fun i ->
+              if funcs.(i).g_live then '\x01' else '\x00');
+        ss_live_consts = bool_bytes live_consts;
+        ss_live_externs = bool_bytes live_externs;
+        ss_kept = kept;
+        ss_kept_lens = Array.map (fun g -> Bytes.length g.g_kept) funcs;
+        ss_slots_live = bool_bytes live_slots;
+        ss_slots_seen = bool_bytes seen_slots;
+        ss_slots_all = !slots_all;
+        ss_init_removed = !removed_init;
+        ss_rewrites =
+          Hashtbl.fold (fun (c, k) res acc -> (c, k, res) :: acc) rewrites [];
+        ss_warnings = List.rev !warnings;
+        ss_partition = split_index;
+        ss_chunk_meta = chunk_meta;
+        ss_item_offsets = item_offsets;
+        ss_heads =
+          Array.to_list
+            (Array.map
+               (fun e ->
+                 ( e.e_name,
+                   Buffer.sub out e.e_head_start
+                     (e.e_head_end - e.e_head_start) ))
+               emitted);
+        ss_func_digests =
+          Array.to_list
+            (Array.map (fun e -> (e.e_name, e.e_digest)) emitted)
+          |> List.filter (fun (_, d) -> d <> "-");
+        ss_out_len = Buffer.length out;
+      };
+    dce_mark "shape-save"
+  end;
   let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
   ( out,
     { lines_before =
