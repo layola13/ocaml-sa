@@ -33,6 +33,7 @@ def check(name, ok, detail=""):
 HARNESS = r'''
 let d = Dce.content_digest
 let sub = Dce.content_digest_substring
+let sh = Dce.span_hash
 let flip s i =
   let b = Bytes.of_string s in
   Bytes.set b i (Char.chr (Char.code s.[i] lxor 1));
@@ -60,7 +61,30 @@ let () =
        && sub "hello world" 6 5 = d "world");
       ("substring-empty", sub big 10 0 = d "");
       ("order", d "ab" <> d "ba"
-       && d "0123456789abcdef" <> d "89abcdef01234567") ]
+       && d "0123456789abcdef" <> d "89abcdef01234567");
+      (* The name table's span hash: the same name as a span of a
+         larger text and as a whole string must land together, at
+         every length around the word boundary, whatever bytes
+         follow the span; and a trailing zero is a different name,
+         because the short form masks the word it reads past the
+         end. *)
+      ("span-purity",
+       let text = "xx" ^ big ^ "yy" in
+       List.for_all
+         (fun n ->
+           sh text 2 (2 + n) = sh (String.sub big 0 n) 0 n
+           && sh text (100 - n) 100
+              = sh (String.sub text (100 - n) n) 0 n)
+         [ 0; 1; 2; 3; 7; 8; 9; 15; 16; 17; 31; 32; 33; 40 ]);
+      ("span-at-end",
+       sh "abc" 0 3 = sh "xabc" 1 4 && sh "" 0 0 = sh "abc" 3 3);
+      ("span-trailing-nul",
+       sh "abc" 0 3 <> sh "abc\000" 0 4
+       && sh "abcdefgh" 0 8 <> sh "abcdefgh\000" 0 9);
+      ("span-sensitivity",
+       sh big 0 40 <> sh (flip big 39) 0 40
+       && sh big 0 40 <> sh (flip big 0) 0 40
+       && sh "v123" 0 4 <> sh "v124" 0 4) ]
   in
   List.iter
     (fun (name, ok) -> Printf.printf "%s %s\n" (if ok then "ok" else "FAIL") name)
