@@ -8,6 +8,7 @@ identity. Changing which function is called moves the projection
 and must fall back to the full pass, loudly. Both builds are
 checked against the same build with the reuse switched off.
 """
+import hashlib
 import os
 import shutil
 import subprocess
@@ -84,14 +85,50 @@ def main():
     r = build()
     check("literal edit build", r.returncode == 0,
           r.stderr[-300:] if r.returncode else "")
-    check("literal edit hits shape reuse",
-          "dce shape: hit" in r.stderr, r.stderr[-400:])
+    check("literal edit hits segment splice",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+
+    def chunk_hashes():
+        units = out + ".units"
+        return {
+            f: hashlib.md5(open(os.path.join(units, f), "rb").read()).hexdigest()
+            for f in sorted(os.listdir(units)) if f.endswith(".sa")
+        }
+
+    spliced = chunk_hashes()
     check("literal edit output is the new program",
           run([out]).stdout == "124 v7\n", repr(run([out]).stdout))
 
     r = build({"OCAML_SA_SHAPE_DCE": "0"})
     check("reuse off rebuilds the same program",
           r.returncode == 0 and run([out]).stdout == "124 v7\n",
+          repr(run([out]).stdout))
+    check("spliced chunks byte-identical to full emit",
+          chunk_hashes() == spliced,
+          "%s vs %s" % (chunk_hashes(), spliced))
+
+    # A length-changing literal moves segment lengths: the splice
+    # must miss loudly, the shape reuse still lands the program,
+    # and the re-saved state lets the next same-length edit splice.
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 41\n"
+          "let label = \"v77\"\n")
+    r = build()
+    check("length edit misses splice loudly",
+          "dce splice: miss" in r.stderr, r.stderr[-400:])
+    check("length edit output", run([out]).stdout == "124 v77\n",
+          repr(run([out]).stdout))
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 42\n"
+          "let label = \"v78\"\n")
+    r = build()
+    check("next literal edit splices again",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+    check("next literal edit output", run([out]).stdout == "127 v78\n",
           repr(run([out]).stdout))
 
     # A different call target moves the projection: full pass, loud.
@@ -104,7 +141,7 @@ def main():
           r.stderr[-300:] if r.returncode else "")
     check("shape edit misses loudly",
           "dce shape: miss" in r.stderr, r.stderr[-400:])
-    check("shape edit output", run([out]).stdout == "207 v7\n",
+    check("shape edit output", run([out]).stdout == "212 v78\n",
           repr(run([out]).stdout))
 
     print("shape-dce: %d passed, %d failed" % (passed, len(failed)))

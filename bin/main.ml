@@ -34016,8 +34016,16 @@ let () =
         let sa, st, index =
           time_it "dce" (fun () ->
               Dce.eliminate_texts ?cache_dir:dce_cache ~digests:text_digests
-                ~sa_digest:(not !split_stream) ?partition_budgets ~jobs
-                ~resolve:(slot_resolver regions) texts)
+                ~sa_digest:(not !split_stream) ?partition_budgets
+                ~layout:
+                  (Digest.to_hex
+                     (Digest.string
+                        (String.concat "\n"
+                           (List.map
+                              (fun (k, (b, c)) ->
+                                Printf.sprintf "%s:%d:%d" k b c)
+                              regions))))
+                ~jobs ~resolve:(slot_resolver regions) texts)
         in
         List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
         if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
