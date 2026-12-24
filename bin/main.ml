@@ -33993,7 +33993,7 @@ let () =
         (let text = resolve_slots regions (String.concat "" texts) in
          let b = Buffer.create (String.length text) in
          Buffer.add_string b text;
-         (b, None))
+         (Dce.output_of_buffer b, None))
       else
         (* Streamed, DCE hands the splitter its partition (index
            version 4) under the same budgets the splitter reads:
@@ -34041,7 +34041,7 @@ let () =
              the index the same way: its offsets describe the
              short spelling, not the expanded text. *)
           if !readable_names then begin
-            let text = readable_expand (Buffer.contents sa) in
+            let text = readable_expand (Dce.output_contents sa) in
             Printf.printf "ocaml-sa-split-stream 1 0 %d\n"
               (String.length text);
             output_string stdout text
@@ -34049,17 +34049,17 @@ let () =
           else begin
             let index = Option.value split_index ~default:"" in
             Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
-              (String.length index) (Buffer.length sa);
+              (String.length index) (Dce.output_length sa);
             output_string stdout index;
-            Buffer.output_buffer stdout sa
+            Dce.output_write stdout sa
           end;
           flush stdout)
     else
       time_it "write-sa" (fun () ->
           let oc = open_out_bin output in
           if !readable_names then
-            output_string oc (readable_expand (Buffer.contents sa))
-          else Buffer.output_buffer oc sa;
+            output_string oc (readable_expand (Dce.output_contents sa))
+          else Dce.output_write oc sa;
           close_out oc;
           (* The split index travels with the .sa it describes, and a
              build that cannot spell one removes the last build's

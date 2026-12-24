@@ -4018,6 +4018,112 @@ let classify_fragment text p ~edges =
 
 (* ---------- the summary cache, and workers for its misses ---------- *)
 
+(* The emitted program as a rope. The full pass emits into one
+   buffer; the segment splice instead names slices of the saved
+   segment file for the fragments it reuses and holds only the
+   re-emitted fragments in memory, so a literal edit no longer
+   reads 167MB of segments into the heap and copies them into a
+   second 167MB buffer on its way to the splitter. Writing streams
+   each slice through one scratch buffer; materialising the whole
+   text (readable names, the --dce-only reference) pays the copy
+   only when a caller actually asks for a string. *)
+type output_piece =
+  | Seg_slice of string * int * int (* segment file, offset, length *)
+  | Buf_piece of Buffer.t
+
+type output = { o_len : int; o_pieces : output_piece list }
+
+let output_of_buffer b =
+  { o_len = Buffer.length b; o_pieces = [ Buf_piece b ] }
+
+let output_length o = o.o_len
+
+let write_all fd buf off len =
+  let rec go off len =
+    if len > 0 then begin
+      let n =
+        try Unix.write fd buf off len
+        with Unix.Unix_error (Unix.EINTR, _, _) -> 0
+      in
+      go (off + n) (len - n)
+    end
+  in
+  go off len
+
+let output_write oc o =
+  flush oc;
+  let fd = Unix.descr_of_out_channel oc in
+  let scratch = Bytes.create (1024 * 1024) in
+  List.iter
+    (function
+      | Buf_piece b ->
+          let bytes = Buffer.to_bytes b in
+          write_all fd bytes 0 (Bytes.length bytes)
+      | Seg_slice (path, off, len) ->
+          let sfd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+          Fun.protect
+            ~finally:(fun () -> Unix.close sfd)
+            (fun () ->
+              ignore (Unix.lseek sfd off Unix.SEEK_SET);
+              let rec go left =
+                if left > 0 then begin
+                  let want = min left (Bytes.length scratch) in
+                  let r =
+                    try Unix.read sfd scratch 0 want
+                    with Unix.Unix_error (Unix.EINTR, _, _) -> -1
+                  in
+                  if r = 0 then
+                    failwith "ocaml-sa: segment file shrank while writing";
+                  if r > 0 then begin
+                    write_all fd scratch 0 r;
+                    go (left - r)
+                  end
+                  else go left
+                end
+              in
+              go len))
+    o.o_pieces
+
+let output_sub o start len =
+  let buf = Buffer.create len in
+  let pos = ref 0 in
+  List.iter
+    (fun piece ->
+      let plen =
+        match piece with
+        | Buf_piece b -> Buffer.length b
+        | Seg_slice (_, _, l) -> l
+      in
+      let a = max start !pos and b = min (start + len) (!pos + plen) in
+      if b > a then begin
+        match piece with
+        | Buf_piece buf' ->
+            Buffer.add_substring buf (Buffer.contents buf') (a - !pos)
+              (b - a)
+        | Seg_slice (path, off, _) ->
+            let sfd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+            Fun.protect
+              ~finally:(fun () -> Unix.close sfd)
+              (fun () ->
+                ignore (Unix.lseek sfd (off + a - !pos) Unix.SEEK_SET);
+                let bytes = Bytes.create (b - a) in
+                let rec fill got =
+                  if got < b - a then begin
+                    let r = Unix.read sfd bytes got (b - a - got) in
+                    if r = 0 then
+                      failwith "ocaml-sa: segment file shrank while reading";
+                    fill (got + r)
+                  end
+                in
+                fill 0;
+                Buffer.add_bytes buf bytes)
+      end;
+      pos := !pos + plen)
+    o.o_pieces;
+  Buffer.contents buf
+
+let output_contents o = output_sub o 0 o.o_len
+
 type stats = {
   lines_before : int;
   lines_after : int;
@@ -5756,36 +5862,25 @@ let seg_write dir out =
    with _ -> ());
   name
 
-let seg_read dir name len =
+(* The splice never reads the segment file into the heap: it checks
+   the size here and the output rope streams the slices out at
+   write time. A file that shrank between the check and the write
+   fails loudly there instead of serving short bytes. *)
+let seg_check dir name len =
+  let path = Filename.concat dir name in
   try
-    let fd = Unix.openfile (Filename.concat dir name) [ Unix.O_RDONLY ] 0 in
-    Fun.protect
-      ~finally:(fun () -> Unix.close fd)
-      (fun () ->
-        if (Unix.fstat fd).Unix.st_size <> len then None
-        else begin
-          let buf = Bytes.create len in
-          let rec fill off =
-            if off < len then begin
-              let r = Unix.read fd buf off (len - off) in
-              if r = 0 then failwith "short segments";
-              fill (off + r)
-            end
-          in
-          fill 0;
-          Some buf
-        end)
+    if (Unix.stat path).Unix.st_size = len then Some path else None
   with _ -> None
 
 let bool_bytes a =
   Bytes.init (Array.length a) (fun i -> if a.(i) then '\x01' else '\x00')
 
 
-let partition_reuse st out preamble_end item_offsets heads digests =
+let partition_reuse st out_len preamble item_offsets heads digests =
   match st.ss_partition with
   | None -> None
   | Some saved ->
-      if Buffer.length out <> st.ss_out_len
+      if out_len <> st.ss_out_len
          || item_offsets <> st.ss_item_offsets
       then begin
         Printf.eprintf
@@ -5803,10 +5898,9 @@ let partition_reuse st out preamble_end item_offsets heads digests =
           (fun (n, d) -> Hashtbl.replace digest_of_name n d)
           digests;
         let preamble_lines =
-          if preamble_end = 0 then []
+          if preamble = "" then []
           else
-            let text = Buffer.sub out 0 preamble_end in
-            let lines = String.split_on_char '\n' text in
+            let lines = String.split_on_char '\n' preamble in
             match List.rev lines with
             | "" :: rest -> List.rev rest
             | _ -> lines
@@ -5952,7 +6046,7 @@ type splice_item = {
 let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
     ~item_extern ~func_of_id ~live_consts ~live_externs ~rewrites
     ~has_rewrite ~pending_bytes ~pending_digests ~pending_extras
-    ~include_preamble ~out =
+    ~include_preamble ~base ~out =
   let lines = ref 0 in
   let extras = Buffer.create 256 in
   let in_func = ref false in
@@ -6095,7 +6189,7 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
             if ii = 0 then Buffer.add_string extras pending_extras;
             in_func := true
           end;
-          let start = Buffer.length out in
+          let start = base + Buffer.length out in
           let pending_lines =
             if ii = 0 then begin
               (* Pending trivia is emitted before the first item's
@@ -6112,10 +6206,14 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
             else 0
           in
           emit_range (it.i_trivia, it.i_head);
-          let head_start = Buffer.length out in
+          let head_start_local = Buffer.length out in
           emit_line it.i_head;
-          let head_end = Buffer.length out - 1 in
-          let head = Buffer.sub out head_start (head_end - head_start) in
+          let head_end_local = Buffer.length out - 1 in
+          let head_start = base + head_start_local in
+          let head_end = base + head_end_local in
+          let head =
+            Buffer.sub out head_start_local (head_end_local - head_start_local)
+          in
           let nbody = ref 0 in
           if it.i_kind = Func && id >= 0 then begin
             let g = func_of_id id in
@@ -6314,7 +6412,7 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
               si_start = start;
               si_head_start = head_start;
               si_head_end = head_end;
-              si_end = Buffer.length out - 1;
+              si_end = base + Buffer.length out - 1;
               si_nbody = !nbody;
               si_nlines = pending_lines + (it.i_head - it.i_trivia) + 1 + !nbody;
               si_head = head;
@@ -6361,7 +6459,9 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
         None
       in
       try
-        match shape_load cache_dir with
+        let loaded = shape_load cache_dir in
+        dce_mark "splice state";
+        match loaded with
         | None -> miss "no saved state"
         | Some st ->
             if st.ss_version <> shape_state_version then miss "state version"
@@ -6387,9 +6487,11 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
               if List.length changed > 8 then
                 miss "too many fragments changed"
               else
-                match seg_read dir st.ss_seg_file st.ss_out_len with
+                let seg_opt = seg_check dir st.ss_seg_file st.ss_out_len in
+                dce_mark "splice segments";
+                match seg_opt with
                 | None -> miss "segment file missing or wrong size"
-                | Some seg -> begin
+                | Some seg_path -> begin
                     (* Re-emit changed fragments and the fragment
                        after each run, extending past item-less
                        fragments whose pending trivia accumulates
@@ -6493,7 +6595,12 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         Hashtbl.replace has_rewrite caller ();
                         Hashtbl.replace rewrites (caller, k) res)
                       st.ss_rewrites;
-                    let out = Buffer.create (max 65536 st.ss_out_len) in
+                    (* The output rope: reused fragments are slices
+                       of the segment file, re-emitted ones are the
+                       only buffers. [out_len] is the virtual length
+                       the offsets are spelled against. *)
+                    let pieces = ref [] in
+                    let out_len = ref 0 in
                     let overrides = Hashtbl.create 64 in
                     let seg_lines = Array.copy st.ss_seg_lines in
                     let pending = ref ("", [], "") in
@@ -6501,7 +6608,8 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                       if not reemit.(fi) then begin
                         let a = st.ss_seg_bounds.(fi) in
                         let b = st.ss_seg_bounds.(fi + 1) in
-                        Buffer.add_subbytes out seg a (b - a)
+                        pieces := Seg_slice (seg_path, a, b - a) :: !pieces;
+                        out_len := !out_len + (b - a)
                       end
                       else begin
                         if fi = 0 || not reemit.(fi - 1) then
@@ -6569,7 +6677,13 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             g_refs_w =
                               packed_width fp.fp_blob fp.fp_refs_off }
                         in
-                        let seg_start = Buffer.length out in
+                        let seg_start = !out_len in
+                        let frag_out =
+                          Buffer.create
+                            (max 65536
+                               (st.ss_seg_bounds.(fi + 1)
+                                - st.ss_seg_bounds.(fi)))
+                        in
                         let items, lines, pending_out =
                           emit_fragment_splice ~resolve
                             ~text:texts.(fi) ~p
@@ -6581,12 +6695,13 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             ~live_externs:st.ss_live_externs ~rewrites
                             ~has_rewrite ~pending_bytes:pb
                             ~pending_digests:pd ~pending_extras:pe
-                            ~include_preamble:(fi = 0) ~out
+                            ~include_preamble:(fi = 0) ~base:seg_start
+                            ~out:frag_out
                         in
                         let lines =
                           if fi = nfrag - 1 then begin
                             let pb', _, _ = pending_out in
-                            Buffer.add_string out pb';
+                            Buffer.add_string frag_out pb';
                             let n = ref 0 in
                             String.iter
                               (fun c -> if c = '\n' then incr n)
@@ -6595,7 +6710,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                           end
                           else lines
                         in
-                        if Buffer.length out - seg_start
+                        if Buffer.length frag_out
                            <> st.ss_seg_bounds.(fi + 1)
                               - st.ss_seg_bounds.(fi)
                         then
@@ -6603,6 +6718,8 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             (Splice_miss
                                "segment length moved (output offsets \
                                 moved)");
+                        pieces := Buf_piece frag_out :: !pieces;
+                        out_len := seg_start + Buffer.length frag_out;
                         seg_lines.(fi) <- lines;
                         List.iter
                           (fun si ->
@@ -6623,7 +6740,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                       end
                     done;
                     dce_mark "splice emit";
-                    if Buffer.length out <> st.ss_out_len then
+                    if !out_len <> st.ss_out_len then
                       miss "output length moved"
                     else begin
                       let item_offsets =
@@ -6660,8 +6777,13 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             | None -> (name, d))
                           st.ss_func_digests
                       in
+                      let rope =
+                        { o_len = !out_len;
+                          o_pieces = List.rev !pieces }
+                      in
                       match
-                        partition_reuse st out st.ss_preamble_end
+                        partition_reuse st !out_len
+                          (output_sub rope 0 st.ss_preamble_end)
                           item_offsets heads digests'
                       with
                       | None -> miss "partition reuse refused"
@@ -6680,7 +6802,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             !n
                           in
                           Some
-                            ( out,
+                            ( rope,
                               { lines_before =
                                   Array.fold_left ( + ) 0
                                     st.ss_frag_nlines;
@@ -8414,7 +8536,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
       | Some (budget_lines, budget_funcs) -> (
           match
             Option.bind shape_hit (fun st ->
-                partition_reuse st out preamble_end item_offsets
+                partition_reuse st (Buffer.length out)
+                  (Buffer.sub out 0 preamble_end) item_offsets
                   (Array.to_list
                      (Array.map
                         (fun e ->
@@ -8526,7 +8649,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
     dce_mark "shape-save"
   end;
   let count_true a = Array.fold_left (fun n x -> if x then n + 1 else n) 0 a in
-  ( out,
+  ( output_of_buffer out,
     { lines_before =
         Array.fold_left (fun a p -> a + p.p_nlines) 0 parsed;
       lines_after = !lines_after;
@@ -8550,4 +8673,4 @@ let eliminate sa =
   let out, st, _ =
     eliminate_texts ~jobs:1 ~resolve:(fun s -> s) [ sa ]
   in
-  (Buffer.contents out, st)
+  (output_contents out, st)
