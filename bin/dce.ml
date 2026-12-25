@@ -6364,6 +6364,7 @@ type shape_state = {
   ss_seg_bounds : int array;
   ss_seg_lines : int array;
   ss_frag_nlines : int array;
+  ss_frag_emitted_offs : int array;
   (* Per-fragment item tables packed as one int32 blob each with
      element offsets per fragment: as int array arrays they were
      1.6MB of decode heap for the two or three fragments a splice
@@ -6382,7 +6383,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-11"
+let shape_state_version = "shape-state-12"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
@@ -6531,6 +6532,7 @@ type shape_meta = {
   m_seg_bounds : int array;
   m_seg_lines : int array;
   m_frag_nlines : int array;
+  m_frag_emitted_offs : int array;
   m_item_func_offs : int array;
   m_item_const_offs : int array;
   m_item_extern_offs : int array;
@@ -6554,7 +6556,7 @@ let shape_blobs st =
      st.ss_func_digest_idx; st.ss_func_digests; st.ss_item_func;
      st.ss_item_const; st.ss_item_extern |]
 
-let shape_state_header = "ocaml-sa-shape-state 11 "
+let shape_state_header = "ocaml-sa-shape-state 12 "
 
 let shape_load cache_dir =
   match cache_dir with
@@ -6623,7 +6625,9 @@ let shape_load cache_dir =
                 ss_seg_file = meta.m_seg_file;
                 ss_seg_bounds = meta.m_seg_bounds;
                 ss_seg_lines = meta.m_seg_lines;
-                ss_frag_nlines = meta.m_frag_nlines; ss_item_func = b.(17);
+                ss_frag_nlines = meta.m_frag_nlines;
+                ss_frag_emitted_offs = meta.m_frag_emitted_offs;
+                ss_item_func = b.(17);
                 ss_item_func_offs = meta.m_item_func_offs;
                 ss_item_const = b.(18);
                 ss_item_const_offs = meta.m_item_const_offs;
@@ -6662,6 +6666,7 @@ let shape_save cache_dir st =
              m_layout = st.ss_layout; m_seg_file = st.ss_seg_file;
              m_seg_bounds = st.ss_seg_bounds; m_seg_lines = st.ss_seg_lines;
              m_frag_nlines = st.ss_frag_nlines;
+             m_frag_emitted_offs = st.ss_frag_emitted_offs;
              m_item_func_offs = st.ss_item_func_offs;
              m_item_const_offs = st.ss_item_const_offs;
              m_item_extern_offs = st.ss_item_extern_offs;
@@ -6780,6 +6785,22 @@ let state_shape_ok st =
   && offs_ok st.ss_item_func_offs st.ss_item_func
   && offs_ok st.ss_item_const_offs st.ss_item_const
   && offs_ok st.ss_item_extern_offs st.ss_item_extern
+  (* Emitted items are the fragments' kept items concatenated
+     in fragment order, so [ss_frag_emitted_offs] gives each
+     fragment's emitted index range: the [k]-th kept item of
+     fragment [fi] is emitted item
+     [ss_frag_emitted_offs.(fi) + k]. The splice resolves its
+     re-emitted items by that position; the total agreeing with
+     the name table is the check that the two describe the
+     same items. Monotonicity is vouched per run by the name
+     comparison in [splice_changed_idx]. *)
+  && Array.length st.ss_frag_emitted_offs >= 1
+  && Array.length st.ss_frag_emitted_offs
+     = Array.length st.ss_item_func_offs
+  && st.ss_frag_emitted_offs.(0) = 0
+  && st.ss_frag_emitted_offs.(
+       Array.length st.ss_frag_emitted_offs - 1)
+     = n
   &&
   let refs = blob_i32_len st.ss_chunk_refs in
   let ok = ref true in
@@ -7489,6 +7510,147 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
   end
 
 
+(* Which re-emitted items actually moved, by emitted index.
+   [overrides] is ascending in the index: the splice re-emits
+   whole fragments, and a fragment's items are a contiguous
+   emitted range (see [state_shape_ok]), so the verification
+   reads each contiguous run's saved offsets, head digests,
+   names and func digests as four batch slices instead of
+   resolving every item by name. The name route cost about
+   ninety small seek/read pairs per item -- a binary search
+   over the sorted names (each step three blob reads), six
+   offset reads, a head digest read, a binary search over the
+   func digest indices -- and was the splice's largest phase
+   on the ococ 187 leaf edit (0.020-0.023s CPU). The saved
+   name at the positional index is still compared, so a state
+   whose tables disagree misses loudly instead of verifying
+   the wrong item. OCAML_SA_NO_SPLICE_POSITIONAL=1 keeps the
+   per-item name lookup, the same-binary A/B. *)
+let splice_positional =
+  Sys.getenv_opt "OCAML_SA_NO_SPLICE_POSITIONAL" = None
+
+let splice_changed_idx st overrides =
+  let changed_idx = Hashtbl.create 64 in
+  if not splice_positional then
+    List.iter
+      (fun (_, si) ->
+        match name_find st si.si_name with
+        | None ->
+            raise (Splice_miss "re-emitted item not in saved state")
+        | Some i ->
+            if si.si_start <> item_off st i 0
+               || si.si_head_start <> item_off st i 1
+               || si.si_head_end <> item_off st i 2
+               || si.si_end <> item_off st i 3
+               || si.si_nbody <> item_off st i 4
+               || si.si_nlines <> item_off st i 5
+            then raise (Splice_miss "item offsets moved");
+            if not (head_digest_eq st i si.si_head) then
+              Hashtbl.replace changed_idx i ();
+            match saved_func_digest_hex st i with
+            | Some d when d = si.si_digest -> ()
+            | Some _ -> Hashtbl.replace changed_idx i ()
+            | None ->
+                if si.si_digest <> "-" then
+                  Hashtbl.replace changed_idx i ())
+      overrides
+  else begin
+    (* First func-digest entry at or after an emitted index;
+       the packed indices ascend in emitted order. *)
+    let fd_lower_bound v =
+      let lo = ref 0 and hi = ref (blob_i32_len st.ss_func_digest_idx) in
+      while !lo < !hi do
+        let mid = (!lo + !hi) / 2 in
+        if blob_i32 st.ss_func_digest_idx mid < v then lo := mid + 1
+        else hi := mid
+      done;
+      !lo
+    in
+    let i32 s o = Int32.to_int (String.get_int32_le s o) in
+    let rec runs = function
+      | [] -> ()
+      | (a, _) :: _ as lst ->
+          let rec take b acc = function
+            | (i, si) :: rest when i = b -> take (b + 1) ((i, si) :: acc) rest
+            | rest -> (List.rev acc, rest)
+          in
+          let run, rest = take a [] lst in
+          let n = List.length run in
+          let offs = blob_read st.ss_item_offsets (24 * a) (24 * n) in
+          let heads = blob_read st.ss_head_digests (16 * a) (16 * n) in
+          let noffs = blob_read st.ss_name_offs (4 * a) (4 * (n + 1)) in
+          let name0 = i32 noffs 0 and name1 = i32 noffs (4 * n) in
+          if name0 < 0 || name1 < name0 || name1 > blob_len st.ss_names
+          then
+            raise
+              (Splice_miss "re-emitted item name slice out of range");
+          let names = blob_read st.ss_names name0 (name1 - name0) in
+          let fd_lo = fd_lower_bound a in
+          let fd_hi = fd_lower_bound (a + n) in
+          let fd_idx =
+            blob_read st.ss_func_digest_idx (4 * fd_lo)
+              (4 * (fd_hi - fd_lo))
+          in
+          let fd_dig =
+            blob_read st.ss_func_digests (16 * fd_lo)
+              (16 * (fd_hi - fd_lo))
+          in
+          let fd_pos = ref 0 in
+          List.iteri
+            (fun k (i, si) ->
+              let ns = i32 noffs (4 * k) - name0 in
+              let ne = i32 noffs (4 * (k + 1)) - name0 in
+              let name_ok =
+                ne - ns = String.length si.si_name
+                &&
+                let rec eq j =
+                  j = ne - ns
+                  || (names.[ns + j] = si.si_name.[j] && eq (j + 1))
+                in
+                ns >= 0 && ne <= String.length names && eq 0
+              in
+              if not name_ok then
+                raise (Splice_miss "re-emitted item name moved");
+              let o = 24 * k in
+              if si.si_start <> i32 offs o
+                 || si.si_head_start <> i32 offs (o + 4)
+                 || si.si_head_end <> i32 offs (o + 8)
+                 || si.si_end <> i32 offs (o + 12)
+                 || si.si_nbody <> i32 offs (o + 16)
+                 || si.si_nlines <> i32 offs (o + 20)
+              then raise (Splice_miss "item offsets moved");
+              if Digest.string si.si_head
+                 <> String.sub heads (16 * k) 16
+              then Hashtbl.replace changed_idx i ();
+              while
+                !fd_pos < fd_hi - fd_lo
+                && i32 fd_idx (4 * !fd_pos) < i
+              do
+                incr fd_pos
+              done;
+              let saved =
+                if
+                  !fd_pos < fd_hi - fd_lo
+                  && i32 fd_idx (4 * !fd_pos) = i
+                then
+                  Some
+                    (Digest.to_hex
+                       (String.sub fd_dig (16 * !fd_pos) 16))
+                else None
+              in
+              match saved with
+              | Some d when d = si.si_digest -> ()
+              | Some _ -> Hashtbl.replace changed_idx i ()
+              | None ->
+                  if si.si_digest <> "-" then
+                    Hashtbl.replace changed_idx i ())
+            run;
+          runs rest
+    in
+    runs overrides
+  end;
+  changed_idx
+
 (* The splice attempt, before any summary is read: unchanged
    fragments keep the segment bytes the last full pass emitted,
    changed fragments and the fragment after each (whose head
@@ -7672,7 +7834,13 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                        the offsets are spelled against. *)
                     let pieces = ref [] in
                     let out_len = ref 0 in
-                    let overrides = Hashtbl.create 64 in
+                    (* Re-emitted items by emitted index, ascending:
+                       fragment [fi]'s kept items start at
+                       [ss_frag_emitted_offs.(fi)] (see
+                       [state_shape_ok]). *)
+                    let overrides = ref [] in
+                    let overrides_idx = Hashtbl.create 64 in
+                    let overrides_name = Hashtbl.create 64 in
                     let seg_lines = Array.copy st.ss_seg_lines in
                     let pending = ref ("", [], "") in
                     for fi = 0 to nfrag - 1 do
@@ -7800,9 +7968,14 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         pieces := Buf_piece frag_out :: !pieces;
                         out_len := seg_start + Buffer.length frag_out;
                         seg_lines.(fi) <- lines;
-                        List.iter
-                          (fun si ->
-                            Hashtbl.replace overrides si.si_name si)
+                        List.iteri
+                          (fun k si ->
+                            let i = st.ss_frag_emitted_offs.(fi) + k in
+                            overrides := (i, si) :: !overrides;
+                            Hashtbl.replace overrides_idx i si;
+                            if not splice_positional then
+                              Hashtbl.replace overrides_name si.si_name
+                                si)
                           items;
                         pending := pending_out;
                         if fi + 1 < nfrag && not reemit.(fi + 1) then begin
@@ -7827,34 +8000,9 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                          mark the ones whose head or digest actually
                          changed, instead of rebuilding three
                          whole-program lists to compare. *)
-                      let changed_idx = Hashtbl.create 64 in
-                      Hashtbl.iter
-                        (fun name si ->
-                          match name_find st name with
-                          | None ->
-                              raise
-                                (Splice_miss
-                                   "re-emitted item not in saved state")
-                          | Some i ->
-                              if si.si_start <> item_off st i 0
-                                 || si.si_head_start <> item_off st i 1
-                                 || si.si_head_end <> item_off st i 2
-                                 || si.si_end <> item_off st i 3
-                                 || si.si_nbody <> item_off st i 4
-                                 || si.si_nlines <> item_off st i 5
-                              then
-                                raise
-                                  (Splice_miss "item offsets moved");
-                              if not (head_digest_eq st i si.si_head)
-                              then Hashtbl.replace changed_idx i ();
-                              (match saved_func_digest_hex st i with
-                               | Some d when d = si.si_digest -> ()
-                               | Some _ ->
-                                   Hashtbl.replace changed_idx i ()
-                               | None ->
-                                   if si.si_digest <> "-" then
-                                     Hashtbl.replace changed_idx i ()))
-                        overrides;
+                      let changed_idx =
+                        splice_changed_idx st (List.rev !overrides)
+                      in
                       let rope =
                         { o_len = !out_len;
                           o_pieces = List.rev !pieces }
@@ -7867,13 +8015,21 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                           ~offsets_ok:true ~changed:changed_idx
                           ~head_of:(fun i ->
                             match
-                              Hashtbl.find_opt overrides (name_at st i)
+                              if splice_positional then
+                                Hashtbl.find_opt overrides_idx i
+                              else
+                                Hashtbl.find_opt overrides_name
+                                  (name_at st i)
                             with
                             | Some si -> Some si.si_head
                             | None -> seg_head_text st seg_ic i)
                           ~digest_of:(fun i ->
                             match
-                              Hashtbl.find_opt overrides (name_at st i)
+                              if splice_positional then
+                                Hashtbl.find_opt overrides_idx i
+                              else
+                                Hashtbl.find_opt overrides_name
+                                  (name_at st i)
                             with
                             | Some si ->
                                 if si.si_digest = "-" then None
@@ -9209,6 +9365,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
      pending trivia spelled the way emission spells it, so a
      later build can reuse every segment it does not re-emit. *)
   let seg_bounds = Array.make (nfrag + 1) 0 in
+  (* Emitted index where each fragment's kept items start, for
+     the splice's positional verification. *)
+  let frag_emitted_offs = Array.make (nfrag + 1) 0 in
   let seg_snap = Array.make (nfrag + 1) 0 in
   let pending_bytes_a = Array.make nfrag "" in
   let pending_digests_a = Array.make nfrag [] in
@@ -9262,6 +9421,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
     (Buffer.contents buf, List.rev !digests, Buffer.contents xbuf)
   in
   for fi = 0 to nfrag - 1 do
+    frag_emitted_offs.(fi) <- !emitted_order;
     seg_bounds.(fi) <- (if fi = 0 then 0 else Buffer.length out);
     seg_snap.(fi) <- (if fi = 0 then 0 else !lines_after);
     let pb, pd, pe = pending_spell !pending in
@@ -9603,6 +9763,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
     end
   done;
   List.iter (fun (f, a, b) -> emit_range f (a, b)) !pending;
+  frag_emitted_offs.(nfrag) <- !emitted_order;
   seg_bounds.(nfrag) <- Buffer.length out;
   seg_snap.(nfrag) <- !lines_after;
   let seg_lines =
@@ -9911,6 +10072,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ss_seg_bounds = seg_bounds;
         ss_seg_lines = seg_lines;
         ss_frag_nlines = Array.map (fun p -> p.p_nlines) parsed;
+        ss_frag_emitted_offs = frag_emitted_offs;
         ss_item_func = item_func_b;
         ss_item_func_offs = item_func_o;
         ss_item_const = item_const_b;
