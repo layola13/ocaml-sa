@@ -28166,9 +28166,7 @@ L_NEXT_23:
     t55 = call @ocaml_lit_string(v_b_2070, 19960, &OCAML_STR_Ocaml_sa_runtime_56, 4)
     store v_sh+208, t55
     t54 = load v_sh+200
-    t56 = call @ocaml_str_cat(t55, t54)
-    store v_sh+216, t56
-    t43 = add t56, 0
+    t43 = call @ocaml_str_cat(t55, t54)
     store v_sh+176, t43
 L_MJOIN_19:
     v_cmd_2076 = load v_sh+48
@@ -33028,9 +33026,7 @@ L_THEN_36:
     store v_sh+272, t88
     jmp L_JOIN_38
 L_ELSE_37:
-    t90 = call @ocaml_lit_string(v_b_2392, 20096, &OCAML_STR_Ocaml_sa_runtime_67, 3)
-    store v_sh+280, t90
-    t88 = add t90, 0
+    t88 = call @ocaml_lit_string(v_b_2392, 20096, &OCAML_STR_Ocaml_sa_runtime_67, 3)
     store v_sh+272, t88
 L_JOIN_38:
     t86 = add t88, 0
@@ -33045,9 +33041,7 @@ L_THEN_39:
     store v_sh+304, t92
     jmp L_JOIN_41
 L_ELSE_40:
-    t94 = call @ocaml_lit_string(v_b_2392, 20112, &OCAML_STR_Ocaml_sa_runtime_69, 3)
-    store v_sh+312, t94
-    t92 = add t94, 0
+    t92 = call @ocaml_lit_string(v_b_2392, 20112, &OCAML_STR_Ocaml_sa_runtime_69, 3)
     store v_sh+304, t92
 L_JOIN_41:
     t86 = add t92, 0
@@ -34359,9 +34353,7 @@ L_THEN_27:
     store v_sh+240, t77
     jmp L_JOIN_29
 L_ELSE_28:
-    t79 = call @ocaml_lit_string(v_b_2462, 20168, &OCAML_STR_Ocaml_sa_runtime_70, 8)
-    store v_sh+248, t79
-    t77 = add t79, 0
+    t77 = call @ocaml_lit_string(v_b_2462, 20168, &OCAML_STR_Ocaml_sa_runtime_70, 8)
     store v_sh+240, t77
 L_JOIN_29:
     t29 = load v_sh+144
@@ -44695,11 +44687,10 @@ L_POK_13:
     t34 = ashr v_k2, 1
     t35 = or t33, t34
     t36 = shl t35, 1
-    t37 = add t36, 1
+    v_sa_3309 = add t36, 1
     v_custom_3310 = load v_sh+24
     t39 = add v_custom_3310, 0
     store v_sh+128, t39
-    v_sa_3309 = add t37, 0
     store v_sh+16, v_sa_3309
     v_custom_3310 = add t39, 0
     store v_sh+24, v_custom_3310
@@ -44735,11 +44726,10 @@ L_POK_19:
     t53 = ashr v_k3, 1
     t54 = or t52, t53
     t55 = shl t54, 1
-    t56 = add t55, 1
+    v_sa_3309 = add t55, 1
     v_custom_3310 = load v_sh+24
     t58 = add v_custom_3310, 0
     store v_sh+176, t58
-    v_sa_3309 = add t56, 0
     store v_sh+16, v_sa_3309
     v_custom_3310 = add t58, 0
     store v_sh+24, v_custom_3310
@@ -44775,11 +44765,10 @@ L_POK_25:
     t72 = ashr v_k4, 1
     t73 = or t71, t72
     t74 = shl t73, 1
-    t75 = add t74, 1
+    v_sa_3309 = add t74, 1
     v_custom_3310 = load v_sh+24
     t77 = add v_custom_3310, 0
     store v_sh+224, t77
-    v_sa_3309 = add t75, 0
     store v_sh+16, v_sa_3309
     v_custom_3310 = add t77, 0
     store v_sh+24, v_custom_3310
@@ -44854,13 +44843,12 @@ L_POK_37:
     t110 = ashr v_k6, 1
     t111 = or t109, t110
     t112 = shl t111, 1
-    t113 = add t112, 1
+    v_custom_3310 = add t112, 1
     v_sa_3309 = load v_sh+16
     t114 = add v_sa_3309, 0
     store v_sh+312, t114
     v_sa_3309 = add t114, 0
     store v_sh+16, v_sa_3309
-    v_custom_3310 = add t113, 0
     store v_sh+24, v_custom_3310
     v_arg_3311 = add t107, 0
     store v_sh+32, v_arg_3311
@@ -45968,8 +45956,7 @@ L_XO_41:
     t102 = shl t101, 1
     t103 = ashr t102, 1
     t104 = shl t103, 1
-    t105 = add t104, 1
-    v_i_3374 = add t105, 0
+    v_i_3374 = add t104, 1
     store v_sh+72, v_i_3374
     v_acc_3375 = add t96, 0
     store v_sh+80, v_acc_3375
@@ -46450,8 +46437,7 @@ L_JOIN_31:
     t98 = shl t97, 1
     t99 = ashr t98, 1
     t100 = shl t99, 1
-    t101 = add t100, 1
-    v_i_3401 = add t101, 0
+    v_i_3401 = add t100, 1
     store v_sh+80, v_i_3401
     t75 = load v_sh+184
     v_acc_3402 = add t75, 0
@@ -48065,8 +48051,7 @@ L_ELSE_35:
     t122 = shl t121, 1
     t123 = ashr t122, 1
     t124 = shl t123, 1
-    t125 = add t124, 1
-    t109 = add t125, 0
+    t109 = add t124, 1
     store v_sh+424, t109
 L_JOIN_36:
     t99 = add t109, 0
@@ -48268,9 +48253,7 @@ L_THEN_79:
     store v_sh+624, t221
     jmp L_JOIN_81
 L_ELSE_80:
-    t223 = call @ocaml_lit_string(v_b_3522, 20872, &OCAML_STR_Ocaml_sa_runtime_105, 2)
-    store v_sh+632, t223
-    t221 = add t223, 0
+    t221 = call @ocaml_lit_string(v_b_3522, 20872, &OCAML_STR_Ocaml_sa_runtime_105, 2)
     store v_sh+624, t221
 L_JOIN_81:
     t219 = add t221, 0
@@ -48325,9 +48308,7 @@ L_THEN_94:
     store v_sh+736, t238
     jmp L_JOIN_96
 L_ELSE_95:
-    t240 = call @ocaml_lit_string(v_b_3522, 20912, &OCAML_STR_Ocaml_sa_runtime_54, 0)
-    store v_sh+744, t240
-    t238 = add t240, 0
+    t238 = call @ocaml_lit_string(v_b_3522, 20912, &OCAML_STR_Ocaml_sa_runtime_54, 0)
     store v_sh+736, t238
 L_JOIN_96:
     t232 = add t238, 0
@@ -48616,8 +48597,7 @@ L_ELSE_5:
     t37 = shl t36, 1
     t38 = ashr t37, 1
     t39 = shl t38, 1
-    t40 = add t39, 1
-    t24 = add t40, 0
+    t24 = add t39, 1
     store v_sh+72, t24
 L_JOIN_6:
     t14 = add t24, 0
@@ -49650,9 +49630,7 @@ L_THEN_19:
     store v_sh+224, t49
     jmp L_JOIN_21
 L_ELSE_20:
-    t51 = call @ocaml_lit_string(v_b_3660, 20928, &OCAML_STR_Ocaml_sa_runtime_52, 5)
-    store v_sh+232, t51
-    t49 = add t51, 0
+    t49 = call @ocaml_lit_string(v_b_3660, 20928, &OCAML_STR_Ocaml_sa_runtime_52, 5)
     store v_sh+224, t49
 L_JOIN_21:
     t26 = add t49, 0
@@ -50136,8 +50114,7 @@ L_ELSE_33:
     t87 = shl t86, 1
     t88 = ashr t87, 1
     t89 = shl t88, 1
-    t90 = add t89, 1
-    t74 = add t90, 0
+    t74 = add t89, 1
     store v_sh+240, t74
 L_JOIN_34:
     store v_ab+0, t74
