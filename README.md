@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.78）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.79）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -185,11 +185,11 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
 
 预期：退出码 0，strip 后约 92.4 MB 的 x86-64 可执行文件
 （alloc helper 默认开，2026-12-25 实测 92,435,928 B，后端
-pin 81e801c + bear alloc-outline/cache-key 两提交 cherry-pick；
-警告：不要直接用 bear-alloc-outline-20261225 5d8133f 分支编
-sqrequest，该分支父链 91a576c 缺 sa_x25519/sa_ecdsa_p384_verify
-handshake 出口，sqrequest 握手 rc=99 静默死、对话一直等待，
-v0.1.77 即此坑，v0.1.78 已修）
+bear-handshake-alloc-20261225 分支 b64306b：alloc-outline +
+cache-key + handshake 出口 sa_x25519/sa_ecdsa_p384_verify 合回，
+v0.1.79 用此分支整编，loopback TLS 0.133s HTTP 200；
+警告：不要用 bear-alloc-outline-20261225 5d8133f 编 sqrequest，
+该头缺 handshake 出口，握手 rc=99 静默死，v0.1.77 即此坑）
 （官方原生约 32 MB，体积账在 docs/ 里，没追平，如实写）。
 编译期间后端可能打 fn-size 警告（单个生成函数超过 2000 行
 的警告线；5000 是报错线，前端拆分器保证不越报错线），警告
@@ -202,7 +202,7 @@ v0.1.77 即此坑，v0.1.78 已修）
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.78
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.79
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
