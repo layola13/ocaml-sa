@@ -6327,9 +6327,7 @@ L_ENTRY:
 L_ENTRY:
     v_shs = load v_b_643+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     store v_sh+8, 0
@@ -6354,7 +6352,7 @@ L_RAISE_1:
 L_XO_3:
     store v_b_643+32, t7
     store v_b_643+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_2:
     t9 = eq t2, -1
     br t9 -> L_RAISE_4, L_RAISEOK_5
@@ -6362,7 +6360,7 @@ L_RAISE_4:
     t10 = load v_b_643+88
     store v_b_643+32, t10
     store v_b_643+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_5:
     return t2
 L_XR:
@@ -6699,9 +6697,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_845+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     v_gc = load v_b_845+16576
@@ -6736,7 +6732,7 @@ L_TICKOK_7:
 L_XO_4:
     store v_b_845+32, t8
     store v_b_845+24, 1
-    return 1
+    jmp L_XR
 L_DEAD_5:
     return v_k1
 L_XR:
@@ -6773,9 +6769,7 @@ L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_917+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+24, 0
     v_gc = load v_b_917+16576
@@ -6849,7 +6843,6 @@ L_NEXT_3:
 L_XO_11:
     store v_b_917+32, t25
     store v_b_917+24, 1
-    return 1
 L_XR:
     return 1
 
@@ -6858,9 +6851,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_938+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -1)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_938+16576
     v_sht = add v_sh, 8
@@ -6894,9 +6885,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_943+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     store v_sh+8, 0
@@ -6939,7 +6928,7 @@ L_POK_5:
     store v_b_943+8, v_thr_wake_raw_944
     store v_b_943+16, 1
     store v_b_943+0, 1
-    return 1
+    jmp L_XR
 L_NEXT_3:
     t28 = call @ocaml_lit_string(v_b_943, 19680, &OCAML_STR_Ocaml_sa_runtime_36, 19)
     store v_sh+8, t28
@@ -6961,7 +6950,6 @@ L_NEXT_3:
 L_XO_7:
     store v_b_943+32, t36
     store v_b_943+24, 1
-    return 1
 L_XR:
     return 1
 
@@ -6969,9 +6957,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1043+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1043+16576
     v_k1 = 1
@@ -7003,7 +6989,6 @@ L_XO_1:
     store v_b_1043+8, t7
     store v_b_1043+16, 1
     store v_b_1043+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7012,9 +6997,7 @@ L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_1183+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -8)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+56, 0
     v_gc = load v_b_1183+16576
@@ -7221,7 +7204,7 @@ L_XO_39:
     t109 = load v_sh+0
     store v_b_1183+32, t109
     store v_b_1183+24, 1
-    return 1
+    jmp L_XR
 L_DEAD_40:
     return v_k1
 L_XR:
@@ -7232,9 +7215,7 @@ L_ENTRY:
     v_ab = stack_alloc 24
     v_shs = load v_b_1198+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1198+16576
     v_sht = add v_sh, 40
@@ -7304,9 +7285,7 @@ L_ENTRY:
     v_ab = stack_alloc 32
     v_shs = load v_b_1218+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -6)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1218+16576
     v_sht = add v_sh, 48
@@ -7394,7 +7373,7 @@ L_TTHEN_11:
     t29 = load v_b_1218+128
     store v_b_1218+32, t29
     store v_b_1218+24, 1
-    return 1
+    jmp L_XR
 L_DEAD_13:
     return v_k2
 L_TELSE_12:
@@ -7407,9 +7386,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_1229+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -6)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+32, 0
     store v_sh+40, 0
@@ -7511,9 +7488,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1237+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1237+16576
     v_k1 = 72057594037927943
@@ -7545,7 +7520,6 @@ L_XO_1:
     store v_b_1237+8, v_with_chan_1238
     store v_b_1237+16, 2
     store v_b_1237+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7553,9 +7527,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1243+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -7)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1243+16576
     v_k1 = 1
@@ -7603,7 +7575,6 @@ L_XO_1:
     store v_b_1243+8, t7
     store v_b_1243+16, 1
     store v_b_1243+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7612,9 +7583,7 @@ L_ENTRY:
     v_ab = stack_alloc 32
     v_shs = load v_b_1253+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -9)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1253+16576
     v_sht = add v_sh, 72
@@ -7668,7 +7637,7 @@ L_TTHEN_3:
     store v_b_1253+8, v_sys_error_1254
     store v_b_1253+16, 1
     store v_b_1253+0, 1
-    return 1
+    jmp L_XR
 L_TELSE_4:
     t14 = load v_oc_1259+40
     t15 = xor t14, 2
@@ -7739,7 +7708,6 @@ L_XO_10:
     store v_b_1253+8, t39
     store v_b_1253+16, 1
     store v_b_1253+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7747,9 +7715,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1266+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -7)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1266+16576
     v_k1 = 72057594037927943
@@ -7793,7 +7759,6 @@ L_XO_1:
     store v_b_1266+8, v_with_chan_1267
     store v_b_1266+16, 2
     store v_b_1266+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7802,9 +7767,7 @@ L_ENTRY:
     v_ab = stack_alloc 32
     v_shs = load v_b_1275+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -8)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1275+16576
     v_sht = add v_sh, 64
@@ -7847,7 +7810,7 @@ L_TTHEN_1:
     store v_b_1275+8, v_sys_error_1276
     store v_b_1275+16, 1
     store v_b_1275+0, 1
-    return 1
+    jmp L_XR
 L_TELSE_2:
     t8 = load v_oc_1282+40
     t9 = xor t8, 2
@@ -7951,9 +7914,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1287+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1287+16576
     v_k1 = 72057594037927943
@@ -7989,7 +7950,6 @@ L_XO_1:
     store v_b_1287+8, v_with_chan_1288
     store v_b_1287+16, 2
     store v_b_1287+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -7998,9 +7958,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_1301+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_k1 = 1
     v_putblock_1302 = load v_clos_1299+24
@@ -8039,7 +7997,6 @@ L_TICKOK_8:
     store v_b_1301+8, v_putblock_1302
     store v_b_1301+16, 4
     store v_b_1301+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -8048,9 +8005,7 @@ L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_1649+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     store v_sh+24, 0
@@ -8121,7 +8076,6 @@ L_XO_5:
     store v_b_1649+8, t17
     store v_b_1649+16, 1
     store v_b_1649+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -8129,9 +8083,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_1675+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_output_string_1676 = load v_clos_1673+24
     store v_sh+0, v_output_string_1676
@@ -8147,6 +8099,7 @@ L_SH_GO:
     store v_b_1675+8, v_output_string_1676
     store v_b_1675+16, 2
     store v_b_1675+0, 1
+L_XR:
     return 1
 
 @ocaml_fn_print_endline__Ocaml_sa_runtime_160(v_clos_1685: i64, v_args_1686: i64, v_b_1687: i64) -> i64:
@@ -8154,9 +8107,7 @@ L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_1687+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1687+16576
     v_sht = add v_sh, 40
@@ -8213,7 +8164,6 @@ L_XO_6:
     store v_b_1687+8, v_flush_1691
     store v_b_1687+16, 1
     store v_b_1687+0, 1
-    return 1
 L_XR:
     return 1
 
@@ -8226,6 +8176,7 @@ L_ENTRY:
     store v_b_1854+8, t2
     store v_b_1854+16, 1
     store v_b_1854+0, 1
+L_XR:
     return 1
 
 @ocaml_fn_uncaught_cleanup__Ocaml_sa_runtime_186(v_clos_1863: i64, v_args_1864: i64, v_b_1865: i64) -> i64:
@@ -8277,9 +8228,7 @@ L_ENTRY:
 L_ENTRY:
     v_shs = load v_b_2797+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     v_gc = load v_b_2797+16576
@@ -8305,7 +8254,7 @@ L_RAISE_1:
 L_XO_3:
     store v_b_2797+32, t7
     store v_b_2797+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_2:
     t9 = eq t2, -1
     br t9 -> L_RAISE_4, L_RAISEOK_5
@@ -8313,7 +8262,7 @@ L_RAISE_4:
     t10 = load v_b_2797+88
     store v_b_2797+32, t10
     store v_b_2797+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_5:
     return t2
 L_XR:
@@ -8347,9 +8296,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_3055+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_3055+16576
     v_sht = add v_sh, 24
@@ -8425,7 +8372,6 @@ L_NEXT_3:
 L_XO_13:
     store v_b_3055+32, t28
     store v_b_3055+24, 1
-    return 1
 L_XR:
     return 1
 
@@ -8457,8 +8403,9 @@ L_TTHEN_1:
     store v_b_3167+8, v_thr_mutex_release_3169
     store v_b_3167+16, 1
     store v_b_3167+0, 1
-    return 1
+    jmp L_XR
 L_TELSE_2:
+L_XR:
     return 1
 
 @ocaml_fn_go__Ocaml_sa_runtime_327(v_clos_3171: i64, v_args_3172: i64, v_b_3173: i64) -> i64:
@@ -8466,9 +8413,7 @@ L_ENTRY:
     v_ab = stack_alloc 40
     v_shs = load v_b_3173+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -7)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+40, 0
     store v_sh+48, 0
@@ -8601,7 +8546,7 @@ L_JOIN_10:
     store v_b_3173+8, v_sys_error_3177
     store v_b_3173+16, 1
     store v_b_3173+0, 1
-    return 1
+    jmp L_XR
 L_TELSE_7:
     v_k_3179 = load v_sh+24
     t77 = ashr v_k_3179, 1
@@ -8632,6 +8577,7 @@ L_ENTRY:
     store v_b_3183+8, v_flush_locked_3184
     store v_b_3183+16, 1
     store v_b_3183+0, 1
+L_XR:
     return 1
 
 @ocaml_fn_go__Ocaml_sa_runtime_329(v_clos_3187: i64, v_args_3188: i64, v_b_3189: i64) -> i64:
@@ -8639,9 +8585,7 @@ L_ENTRY:
     v_ab = stack_alloc 32
     v_shs = load v_b_3189+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -8)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+56, 0
     v_gc = load v_b_3189+16576
@@ -8723,7 +8667,7 @@ L_TTHEN_6:
     store v_b_3189+8, v_sys_error_3195
     store v_b_3189+16, 1
     store v_b_3189+0, 1
-    return 1
+    jmp L_XR
 L_TELSE_7:
     v_k_3197 = load v_sh+48
     t36 = ashr v_k_3197, 1
@@ -8744,7 +8688,6 @@ L_TICK_8:
 L_TICKOK_9:
     jmp L_RECUR
 L_TELSE_2:
-    return 1
 L_XR:
     return 1
 
@@ -8753,9 +8696,7 @@ L_ENTRY:
     v_ab = stack_alloc 40
     v_shs = load v_b_3201+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -11)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+64, 0
     store v_sh+72, 0
@@ -8910,7 +8851,6 @@ L_TICK_15:
 L_TICKOK_16:
     jmp L_RECUR
 L_TELSE_2:
-    return 1
 L_XR:
     return 1
 
@@ -8928,6 +8868,7 @@ L_ENTRY:
     store v_b_3215+8, v_putblock_locked_3216
     store v_b_3215+16, 4
     store v_b_3215+0, 1
+L_XR:
     return 1
 
 @ocaml_fn_fun__Ocaml_sa_runtime_332(v_clos_3222: i64, v_args_3223: i64, v_b_3224: i64) -> i64:
@@ -8940,15 +8881,14 @@ L_ENTRY:
     store v_b_3224+8, v_output_char_locked_3225
     store v_b_3224+16, 2
     store v_b_3224+0, 1
+L_XR:
     return 1
 
 @ocaml_fn_rev__Ocaml_sa_runtime_346(v_clos_3338: i64, v_args_3339: i64, v_b_3340: i64) -> i64:
 L_ENTRY:
     v_shs = load v_b_3340+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+16, 0
     v_gc = load v_b_3340+16576
@@ -9021,7 +8961,6 @@ L_NEXT_3:
 L_XO_10:
     store v_b_3340+32, t24
     store v_b_3340+24, 1
-    return 1
 L_XR:
     return 1
 
@@ -9030,9 +8969,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_3348+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+16, 0
     v_gc = load v_b_3348+16576
@@ -9105,7 +9042,7 @@ L_POK_14:
 L_NEXT_11:
     store v_b_3348+32, t16
     store v_b_3348+24, 1
-    return 1
+    jmp L_XR
 L_TJOIN_6:
     t9 = load v_sh+16
     v_arg_3351 = add t9, 0
@@ -9139,7 +9076,6 @@ L_NEXT_3:
 L_XO_18:
     store v_b_3348+32, t38
     store v_b_3348+24, 1
-    return 1
 L_XR:
     return 1
 
@@ -9170,9 +9106,7 @@ L_ARRSTORE_3:
 L_ENTRY:
     v_shs = load v_b_87+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     v_gc = load v_b_87+16576
@@ -9198,7 +9132,7 @@ L_RAISE_1:
 L_XO_3:
     store v_b_87+32, t7
     store v_b_87+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_2:
     t9 = eq t2, -1
     br t9 -> L_RAISE_4, L_RAISEOK_5
@@ -9206,7 +9140,7 @@ L_RAISE_4:
     t10 = load v_b_87+88
     store v_b_87+32, t10
     store v_b_87+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_5:
     return t2
 L_XR:
@@ -9217,9 +9151,7 @@ L_ENTRY:
     v_ab = stack_alloc 24
     v_shs = load v_b_156+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+32, 0
     v_gc = load v_b_156+16576
@@ -9271,7 +9203,7 @@ L_TTHEN_3:
 L_XO_5:
     store v_b_156+32, t15
     store v_b_156+24, 1
-    return 1
+    jmp L_XR
 L_DEAD_6:
     return v_k1
 L_TELSE_4:
@@ -9345,9 +9277,7 @@ L_XR:
 L_ENTRY:
     v_shs = load v_b_10+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_10+16576
     v_k1 = 3
@@ -9397,7 +9327,7 @@ L_RAISE_3:
 L_XO_5:
     store v_b_10+32, t20
     store v_b_10+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_4:
     t22 = mul t9, 8
     t23 = add v_a_12, t22
@@ -9465,9 +9395,7 @@ L_ENTRY:
 L_ENTRY:
     v_shs = load v_b_1+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, 20)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_1+16576
     v_k1 = 72057594037927943
@@ -9772,9 +9700,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_8+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -15)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+24, 0
@@ -10074,9 +10000,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_80+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -12)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+16, 0
@@ -10428,9 +10352,7 @@ L_RET_41:
 L_ENTRY:
     v_shs = load v_b_169+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+16, 0
     store v_sh+24, 0
@@ -10693,9 +10615,7 @@ L_RET_33:
 L_ENTRY:
     v_shs = load v_b_252+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+16, 0
@@ -10917,9 +10837,7 @@ L_RET_34:
 L_ENTRY:
     v_shs = load v_b_339+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -4)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+16, 0
@@ -11091,9 +11009,7 @@ L_ENTRY:
     v_ab = stack_alloc 8
     v_shs = load v_b_428+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -1)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_gc = load v_b_428+16576
     v_sht = add v_sh, 8
@@ -11332,9 +11248,7 @@ L_ENTRY:
     v_ab = stack_alloc 16
     v_shs = load v_b_551+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -7)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     store v_sh+8, 0
@@ -11527,9 +11441,7 @@ L_ENTRY:
     v_ab = stack_alloc 24
     v_shs = load v_b_594+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -2)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     v_k1 = 1
     store v_sh+0, v_carry_595
@@ -11950,9 +11862,7 @@ L_RET_14:
 L_ENTRY:
     v_shs = load v_b_1+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -5)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+0, 0
     store v_sh+8, 0
@@ -12199,9 +12109,7 @@ L_ENTRY:
     v_ab = stack_alloc 24
     v_shs = load v_b_1+16576
     v_sh = call @ocaml_gc_shadow_push_st(v_shs, -3)
-    br v_sh -> L_SH_GO, L_SH_RET
-L_SH_RET:
-    return 1
+    br v_sh -> L_SH_GO, L_XR
 L_SH_GO:
     store v_sh+8, 0
     store v_sh+16, 0
@@ -12276,7 +12184,7 @@ L_RAISE_6:
 L_XO_8:
     store v_b_1+32, t38
     store v_b_1+24, 1
-    return 1
+    jmp L_XR
 L_RAISEOK_7:
     t40 = load t22-8
     t41 = and t40, 255
@@ -12402,7 +12310,7 @@ L_XO_32:
 L_NEXT_26:
     store v_b_1+32, t92
     store v_b_1+24, 1
-    return 1
+    jmp L_XR
 L_TJOIN_12:
     t22 = load v_sh+0
     t109 = call @ocaml_array_len(t22)
