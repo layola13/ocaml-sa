@@ -149,6 +149,15 @@ def main():
           r.returncode == 0 and chunk_hashes() == spliced,
           "%s vs %s" % (chunk_hashes(), spliced))
 
+    # Index streaming off (materialised partition index, the
+    # same-binary A/B) splices to the same chunks as streaming.
+    r = build({"OCAML_SA_NO_INDEX_STREAM": "1"})
+    check("materialised index splice hit",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+    check("materialised index chunks byte-identical",
+          chunk_hashes() == spliced,
+          "%s vs %s" % (chunk_hashes(), spliced))
+
     # A truncated state file (torn segment table) misses loudly,
     # lands the right program, and the re-saved state splices
     # again on the next edit.
