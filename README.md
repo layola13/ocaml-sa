@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.73）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.74）。已经能把 lion 的 ococ
 （0.1.192，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -35,7 +35,7 @@ TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面�
 
 ococ 的 main 已经走远，不要直接编 main——新版可能带还没接的
 external，编不过是预期行为，不是流程坏了。只编钉死的 0.1.192，
-且必须打本仓库 patches/komodo192-v73.patch（19 个文件：启动/
+且必须打本仓库 patches/komodo192-v74.patch（21 个文件：启动/goal 懒加载/
 帧/TLS/锁修复集），再配同级 sqrequest（第 6 步）。漏任何一件，
 编出来的都不是发包的程序。
 
@@ -149,7 +149,7 @@ patches/flatten-ococ192.sh 里，脚本会核 ococ 的 HEAD 必须是
     # 输出必须是 908b132104ea481854c5ec45153db7049947aa4e
     ocaml-sa/patches/flatten-ococ192.sh ococ ococ-src
     ls ococ-src/*.ml | wc -l    # 301
-    cd ococ-src && patch -p1 < ../ocaml-sa/patches/komodo192-v73.patch
+    cd ococ-src && patch -p1 < ../ocaml-sa/patches/komodo192-v74.patch
     cd ~/sa-build
 
 补丁必须干净应用（19 个文件，0 FAILED）；有 reject 说明
@@ -182,12 +182,12 @@ stats SQL 快路径、消息批量 part 查询、timing 聚合、帧/keybind
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.73
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.74
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
     tar -xJf ococ-0.1.192-sa-x86_64.tar.xz
-    # 得到 ococ-0.1.192-sa/{ococ,sqrequest,komodo192-v73.patch,sq-src/}
+    # 得到 ococ-0.1.192-sa/{ococ,sqrequest,komodo192-v74.patch,sq-src/}
     cd ~/sa-build/ocaml-sa
     OCAML_SA_NO_CACHE=1 ./compile.sh \
       --project ~/sa-build/ococ-0.1.192-sa/sq-src \
@@ -386,7 +386,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - examples/ 示例（只交 .ml，.sa 一条命令生成，不存过期副本）
 - test/ 差分门禁：语料、负例、Unix/Threads/信号/GC/Marshal 等
 - scripts/ 项目脚本（依赖排序、拆分、缓存）和工具链安装
-- patches/ ococ 0.1.192 平铺脚本 + komodo192-v73.patch
+- patches/ ococ 0.1.192 平铺脚本 + komodo192-v74.patch
   （发包程序与上游 192 的全部差，快速开始第 5 步）
 - docs/ 设计、SA 笔记、编译性能账本和各节读数
 - .github/workflows/ CI 门禁（ci.yml）和 ococ 实验发包

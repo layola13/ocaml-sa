@@ -109,7 +109,7 @@ index e1d8eae..4f551da 100644
        Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
      in
 diff --git a/cli.ml b/cli.ml
-index 0b84a56..7df1bb0 100644
+index 0b84a56..31097fd 100644
 --- a/cli.ml
 +++ b/cli.ml
 @@ -3135,7 +3135,11 @@ let wellknown_memory : (string, Json.t) Hashtbl.t = Hashtbl.create 8
@@ -805,7 +805,56 @@ index 0b84a56..7df1bb0 100644
  
  let close_context ctx =
    (match ctx.plugin_wiring with
-@@ -19294,7 +19594,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -5415,6 +5715,9 @@ let identity_service_of ctx =
+           ctx.identity_service := Some service;
+           Some service)
+ 
++let goal_build_mutex = Mutex.create ()
++let goal_building = ref false
++
+ let goal_of ctx =
+   (* config "-opencode.goal" (plugin supervisor remove) disables
+      the builtin goal plugin: no command, hooks, rpc or sweep;
+@@ -5441,6 +5744,38 @@ let goal_of ctx =
+             ctx.goal := Some goal;
+             Some goal)
+ 
++(* Non-blocking goal for build_data: the first build runs the
++   startup sweep (kv scan + per-entry session checks) and must
++   never sit inside build_data.light/full holding
++   build_data_mutex -- on a large database that was seconds of
++   mutex_wait for every other build. Return the built instance
++   when present; otherwise kick the build on a side thread and
++   report no goal this snapshot (the next refresh lands it).
++   Command/turn paths keep using goal_of synchronously. *)
++let goal_peek ctx =
++  if not (Plugin.builtin_enabled_of_config ctx.config Goal.plugin_id)
++  then None
++  else
++    match !(ctx.goal) with
++    | Some goal ->
++        Goal_wire.set_current goal;
++        Some goal
++    | None ->
++        Mutex.lock goal_build_mutex;
++        let kick = not !goal_building in
++        if kick then goal_building := true;
++        Mutex.unlock goal_build_mutex;
++        if kick then
++          ignore
++            (Thread.create
++               (fun () ->
++                 (try ignore (goal_of ctx) with _ -> ());
++                 Mutex.lock goal_build_mutex;
++                 goal_building := false;
++                 Mutex.unlock goal_build_mutex)
++               ());
++        None
++
+ (* Code Mode catalog context (gates/mode/media/artifact) for the
+    runner's system-prompt catalog; builders live below
+    (namespace_gates/media_available), filled at module load. *)
+@@ -19294,7 +19629,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
    in
    Debug_log.logf "root_tui: enter stdin_tty=%b stdout_tty=%b"
      (Unix.isatty Unix.stdin) (Unix.isatty Unix.stdout);
@@ -818,7 +867,7 @@ index 0b84a56..7df1bb0 100644
    Debug_log.log "root_tui: context loaded";
    (* Local frontend: run the video recovery sweep the managed
       service boot would have run. A remote --server TUI leaves
-@@ -19992,18 +20296,26 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -19992,18 +20331,26 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
       safe for concurrent builds) *)
    let build_data_mutex = Mutex.create () in
    let last_plugin_slot_texts = ref [] in
@@ -848,7 +897,7 @@ index 0b84a56..7df1bb0 100644
          current_session_id = Some !current_session.Session.id;
        }
      in
-@@ -20012,8 +20324,9 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20012,8 +20359,9 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
        if current <> "" then current else directory
      in
      let available_catalog =
@@ -860,7 +909,7 @@ index 0b84a56..7df1bb0 100644
      in
      Tui_wiring.data_of ~light ~directory
        ~project_id:!current_session.Session.projectID
-@@ -20021,9 +20334,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20021,9 +20369,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
        ~goal_enabled:
          (Plugin.builtin_enabled_of_config ctx.config Goal.plugin_id)
        ~automation_enabled:(ctx.config.Config.automations <> Some false)
@@ -873,7 +922,7 @@ index 0b84a56..7df1bb0 100644
           else
             let paths = Platform.Paths.current () in
             let sources =
-@@ -20042,9 +20356,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20042,9 +20391,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                      skill_name = skill.name;
                      description = skill.description;
                    })
@@ -886,7 +935,7 @@ index 0b84a56..7df1bb0 100644
           else
             let paths = Platform.Paths.current () in
             Server_seed.references ~directory ~home:paths.home
-@@ -20078,14 +20393,16 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20078,14 +20428,16 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                               | Some (Json.Bool flag) -> flag
                               | _ -> false);
                          }
@@ -904,11 +953,11 @@ index 0b84a56..7df1bb0 100644
        ?goal:
 -        (match goal_of ctx with
 +        (bd_span "goal" (fun () ->
-+         match goal_of ctx with
++         match goal_peek ctx with
           | Some goal -> (
               match
                 Goal_wire.rpc_get goal !current_session.Session.id
-@@ -20102,13 +20419,15 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20102,13 +20454,15 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                       goal_reason = state.Goal.reason;
                     }
               | None -> None)
@@ -929,7 +978,7 @@ index 0b84a56..7df1bb0 100644
             ~entries:ctx.config_entries
             ~mcp_prompts:
               (match !mcp_registry_cache with
-@@ -20124,9 +20443,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20124,9 +20478,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                          | Some (Json.String description) ->
                              Some description
                          | _ -> None )
@@ -942,7 +991,7 @@ index 0b84a56..7df1bb0 100644
           | Some slots ->
               let texts =
                 fst
-@@ -20138,16 +20458,19 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20138,16 +20493,19 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
               in
               last_plugin_slot_texts := texts;
               texts
@@ -968,7 +1017,7 @@ index 0b84a56..7df1bb0 100644
             Tui_data.screens_of_env ~light
               ~plugin_lines:(plugin_panel_lines ctx)
               ~plugin_infos:(plugins_of_ctx ctx)
-@@ -20184,17 +20507,23 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20184,17 +20542,23 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                 !current_session.Session.projectID;
               workspace_current_directory =
                 Some !current_session.Session.location.directory;
@@ -999,7 +1048,7 @@ index 0b84a56..7df1bb0 100644
          (* dialog-debug.tsx entries(): the snapshot rows; date,
             session and model refresh at open in Tui_app. Without
             this feed the Debug dialog rendered (and copied)
-@@ -20212,18 +20541,67 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20212,18 +20576,67 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
               (Option.map
                  (fun (ref : Message.model_ref) ->
                    ref.providerID ^ "/" ^ ref.id)
@@ -1070,7 +1119,7 @@ index 0b84a56..7df1bb0 100644
    in
    (* startup snapshots built on the startup thread, delivered on
       idle ticks: one after catalog+plugins land (model labels /
-@@ -20294,7 +20672,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+@@ -20294,7 +20707,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
           Gc_policy.request_compact ())
         ());
    Debug_log.log "root_tui: building light data";
@@ -1083,7 +1132,7 @@ index 0b84a56..7df1bb0 100644
    Debug_log.log "root_tui: entering Tui_wiring.run";
    let code =
      Tui_wiring.run ?model ?provider ?variant ~auto:!auto ~directory
-@@ -28158,7 +28540,7 @@ let run_capture argv =
+@@ -28158,7 +28575,7 @@ let run_capture argv =
  
  (* Npm.add: install into cache/npm/<key>/<generation> with scripts
     ignored; an existing install is reused. *)
@@ -1092,7 +1141,7 @@ index 0b84a56..7df1bb0 100644
    let dir = plugin_install_dir paths spec in
    let name =
      match plugin_target_kind spec with `Registry name -> name | _ -> spec
-@@ -28242,6 +28624,43 @@ let plugin_install paths spec =
+@@ -28242,6 +28659,43 @@ let plugin_install paths spec =
                    if detail = "" then "" else ": " ^ detail)))
    end
  
@@ -1137,10 +1186,18 @@ index 0b84a56..7df1bb0 100644
    plugin_install_hook :=
      Some
 diff --git a/cli_wire.ml b/cli_wire.ml
-index c7eaf51..1cd2ad7 100644
+index c7eaf51..89d0ecb 100644
 --- a/cli_wire.ml
 +++ b/cli_wire.ml
-@@ -759,6 +759,36 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
+@@ -428,6 +428,7 @@ let goal_ops ?deep ?wake ?on_enqueued ?on_title_changed ~store ~db ~generate
+     generate;
+     compact;
+     get_session = (fun session_id -> Session_store.get store session_id);
++    session_exists = (fun session_id -> Session_store.exists store session_id);
+     update_title =
+       (fun ~session_id ~title ->
+         match Session_store.get store session_id with
+@@ -759,6 +760,36 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
      match install with
      | None -> plan
      | Some install ->
@@ -1177,7 +1234,7 @@ index c7eaf51..1cd2ad7 100644
          {
            plan with
            items =
-@@ -766,10 +796,10 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
+@@ -766,10 +797,10 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
                (fun (item : Plugin_wiring.plan_item) ->
                  if Plugin_wiring.is_local_path item.target then item
                  else
@@ -1191,6 +1248,27 @@ index c7eaf51..1cd2ad7 100644
                plan.items;
          }
    in
+diff --git a/goal_wire.ml b/goal_wire.ml
+index fe6c203..b341871 100644
+--- a/goal_wire.ml
++++ b/goal_wire.ml
+@@ -42,6 +42,7 @@ type ops = {
+   generate : session_id:string -> prompt:string -> (string, string) result;
+   compact : session_id:string -> unit;
+   get_session : string -> Session.t option;
++  session_exists : string -> bool;
+   update_title : session_id:string -> title:string -> unit;
+   history : session_id:string -> Message.t list;
+   (* newest first, all stored messages *)
+@@ -350,7 +351,7 @@ let sweep t =
+          let goal = Goal.state_of_json value in
+          match
+            Goal.sweep
+-             ~session_exists:(t.ops.get_session session_id <> None)
++             ~session_exists:(t.ops.session_exists session_id)
+              ~goal ~boot:t.ops.boot
+          with
+          | Goal.Sweep_drop -> t.ops.storage.remove key
 diff --git a/hashcons_obj.ml b/hashcons_obj.ml
 index 4abbb4d..9daad6c 100644
 --- a/hashcons_obj.ml
@@ -1762,6 +1840,27 @@ index d9aec17..1f18641 100644
  
  let discovery_overlay ~(base : snapshot list) (result : snapshot list) :
      snapshot list =
+diff --git a/session_store.ml b/session_store.ml
+index 8f4ed18..f3b8cbc 100644
+--- a/session_store.ml
++++ b/session_store.ml
+@@ -299,6 +299,16 @@ let cached store session_id =
+ let is_cached store session_id =
+   with_lock store (fun () -> Hashtbl.mem store.table session_id)
+ 
++(* Existence without history: cache shell or one metadata row.
++   Sweep/validation callers must not pay a full history load
++   (messages + parts decode) per id just to learn it exists. *)
++let exists store session_id =
++  is_cached store session_id
++  ||
++  match store.backend with
++  | None -> false
++  | Some backend -> backend.load_metadata session_id <> None
++
+ let cached_count store = with_lock store (fun () -> Hashtbl.length store.table)
+ 
+ let cached_ids store =
 diff --git a/skill_discovery.ml b/skill_discovery.ml
 index c3fff1b..76eb7d2 100644
 --- a/skill_discovery.ml

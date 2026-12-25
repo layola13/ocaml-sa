@@ -4,7 +4,7 @@
 # drop c_flags.ml (build-flag probe, not part of the program),
 # and stub the externals ocaml-sa has no primitive rows for
 # (gc_policy mem, Gc.Memprof, POSIX C-stub semantics).
-# The result is the pristine tree patches/komodo192-v73.patch
+# The result is the pristine tree patches/komodo192-v74.patch
 # applies to (patch -p1). Do not skip the stubs or the patch:
 # a bare flatten is not the shipped program.
 # usage: flatten-ococ192.sh OCOC_REPO OUT_DIR
