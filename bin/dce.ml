@@ -1822,6 +1822,12 @@ let parse_fragment ~first text =
                          is_int rhs
                          || call_target rhs = Some "ocaml_alloc"
                          || call_target rhs = Some "ocaml_alloc_st"
+                         || (match call_target rhs with
+                             | Some n ->
+                                 List.mem n
+                                   [ "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3";
+                                     "ocaml_blk4"; "ocaml_blk5"; "ocaml_blk6" ]
+                             | None -> false)
                          || (starts_with rhs "load "
                              && String.length rhs > 6
                              && String.sub rhs
@@ -1967,7 +1973,14 @@ let parse_fragment ~first text =
 let pure_calls =
   [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_str_of_const";
     "ocaml_array_maybe_float"; "ocaml_lit_string"; "ocaml_lit_float";
-    "ocaml_lit_sized" ]
+    "ocaml_lit_sized";
+    (* The alloc helpers are alloc_st with the field stores folded
+       in: they push the fields, allocate, store them into the
+       fresh block and restore the shadow top, and nothing else
+       observable. Without them here a dead block's helper call is
+       a root and every dead data table behind it survives. *)
+    "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
+    "ocaml_blk5"; "ocaml_blk6" ]
 
 let pure_ops =
   [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or";
@@ -2454,7 +2467,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       let r = (entry e).sn_reg in
       r >= 0 && r < nregs0 && def_k.(r) >= 0
       && (call_is def_k.(r) "ocaml_alloc"
-          || call_is def_k.(r) "ocaml_alloc_st")
+          || call_is def_k.(r) "ocaml_alloc_st"
+          || call_is def_k.(r) "ocaml_blk1"
+          || call_is def_k.(r) "ocaml_blk2"
+          || call_is def_k.(r) "ocaml_blk3"
+          || call_is def_k.(r) "ocaml_blk4"
+          || call_is def_k.(r) "ocaml_blk5"
+          || call_is def_k.(r) "ocaml_blk6")
   in
   dce_lap __t 5;
   (* Tokens of one span, in buffers the function reuses. This is
@@ -3842,6 +3861,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         call_a.(k) >= 0
         && (call_is k "ocaml_alloc"
            || call_is k "ocaml_alloc_st"
+           || call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
+           || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
+           || call_is k "ocaml_blk5" || call_is k "ocaml_blk6"
            || call_is k "ocaml_lit_string"
            || call_is k "ocaml_lit_float"
            || call_is k "ocaml_lit_sized"
@@ -3852,6 +3874,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       in
       let alloc_call k =
         call_is k "ocaml_alloc" || call_is k "ocaml_alloc_st"
+        || call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
+        || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
+        || call_is k "ocaml_blk5" || call_is k "ocaml_blk6"
       in
       (* A register whose one definition is an allocation, answered
          for a definition line rather than a name. *)

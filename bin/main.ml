@@ -575,6 +575,8 @@ let call_kinds =
   let add k names = List.iter (fun n -> Hashtbl.replace t n k) names in
   add Value
     [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_apply"; "ocaml_run_bounce";
+      "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
+      "ocaml_blk5"; "ocaml_blk6";
       "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
       "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
       "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_bytes_alloc_checked"; "ocaml_digest_from_hex";
@@ -3630,6 +3632,32 @@ let alloc_raw f n tag =
   emit f "%s = call @ocaml_alloc_st(%s, %s, %d, 0)" r st n tag;
   r
 
+(* The alloc helpers, on unless OCAML_SA_NO_ALLOC_HELPER is set.
+   Landed 2026-12-25: ococ 194 density strip -9,684,832B, directed
+   subset 16/16 on/off vs stock, frame A/B two rounds neutral
+   (total cpu mean off 7.035s on 6.95s, RSS -6MiB). The 2026-12-25 census counted 211,288 alloc_st sites in
+   ococ 194, 99% of them storing every field in the window after
+   the call, with 784,113 field stores and at least 360,248 shadow
+   reloads landing between the allocation and those stores: the
+   site is a static stencil (spill, alloc, reload, store) written
+   out per site. The helper writes it once per field count: the
+   fields travel as arguments, the helper pushes them on the
+   shadow stack before allocating -- the same rooting the caller's
+   mirrors gave them, so a collection, finaliser or signal handler
+   inside the allocation meets the same roots -- then reloads and
+   stores them and restores the shadow top. The push is the
+   runtime's own unchecked shape (str_cat's, minus the state
+   lookup): at most six slots past the caller's checked frame,
+   inside the reserve the shadow limit leaves for runtime helpers,
+   and it is gone before the caller resumes, so recursion depth
+   grows by one helper frame, never per site. What it cannot save
+   is the caller's mirrors of other live values or the result's
+   own mirror; what it risks is backend argument moves eating the
+   stencil, which is what the density A/B measures. The switch is
+   in the unit-cache flags key and the frontend cache's
+   environment list, like the tick shape. *)
+let alloc_helper_on = Sys.getenv_opt "OCAML_SA_NO_ALLOC_HELPER" = None
+
 (* The write barrier, one call. [ocaml_modify_st] stores first and
    then remembers an old slot that learned a young value (and, once
    the major marks incrementally, greys a white one); it never
@@ -3654,8 +3682,21 @@ let modify f base off v =
   end
 
 let alloc_block f tag fields =
-  let r = alloc_raw f (string_of_int (List.length fields)) tag in
-  List.iteri (fun i v -> emit_plain f "store %s+%d, %s" r (8 * i) v) fields;
+  let n = List.length fields in
+  let r =
+    if alloc_helper_on && n >= 1 && n <= 6 then begin
+      let st = gc_state_reg f in
+      let r = fresh f in
+      emit f "%s = call @ocaml_blk%d(%s, %d, %s)" r n st tag
+        (String.concat ", " fields);
+      r
+    end
+    else begin
+      let r = alloc_raw f (string_of_int n) tag in
+      List.iteri (fun i v -> emit_plain f "store %s+%d, %s" r (8 * i) v) fields;
+      r
+    end
+  in
   (* A block of at most 256 fields was born in the nursery and
      nothing collected between its allocation and these stores, so
      its fields need no barrier at all -- the minor scans the block
@@ -26217,6 +26258,32 @@ let runtime_for_exits () =
     sub "r = call @sa_setitimer(which, iv, v, &out, &o2)" "r = -38";
     sub "r = call @sa_getitimer(which, &out, &o2)" "r = -38"
   end;
+  if alloc_helper_on then begin
+    (* The alloc helpers alloc_block calls unless
+       OCAML_SA_NO_ALLOC_HELPER, one per field count; see the switch
+       for the rooting argument. Generated here rather than spelled
+       in the runtime text so the off shape carries none of it. *)
+    let b = Buffer.create 4096 in
+    Buffer.add_string b !s;
+    for n = 1 to 6 do
+      Printf.bprintf b "\n@ocaml_blk%d(st: i64, tag: i64" n;
+      for i = 0 to n - 1 do Printf.bprintf b ", f%d: i64" i done;
+      Buffer.add_string b ") -> i64:\nL_ENTRY:\n";
+      Buffer.add_string b "    fr = load st+40\n";
+      Printf.bprintf b "    nt = add fr, %d\n" (8 * n);
+      Buffer.add_string b "    store st+40, nt\n";
+      for i = 0 to n - 1 do
+        Printf.bprintf b "    store fr+%d, f%d\n" (8 * i) i
+      done;
+      Printf.bprintf b "    r = call @ocaml_alloc_st(st, %d, tag, 0)\n" n;
+      for i = 0 to n - 1 do
+        Printf.bprintf b "    f%d = load fr+%d\n" i (8 * i);
+        Printf.bprintf b "    store r+%d, f%d\n" (8 * i) i
+      done;
+      Buffer.add_string b "    store st+40, fr\n    return r\n"
+    done;
+    s := Buffer.contents b
+  end;
   !s
 
 (* One structure the initialization chunker is partway through: the
@@ -32303,6 +32370,7 @@ let () =
           (if copy_prop_on then "copy-prop" else "no-copy-prop");
           (if backward_copy_on then "backward-copy" else "no-backward-copy");
           (if ret1_share then "ret1-share" else "no-ret1-share");
+          (if alloc_helper_on then "alloc-helper" else "no-alloc-helper");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
