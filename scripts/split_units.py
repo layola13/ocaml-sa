@@ -209,6 +209,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import version_stamp
+
 # The chunk identity's version. It moves whenever chunk assembly
 # (chunk_pieces, chunk_sets) or assembly finishing (finish_asm)
 # changes what object a given chunk text produces, because the
@@ -1799,6 +1802,30 @@ def build_chunks(a, chunks, work, jobs, directory, build_stamp,
     objects = [ch["sa"][:-3] + ".o" for ch in chunks]
     if prelude_o:
         objects = [prelude_o] + objects
+    # The version stamp (scripts/version_stamp.py) links in as a
+    # .note.ocaml_sa object: frontend VERSION, backend pin and
+    # heap tier, readable after strip. Its digest rides the build
+    # stamp's tail, so a version bump relinks; the object itself
+    # is rebuilt only when the stamp line moves.
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stamp_asm = version_stamp.note_asm(
+        version_stamp.stamp_string(here, a.backend))
+    # The assembly is transient -- a stray .s in the units
+    # directory reads as chunk text that direct-.o mode promised
+    # not to write -- so the cache check keeps the stamp line in
+    # a .txt beside the object instead.
+    stamp_txt = os.path.join(directory, "version-stamp.txt")
+    stamp_s = os.path.join(directory, "version-stamp.s")
+    stamp_o = os.path.join(directory, "version-stamp.o")
+    if not (os.path.exists(stamp_o) and os.path.exists(stamp_txt)
+            and open(stamp_txt).read() == stamp_asm):
+        with open(stamp_s, "w") as f:
+            f.write(stamp_asm)
+        run(["as", "-o", stamp_o, stamp_s])
+        os.remove(stamp_s)
+        with open(stamp_txt, "w") as f:
+            f.write(stamp_asm)
+    objects = objects + [stamp_o]
     t_ld = run([linker] + linker_args(linker) + ["-o", a.out] + objects)
     open(stamp_path, "w").write(build_stamp + "\n")
     return backend_batch, t_ld, prelude_info
@@ -1920,10 +1947,15 @@ def main():
     # that did not change, and not reuse the other linker's binary
     # under a stamp that cannot tell them apart. The tail is
     # spelled the same in scripts/frontend_cache.py's hot cutoff.
-    stamp_tail = "%s %d %d constprop=%s saenv=%s ld=%s mode=%s" % (
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stamp_digest = hashlib.sha256(
+        version_stamp.stamp_string(here, a.backend).encode()
+    ).hexdigest()[:16]
+    stamp_tail = ("%s %d %d constprop=%s saenv=%s ld=%s mode=%s "
+                  "stamp=%s") % (
         backend_identity(a.backend, st0),
         a.budget_lines, a.budget_funcs, constprop, sa_env_digest(),
-        linker, mode)
+        linker, mode, stamp_digest)
     stamp_path = os.path.join(directory, ".build-stamp")
     streamed = a.sa == "-"
     drain = None

@@ -57,6 +57,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import version_stamp
+
 ENV_KEYS = ["OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_SA_FN_LIMIT", "OCAML_SA_EXITS",
             "OCAML_SA_NO_SHADOW_SHRINK", "OCAML_SA_NO_SHADOW_REUSE",
             "OCAML_SA_NO_SHADOW_INLINE", "OCAML_SA_SHADOW_INLINE_MAX",
@@ -162,7 +165,11 @@ def check(a, cmd, t0):
         sa_env = hashlib.sha256(json.dumps(sorted(
             (k, v) for k, v in os.environ.items()
             if k.startswith("SA_"))).encode()).hexdigest()
-        tail = "%s %s %s constprop=%s saenv=%s ld=%s mode=%s" % (
+        stamp_digest = hashlib.sha256(
+            version_stamp.stamp_string(a.here, a.backend).encode()
+        ).hexdigest()[:16]
+        tail = ("%s %s %s constprop=%s saenv=%s ld=%s mode=%s "
+                "stamp=%s") % (
             backend_id,
             os.environ.get("OCAML_SA_UNIT_LINES", "60000"),
             os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
@@ -170,7 +177,7 @@ def check(a, cmd, t0):
             "legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
             else "object+direct-o"
             if os.environ.get("OCAML_SA_DIRECT_O", "1")
-            not in ("", "0") else "object")
+            not in ("", "0") else "object", stamp_digest)
         stamp = open(a.stamp).read().strip()
     except OSError:
         return 3

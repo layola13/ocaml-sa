@@ -124,6 +124,35 @@ export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
 export SA_SLOT_SHARE="${SA_SLOT_SHARE:-1}"
 export SA_IMM32_MOV="${SA_IMM32_MOV:-1}"
 export SA_NO_INLINE="${SA_NO_INLINE:-1}"
+# Heap arena tier. The backend's SA-level heap is a static .bss
+# arena sized by SA_HEAP_MB (MiB, 4..8192, default 256 at the
+# pin above), so the default binary reserves about 275MiB of
+# virtual address space before main runs -- free on disk (.bss
+# is not in the file) but real VA, and the meta beside the arena
+# scales with it. The OCaml GC heap is not in this arena (it
+# mmaps its own segments), so the tier does not cap OCaml live
+# data; what it caps is backend/sa_std allocation, and running
+# out is the backend's loud fatal, never a silent truncation.
+# ococ keeps the default anyway: its peak is the one that must
+# not move. The small tiers cut the reservation where it is
+# never grown into -- sqrequest, the TLS helper that ships
+# beside ococ, at 64MiB, and small at 32MiB for examples and
+# tools (hello measures .bss 288.09MB default, 74.18MB at the
+# sqrequest tier, 38.53MB at small, same file size and output). OCAML_SA_TIER picks the tier; an explicit
+# SA_HEAP_MB always wins over it, and an unknown tier dies here
+# rather than silently building the default. Cache safety needs
+# no new work: every stamp and cache key in the pipeline already
+# carries each SA_* variable (split_units.py's stamp and backend
+# cache namespace, frontend_cache.py's hot cutoff, the digest
+# below), and bear's batch cache tag carries SA_HEAP_MB itself,
+# which matters because object units bake the numeric bound in
+# and must be built with the same value as their runtime object.
+case "${OCAML_SA_TIER:-}" in
+  ""|ococ) ;;
+  sqrequest) export SA_HEAP_MB="${SA_HEAP_MB:-64}" ;;
+  small) export SA_HEAP_MB="${SA_HEAP_MB:-32}" ;;
+  *) echo "compile.sh: unknown OCAML_SA_TIER '${OCAML_SA_TIER}' (known: ococ, sqrequest, small)" >&2; exit 2 ;;
+esac
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -335,6 +364,13 @@ else
     "$SA" build-asm --jobs 1 --cache-dir "$HERE/_build/backend-cache/saenv-$SA_ENV_DIGEST" "$OUT.sa"
   fi
   as -o "$OUT.o" "$OUT.s"
-  ld -o "$OUT" "$OUT.o"
+  # The version stamp rides the link as a .note.ocaml_sa section
+  # (scripts/version_stamp.py): frontend VERSION, backend pin and
+  # heap tier, readable with readelf -n after strip for about 80
+  # bytes. Separate mode links the same note from split_units.py.
+  python3 "$HERE/scripts/version_stamp.py" --here "$HERE" \
+    --backend "$SA" --emit-asm > "$OUT.stamp.s"
+  as -o "$OUT.stamp.o" "$OUT.stamp.s"
+  ld -o "$OUT" "$OUT.o" "$OUT.stamp.o"
 fi
 echo "$OUT"
