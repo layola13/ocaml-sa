@@ -2884,6 +2884,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         end
       | _ -> ()
     end
+    else if call_is k "ocaml_modify_off" then begin
+      match call_args k with
+      | [ _st; base; off; _val ] -> begin
+          let be = entry_of_span base in
+          match int_of_span off with
+          | Some o when be >= 0 && o >= 0 -> modify_info.(k) <- Some (be, o)
+          | _ -> ()
+        end
+      | _ -> ()
+    end
     else if call_is k "ocaml_gc_remember_block" then begin
       match call_args k with
       | [ _st; blk ] ->
@@ -3322,6 +3332,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           (call_is k "ocaml_gc_shadow_push"
           || call_is k "ocaml_gc_shadow_push_st"
           || call_is k "ocaml_modify_st"
+          || call_is k "ocaml_modify_off"
           || call_is k "ocaml_gc_remember_block"
           || call_is k "ocaml_gc_remember_range"
           || call_is k "ocaml_ephe_set"

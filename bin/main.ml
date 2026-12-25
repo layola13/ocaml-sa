@@ -646,7 +646,7 @@ let call_kinds =
       "ocaml_copy_words"; "ocaml_gc_shadow_restore";
       "ocaml_thr_exit_process"; "ocaml_thr_park"; "ocaml_thr_tick";
       "ocaml_thr_wake"; "ocaml_uncaught";
-      "ocaml_modify_st"; "ocaml_gc_remember_block";
+      "ocaml_modify_st"; "ocaml_modify_off"; "ocaml_gc_remember_block";
       "ocaml_gc_remember_range"; "ocaml_ephe_set";
       "ocaml_gc_minor_now"; "ocaml_gc_set_minor"; "ocaml_gc_major_now";
       "ocaml_gc_major_slice_now"; "ocaml_gc_stat_walk"; "ocaml_gc_apply_control";
@@ -689,12 +689,12 @@ let name_set names =
 let no_collect_calls =
   name_set
     [ "ocaml_gc_shadow_push"; "ocaml_gc_shadow_push_st";
-      "ocaml_modify_st"; "ocaml_gc_remember_block";
+      "ocaml_modify_st"; "ocaml_modify_off"; "ocaml_gc_remember_block";
       "ocaml_gc_remember_range"; "ocaml_ephe_set" ]
 
 let non_raising_calls =
   name_set
-    [ "ocaml_modify_st"; "ocaml_copy_bytes"; "ocaml_copy_words";
+    [ "ocaml_modify_st"; "ocaml_modify_off"; "ocaml_copy_bytes"; "ocaml_copy_words";
       "ocaml_thr_tick"; "ocaml_array_len"; "ocaml_array_set_word";
       "ocaml_str_eq_const"; "ocaml_str_len"; "ocaml_float_compare";
       "ocaml_bytes_get_ne"; "ocaml_bytes_set_ne"; "ocaml_obj_tag";
@@ -1532,6 +1532,7 @@ let insert_reloads_inner f text =
               || nm "ocaml_gc_shadow_push"
               || nm "ocaml_gc_shadow_push_st"
               || nm "ocaml_modify_st"
+              || nm "ocaml_modify_off"
               || nm "ocaml_gc_remember_block"
               || nm "ocaml_gc_remember_range"
               || nm "ocaml_ephe_set")
@@ -3675,8 +3676,24 @@ let modify_slot f slot v =
   let st = gc_state_reg f in
   emit f "call @ocaml_modify_st(%s, %s, %s)" st slot v
 
+(* The modify-field helper, on unless OCAML_SA_NO_MODIFY_HELPER.
+   The 2026-12-25 residual census counted 21,136 ocaml_modify_st
+   sites in ococ 194, 17,277 of them immediately preceded by an
+   add-const computing the field address: two stencils per site,
+   the add and bear's inlined barrier. One helper taking the
+   constant offset writes both once; the site keeps a plain call.
+   Offset 0 keeps the inlined modify_st shape. The helper never
+   collects and never raises, same contract as modify_st, and
+   DCE reads it as the store it is. The switch is in the
+   unit-cache flags key and the frontend cache environment. *)
+let modify_helper_on = Sys.getenv_opt "OCAML_SA_NO_MODIFY_HELPER" = None
+
 let modify f base off v =
   if off = 0 then modify_slot f base v
+  else if modify_helper_on then begin
+    let st = gc_state_reg f in
+    emit f "call @ocaml_modify_off(%s, %s, %d, %s)" st base off v
+  end
   else begin
     let slot = fresh f in
     emit f "%s = add %s, %d" slot base off;
@@ -15259,6 +15276,15 @@ L_E:
 @ocaml_modify(slot: i64, val: i64) -> void:
 L_ENTRY:
     st = call @ocaml_gc_state()
+    call @ocaml_modify_st(st, slot, val)
+    return
+
+// The modify-field helper generated code calls for a constant
+// offset; see modify_helper_on. The barrier itself is the
+// modify_st above, inlined by the backend at this one site.
+@ocaml_modify_off(st: i64, base: i64, off: i64, val: i64) -> void:
+L_ENTRY:
+    slot = add base, off
     call @ocaml_modify_st(st, slot, val)
     return
 
@@ -32414,6 +32440,7 @@ let () =
           (if backward_copy_on then "backward-copy" else "no-backward-copy");
           (if ret1_share then "ret1-share" else "no-ret1-share");
           (if alloc_helper_on then "alloc-helper12" else "no-alloc-helper");
+          (if modify_helper_on then "modify-helper" else "no-modify-helper");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
