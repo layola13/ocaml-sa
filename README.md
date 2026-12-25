@@ -27,7 +27,7 @@ TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面�
 | 仓库 | 地址 | 分支 / pin | 用途 |
 |---|---|---|---|
 | ocaml-sa | https://github.com/layola13/ocaml-sa | main 分支（本文写作时 v0.1.49，提交 d401533） | 本仓库：OCaml → SA 前端 |
-| ocaml-sci | https://github.com/layola13/ocaml-sci | bear-ocaml-asm 分支，钉死 e81e0c6b83ea0d9f453cae405cc8a97007dba824 | SA → x86-64 ASM 后端（bear 的线），含 sa_std 出口 |
+| ocaml-sci | https://github.com/layola13/ocaml-sci | bear-ocaml-asm 分支，钉死 81e801cf6f809bbcef576e6a47ba3d8b153c31bc（短号 81e801c） | SA → x86-64 ASM 后端（bear 的线），含 sa_std 出口 |
 | ococ | https://github.com/layola13/ococ | 钉死 ab1e441ec2563b51547d6b445a640f67309583fa（0.1.48，稳定版） | 要编译的目标程序（lion 的线） |
 | sala | https://github.com/layola13/sala | — | SA 语言本身的仓库；只读参考，构建不需要克隆 |
 
@@ -73,17 +73,17 @@ OCaml 那四个包，其余包照上面补。非 Ubuntu 24.04 的机器：
 ### 2. 克隆并钉版
 
 目录布局有讲究：compile.sh 默认找同级目录
-../ocaml-sci-e81e0c6 下的后端，所以后端克隆时目录名就叫这个，
+../ocaml-sci-81e801c 下的后端，所以后端克隆时目录名就叫这个，
 三个仓库并排放在同一个父目录里。下面的命令在一个 shell 里顺序执行。
 
     mkdir -p ~/sa-build && cd ~/sa-build
     git clone https://github.com/layola13/ocaml-sa.git
     git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git \
-      ocaml-sci-e81e0c6
-    git -C ocaml-sci-e81e0c6 checkout \
-      e81e0c6b83ea0d9f453cae405cc8a97007dba824
-    git -C ocaml-sci-e81e0c6 rev-parse HEAD
-    # 输出必须是 e81e0c6b83ea0d9f453cae405cc8a97007dba824
+      ocaml-sci-81e801c
+    git -C ocaml-sci-81e801c checkout \
+      81e801cf6f809bbcef576e6a47ba3d8b153c31bc
+    git -C ocaml-sci-81e801c rev-parse HEAD
+    # 输出必须是 81e801cf6f809bbcef576e6a47ba3d8b153c31bc
     cat ocaml-sa/VERSION    # 0.1.49 或更新
 
 后端 pin 和 CI（.github/workflows/ci.yml 的 BACKEND_SHA）是同一个
@@ -93,7 +93,7 @@ OCAML_SCI=/path/to/backend/_build/default/bin/main.exe 指过去，
 
 ### 3. 编后端和前端
 
-    cd ~/sa-build/ocaml-sci-e81e0c6 && dune build -j 2
+    cd ~/sa-build/ocaml-sci-81e801c && dune build -j 2
     test -x _build/default/bin/main.exe && echo backend-ok
     cd ~/sa-build/ocaml-sa && dune build -j 2
     ./_build/default/bin/main.exe --version
@@ -203,6 +203,52 @@ serve 模式首跑要联网拉模型目录、建 sqlite 库，那是 ococ
 （关两级缓存，量冷编时用）。后端开关 SA_NO_CONSTPROP=1 和
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 里），不要随手改，改了读数和正确性口径都变。
+
+## 冷编译与热编译（增量缓存）
+
+后端用 bear 的哪条线：ocaml-sci 仓库 `bear-ocaml-asm` 分支，钉死
+`81e801cf6f809bbcef576e6a47ba3d8b153c31bc`（短号 81e801c），和
+compile.sh 默认路径、CI 的 BACKEND_SHA 三处一致，不追分支头。
+克隆目录名就叫 `ocaml-sci-81e801c` 并与本仓库并排（见上面第 2 步），
+compile.sh 默认找 `../ocaml-sci-81e801c/_build/default/bin/main.exe`；
+放别处用 `OCAML_SCI=/path/to/main.exe` 指过去。
+
+冷编译（无缓存、全量）：
+
+    OCAML_SA_JOBS=2 ./compile.sh --separate --project DIR -o prog
+    # 量真冷编：OCAML_SA_NO_CACHE=1 同上（关两级缓存）
+
+热编译（增量）：同一条命令原样再跑就是增量，不用加开关。前端
+unit-cache（OCaml→SA 按单元缓存）+ shape 门控 DCE 复用/segment
+拼接 + 后端 chunk 缓存默认全开，缓存落在输出旁的 `.unit-cache`、
+`.backend-cache` 等目录；改一个文件只重编受影响的单元和 chunk，
+没改代码的 noop 只走校验和链接。关缓存用 `OCAML_SA_NO_CACHE=1`，
+每段计时用 `OCAML_SA_TIMING=1`。
+
+读数（2026-12-24/25，本机约 1.5 核共享格子、Ubuntu 24.04，
+ococ 0.1.187 全量工程，墙钟；负载会影响，量级参考）：
+
+| 场景 | 读数 | 口径 |
+|---|---|---|
+| 冷编译 | jobs=2 约 89s，jobs=1 约 107s | 全量无缓存；后端 batch 约 41.6s 墙、前端 worker 约 38.7s CPU 是大头 |
+| 热编译真改 | 约 0.95s | 改一个叶子文件（真改代码不是改注释）再跑同一条命令，jobs=2 |
+| 热编译 noop | 约 0.27s | 不改代码原样再跑 |
+
+两档后端开关的区别（都经环境变量传给 bear 后端）：
+
+- density 默认档：compile.sh 默认设 `SA_SLOT_SHARE=1
+  SA_IMM32_MOV=1 SA_NO_INLINE=1`（另有 `SA_NO_CONSTPROP=1`、
+  `SA_INLINE_DEPTH2=0`，原因在脚本注释里）。这是日常编译和冷/热
+  读数的档，编译快、体积较大（ococ 192 上 strip 约 103.7MB）。
+- regalloc 发布档：手动 `SA_REGALLOC=1` opt-in，默认永不开。
+  体积小得多（ococ 192 上约 69.4MB，整栈组合约 56.1MB），但冷编
+  慢约一倍量级（separate 约 221.6s），只适合发包时用；帧读数
+  不差于 density。发包前要补齐正确性 gate，不要拿它当日常档。
+
+bear 的定义级增量缓存（defcache）还在他那边 opt-in 验证，
+没有进 pin、不是默认路径；上面 0.95s 的热编译是前端增量
+（unit-cache + shape DCE 复用）加现有后端 chunk 缓存的读数，
+不依赖 defcache。defcache 合并进 pin 后会在这里更新口径。
 
 ## 示例
 
