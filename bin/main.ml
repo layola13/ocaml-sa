@@ -576,7 +576,9 @@ let call_kinds =
   add Value
     [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_apply"; "ocaml_run_bounce";
       "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
-      "ocaml_blk5"; "ocaml_blk6";
+      "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7";
+      "ocaml_blk8"; "ocaml_blk9"; "ocaml_blk10"; "ocaml_blk11";
+      "ocaml_blk12";
       "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
       "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
       "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_bytes_alloc_checked"; "ocaml_digest_from_hex";
@@ -3647,7 +3649,7 @@ let alloc_raw f n tag =
    inside the allocation meets the same roots -- then reloads and
    stores them and restores the shadow top. The push is the
    runtime's own unchecked shape (str_cat's, minus the state
-   lookup): at most six slots past the caller's checked frame,
+   lookup): at most twelve slots past the caller's checked frame,
    inside the reserve the shadow limit leaves for runtime helpers,
    and it is gone before the caller resumes, so recursion depth
    grows by one helper frame, never per site. What it cannot save
@@ -3684,7 +3686,7 @@ let modify f base off v =
 let alloc_block f tag fields =
   let n = List.length fields in
   let r =
-    if alloc_helper_on && n >= 1 && n <= 6 then begin
+    if alloc_helper_on && n >= 1 && n <= 12 then begin
       let st = gc_state_reg f in
       let r = fresh f in
       emit f "%s = call @ocaml_blk%d(%s, %d, %s)" r n st tag
@@ -26265,7 +26267,7 @@ let runtime_for_exits () =
        in the runtime text so the off shape carries none of it. *)
     let b = Buffer.create 4096 in
     Buffer.add_string b !s;
-    for n = 1 to 6 do
+    for n = 1 to 12 do
       Printf.bprintf b "\n@ocaml_blk%d(st: i64, tag: i64" n;
       for i = 0 to n - 1 do Printf.bprintf b ", f%d: i64" i done;
       Buffer.add_string b ") -> i64:\nL_ENTRY:\n";
@@ -32411,7 +32413,7 @@ let () =
           (if copy_prop_on then "copy-prop" else "no-copy-prop");
           (if backward_copy_on then "backward-copy" else "no-backward-copy");
           (if ret1_share then "ret1-share" else "no-ret1-share");
-          (if alloc_helper_on then "alloc-helper" else "no-alloc-helper");
+          (if alloc_helper_on then "alloc-helper12" else "no-alloc-helper");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with

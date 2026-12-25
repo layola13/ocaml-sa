@@ -528,7 +528,7 @@ let shadow_zero_elide_on () = !current_mode = Full && shadow_zero_elide
 (* A field argument of an alloc helper needs no caller mirror for
    that call. The mirror walk below endangers every operand of a
    collecting call, because a helper may allocate before it roots
-   what it was handed; ocaml_blk1..6 are the audited exception,
+   what it was handed; ocaml_blk1..12 are the audited exception,
    generated in bin/main.ml to push every field on the shadow
    stack before ocaml_alloc_st and reload it into the fresh block
    after, so the helper roots the fields itself and the caller's
@@ -1895,7 +1895,9 @@ let parse_fragment ~first text =
                              | Some n ->
                                  List.mem n
                                    [ "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3";
-                                     "ocaml_blk4"; "ocaml_blk5"; "ocaml_blk6" ]
+                                     "ocaml_blk4"; "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7";
+                                     "ocaml_blk8"; "ocaml_blk9"; "ocaml_blk10";
+                                     "ocaml_blk11"; "ocaml_blk12" ]
                              | None -> false)
                          || (starts_with rhs "load "
                              && String.length rhs > 6
@@ -2049,7 +2051,8 @@ let pure_calls =
        observable. Without them here a dead block's helper call is
        a root and every dead data table behind it survives. *)
     "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
-    "ocaml_blk5"; "ocaml_blk6" ]
+    "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7"; "ocaml_blk8";
+    "ocaml_blk9"; "ocaml_blk10"; "ocaml_blk11"; "ocaml_blk12" ]
 
 let pure_ops =
   [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or";
@@ -2542,7 +2545,13 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           || call_is def_k.(r) "ocaml_blk3"
           || call_is def_k.(r) "ocaml_blk4"
           || call_is def_k.(r) "ocaml_blk5"
-          || call_is def_k.(r) "ocaml_blk6")
+          || call_is def_k.(r) "ocaml_blk6"
+          || call_is def_k.(r) "ocaml_blk7"
+          || call_is def_k.(r) "ocaml_blk8"
+          || call_is def_k.(r) "ocaml_blk9"
+          || call_is def_k.(r) "ocaml_blk10"
+          || call_is def_k.(r) "ocaml_blk11"
+          || call_is def_k.(r) "ocaml_blk12")
   in
   dce_lap __t 5;
   (* Tokens of one span, in buffers the function reuses. This is
@@ -3329,7 +3338,10 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
       call_a.(k) >= 0
       && (call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
          || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
-         || call_is k "ocaml_blk5" || call_is k "ocaml_blk6")
+         || call_is k "ocaml_blk5" || call_is k "ocaml_blk6"
+         || call_is k "ocaml_blk7" || call_is k "ocaml_blk8"
+         || call_is k "ocaml_blk9" || call_is k "ocaml_blk10"
+         || call_is k "ocaml_blk11" || call_is k "ocaml_blk12")
     then Bytes.set cfg_blk k '\x01'
   done;
   let is_label k = Bytes.get cfg_label k <> '\x00' in
@@ -3401,7 +3413,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      - it is an operand of the call, because a runtime helper may
        allocate before it roots what it was handed, and the
        trampoline says outright that the caller's frame holds the
-       closure for the whole call -- ocaml_blk1..6 excepted, the
+       closure for the whole call -- ocaml_blk1..12 excepted, the
        one audited shape that roots its field arguments on the
        shadow stack before allocating, so a field the call
        consumes for good needs no caller mirror (the switch and
@@ -3947,6 +3959,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
            || call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
            || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
            || call_is k "ocaml_blk5" || call_is k "ocaml_blk6"
+           || call_is k "ocaml_blk7" || call_is k "ocaml_blk8"
+           || call_is k "ocaml_blk9" || call_is k "ocaml_blk10"
+           || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
            || call_is k "ocaml_lit_string"
            || call_is k "ocaml_lit_float"
            || call_is k "ocaml_lit_sized"
@@ -3960,6 +3975,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         || call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
         || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
         || call_is k "ocaml_blk5" || call_is k "ocaml_blk6"
+        || call_is k "ocaml_blk7" || call_is k "ocaml_blk8"
+        || call_is k "ocaml_blk9" || call_is k "ocaml_blk10"
+        || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
       in
       (* A register whose one definition is an allocation, answered
          for a definition line rather than a name. *)
