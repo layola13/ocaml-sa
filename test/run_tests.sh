@@ -413,6 +413,15 @@ else
   echo "FAIL shape-dce"; sed 's/^/  /' "$WORK/shape_dce.log"
   fail=$((fail+1)); failed="$failed shape-dce"
 fi
+# Shape projection audit at SA level: the init-removal literal,
+# the preamble identity, bare call edges, comment references and
+# the export shape, each seeded then edited against a fresh build.
+if python3 "$HERE/test/shape_projection.py" > "$WORK/shape_projection.log" 2>&1; then
+  echo "ok   shape-projection: $(tail -n 1 "$WORK/shape_projection.log")"; pass=$((pass+1))
+else
+  echo "FAIL shape-projection"; sed 's/^/  /' "$WORK/shape_projection.log"
+  fail=$((fail+1)); failed="$failed shape-projection"
+fi
 # Chunk identity from kept digests (index v3): every input the
 # identity might miss is a silent stale object, so the corpus walks
 # them -- body and dead-line edits, kept-set moves, slot regions,

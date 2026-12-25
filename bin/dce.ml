@@ -837,6 +837,14 @@ type func_parse = {
   fp_globals_line : int;
     (* First body line mentioning where the globals start, for the
        runtime guard, or -1. *)
+  fp_init_tags : bytes;
+    (* Init chunks only, one byte a body line: the init-removal
+       criteria read literal spellings the classification tables
+       deliberately drop -- a load ending in +16576 is harmless,
+       +16577 is not, and both classify the same -- so the
+       projection hashes this tag per line instead of trusting
+       the tables to say whether an emptied chunk may vanish.
+       Empty for every other function. *)
 }
 
 type item = {
@@ -869,6 +877,12 @@ type parsed = {
   p_ends_nl : bool;
   p_slot_ref : bytes; (* per line: contains a symbolic slot reference *)
   p_preamble : int * int;
+  p_preamble_digest : string;
+    (* Digest of the preamble text itself. The preamble is the
+       one emitted range no item digest covers, and the partition
+       identity folds it in, so a same-length preamble edit --
+       a comment digit is enough -- must move the projection or
+       the reused index keeps the old chunk identity. *)
   p_items : item array;
   p_head_ref_start : bytes; (* packed; items + 1 *)
   p_head_refs : bytes;
@@ -964,6 +978,7 @@ let parse_projection (p : parsed) =
   sh_int h (fst p.p_tail);
   sh_int h (snd p.p_tail);
   sh_int h (if p.p_lead_body then 1 else 0);
+  sh_string h p.p_preamble_digest;
   sh_bytes h p.p_slot_ref;
   sh_bytes h p.p_head_ref_start;
   sh_bytes h p.p_head_refs;
@@ -1000,7 +1015,8 @@ let parse_projection (p : parsed) =
               sh_string h carry)
             fp.fp_init_calls;
           sh_opt_string h fp.fp_return_reg;
-          sh_int h fp.fp_globals_line)
+          sh_int h fp.fp_globals_line;
+          sh_bytes h fp.fp_init_tags)
     p.p_items;
   sh_hex h
 
@@ -1469,13 +1485,25 @@ let parse_fragment ~first text =
       incr nref_pos
     in
     push 0;
+    (* A comment line's @name is not a reference: counting it kept
+       dead externs alive in the index's call table, which then
+       named an item the program never emitted and refused the
+       partition -- and the shape state with it -- over a comment.
+       The trivia and classification readers already spell comment
+       as the two bytes at the line's start; this scan does too. *)
+    let comment_line = ref (n >= 2 && text.[0] = '/' && text.[1] = '/') in
     for i = 0 to n - 1 do
       let k =
         Bytes.unsafe_get parse_byte_class
           (Char.code (String.unsafe_get text i))
       in
       if k <> '\x00' then
-        if k = '\x01' then (if i + 1 < n then push (i + 1))
+        if k = '\x01' then begin
+          if i + 1 < n then push (i + 1);
+          comment_line :=
+            i + 3 <= n && text.[i + 1] = '/' && text.[i + 2] = '/'
+        end
+        else if !comment_line then ()
         else if k = '\x02' then
           Bytes.unsafe_set !slot_ref (!count - 1) '\x01'
         else push_ref i
@@ -1739,6 +1767,80 @@ let parse_fragment ~first text =
             !found
           end
         in
+        let init_tags =
+          if not (starts_with name "ocaml_init_") then Bytes.empty
+          else begin
+            (* The init-removal criteria, spelled per line at parse
+               time so the projection can hash them: 4 is a line
+               the criteria skip (blank or a label), otherwise
+               twice whether the line counts as a return plus
+               whether it is harmless. This mirrors the scan in
+               the worklist pass exactly, literal +16576 and all;
+               the two must move together. *)
+            let tags = Bytes.make nbody '\x00' in
+            for k = 0 to nbody - 1 do
+              let s = trim (line (head + 1 + k)) in
+              let label =
+                String.length s > 1
+                && s.[String.length s - 1] = ':'
+                && Option.map snd (ident_at s 0)
+                   = Some (String.length s - 1)
+              in
+              let tag =
+                if s = "" || label then 4
+                else begin
+                  let is_int t =
+                    let t = trim t in
+                    let m = String.length t in
+                    m > 0
+                    &&
+                    let i = if t.[0] = '-' then 1 else 0 in
+                    i < m
+                    &&
+                    let ok = ref true in
+                    for j = i to m - 1 do
+                      if t.[j] < '0' || t.[j] > '9' then ok := false
+                    done;
+                    !ok
+                  in
+                  let store_vsh =
+                    starts_with s "store "
+                    &&
+                    match ident_at s 6 with
+                    | Some ("v_sh", j) ->
+                        j < String.length s
+                        && (s.[j] = '+' || s.[j] = '-')
+                    | _ -> false
+                  in
+                  let harmless =
+                    (match definition s with
+                     | Some ("v_sh", rhs) ->
+                         call_target rhs = Some "ocaml_gc_shadow_push"
+                         || call_target rhs
+                            = Some "ocaml_gc_shadow_push_st"
+                     | Some (_, rhs) ->
+                         is_int rhs
+                         || call_target rhs = Some "ocaml_alloc"
+                         || call_target rhs = Some "ocaml_alloc_st"
+                         || (starts_with rhs "load "
+                             && String.length rhs > 6
+                             && String.sub rhs
+                                  (String.length rhs - 6) 6
+                                = "+16576")
+                         || starts_with rhs "add v_sh, "
+                     | None -> false)
+                    || store_vsh
+                    || starts_with s "return "
+                  in
+                  (if starts_with s "return" then 2 else 0)
+                  + (if harmless then 1 else 0)
+                end
+              in
+              Bytes.unsafe_set tags k (Char.chr tag)
+            done;
+            tags
+          end
+        in
         let fp_blob, fp_offsets =
           blob_of
             [ pack_ints ref_start;
@@ -1751,7 +1853,7 @@ let parse_fragment ~first text =
             fp_kind_off = fp_offsets.(2);
             fp_emit_off = fp_offsets.(3);
             fp_init_calls = init_calls; fp_return_reg = return_reg;
-            fp_globals_line = !globals_line }
+            fp_globals_line = !globals_line; fp_init_tags = init_tags }
       end
     in
     let body_refs =
@@ -1822,7 +1924,11 @@ let parse_fragment ~first text =
   let __r =
   { p_off = pack_ints p_off; p_nlines = !count;
     p_ends_nl = ends_nl; p_slot_ref;
-    p_preamble = (0, !preamble_end); p_items;
+    p_preamble = (0, !preamble_end);
+    p_preamble_digest =
+      content_digest_substring text 0
+        (if !preamble_end < !count then p_off.(!preamble_end) else n);
+    p_items;
     p_head_ref_start = pack_ints head_ref_start;
     p_head_refs =
       pack_ints (Array.of_list (List.rev !head_refs_all));
@@ -4308,7 +4414,7 @@ let stats_to_string s =
    digest, so the key never gets weaker than it was, only slower.
    Stripping keeps the build-id and does not change classifier
    code, so a stripped copy rightly shares summaries. *)
-let summary_version = "dce-summary-11"
+let summary_version = "dce-summary-12"
 
 let elf_build_id path =
   let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
@@ -6095,7 +6201,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-8"
+let shape_state_version = "shape-state-9"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
