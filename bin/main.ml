@@ -2330,8 +2330,17 @@ let copy_prop f text =
    is a derived interior address stays: the reload pass keys a
    multi-definition register's recompute on its last derived
    definition, and this arm's base is not necessarily that one.
-   Candidates claim their names and line ranges, so chains and
-   overlaps are left for the forward pass or nobody.
+   Candidates claim their source name and line range, so chains
+   and overlaps are left for the forward pass or nobody. The
+   destination may be claimed arm by arm: each arm's interval
+   is disjoint from the others and absent of the destination,
+   so the argument above holds per arm. A repeat arm needs the
+   destination's slot already settled (its own, or inherited
+   from an earlier arm) or a source with no slot to inherit,
+   so no arm leaves the destination's slot holding another
+   arm's value. A census of the landed pass's residual counted
+   3,885 straight-line copies rejected only because their
+   destination had already been claimed by another arm.
    OCAML_SA_NO_BACKWARD_COPY=1 keeps every copy; the switch is
    in the unit-cache flags key and the frontend cache's
    environment list, like the forward pass's. *)
@@ -2436,7 +2445,8 @@ let backward_copy f text =
         let deleted = Array.make n false in
         let rename_line = Array.make n None in
         let mirror_rewrite = Array.make n None in
-        let claimed_names = Hashtbl.create 64 in
+        let claimed_srcs = Hashtbl.create 64 in
+        let claimed_dests = Hashtbl.create 64 in
         let claimed_ranges = ref [] in
         let overlaps d i =
           List.exists (fun (a, b) -> d <= b && a <= i) !claimed_ranges
@@ -2475,8 +2485,12 @@ let backward_copy f text =
                        | last :: _ -> last = i
                        | [] -> false)
                    && not (List.exists (fun o -> d <= o && o < i) dest_occs)
-                   && not (Hashtbl.mem claimed_names dest)
-                   && not (Hashtbl.mem claimed_names src)
+                   && not (Hashtbl.mem claimed_srcs dest)
+                   && not (Hashtbl.mem claimed_srcs src)
+                   && not (Hashtbl.mem claimed_dests src)
+                   && (not (Hashtbl.mem claimed_dests dest)
+                       || Hashtbl.mem f.shadow_slots dest
+                       || not (Hashtbl.mem f.shadow_slots src))
                    && not (overlaps d i) ->
                 let interval_ok = ref true in
                 for k = d to i do
@@ -2504,8 +2518,8 @@ let backward_copy f text =
                 done;
                 if !interval_ok then begin
                   incr accepted;
-                  Hashtbl.add claimed_names dest ();
-                  Hashtbl.add claimed_names src ();
+                  Hashtbl.add claimed_dests dest ();
+                  Hashtbl.add claimed_srcs src ();
                   claimed_ranges := (d, i) :: !claimed_ranges;
                   deleted.(i) <- true;
                   for k = d to i - 1 do

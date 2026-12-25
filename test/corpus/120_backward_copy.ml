@@ -28,6 +28,16 @@ let nested a b =
   in
   String.length v
 
+(* A three-arm join: the same destination claimed arm by arm. *)
+let pick3 k =
+  let v =
+    match k with
+    | 0 -> string_of_int (churn 40)
+    | 1 -> "one"
+    | _ -> string_of_int (churn 5 + 100)
+  in
+  String.length v + churn 20
+
 let rec deep n =
   if n = 0 then churn 300
   else
@@ -47,6 +57,7 @@ let () =
     with Failure m -> String.length m
   in
   Printf.printf "%d\n" handler;
+  Printf.printf "%d %d %d\n" (pick3 0) (pick3 1) (pick3 2);
   let total = ref 0 in
   for i = 1 to 200 do
     let v = if i mod 3 = 0 then string_of_int (churn 10) else "x" in
