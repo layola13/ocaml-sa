@@ -3637,11 +3637,46 @@ let raise_invalid f msg =
   raise_builtin f "Invalid_argument" [ gen_string_literal f msg ]
 
 (* Match_failure and Assert_failure carry (file, line, column), with
-   the file exactly as it was named on the command line and a
-   zero-based column, all probed against stock 4.14.1. *)
+   a zero-based column, probed against stock 4.14.1. The file is
+   remapped before it becomes a literal: an absolute build-machine
+   path (project mode and the vendored stdlib both hand us those)
+   would otherwise be baked into .rodata, leaking the build layout
+   and breaking reproducibility. Paths under the working directory
+   go relative, vendored trees keep their stdlib/ or libraries/
+   tail, and anything else absolute keeps only its basename.
+   Relative names pass through untouched, so corpus differentials
+   that name files relatively still match stock byte for byte. *)
+let loc_file_name fname =
+  let starts prefix s =
+    let n = String.length prefix in
+    String.length s >= n && String.sub s 0 n = prefix
+  in
+  let tail_from marker s =
+    let m = String.length marker and n = String.length s in
+    let rec go i =
+      if i + m > n then None
+      else if String.sub s i m = marker then Some (String.sub s (i + 1) (n - i - 1))
+      else go (i + 1)
+    in
+    go 0
+  in
+  if not (starts "/" fname) then fname
+  else
+    let cwd = Sys.getcwd () in
+    if starts (cwd ^ "/") fname then
+      String.sub fname (String.length cwd + 1)
+        (String.length fname - String.length cwd - 1)
+    else
+      match tail_from "/stdlib/" fname with
+      | Some tail -> "stdlib/" ^ tail
+      | None ->
+          (match tail_from "/libraries/" fname with
+           | Some tail -> "libraries/" ^ tail
+           | None -> Filename.basename fname)
+
 let raise_loc_exn f name loc =
   let pos = loc.Location.loc_start in
-  let file = gen_string_literal f pos.Lexing.pos_fname in
+  let file = gen_string_literal f (loc_file_name pos.Lexing.pos_fname) in
   let tup =
     alloc_block f 0
       [ file; imm_reg f (Int64.of_int pos.Lexing.pos_lnum);
