@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.75）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.77）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -183,9 +183,10 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
     strip ~/sa-build/ococ
     ls -l ~/sa-build/ococ
 
-预期：退出码 0，strip 后约 102.6 MB 的 x86-64 可执行文件
-（catalog 去双份前约 103.7 MB，本刀 -1.12 MB，2026-12-25 实测
-102,597,000 B）
+预期：退出码 0，strip 后约 92.4 MB 的 x86-64 可执行文件
+（alloc helper 默认开，2026-12-25 实测 92,435,928 B，后端
+bear-alloc-outline-20261225 5d8133f；基线差明说：该分支父链
+91a576c，非 pin 81e801c）
 （官方原生约 32 MB，体积账在 docs/ 里，没追平，如实写）。
 编译期间后端可能打 fn-size 警告（单个生成函数超过 2000 行
 的警告线；5000 是报错线，前端拆分器保证不越报错线），警告
@@ -198,7 +199,7 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.75
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.77
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
