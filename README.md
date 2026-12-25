@@ -189,7 +189,7 @@ https://github.com/layola13/ocaml-sa/releases 下 v0.1.75
     tar -xJf ococ-0.1.194-sa-x86_64.tar.xz
     # 得到 ococ-0.1.194-sa/{ococ,sqrequest,komodo194-v75.patch,sq-src/}
     cd ~/sa-build/ocaml-sa
-    OCAML_SA_NO_CACHE=1 ./compile.sh \
+    OCAML_SA_NO_CACHE=1 OCAML_SA_TIER=sqrequest ./compile.sh \
       --project ~/sa-build/ococ-0.1.194-sa/sq-src \
       -o ~/sa-build/sqrequest
     strip ~/sa-build/sqrequest
@@ -242,9 +242,16 @@ startup.tui_enter 和 build_data.light.mutex_wait 两行。
 （代码生成需要 Typedtree），按依赖序链成一份 SA。
 常用环境变量：OCAML_SCI（后端路径）、OCAML_SA_JOBS（并行度，
 默认 4）、OCAML_SA_TIMING=1（每段计时）、OCAML_SA_NO_CACHE=1
-（关两级缓存，量冷编时用）。后端开关 SA_NO_CONSTPROP=1 和
+（关两级缓存，量冷编时用）、OCAML_SA_TIER（堆 arena 档位：
+默认/ococ 不动后端 256MiB，sqrequest 64MiB，small 32MiB；
+显式 SA_HEAP_MB 优先于档位）。后端开关 SA_NO_CONSTPROP=1 和
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 里），不要随手改，改了读数和正确性口径都变。
+
+产物自带版本戳：`readelf -n prog`（或 `strings prog | grep
+'^ocaml-sa 0'`）读 .note.ocaml_sa，strip 后仍在，一行写清
+前端版本、后端 pin 和堆档位，如 `ocaml-sa 0.1.58
+backend=81e801c heap_mb=64`；.sa 头注释也带前端版本。
 
 ## 冷编译与热编译（增量缓存）
 
