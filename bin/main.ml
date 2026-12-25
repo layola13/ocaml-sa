@@ -2302,8 +2302,306 @@ let copy_prop f text =
         end
   end
 
+(* The backward half of copy propagation, for the copies the
+   forward pass cannot take: the destination is a join register
+   defined in both arms, so it cannot be renamed to one arm's
+   source, but each arm can be renamed to the join. A census of
+   ococ 0.1.194's final SA counted 68,071 residual add-zero
+   copies, 65,801 of them multi-definition destinations; of
+   those, 25,322 have a source defined once, last used at the
+   copy, with the destination absent from the definition to the
+   copy and a straight-line interval between (no label, branch,
+   jump, return or call). Renaming the source's definition and
+   its interval uses to the destination deletes the copy, and
+   when both are Values the source's mirror store, renamed into
+   the destination's slot, also covers the destination's own
+   post-copy mirror, which goes too.
+
+   The interval having no call is the safety argument: no
+   collection point sits between the definition and the copy, so
+   the destination holding its value earlier needs no root it
+   did not already have, and the old destination value is dead
+   throughout (absent from the interval, redefined at the copy,
+   no label to enter by and no branch to leave by). A source
+   defined by a call is allowed only when the function never
+   collects explicitly: during that call the destination's slot
+   still holds its old value, which an explicit collection is
+   entitled to free. A Raw destination whose source definition
+   is a derived interior address stays: the reload pass keys a
+   multi-definition register's recompute on its last derived
+   definition, and this arm's base is not necessarily that one.
+   Candidates claim their names and line ranges, so chains and
+   overlaps are left for the forward pass or nobody.
+   OCAML_SA_NO_BACKWARD_COPY=1 keeps every copy; the switch is
+   in the unit-cache flags key and the frontend cache's
+   environment list, like the forward pass's. *)
+let backward_copy_on = Sys.getenv_opt "OCAML_SA_NO_BACKWARD_COPY" = None
+
+let backward_copy f text =
+  if not backward_copy_on then text
+  else begin
+    let lines = Array.of_list (String.split_on_char '\n' text) in
+    let n = Array.length lines in
+    let is_start c =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+    in
+    let is_ident c = is_start c || (c >= '0' && c <= '9') in
+    let may_collect =
+      let rec find sub i =
+        i + String.length sub <= String.length text
+        && (starts_at text i sub || find sub (i + 1))
+      in
+      find "_now(" 0 || find "apply_control" 0
+    in
+    let occurrences = Hashtbl.create 64 in
+    let defs = Hashtbl.create 64 in
+    let mirror_lines = Hashtbl.create 64 in
+    let copies = ref [] in
+    let push tbl k v =
+      let old = Option.value (Hashtbl.find_opt tbl k) ~default:[] in
+      Hashtbl.replace tbl k (v :: old)
+    in
+    for i = 0 to n - 1 do
+      let s = lines.(i) in
+      let len = String.length s in
+      let a = ref 0 in
+      while !a < len && s.[!a] = ' ' do incr a done;
+      if not (String.contains s '"') then begin
+        let j = ref !a in
+        while !j < len do
+          if is_start s.[!j] then begin
+            let k = ref !j in
+            while !k < len && is_ident s.[!k] do incr k done;
+            push occurrences (String.sub s !j (!k - !j)) i;
+            j := !k
+          end
+          else incr j
+        done;
+        if !a < len && is_start s.[!a] then begin
+          let k = ref !a in
+          while !k < len && is_ident s.[!k] do incr k done;
+          if !k + 3 < len && s.[!k] = ' ' && s.[!k + 1] = '='
+             && s.[!k + 2] = ' ' then begin
+            let reg = String.sub s !a (!k - !a) in
+            let rhs = String.sub s (!k + 3) (len - !k - 3) in
+            push defs reg (i, rhs);
+            if starts_at rhs 0 "add " && String.length rhs > 8
+               && starts_at rhs (String.length rhs - 3) ", 0" then begin
+              let src = String.sub rhs 4 (String.length rhs - 7) in
+              if String.length src > 0 && is_start src.[0]
+                 && String.for_all is_ident src then
+                copies := (i, reg, src) :: !copies
+            end
+          end
+        end;
+        if starts_at s !a "store v_sh+" then begin
+          match String.index_from_opt s !a ',' with
+          | Some c when c + 2 < len ->
+              let reg = String.sub s (c + 2) (len - c - 2) in
+              if String.length reg > 0 && String.for_all is_ident reg
+              then push mirror_lines reg i
+          | _ -> ()
+        end
+      end
+    done;
+    match !copies with
+    | [] -> text
+    | copies ->
+        let reserved r =
+          r = "v_gc" || r = "v_sh" || r = "v_shs" || r = "v_sht"
+          || r = "v_ab" || r = f.bounce
+          || starts_at r 0 "v_args_"
+        in
+        let is_copy_rhs rhs =
+          starts_at rhs 0 "add " && String.length rhs > 8
+          && starts_at rhs (String.length rhs - 3) ", 0"
+        in
+        let derived_rhs rhs =
+          (starts_at rhs 0 "add " || starts_at rhs 0 "sub ")
+          && String.length rhs > 6
+          &&
+          let rest = String.sub rhs 4 (String.length rhs - 4) in
+          match String.index_opt rest ',' with
+          | Some c ->
+              let base = String.sub rest 0 c in
+              let off =
+                String.sub rest (c + 2) (String.length rest - c - 2)
+              in
+              String.length base > 0 && is_start base.[0]
+              && String.for_all is_ident base
+              && Hashtbl.find_opt f.reg_kind base = Some Value
+              && off <> "0"
+          | None -> false
+        in
+        let deleted = Array.make n false in
+        let rename_line = Array.make n None in
+        let mirror_rewrite = Array.make n None in
+        let claimed_names = Hashtbl.create 64 in
+        let claimed_ranges = ref [] in
+        let overlaps d i =
+          List.exists (fun (a, b) -> d <= b && a <= i) !claimed_ranges
+        in
+        let accepted = ref 0 in
+        let candidates =
+          List.sort (fun (a, _, _) (b, _, _) -> compare a b) copies
+        in
+        List.iter
+          (fun (i, dest, src) ->
+            let dest_kind = Hashtbl.find_opt f.reg_kind dest in
+            let src_kind = Hashtbl.find_opt f.reg_kind src in
+            let src_defs =
+              Option.value (Hashtbl.find_opt defs src) ~default:[]
+            in
+            let src_occs =
+              Option.value (Hashtbl.find_opt occurrences src) ~default:[]
+            in
+            let dest_occs =
+              Option.value (Hashtbl.find_opt occurrences dest) ~default:[]
+            in
+            match src_defs with
+            | [ (d, srhs) ]
+              when dest <> src && d < i
+                   && not (reserved dest) && not (reserved src)
+                   && not (starts_at dest 0 "v_k")
+                   && not (starts_at src 0 "v_k")
+                   && not (Hashtbl.mem f.carry_fields dest)
+                   && not (Hashtbl.mem f.carry_fields src)
+                   && dest_kind <> None && src_kind <> None
+                   && not (src_kind = Some Value && dest_kind = Some Raw)
+                   && not (is_copy_rhs srhs)
+                   && not (may_collect && starts_at srhs 0 "call ")
+                   && not (dest_kind = Some Raw && derived_rhs srhs)
+                   && (match src_occs with
+                       | last :: _ -> last = i
+                       | [] -> false)
+                   && not (List.exists (fun o -> d <= o && o < i) dest_occs)
+                   && not (Hashtbl.mem claimed_names dest)
+                   && not (Hashtbl.mem claimed_names src)
+                   && not (overlaps d i) ->
+                let interval_ok = ref true in
+                for k = d to i do
+                  let s = lines.(k) in
+                  if String.contains s '"' then interval_ok := false;
+                  if k > d && k < i then begin
+                    let len = String.length s in
+                    let a = ref 0 in
+                    while !a < len && s.[!a] = ' ' do incr a done;
+                    let t = String.sub s !a (len - !a) in
+                    if
+                      (String.length t > 0
+                       && t.[String.length t - 1] = ':')
+                      || starts_at t 0 "br " || starts_at t 0 "jmp"
+                      || starts_at t 0 "return"
+                      || starts_at t 0 "call "
+                      || starts_at t 0 "call_indirect"
+                      || (let rec has_call j =
+                            j + 5 <= len
+                            && (starts_at s j "call " || has_call (j + 1))
+                          in
+                          has_call !a)
+                    then interval_ok := false
+                  end
+                done;
+                if !interval_ok then begin
+                  incr accepted;
+                  Hashtbl.add claimed_names dest ();
+                  Hashtbl.add claimed_names src ();
+                  claimed_ranges := (d, i) :: !claimed_ranges;
+                  deleted.(i) <- true;
+                  for k = d to i - 1 do
+                    rename_line.(k) <- Some (src, dest)
+                  done;
+                  (* Mirror duty: the source's mirror stores in the
+                     interval become the destination's, addressed
+                     to the destination's slot; a destination with
+                     no slot of its own inherits the source's.
+                     With the value mirrored at the definition, the
+                     destination's post-copy mirror is redundant. *)
+                  let src_mirrors =
+                    Option.value (Hashtbl.find_opt mirror_lines src)
+                      ~default:[]
+                    |> List.filter (fun m -> d < m && m < i)
+                  in
+                  (match Hashtbl.find_opt f.shadow_slots dest with
+                   | Some slot ->
+                       List.iter
+                         (fun m -> mirror_rewrite.(m) <- Some (dest, slot))
+                         src_mirrors
+                   | None -> (
+                       match Hashtbl.find_opt f.shadow_slots src with
+                       | Some slot ->
+                           Hashtbl.replace f.shadow_slots dest slot
+                       | None -> ()));
+                  if src_kind = Some Value && dest_kind = Some Value
+                     && src_mirrors <> [] && i + 1 < n then begin
+                    let dest_mirrors =
+                      Option.value (Hashtbl.find_opt mirror_lines dest)
+                        ~default:[]
+                    in
+                    if List.mem (i + 1) dest_mirrors then
+                      deleted.(i + 1) <- true
+                  end;
+                  (* The source name leaves the tables only when it
+                     never occurs before its definition; earlier
+                     occurrences are a parameter or an older value
+                     the reload pass still tracks. *)
+                  let src_first =
+                    List.fold_left min i src_occs
+                  in
+                  if src_first >= d then begin
+                    Hashtbl.remove f.reg_kind src;
+                    Hashtbl.remove f.shadow_slots src
+                  end
+                end
+            | _ -> ())
+          candidates;
+        if !accepted = 0 then text
+        else begin
+          let b = Buffer.create (String.length text) in
+          for i = 0 to n - 1 do
+            if not deleted.(i) then begin
+              (match mirror_rewrite.(i) with
+               | Some (dest, slot) ->
+                   let s = lines.(i) in
+                   let a = ref 0 in
+                   while !a < String.length s && s.[!a] = ' ' do
+                     incr a
+                   done;
+                   Buffer.add_substring b s 0 !a;
+                   Buffer.add_string b "store v_sh+";
+                   Buffer.add_string b (string_of_int (8 * slot));
+                   Buffer.add_string b ", ";
+                   Buffer.add_string b dest
+               | None -> (
+                   match rename_line.(i) with
+                   | None -> Buffer.add_string b lines.(i)
+                   | Some (src, dest) ->
+                       let s = lines.(i) in
+                       let len = String.length s in
+                       let j = ref 0 in
+                       while !j < len do
+                         if is_start s.[!j] then begin
+                           let k = ref !j in
+                           while !k < len && is_ident s.[!k] do incr k done;
+                           let tok = String.sub s !j (!k - !j) in
+                           Buffer.add_string b
+                             (if tok = src then dest else tok);
+                           j := !k
+                         end
+                         else begin
+                           Buffer.add_char b s.[!j];
+                           incr j
+                         end
+                       done));
+              if i < n - 1 then Buffer.add_char b '\n'
+            end
+          done;
+          Buffer.contents b
+        end
+  end
+
 let insert_reloads f text =
-  let text = copy_prop f text in
+  let text = backward_copy f (copy_prop f text) in
   time_it "gen:reloads" (fun () ->
       if !rl_scratch_on then insert_reloads_inner f text
       else begin
@@ -31989,6 +32287,7 @@ let () =
              dropped must not serve the side that keeps them. *)
           (if call_facts then "call-facts" else "no-call-facts");
           (if copy_prop_on then "copy-prop" else "no-copy-prop");
+          (if backward_copy_on then "backward-copy" else "no-backward-copy");
           (if ret1_share then "ret1-share" else "no-ret1-share");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
