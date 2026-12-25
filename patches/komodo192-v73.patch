@@ -1,0 +1,4826 @@
+diff --git a/catalog_fetch.ml b/catalog_fetch.ml
+index e1d8eae..4f551da 100644
+--- a/catalog_fetch.ml
++++ b/catalog_fetch.ml
+@@ -451,24 +451,67 @@ let decoded_cache_read options payload =
+           else Some catalog)
+   with _ -> None
+ 
+-let decoded_cache_write options payload catalog =
++(* Concurrent writers (startup decode, refresh write_cache) in
++   one process shared the pid-only tmp name: one writer's
++   O_TRUNC/rename raced the other's buffered channel, leaving a
++   0-byte tmp and no final file, so every start re-paid the
++   clean decode. Unique tmp per call plus one unbuffered
++   whole-string write removes the race; failures remove the tmp
++   and are logged instead of swallowed. *)
++let decoded_cache_tmp_counter = ref 0
++let decoded_cache_tmp_mutex = Mutex.create ()
++
++let decoded_cache_write_mutex = Mutex.create ()
++
++(* Serialized: two writers with different digests otherwise
++   delete each other's final file in the retention sweep
++   below, leaving no marshal at all. *)
++let rec decoded_cache_write options payload catalog =
++  Mutex.lock decoded_cache_write_mutex;
++  Fun.protect
++    ~finally:(fun () -> Mutex.unlock decoded_cache_write_mutex)
++    (fun () -> decoded_cache_write_locked options payload catalog)
++
++and decoded_cache_write_locked options payload catalog =
+   if !Models_catalog.snapshot_filter <> None then ()
+   else
++  let tmp_ref = ref None in
+   try
+     ensure_dir options.cache_dir;
+     let path = decoded_cache_path options payload in
+-    let tmp = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
++    let seq =
++      Mutex.lock decoded_cache_tmp_mutex;
++      Fun.protect
++        ~finally:(fun () -> Mutex.unlock decoded_cache_tmp_mutex)
++        (fun () ->
++          incr decoded_cache_tmp_counter;
++          !decoded_cache_tmp_counter)
++    in
++    let tmp =
++      Printf.sprintf "%s.%d.%d.tmp" path (Unix.getpid ()) seq
++    in
++    tmp_ref := Some tmp;
++    let text =
++      decoded_cache_schema ^ "\n" ^ Marshal.to_string catalog []
++    in
+     let fd =
+-      Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
++      Unix.openfile tmp
++        [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
++        0o600
+     in
+     Fun.protect
+       ~finally:(fun () -> Unix.close fd)
+       (fun () ->
+-        let channel = Unix.out_channel_of_descr fd in
+-        output_string channel (decoded_cache_schema ^ "\n");
+-        Marshal.to_channel channel catalog [];
+-        flush channel);
++        let bytes = Bytes.of_string text in
++        let rec write offset =
++          if offset < Bytes.length bytes then
++            write
++              (offset
++              + Unix.write fd bytes offset (Bytes.length bytes - offset))
++        in
++        write 0);
+     Unix.rename tmp path;
++    tmp_ref := None;
+     (* Retention: only the current payload's decoded cache is
+        useful; older digests/days/versions otherwise accumulate
+        multi-MB marshal files forever. *)
+@@ -485,7 +528,12 @@ let decoded_cache_write options payload catalog =
+              with _ -> ())
+          (Sys.readdir options.cache_dir)
+      with _ -> ())
+-  with _ -> ()
++  with exn ->
++    (match !tmp_ref with
++     | Some tmp -> (try Sys.remove tmp with _ -> ())
++     | None -> ());
++    Printf.eprintf "catalog decoded cache write failed: %s\n%!"
++      (Printexc.to_string exn)
+ 
+ (* decode_base through the decoded cache: warm starts skip
+    base64 + gunzip subprocess + JSON parse + decode entirely. *)
+@@ -512,7 +560,15 @@ let kv_set options key text =
+   try
+     ensure_dir options.cache_dir;
+     let path = kv_path options key in
+-    let tmp = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
++    let seq =
++      Mutex.lock decoded_cache_tmp_mutex;
++      Fun.protect
++        ~finally:(fun () -> Mutex.unlock decoded_cache_tmp_mutex)
++        (fun () ->
++          incr decoded_cache_tmp_counter;
++          !decoded_cache_tmp_counter)
++    in
++    let tmp = Printf.sprintf "%s.%d.%d.tmp" path (Unix.getpid ()) seq in
+     let fd =
+       Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+     in
+diff --git a/cli.ml b/cli.ml
+index 0b84a56..7df1bb0 100644
+--- a/cli.ml
++++ b/cli.ml
+@@ -3135,7 +3135,11 @@ let wellknown_memory : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+ let wellknown_service_cache : (string * Wellknown.service) option ref =
+   ref None
+ 
+-let wellknown_service_of_db (db : Sqlite_store.t option) =
++(* Two startup threads racing the empty cache each built their
++   own service, so the manifest cache never deduped. *)
++let wellknown_service_mutex = Mutex.create ()
++
++let wellknown_service_of_db_locked (db : Sqlite_store.t option) =
+   let key =
+     match db with
+     | Some db -> db.Sqlite_store.path
+@@ -3170,9 +3174,98 @@ let wellknown_service_of_db (db : Sqlite_store.t option) =
+       wellknown_service_cache := Some (key, service);
+       service
+ 
++let wellknown_service_of_db (db : Sqlite_store.t option) =
++  Mutex.lock wellknown_service_mutex;
++  Fun.protect
++    ~finally:(fun () -> Mutex.unlock wellknown_service_mutex)
++    (fun () -> wellknown_service_of_db_locked db)
++
+ let wellknown_service ctx =
+   wellknown_service_of_db (Option.map Store_wiring.db ctx.wired)
+ 
++(* Startup applies cached well-known manifest/config first and
++   refreshes manifest -> remote_config here, single-flight, so a
++   slow origin (15s/hop) no longer blocks the first frame/turn.
++   The reload hook then re-resolves into entries/catalog/agents;
++   a failed refresh keeps the last resolved config. This is a
++   timing deviation from the original (config load synchronously
++   waits loadWellknown); content, order and failure fallback
++   stay 1:1. *)
++let wellknown_bg_mutex = Mutex.create ()
++let wellknown_bg_running = ref false
++
++let schedule_wellknown_background_refresh service =
++  let claimed =
++    Mutex.lock wellknown_bg_mutex;
++    Fun.protect
++      ~finally:(fun () -> Mutex.unlock wellknown_bg_mutex)
++      (fun () ->
++        if !wellknown_bg_running then false
++        else begin
++          wellknown_bg_running := true;
++          true
++        end)
++  in
++  if claimed then
++    ignore
++      (Thread.create
++         (fun () ->
++           let started = Unix.gettimeofday () in
++           Fun.protect
++             ~finally:(fun () ->
++               Mutex.lock wellknown_bg_mutex;
++               wellknown_bg_running := false;
++               Mutex.unlock wellknown_bg_mutex)
++             (fun () ->
++               (try ignore (Wellknown.refresh ~publish:false service)
++                with _ -> ());
++               (* compute_catalog can run before load_context
++                  installs the reload hook; wait for it instead
++                  of dropping the refreshed documents. *)
++               let rec wait_hook tries =
++                 match !wellknown_reload_hook with
++                 | Some reload -> (try reload () with _ -> ())
++                 | None ->
++                     if tries > 0 then begin
++                       Thread.delay 0.1;
++                       wait_hook (tries - 1)
++                     end
++               in
++               wait_hook 600;
++               Tui_wiring.timing_log "wellknown.background_refresh" started))
++         ())
++
++(* 10-minute well-known manifest poll (config.ts). Starts once
++   a source is known (cached or fetched); stops when the
++   snapshot empties. *)
++let start_wellknown_polling service =
++  if Wellknown.snapshot service <> [] && not !wellknown_polling then begin
++    wellknown_polling := true;
++    ignore
++      (Thread.create
++         (fun () ->
++           let rec loop () =
++             Thread.delay 600.0;
++             if Wellknown.snapshot service = [] then
++               wellknown_polling := false
++             else begin
++               (* refresh publishes Updated when manifests moved
++                  (the hook reloads); unchanged still re-resolves
++                  the remote configs, as in config.ts. *)
++               let changed =
++                 try Wellknown.refresh service with _ -> false
++               in
++               if not changed then
++                 (match !wellknown_reload_hook with
++                  | Some reload -> (try reload () with _ -> ())
++                  | None -> ());
++               loop ()
++             end
++           in
++           loop ())
++         ())
++  end
++
+ (* wellknown/plugin.ts integration rows: hostname name, one command
+    method "login" / "Log in". Snapshot only; discovery (entries)
+    runs in load_context / add, not on every list. *)
+@@ -3180,15 +3273,14 @@ let wellknown_integration_rows ctx =
+   let service = wellknown_service ctx in
+   (* A source added through the server API lands in KV first; pick
+      it up when the registered origins moved. *)
+-  let snapshot = Wellknown.snapshot service in
+-  let entries =
+-    if
+-      List.sort String.compare (Wellknown.origins service)
+-      = List.sort String.compare
+-          (List.map (fun (e : Wellknown.entry) -> e.origin) snapshot)
+-    then snapshot
+-    else try Wellknown.entries service with _ -> snapshot
+-  in
++  (* Truly snapshot-only: no fallback at all. The old
++     cached_entries fallback took the wellknown service lock,
++     which a background refresh held across its network fetch
++     (15s/hop), so this "no network" row builder blocked
++     inside build_data.light for the whole fetch. Discovery
++     (load_context) primes the cache from KV and the reload
++     hook refreshes the rows when a source lands. *)
++  let entries = Wellknown.snapshot service in
+   List.filter_map
+     (fun (entry : Wellknown.entry) ->
+       Option.map
+@@ -3284,23 +3376,29 @@ let discovery_state_of key =
+           state)
+ 
+ let discovery_poll state =
++  let poll_started = Unix.gettimeofday () in
+   let base = state.base in
+   (* A fetch that raises outright keeps the whole previous
+      overlay; per-provider failures ride in the failed list. *)
+   match (try Some (state.fetch base) with _ -> None) with
+   | None -> ()
+   | Some (result, failed, notify_key) ->
++      let t0 = Unix.gettimeofday () in
+       let overlay =
+         Models_catalog.merge_discovery_overlay ~previous:state.overlay
+           ~failed
+           (Models_catalog.discovery_overlay ~base result)
+       in
++      Tui_wiring.timing_log "discovery.overlay" t0;
++      let t0 = Unix.gettimeofday () in
+       let changed =
+         Models_catalog.discovery_changed overlay state.overlay
+         || notify_key <> state.notify_key
+       in
++      Tui_wiring.timing_log "discovery.changed" t0;
+       state.overlay <- overlay;
+       state.notify_key <- notify_key;
++      Tui_wiring.timing_log "discovery.poll" poll_started;
+       if changed then
+         List.iter
+           (fun apply -> try apply overlay with _ -> ())
+@@ -3345,9 +3443,10 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+   let start = Sys.getcwd () in
+   let config, config_entries =
+     try
+-      let sources = discover_sources paths start in
+-      let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
+-      (loaded.Config_load.config, loaded.Config_load.entries)
++      Tui_util.timing_span "startup.load_context.config" (fun () ->
++          let sources = discover_sources paths start in
++          let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
++          (loaded.Config_load.config, loaded.Config_load.entries))
+     with
+     | Sys_error message when tolerate_config_defect ->
+         serve_config_defect := Some message;
+@@ -3363,9 +3462,10 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+      while reporting success. *)
+   let wired =
+     match
+-      Store_wiring.open_default
+-        ~location:(Store_wiring.default_location ~version start)
+-        ()
++      Tui_util.timing_span "startup.load_context.store" (fun () ->
++          Store_wiring.open_default
++            ~location:(Store_wiring.default_location ~version start)
++            ())
+     with
+     | Ok wired -> Some wired
+     | Error error ->
+@@ -4511,86 +4611,259 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+      credential is a key resolves its embedded + remote config
+      (failure keeps the last resolved config; logging out drops
+      it). Documents enter entries after the Console document;
+-     managed integration.use deny withholds all but policies. *)
+-  let discover_wellknown catalog =
++     managed integration.use deny withholds all but policies.
++
++     Timing deviation (muse/lion ruling, relay 80020/80021):
++     with a cached manifest+config the first frame/turn uses
++     the cache and manifest -> remote_config refreshes in the
++     background (single-flight, reload hook applies it, an
++     in-flight request is not interrupted, failure keeps the
++     cache). Without cache, the two hops are waited on
++     synchronously only when the selected provider/model
++     depends on a source or dependence cannot be determined;
++     otherwise startup proceeds and the background refresh
++     applies the documents when they land. A logged-out source
++     (no key credential) is not pulled at all and its cached
++     config is cleared, keeping clearCached semantics. One
++     source's manifest -> remote chain stays serial; distinct
++     sources load in parallel and documents keep origin
++     registration order. 15s/hop timeout, error wording and
++     cache keys are unchanged. *)
++  let wellknown_variables (entry : Wellknown.entry) =
++    match entry.manifest.auth with
++    | Some auth -> (
++        (* credentials.list(...).at(-1): the last, i.e.
++           active/newest, credential decides. *)
++        match List.rev (Credential.list credentials entry.integration_id) with
++        | { Credential.value = Credential.Key { key; _ }; _ } :: _ ->
++            Some [ (auth.Wellknown.env, key) ]
++        | _ -> None)
++    | None -> None
++  in
++  let wellknown_has_key_credential integration_id =
++    match List.rev (Credential.list credentials integration_id) with
++    | { Credential.value = Credential.Key _; _ } :: _ -> true
++    | _ -> false
++  in
++  let apply_wellknown_configs catalog documents (entry : Wellknown.entry)
++      variables configs =
++    let lockdown = lockdown_statements config_entries in
++    List.fold_left
++      (fun catalog config ->
++        match
++          Config_load.parse_document
++            ~getenv:(fun name ->
++              match List.assoc_opt name variables with
++              | Some _ as value -> value
++              | None -> Sys.getenv_opt name)
++            ~home:paths.home ~dir:entry.origin ~source:entry.origin
++            (Json.to_string config)
++        with
++        | Some info, _, _ ->
++            let document =
++              Config_load.Wellknown
++                { integration_id = entry.integration_id; info }
++            in
++            let document =
++              if
++                Managed_policy.denied lockdown "integration.use"
++                  entry.integration_id
++              then Config_load.withhold document
++              else document
++            in
++            documents := !documents @ [ document ];
++            let info =
++              Option.value (Config_load.entry_info document)
++                ~default:Config.empty
++            in
++            fst (Models_catalog.apply_config catalog info)
++        | None, _, _ -> catalog)
++      catalog configs
++  in
++  (* Synchronous fresh resolve: manifest (parallel across
++     origins) then remote_config (parallel across origins,
++     serial within one source). Logged-out origins with no
++     cached manifest are not pulled. *)
++  let discover_wellknown_fresh catalog =
++    let started = Unix.gettimeofday () in
+     let service =
+       wellknown_service_of_db (Option.map Store_wiring.db wired)
+     in
+-    if Wellknown.origins service = [] then begin
++    let origins = Wellknown.origins service in
++    if origins = [] then begin
+       wellknown_entries := [];
+       catalog
+     end
+     else
+-      let lockdown = lockdown_statements config_entries in
++      let cached_entries =
++        try Wellknown.cached_entries service with _ -> []
++      in
++      let wanted =
++        List.filter
++          (fun origin ->
++            List.exists
++              (fun (entry : Wellknown.entry) -> entry.origin = origin)
++              cached_entries
++            || wellknown_has_key_credential origin)
++          origins
++      in
++      List.iter
++        (fun origin ->
++          if not (List.mem origin wanted) then
++            Wellknown.clear_cached service origin)
++        origins;
++      let entries =
++        try Wellknown.entries_for service wanted
++        with _ ->
++          List.filter
++            (fun (entry : Wellknown.entry) -> List.mem entry.origin wanted)
++            cached_entries
++      in
++      let resolved =
++        Wellknown.parallel_filter_map
++          (fun (entry : Wellknown.entry) ->
++            Some
++              (match wellknown_variables entry with
++               | None ->
++                   Wellknown.clear_cached service entry.origin;
++                   (entry, None, [])
++               | Some variables ->
++                   let configs =
++                     match
++                       Wellknown.resolve_service service entry variables
++                     with
++                     | Ok configs -> configs
++                     | Error _ -> Wellknown.cached service entry.origin
++                   in
++                   (entry, Some variables, configs)))
++          entries
++      in
+       let documents = ref [] in
+       let catalog =
+         List.fold_left
+-          (fun catalog (entry : Wellknown.entry) ->
+-            let variables =
+-              match entry.manifest.auth with
+-              | Some auth -> (
+-                  (* credentials.list(...).at(-1): the last, i.e.
+-                     active/newest, credential decides. *)
+-                  match
+-                    List.rev
+-                      (Credential.list credentials entry.integration_id)
+-                  with
+-                  | { Credential.value = Credential.Key { key; _ }; _ }
+-                    :: _ ->
+-                      Some [ (auth.Wellknown.env, key) ]
+-                  | _ -> None)
+-              | None -> None
+-            in
++          (fun catalog (entry, variables, configs) ->
+             match variables with
+-            | None ->
+-                Wellknown.clear_cached service entry.origin;
+-                catalog
++            | None -> catalog
+             | Some variables ->
+-                let configs =
+-                  match
+-                    Wellknown.resolve_service service entry variables
+-                  with
+-                  | Ok configs -> configs
+-                  | Error _ -> Wellknown.cached service entry.origin
+-                in
+-                List.fold_left
+-                  (fun catalog config ->
+-                    match
+-                      Config_load.parse_document
+-                        ~getenv:(fun name ->
+-                          match List.assoc_opt name variables with
+-                          | Some _ as value -> value
+-                          | None -> Sys.getenv_opt name)
+-                        ~home:paths.home ~dir:entry.origin
+-                        ~source:entry.origin (Json.to_string config)
+-                    with
+-                    | Some info, _, _ ->
+-                        let document =
+-                          Config_load.Wellknown
+-                            { integration_id = entry.integration_id; info }
+-                        in
+-                        let document =
+-                          if
+-                            Managed_policy.denied lockdown
+-                              "integration.use" entry.integration_id
+-                          then Config_load.withhold document
+-                          else document
+-                        in
+-                        documents := !documents @ [ document ];
+-                        let info =
+-                          Option.value
+-                            (Config_load.entry_info document)
+-                            ~default:Config.empty
+-                        in
+-                        fst (Models_catalog.apply_config catalog info)
+-                    | None, _, _ -> catalog)
+-                  catalog configs)
+-          catalog
+-          (try Wellknown.entries service with _ -> [])
++                apply_wellknown_configs catalog documents entry variables
++                  configs)
++          catalog resolved
+       in
+       wellknown_entries := !documents;
++      start_wellknown_polling service;
++      Tui_wiring.timing_log "wellknown.fresh" started;
+       catalog
+   in
++  let discover_wellknown catalog =
++    let started = Unix.gettimeofday () in
++    let service =
++      wellknown_service_of_db (Option.map Store_wiring.db wired)
++    in
++    let origins = Wellknown.origins service in
++    if origins = [] then begin
++      wellknown_entries := [];
++      catalog
++    end
++    else
++      let cached_entries =
++        try Wellknown.cached_entries service with _ -> []
++      in
++      (* Per-origin startup state, in registration order. *)
++      let states =
++        List.map
++          (fun origin ->
++            match
++              List.find_opt
++                (fun (entry : Wellknown.entry) -> entry.origin = origin)
++                cached_entries
++            with
++            | Some entry -> (
++                match wellknown_variables entry with
++                | None -> `Logged_out origin
++                | Some variables -> (
++                    match Wellknown.cached_opt service origin with
++                    | Some configs -> `Cached (entry, variables, configs)
++                    | None -> `No_cache origin))
++            | None ->
++                if wellknown_has_key_credential origin then
++                  `No_cache origin
++                else `Logged_out origin)
++          origins
++      in
++      let needs_fetch =
++        List.exists (function `No_cache _ -> true | _ -> false) states
++      in
++      (* Dependence: a selected provider that is neither in the
++         pre-wellknown catalog nor locally configured may be
++         defined by a source; no selection at all cannot be
++         determined either. Both wait for the fresh resolve. *)
++      (* The model the first turn will actually use is usually
++         the recent session's, not config.model (unset for most
++         users): without it, a cache-missing source synchronously
++         blocked the first turn on both hops (measured main
++         18.9s at 8s/hop, warm catalog) even though the recent
++         provider is already in the catalog. *)
++      let recent_provider =
++        Session_store.list store ~parent:Session_store.Root ~limit:50 ()
++        |> List.find_map (fun (session : Session.t) -> session.model)
++        |> Option.map (fun (ref : Message.model_ref) -> ref.providerID)
++      in
++      let selected_providers =
++        (match config.model with
++         | Some model -> [ model.Model_ref.provider_id ]
++         | None -> [])
++        @ (match recent_provider with Some id -> [ id ] | None -> [])
++        @ (match config.agents with
++           | Some agents ->
++               List.filter_map
++                 (fun (_name, (agent : Config.agent)) ->
++                   Option.map
++                     (fun model -> model.Model_ref.provider_id)
++                     agent.model)
++                 agents
++           | None -> [])
++      in
++      let known_providers =
++        List.map
++          (fun (snap : Models_catalog.snapshot) -> snap.provider.id)
++          catalog
++        @ (match config.providers with
++           | Some providers -> List.map fst providers
++           | None -> [])
++      in
++      let may_depend =
++        selected_providers = []
++        || List.exists
++             (fun provider -> not (List.mem provider known_providers))
++             selected_providers
++      in
++      if needs_fetch && may_depend then discover_wellknown_fresh catalog
++      else begin
++        let documents = ref [] in
++        let catalog =
++          List.fold_left
++            (fun catalog state ->
++              match state with
++              | `Cached (entry, variables, configs) ->
++                  apply_wellknown_configs catalog documents entry variables
++                    configs
++              | `Logged_out origin ->
++                  Wellknown.clear_cached service origin;
++                  catalog
++              | `No_cache _ -> catalog)
++            catalog states
++        in
++        wellknown_entries := !documents;
++        if
++          List.exists
++            (function `Cached _ | `No_cache _ -> true | _ -> false)
++            states
++        then schedule_wellknown_background_refresh service;
++        start_wellknown_polling service;
++        Tui_wiring.timing_log "wellknown.cached" started;
++        catalog
++      end
++  in
+   (* One background discovery pass over [base]: local, gateway,
+      then subscription (copilot/digitalocean/litellm/console).
+      Each stage reports the provider ids that failed so the poll
+@@ -4661,14 +4934,20 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+        | _ -> (catalog, []))
+   in
+   let discover_pass base =
+-    let catalog, failed = discover_local base in
+-    let catalog, failed' = discover_gateway catalog in
+-    let catalog, failed'' = discover_copilot catalog in
+-    let catalog, failed''' = discover_digitalocean catalog in
+-    let catalog, failed'''' = discover_litellm catalog in
+-    let catalog, failed''''' = discover_gitlab catalog in
+-    let catalog, _failed_claude = discover_claude catalog in
+-    let catalog = discover_console catalog in
++    let stage name f x =
++      let t0 = Unix.gettimeofday () in
++      let r = f x in
++      Tui_wiring.timing_log ("discovery." ^ name) t0;
++      r
++    in
++    let catalog, failed = stage "local" discover_local base in
++    let catalog, failed' = stage "gateway" discover_gateway catalog in
++    let catalog, failed'' = stage "copilot" discover_copilot catalog in
++    let catalog, failed''' = stage "digitalocean" discover_digitalocean catalog in
++    let catalog, failed'''' = stage "litellm" discover_litellm catalog in
++    let catalog, failed''''' = stage "gitlab" discover_gitlab catalog in
++    let catalog, _failed_claude = stage "claude" discover_claude catalog in
++    let catalog = stage "console" discover_console catalog in
+     let notify_key =
+       match !console_entry with
+       | None -> ""
+@@ -4737,6 +5016,13 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+            ])
+   in
+   let apply_discovery catalog =
++    (* Cap before this becomes the poll base: the final catalog
++       is capped by inject_catalog anyway, and an uncapped base
++       made every provider with a capped claude model look
++       discovery-changed on the first poll (84 providers
++       structurally compared and serialized twice, competing
++       with the first turn). *)
++    let catalog = Models_catalog.claude_context_caps catalog in
+     let kick =
+       Mutex.lock discovery_mutex;
+       Fun.protect
+@@ -5091,7 +5377,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+      refresh keeps the last resolved config (discover_wellknown).
+      The Console document rides the background discovery poll. *)
+   let reload_remote () =
+-    let base = discover_wellknown !merged_base in
++    let base = discover_wellknown_fresh !merged_base in
+     merged_base := base;
+     ctx.config_entries <- insert_remote_entries ctx.config_entries;
+     ctx.catalog <- finalize_catalog base;
+@@ -5125,35 +5411,8 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+              (fun () -> try discovery_poll discovery_state with _ -> ())
+              ())
+       end);
+-  (let service =
+-     wellknown_service_of_db (Option.map Store_wiring.db wired)
+-   in
+-   if Wellknown.snapshot service <> [] && not !wellknown_polling then begin
+-     wellknown_polling := true;
+-     ignore
+-       (Thread.create
+-          (fun () ->
+-            let rec loop () =
+-              Thread.delay 600.0;
+-              if Wellknown.snapshot service = [] then
+-                wellknown_polling := false
+-              else begin
+-                (* refresh publishes Updated when manifests moved
+-                   (the hook reloads); unchanged still re-resolves
+-                   the remote configs, as in config.ts. *)
+-                let changed =
+-                  try Wellknown.refresh service with _ -> false
+-                in
+-                if not changed then
+-                  (match !wellknown_reload_hook with
+-                   | Some reload -> (try reload () with _ -> ())
+-                   | None -> ());
+-                loop ()
+-              end
+-            in
+-            loop ())
+-          ())
+-   end);
++  start_wellknown_polling
++    (wellknown_service_of_db (Option.map Store_wiring.db wired));
+   let plugins_applied = ref false in
+   let apply_server_plugins () =
+     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
+@@ -5188,27 +5447,68 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+           (match !catalog_loaded_hook with
+            | Some hook -> (try hook ctx with _ -> ())
+            | None -> ()));
+-  if defer_plugins then
++  if defer_plugins then begin
+     (* Server plugins (npm install + JS host setup) load off the
+        first frame; the startup thread runs this and the startup
+        refresh re-feeds agents/models/commands/plugin failures. *)
+-    ctx.deferred_plugin_load := Some apply_server_plugins
++    ctx.deferred_plugin_load := Some apply_server_plugins;
++    (* Prefetch the slow network pieces in parallel with the
++       catalog decode instead of serially after it: package
++       plugin installs (the deferred load then finds them in
++       the npm cache) and remote skill indexes (the first
++       turn's prompt assembly otherwise pays the pull inline;
++       pull_memoized single-flights, so assembly joins this
++       fetch instead of starting a second one). *)
++    (match !plugin_install_hook with
++     | Some install ->
++         let targets =
++           List.fold_left
++             (fun acc entry ->
++               let target = Plugin.entry_target entry in
++               if
++                 Plugin_wiring.is_local_path target
++                 || List.mem target acc
++               then acc
++               else acc @ [ target ])
++             [] plugin_entries
++         in
++         List.iter
++           (fun target ->
++             ignore
++               (Thread.create
++                  (fun () -> try ignore (install target) with _ -> ())
++                  ()))
++           targets
++     | None -> ());
++    List.iter
++      (fun item ->
++        if Instructions.is_url item then
++          ignore
++            (Thread.create
++               (fun () ->
++                 try ignore (Skill_discovery.pull_memoized item)
++                 with _ -> ())
++               ()))
++      (Option.value config.skills ~default:[])
++  end
+   else apply_server_plugins ();
+   ctx
+ 
+ (* Run a deferred server-plugin load exactly once (TUI startup
+    thread); no-op when plugins already loaded synchronously. *)
+ let run_deferred_plugins ctx =
+-  match !(ctx.deferred_plugin_load) with
+-  | Some load ->
+-      ctx.deferred_plugin_load := None;
+-      (try load () with _ -> ())
+-  | None -> ()
++  Tui_util.timing_span "startup.deferred_plugins" (fun () ->
++      match !(ctx.deferred_plugin_load) with
++      | Some load ->
++          ctx.deferred_plugin_load := None;
++          (try load () with _ -> ())
++      | None -> ())
+ 
+ (* Run a deferred catalog load exactly once; a turn submitted
+    before the startup thread lands it waits here instead of
+    routing against an empty catalog. *)
+ let ensure_catalog ctx =
++  Tui_util.timing_span "startup.ensure_catalog" (fun () ->
+   Mutex.lock ctx.catalog_mutex;
+   Fun.protect
+     ~finally:(fun () -> Mutex.unlock ctx.catalog_mutex)
+@@ -5217,7 +5517,7 @@ let ensure_catalog ctx =
+       | Some load ->
+           ctx.deferred_catalog_load := None;
+           (try load () with _ -> ())
+-      | None -> ())
++      | None -> ()))
+ 
+ let close_context ctx =
+   (match ctx.plugin_wiring with
+@@ -19294,7 +19594,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+   in
+   Debug_log.logf "root_tui: enter stdin_tty=%b stdout_tty=%b"
+     (Unix.isatty Unix.stdin) (Unix.isatty Unix.stdout);
+-  let ctx = load_context ~defer_plugins:true ~defer_catalog:true () in
++  Tui_util.timing_mark "startup.root_tui";
++  let ctx =
++    Tui_util.timing_span "startup.load_context" (fun () ->
++        load_context ~defer_plugins:true ~defer_catalog:true ())
++  in
+   Debug_log.log "root_tui: context loaded";
+   (* Local frontend: run the video recovery sweep the managed
+      service boot would have run. A remote --server TUI leaves
+@@ -19992,18 +20296,26 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+      safe for concurrent builds) *)
+   let build_data_mutex = Mutex.create () in
+   let last_plugin_slot_texts = ref [] in
++  let bd_prefix light =
++    if light then "build_data.light." else "build_data.full."
++  in
+   let build_data_inner ?(light = false) () =
+-    ctx.refresh_connected ();
++    let bd_span label f =
++      Tui_util.timing_span_prefix (bd_prefix light) label f
++    in
+     let started = Unix.gettimeofday () in
++    bd_span "refresh_connected" (fun () -> ctx.refresh_connected ());
+     let result =
+     let tokens, cost, _, _, _ =
+-      Tui_wiring.usage_of_session !current_session
++      bd_span "usage_of_session" (fun () ->
++          Tui_wiring.usage_of_session !current_session)
+     in
+     let env =
+       { env with
+         Tui_data.tokens;
+         cost;
+-        signed_in = console_signed_in ();
++        signed_in =
++          bd_span "console_signed_in" (fun () -> console_signed_in ());
+         current_session_id = Some !current_session.Session.id;
+       }
+     in
+@@ -20012,8 +20324,9 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+       if current <> "" then current else directory
+     in
+     let available_catalog =
+-      Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+-        ~connected_ids:ctx.connected_ids ctx.catalog
++      bd_span "available_catalog" (fun () ->
++          Models_catalog.available_catalog ~getenv:Sys.getenv_opt
++            ~connected_ids:ctx.connected_ids ctx.catalog)
+     in
+     Tui_wiring.data_of ~light ~directory
+       ~project_id:!current_session.Session.projectID
+@@ -20021,9 +20334,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+       ~goal_enabled:
+         (Plugin.builtin_enabled_of_config ctx.config Goal.plugin_id)
+       ~automation_enabled:(ctx.config.Config.automations <> Some false)
+-      ~mcp_servers:(mcp_servers ())
++      ~mcp_servers:(bd_span "mcp_servers" (fun () -> mcp_servers ()))
+       ~skills:
+-        (if light then Tui_dialogs.Loaded []
++        (bd_span "skills" (fun () ->
++         if light then Tui_dialogs.Loaded []
+          else
+            let paths = Platform.Paths.current () in
+            let sources =
+@@ -20042,9 +20356,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+                     skill_name = skill.name;
+                     description = skill.description;
+                   })
+-                (Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources)))
++                (Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources))))
+       ~references:
+-        (if light then []
++        (bd_span "references" (fun () ->
++         if light then []
+          else
+            let paths = Platform.Paths.current () in
+            Server_seed.references ~directory ~home:paths.home
+@@ -20078,14 +20393,16 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+                              | Some (Json.Bool flag) -> flag
+                              | _ -> false);
+                         }
+-                  | _ -> None))
++                  | _ -> None)))
+       ?default_model:
+-        (Option.map
+-           (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
+-           (default_model_ref ctx))
++        (bd_span "default_model" (fun () ->
++             Option.map
++               (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
++               (default_model_ref ctx)))
+       ?config_model:ctx.config.Config.model
+       ?goal:
+-        (match goal_of ctx with
++        (bd_span "goal" (fun () ->
++         match goal_of ctx with
+          | Some goal -> (
+              match
+                Goal_wire.rpc_get goal !current_session.Session.id
+@@ -20102,13 +20419,15 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+                      goal_reason = state.Goal.reason;
+                    }
+              | None -> None)
+-         | None -> None)
++         | None -> None))
+       ~plugin_commands:
+-        (match !tui_plugin_commands_hook with
+-         | Some commands -> commands ()
+-         | None -> [])
++        (bd_span "plugin_commands" (fun () ->
++             match !tui_plugin_commands_hook with
++             | Some commands -> commands ()
++             | None -> []))
+       ~server_commands:
+-        (Server_seed.commands_with ~plugin_commands:ctx.plugin_commands
++        (bd_span "server_commands" (fun () ->
++         Server_seed.commands_with ~plugin_commands:ctx.plugin_commands
+            ~entries:ctx.config_entries
+            ~mcp_prompts:
+              (match !mcp_registry_cache with
+@@ -20124,9 +20443,10 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+                         | Some (Json.String description) ->
+                             Some description
+                         | _ -> None )
+-                | _ -> None))
++                | _ -> None)))
+       ~plugin_slot_texts:
+-        (match !tui_plugin_slots_hook with
++        (bd_span "plugin_slots" (fun () ->
++         match !tui_plugin_slots_hook with
+          | Some slots ->
+              let texts =
+                fst
+@@ -20138,16 +20458,19 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+              in
+              last_plugin_slot_texts := texts;
+              texts
+-         | None -> [])
++         | None -> []))
+       ?plugin_panel:
+-        (match !tui_plugin_panel_hook with
+-         | Some panel -> panel ()
+-         | None -> None)
+-      ?workspace_name:(workspace_name ())
++        (bd_span "plugin_panel" (fun () ->
++             match !tui_plugin_panel_hook with
++             | Some panel -> panel ()
++             | None -> None))
++      ?workspace_name:
++        (bd_span "workspace_name" (fun () -> workspace_name ()))
+       ~catalog:available_catalog
+       ~agents:ctx.agents ~store:ctx.store
+       ~screens:
+-        (let screens =
++        (bd_span "screens" (fun () ->
++         let screens =
+            Tui_data.screens_of_env ~light
+              ~plugin_lines:(plugin_panel_lines ctx)
+              ~plugin_infos:(plugins_of_ctx ctx)
+@@ -20184,17 +20507,23 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+                !current_session.Session.projectID;
+              workspace_current_directory =
+                Some !current_session.Session.location.directory;
+-           })
++           }))
+       ~usage_lines:
+-        (Tui_data.usage_lines_of_env ~catalog:available_catalog env)
++        (bd_span "usage_lines" (fun () ->
++             Tui_data.usage_lines_of_env ~catalog:available_catalog env))
+       ~usage_view:
+-        (Tui_data.usage_view_of_env ~catalog:available_catalog env)
+-      ~settings_stored:(Tui_data.settings_stored_of_env env)
++        (bd_span "usage_view" (fun () ->
++             Tui_data.usage_view_of_env ~catalog:available_catalog env))
++      ~settings_stored:
++        (bd_span "settings_stored" (fun () ->
++             Tui_data.settings_stored_of_env env))
+       ~integrations:
+-        (match connect_executor with
+-         | Some executor -> Connect_exec.integrations executor
+-         | None -> [])
++        (bd_span "integrations" (fun () ->
++             match connect_executor with
++             | Some executor -> Connect_exec.integrations executor
++             | None -> []))
+       ~debug_entries:
++        (bd_span "debug_entries" (fun () ->
+         (* dialog-debug.tsx entries(): the snapshot rows; date,
+            session and model refresh at open in Tui_app. Without
+            this feed the Debug dialog rendered (and copied)
+@@ -20212,18 +20541,67 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+              (Option.map
+                 (fun (ref : Message.model_ref) ->
+                   ref.providerID ^ "/" ^ ref.id)
+-                (default_model_ref ctx)))
++                (default_model_ref ctx)))))
+       ()
+     in
+     Tui_wiring.timing_log
+       (if light then "build_data.light" else "build_data.full") started;
+     result
+   in
++  (* Startup builds the light snapshot twice back to back (the
++     plugin thread's push and the initial frame's data), each
++     ~430ms. Reuse a light build younger than 20s, refreshing
++     only the plugin slot texts/panel the second build exists
++     to land; the full build after catalog supersedes it. *)
++  let light_data_cache : (float * Tui_wiring.data) option ref =
++    ref None
++  in
+   let build_data ?light () =
+-    Mutex.lock build_data_mutex;
++    Tui_util.timing_span_prefix
++      (bd_prefix (light = Some true)) "mutex_wait" (fun () ->
++        Mutex.lock build_data_mutex);
+     Fun.protect
+       ~finally:(fun () -> Mutex.unlock build_data_mutex)
+-      (fun () -> build_data_inner ?light ())
++      (fun () ->
++        match light with
++        | Some true -> (
++            match !light_data_cache with
++            | Some (built_at, data)
++              when Unix.gettimeofday () -. built_at < 20. ->
++                let texts =
++                  match !tui_plugin_slots_hook with
++                  | Some slots ->
++                      let texts, _ =
++                        slots
++                          {
++                            Tui_plugin_js.default_slot_input with
++                            session_id = !current_session.Session.id;
++                          }
++                      in
++                      last_plugin_slot_texts := texts;
++                      texts
++                  | None -> []
++                in
++                let panel =
++                  match !tui_plugin_panel_hook with
++                  | Some panel -> panel ()
++                  | None -> None
++                in
++                {
++                  data with
++                  Tui_wiring.screens =
++                    {
++                      data.Tui_wiring.screens with
++                      Tui_screens.plugin_slot_texts = texts;
++                      plugin_panel = panel;
++                    };
++                }
++            | _ ->
++                let data = build_data_inner ~light:true () in
++                light_data_cache :=
++                  Some (Unix.gettimeofday (), data);
++                data)
++        | _ -> build_data_inner ?light ())
+   in
+   (* startup snapshots built on the startup thread, delivered on
+      idle ticks: one after catalog+plugins land (model labels /
+@@ -20294,7 +20672,11 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
+          Gc_policy.request_compact ())
+        ());
+   Debug_log.log "root_tui: building light data";
+-  let light_data = build_data ~light:true () in
++  let light_data =
++    Tui_util.timing_span "startup.light_data" (fun () ->
++        build_data ~light:true ())
++  in
++  Tui_util.timing_mark "startup.tui_enter";
+   Debug_log.log "root_tui: entering Tui_wiring.run";
+   let code =
+     Tui_wiring.run ?model ?provider ?variant ~auto:!auto ~directory
+@@ -28158,7 +28540,7 @@ let run_capture argv =
+ 
+ (* Npm.add: install into cache/npm/<key>/<generation> with scripts
+    ignored; an existing install is reused. *)
+-let plugin_install paths spec =
++let plugin_install_uncached paths spec =
+   let dir = plugin_install_dir paths spec in
+   let name =
+     match plugin_target_kind spec with `Registry name -> name | _ -> spec
+@@ -28242,6 +28624,43 @@ let plugin_install paths spec =
+                   if detail = "" then "" else ": " ^ detail)))
+   end
+ 
++(* Single-flight per spec: the startup prefetch and the
++   deferred plugin load race the same install otherwise (two
++   npm installs into one prefix). Joiners wait for the first
++   install, then re-check the cache directory. *)
++let plugin_install_inflight : (string, unit) Hashtbl.t = Hashtbl.create 8
++let plugin_install_mutex = Mutex.create ()
++let plugin_install_condition = Condition.create ()
++
++let plugin_install paths spec =
++  let rec go () =
++    Mutex.lock plugin_install_mutex;
++    if Hashtbl.mem plugin_install_inflight spec then begin
++      Condition.wait plugin_install_condition plugin_install_mutex;
++      Mutex.unlock plugin_install_mutex;
++      go ()
++    end
++    else begin
++      Hashtbl.replace plugin_install_inflight spec ();
++      Mutex.unlock plugin_install_mutex;
++      let result =
++        try plugin_install_uncached paths spec
++        with exn ->
++          Mutex.lock plugin_install_mutex;
++          Hashtbl.remove plugin_install_inflight spec;
++          Condition.broadcast plugin_install_condition;
++          Mutex.unlock plugin_install_mutex;
++          raise exn
++      in
++      Mutex.lock plugin_install_mutex;
++      Hashtbl.remove plugin_install_inflight spec;
++      Condition.broadcast plugin_install_condition;
++      Mutex.unlock plugin_install_mutex;
++      result
++    end
++  in
++  go ()
++
+ let () =
+   plugin_install_hook :=
+     Some
+diff --git a/cli_wire.ml b/cli_wire.ml
+index c7eaf51..1cd2ad7 100644
+--- a/cli_wire.ml
++++ b/cli_wire.ml
+@@ -759,6 +759,36 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
+     match install with
+     | None -> plan
+     | Some install ->
++        (* Installs run concurrently, deduplicated by target:
++           serial npm installs (no timeout) delayed the startup
++           snapshot by the sum of every uninstalled plugin
++           (measured ~12s for one plugin at 6s/registry hop).
++           Distinct targets install into distinct cache dirs. *)
++        let targets =
++          List.fold_left
++            (fun acc (item : Plugin_wiring.plan_item) ->
++              if
++                Plugin_wiring.is_local_path item.target
++                || List.mem item.target acc
++              then acc
++              else acc @ [ item.target ])
++            [] plan.items
++        in
++        let results = Hashtbl.create 8 in
++        let results_mutex = Mutex.create () in
++        let threads =
++          List.map
++            (fun target ->
++              Thread.create
++                (fun () ->
++                  let result = try install target with _ -> Error "" in
++                  Mutex.lock results_mutex;
++                  Hashtbl.replace results target result;
++                  Mutex.unlock results_mutex)
++                ())
++            targets
++        in
++        List.iter Thread.join threads;
+         {
+           plan with
+           items =
+@@ -766,10 +796,10 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
+               (fun (item : Plugin_wiring.plan_item) ->
+                 if Plugin_wiring.is_local_path item.target then item
+                 else
+-                  match install item.target with
+-                  | Ok (directory, name) ->
++                  match Hashtbl.find_opt results item.target with
++                  | Some (Ok (directory, name)) ->
+                       Plugin_wiring.installed item ~directory ~name
+-                  | Error _ -> item)
++                  | _ -> item)
+               plan.items;
+         }
+   in
+diff --git a/hashcons_obj.ml b/hashcons_obj.ml
+index 4abbb4d..9daad6c 100644
+--- a/hashcons_obj.ml
++++ b/hashcons_obj.ml
+@@ -19,23 +19,28 @@
+    snapshot), for ~0.1 s of hashing, and the decoded-catalog cache
+    (Marshal keeps sharing) shrinks with it. *)
+ 
+-module H = Hashtbl.Make (struct
+-  type t = Obj.t
++(* Single-hash open table: the Hashtbl version hashed every block
++   twice (find_opt then add) with Hashtbl.hash_param 20 100, a
++   deep structural walk, on ~200k catalog blocks. The hash here
++   is bounded and address-independent (structural, via
++   Hashtbl.hash_param at half the original depth/breadth), so a
++   moving GC cannot invalidate it, and
++   equality is still exact: tag, size, and physically identical
++   (already canonical) fields, or content compare for no-scan
++   blocks. Collisions only cost the cheap field walk. *)
++let block_equal a b =
++  Obj.tag a = Obj.tag b
++  && Obj.size a = Obj.size b
++  &&
++  if Obj.tag a >= Obj.no_scan_tag then compare a b = 0
++  else
++    let n = Obj.size a in
++    let rec fields i =
++      i >= n || (Obj.field a i == Obj.field b i && fields (i + 1))
++    in
++    fields 0
+ 
+-  let equal a b =
+-    Obj.tag a = Obj.tag b
+-    && Obj.size a = Obj.size b
+-    &&
+-    if Obj.tag a >= Obj.no_scan_tag then compare a b = 0
+-    else
+-      let n = Obj.size a in
+-      let rec fields i = i >= n || (Obj.field a i == Obj.field b i && fields (i + 1)) in
+-      fields 0
+-
+-  (* structural, bounded: never depends on addresses, so a moving
+-     GC between insert and lookup is harmless *)
+-  let hash a = Hashtbl.hash_param 20 100 a
+-end)
++let block_hash a = Hashtbl.hash_param 10 50 a land 0x3fffffff
+ 
+ (* [sharer ()] is [share] with a table that outlives one call:
+    values shared through the same sharer share with each other.
+@@ -43,7 +48,38 @@ end)
+    provider is decoded, so the unshared ~12.7 MB catalog never
+    exists at once (startup peak, --mem 64 and below). *)
+ let sharer ?(size = 65536) () : Obj.t -> Obj.t =
+-  let table = H.create size in
++  let size =
++    let rec pow2 n = if n >= size then n else pow2 (n * 2) in
++    pow2 16
++  in
++  let buckets = ref (Array.make size []) in
++  let count = ref 0 in
++  let intern o =
++    let mask = Array.length !buckets - 1 in
++    let idx = block_hash o land mask in
++    let rec find = function
++      | [] -> None
++      | x :: _ when block_equal x o -> Some x
++      | _ :: rest -> find rest
++    in
++    match find !buckets.(idx) with
++    | Some canonical -> canonical
++    | None ->
++        !buckets.(idx) <- o :: !buckets.(idx);
++        incr count;
++        if !count > Array.length !buckets * 2 then begin
++          let old = !buckets in
++          let grown = Array.make (Array.length old * 2) [] in
++          let mask = Array.length grown - 1 in
++          Array.iter
++            (List.iter (fun x ->
++                 let idx = block_hash x land mask in
++                 grown.(idx) <- x :: grown.(idx)))
++            old;
++          buckets := grown
++        end;
++        o
++  in
+   let rec go (o : Obj.t) : Obj.t =
+     if not (Obj.is_block o) then o
+     else
+@@ -80,11 +116,7 @@ let sharer ?(size = 65536) () : Obj.t -> Obj.t =
+             done;
+             match !copy with Some c -> c | None -> o
+         in
+-        match H.find_opt table o with
+-        | Some canonical -> canonical
+-        | None ->
+-            H.add table o o;
+-            o
++        intern o
+       end
+   in
+   go
+diff --git a/json.ml b/json.ml
+index 2dd5adb..a01b6af 100644
+--- a/json.ml
++++ b/json.ml
+@@ -316,8 +316,16 @@ let parse_gen strict input =
+   let at_end () = !pos >= len in
+   let peek_is c = !pos < len && input.[!pos] = c in
+   let rec skip_space_and_comments () =
+-    (* A leading UTF-8 BOM is accepted by jsonc-parser/Bun. *)
++    (* Fast exit: minified input (the catalog) has no whitespace
++       at most call sites; one direct read instead of the BOM
++       check plus four peek_is closure calls. *)
+     if
++      !pos < len
++      && (let c = input.[!pos] in
++          c <> ' ' && c <> '\t' && c <> '\n' && c <> '\r' && c <> '/'
++          && not (!pos = 0 && c = '\xef'))
++    then ()
++    else if
+       !pos = 0 && len >= 3 && input.[0] = '\xef' && input.[1] = '\xbb'
+       && input.[2] = '\xbf'
+     then begin
+@@ -396,6 +404,27 @@ let parse_gen strict input =
+   in
+   let parse_string () =
+     expect_char '"';
++    (* Fast path (json-fastpath adapted to 181): a plain ASCII run
++       closed by a quote is one String.sub -- no Buffer, and no
++       per-byte UTF-8 validation scan (ASCII is valid UTF-8 by
++       construction). Escaped or non-ASCII strings fall through to
++       the general loop below at the same pos, unchanged. *)
++    let start = !pos in
++    let stop = ref start in
++    let ascii = ref true in
++    while
++      !stop < len
++      && (let c = input.[!stop] in
++          c <> '"' && c <> '\\' && Char.code c >= 0x20)
++    do
++      if Char.code input.[!stop] >= 0x80 then ascii := false;
++      incr stop
++    done;
++    if !ascii && !stop < len && input.[!stop] = '"' then begin
++      pos := !stop + 1;
++      String.sub input start (!stop - start)
++    end
++    else
+     let buf = Buffer.create 64 in
+     let rec loop () =
+       (* Copy the plain run in one substring instead of a
+@@ -594,10 +623,17 @@ let parse_gen strict input =
+   in
+   let parse_literal word value =
+     let start = !pos in
+-    if !pos + String.length word <= len
+-       && String.sub input !pos (String.length word) = word
++    let wl = String.length word in
++    (* Compared in place: no String.sub allocation per literal. *)
++    if
++      start + wl <= len
++      && (let i = ref 0 in
++          while !i < wl && input.[start + !i] = word.[!i] do
++            incr i
++          done;
++          !i = wl)
+     then begin
+-      pos := !pos + String.length word;
++      pos := start + wl;
+       value
+     end
+     else fail_at start ("Expected " ^ word)
+@@ -611,7 +647,11 @@ let parse_gen strict input =
+       let rec has_dup = function
+         | [] -> false
+         | (key, _) :: rest ->
+-            List.exists (fun (k, _) -> String.equal k key) rest || has_dup rest
++            let rec mem = function
++              | [] -> false
++              | (k, _) :: r -> String.equal k key || mem r
++            in
++            mem rest || has_dup rest
+       in
+       if not (has_dup fields) then fields
+       else
+diff --git a/main.ml b/main.ml
+index a36963a..e37642b 100644
+--- a/main.ml
++++ b/main.ml
+@@ -1,4 +1,5 @@
+ let () =
++  Tui_util.timing_mark "startup.main_entry";
+   (* Writing to a pipe whose reader exited (curl/sqrequest
+      child, closed stdout) must surface as EPIPE, not kill
+      the process with SIGPIPE (audit test_tool_web rc=141). *)
+@@ -64,4 +65,7 @@ let () =
+     exit
+       (Pty.Persistent.daemon_main
+          (Array.to_list argv |> List.tl))
+-  else exit (Cli.run argv)
++  else begin
++    Tui_util.timing_mark "startup.cli_run";
++    exit (Cli.run argv)
++  end
+diff --git a/mcp_wiring.ml b/mcp_wiring.ml
+index c7947b2..9fde43d 100644
+--- a/mcp_wiring.ml
++++ b/mcp_wiring.ml
+@@ -651,8 +651,14 @@ let with_server_lock server f =
+   Mutex.unlock server.lock;
+   match result with Ok value -> value | Error exn -> raise exn
+ 
++let record_changed_mutex = Mutex.create ()
++
+ let record_changed registry kind server =
+-  registry.changed_events <- registry.changed_events @ [ (kind, server) ]
++  Mutex.lock record_changed_mutex;
++  Fun.protect
++    ~finally:(fun () -> Mutex.unlock record_changed_mutex)
++    (fun () ->
++      registry.changed_events <- registry.changed_events @ [ (kind, server) ])
+ 
+ let apply_retained server =
+   match server.retained with
+@@ -1744,11 +1750,31 @@ let reauthenticate registry name =
+       | _ -> ())
+   | None -> ()
+ 
+-(* Every configured server, in config order; one failure is a
+-   status, not a stop. Returns the statuses for mcp list. *)
++(* Every configured server; one failure is a status, not a
++   stop. Servers connect concurrently (the original does not
++   let one slow server hold back the others): serial connect
++   measured spawns at 0.2/6.3/12.3/18.3s for four 6s servers,
++   so MCP state settled at ~24s and the startup refresh hit
++   its 10s cap. Per-server locks and per-endpoint load
++   serialization already guard the shared state; statuses
++   still return in config order. *)
+ let connect_all registry =
+-  List.iter (fun server -> ignore (connect registry server)) registry.servers;
+-  statuses registry
++  Tui_util.timing_span "mcp.connect_all" (fun () ->
++  let threads =
++    List.map
++      (fun server ->
++        Thread.create
++          (fun () ->
++            try
++              ignore
++                (Tui_util.timing_span_prefix "mcp.connect." server.name
++                   (fun () -> connect registry server))
++            with _ -> ())
++          ())
++      registry.servers
++  in
++  List.iter Thread.join threads;
++  statuses registry)
+ 
+ (* index.ts ensureReady/revive: a request reconnects a failed
+    server only once its backoff has passed; a needs_auth server
+diff --git a/models_catalog.ml b/models_catalog.ml
+index d9aec17..1f18641 100644
+--- a/models_catalog.ml
++++ b/models_catalog.ml
+@@ -1646,17 +1646,19 @@ let scan_spans text ~kind =
+       | _ -> ()
+   in
+   let skip_string () =
+-    (* pos at opening quote *)
++    (* pos at opening quote; plain while scan, no per-char
++       recursive call (SA frame per byte on the 11MB catalog) *)
+     incr pos;
+-    let rec loop () =
+-      if !pos >= len then raise Scan_fail
+-      else
+-        match text.[!pos] with
+-        | '"' -> incr pos
+-        | '\\' -> pos := !pos + 2; loop ()
+-        | _ -> incr pos; loop ()
+-    in
+-    loop ()
++    let closed = ref false in
++    while not !closed do
++      if !pos >= len then raise Scan_fail;
++      match text.[!pos] with
++      | '"' ->
++          incr pos;
++          closed := true
++      | '\\' -> pos := !pos + 2
++      | _ -> incr pos
++    done
+   in
+   let rec skip_value () =
+     skip_ws ();
+@@ -1815,74 +1817,143 @@ let keep_snapshot s =
+ 
+ let stream_members ic ~kind ~(want : string option -> bool)
+     (f : string option -> string -> unit) =
++  (* Slice-scanning version of the original char-at-a-time reader:
++     same acceptance, same captured member text, same failures,
++     but the inner loops walk the 64KB buffer directly and capture
++     is Buffer.add_subbytes per buffer segment instead of
++     peek/next/add_char closure calls per byte. On the bundled
++     11MB catalog the per-byte version was the dominant clean-
++     start cost under SA. *)
+   let chunk = 65536 in
+   let buf = Bytes.create chunk in
+   let len = ref 0 and pos = ref 0 and eof = ref false in
+   let acc = Buffer.create chunk in
+   let capturing = ref false in
+-  let peek () =
++  let seg = ref (-1) in
++  let flush upto =
++    if !capturing && !seg >= 0 && upto > !seg then
++      Buffer.add_subbytes acc buf !seg (upto - !seg);
++    if !capturing then seg := upto
++  in
++  let ensure () =
+     if !pos >= !len && not !eof then begin
++      flush !len;
+       len := input ic buf 0 chunk;
+       pos := 0;
++      if !capturing then seg := 0;
+       if !len = 0 then eof := true
+-    end;
++    end
++  in
++  let peek () =
++    ensure ();
+     if !eof then '\000' else Bytes.unsafe_get buf !pos
+   in
+   let next () =
+     let c = peek () in
+     if !eof then raise Stream_fail;
+     incr pos;
+-    if !capturing then Buffer.add_char acc c;
+     c
+   in
+   let rec skip_ws () =
+-    match peek () with
+-    | ' ' | '\t' | '\n' | '\r' -> ignore (next ()); skip_ws ()
+-    | '/' -> raise Stream_fail
+-    | _ -> ()
++    ensure ();
++    if not !eof then
++      match Bytes.unsafe_get buf !pos with
++      | ' ' | '\t' | '\n' | '\r' ->
++          incr pos;
++          skip_ws ()
++      | '/' -> raise Stream_fail
++      | _ -> ()
+   in
+-  let rec string_body () =
+-    match next () with
+-    | '"' -> ()
+-    | '\\' -> ignore (next ()); string_body ()
+-    | _ -> string_body ()
++  (* pos is just past the opening quote *)
++  let string_body () =
++    let closed = ref false in
++    while not !closed do
++      ensure ();
++      if !eof then raise Stream_fail;
++      while !pos < !len && not !closed do
++        match Bytes.unsafe_get buf !pos with
++        | '"' ->
++            incr pos;
++            closed := true
++        | '\\' ->
++            if !pos + 1 < !len then pos := !pos + 2
++            else begin
++              (* escape straddles the buffer: consume the backslash,
++                 refill, consume the escaped byte *)
++              pos := !len;
++              ensure ();
++              if !eof then raise Stream_fail;
++              pos := 1
++            end
++        | _ -> incr pos
++      done
++    done
+   in
+   let skip_value () =
+     skip_ws ();
+     match peek () with
+-    | '"' -> ignore (next ()); string_body ()
++    | '"' ->
++        incr pos;
++        string_body ()
+     | '{' | '[' ->
+-        ignore (next ());
++        incr pos;
+         let depth = ref 1 in
+         while !depth > 0 do
+-          match next () with
+-          | '"' -> string_body ()
+-          | '{' | '[' -> incr depth
+-          | '}' | ']' -> decr depth
+-          | _ -> ()
++          ensure ();
++          if !eof then raise Stream_fail;
++          while !pos < !len && !depth > 0 do
++            match Bytes.unsafe_get buf !pos with
++            | '"' ->
++                incr pos;
++                string_body ()
++            | '{' | '[' ->
++                incr depth;
++                incr pos
++            | '}' | ']' ->
++                decr depth;
++                incr pos
++            | _ -> incr pos
++          done
+         done
+     | '\000' -> raise Stream_fail
+     | _ ->
+-        while
+-          match peek () with
+-          | ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r' | '\000' -> false
+-          | _ -> true
+-        do
+-          ignore (next ())
++        let stop = ref false in
++        while not !stop do
++          ensure ();
++          if !eof then stop := true
++          else
++            while !pos < !len && not !stop do
++              match Bytes.unsafe_get buf !pos with
++              | ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r' ->
++                  stop := true
++              | _ -> incr pos
++            done
+         done
+   in
+   let key_buf = Buffer.create 64 in
+   let read_key () =
+     if peek () <> '"' then raise Stream_fail;
+-    ignore (next ());
++    incr pos;
+     Buffer.clear key_buf;
+-    let rec loop () =
+-      match next () with
+-      | '"' -> ()
+-      | '\\' -> raise Stream_fail
+-      | c -> Buffer.add_char key_buf c; loop ()
+-    in
+-    loop ();
++    let closed = ref false in
++    while not !closed do
++      ensure ();
++      if !eof then raise Stream_fail;
++      let start = !pos in
++      while
++        !pos < !len
++        && (let c = Bytes.unsafe_get buf !pos in c <> '"' && c <> '\\')
++      do
++        incr pos
++      done;
++      Buffer.add_subbytes key_buf buf start (!pos - start);
++      if !pos < !len then
++        match Bytes.unsafe_get buf !pos with
++        | '"' ->
++            incr pos;
++            closed := true
++        | _ -> raise Stream_fail
++    done;
+     Buffer.contents key_buf
+   in
+   let open_char, close_char =
+@@ -1910,8 +1981,11 @@ let stream_members ic ~kind ~(want : string option -> bool)
+         let keep = want key in
+         Buffer.clear acc;
+         capturing := keep;
++        seg := if keep then !pos else -1;
+         skip_value ();
++        flush !pos;
+         capturing := false;
++        seg := -1;
+         if keep then f key (Buffer.contents acc);
+         skip_ws ();
+         match next () with
+@@ -1921,7 +1995,8 @@ let stream_members ic ~kind ~(want : string option -> bool)
+       done
+     end;
+     skip_ws ();
+-    if not (peek () = '\000' && !eof) then raise Stream_fail;
++    ensure ();
++    if not !eof then raise Stream_fail;
+     true
+   with Stream_fail | Failure _ | Invalid_argument _ -> false
+ 
+@@ -1985,28 +2060,36 @@ let bedrock_profile_only_ids =
+    providers, on the input window (min(input, context) when
+    both are known). *)
+ let claude_context_caps catalog =
++  (* Sharing-preserving: a snapshot with no capped model is
++     returned physically identical (and its models list too).
++     Rebuilding every snapshot/list here destroyed the physical
++     identity discovery_overlay's changed-check short-circuits on,
++     so each poll structurally compared and re-serialized most
++     of the catalog. *)
+   List.map
+     (fun snapshot ->
+-      {
+-        snapshot with
+-        models =
+-          List.map
+-            (fun (model : model_info) ->
+-              let input_window =
+-                match model.limit_input with
+-                | Some input when model.limit_context > 0 ->
+-                    min input model.limit_context
+-                | Some input -> input
+-                | None -> model.limit_context
+-              in
+-              match model.family with
+-              | Some family
+-                when String.starts_with ~prefix:"claude" family
+-                     && input_window > 432_000 ->
+-                  { model with limit_context = 432_000 }
+-              | _ -> model)
+-            snapshot.models;
+-      })
++      let changed = ref false in
++      let models =
++        List.map
++          (fun (model : model_info) ->
++            let input_window =
++              match model.limit_input with
++              | Some input when model.limit_context > 0 ->
++                  min input model.limit_context
++              | Some input -> input
++              | None -> model.limit_context
++            in
++            match model.family with
++            | Some family
++              when String.starts_with ~prefix:"claude" family
++                   && input_window > 432_000
++                   && model.limit_context <> 432_000 ->
++                changed := true;
++                { model with limit_context = 432_000 }
++            | _ -> model)
++          snapshot.models
++      in
++      if !changed then { snapshot with models } else snapshot)
+     catalog
+ 
+ let prepare catalog =
+@@ -3118,10 +3201,15 @@ let discovery_changed (overlay : snapshot list)
+     (previous : snapshot list) : bool =
+   overlay != previous
+   && (try overlay <> previous with Invalid_argument _ -> true)
+-  && List.map (fun snap -> Json.to_string (snapshot_to_json snap)) overlay
+-     <> List.map
+-          (fun snap -> Json.to_string (snapshot_to_json snap))
+-          previous
++  (* Different lengths serialize to different-length lists, so
++     they are unequal without serializing either side (the first
++     poll compares against the empty overlay and used to
++     serialize the whole overlay just to learn that). *)
++  && (List.length overlay <> List.length previous
++      || List.map (fun snap -> Json.to_string (snapshot_to_json snap)) overlay
++         <> List.map
++              (fun snap -> Json.to_string (snapshot_to_json snap))
++              previous)
+ 
+ let discovery_overlay ~(base : snapshot list) (result : snapshot list) :
+     snapshot list =
+diff --git a/skill_discovery.ml b/skill_discovery.ml
+index c3fff1b..76eb7d2 100644
+--- a/skill_discovery.ml
++++ b/skill_discovery.ml
+@@ -297,10 +297,22 @@ let pull ?(fetch = http_fetch) ?cache url =
+                             ignore (download fetch ~url:resource ~destination))
+                           files
+                     | Some version when current = Some version ->
+-                        List.iter
+-                          (fun (_file, resource, destination) ->
+-                            ignore (download fetch ~url:resource ~destination))
+-                          files
++                        (* Version is the invalidation key: an
++                           unchanged version with SKILL.md on disk
++                           needs no re-download (every file was
++                           re-fetched on every process start). *)
++                        if
++                          not
++                            (exists (Platform.Paths.join root "SKILL.md")
++                            || exists
++                                 (Platform.Paths.join root
++                                    (skill.name ^ ".md")))
++                        then
++                          List.iter
++                            (fun (_file, resource, destination) ->
++                              ignore
++                                (download fetch ~url:resource ~destination))
++                            files
+                     | Some version ->
+                         let token =
+                           Printf.sprintf "%d-%d" (Unix.getpid ())
+@@ -355,17 +367,28 @@ let pull ?(fetch = http_fetch) ?cache url =
+    returned no directories (fetch failure or empty index) is marked
+    incomplete and retried on the next load. Without this, every
+    system-prompt assembly would re-GET index.json. *)
+-let pull_cache : (string, string list) Hashtbl.t = Hashtbl.create 8
++let pull_cache : (string, string list * float) Hashtbl.t =
++  Hashtbl.create 8
++
+ let pull_mutex = Mutex.create ()
+ 
++(* An empty/failed pull used to retry on EVERY load: build_data,
++   then each system-prompt assembly, serially under pull_mutex.
++   Measured with a 6s index: five index GETs back to back and
++   the first main request at 24.7s. Negative results now hold
++   for 60s (timing deviation; a fixed source is picked up
++   within a minute instead of on the next load). *)
+ let pull_memoized url =
+   Mutex.lock pull_mutex;
+   Fun.protect
+     ~finally:(fun () -> Mutex.unlock pull_mutex)
+     (fun () ->
+       match Hashtbl.find_opt pull_cache url with
+-      | Some directories -> directories
+-      | None ->
++      | Some (directories, expires)
++        when directories <> [] || Unix.gettimeofday () < expires ->
++          directories
++      | _ ->
+           let directories = pull url in
+-          if directories <> [] then Hashtbl.replace pull_cache url directories;
++          Hashtbl.replace pull_cache url
++            (directories, Unix.gettimeofday () +. 60.);
+           directories)
+diff --git a/sqlite_store.ml b/sqlite_store.ml
+index bb3b0a7..5e95a3e 100644
+--- a/sqlite_store.ml
++++ b/sqlite_store.ml
+@@ -332,10 +332,13 @@ let run_script_locked store script =
+    + indexes), with IF NOT EXISTS so opening an existing database
+    only fills what is missing. *)
+ let run_script store script =
+-  Mutex.lock store.mutex;
++  Tui_util.timing_span "sqlite.mutex_wait" (fun () ->
++      Mutex.lock store.mutex);
+   Fun.protect
+     ~finally:(fun () -> Mutex.unlock store.mutex)
+-    (fun () -> run_script_locked store script)
++    (fun () ->
++      Tui_util.timing_span "sqlite.pump" (fun () ->
++          run_script_locked store script))
+ 
+ let full_tables =
+   [ "account_state"; "account"; "control_account"; "artifact"; "automation"; "blob_v2"; "codemode_repl_blob_ref"; "codemode_repl_blob"; "codemode_repl_session"; "credential"; "env_secret"; "event_sequence"; "event"; "job"; "kv"; "machine"; "permission"; "project_directory"; "project"; "blob_ref_v2"; "instruction_blob"; "instruction_entry"; "instruction_state"; "blob_ref"; "blob"; "session_asset"; "session_inbox"; "session_message"; "session_part"; "session_v2"; "space"; "workspace"; "worktree" ]
+@@ -1937,27 +1940,24 @@ let append_message store session_id message =
+      | None -> ());
+     Ok seq
+ 
+-let decode_message_row store = function
++(* Decode one message row given its part payloads (ordinal
++   order). Split out so bulk loaders fetch parts for many
++   messages in a handful of queries instead of one sqlite
++   round trip per message (the startup stats scan alone was
++   ~1500 single queries). *)
++let decode_message_row_with_parts part_datas = function
+   | [ Some id; Some _session_id; Some type_; _seq; Some data ] ->
+-      let* parts_rows =
+-        query store [ "data" ]
+-          ("FROM session_part WHERE message_id = " ^ sql_text id
+-         ^ " ORDER BY ordinal ASC")
+-      in
+       let* parts =
+         List.fold_right
+-          (fun row acc ->
++          (fun part_data acc ->
+             let* rest = acc in
+-            match row with
+-            | [ Some part_data ] -> (
+-                match Message_json.json_of_string part_data with
+-                | Error message -> Error (Decode_error message)
+-                | Ok json -> (
+-                    match Message_json.assistant_content_of_json json with
+-                    | Ok part -> Ok (part :: rest)
+-                    | Error message -> Error (Decode_error message)))
+-            | _ -> Error (Decode_error "bad session_part row"))
+-          parts_rows (Ok [])
++            match Message_json.json_of_string part_data with
++            | Error message -> Error (Decode_error message)
++            | Ok json -> (
++                match Message_json.assistant_content_of_json json with
++                | Ok part -> Ok (part :: rest)
++                | Error message -> Error (Decode_error message)))
++          part_datas (Ok [])
+       in
+       (match Message_json.json_of_string data with
+        | Error message -> Error (Decode_error message)
+@@ -1991,6 +1991,84 @@ let decode_message_row store = function
+        | Ok _ -> Error (Decode_error "session_message.data is not an object"))
+   | _ -> Error (Decode_error "bad session_message row")
+ 
++let decode_message_row store = function
++  | [ Some id; _; _; _; _ ] as row ->
++      let* parts_rows =
++        query store [ "data" ]
++          ("FROM session_part WHERE message_id = " ^ sql_text id
++         ^ " ORDER BY ordinal ASC")
++      in
++      let part_datas =
++        List.filter_map (function [ Some data ] -> Some data | _ -> None)
++          parts_rows
++      in
++      if List.length part_datas <> List.length parts_rows then
++        Error (Decode_error "bad session_part row")
++      else decode_message_row_with_parts part_datas row
++  | row -> decode_message_row_with_parts [] row
++
++(* Bulk decode, results aligned with [rows]: parts for all
++   messages in chunked IN queries (500 ids per query), grouped
++   by message_id. A failed parts query fails every row that
++   needed it, matching the old per-message error shape. *)
++let decode_message_rows store rows =
++  let ids =
++    List.filter_map
++      (function [ Some id; _; _; _; _ ] -> Some id | _ -> None)
++      rows
++  in
++  let parts_by_id : (string, string list) Hashtbl.t = Hashtbl.create 64 in
++  let rec chunks acc = function
++    | [] -> List.rev acc
++    | ids ->
++        let rec take n acc = function
++          | [] -> (List.rev acc, [])
++          | x :: rest ->
++              if n = 0 then (List.rev acc, x :: rest)
++              else take (n - 1) (x :: acc) rest
++        in
++        let chunk, rest = take 500 [] ids in
++        chunks (chunk :: acc) rest
++  in
++  let query_error = ref None in
++  List.iter
++    (fun chunk ->
++      if !query_error = None then
++        match
++          query store [ "message_id"; "data" ]
++            ("FROM session_part WHERE message_id IN ("
++            ^ String.concat "," (List.map sql_text chunk)
++            ^ ") ORDER BY message_id ASC, ordinal ASC")
++        with
++        | Error error -> query_error := Some error
++        | Ok part_rows ->
++            List.iter
++              (function
++                | [ Some message_id; Some data ] ->
++                    let existing =
++                      Option.value
++                        (Hashtbl.find_opt parts_by_id message_id)
++                        ~default:[]
++                    in
++                    Hashtbl.replace parts_by_id message_id (data :: existing)
++                | _ ->
++                    query_error :=
++                      Some (Decode_error "bad session_part row"))
++              part_rows)
++    (chunks [] ids);
++  List.map
++    (fun row ->
++      match (!query_error, row) with
++      | Some error, [ Some _; _; _; _; _ ] -> Error error
++      | _, [ Some id; _; _; _; _ ] ->
++          let part_datas =
++            List.rev
++              (Option.value (Hashtbl.find_opt parts_by_id id) ~default:[])
++          in
++          decode_message_row_with_parts part_datas row
++      | _ -> decode_message_row_with_parts [] row)
++    rows
++
+ (* session/asset.ts catchUp/indexSession: reindex the whole
+    session from its messages (correct for sessions from before
+    the index and after a restart), returning the diff against
+@@ -2051,10 +2129,10 @@ let session_unchecked_message_ids store session_id =
+   | Error _ -> []
+   | Ok rows ->
+       List.filter_map
+-        (fun row ->
++        (fun (row, decoded) ->
+           match row with
+           | [ Some id; _; _; _; _ ] -> (
+-              match decode_message_row store row with
++              match decoded with
+               | Error _ -> None (* corrupt: checked, shows nothing *)
+               | Ok message ->
+                   let drafts =
+@@ -2078,7 +2156,7 @@ let session_unchecked_message_ids store session_id =
+                   in
+                   if unchecked then Some id else None)
+           | _ -> None)
+-        rows
++        (List.combine rows (decode_message_rows store rows))
+ 
+ let catch_up_session_assets store session_id =
+   let before = all_session_assets store session_id in
+@@ -2148,11 +2226,14 @@ let catch_up_session_assets store session_id =
+         | Error _ -> [] )
+     else (follow_from, message_rows)
+   in
++  let decoded_rows =
++    List.combine message_rows (decode_message_rows store message_rows)
++  in
+   let undecodable =
+     List.exists
+-      (fun row ->
+-        match decode_message_row store row with Ok _ -> false | Error _ -> true)
+-      message_rows
++      (fun (_, decoded) ->
++        match decoded with Ok _ -> false | Error _ -> true)
++      decoded_rows
+   in
+   if message_rows = [] && follow_from <> None then begin
+     (match asset_follow_watermark store session_id with
+@@ -2171,17 +2252,15 @@ let catch_up_session_assets store session_id =
+   else
+   let inserts =
+     List.filter_map
+-      (fun row ->
++      (fun (row, decoded) ->
+         match row with
+         | [ _; _; _; Some seq; _ ] -> (
+-            match
+-              (int_of_string_opt seq, decode_message_row store row)
+-            with
++            match (int_of_string_opt seq, decoded) with
+             | Some seq, Ok message ->
+                 Some (asset_rows_sql store session_id seq message)
+             | _ -> None)
+         | _ -> None)
+-      message_rows
++      decoded_rows
+   in
+   let delete_sql =
+     match follow_from with
+@@ -2255,11 +2334,11 @@ let messages store session_id ?(order = Session_store.Desc) ?limit ?type_ () =
+         ^ type_filter ^ " ORDER BY seq " ^ direction ^ limit_sql)
+     in
+     List.fold_right
+-      (fun row acc ->
++      (fun decoded acc ->
+         let* rest = acc in
+-        let* message = decode_message_row store row in
++        let* message = decoded in
+         Ok (message :: rest))
+-      rows (Ok [])
++      (decode_message_rows store rows) (Ok [])
+ 
+ let get_message store message_id =
+   let* row =
+diff --git a/tui.ml b/tui.ml
+index e948d52..611efe5 100644
+--- a/tui.ml
++++ b/tui.ml
+@@ -435,11 +435,31 @@ let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:
+ let text_width = Tui_util.string_width
+ 
+ let truncate width s =
+-  if text_width s <= width then s else Tui_util.take_width s width
++  if text_width s <= width then s
++  else if width <= 0 then ""
++  else Tui_util.take_width_unchecked s width
++
++(* One width scan in the common fits case (was truncate's scan
++   plus pad's re-scan of the same line, per row per frame). *)
++(* Blank rows are the frame's most-repeated line (home spacers,
++   slot padding): one physical string per width, so the row
++   memos downstream hit on identity instead of memcmp. *)
++let pad_blank_cache : (int * string) ref = ref (-1, "")
+ 
+ let pad width s =
+-  let s = truncate width s in
+-  s ^ String.make (max 0 (width - text_width s)) ' '
++  if s = "" then
++    match !pad_blank_cache with
++    | w, row when w = width -> row
++    | _ ->
++        let row = String.make (max 0 width) ' ' in
++        pad_blank_cache := (width, row);
++        row
++  else
++    let w = text_width s in
++    if w <= width then s ^ String.make (width - w) ' '
++    else
++      let s = Tui_util.take_width s width in
++      s ^ String.make (max 0 (width - text_width s)) ' '
+ 
+ let center width s =
+   let left = max 0 ((width - text_width s) / 2) in
+@@ -575,7 +595,8 @@ let logo_width ~width ~height =
+   else if width < 44 then 19
+   else 39
+ 
+-let logo_block ?color ?terminal_width ?terminal_height ~width ~height state =
++let logo_block_uncached ?color ?terminal_width ?terminal_height ~width ~height
++    state =
+   let term_w = Option.value terminal_width ~default:width in
+   let term_h = Option.value terminal_height ~default:height in
+   if term_h < 12 then []
+@@ -604,6 +625,43 @@ let logo_block ?color ?terminal_width ?terminal_height ~width ~height state =
+   else
+     List.mapi (fun index _ -> logo_line ?color ~width state index) logo_left
+ 
++(* The logo is a pure function of geometry, color enablement
++   and the three theme colors logo_segment reads (text_muted,
++   text_base, background_base for the shadow tint), yet it was
++   rebuilt char by char with a styled call per glyph every
++   frame. Single-entry memo; theme/geometry changes rebuild. *)
++let logo_block_cache :
++    ((int * int * int * int * bool * Tui_theme.color * Tui_theme.color
++      * Tui_theme.color)
++     * string list)
++      option
++      ref =
++  ref None
++
++let logo_block ?color ?terminal_width ?terminal_height ~width ~height state =
++  let enabled = Option.value color ~default:state.color_enabled in
++  let term_w = Option.value terminal_width ~default:width in
++  let term_h = Option.value terminal_height ~default:height in
++  let key =
++    ( width,
++      height,
++      term_w,
++      term_h,
++      enabled,
++      state.theme.text_muted,
++      state.theme.text_base,
++      state.theme.background_base )
++  in
++  match !logo_block_cache with
++  | Some (cached_key, lines) when cached_key = key -> lines
++  | _ ->
++      let lines =
++        logo_block_uncached ?color ~terminal_width:term_w
++          ~terminal_height:term_h ~width ~height state
++      in
++      logo_block_cache := Some (key, lines);
++      lines
++
+ (* Prompt box: left border, padding 2 (1 under width 44), input line,
+    metadata line, bottom-left ╹. See component/prompt/index.tsx. *)
+ let metadata_segments_layout ?color ?(muted = false) state layout =
+@@ -731,7 +789,7 @@ let prompt_lines ?color ?terminal_width ?(muted = false) ~width state =
+ (* component/prompt/index.tsx location label: directory[:branch],
+    branch from vcs info; here read .git/HEAD upward from the
+    directory (worktree .git file resolved via gitdir:). *)
+-let git_branch directory =
++let git_branch_uncached directory =
+   let read_head gitdir =
+     try
+       let ic = open_in (Filename.concat gitdir "HEAD") in
+@@ -782,6 +840,26 @@ let git_branch directory =
+   in
+   up directory 0
+ 
++(* footer_line asks every frame; the upward .git walk was a
++   file_exists per ancestor plus an open/read of HEAD per frame
++   (fs_exists leaf ~1.7% of busy samples, plus syscall tail).
++   Single-entry 1s TTL: a branch checkout shows in the footer at
++   most a second late, the same order as the refresh cadence
++   that updates the rest of the vcs label. *)
++let git_branch_cache : (string * float * string option) option ref =
++  ref None
++
++let git_branch directory =
++  let now = Unix.gettimeofday () in
++  match !git_branch_cache with
++  | Some (cached_dir, at, branch)
++    when cached_dir = directory && now -. at < 1.0 ->
++      branch
++  | _ ->
++      let branch = git_branch_uncached directory in
++      git_branch_cache := Some (directory, now, branch);
++      branch
++
+ (* [prefix] items are (visible, styled) footer-slot segments shown
+    left of the usage in the right cluster: the live-work pill
+    ("⠋ 3 working") and goal status (prompt_footer.rs order: pill,
+diff --git a/tui_app.ml b/tui_app.ml
+index b31c0a1..abadb3e 100644
+--- a/tui_app.ml
++++ b/tui_app.ml
+@@ -15992,6 +15992,18 @@ let current_input_mode state =
+   else if state.input.autocomplete <> None then "autocomplete"
+   else "base"
+ 
++(* ids of built-in commands that are not key-only: plugin layers
++   never claim them. Was a List.exists over default_commands for
++   every command, twice per keypress (komodo plugin-bound-cache,
++   prof wrappers dropped; bound event cache already in lion). *)
++let default_command_ids : (string, unit) Hashtbl.t =
++  let table = Hashtbl.create 256 in
++  List.iter
++    (fun (d : Tui_dialog.command) ->
++      if not d.key_only then Hashtbl.replace table d.id ())
++    Tui_dialog.default_commands;
++  table
++
+ let plugin_command_for_key state event =
+   match event_key_string event with
+   | None -> None
+@@ -16000,10 +16012,7 @@ let plugin_command_for_key state event =
+       let matches (c : Tui_dialog.command) =
+         c.enabled && c.layer_enabled && c.layer_target_active
+         && (c.layer_mode = "global" || c.layer_mode = mode)
+-        && not
+-             (List.exists
+-                (fun (d : Tui_dialog.command) -> d.id = c.id && not d.key_only)
+-                Tui_dialog.default_commands)
++        && not (Hashtbl.mem default_command_ids c.id)
+         &&
+         let configured = Tui_keybind.keys_for state.screens.keybinds c.id in
+         if c.key_only then
+@@ -16013,12 +16022,18 @@ let plugin_command_for_key state event =
+           List.exists (fun bound -> Tui_keybind.key_equal bound key) configured
+         else c.shortcut <> "" && Tui_keybind.key_equal c.shortcut key
+       in
+-      state.commands
+-      |> List.filter matches
+-      |> List.sort
+-        (fun (a : Tui_dialog.command) (b : Tui_dialog.command) ->
+-          compare b.layer_priority a.layer_priority)
+-      |> (function [] -> None | command :: _ -> Some command)
++      (* highest layer_priority wins, first registered on ties:
++         the old filter+stable-sort+head, without allocating *)
++      List.fold_left
++        (fun best (c : Tui_dialog.command) ->
++          if not (matches c) then best
++          else
++            match best with
++            | Some (b : Tui_dialog.command)
++              when b.layer_priority >= c.layer_priority ->
++                best
++            | _ -> Some c)
++        None state.commands
+ 
+ let step_tabs_key state key =
+   if not state.session_tabs_enabled then (state, Continue)
+@@ -18572,6 +18587,31 @@ let autocomplete_lines ?color ?(max_rows = 10) ~width state =
+ (* Prompt area from the input state: multiline textarea lines
+    (maxHeight max(6, height/3), component/prompt), metadata row,
+    bottomLeft ╹. Same border/padding/background as Tui.prompt_lines. *)
++(* Prompt bottom border: a pure function of width, color
++   enablement and the raised bg it is drawn in, rebuilt as a
++   width-long glyph concat every frame. Single-entry memo,
++   shared by the prompt and find bar (same shape). *)
++let prompt_bottom_cache :
++    ((int * bool * Tui_theme.color) * string) option ref =
++  ref None
++
++let prompt_bottom_line ?color ~width ~bg state =
++  let enabled =
++    Option.value color ~default:(tui state).Tui.color_enabled
++  in
++  let key = (width, enabled, bg) in
++  match !prompt_bottom_cache with
++  | Some (cached_key, line) when cached_key = key -> line
++  | _ ->
++      let line =
++        styled ?color state ~fg:bg
++          ("\u{2579}"
++          ^ String.concat ""
++              (List.init (max 0 (width - 1)) (fun _ -> "\u{2580}")))
++      in
++      prompt_bottom_cache := Some (key, line);
++      line
++
+ let prompt_lines ?color ~width ~height:_height state =
+   let tui = tui state in
+   let theme = tui.Tui.theme in
+@@ -18716,9 +18756,8 @@ let prompt_lines ?color ~width ~height:_height state =
+     Tui.metadata_layout ~width:inner
+       ~terminal_width:state.live.app.width tui
+   in
+-  let metadata_visible =
+-    Tui.truncate inner (Tui.metadata_layout_text metadata_layout)
+-  in
++  let metadata_text = Tui.metadata_layout_text metadata_layout in
++  let metadata_visible = Tui.truncate inner metadata_text in
+   (* component/prompt: textarea padding rows above/below the input;
+      placeholder shows only while the input is empty, typing replaces
+      it (textarea placeholder semantics) *)
+@@ -18726,14 +18765,12 @@ let prompt_lines ?color ~width ~height:_height state =
+   @ [
+       line "" "";
+       line metadata_visible
+-        (if metadata_visible = Tui.metadata_layout_text metadata_layout then
++        (if metadata_visible = metadata_text then
+            Tui.metadata_segments_layout ?color ~muted:leader_muted tui
+              metadata_layout
+          else
+            styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
+-      styled ?color state ~fg:bg
+-        ("╹"
+-        ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
++      prompt_bottom_line ?color ~width ~bg state;
+     ]
+ 
+ 
+@@ -18816,8 +18853,7 @@ let find_bar_lines ?color ~width state =
+     line query_visible query_rendered;
+     line "" "";
+     line counter_visible counter_rendered;
+-    styled ?color state ~fg:bg
+-      ("╹" ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
++    prompt_bottom_line ?color ~width ~bg state;
+   ]
+ 
+ (* FindBar footer: enter next / shift+enter previous (width >=
+@@ -18851,16 +18887,42 @@ let find_footer_lines ?color ~width state =
+    siblings, replace takeover or prepend+children+append, after
+    siblings. Claim text carries the host-extracted JSX layout and
+    ANSI style. *)
++(* slot_compose calls this per slot per frame; the resolution
++   is a pure function of the claims list and the route flags.
++   State updates share the claims list physically while it is
++   unchanged, so identity is the exact invalidation key. The
++   sidebar flag is the layout-derived bool resolve actually
++   consumes, so keying on it is exact whatever layout reads. *)
++let slot_resolved_cache :
++    (((string * string * string) list * bool * bool)
++     * Tui_slot.resolved)
++      option
++      ref =
++  ref None
++
+ let slot_resolved state =
+-  Tui_slot.resolve
+-    ~paths:
+-      (Tui_slot.mounted_paths ~home:(is_home state)
+-         ~sidebar:
+-           (let layout = layout state in
+-            layout.sidebar_width > 0 || layout.sidebar_overlay))
+-    (List.map
+-       (fun (placement, path, text) -> { Tui_slot.placement; path; text })
+-       state.screens.plugin_slot_texts)
++  let home = is_home state in
++  let sidebar =
++    let layout = layout state in
++    layout.sidebar_width > 0 || layout.sidebar_overlay
++  in
++  let texts = state.screens.plugin_slot_texts in
++  match !slot_resolved_cache with
++  | Some ((cached_texts, cached_home, cached_sidebar), resolved)
++    when cached_texts == texts && cached_home = home
++         && cached_sidebar = sidebar ->
++      resolved
++  | _ ->
++      let resolved =
++        Tui_slot.resolve
++          ~paths:(Tui_slot.mounted_paths ~home ~sidebar)
++          (List.map
++             (fun (placement, path, text) ->
++               { Tui_slot.placement; path; text })
++             texts)
++      in
++      slot_resolved_cache := Some ((texts, home, sidebar), resolved);
++      resolved
+ 
+ let slot_compose state path children =
+   Tui_slot.compose_lines (slot_resolved state) path children
+@@ -19929,6 +19991,98 @@ let steer_pending_lines ?color ~width state =
+               entry.pending_text))
+          entries
+ 
++(* --- row-level render memo -------------------------------------
++   A frame rebuilds every row string from scratch: the home
++   background styling below scans each line's width, formats two
++   SGR runs and concatenates, and the body assembly further down
++   pads three columns per row into a fresh Buffer -- for rows
++   that did not change since the last frame (typing changes one
++   prompt row; streaming shifts rows but rarely rewrites them).
++   Both steps are pure functions of their row inputs, so memoize
++   them: an unchanged row comes back as the physically identical
++   string, which also lets the frame diff's same-position check
++   hit the physical shortcut instead of memcmp-ing every row.
++
++   The hash samples length + a few bytes instead of hashing the
++   whole row: a full-string hash walks every byte with a
++   multiply per word, which is the same order of work as the
++   width scan being avoided. Equality is still the full string
++   compare, so a sample collision only costs a bucket scan.
++   Tables are bounded; at the cap the whole table clears (the
++   frame working set is tens of rows and rebuilds next frame).
++   Like the rendered-row cache in Tui_notty these are plain
++   globals on the render path. *)
++let frame_row_sample_hash seed s =
++  let n = String.length s in
++  let byte i = if n = 0 then 0 else Char.code s.[i] in
++  let h = (seed * 131) lxor n in
++  let h = (h * 131) lxor byte 0 in
++  let h = (h * 131) lxor byte (n / 4) in
++  let h = (h * 131) lxor byte (n / 2) in
++  let h = (h * 131) lxor byte ((3 * n) / 4) in
++  let h = (h * 131) lxor byte (max 0 (n - 1)) in
++  h
++
++type home_bg_entry = {
++  hb_width : int;
++  hb_enabled : bool;
++  hb_bg : Tui_theme.color;
++  hb_line : string;
++  hb_row : string;
++}
++
++let home_bg_cache : home_bg_entry list array = Array.make 2048 []
++let home_bg_cache_len = ref 0
++
++(* One home row under the full-screen background: the styled
++   line plus styled padding to [width]. Pure in
++   (width, enabled, bg, line). *)
++let home_bg_row ~width ~enabled ~bg line =
++  let build () =
++    let visible = Tui.text_width line in
++    Tui_theme.style ~enabled ~bg line
++    ^ Tui_theme.style ~enabled ~bg
++        (String.make (max 0 (width - visible)) ' ')
++  in
++  if String.length line > 4096 then build ()
++  else
++    let bucket =
++      frame_row_sample_hash
++        (width lxor (bg.Tui_theme.r lsl 8) lxor (bg.Tui_theme.g lsl 16)
++         lxor (bg.Tui_theme.b lsl 24) lxor bg.Tui_theme.a
++         lxor if enabled then 1 else 0)
++        line
++      land 2047
++    in
++    let rec find = function
++      | [] -> None
++      | e :: rest ->
++          if
++            e.hb_width = width && e.hb_enabled = enabled
++            && e.hb_bg = bg && (e.hb_line == line || e.hb_line = line)
++          then Some e.hb_row
++          else find rest
++    in
++    match find home_bg_cache.(bucket) with
++    | Some row -> row
++    | None ->
++        let row = build () in
++        if !home_bg_cache_len >= 4096 then begin
++          Array.fill home_bg_cache 0 (Array.length home_bg_cache) [];
++          home_bg_cache_len := 0
++        end;
++        home_bg_cache.(bucket) <-
++          {
++            hb_width = width;
++            hb_enabled = enabled;
++            hb_bg = bg;
++            hb_line = line;
++            hb_row = row;
++          }
++          :: home_bg_cache.(bucket);
++        incr home_bg_cache_len;
++        row
++
+ let content_lines_inner ?color ?terminal_width ?terminal_height ~width
+     ~height state =
+   let terminal_width = Option.value terminal_width ~default:width in
+@@ -19958,11 +20112,11 @@ let content_lines_inner ?color ?terminal_width ?terminal_height ~width
+     let center_prompt lines =
+       if prompt_width = width then lines
+       else
+-        List.map
+-          (fun line ->
+-            String.make prompt_left ' ' ^ line
+-            ^ String.make (max 0 (width - prompt_left - prompt_width)) ' ')
+-          lines
++        let left_pad = String.make prompt_left ' ' in
++        let right_pad =
++          String.make (max 0 (width - prompt_left - prompt_width)) ' '
++        in
++        List.map (fun line -> left_pad ^ line ^ right_pad) lines
+     in
+     (* prompt unmounted under form/permission/dialog: a stale
+        autocomplete must not overlay the transcript *)
+@@ -20480,12 +20634,11 @@ let content_lines_inner ?color ?terminal_width ?terminal_height ~width
+       in
+       (* routes/home.tsx: full-screen background.base *)
+       let theme = (tui state).Tui.theme in
++      let enabled =
++        Option.value color ~default:(tui state).Tui.color_enabled
++      in
+       List.map
+-        (fun line ->
+-          let visible = Tui.text_width line in
+-          styled ?color state ~bg:theme.background_base line
+-          ^ styled ?color state ~bg:theme.background_base
+-              (String.make (max 0 (width - visible)) ' '))
++        (home_bg_row ~width ~enabled ~bg:theme.background_base)
+         lines
+     else
+       let composer_top = slot_compose state "session.composer.top" [] in
+@@ -20681,19 +20834,106 @@ let content_lines ?color ?terminal_width ?terminal_height ~width ~height
+ 
+ (* --- feature-plugin panel rendering --- *)
+ 
++(* One width scan in the fits case: truncate-then-remeasure
++   scanned every column of every row twice per frame. *)
+ let pad_line width line =
+-  let line = Tui.truncate width line in
+-  let missing = width - Tui.text_width line in
+-  if missing <= 0 then line else line ^ String.make missing ' '
++  let w = Tui.text_width line in
++  if w <= width then
++    if w = width then line else line ^ String.make (width - w) ' '
++  else
++    let line = Tui.truncate width line in
++    let missing = width - Tui.text_width line in
++    if missing <= 0 then line else line ^ String.make missing ' '
+ 
+ (* Append [pad_line width line] to [buf] without the intermediate
+    padded-string copies: frame assembly pads three columns per
+    row, and the copies were a top frame allocator. *)
+ let pad_line_to buf width line =
+-  let line = Tui.truncate width line in
+-  Buffer.add_string buf line;
+-  let missing = width - Tui.text_width line in
+-  if missing > 0 then Buffer.add_string buf (String.make missing ' ')
++  let w = Tui.text_width line in
++  if w <= width then begin
++    Buffer.add_string buf line;
++    if w < width then Buffer.add_string buf (String.make (width - w) ' ')
++  end
++  else begin
++    let line = Tui.truncate width line in
++    Buffer.add_string buf line;
++    let missing = width - Tui.text_width line in
++    if missing > 0 then Buffer.add_string buf (String.make missing ' ')
++  end
++
++type composed_row_entry = {
++  cr_tabs_w : int;
++  cr_content_w : int;
++  cr_sidebar_w : int;
++  cr_tabs : string;
++  cr_content : string;
++  cr_sidebar : string;
++  cr_row : string;
++}
++
++let composed_row_cache : composed_row_entry list array =
++  Array.make 4096 []
++
++let composed_row_cache_len = ref 0
++
++let composed_row ~tabs_w ~content_w ~sidebar_w tabs content sidebar =
++  let build () =
++    let buf = Buffer.create (tabs_w + content_w + sidebar_w + 64) in
++    pad_line_to buf tabs_w tabs;
++    pad_line_to buf content_w content;
++    pad_line_to buf sidebar_w sidebar;
++    Buffer.contents buf
++  in
++  if
++    String.length tabs + String.length content
++    + String.length sidebar > 8192
++  then build ()
++  else
++    let seed =
++      tabs_w lxor (content_w lsl 10) lxor (sidebar_w lsl 20)
++    in
++    let bucket =
++      frame_row_sample_hash
++        (frame_row_sample_hash
++           (frame_row_sample_hash seed tabs)
++           content)
++        sidebar
++      land 4095
++    in
++    let rec find = function
++      | [] -> None
++      | e :: rest ->
++          if
++            e.cr_tabs_w = tabs_w && e.cr_content_w = content_w
++            && e.cr_sidebar_w = sidebar_w
++            && (e.cr_tabs == tabs || e.cr_tabs = tabs)
++            && (e.cr_content == content || e.cr_content = content)
++            && (e.cr_sidebar == sidebar || e.cr_sidebar = sidebar)
++          then Some e.cr_row
++          else find rest
++    in
++    match find composed_row_cache.(bucket) with
++    | Some row -> row
++    | None ->
++        let row = build () in
++        if !composed_row_cache_len >= 8192 then begin
++          Array.fill composed_row_cache 0
++            (Array.length composed_row_cache) [];
++          composed_row_cache_len := 0
++        end;
++        composed_row_cache.(bucket) <-
++          {
++            cr_tabs_w = tabs_w;
++            cr_content_w = content_w;
++            cr_sidebar_w = sidebar_w;
++            cr_tabs = tabs;
++            cr_content = content;
++            cr_sidebar = sidebar;
++            cr_row = row;
++          }
++          :: composed_row_cache.(bucket);
++        incr composed_row_cache_len;
++        row
+ 
+ let diff_visible_files state =
+   let files = state.screens.diff_files in
+@@ -21669,13 +21909,12 @@ let render_lines_base ?color ~width ~height state =
+         in
+         let body =
+           List.init body_height (fun i ->
+-              let buf = Buffer.create (width + 64) in
+-              pad_line_to buf layout.tabs_width (nth_or_empty tabs_arr i);
+-              pad_line_to buf layout.content_width
+-                (nth_or_empty content_arr i);
+-              pad_line_to buf layout.sidebar_width
+-                (nth_or_empty sidebar_arr i);
+-              Buffer.contents buf)
++              composed_row ~tabs_w:layout.tabs_width
++                ~content_w:layout.content_width
++                ~sidebar_w:layout.sidebar_width
++                (nth_or_empty tabs_arr i)
++                (nth_or_empty content_arr i)
++                (nth_or_empty sidebar_arr i))
+         in
+         if not layout.sidebar_overlay then body
+         else
+@@ -31549,6 +31788,29 @@ let image_of_state state =
+           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
+             ~theme ~width ~height state.toast_queue base))
+ 
++(* The common frame needs no image at all: with no connect
++   view, panel, dialog, pip or session scrollbar, and no toast
++   on screen, image_of_state is exactly the base lines under
++   the theme background (the toast overlay's exact crop is
++   reproduced by the single-row render in Tui_notty). Hand
++   those lines to the row diff directly and skip building the
++   image tree and re-rendering every row of it each frame.
++   Anything else returns None and takes the image path. *)
++let frame_lines_of_state state =
++  match (state.connect_view, state.panel, state.dialog) with
++  | None, None, None
++    when state.pip_item = None
++         && not state.screens.session_scrollbar
++         && state.toast_queue.Tui_screens.current = None
++         && width state > 0 && height state > 0 ->
++      let width = width state and height = height state in
++      let theme = (tui state).Tui.theme in
++      Some
++        ( Tui_notty.notty_color theme.background_base,
++          render_lines ~width ~height
++            { state with toast_queue = Tui_screens.toast_empty } )
++  | _ -> None
++
+ (* Kitty/Sixel escape overlay for the image preview dialog, to be
+    written after the cell frame; [None] on the blocks protocol or
+    when no preview is open. *)
+diff --git a/tui_data.ml b/tui_data.ml
+index c3fc995..dd15e83 100644
+--- a/tui_data.ml
++++ b/tui_data.ml
+@@ -274,7 +274,9 @@ let update_state_async check =
+       (Thread.create
+          (fun () ->
+            let state =
+-             try update_state_of_check check
++             try
++               Tui_util.timing_span "screens.update_check" (fun () ->
++                   update_state_of_check check)
+              with _ -> Tui_screens.Update_current
+            in
+            Mutex.lock update_cache_mutex;
+@@ -1417,14 +1419,62 @@ let stats_number value =
+     format (value /. 1_000_000_000.) "B"
+   else format (value /. 1_000_000_000_000.) "T"
+ 
+-let stats_lines_of store =
+-  let sessions = Session_store.list store ~limit:100000 () in
++(* Whole-store stats scan, cached and off the build path.
++   The scan materializes every session history (load_uncached);
++   at 800 sessions / 32k messages it measured 40.7s CPU, and it
++   ran twice per build_data.full (lines + input), holding the
++   build mutex the whole time -- startup data never landed and
++   the CPU burn starved frame/catalog/turn assembly, reading as
++   a ~22s load on a real HOME. One combined pass now runs on a
++   background thread, keyed by a metadata fingerprint (count,
++   updated sum, token sum); builds return the last snapshot
++   (empty before the first lands) and the next refresh picks
++   the fresh one up. Values are identical to the old scans. *)
++type stats_snapshot = {
++  stats_lines : string list;
++  stats_input : Tui_feature.stats_input;
++}
++
++let stats_cache : (string * stats_snapshot) option ref = ref None
++let stats_computing = ref false
++let stats_mutex = Mutex.create ()
++
++let stats_fingerprint sessions =
++  let updated = ref 0L and tokens = ref 0 in
++  List.iter
++    (fun (s : Session.t) ->
++      updated := Int64.add !updated s.time_updated;
++      tokens :=
++        !tokens + s.tokens.input + s.tokens.output + s.tokens.reasoning
++        + s.tokens.cache_read + s.tokens.cache_write)
++    sessions;
++  Printf.sprintf "%d:%Ld:%d" (List.length sessions) !updated !tokens
++
++let compute_stats_scan store sessions =
++  let now = Unix.localtime (Unix.gettimeofday ()) in
++  let jan1 =
++    Unix.mktime
++      {
++        now with
++        Unix.tm_mon = 0;
++        tm_mday = 1;
++        tm_hour = 0;
++        tm_min = 0;
++        tm_sec = 0;
++      }
++  in
++  let from_ms = fst jan1 *. 1000. in
++  let to_ms = Unix.gettimeofday () *. 1000. in
++  let in_range ms =
++    let ms = Int64.to_float ms in
++    ms >= from_ms && ms < to_ms
++  in
+   let tokens = ref 0. in
++  let range_tokens = ref 0. in
+   let days = Hashtbl.create 64 in
++  let activity = Hashtbl.create 64 in
+   List.iter
+     (fun (listed : Session.t) ->
+-      (* listed may be metadata; scan history uncached, one
+-         session at a time, without pinning it in the store *)
+       let session =
+         Option.value
+           (Session_store.load_uncached store listed.Session.id)
+@@ -1433,43 +1483,345 @@ let stats_lines_of store =
+       List.iter
+         (function
+           | Message.Assistant message ->
+-              (match message.tokens with
+-               | Some t ->
+-                   tokens :=
+-                     !tokens +. t.Message.input +. t.output
+-                     +. t.reasoning +. t.cache_read +. t.cache_write
+-               | None -> ());
++              let message_tokens =
++                match message.tokens with
++                | Some t ->
++                    t.Message.input +. t.output +. t.reasoning
++                    +. t.cache_read +. t.cache_write
++                | None -> 0.
++              in
++              tokens := !tokens +. message_tokens;
+               let day =
+                 Int64.to_float message.base.time_created
+                 /. 86_400_000.
+                 |> int_of_float
+               in
+-              Hashtbl.replace days day ()
++              Hashtbl.replace days day ();
++              if in_range message.base.time_created then begin
++                range_tokens := !range_tokens +. message_tokens;
++                let lt =
++                  Unix.localtime
++                    (Int64.to_float message.base.time_created /. 1000.)
++                in
++                let date =
++                  Printf.sprintf "%04d-%02d-%02d" (lt.tm_year + 1900)
++                    (lt.tm_mon + 1) lt.tm_mday
++                in
++                Hashtbl.replace activity date
++                  (1
++                  + Option.value (Hashtbl.find_opt activity date)
++                      ~default:0)
++              end
+           | _ -> ())
+         (Session.history session))
+     sessions;
+-  if sessions = [] then []
++  let sorted_days =
++    Hashtbl.fold (fun day () acc -> day :: acc) days []
++    |> List.sort compare
++  in
++  let best_streak =
++    let rec go best current = function
++      | [] -> max best current
++      | [ _ ] -> max best current
++      | a :: (b :: _ as rest) ->
++          if b = a + 1 then go best (current + 1) rest
++          else go (max best current) 1 rest
++    in
++    match sorted_days with [] -> 0 | _ -> go 1 1 sorted_days
++  in
++  let lines =
++    if sessions = [] then []
++    else
++      [
++        "TOKENS " ^ stats_number !tokens;
++        Printf.sprintf "best streak %d" best_streak;
++        Printf.sprintf "active days %d" (List.length sorted_days);
++        Printf.sprintf "sessions %d" (List.length sessions);
++      ]
++  in
++  let activity_days =
++    Hashtbl.fold (fun day steps acc -> (day, steps) :: acc) activity []
++    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
++  in
++  let ordinal_of_day day =
++    let y = int_of_string (String.sub day 0 4) in
++    let m = int_of_string (String.sub day 5 2) in
++    let d = int_of_string (String.sub day 8 2) in
++    Stats_debug.days_from_civil y m d
++  in
++  let streak =
++    let rec go best run prev = function
++      | [] -> max best run
++      | (day, _) :: rest ->
++          let ordinal = ordinal_of_day day in
++          let run = if prev = Some (ordinal - 1) then run + 1 else 1 in
++          go (max best run) run (Some ordinal) rest
++    in
++    go 0 0 None activity_days
++  in
++  let counted_sessions =
++    List.filter
++      (fun (s : Session.t) -> s.parentID = None && in_range s.time_created)
++      sessions
++  in
++  {
++    stats_lines = lines;
++    stats_input =
++      {
++        Tui_feature.tokens = !range_tokens;
++        streak;
++        active_days = List.length activity_days;
++        sessions = List.length counted_sessions;
++        activity =
++          List.map
++            (fun (date, steps) -> { Stats_debug.date; steps })
++            activity_days;
++        range_from_ms = from_ms;
++        range_to_ms = to_ms;
++      };
++  }
++
++let stats_last_check = ref 0.
++
++(* Aggregate in sqlite instead of materializing histories:
++   days/activity are indexed-column queries (~50ms at 32k
++   messages); the token sums json_extract the assistant rows
++   (~1.5s CPU in the sqlite child at 16k rows, vs 40.7s for
++   the OCaml scan). Any failure, or a DB session count above
++   the store listing (the DB holds rows this store does not
++   list: remote/other store), falls back to the scan. A count
++   BELOW the listing is the normal startup shape -- unsaved
++   draft sessions sit in the listing with no DB row -- and
++   must not veto the fast path: the aggregates cover every
++   persisted message, drafts contribute none. (The old exact
++   equality check made one draft force a full-history scan:
++   ~1500 sqlite round trips at startup.) *)
++let compute_stats_sql sessions =
++  let db = (Platform.Paths.current ()).Platform.Paths.db in
++  if not (Sys.file_exists db) then None
+   else
+-    let sorted_days =
+-      Hashtbl.fold (fun day () acc -> day :: acc) days []
+-      |> List.sort compare
++    let now = Unix.localtime (Unix.gettimeofday ()) in
++    let jan1 =
++      Unix.mktime
++        {
++          now with
++          Unix.tm_mon = 0;
++          tm_mday = 1;
++          tm_hour = 0;
++          tm_min = 0;
++          tm_sec = 0;
++        }
+     in
+-    let best_streak =
+-      let rec go best current = function
+-        | [] -> max best current
+-        | [ _ ] -> max best current
+-        | a :: (b :: _ as rest) ->
+-            if b = a + 1 then go best (current + 1) rest
+-            else go (max best current) 1 rest
+-      in
+-      match sorted_days with [] -> 0 | _ -> go 1 1 sorted_days
++    let from_ms = fst jan1 *. 1000. in
++    let to_ms = Unix.gettimeofday () *. 1000. in
++    let token_sum =
++      "coalesce(sum(coalesce(json_extract(data,'$.tokens.input'),0)"
++      ^ "+coalesce(json_extract(data,'$.tokens.output'),0)"
++      ^ "+coalesce(json_extract(data,'$.tokens.reasoning'),0)"
++      ^ "+coalesce(json_extract(data,'$.tokens.cache.read'),0)"
++      ^ "+coalesce(json_extract(data,'$.tokens.cache.write'),0)),0)"
++    in
++    let range =
++      Printf.sprintf "time_created >= %.0f and time_created < %.0f"
++        from_ms to_ms
++    in
++    let query =
++      String.concat "\n"
++        [
++          "select 'TOKENS', " ^ token_sum
++          ^ " from session_message where type='assistant';";
++          "select 'RTOKENS', " ^ token_sum
++          ^ " from session_message where type='assistant' and " ^ range
++          ^ ";";
++          "select 'DAY', cast(time_created/86400000 as integer) \
++           from session_message where type='assistant' group by 2;";
++          "select 'ACT', date(time_created/1000,'unixepoch','localtime'), \
++           count(*) from session_message where type='assistant' and "
++          ^ range ^ " group by 2;";
++          "select 'COUNT', count(*) from session_v2;";
++          "select 'RCOUNT', count(*) from session_v2 \
++           where parent_id is null and " ^ range ^ ";";
++        ]
+     in
+-    [
+-      "TOKENS " ^ stats_number !tokens;
+-      Printf.sprintf "best streak %d" best_streak;
+-      Printf.sprintf "active days %d" (List.length sorted_days);
+-      Printf.sprintf "sessions %d" (List.length sessions);
+-    ]
++    let read_all channel =
++      let buffer = Buffer.create 4096 in
++      (try
++         while true do
++           Buffer.add_channel buffer channel 4096
++         done
++       with End_of_file -> ());
++      Buffer.contents buffer
++    in
++    match
++      Unix.open_process_args_in "sqlite3"
++        [|
++          "sqlite3"; "-readonly"; "-batch"; "-noheader"; "-list";
++          "-separator"; "\t"; db; query;
++        |]
++    with
++    | exception _ -> None
++    | channel -> (
++        let output = read_all channel in
++        match Unix.close_process_in channel with
++        | Unix.WEXITED 0 -> (
++            let tokens = ref None and range_tokens = ref None in
++            let days = ref [] and activity = ref [] in
++            let count = ref None and range_count = ref None in
++            let ok = ref true in
++            List.iter
++              (fun line ->
++                match String.split_on_char '\t' line with
++                | [ "TOKENS"; value ] ->
++                    tokens := float_of_string_opt value
++                | [ "RTOKENS"; value ] ->
++                    range_tokens := float_of_string_opt value
++                | [ "DAY"; value ] -> (
++                    match int_of_string_opt value with
++                    | Some day -> days := day :: !days
++                    | None -> ok := false)
++                | [ "ACT"; date; steps ] -> (
++                    match int_of_string_opt steps with
++                    | Some steps -> activity := (date, steps) :: !activity
++                    | None -> ok := false)
++                | [ "COUNT"; value ] -> count := int_of_string_opt value
++                | [ "RCOUNT"; value ] ->
++                    range_count := int_of_string_opt value
++                | [ "" ] -> ()
++                | _ -> ok := false)
++              (String.split_on_char '\n' output);
++            match
++              ( !ok, !tokens, !range_tokens, !count, !range_count )
++            with
++            | true, Some tokens, Some range_tokens, Some count,
++              Some range_count
++              when count <= List.length sessions ->
++                let sorted_days = List.sort compare !days in
++                let best_streak =
++                  let rec go best current = function
++                    | [] -> max best current
++                    | [ _ ] -> max best current
++                    | a :: (b :: _ as rest) ->
++                        if b = a + 1 then go best (current + 1) rest
++                        else go (max best current) 1 rest
++                  in
++                  match sorted_days with [] -> 0 | _ -> go 1 1 sorted_days
++                in
++                let activity_days =
++                  List.sort
++                    (fun (a, _) (b, _) -> String.compare a b)
++                    !activity
++                in
++                let ordinal_of_day day =
++                  let y = int_of_string (String.sub day 0 4) in
++                  let m = int_of_string (String.sub day 5 2) in
++                  let d = int_of_string (String.sub day 8 2) in
++                  Stats_debug.days_from_civil y m d
++                in
++                let streak =
++                  let rec go best run prev = function
++                    | [] -> max best run
++                    | (day, _) :: rest ->
++                        let ordinal = ordinal_of_day day in
++                        let run =
++                          if prev = Some (ordinal - 1) then run + 1 else 1
++                        in
++                        go (max best run) run (Some ordinal) rest
++                  in
++                  go 0 0 None activity_days
++                in
++                Some
++                  {
++                    stats_lines =
++                      (if sessions = [] then []
++                       else
++                         [
++                           "TOKENS " ^ stats_number tokens;
++                           Printf.sprintf "best streak %d" best_streak;
++                           Printf.sprintf "active days %d"
++                             (List.length sorted_days);
++                           Printf.sprintf "sessions %d" count;
++                         ]);
++                    stats_input =
++                      {
++                        Tui_feature.tokens = range_tokens;
++                        streak;
++                        active_days = List.length activity_days;
++                        sessions = range_count;
++                        activity =
++                          List.map
++                            (fun (date, steps) ->
++                              { Stats_debug.date; steps })
++                            activity_days;
++                        range_from_ms = from_ms;
++                        range_to_ms = to_ms;
++                      };
++                  }
++            | _ -> None)
++        | _ -> None)
++
++let compute_stats store sessions =
++  match
++    Tui_util.timing_span "stats.sql" (fun () -> compute_stats_sql sessions)
++  with
++  | Some snapshot -> snapshot
++  | None ->
++      Tui_util.timing_span "stats.scan_fallback" (fun () ->
++          compute_stats_scan store sessions)
++
++let stats_snapshot_of store =
++  (* Builds come in bursts (startup full, refresh, dialog);
++     re-listing 100k metadata rows to fingerprint each one
++     measured 214ms at 800 sessions, twice per build. A
++     snapshot younger than 5s is served without re-checking. *)
++  let now = Unix.gettimeofday () in
++  Mutex.lock stats_mutex;
++  let recent =
++    match !stats_cache with
++    | Some (_, snapshot) when now -. !stats_last_check < 5. ->
++        Some snapshot
++    | _ -> None
++  in
++  Mutex.unlock stats_mutex;
++  match recent with
++  | Some snapshot -> Some snapshot
++  | None ->
++  stats_last_check := now;
++  let sessions = Session_store.list store ~limit:100000 () in
++  let fingerprint = stats_fingerprint sessions in
++  Mutex.lock stats_mutex;
++  let cached = !stats_cache in
++  let fresh =
++    match cached with
++    | Some (cached_fingerprint, snapshot)
++      when cached_fingerprint = fingerprint ->
++        Some snapshot
++    | _ -> None
++  in
++  let spawn = fresh = None && not !stats_computing in
++  if spawn then stats_computing := true;
++  Mutex.unlock stats_mutex;
++  if spawn then
++    ignore
++      (Thread.create
++         (fun () ->
++           let snapshot =
++             try Some (compute_stats store sessions) with _ -> None
++           in
++           Mutex.lock stats_mutex;
++           (match snapshot with
++            | Some snapshot -> stats_cache := Some (fingerprint, snapshot)
++            | None -> ());
++           stats_computing := false;
++           Mutex.unlock stats_mutex)
++         ());
++  match fresh with
++  | Some _ as snapshot -> snapshot
++  | None -> Option.map snd cached
++
++let stats_lines_of store =
++  match stats_snapshot_of store with
++  | Some snapshot -> snapshot.stats_lines
++  | None -> []
+ 
+ (* diff-viewer working source: git diff HEAD in the session
+    directory (vcs.diff mode working, context 12). Empty outside
+@@ -2117,25 +2469,9 @@ let turn_diff_files ~history ~active ~snapshot () =
+ (* stats page: experimental.session.stats from Jan 1 local,
+    tools none. *)
+ let stats_input_of_store store =
+-  let now = Unix.localtime (Unix.gettimeofday ()) in
+-  let jan1 =
+-    Unix.mktime
+-      {
+-        now with
+-        Unix.tm_mon = 0;
+-        tm_mday = 1;
+-        tm_hour = 0;
+-        tm_min = 0;
+-        tm_sec = 0;
+-      }
+-  in
+-  let from_ms = fst jan1 *. 1000. in
+-  let to_ms = Unix.gettimeofday () *. 1000. in
+-  Tui_feature.stats_of_sessions
+-    ~load_history:(fun (listed : Session.t) ->
+-      Session_store.load_uncached store listed.Session.id)
+-    ~from_ms ~to_ms
+-    (Session_store.list store ~limit:100000 ())
++  Option.map
++    (fun snapshot -> snapshot.stats_input)
++    (stats_snapshot_of store)
+ 
+ (* config/index.tsx leader.timeout / v1 leader_timeout:
+    Schema.Int > 0, default 2000; invalid values fall back *)
+@@ -2156,16 +2492,20 @@ let leader_timeout_of_config config =
+ 
+ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+     ?(terminal_lines = []) ?(light = false) env =
+-  let config = Tui_effects.load_config (tui_config_path env.paths) in
++  let config =
++    Tui_util.timing_span "screens.load_config" (fun () ->
++        Tui_effects.load_config (tui_config_path env.paths))
++  in
+   let sessions =
+-    open_sessions_of_store ~directory:env.directory
+-      ?project_info:env.project_info
+-      ?current_id:env.current_session_id
+-      ~tabs:
+-        (match env.current_session_id with
+-         | Some id -> [ id ]
+-         | None -> [])
+-      env.store
++    Tui_util.timing_span "screens.open_sessions" (fun () ->
++        open_sessions_of_store ~directory:env.directory
++          ?project_info:env.project_info
++          ?current_id:env.current_session_id
++          ~tabs:
++            (match env.current_session_id with
++             | Some id -> [ id ]
++             | None -> [])
++          env.store)
+   in
+   (* light = first frame: diff/stats git+store scans land with
+      the startup refresh, like the original reactive stores *)
+@@ -2226,7 +2566,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+   in
+   let stats_input =
+     if light then None
+-    else timed "screens.stats_input" (fun () -> Some (stats_input_of_store env.store))
++    else timed "screens.stats_input" (fun () -> stats_input_of_store env.store)
+   in
+   let diff_branches =
+     if light then []
+@@ -2236,8 +2576,9 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+               diff_branches_of env.directory))
+   in
+   let open_projects =
+-    open_projects_of ?project_info:env.project_info ~directory:env.directory
+-      sessions
++    Tui_util.timing_span "screens.open_projects" (fun () ->
++        open_projects_of ?project_info:env.project_info
++          ~directory:env.directory sessions)
+   in
+   {
+     Tui_screens.default_data with
+@@ -2342,7 +2683,8 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+     diff_source_detail;
+     diff_loading = light;
+     plugin_entries =
+-      (let targets_of json =
++      (Tui_util.timing_span "screens.plugin_entries" (fun () ->
++       let targets_of json =
+          match Json.find "plugins" json with
+          | Some (Json.Array entries) ->
+              List.filter_map
+@@ -2374,7 +2716,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+                        && not (enabled id) ->
+                     { entry with status = "inactive" }
+                 | _ -> entry)
+-              (Tui_feature.plugin_entries_of_infos plugin_infos)));
++              (Tui_feature.plugin_entries_of_infos plugin_infos))));
+     stats_input;
+     keybinds =
+       Tui_keybind.resolve
+diff --git a/tui_keybind.ml b/tui_keybind.ml
+index 663e5e7..8fa8649 100644
+--- a/tui_keybind.ml
++++ b/tui_keybind.ml
+@@ -538,12 +538,39 @@ let key_equal a b = normalize_key a = normalize_key b
+ (* A binding key matches a canonical event key ("ctrl+p", "shift+tab",
+    "return", "escape", "pageup", a plain character, ...). Leader
+    bindings only match in the leader layer, via [leader_command]. *)
++(* Normalized non-leader keys per name, cached by bindings
++   identity (komodo keybind-cache second half; lion 192 already
++   carries the keys_for table and allocation-free normalize).
++   First definition wins, as keys_for. *)
++let matches_cache :
++    ((string * string list) list * (string, string list) Hashtbl.t)
++    option
++    ref =
++  ref None
++
+ let matches bindings name key =
+-  List.exists
+-    (fun bound ->
+-      key_equal bound key
+-      && not (String.starts_with ~prefix:"<leader>" bound))
+-    (keys_for bindings name)
++  let table =
++    match !matches_cache with
++    | Some (cached, table) when cached == bindings -> table
++    | _ ->
++        let table = Hashtbl.create 256 in
++        List.iter
++          (fun (name, keys) ->
++            if not (Hashtbl.mem table name) then
++              Hashtbl.add table name
++                (List.filter_map
++                   (fun bound ->
++                     if String.starts_with ~prefix:"<leader>" bound
++                     then None
++                     else Some (normalize_key bound))
++                   keys))
++          bindings;
++        matches_cache := Some (bindings, table);
++        table
++  in
++  match Hashtbl.find_opt table name with
++  | None -> false
++  | Some keys -> List.mem (normalize_key key) keys
+ 
+ (* Leader layer: the key after the leader resolves to the command
+    whose binding is <leader><key> (first definition wins, matching
+diff --git a/tui_notty.ml b/tui_notty.ml
+index 600ac73..d81309f 100644
+--- a/tui_notty.ml
++++ b/tui_notty.ml
+@@ -323,17 +323,24 @@ let image_of_line_uncached ?default_bg line =
+    Images are immutable, so sharing is safe. Bounded: clear at
+    4096 entries (a few screens of distinct rows); long lines
+    bypass so one huge row cannot pin the table. *)
++(* Width rides in the cache entry: image_of_lines asked
++   Notty.I.width of every row image every frame, a tree walk
++   per row to recompute a constant of the cached image. *)
+ let line_image_cache :
+-    (string, Notty.A.color option * Notty.I.t) Hashtbl.t =
++    (string, Notty.A.color option * Notty.I.t * int) Hashtbl.t =
+   Hashtbl.create 1024
+ 
+-let image_of_line ?default_bg line =
+-  if String.length line > 4096 then image_of_line_uncached ?default_bg line
++let image_of_line_with_width ?default_bg line =
++  if String.length line > 4096 then
++    let image = image_of_line_uncached ?default_bg line in
++    (image, Notty.I.width image)
+   else
+     match Hashtbl.find_opt line_image_cache line with
+-    | Some (cached_bg, image) when cached_bg = default_bg -> image
++    | Some (cached_bg, image, width) when cached_bg = default_bg ->
++        (image, width)
+     | _ ->
+         let image = image_of_line_uncached ?default_bg line in
++        let width = Notty.I.width image in
+         (* evict half instead of clear-all: switching between two
+            long sessions alternates two row sets, and clear-all
+            made every switch re-parse every row's ANSI *)
+@@ -348,8 +355,11 @@ let image_of_line ?default_bg line =
+               else Some value)
+             line_image_cache
+         end;
+-        Hashtbl.replace line_image_cache line (default_bg, image);
+-        image
++        Hashtbl.replace line_image_cache line (default_bg, image, width);
++        (image, width)
++
++let image_of_line ?default_bg line =
++  fst (image_of_line_with_width ?default_bg line)
+ 
+ let notty_color (c : Tui_theme.color) =
+   Notty.A.rgb_888 ~r:(clamp_channel c.r) ~g:(clamp_channel c.g)
+@@ -453,15 +463,13 @@ let link_at_lines lines ~x ~y =
+    a row shrank (dialog close, prompt narrowing, resize). *)
+ let image_of_lines ?default_bg ?width ?height lines =
+   let images =
+-    Tui_util.map_tail (image_of_line ?default_bg) lines
++    Tui_util.map_tail (image_of_line_with_width ?default_bg) lines
+   in
+   let width =
+     match width with
+     | Some width -> max 0 width
+     | None ->
+-        List.fold_left
+-          (fun acc image -> max acc (Notty.I.width image))
+-          0 images
++        List.fold_left (fun acc (_, w) -> max acc w) 0 images
+   in
+   let fill_attr =
+     match default_bg with
+@@ -470,8 +478,8 @@ let image_of_lines ?default_bg ?width ?height lines =
+   in
+   let images =
+     Tui_util.map_tail
+-      (fun image ->
+-        let missing = width - Notty.I.width image in
++      (fun (image, image_width) ->
++        let missing = width - image_width in
+         if missing <= 0 then image
+         else
+           Notty.I.(image <|> char fill_attr ' ' missing 1))
+@@ -628,10 +636,27 @@ let render_to_string ?(cap = Notty.Cap.dumb) ~width ~height image =
+    answer, only terminals known to implement it are wrapped.
+    OPENCODE_SYNC_OUTPUT=1/0 overrides either way; the row diff
+    alone prevents ghosting everywhere else. *)
++(* Capability env vars are launch-time constants (nothing in
++   ococ putenvs them; proxy/TZ putenvs are other names), but
++   synchronized_output/truecolor_terminal re-read about forty
++   of them every frame, term_has allocating a TERM copy per
++   probe. Cache each name's first answer; the reported-capability
++   refs below stay live, so terminal replies still flip the
++   result exactly as before. *)
++let caps_env_cache : (string * string option) list ref = ref []
++
++let caps_getenv name =
++  match List.assoc_opt name !caps_env_cache with
++  | Some value -> value
++  | None ->
++      let value = Sys.getenv_opt name in
++      caps_env_cache := (name, value) :: !caps_env_cache;
++      value
++
+ let env_set name =
+-  match Sys.getenv_opt name with Some "" | None -> false | Some _ -> true
++  match caps_getenv name with Some "" | None -> false | Some _ -> true
+ 
+-let term_name () = Option.value (Sys.getenv_opt "TERM") ~default:""
++let term_name () = Option.value (caps_getenv "TERM") ~default:""
+ 
+ let term_has prefix =
+   let term = term_name () in
+@@ -782,7 +807,7 @@ let caps_query =
+   ^ "\027[c"
+ 
+ let synchronized_output () =
+-  match Sys.getenv_opt "OPENCODE_SYNC_OUTPUT" with
++  match caps_getenv "OPENCODE_SYNC_OUTPUT" with
+   | Some ("1" | "true") -> true
+   | Some ("0" | "false") -> false
+   | _ ->
+@@ -798,7 +823,7 @@ let synchronized_output () =
+                   "contour"; "rio"; "tabby" ]
+               || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+               || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+-              || (match Sys.getenv_opt "TERM_PROGRAM" with
++              || (match caps_getenv "TERM_PROGRAM" with
+                  | Some ("iTerm.app" | "WezTerm" | "ghostty" | "vscode") ->
+                      true
+                  | _ -> false)
+@@ -823,7 +848,7 @@ let synchronized_output () =
+    a full tab-switch frame carries hundreds of them. *)
+ let truecolor_terminal () =
+   if
+-    match Sys.getenv_opt "OPENTUI_FORCE_TRUECOLOR" with
++    match caps_getenv "OPENTUI_FORCE_TRUECOLOR" with
+     | Some ("1" | "true") -> true
+     | _ -> false
+   then true
+@@ -831,7 +856,7 @@ let truecolor_terminal () =
+     false
+   else if !truecolor_reported then true
+   else
+-    match Sys.getenv_opt "COLORTERM" with
++    match caps_getenv "COLORTERM" with
+     | Some ("truecolor" | "24bit" | "yes") -> true
+     | _ ->
+         if remote_session () then false
+@@ -842,7 +867,7 @@ let truecolor_terminal () =
+           || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+           || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+           || env_set "ALACRITTY_WINDOW_ID" || env_set "ALACRITTY_SOCKET"
+-          || (match Sys.getenv_opt "TERM_PROGRAM" with
++          || (match caps_getenv "TERM_PROGRAM" with
+              | Some
+                  ("iTerm.app" | "WezTerm" | "ghostty" | "vscode"
+                  | "WarpTerminal" | "Tabby") ->
+@@ -858,8 +883,8 @@ let quantize_rgb r g b =
+     16 + (36 * quantize_component r) + (6 * quantize_component g)
+     + quantize_component b
+ 
+-let quantize_sgr seq =
+-  if truecolor_terminal () then seq
++let quantize_sgr_with ~truecolor seq =
++  if truecolor then seq
+   else
+     let body = String.sub seq 2 (String.length seq - 3) in
+     let parts = String.split_on_char ';' body in
+@@ -875,13 +900,28 @@ let quantize_sgr seq =
+     in
+     try "\027[" ^ String.concat ";" (go parts) ^ "m" with _ -> seq
+ 
++(* Byte-identical to the per-char version: plain runs move as
++   one substring, and the truecolor env/capability probe (about
++   ten getenv_opt per call) runs once per frame instead of once
++   per SGR sequence. *)
+ let dedup_sgr text =
+   let len = String.length text in
+   let buf = Buffer.create len in
+   let last = ref "" in
++  let truecolor = truecolor_terminal () in
+   let rec go i =
+-    if i < len then
+-      if text.[i] = '\027' && i + 1 < len && text.[i + 1] = '[' then begin
++    if i < len then begin
++      let j = ref i in
++      while
++        !j < len
++        && not
++             (text.[!j] = '\027' && !j + 1 < len && text.[!j + 1] = '[')
++      do
++        incr j
++      done;
++      if !j > i then Buffer.add_substring buf text i (!j - i);
++      if !j < len then begin
++        let i = !j in
+         let rec skip j =
+           if j < len then
+             let c = Char.code text.[j] in
+@@ -891,7 +931,8 @@ let dedup_sgr text =
+         let stop = skip (i + 2) in
+         let seq = String.sub text i (stop - i) in
+         let seq =
+-          if stop > i + 2 && text.[stop - 1] = 'm' then quantize_sgr seq
++          if stop > i + 2 && text.[stop - 1] = 'm' then
++            quantize_sgr_with ~truecolor seq
+           else seq
+         in
+         if stop > i + 2 && text.[stop - 1] = 'm' then begin
+@@ -903,10 +944,7 @@ let dedup_sgr text =
+         else Buffer.add_string buf seq;
+         go stop
+       end
+-      else begin
+-        Buffer.add_char buf text.[i];
+-        go (i + 1)
+-      end
++    end
+   in
+   go 0;
+   Buffer.contents buf
+@@ -917,6 +955,11 @@ type frame_diff = {
+   mutable prev_cursor : (int * int) option;
+   mutable prev_cursor_style : int option;
+   mutable force_full : bool;
++  (* Lines that produced [prev_rows] on the lines path below,
++     with the default background they were rendered under.
++     Cleared by the image path, whose rows have no lines. *)
++  mutable prev_lines : string array;
++  mutable prev_lines_bg : Notty.A.color option;
+ }
+ 
+ let create_frame_diff () =
+@@ -926,6 +969,8 @@ let create_frame_diff () =
+     prev_cursor = None;
+     prev_cursor_style = None;
+     force_full = true;
++    prev_lines = [||];
++    prev_lines_bg = None;
+   }
+ 
+ let invalidate_frame diff = diff.force_full <- true
+@@ -934,22 +979,51 @@ let invalidate_frame diff = diff.force_full <- true
+    text run of every row; that clear-to-default-bg is the ghost
+    band. The row paints the full frame width, so the erase is
+    never needed. *)
++(* Byte-identical, but the plain spans between erases move as
++   substrings; the per-char version's inner [go] was the single
++   hottest compiled leaf in the fix2 frame profile (every row
++   of every frame, ~350 chars through Buffer.add_char). A row
++   with no erase returns physically, no copy at all. *)
+ let strip_erase row =
+   let len = String.length row in
+-  let buf = Buffer.create len in
+-  let rec go i =
+-    if i < len then
+-      if
+-        i + 2 < len
+-        && row.[i] = '\027' && row.[i + 1] = '[' && row.[i + 2] = 'K'
+-      then go (i + 3)
+-      else begin
+-        Buffer.add_char buf row.[i];
+-        go (i + 1)
++  (* erase test inlined: a per-byte closure call here became
++     the hottest leaf in the frame3 profile, replacing the
++     per-char Buffer.add_char it removed *)
++  let first = ref 0 in
++  while
++    !first + 2 < len
++    && not
++         (row.[!first] = '\027' && row.[!first + 1] = '['
++         && row.[!first + 2] = 'K')
++  do
++    incr first
++  done;
++  if !first + 2 >= len then row
++  else begin
++    let buf = Buffer.create len in
++    Buffer.add_substring buf row 0 !first;
++    let rec go i =
++      if i < len then begin
++        let j = ref i in
++        while
++          !j + 2 < len
++          && not
++               (row.[!j] = '\027' && row.[!j + 1] = '['
++               && row.[!j + 2] = 'K')
++        do
++          incr j
++        done;
++        if !j + 2 >= len then
++          Buffer.add_substring buf row i (len - i)
++        else begin
++          if !j > i then Buffer.add_substring buf row i (!j - i);
++          go (!j + 3)
++        end
+       end
+-  in
+-  go 0;
+-  Buffer.contents buf
++    in
++    go (!first + 3);
++    Buffer.contents buf
++  end
+ 
+ let frame_rows ~width ~height image =
+   let buf = Buffer.create (width * 4) in
+@@ -958,6 +1032,79 @@ let frame_rows ~width ~height image =
+       Notty.Render.to_buffer buf Notty.Cap.ansi (0, y) (width, 1) image;
+       strip_erase (Buffer.contents buf))
+ 
++(* --- lines -> rows without the image round trip ---
++
++   The common frame (no dialog/panel/toast/scrollbar/pip) used
++   to pay the whole screen three times over: render_lines
++   builds every row string, image_of_lines hashes each row
++   into the line-image cache and joins the images into a
++   balanced vcat tree, then frame_rows walks that tree once
++   per row, re-formatting every segment's truecolor SGR into
++   a buffer, copying the buffer out, and scanning/copying it
++   again in strip_erase -- for rows that are byte-identical
++   to the previous frame in all but a few positions.
++
++   A rendered row is a pure function of (line, default_bg,
++   width): image_of_lines pads a short row with default_bg
++   spaces to the frame width and the exact crop in the toast
++   overlay only ever crops an over-wide row back to that
++   width, which the single-row render below does in its scan.
++   So render each line on its own, memoize the row string,
++   and let the diff reuse the previous frame's row physically
++   when the line at the same position is unchanged. The row
++   strings are byte-identical to frame_rows over the composed
++   image; the screen diff in the evidence tree checks that
++   against the old path over nested SGR, default background,
++   wide/combining glyphs, controls and random lines. *)
++let rendered_row_of_line ?default_bg ~width line =
++  let image, image_width =
++    image_of_line_with_width ?default_bg line
++  in
++  let fill_attr =
++    match default_bg with
++    | Some color -> Notty.A.(empty ++ bg color)
++    | None -> Notty.A.empty
++  in
++  let image =
++    let missing = width - image_width in
++    if missing <= 0 then image
++    else Notty.I.(image <|> char fill_attr ' ' missing 1)
++  in
++  let buf = Buffer.create (width * 4) in
++  Notty.Render.to_buffer buf Notty.Cap.ansi (0, 0) (width, 1) image;
++  strip_erase (Buffer.contents buf)
++
++(* Same bounds as the line-image cache: evict half at 4096
++   rows, long lines bypass so one huge row cannot pin it. *)
++let rendered_row_cache :
++    (string, Notty.A.color option * int * string) Hashtbl.t =
++  Hashtbl.create 1024
++
++let rendered_row_cached ?default_bg ~width line =
++  if String.length line > 4096 then
++    rendered_row_of_line ?default_bg ~width line
++  else
++    match Hashtbl.find_opt rendered_row_cache line with
++    | Some (cached_bg, cached_width, row)
++      when cached_bg = default_bg && cached_width = width ->
++        row
++    | _ ->
++        let row = rendered_row_of_line ?default_bg ~width line in
++        if Hashtbl.length rendered_row_cache >= 4096 then begin
++          let drop = ref 2048 in
++          Hashtbl.filter_map_inplace
++            (fun _ value ->
++              if !drop > 0 then begin
++                decr drop;
++                None
++              end
++              else Some value)
++            rendered_row_cache
++        end;
++        Hashtbl.replace rendered_row_cache line
++          (default_bg, width, row);
++        row
++
+ (* Span diff within a changed row: a typed character changes one
+    cell of a 160-wide row, but repainting the whole row ships
+    ~350 bytes of padding spaces and truecolor SGR runs to the
+@@ -1048,9 +1195,30 @@ let row_cells row width =
+     tokens;
+   if !ok && !x = width then Some cells else None
+ 
++(* The previous row is re-tokenized every frame as [prev] after
++   being tokenized as [row] the frame before: 160 token records
++   plus 160 substrings per changed row, twice. Cells are never
++   mutated after construction (row_span_output only reads), so
++   caching by (row, width) is safe. Bounded clear at 512 rows. *)
++let row_cells_cache :
++    (string * int, row_cell array option) Hashtbl.t =
++  Hashtbl.create 256
++
++let row_cells_cached row width =
++  match Hashtbl.find_opt row_cells_cache (row, width) with
++  | Some cells -> cells
++  | None ->
++      let cells = row_cells row width in
++      if String.length row <= 8192 then begin
++        if Hashtbl.length row_cells_cache >= 512 then
++          Hashtbl.clear row_cells_cache;
++        Hashtbl.replace row_cells_cache (row, width) cells
++      end;
++      cells
++
+ let row_span_output ~width ~y prev row =
+   let full_row () = Printf.sprintf "\027[%d;1H" (y + 1) ^ row in
+-  match (row_cells prev width, row_cells row width) with
++  match (row_cells_cached prev width, row_cells_cached row width) with
+   | Some prev_cells, Some cells ->
+       let changed x =
+         prev_cells.(x).ctext <> cells.(x).ctext
+@@ -1112,8 +1280,7 @@ let row_span_output ~width ~y prev row =
+           else full_row ())
+   | _ -> full_row ()
+ 
+-let diff_frame_output ?cursor_style diff ~width ~height image ~cursor =
+-  let rows = frame_rows ~width ~height image in
++let diff_rows_output ?cursor_style diff ~width ~height rows ~cursor =
+   let full =
+     diff.force_full || diff.prev_size <> (width, height)
+     || Array.length diff.prev_rows <> height
+@@ -1121,7 +1288,11 @@ let diff_frame_output ?cursor_style diff ~width ~height image ~cursor =
+   let changed =
+     let acc = ref [] in
+     for y = height - 1 downto 0 do
+-      if full || diff.prev_rows.(y) <> rows.(y) then acc := y :: !acc
++      if
++        full
++        || (diff.prev_rows.(y) != rows.(y)
++            && diff.prev_rows.(y) <> rows.(y))
++      then acc := y :: !acc
+     done;
+     !acc
+   in
+@@ -1165,6 +1336,54 @@ let diff_frame_output ?cursor_style diff ~width ~height image ~cursor =
+     dedup_sgr (Buffer.contents buf)
+   end
+ 
++let diff_frame_output ?cursor_style diff ~width ~height image ~cursor =
++  (* Rows from an image have no lines; drop the pairing so the
++     next lines frame cannot reuse a row by position. *)
++  diff.prev_lines <- [||];
++  diff_rows_output ?cursor_style diff ~width ~height
++    (frame_rows ~width ~height image)
++    ~cursor
++
++(* Common-path frame straight from render lines: unchanged
++   lines at the same position reuse the previous row string
++   physically (no hash, no render, no copy), shifted or new
++   lines hit the rendered-row cache, and only a genuinely new
++   line pays the single-row image render. Missing rows are
++   the empty line, which renders as the default-background
++   fill row image_of_lines would have added; extra lines are
++   cropped, as the exact overlay cropped them. *)
++let diff_frame_output_lines ?cursor_style diff ~width ~height
++    ?default_bg lines ~cursor =
++  let lines_arr = Array.make height "" in
++  let rec fill y = function
++    | [] -> ()
++    | line :: rest ->
++        if y < height then begin
++          lines_arr.(y) <- line;
++          fill (y + 1) rest
++        end
++  in
++  fill 0 lines;
++  let reuse =
++    diff.prev_size = (width, height)
++    && Array.length diff.prev_lines = height
++    && Array.length diff.prev_rows = height
++    && diff.prev_lines_bg = default_bg
++  in
++  let rows =
++    Array.init height (fun y ->
++        if
++          reuse
++          && (lines_arr.(y) == diff.prev_lines.(y)
++              || lines_arr.(y) = diff.prev_lines.(y))
++        then
++          diff.prev_rows.(y)
++        else rendered_row_cached ?default_bg ~width lines_arr.(y))
++  in
++  diff.prev_lines <- lines_arr;
++  diff.prev_lines_bg <- default_bg;
++  diff_rows_output ?cursor_style diff ~width ~height rows ~cursor
++
+ (* One frame, one write loop: a partial Unix.write of a large
+    frame truncates it mid-row and leaves the rest as ghost
+    residue until the next repaint. *)
+diff --git a/tui_slot.ml b/tui_slot.ml
+index 388228a..569ac6e 100644
+--- a/tui_slot.ml
++++ b/tui_slot.ml
+@@ -184,6 +184,15 @@ let lines_of_claims claims =
+    siblings. *)
+ let compose_lines resolved path children =
+   let slot = slotted_for resolved path in
++  (* No claims on this path (the common frame): return children
++     physically instead of copying the spine twice through [@];
++     callers' [composed = lines] check then hits the physical
++     shortcut instead of comparing every row string. *)
++  if
++    slot.before = [] && slot.prepend = [] && slot.append = []
++    && slot.after = [] && slot.replace = None
++  then children
++  else
+   lines_of_claims slot.before
+   @ (match slot.replace with
+      | Some winner -> lines_of_claims [ winner ]
+diff --git a/tui_util.ml b/tui_util.ml
+index 779a8f8..14205fe 100644
+--- a/tui_util.ml
++++ b/tui_util.ml
+@@ -7,19 +7,198 @@
+    Ported unit tests live in test/test_ut_tui.ml. *)
+ 
+ (* Debug timing (OPENCODE_DEBUG_TIMING=<file>): append one line per
+-   measured section; off unless the env names a file. *)
++   measured section; off unless the env names a file. The path is
++   resolved once and cached, so a disabled span costs one ref
++   deref and a match. Span lines carry wall and process cpu
++   (cpu ~= wall: this process burned a core somewhere, possibly
++   in a concurrent thread; wall >> cpu: waiting). *)
++let timing_path_cache : string option option ref = ref None
++
++let timing_path () =
++  match !timing_path_cache with
++  | Some path -> path
++  | None ->
++      let path =
++        match Sys.getenv_opt "OPENCODE_DEBUG_TIMING" with
++        | Some "" -> None
++        | path -> path
++      in
++      timing_path_cache := Some path;
++      path
++
++(* One append channel for the whole process, opened on first use.
++   The first version opened, wrote and closed the file and read
++   /proc/self/stat twice per span; at a few hundred spans during
++   startup (sqlite.pump alone is one per query) that inflated the
++   very sections being measured several-fold. A cached channel
++   plus Sys.time keeps a span at a format, a lock and a write. *)
++let timing_channel : out_channel option ref = ref None
++let timing_mutex = Mutex.create ()
++
++(* High-frequency spans (one sqlite.pump + one
++   sqlite.mutex_wait per query) aggregate instead of one line
++   each: a startup stats scan wrote ~3000 of 3088 timing lines
++   and the appends themselves contended. Aggregates flush
++   every 200 events, after 2s, or before a timing mark, so
++   ordering against startup marks stays readable:
++   "sqlite.pump agg count=N sum=Xms max=Yms cpu_sum=Zms". *)
++type timing_agg = {
++  mutable agg_count : int;
++  mutable agg_sum : float;
++  mutable agg_max : float;
++  mutable agg_cpu_sum : float;
++  agg_first : float;
++}
++
++let timing_aggs : (string, timing_agg) Hashtbl.t = Hashtbl.create 4
++
++let timing_aggregated label =
++  label = "sqlite.pump" || label = "sqlite.mutex_wait"
++
++(* Caller holds timing_mutex. *)
++let timing_write_line_locked path line =
++  try
++    let oc =
++      match !timing_channel with
++      | Some oc -> oc
++      | None ->
++          let oc =
++            open_out_gen [ Open_append; Open_creat; Open_text ] 0o644 path
++          in
++          timing_channel := Some oc;
++          oc
++    in
++    output_string oc line;
++    flush oc
++  with _ -> ()
++
++(* Caller holds timing_mutex. *)
++let timing_flush_aggs_locked path =
++  let pending =
++    Hashtbl.fold (fun label agg acc -> (label, agg) :: acc) timing_aggs []
++    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
++  in
++  Hashtbl.clear timing_aggs;
++  List.iter
++    (fun (label, agg) ->
++      timing_write_line_locked path
++        (Printf.sprintf "%s agg count=%d sum=%.1fms max=%.1fms cpu_sum=%.1fms\n"
++           label agg.agg_count agg.agg_sum agg.agg_max agg.agg_cpu_sum))
++    pending
++
++let timing_write_line path line =
++  try
++    Mutex.lock timing_mutex;
++    (* Flush only aged aggregates here; flushing on every line
++       would put the agg lines back at one per section. *)
++    let now = Unix.gettimeofday () in
++    let aged =
++      Hashtbl.fold
++        (fun _ agg acc -> acc || now -. agg.agg_first >= 2.)
++        timing_aggs false
++    in
++    if aged then timing_flush_aggs_locked path;
++    timing_write_line_locked path line;
++    Mutex.unlock timing_mutex
++  with _ -> ()
++
++(* Marks are the ordering anchors (tui_enter): aggregates land
++   before the mark they precede. *)
++let timing_flush_aggs path =
++  try
++    Mutex.lock timing_mutex;
++    timing_flush_aggs_locked path;
++    Mutex.unlock timing_mutex
++  with _ -> ()
++
++let timing_write path label started cpu0 =
++  let duration = (Unix.gettimeofday () -. started) *. 1000. in
++  let cpu = match cpu0 with Some cpu0 -> cpu0 () | None -> 0. in
++  if timing_aggregated label then
++    try
++      Mutex.lock timing_mutex;
++      let now = Unix.gettimeofday () in
++      let agg =
++        match Hashtbl.find_opt timing_aggs label with
++        | Some agg -> agg
++        | None ->
++            let agg =
++              {
++                agg_count = 0;
++                agg_sum = 0.;
++                agg_max = 0.;
++                agg_cpu_sum = 0.;
++                agg_first = now;
++              }
++            in
++            Hashtbl.replace timing_aggs label agg;
++            agg
++      in
++      agg.agg_count <- agg.agg_count + 1;
++      agg.agg_sum <- agg.agg_sum +. duration;
++      agg.agg_max <- max agg.agg_max duration;
++      agg.agg_cpu_sum <- agg.agg_cpu_sum +. cpu;
++      if agg.agg_count >= 200 || now -. agg.agg_first >= 2. then
++        timing_flush_aggs_locked path;
++      Mutex.unlock timing_mutex
++    with _ -> ()
++  else
++    let line =
++      match cpu0 with
++      | Some _ ->
++          Printf.sprintf "%s %.1fms cpu=%.1fms\n" label duration cpu
++      | None -> Printf.sprintf "%s %.1fms\n" label duration
++    in
++    timing_write_line path line
++
+ let timing_log label started =
+-  match Sys.getenv_opt "OPENCODE_DEBUG_TIMING" with
++  match timing_path () with
+   | None -> ()
++  | Some path -> timing_write path label started None
++
++(* Process cpu in ms. Sys.time, not Unix.times: the latter reads
++   and parses /proc/self/stat (about 48us and an allocation burst
++   per call in this runtime), and two of those per span let the
++   concurrent catalog decode starve the measured thread, which
++   inflated build_data.light several-fold with timing on. *)
++let timing_cpu_ms () = Sys.time () *. 1000.
++
++let timing_span label f =
++  match timing_path () with
++  | None -> f ()
+   | Some path ->
+-      (try
+-         let oc =
+-           open_out_gen [ Open_append; Open_creat; Open_text ] 0o644 path
+-         in
+-         Printf.fprintf oc "%s %.1fms\n" label
+-           ((Unix.gettimeofday () -. started) *. 1000.);
+-         close_out oc
+-       with _ -> ())
++      let started = Unix.gettimeofday () in
++      let cpu0 = timing_cpu_ms () in
++      let result = f () in
++      timing_write path label started
++        (Some (fun () -> timing_cpu_ms () -. cpu0));
++      result
++
++(* Like timing_span, but the label is only concatenated when
++   timing is on (build_data.light.X / build_data.full.X). *)
++let timing_span_prefix prefix label f =
++  match timing_path () with
++  | None -> f ()
++  | Some _ -> timing_span (prefix ^ label) f
++
++(* Offset mark: "<label> +<ms>ms" since the first mark. *)
++let timing_epoch : float option ref = ref None
++
++let timing_mark label =
++  match timing_path () with
++  | None -> ()
++  | Some path ->
++      timing_flush_aggs path;
++      let now = Unix.gettimeofday () in
++      let epoch =
++        match !timing_epoch with
++        | Some epoch -> epoch
++        | None ->
++            timing_epoch := Some now;
++            now
++      in
++      timing_write_line path
++        (Printf.sprintf "%s +%.1fms\n" label ((now -. epoch) *. 1000.))
+ 
+ (* Terminal sizes are not fixed: every real size renders as-is
+    (20x5 up to 500x200 and beyond). Only absurd reports are
+@@ -713,6 +892,11 @@ let parse_http_url value =
+    [string_width] allocate hundreds of pairs per codepoint
+    (54ms for one 257-byte line), which froze the TUI. *)
+ let in_ranges cp ranges =
++  (* ASCII/Latin codepoints are below every table here; one
++     compare instead of a full bisection per grapheme. *)
++  if cp < fst ranges.(0) || cp > snd ranges.(Array.length ranges - 1)
++  then false
++  else
+   let lo = ref 0 and hi = ref (Array.length ranges - 1) in
+   let found = ref false in
+   while (not !found) && !lo <= !hi do
+@@ -1280,13 +1464,12 @@ let extended_pictographic_ranges =
+ let is_extended_pictographic cp = in_ranges cp extended_pictographic_ranges
+ 
+ let is_virama cp =
+-  List.mem cp
+-    [
+-      0x94D; 0x9CD; 0xA4D; 0xACD; 0xB4D; 0xBCD; 0xC4D; 0xCCD; 0xD4D;
+-      0xDCA; 0x1039; 0x17D1; 0x17D3; 0x1B45; 0xA98B; 0xA9C0; 0xAAF6;
+-      0xEB9; 0xEBA; 0x110B9; 0x11133; 0x111C0; 0x11241; 0x11722;
+-      0x11A47; 0x11C3F; 0x16AF5;
+-    ]
++  match cp with
++  | 0x94D | 0x9CD | 0xA4D | 0xACD | 0xB4D | 0xBCD | 0xC4D | 0xCCD
++  | 0xD4D | 0xDCA | 0x1039 | 0x17D1 | 0x17D3 | 0x1B45 | 0xA98B
++  | 0xA9C0 | 0xAAF6 | 0xEB9 | 0xEBA | 0x110B9 | 0x11133 | 0x111C0
++  | 0x11241 | 0x11722 | 0x11A47 | 0x11C3F | 0x16AF5 -> true
++  | _ -> false
+ 
+ type jamo = L | V | T | LV | LVT | Other
+ 
+@@ -1306,7 +1489,7 @@ let jamo_class cp =
+     if (cp - 0xAC00) mod 28 = 0 then LV else LVT
+   else Other
+ 
+-let graphemes s =
++let graphemes_slow s =
+   let cps = Array.of_list (codepoints s) in
+   let ri_run_before i =
+     let rec go j count =
+@@ -1318,9 +1501,7 @@ let graphemes s =
+     in
+     go (i - 1) 0
+   in
+-  (* GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic *)
+   let emoji_zwj_before i =
+-    (* cps.(i-1) is ZWJ; scan back over Extend for a pictograph *)
+     let rec go j =
+       if j < 0 then false
+       else
+@@ -1334,7 +1515,7 @@ let graphemes s =
+     if i = 0 then true
+     else begin
+       let prev = fst cps.(i - 1) and cp = fst cps.(i) in
+-      if prev = 0x0D && cp = 0x0A then false (* GB3 *)
++      if prev = 0x0D && cp = 0x0A then false
+       else if prev = 0x0D || prev = 0x0A || is_control prev then true
+       else if cp = 0x0D || cp = 0x0A || is_control cp then true
+       else begin
+@@ -1343,21 +1524,20 @@ let graphemes s =
+         | (LV | V), (V | T) -> false
+         | (LVT | T), T -> false
+         | _ ->
+-            if is_extend cp || cp = 0x200D then false (* GB9 *)
+-            else if is_spacing_mark cp then false (* GB9a *)
+-            else if is_prepend prev then false (* GB9b *)
++            if is_extend cp || cp = 0x200D then false
++            else if is_spacing_mark cp then false
++            else if is_prepend prev then false
+             else if
+-              (* GB9c: Indic consonant [Extend|Link]* Link x consonant *)
+               is_virama prev
+               || (is_extend prev && i >= 2 && is_virama (fst cps.(i - 2)))
+             then false
+             else if emoji_zwj_before i && is_extended_pictographic cp
+-            then false (* GB11 *)
++            then false
+             else if
+               cp >= 0x1F1E6 && cp <= 0x1F1FF
+               && prev >= 0x1F1E6 && prev <= 0x1F1FF
+               && ri_run_before i mod 2 = 1
+-            then false (* GB12/GB13 *)
++            then false
+             else true
+       end
+     end
+@@ -1376,6 +1556,113 @@ let graphemes s =
+     clusters := Buffer.contents current :: !clusters;
+   List.rev !clusters
+ 
++(* Fast grapheme segmentation for well-formed UTF-8 (the render
++   path): decode into flat cp/offset arrays and slice clusters
++   out of [s] once each. The previous shape allocated a
++   (cp, substring) pair per codepoint plus a Buffer per cluster,
++   and [break_before] ran the extend/spacing/prepend/virama
++   table searches even between two ASCII letters; that was the
++   largest leaf class in the typing profile. Invalid bytes
++   (replacement semantics) fall back to [graphemes_slow]. *)
++let graphemes s =
++  let n = String.length s in
++  if n = 0 then []
++  else begin
++    let cps = Array.make n 0 in
++    let offs = Array.make (n + 1) 0 in
++    let count = ref 0 in
++    let i = ref 0 in
++    let invalid = ref false in
++    while !i < n && not !invalid do
++      let c = Char.code s.[!i] in
++      if c < 0x80 then begin
++        cps.(!count) <- c;
++        offs.(!count) <- !i;
++        incr count;
++        incr i
++      end
++      else begin
++        let cp, step = decode s !i in
++        if cp = 0xFFFD && step = 1 then invalid := true
++        else begin
++          cps.(!count) <- cp;
++          offs.(!count) <- !i;
++          incr count;
++          i := !i + step
++        end
++      end
++    done;
++    if !invalid then graphemes_slow s
++    else begin
++      offs.(!count) <- n;
++      let ri_run_before i =
++        let rec go j acc =
++          if j < 0 then acc
++          else
++            let cp = cps.(j) in
++            if cp >= 0x1F1E6 && cp <= 0x1F1FF then go (j - 1) (acc + 1)
++            else acc
++        in
++        go (i - 1) 0
++      in
++      let emoji_zwj_before i =
++        let rec go j =
++          if j < 0 then false
++          else
++            let cp = cps.(j) in
++            if is_extend cp then go (j - 1)
++            else is_extended_pictographic cp
++        in
++        i >= 2 && cps.(i - 1) = 0x200D && go (i - 2)
++      in
++      let break_before i =
++        let prev = cps.(i - 1) and cp = cps.(i) in
++        (* Two ASCII codepoints always break, except CR x LF:
++           no extend/spacing/prepend/jamo/virama is ASCII. *)
++        if prev < 0x80 && cp < 0x80 then not (prev = 0x0D && cp = 0x0A)
++        else if prev = 0x0D && cp = 0x0A then false
++        else if prev = 0x0D || prev = 0x0A || is_control prev then true
++        else if cp = 0x0D || cp = 0x0A || is_control cp then true
++        else begin
++          match (jamo_class prev, jamo_class cp) with
++          | L, (L | V | LV | LVT) -> false
++          | (LV | V), (V | T) -> false
++          | (LVT | T), T -> false
++          | _ ->
++              if cp >= 0x300 && is_extend cp || cp = 0x200D then false
++              else if cp >= 0x903 && is_spacing_mark cp then false
++              else if prev >= 0x600 && is_prepend prev then false
++              else if
++                is_virama prev
++                || (prev >= 0x300 && is_extend prev && i >= 2
++                    && is_virama cps.(i - 2))
++              then false
++              else if emoji_zwj_before i && is_extended_pictographic cp
++              then false
++              else if
++                cp >= 0x1F1E6 && cp <= 0x1F1FF
++                && prev >= 0x1F1E6 && prev <= 0x1F1FF
++                && ri_run_before i mod 2 = 1
++              then false
++              else true
++        end
++      in
++      let clusters = ref [] in
++      let start = ref 0 in
++      for i = 1 to !count - 1 do
++        if break_before i then begin
++          clusters :=
++            String.sub s offs.(!start) (offs.(i) - offs.(!start))
++            :: !clusters;
++          start := i
++        end
++      done;
++      clusters :=
++        String.sub s offs.(!start) (n - offs.(!start)) :: !clusters;
++      List.rev !clusters
++    end
++  end
++
+ (* Terminal cell width, string-width 7 / Bun.stringWidth semantics
+    (util/string-width): ANSI escapes stripped, control and combining
+    count 0, East Asian Wide/Fullwidth and emoji presentation count
+@@ -1500,6 +1787,15 @@ let cp_width cp =
+      the common CJK block is wide without a table search *)
+   if cp < 0x300 then if cp = 0 || is_control cp then 0 else 1
+   else if cp >= 0x4E00 && cp <= 0x9FFF then 2
++  (* Arrows/math, box/block (below the 0x25FD wide pair) and
++     braille runs the frame is drawn with: no extend, control
++     or wide codepoint in these intervals, so width 1 without
++     two table searches. *)
++  else if
++    (cp >= 0x2190 && cp < 0x231A)
++    || (cp >= 0x2500 && cp < 0x25FD)
++    || (cp >= 0x2800 && cp < 0x2900)
++  then 1
+   else if cp = 0x200D || cp = 0x200C || is_control cp then 0
+   else if is_extend cp then 0
+   else if cp >= 0x1160 && cp <= 0x11FF then 0 (* Hangul Jungseong/Jongseong *)
+@@ -1510,6 +1806,18 @@ let cp_width cp =
+   else 1
+ 
+ let grapheme_width g =
++  let glen = String.length g in
++  if glen = 1 then
++    let c = Char.code g.[0] in
++    if c >= 0x20 && c < 0x7F then 1 else cp_width c
++  else
++  let first_cp, first_step = if glen = 0 then (0, 0) else decode g 0 in
++  if glen > 0 && first_step = glen then
++    if first_cp = 0x200D || first_cp = 0x20E3
++       || (first_cp >= 0x1F1E6 && first_cp <= 0x1F1FF)
++    then 2
++    else cp_width first_cp
++  else
+   let cps = List.map fst (codepoints g) in
+   let has cp = List.mem cp cps in
+   if has 0x200D then 2
+@@ -1707,9 +2015,24 @@ let string_width s =
+     with
+     | Some after -> i := after
+     | None ->
+-        if c < 0x80 then begin
+-      (* ASCII: cp_width is 1 except NUL/other C0 (bar CR/LF)
+-         and DEL, which are 0; a lone ESC is a control too. *)
++        if c >= 0x20 && c < 0x7F then begin
++          (* Printable ASCII run: width is the run length.
++             (fix.patch hunk adapted to the 191 ansi_escape_end
++             shape; upstream rewrote the escape skip but dropped
++             this run fast path.) *)
++          let j = ref (!i + 1) in
++          while
++            !j < n
++            && (let d = Char.code s.[!j] in d >= 0x20 && d < 0x7F)
++          do
++            incr j
++          done;
++          acc := !acc + (!j - !i);
++          i := !j
++        end
++        else if c < 0x80 then begin
++      (* Remaining ASCII: cp_width is 1 except NUL/other C0 (bar
++         CR/LF) and DEL, which are 0; a lone ESC is a control. *)
+       if
+         not
+           (c = 0 || c = 0x7F
+@@ -1827,10 +2150,12 @@ let locale_number num =
+    path cell) then jumped left/right every animation frame.
+    A cut inside a styled segment appends a reset so following
+    text does not inherit the segment's colors. *)
+-let take_width s width =
+-  if width <= 0 then ""
+-  else if string_width s <= width then s
+-  else begin
++(* [take_width_unchecked]: caller has already measured
++   [string_width s > width > 0]; skipping the re-measure halves
++   the pad/truncate scans on the frame path, where every column
++   of every row was width-scanned twice (truncate, then pad). *)
++let take_width_unchecked s width =
++  begin
+     let n = String.length s in
+     let buf = Buffer.create (min n (width * 4 + 32)) in
+     let used = ref 0 in
+@@ -1869,6 +2194,13 @@ let take_width s width =
+         saw_escape := true;
+         i := stop
+       end
++      else if s.[!i] = '\027' then begin
++        (* Lone ESC (not CSI/OSC): zero width, copy and move on.
++           Falling into the plain-run branch made no progress
++           and looped forever on such text. *)
++        Buffer.add_char buf '\027';
++        incr i
++      end
+       else begin
+         (* plain run up to the next escape: grapheme by grapheme *)
+         let j = ref !i in
+@@ -1895,6 +2227,11 @@ let take_width s width =
+     Buffer.contents buf
+   end
+ 
++let take_width s width =
++  if width <= 0 then ""
++  else if string_width s <= width then s
++  else take_width_unchecked s width
++
+ (* ui/file-path.tsx truncateFilePath: segment-aware compaction
+    keeping root + ellipsis + as many trailing segments as fit
+    (the sidebar footer path, maxWidth 38); a plain right
+@@ -2167,7 +2504,7 @@ let truncate_width s width =
+   if width <= 0 then ""
+   else if string_width s <= width then s
+   else if width = 1 then "…"
+-  else take_width s (width - 1) ^ "…"
++  else take_width_unchecked s (width - 1) ^ "…"
+ 
+ (* util/locale.ts truncateMiddle: JS string length/slice count
+    UTF-16 code units, so an astral character counts 2 and a
+diff --git a/tui_wiring.ml b/tui_wiring.ml
+index 5a6100a..3085d47 100644
+--- a/tui_wiring.ml
++++ b/tui_wiring.ml
+@@ -1332,11 +1332,12 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+      setCustomThemes; on failure the active theme falls back
+      to opencode. Explicit [themes] (tests) skips discovery. *)
+   let themes, theme_discovery_ok =
+-    match themes with
+-    | Some themes -> (themes, true)
+-    | None ->
+-        Tui_themes.discover_registry
+-          ~config:(Platform.Paths.current ()).config ~cwd:directory
++    Tui_util.timing_span "data_of.discover_registry" (fun () ->
++        match themes with
++        | Some themes -> (themes, true)
++        | None ->
++            Tui_themes.discover_registry
++              ~config:(Platform.Paths.current ()).config ~cwd:directory)
+   in
+   let theme_name =
+     if not theme_discovery_ok then "opencode"
+@@ -1359,19 +1360,30 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+   let models = models_of_catalog ?workspace_name catalog in
+   timing_log "data_of.models" t_models;
+   let t_sessions = Unix.gettimeofday () in
+-  let session_pinned = load_pinned () in
+-  let session_tabs_enabled = tabs_enabled_of settings_stored in
++  let session_pinned =
++    Tui_util.timing_span "data_of.load_pinned" (fun () -> load_pinned ())
++  in
++  let session_tabs_enabled =
++    Tui_util.timing_span "data_of.tabs_enabled" (fun () ->
++        tabs_enabled_of settings_stored)
++  in
+   (* context/local.tsx: pinned ids sync individually only while
+      session tabs are disabled *)
+   let sessions =
+-    sessions_of_store ~directory ?project_info
+-      ~pinned:(if session_tabs_enabled then [] else session_pinned)
+-      store
++    Tui_util.timing_span "data_of.sessions_of_store" (fun () ->
++        sessions_of_store ~directory ?project_info
++          ~pinned:(if session_tabs_enabled then [] else session_pinned)
++          store)
+   in
+   timing_log "data_of.sessions" t_sessions;
+-  let agent_list = agents_of_registry agents in
++  let agent_list =
++    Tui_util.timing_span "data_of.agents" (fun () ->
++        agents_of_registry agents)
++  in
+   let commands =
+-    Option.value commands ~default:(palette_commands plugin_commands)
++    Tui_util.timing_span "data_of.palette_commands" (fun () ->
++        Option.value commands
++          ~default:(palette_commands plugin_commands))
+   in
+   {
+     models;
+@@ -1384,7 +1396,9 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+     config_model;
+     sessions;
+     session_all_projects =
+-      load_session_all_projects ~tabs_scope:(tabs_scope_of settings_stored);
++      Tui_util.timing_span "data_of.session_all_projects" (fun () ->
++          load_session_all_projects
++            ~tabs_scope:(tabs_scope_of settings_stored));
+     session_pinned;
+     session_tabs_enabled;
+     candidates =
+@@ -1446,6 +1460,7 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+     skills;
+     debug_entries;
+     context_limits =
++      Tui_util.timing_span "data_of.context_limits" (fun () ->
+       List.concat_map
+         (fun (snapshot : Models_catalog.snapshot) ->
+           List.map
+@@ -1453,8 +1468,9 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+               ( model.provider_id ^ "/" ^ model.model_id,
+                 model.limit_context ))
+             snapshot.models)
+-        catalog;
++        catalog);
+     cache_support =
++      Tui_util.timing_span "data_of.cache_support" (fun () ->
+       List.concat_map
+         (fun (snapshot : Models_catalog.snapshot) ->
+           List.map
+@@ -1462,8 +1478,9 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+               ( model.provider_id ^ "/" ^ model.model_id,
+                 Context_usage.cost_tiers_price_cache model.cost ))
+             snapshot.models)
+-        catalog;
++        catalog);
+     model_variants =
++      Tui_util.timing_span "data_of.model_variants" (fun () ->
+       List.concat_map
+         (fun (snapshot : Models_catalog.snapshot) ->
+           List.filter_map
+@@ -1476,7 +1493,7 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+                       (fun (v : Models_catalog.variant) -> v.id)
+                       model.variants ))
+             snapshot.models)
+-        catalog;
++        catalog);
+     plugin_commands;
+     workspace_name;
+     default_model;
+@@ -2878,6 +2895,17 @@ let rec run ?agent ?model ?provider ?variant ?directory ?color_enabled
+     let draw_mutex = Mutex.create () in
+     let last_draw_at = ref 0. in
+     let fps_ema = ref 0. in
++    (* Cost of the most recently painted frame. While frames are
++       expensive (>20ms -- the same bar the draw log uses), some
++       other thread is saturating the runtime (catalog decode on a
++       clean HOME paints ~50ms frames for over a second), and the
++       drive ticker's pure-animation repaints at 25fps tax that
++       work through the shared runtime/GC: measured ~30 expensive
++       frames in the decode window dragging fetch_decode by
++       ~0.7-0.9s. The ticker reads this to drop to ~6fps until
++       frames are cheap again. Input echo and stream renders have
++       their own draw calls and are never throttled by this. *)
++    let last_frame_ms = ref 0. in
+     (* Last state actually painted. The streaming ticker calls
+        draw every 16ms and the idle loop on every animation
+        wake; re-rendering an unchanged state (full transcript
+@@ -2931,11 +2959,19 @@ let rec run ?agent ?model ?provider ?variant ?directory ?color_enabled
+       prev_input_empty := empty;
+       prev_size := size;
+       Tui_notty.write_frame
+-        (Tui_notty.diff_frame_output
+-           ?cursor_style:(Tui_app.cursor_style_param !state)
+-           frame_diff ~width:(fst size) ~height:(snd size)
+-           (Tui_app.image_of_state !state)
+-           ~cursor:(Tui_app.cursor_of_state !state));
++        (match Tui_app.frame_lines_of_state !state with
++         | Some (default_bg, lines) ->
++             Tui_notty.diff_frame_output_lines
++               ?cursor_style:(Tui_app.cursor_style_param !state)
++               frame_diff ~width:(fst size) ~height:(snd size)
++               ~default_bg lines
++               ~cursor:(Tui_app.cursor_of_state !state)
++         | None ->
++             Tui_notty.diff_frame_output
++               ?cursor_style:(Tui_app.cursor_style_param !state)
++               frame_diff ~width:(fst size) ~height:(snd size)
++               (Tui_app.image_of_state !state)
++               ~cursor:(Tui_app.cursor_of_state !state));
+       (* Kitty/Sixel image preview rides over the cell frame; the
+          Kitty image is deleted when the preview closes. *)
+       (match Tui_app.graphics_overlay !state with
+@@ -2951,6 +2987,7 @@ let rec run ?agent ?model ?provider ?variant ?directory ?color_enabled
+             graphics_shown := false
+           end);
+       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
++      last_frame_ms := frame_ms;
+       if frame_ms > 20. then begin
+         let n, b, _ = Tui_message.cache_stats Tui_message.message_cache in
+         timing_log
+@@ -4264,10 +4301,23 @@ let rec run ?agent ?model ?provider ?variant ?directory ?color_enabled
+                The ticker paints the latest state every 16ms
+                (frame coalescing); the spinner animation still
+                steps on its 40ms interval (ui/spinner.ts), gated
+-               by elapsed time so glyph speed is unchanged. *)
++               by elapsed time so glyph speed is unchanged.
++               Exception: while the last painted frame cost
++               >20ms, another thread is saturating the runtime
++               (loading work such as catalog decode) and these
++               animation repaints tax it, so the ticker sleeps
++               125ms between paints (~6fps with the frame cost
++               itself; the glyph still steps every paint, so the
++               spinner visibly moves, just slower). The first
++               cheap frame restores the 16ms cadence, so this
++               self-clears within one throttled period after the
++               load ends. Only this ticker slows: input echo,
++               stream on_render and forced draws paint as before,
++               so a state change is never delayed by the throttle
++               beyond the paths that already drew it. *)
+             let last_tick_at = ref (Unix.gettimeofday ()) in
+             while !animating do
+-              Thread.delay 0.016;
++              Thread.delay (if !last_frame_ms > 20. then 0.125 else 0.016);
+               if !animating then begin
+                 (* tick+draw atomically under the draw mutex: an
+                    unlocked tick could overwrite a fresher stream
+diff --git a/wellknown.ml b/wellknown.ml
+index 3e27fa3..27f126b 100644
+--- a/wellknown.ml
++++ b/wellknown.ml
+@@ -267,10 +267,47 @@ type service = {
+   publish : unit -> unit;
+   cache : (string, entry) Hashtbl.t;
+   lock : Mutex.t;
++  (* Origins with a network load in flight, counted: the load
++     itself runs WITHOUT [lock] (a slow origin is a 15s/hop
++     wait, and holding the lock across it made the no-network
++     [cached_entries] snapshot path block for the whole fetch
++     inside build_data.light). The lock only guards [cache]
++     and this table; single-flight waiters sleep on [cond],
++     which releases the lock. *)
++  inflight : (string, int) Hashtbl.t;
++  cond : Condition.t;
+ }
+ 
+ let make_service ~http ~kv ~publish =
+-  { http; kv; publish; cache = Hashtbl.create 8; lock = Mutex.create () }
++  {
++    http;
++    kv;
++    publish;
++    cache = Hashtbl.create 8;
++    lock = Mutex.create ();
++    inflight = Hashtbl.create 8;
++    cond = Condition.create ();
++  }
++
++(* Caller holds [lock]. *)
++let inflight_count service origin =
++  Option.value (Hashtbl.find_opt service.inflight origin) ~default:0
++
++let inflight_claim service origins =
++  List.iter
++    (fun origin ->
++      Hashtbl.replace service.inflight origin
++        (inflight_count service origin + 1))
++    origins
++
++let inflight_release service origins =
++  List.iter
++    (fun origin ->
++      let count = inflight_count service origin - 1 in
++      if count <= 0 then Hashtbl.remove service.inflight origin
++      else Hashtbl.replace service.inflight origin count)
++    origins;
++  Condition.broadcast service.cond
+ 
+ let with_lock service run =
+   Mutex.lock service.lock;
+@@ -298,70 +335,200 @@ let load_entry service origin =
+ let load_source service origin =
+   match load_entry service origin with Ok entry -> Some entry | Error _ -> None
+ 
+-let entries service =
++(* Order-preserving parallel map for per-origin network loads:
++   one source's manifest-to-remote chain stays serial (the
++   remote URL comes from the manifest), but distinct origins
++   load concurrently; results keep origin registration order. *)
++let parallel_filter_map f items =
++  match items with
++  | [] -> []
++  | [ item ] -> List.filter_map f [ item ]
++  | _ ->
++      let slots = Array.make (List.length items) None in
++      let threads =
++        List.mapi
++          (fun index item ->
++            Thread.create
++              (fun () ->
++                slots.(index) <-
++                  (try f item with _ -> None))
++              ())
++          items
++      in
++      List.iter Thread.join threads;
++      Array.to_list slots |> List.filter_map (fun slot -> slot)
++
++(* Single-flight without holding the lock across the network:
++   snapshot the wanted origins and cache under the lock, claim
++   the cache misses, load them unlocked, merge under the lock.
++   A concurrent caller that finds its origin already in flight
++   waits on the condition (lock released) and re-reads the
++   cache, so manifests still fetch once; [cached_entries] and
++   [snapshot] never wait at all. *)
++let entries_for service wanted =
++  let origins =
++    List.filter (fun origin -> List.mem origin wanted) (read_origins service)
++  in
++  (* [attempted]: origins this call already loaded or waited
++     on; a failed load stays absent instead of retrying the
++     15s fetch forever. *)
++  let rec loop attempted =
++    let decision =
++      with_lock service (fun () ->
++          let misses =
++            List.filter
++              (fun origin ->
++                (not (Hashtbl.mem service.cache origin))
++                && not (List.mem origin attempted))
++              origins
++          in
++          let to_load =
++            List.filter
++              (fun origin -> inflight_count service origin = 0)
++              misses
++          in
++          if to_load <> [] then begin
++            inflight_claim service to_load;
++            `Load to_load
++          end
++          else if misses <> [] then begin
++            Condition.wait service.cond service.lock;
++            `Retry misses
++          end
++          else
++            `Done
++              (List.filter_map
++                 (fun origin -> Hashtbl.find_opt service.cache origin)
++                 origins))
++    in
++    match decision with
++    | `Done entries -> entries
++    | `Retry waited -> loop (waited @ attempted)
++    | `Load to_load ->
++        let loaded =
++          try parallel_filter_map (load_source service) to_load
++          with _ -> []
++        in
++        with_lock service (fun () ->
++            (* A failed load evicts any stale entry, as the old
++               clear/rebuild did; successes merge in. *)
++            List.iter (Hashtbl.remove service.cache) to_load;
++            List.iter
++              (fun entry -> Hashtbl.replace service.cache entry.origin entry)
++              loaded;
++            inflight_release service to_load);
++        loop (to_load @ attempted)
++  in
++  loop []
++
++let entries service = entries_for service (read_origins service)
++
++(* Last manifest from KV only, no network: startup applies the
++   cached manifest/config first and refreshes in the background
++   instead of serially waiting out slow origins (15s/hop)
++   before the first turn. Primes the in-memory cache so
++   snapshot rows and the manifest poll see the source. *)
++let cached_entries service =
++  (* KV reads outside the lock, merge inside: this path must
++     stay instant while a background refresh is mid-fetch. *)
+   let origins = read_origins service in
+-  let loaded =
++  let primed =
+     List.filter_map
+       (fun origin ->
+-        match Hashtbl.find_opt service.cache origin with
+-        | Some entry -> Some entry
+-        | None -> load_source service origin)
++        Option.map
++          (fun manifest -> { origin; integration_id = origin; manifest })
++          (Option.bind
++             (service.kv.get (manifest_key origin))
++             manifest_of_json))
+       origins
+   in
+-  Hashtbl.clear service.cache;
+-  List.iter
+-    (fun entry -> Hashtbl.replace service.cache entry.origin entry)
+-    loaded;
+-  loaded
++  with_lock service (fun () ->
++      List.iter
++        (fun entry ->
++          if not (Hashtbl.mem service.cache entry.origin) then
++            Hashtbl.replace service.cache entry.origin entry)
++        primed;
++      List.filter_map
++        (fun origin -> Hashtbl.find_opt service.cache origin)
++        origins)
+ 
+ let snapshot service =
+-  Hashtbl.fold (fun _ entry acc -> entry :: acc) service.cache []
+-  |> List.sort (fun a b -> String.compare a.origin b.origin)
++  with_lock service (fun () ->
++      Hashtbl.fold (fun _ entry acc -> entry :: acc) service.cache []
++      |> List.sort (fun a b -> String.compare a.origin b.origin))
+ 
+ let entry_equal a b =
+   a.origin = b.origin
+   && Json.equal (manifest_to_json a.manifest) (manifest_to_json b.manifest)
+ 
+-let refresh service =
+-  with_lock service (fun () ->
+-      let origins = read_origins service in
+-      if origins = [] then false
+-      else
+-        let loaded = List.filter_map (load_source service) origins in
+-        let current = snapshot service in
+-        let changed =
+-          List.length current <> List.length loaded
+-          || not (List.for_all2 entry_equal current loaded)
+-        in
+-        if not changed then false
+-        else begin
+-          Hashtbl.clear service.cache;
+-          List.iter
+-            (fun entry -> Hashtbl.replace service.cache entry.origin entry)
+-            loaded;
+-          service.publish ();
+-          true
+-        end)
++let refresh ?(publish = true) service =
++  (* Snapshot origins under the lock, fetch unlocked (15s/hop
++     must not block snapshot readers), merge under the lock,
++     publish after: the publish hook reloads through
++     [entries_for]. Only the origins this refresh loaded are
++     replaced/evicted, so a concurrent add/remove survives. *)
++  let origins = read_origins service in
++  if origins = [] then false
++  else begin
++    with_lock service (fun () -> inflight_claim service origins);
++    let loaded =
++      try parallel_filter_map (load_source service) origins with _ -> []
++    in
++    let changed =
++      with_lock service (fun () ->
++          let current =
++            List.filter_map
++              (fun origin -> Hashtbl.find_opt service.cache origin)
++              origins
++            |> List.sort (fun a b -> String.compare a.origin b.origin)
++          in
++          let loaded_sorted =
++            List.sort
++              (fun a b -> String.compare a.origin b.origin)
++              loaded
++          in
++          let changed =
++            List.length current <> List.length loaded_sorted
++            || not (List.for_all2 entry_equal current loaded_sorted)
++          in
++          if changed then begin
++            List.iter (Hashtbl.remove service.cache) origins;
++            List.iter
++              (fun entry -> Hashtbl.replace service.cache entry.origin entry)
++              loaded
++          end;
++          inflight_release service origins;
++          changed)
++    in
++    if changed && publish then service.publish ();
++    changed
++  end
+ 
+ let add service value =
+-  with_lock service (fun () ->
+-      let origin = strip_trailing_slashes value in
+-      match load_entry service origin with
+-      | Error _ as error -> error
+-      | Ok entry ->
+-          if entry.manifest.auth = None then
+-            Error (Printf.sprintf "No authentication method found at %s" origin)
+-          else begin
+-            let origins = read_origins service in
+-            let origins =
+-              if List.mem origin origins then origins else origins @ [ origin ]
+-            in
+-            service.kv.set sources_key
+-              (Json.Array (List.map (fun item -> Json.String item) origins));
+-            Hashtbl.replace service.cache origin entry;
+-            service.publish ();
+-            Ok entry
+-          end)
++  (* Fetch unlocked; only the origins read-modify-write and the
++     cache merge take the lock. *)
++  let origin = strip_trailing_slashes value in
++  let result =
++    match load_entry service origin with
++    | Error _ as error -> error
++    | Ok entry ->
++        if entry.manifest.auth = None then
++          Error
++            (Printf.sprintf "No authentication method found at %s" origin)
++        else
++          with_lock service (fun () ->
++              let origins = read_origins service in
++              let origins =
++                if List.mem origin origins then origins
++                else origins @ [ origin ]
++              in
++              service.kv.set sources_key
++                (Json.Array (List.map (fun item -> Json.String item) origins));
++              Hashtbl.replace service.cache origin entry;
++              Ok entry)
++  in
++  (match result with Ok _ -> service.publish () | Error _ -> ());
++  result
+ 
+ let remove service value =
+   with_lock service (fun () ->
+@@ -374,8 +541,8 @@ let remove service value =
+               (List.filter (fun item -> item <> origin) origins)));
+       service.kv.remove (manifest_key origin);
+       service.kv.remove (config_key origin);
+-      Hashtbl.remove service.cache origin;
+-      service.publish ())
++      Hashtbl.remove service.cache origin);
++  service.publish ()
+ 
+ let resolve_service service entry variables =
+   match resolve_entry service.http entry variables with
+@@ -384,12 +551,18 @@ let resolve_service service entry variables =
+       service.kv.set (config_key entry.origin) (Json.Array configs);
+       Ok configs
+ 
+-let cached service origin =
++(* [Some []] is a resolved-but-empty config cache; [None] is
++   no cache at all. Startup's wait-or-background decision
++   needs the distinction. *)
++let cached_opt service origin =
+   match service.kv.get (config_key origin) with
+   | Some (Json.Array items)
+     when List.for_all (function Json.Object _ -> true | _ -> false) items ->
+-      items
+-  | _ -> []
++      Some items
++  | _ -> None
++
++let cached service origin =
++  Option.value (cached_opt service origin) ~default:[]
+ 
+ let clear_cached service origin = service.kv.remove (config_key origin)
+ 

@@ -6,11 +6,13 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 定位和路线图见 docs/DESIGN.md，SA 语法笔记见 docs/SA-NOTES.md，
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
-当前版本 0.1.58（VERSION 文件为准）。已经能把 lion 的 ococ
-（0.1.48 约 33 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
+当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
+另走 v0.1.x release 标签，当前 v0.1.73）。已经能把 lion 的 ococ
+（0.1.192，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
-走不通的地方就是 bug，请带命令和报错原文回报。
+走不通的地方就是 bug，请带命令和报错原文回报。只想用不想编：
+直接下 release 的 tar.xz，ococ 和 sqrequest 原名同级放好即可。
 
 ## 快速开始：从零编译 ococ
 
@@ -19,24 +21,31 @@ TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面�
 - 机器：x86-64 Linux，本文按 Ubuntu 24.04 写（CI 也是这个环境）。
   内存建议 4 GiB 以上，磁盘预留 5 GiB（克隆、构建缓存、ococ 的
   中间产物和二进制都在里面）。核数不限，少核只是慢：本机约 1.5 核
-  配额时 ococ 冷编约 60–90 秒墙钟，多核更快。
+  配额时 ococ 192 冷编约 3–5 分钟墙钟，多核更快。
 - 需要联网克隆三个仓库并装 apt 包。除此之外编译过程不联网。
 
 相关仓库（地址 / 分支 / pin 都写死，改 pin 是有意的提交，不追头）：
 
 | 仓库 | 地址 | 分支 / pin | 用途 |
 |---|---|---|---|
-| ocaml-sa | https://github.com/layola13/ocaml-sa | main 分支（本文写作时 v0.1.49，提交 d401533） | 本仓库：OCaml → SA 前端 |
+| ocaml-sa | https://github.com/layola13/ocaml-sa | main 分支 | 本仓库：OCaml → SA 前端，含 patches/ 补丁集 |
 | ocaml-sci | https://github.com/layola13/ocaml-sci | bear-ocaml-asm 分支，钉死 81e801cf6f809bbcef576e6a47ba3d8b153c31bc（短号 81e801c） | SA → x86-64 ASM 后端（bear 的线），含 sa_std 出口 |
-| ococ | https://github.com/layola13/ococ | 钉死 ab1e441ec2563b51547d6b445a640f67309583fa（0.1.48，稳定版） | 要编译的目标程序（lion 的线） |
+| ococ | https://github.com/layola13/ococ | 钉死 908b132104ea481854c5ec45153db7049947aa4e（0.1.192） | 要编译的目标程序（lion 的线） |
 | sala | https://github.com/layola13/sala | — | SA 语言本身的仓库；只读参考，构建不需要克隆 |
 
-两个稳定版 ococ 都锁了：0.1.48（ab1e441，上面这条）和 0.1.24
-（ff080bfcf794142ae9da713e0fa14945eb7a9479，标签 v2.5.1-0.1.24）。
-本文流程用 0.1.48；换 0.1.24 只改第 5 步的 checkout 提交号，
-其余命令不变（0.1.24 是 262 个 .ml，0.1.48 是 271 个）。
 ococ 的 main 已经走远，不要直接编 main——新版可能带还没接的
-external，编不过是预期行为，不是流程坏了。
+external，编不过是预期行为，不是流程坏了。只编钉死的 0.1.192，
+且必须打本仓库 patches/komodo192-v73.patch（19 个文件：启动/
+帧/TLS/锁修复集），再配同级 sqrequest（第 6 步）。漏任何一件，
+编出来的都不是发包的程序。
+
+**警告：不要照旧版 README 编 0.1.48 裸编。** 那条配方
+（ab1e441 平铺直编、无补丁、无 sqrequest）已退役，实测形状是：
+大 HOME / 多 MCP 下启动 10–30 秒量级（后端 select 等待者自旋、
+stats 全历史双扫、wellknown 同步两跳串行叠加，干净 HOME 不触发
+所以冒烟看不出来），且没有 sqrequest 时发消息走 curl 子进程
+兜底、压缩响应路径缺失，表现为发消息卡。0.1.48/0.1.24 只作
+历史对照，不再是可安装版本。
 
 不用另外克隆的东西：OCaml 4.14.1 标准库源码 vendored 在本仓库
 stdlib/（官方源码未改一字），notty 0.2.3
@@ -84,7 +93,7 @@ OCaml 那四个包，其余包照上面补。非 Ubuntu 24.04 的机器：
       81e801cf6f809bbcef576e6a47ba3d8b153c31bc
     git -C ocaml-sci-81e801c rev-parse HEAD
     # 输出必须是 81e801cf6f809bbcef576e6a47ba3d8b153c31bc
-    cat ocaml-sa/VERSION    # 0.1.49 或更新
+    cat ocaml-sa/VERSION    # 0.1.58 或更新
 
 后端 pin 和 CI（.github/workflows/ci.yml 的 BACKEND_SHA）是同一个
 提交，两处一起改。想把后端放别处也可以：编译时设
@@ -97,7 +106,7 @@ OCAML_SCI=/path/to/backend/_build/default/bin/main.exe 指过去，
     test -x _build/default/bin/main.exe && echo backend-ok
     cd ~/sa-build/ocaml-sa && dune build -j 2
     ./_build/default/bin/main.exe --version
-    # 输出形如：ocaml-sa 0.1.49 (OCaml 4.14.1 to SA)
+    # 输出形如：ocaml-sa 0.1.58 (OCaml 4.14.1 to SA)
 
 一个坑写明：compile.sh 只在前端二进制不存在时才自动 dune build。
 以后 git pull 拉了新代码，先手动 dune build 再编译，否则跑的还是
@@ -123,70 +132,103 @@ hello.ml 用了 List.iter、List.fold_left 和 String.length，
 x86-64 ASM。死代码消除默认开，所以 .sa 里只有真会跑到的代码；
 想看消除前的全貌给编译器 --no-dce，想看读数给 --dce-stats。
 
-### 5. 编译 ococ
+### 5. 编译 ococ（0.1.192 + komodo 补丁）
 
-ococ 的形状是 lib/ 下 270 个模块加 bin/main.ml，compile.sh
---project 吃的是一个目录顶层的 .ml/.mli，所以先平铺：lib 文件
-一字不改拷过去，bin/main.ml 只去掉两处 Ocaml_opencode_lib.
-前缀（那是 dune 的库命名空间，平铺后没有这个包装）。
-bin/pty_daemon_main.ml 和 sqrequest 不进主程序，不拷。
+ococ 的形状是 lib/ 下 301 个模块加 bin/main.ml，compile.sh
+--project 吃的是一个目录顶层的 .ml，所以先平铺。平铺不是
+cp 那么简单：要去 Ocaml_opencode_lib. 前缀、剔 c_flags.ml，
+并把 ocaml-sa 没有原语行的 external 换成 POSIX 语义桩
+（gc_policy、Gc.Memprof 等 30 处）。这一步收在
+patches/flatten-ococ192.sh 里，脚本会核 ococ 的 HEAD 必须是
+钉死提交；产物就是补丁的 pristine 基线。随后打补丁：
 
     cd ~/sa-build
     git clone --filter=blob:none https://github.com/layola13/ococ.git
-    git -C ococ checkout ab1e441ec2563b51547d6b445a640f67309583fa
+    git -C ococ checkout 908b132104ea481854c5ec45153db7049947aa4e
     git -C ococ rev-parse HEAD
-    # 输出必须是 ab1e441ec2563b51547d6b445a640f67309583fa
-    mkdir -p ococ-src
-    cp ococ/lib/*.ml ococ-src/
-    cp ococ/lib/*.mli ococ-src/ 2>/dev/null || true
-    sed 's/Ocaml_opencode_lib\.//g' ococ/bin/main.ml > ococ-src/main.ml
-    ls ococ-src/*.ml | wc -l    # 0.1.48 是 271
+    # 输出必须是 908b132104ea481854c5ec45153db7049947aa4e
+    ocaml-sa/patches/flatten-ococ192.sh ococ ococ-src
+    ls ococ-src/*.ml | wc -l    # 301
+    cd ococ-src && patch -p1 < ../ocaml-sa/patches/komodo192-v73.patch
+    cd ~/sa-build
+
+补丁必须干净应用（19 个文件，0 FAILED）；有 reject 说明
+基线不对，停下来查 checkout，不要手工糊。补丁内容是发包
+程序和上游 192 的全部差：catalog 缓存、wellknown 锁外网络、
+stats SQL 快路径、消息批量 part 查询、timing 聚合、帧/keybind
+适配、TLS seam 等。
 
 然后全量编译。--separate 是分离链接（前端和死代码消除仍看全
 程序，切口在后端汇编段），大程序都走这条；OCAML_SA_JOBS 是
-并行度，默认 4，核少或内存紧的机器设 2。
+并行度，默认 4，核少或内存紧的机器设 2。density 是默认档
+（compile.sh 默认开关），发包同档。
 
     cd ~/sa-build/ocaml-sa
     OCAML_SA_JOBS=2 ./compile.sh --separate --project ~/sa-build/ococ-src \
-      -o ~/sa-build/opencode
-    ls -l ~/sa-build/opencode
+      -o ~/sa-build/ococ
+    strip ~/sa-build/ococ
+    ls -l ~/sa-build/ococ
 
-预期：退出码 0，产物是约 78 MB 的 x86-64 可执行文件（strip 后
-略小，体积优化排在正确性和编译性能之后，还没做）。编译期间
-后端可能打 fn-size 警告（单个生成函数超过 2000 行的警告线；
-5000 是报错线，前端拆分器保证不越报错线），警告不等于失败，
-看退出码和产物。冷编时间随机器浮动，量级是一到三分钟；
-再跑同一条命令是增量编译，没改代码时几秒内结束，改一个文件
-只重编受影响的块。
+预期：退出码 0，strip 后约 103 MB 的 x86-64 可执行文件
+（官方原生约 32 MB，体积账在 docs/ 里，没追平，如实写）。
+编译期间后端可能打 fn-size 警告（单个生成函数超过 2000 行
+的警告线；5000 是报错线，前端拆分器保证不越报错线），警告
+不等于失败，看退出码和产物。冷编时间随机器浮动，本机
+1.5 核约 3–5 分钟墙钟；再跑同一条命令是增量编译，没改代码
+时几秒内结束，改一个文件只重编受影响的块。
 
-### 6. 运行验证
+### 6. 编译 sqrequest（必须同级原名）
+
+sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
+不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
+tar.xz 发（sq-src/ 目录），从
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.73
+的包取。编法和主程序不同：不加 --separate，关缓存冷编：
+
+    cd ~/sa-build
+    tar -xJf ococ-0.1.192-sa-x86_64.tar.xz
+    # 得到 ococ-0.1.192-sa/{ococ,sqrequest,komodo192-v73.patch,sq-src/}
+    cd ~/sa-build/ocaml-sa
+    OCAML_SA_NO_CACHE=1 ./compile.sh \
+      --project ~/sa-build/ococ-0.1.192-sa/sq-src \
+      -o ~/sa-build/sqrequest
+    strip ~/sa-build/sqrequest
+    ls -l ~/sa-build/ococ ~/sa-build/sqrequest
+
+两条硬规矩：sqrequest 必须和 ococ 放在同一目录、名字就叫
+sqrequest（改名或挪走，ococ 找不到宿主，fetch 退回 curl
+子进程兜底，表现为发消息卡）；运行时依赖 sqlite3 和 gzip。
+不想自己编就直接用包里的两个二进制，效果一样。
+
+### 7. 运行验证
 
     mkdir -p ~/sa-build/smoke-home
-    HOME=~/sa-build/smoke-home ~/sa-build/opencode --help | head -5
-    HOME=~/sa-build/smoke-home ~/sa-build/opencode --version
+    HOME=~/sa-build/smoke-home ~/sa-build/ococ --help | head -5
+    HOME=~/sa-build/smoke-home ~/sa-build/ococ --version
 
---help 输出里应有 opencode-fast 0.1.48 字样，--version 正常
-打印版本，两条退出码都是 0。用新鲜 HOME 是为了不碰你已有的
-ococ 配置和缓存。直接运行 ~/sa-build/opencode 进 TUI；
-serve 模式首跑要联网拉模型目录、建 sqlite 库，那是 ococ
-自己的运行时行为，不在编译验收范围内。运行时依赖照 ococ
-自己的检查走：sqlite3 必需，curl、git、rg 等可选；二进制
-本身是 ld 直链的，不依赖 libc。
+--help 输出里应有 opencode-fast 0.1.192 字样，--version 输出
+opencode v2.6.6，两条退出码都是 0。用新鲜 HOME 是为了不碰
+你已有的 ococ 配置和缓存。直接运行 ~/sa-build/ococ 进 TUI
+（sqrequest 必须已同级，见第 6 步）；serve 模式首跑要联网
+拉模型目录、建 sqlite 库，那是 ococ 自己的运行时行为，不在
+编译验收范围内。运行时依赖：sqlite3、gzip 必需，curl、git、
+rg 等可选；二进制本身是 ld 直链的，不依赖 libc。启动计时
+排查：OPENCODE_DEBUG_TIMING=<文件路径> ./ococ，日志里看
+startup.tui_enter 和 build_data.light.mutex_wait 两行。
 
-已知缺口如实写：只有主二进制，没有 sqrequest（ococ 的压缩
-响应解压 decode_dl 在 sqrequest 里，SA 侧还没做，压缩响应
-路径是明确缺口）；回溯记录（backtrace）还没接，Printexc
-不打印假帧。编得过、跑得起、和原版对拍过的是上面这些，
-没验过的外部网络路径（真模型 API、OAuth 等）不在本文承诺里。
+已知缺口如实写：pty 路径、decode_dl、回溯记录（backtrace）
+仍是桩，Printexc 不打印假帧。编得过、跑得起、和原版对拍过
+的是上面这些，没验过的外部网络路径（真模型 API、OAuth 等）
+不在本文承诺里。
 
-### 7. 跑门禁（可选）
+### 8. 跑门禁（可选）
 
     cd ~/sa-build/ocaml-sa && ./test/run_tests.sh
 
 和原版 OCaml 4.14.1 差分对拍：语料、示例、Unix、Threads、
 信号、GC、Marshal 互通等，stdout/stderr/退出码逐字节比。
 全量跑一轮在小机器上是十几分钟量级，CI 里同一条命令。
-最后一行形如 N passed, 0 failed（N 随版本涨，0.1.49 时 229）。
+最后一行形如 N passed, 0 failed（N 随版本涨）。
 
 ## 用法速查
 
@@ -330,7 +372,8 @@ Unix、信号、Threads 都进来了：文件和描述符、spawn/fork、
 ococ 的 TUI 和 serve 就是在这一层上跑的。还没做的如实说：
 Bigarray、Str、Dynlink、Graphics 没做；回溯记录没接
 （Printexc 不印假帧）；Stack_overflow 还抓不住；
-ococ 的 sqrequest（decode_dl）没做。细节和偏差清单见
+ococ 的 sqrequest 已随包发（同级原名，快速开始第 6 步），
+decode_dl 仍是桩。细节和偏差清单见
 docs/UNIX-RESULT.md、docs/THREADS-RESULT.md、
 docs/NOTTY-PRINTEXC-RESULT.md。
 
@@ -343,6 +386,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - examples/ 示例（只交 .ml，.sa 一条命令生成，不存过期副本）
 - test/ 差分门禁：语料、负例、Unix/Threads/信号/GC/Marshal 等
 - scripts/ 项目脚本（依赖排序、拆分、缓存）和工具链安装
+- patches/ ococ 0.1.192 平铺脚本 + komodo192-v73.patch
+  （发包程序与上游 192 的全部差，快速开始第 5 步）
 - docs/ 设计、SA 笔记、编译性能账本和各节读数
 - .github/workflows/ CI 门禁（ci.yml）和 ococ 实验发包
   （ococ-release.yml，钉版和本文同一套）
