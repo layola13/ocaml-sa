@@ -4324,6 +4324,93 @@ let output_has_seg o =
   List.exists (function Seg_slice _ -> true | Buf_piece _ -> false)
     o.o_pieces
 
+(* The split index as it leaves the pass. A fresh partition is
+   bytes in hand; a reused one is a slice of the shape state file
+   plus the handful of 16-byte chunk-digest patches a literal
+   edit moved, and forcing its 2.5MB into the heap to patch
+   those and write it straight back out was the splice tail's
+   biggest block (partition force 0.024s CPU, 3.1MB alloc on
+   ococ 187, against scan 0.005-0.010 and counts 0.001).
+   Writing streams the slice through one scratch buffer and
+   splices the patches in; materialising is for the state save
+   and the .idx file, the readers that truly need bytes.
+   OCAML_SA_NO_INDEX_STREAM=1 materialises in partition_reuse,
+   the same-binary A/B. *)
+type index_output =
+  | Index_bytes of bytes
+  | Index_file of
+      { ix_path : string;
+        ix_off : int;
+        ix_len : int;
+        ix_patches : (int * string) list (* offset, 16-byte digest *) }
+
+let index_length = function
+  | Index_bytes b -> Bytes.length b
+  | Index_file ix -> ix.ix_len
+
+let index_write oc = function
+  | Index_bytes b -> output_bytes oc b
+  | Index_file ix ->
+      let fd = Unix.openfile ix.ix_path [ Unix.O_RDONLY ] 0 in
+      Fun.protect
+        ~finally:(fun () -> Unix.close fd)
+        (fun () ->
+          ignore (Unix.lseek fd ix.ix_off Unix.SEEK_SET);
+          let scratch = Bytes.create (256 * 1024) in
+          let pos = ref 0 in
+          let copy_to stop =
+            while !pos < stop do
+              let want = min (stop - !pos) (Bytes.length scratch) in
+              let r =
+                try Unix.read fd scratch 0 want
+                with Unix.Unix_error (Unix.EINTR, _, _) -> -1
+              in
+              if r = 0 then
+                failwith "ocaml-sa: shape state shrank while writing index";
+              if r > 0 then begin
+                output oc scratch 0 r;
+                pos := !pos + r
+              end
+            done
+          in
+          List.iter
+            (fun (off, digest) ->
+              if off < !pos || off + String.length digest > ix.ix_len then
+                failwith "ocaml-sa: index patch out of range";
+              copy_to off;
+              output_string oc digest;
+              ignore
+                (Unix.lseek fd
+                   (ix.ix_off + off + String.length digest)
+                   Unix.SEEK_SET);
+              pos := off + String.length digest)
+            ix.ix_patches;
+          copy_to ix.ix_len)
+
+let index_to_bytes = function
+  | Index_bytes b -> b
+  | Index_file ix ->
+      let b = Bytes.create ix.ix_len in
+      let fd = Unix.openfile ix.ix_path [ Unix.O_RDONLY ] 0 in
+      Fun.protect
+        ~finally:(fun () -> Unix.close fd)
+        (fun () ->
+          ignore (Unix.lseek fd ix.ix_off Unix.SEEK_SET);
+          let rec fill got =
+            if got < ix.ix_len then begin
+              let r = Unix.read fd b got (ix.ix_len - got) in
+              if r = 0 then
+                failwith "ocaml-sa: shape state shrank while reading index";
+              fill (got + r)
+            end
+          in
+          fill 0);
+      List.iter
+        (fun (off, digest) ->
+          Bytes.blit_string digest 0 b off (String.length digest))
+        ix.ix_patches;
+      b
+
 let output_write_split_stream oc index o =
   let man = Buffer.create 1024 in
   let add_u32 v =
@@ -4355,8 +4442,8 @@ let output_write_split_stream oc index o =
           pos := !pos + len)
     o.o_pieces;
   Printf.fprintf oc "ocaml-sa-split-stream 2 %d %d %d\n"
-    (Bytes.length index) o.o_len (Buffer.length man);
-  output_bytes oc index;
+    (index_length index) o.o_len (Buffer.length man);
+  index_write oc index;
   Buffer.output_buffer oc man;
   flush oc;
   let fd = Unix.descr_of_out_channel oc in
@@ -6216,6 +6303,11 @@ type shape_state = {
   ss_slots_live : blob;
   ss_slots_seen : blob;
   ss_slots_all : bool;
+  (* Report counts (live funcs/consts/externs, slots live/total)
+     precomputed at save: the splice stats used to force the
+     slot bitmaps and count five tables byte by byte for a
+     report line. *)
+  ss_counts : int array;
   ss_init_removed : string list;
   ss_rewrites : (int * int * string) list;
   ss_warnings : string list;
@@ -6290,7 +6382,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-10"
+let shape_state_version = "shape-state-11"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
@@ -6427,6 +6519,7 @@ type shape_meta = {
   m_nexterns : int;
   m_nslots : int;
   m_slots_all : bool;
+  m_counts : int array;
   m_init_removed : string list;
   m_rewrites : (int * int * string) list;
   m_warnings : string list;
@@ -6461,7 +6554,7 @@ let shape_blobs st =
      st.ss_func_digest_idx; st.ss_func_digests; st.ss_item_func;
      st.ss_item_const; st.ss_item_extern |]
 
-let shape_state_header = "ocaml-sa-shape-state 10 "
+let shape_state_header = "ocaml-sa-shape-state 11 "
 
 let shape_load cache_dir =
   match cache_dir with
@@ -6516,6 +6609,7 @@ let shape_load cache_dir =
                 ss_kept = b.(3); ss_kept_lens = b.(4);
                 ss_slots_live = b.(5); ss_slots_seen = b.(6);
                 ss_slots_all = meta.m_slots_all;
+                ss_counts = meta.m_counts;
                 ss_init_removed = meta.m_init_removed;
                 ss_rewrites = meta.m_rewrites; ss_warnings = meta.m_warnings;
                 ss_partition = (if meta.m_has_partition then Some b.(7)
@@ -6560,7 +6654,7 @@ let shape_save cache_dir st =
              m_projections = st.ss_projections; m_digests = st.ss_digests;
              m_nfuncs = st.ss_nfuncs; m_nconsts = st.ss_nconsts;
              m_nexterns = st.ss_nexterns; m_nslots = st.ss_nslots;
-             m_slots_all = st.ss_slots_all;
+             m_slots_all = st.ss_slots_all; m_counts = st.ss_counts;
              m_init_removed = st.ss_init_removed;
              m_rewrites = st.ss_rewrites; m_warnings = st.ss_warnings;
              m_has_partition = st.ss_partition <> None;
@@ -6679,6 +6773,7 @@ let state_shape_ok st =
   && blob_len st.ss_live_externs = st.ss_nexterns
   && blob_len st.ss_slots_live = st.ss_nslots
   && blob_len st.ss_slots_seen = st.ss_nslots
+  && Array.length st.ss_counts = 5
   && blob_len st.ss_func_digests = 4 * blob_len st.ss_func_digest_idx
   && blob_len st.ss_chunk_heads = 36 * Array.length st.ss_chunk_names
   && blob_len st.ss_chunk_refs mod 4 = 0
@@ -6830,40 +6925,64 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
             preamble_lines;
           Buffer.contents b
         in
-        (* Patch the saved bytes in place: the state was decoded
-           fresh this build and each reuse path loads its own, so a
-           refusal discards the half-patched copy and the fallback
-           recomputes or reloads. Copying the 2.4MB index to bytes
-           and back to a string was two whole-index copies a leaf
-           edit paid for a handful of 16-byte digest patches. *)
-        (* The index is consumed whole and patched in place, and
-           the affected scan walks every chunk reference: force
-           both rather than seek-read them. *)
-        ignore (blob_force st.ss_chunk_heads);
-        ignore (blob_force st.ss_chunk_refs);
-        let index_bytes = blob_force saved in
+        (* The affected scan walks every chunk reference, so the
+           heads and refs force whole; the index itself does not:
+           it leaves as a state-file slice plus digest patches
+           (index_output above), unless the A/B switch or an
+           in-memory saved blob asks for bytes. The scan decodes
+           int32s by hand -- Bytes.get_int32_le boxes an Int32 per
+           reference, 135k boxes and 4.2MB of alloc on ococ 187
+           to answer a boolean -- and tests a bool array instead
+           of hashing every reference. A reverse item-to-chunk
+           index would skip the scan but grows the state by about
+           a megabyte to save what is left of it; not taken. *)
+        let heads = blob_force st.ss_chunk_heads in
+        let refs = blob_force st.ss_chunk_refs in
+        let i32_at b i =
+          let o = 4 * i in
+          let v =
+            Char.code (Bytes.unsafe_get b o)
+            lor (Char.code (Bytes.unsafe_get b (o + 1)) lsl 8)
+            lor (Char.code (Bytes.unsafe_get b (o + 2)) lsl 16)
+            lor (Char.code (Bytes.unsafe_get b (o + 3)) lsl 24)
+          in
+          if v >= 0x80000000 then v - 0x100000000 else v
+        in
+        let changed_a =
+          let hi =
+            Hashtbl.fold (fun i () a -> max a (i + 1)) changed 0
+          in
+          let a = Array.make hi false in
+          Hashtbl.iter (fun i () -> if i >= 0 then a.(i) <- true) changed;
+          a
+        in
+        let patches = ref [] in
+        dce_mark "partition force";
         let ok = ref true in
         for c = 0 to Array.length st.ss_chunk_names - 1 do
-          let digest_off = blob_i32 st.ss_chunk_heads (9 * c) in
+          let digest_off = i32_at heads (9 * c) in
           let name = st.ss_chunk_names.(c) in
           let run k =
-            let off = blob_i32 st.ss_chunk_heads (9 * c + 1 + 2 * k) in
-            let len = blob_i32 st.ss_chunk_heads (9 * c + 2 + 2 * k) in
+            let off = i32_at heads (9 * c + 1 + 2 * k) in
+            let len = i32_at heads (9 * c + 2 + 2 * k) in
             (off, len)
           in
           let affected k =
             let off, len = run k in
             let hit = ref false in
-            for j = 0 to len - 1 do
-              if Hashtbl.mem changed (blob_i32 st.ss_chunk_refs (off + j))
-              then hit := true
+            let j = ref 0 in
+            while not !hit && !j < len do
+              let i = i32_at refs (off + !j) in
+              if i >= 0 && i < Array.length changed_a && changed_a.(i)
+              then hit := true;
+              incr j
             done;
             !hit
           in
           if affected 0 || affected 1 || affected 2 || affected 3 then begin
             let idxs k =
               let off, len = run k in
-              List.init len (fun j -> blob_i32 st.ss_chunk_refs (off + j))
+              List.init len (fun j -> i32_at refs (off + j))
             in
             let used = idxs 0 in
             let foreign = idxs 1 in
@@ -6906,14 +7025,35 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
                     ok := false;
                     add_line "-")
               chunk_funcs;
-            if digest_off + 16 <= Bytes.length index_bytes then
-              Bytes.blit_string
-                (Digest.string (Buffer.contents lines))
-                0 index_bytes digest_off 16
+            if digest_off >= 0 && digest_off + 16 <= blob_len saved
+            then
+              patches :=
+                (digest_off, Digest.string (Buffer.contents lines))
+                :: !patches
             else ok := false
           end
         done;
-        if !ok then Some index_bytes
+        dce_mark "partition scan";
+        if !ok then
+          Some
+            (match saved.bl_file, saved.bl_data with
+             | Some bf, None
+               when Sys.getenv_opt "OCAML_SA_NO_INDEX_STREAM" = None ->
+                 Index_file
+                   { ix_path = bf.bf_path;
+                     ix_off = saved.bl_off;
+                     ix_len = saved.bl_len;
+                     ix_patches =
+                       List.sort
+                         (fun (a, _) (b, _) -> compare a b)
+                         !patches }
+             | _ ->
+                 let index_bytes = blob_force saved in
+                 List.iter
+                   (fun (off, digest) ->
+                     Bytes.blit_string digest 0 index_bytes off 16)
+                   !patches;
+                 Index_bytes index_bytes)
         else begin
           Printf.eprintf
             "ocaml-sa: dce shape: partition recomputed (saved chunk \
@@ -7720,6 +7860,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                           o_pieces = List.rev !pieces }
                       in
                       let seg_ic = lazy (open_in_bin seg_path) in
+                      dce_mark "splice changed";
                       match
                         partition_reuse st !out_len
                           (output_sub rope 0 st.ss_preamble_end)
@@ -7747,15 +7888,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                              re-emitted)\n"
                             (List.length changed)
                             (List.length reemit_list);
-                          let count_bytes b =
-                            let n = ref 0 in
-                            Bytes.iter
-                              (fun c -> if c <> '\x00' then incr n)
-                              (blob_force b);
-                            !n
-                          in
-                          Some
-                            ( rope,
+                          let stats =
                               { lines_before =
                                   Array.fold_left ( + ) 0
                                     st.ss_frag_nlines;
@@ -7763,24 +7896,22 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                                   Array.fold_left ( + ) 0 seg_lines;
                                 funcs_before = st.ss_nfuncs;
                                 funcs_after =
-                                  count_bytes st.ss_live_funcs;
+                                  st.ss_counts.(0);
                                 consts_before = st.ss_nconsts;
                                 consts_after =
-                                  count_bytes st.ss_live_consts;
+                                  st.ss_counts.(1);
                                 externs_before = st.ss_nexterns;
                                 externs_after =
-                                  count_bytes st.ss_live_externs;
-                                slots_live =
-                                  (if st.ss_slots_all then
-                                     count_bytes st.ss_slots_seen
-                                   else count_bytes st.ss_slots_live);
-                                slots_total =
-                                  count_bytes st.ss_slots_seen;
+                                  st.ss_counts.(2);
+                                slots_live = st.ss_counts.(3);
+                                slots_total = st.ss_counts.(4);
                                 init_removed = st.ss_init_removed;
                                 warnings = st.ss_warnings;
                                 summaries_hit = !summary_hits;
-                                summaries_missed = !summary_misses },
-                              Some index )
+                                summaries_missed = !summary_misses }
+                          in
+                          dce_mark "splice counts";
+                          Some (rope, stats, Some index)
                     end
                   end
             end
@@ -9579,17 +9710,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                     ~nconsts:(Array.length consts_at)
                     ~nexterns:(Array.length externs_at) ~func_id emitted
                 in
-                (Some index, meta)
+                (Some (Index_bytes index), meta)
               with Partition_fallback -> (None, [])))
       | None ->
           ( Some
-              (Bytes.of_string
+              (Index_bytes
+                 (Bytes.of_string
                  (Printf.sprintf "ocaml-sa-split-index 3 %d %s\npreamble %d\n%s"
                  (Buffer.length out)
                  (if sa_digest then
                     Digest.to_hex (Digest.string (Buffer.contents out))
                   else "-")
-                   preamble_end (Buffer.contents index))),
+                   preamble_end (Buffer.contents index)))),
             [] )
   in
   dce_mark (if partition_budgets = None then "index digest" else "partition");
@@ -9656,11 +9788,25 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ss_slots_live = blob_of_bytes (bool_bytes live_slots);
         ss_slots_seen = blob_of_bytes (bool_bytes seen_slots);
         ss_slots_all = !slots_all;
+        ss_counts =
+          (let count_true a =
+             Array.fold_left (fun n x -> if x then n + 1 else n) 0 a
+           in
+           [| Array.fold_left
+                (fun n g -> if g.g_live then n + 1 else n)
+                0 funcs;
+              count_true live_consts;
+              count_true live_externs;
+              (if !slots_all then count_true seen_slots
+               else count_true live_slots);
+              count_true seen_slots |]);
         ss_init_removed = !removed_init;
         ss_rewrites =
           Hashtbl.fold (fun (c, k) res acc -> (c, k, res) :: acc) rewrites [];
         ss_warnings = List.rev !warnings;
-        ss_partition = Option.map blob_of_bytes split_index;
+        ss_partition =
+          Option.map (fun ix -> blob_of_bytes (index_to_bytes ix))
+            split_index;
         ss_names = blob_of_bytes names_blob;
         ss_name_offs = blob_of_bytes name_offs;
         ss_name_sorted = blob_of_bytes name_sorted;

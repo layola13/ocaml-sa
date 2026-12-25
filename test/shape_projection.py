@@ -61,7 +61,7 @@ let () =
   in
   print_string (Dce.output_contents out);
   print_string "\n@@INDEX@@\n";
-  print_string (Bytes.to_string (Option.value index ~default:Bytes.empty))
+  print_string (Bytes.to_string (Dce.index_to_bytes (Option.value index ~default:(Dce.Index_bytes Bytes.empty))))
 """
 
 BASE0 = """// header

@@ -34678,19 +34678,22 @@ let () =
             output_string stdout text
           end
           else begin
-            let index = Option.value split_index ~default:Bytes.empty in
+            let index =
+              Option.value split_index
+                ~default:(Dce.Index_bytes Bytes.empty)
+            in
             (* A splice rope with a partition index streams as
                version 2: the segment slices travel by reference
                and only the re-emitted pieces cross the pipe.
                OCAML_SA_NO_SPLIT_SPLICE=1 forces version 1, the
                differential switch. *)
-            if Bytes.length index > 0 && Dce.output_has_seg sa
+            if Dce.index_length index > 0 && Dce.output_has_seg sa
                && Sys.getenv_opt "OCAML_SA_NO_SPLIT_SPLICE" = None
             then Dce.output_write_split_stream stdout index sa
             else begin
               Printf.printf "ocaml-sa-split-stream 1 %d %d\n"
-                (Bytes.length index) (Dce.output_length sa);
-              output_bytes stdout index;
+                (Dce.index_length index) (Dce.output_length sa);
+              Dce.index_write stdout index;
               Dce.output_write stdout sa
             end
           end;
@@ -34710,7 +34713,7 @@ let () =
           match (if !readable_names then None else split_index) with
           | Some index ->
               let oc = open_out_bin idx in
-              output_bytes oc index;
+              Dce.index_write oc index;
               close_out oc
           | None -> (try Sys.remove idx with _ -> ()));
     timing_report ();
