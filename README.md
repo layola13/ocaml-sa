@@ -130,8 +130,11 @@ hello.ml 用了 List.iter、List.fold_left 和 String.length，
 跑通就说明标准库那条链是真的：List 是 stdlib/ 下未改一字的
 官方 4.14.1 源码，由 ocaml-sa 自己编译。中间产物就在输出文件
 旁边：/tmp/hello.sa 是可读的 SA 文本，/tmp/hello.s 是后端出的
-x86-64 ASM。死代码消除默认开，所以 .sa 里只有真会跑到的代码；
-想看消除前的全貌给编译器 --no-dce，想看读数给 --dce-stats。
+x86-64 ASM。死代码消除默认 full（OCAML_SA_DCE=full）：不可达整项、函数内
+死行和影子帧改写全开，所以 .sa 里只有真会跑到的代码。
+OCAML_SA_DCE=std 只做标准整项可达性（活项整项保留），
+OCAML_SA_DCE=no / --no-dce 关闭；编译器同名开关 --dce=full|std|no。
+想看读数给 --dce-stats。
 
 ### 5. 编译 ococ（0.1.194 + komodo 补丁）
 

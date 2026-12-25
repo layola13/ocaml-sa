@@ -31596,20 +31596,39 @@ let () =
            Gc.minor_heap_size = 2_097_152;
            Gc.space_overhead = 200 });
   let inputs = ref [] and output = ref None and includes = ref [] in
-  (* Dead-code elimination is on by default, and the default is the
-     point: a pass that only runs when someone asks is a pass the
-     gate never exercises, and the output nobody tests is the output
-     that ships broken. --no-dce (or OCAML_SA_NO_DCE, which is how the
-     test harness reaches it through compile.sh) is for bisection and
-     for the emission snapshot, whose job is to catch generator drift
-     that elimination would otherwise hide. --dce-stats prints the
+  (* Dead-code elimination defaults to full (user, 2026-12-25):
+     the whole pass in bin/dce.ml -- unreachable items plus the
+     intra-function and shadow rewrites. --dce=std (or
+     OCAML_SA_DCE=std) keeps standard item reachability only, a
+     live item whole; --dce=no / --no-dce / OCAML_SA_NO_DCE turns
+     it off for bisection and the emission snapshot, whose job is
+     to catch generator drift elimination would otherwise hide.
+     An unknown mode is a loud error. --dce-stats prints the
      readings; guard warnings print either way, because a silent
      fallback to keeping everything is how a program quietly grows
      back to millions of lines. *)
   let env_on name =
     match Sys.getenv_opt name with Some ("" | "0") | None -> false | Some _ -> true
   in
-  let dce = ref (not (env_on "OCAML_SA_NO_DCE")) in
+  let dce_mode =
+    ref
+      (match Sys.getenv_opt "OCAML_SA_DCE" with
+       | Some v when v <> "" -> (
+           match Dce.mode_of_string v with
+           | Some m -> m
+           | None ->
+               Printf.eprintf
+                 "ocaml-sa: unknown DCE mode %s (known: full, std, no)\n" v;
+               exit 2)
+       | _ -> if env_on "OCAML_SA_NO_DCE" then Dce.No else Dce.Full)
+  in
+  let dce = ref (!dce_mode <> Dce.No) in
+  let set_dce_mode m =
+    dce_mode := m;
+    dce := m <> Dce.No;
+    Dce.set_mode m
+  in
+  set_dce_mode !dce_mode;
   let dce_stats = ref (env_on "OCAML_SA_DCE_STATS") in
   let dce_only = ref false in
   let readable_names = ref (env_on "OCAML_SA_READABLE_NAMES") in
@@ -31640,8 +31659,20 @@ let () =
     | [] -> ()
     | "-o" :: o :: rest -> output := Some o; parse rest
     | "-I" :: d :: rest -> includes := !includes @ [ d ]; parse rest
-    | "--no-dce" :: rest -> dce := false; parse rest
-    | "--dce" :: rest -> dce := true; parse rest
+    | "--no-dce" :: rest -> set_dce_mode Dce.No; parse rest
+    | "--dce" :: v :: rest
+      when v = "full" || v = "std" || v = "no" ->
+        set_dce_mode (Option.get (Dce.mode_of_string v));
+        parse rest
+    | "--dce" :: rest -> set_dce_mode Dce.Full; parse rest
+    | a :: rest when String.length a > 6 && String.sub a 0 6 = "--dce=" -> (
+        let v = String.sub a 6 (String.length a - 6) in
+        match Dce.mode_of_string v with
+        | Some m -> set_dce_mode m; parse rest
+        | None ->
+            Printf.eprintf
+              "ocaml-sa: unknown DCE mode %s (known: full, std, no)\n" v;
+            exit 2)
     | "--dce-stats" :: rest -> dce_stats := true; parse rest
     | "--dce-only" :: rest -> dce_only := true; parse rest
     | "--readable-names" :: rest -> readable_names := true; parse rest
@@ -31673,7 +31704,7 @@ let () =
         parse rest
     | ("-h" | "--help") :: _ ->
         print_endline
-          "usage: ocaml-sa [-I dir] [--no-dce] [--dce-stats] [--split-stream] [--readable-names] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
+          "usage: ocaml-sa [-I dir] [--dce=full|std|no] [--no-dce] [--dce-stats] [--split-stream] [--readable-names] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
         exit 0
     | ("-version" | "--version") :: _ ->
         Printf.printf "ocaml-sa %s (OCaml 4.14.1 to SA)\n"
@@ -31705,9 +31736,19 @@ let () =
       let ic = open_in_bin (List.hd inputs) in
       let sa = really_input_string ic (in_channel_length ic) in
       close_in ic;
-      let sa, st = Dce.eliminate sa in
-      List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w) st.Dce.warnings;
-      if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
+      let sa =
+        if !dce_mode = Dce.No then begin
+          if !dce_stats then Printf.eprintf "dce[no]: elimination off\n";
+          sa
+        end
+        else begin
+          let sa, st = Dce.eliminate sa in
+          List.iter (fun w -> Printf.eprintf "ocaml-sa: dce: %s\n" w)
+            st.Dce.warnings;
+          if !dce_stats then Printf.eprintf "%s\n" (Dce.stats_to_string st);
+          sa
+        end
+      in
       let oc = open_out_bin output in
       output_string oc
         (if !readable_names then readable_expand sa else sa);
@@ -35077,7 +35118,9 @@ let () =
     if !dce then time_it "dce-warm-wait" warm_finish;
     let sa, split_index =
       if not !dce then
-        (let text =
+        (if !dce_stats then
+           Printf.eprintf "dce[no]: elimination off\n";
+         let text =
            resolve_slots regions
              (String.concat "" (List.map Dce.section_force texts))
          in

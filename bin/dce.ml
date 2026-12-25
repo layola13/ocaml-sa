@@ -366,6 +366,44 @@ let int_of_digits s =
    works and one that only looks like it does. *)
 let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
 
+(* DCE modes, user-set 2026-12-25: [Full] is the default and is
+   the pass described at the top of this file whole -- unreachable
+   items, dead pure/store/mirror/exception-check lines inside live
+   functions, empty-init removal and the shadow-frame emission
+   rewrites. [Std] is standard item reachability only: a live
+   function, const or extern is kept whole, line for line, and only
+   items nobody reaches from main (or an unknown root) go. [No]
+   never reaches this pass from the driver; it exists so the mode
+   has one spelling everywhere. OCAML_SA_DCE=full|std|no picks the
+   default, --dce=full|std|no overrides it, and an unknown value
+   is a loud error rather than a silent tier. Classification
+   summaries are facts about a fragment's own text and stay valid
+   across modes; the shape/splice state and kept digests carry the
+   mode, because their saved answers do not. *)
+type mode = Full | Std | No
+
+let mode_to_string = function Full -> "full" | Std -> "std" | No -> "no"
+
+let mode_of_string = function
+  | "full" -> Some Full
+  | "std" -> Some Std
+  | "no" -> Some No
+  | _ -> None
+
+let current_mode =
+  ref
+    (match Sys.getenv_opt "OCAML_SA_DCE" with
+     | None | Some "" -> Full
+     | Some v -> (
+         match mode_of_string v with
+         | Some m -> m
+         | None ->
+             failwith
+               ("OCAML_SA_DCE is not a DCE mode (full, std, no): " ^ v)))
+
+let set_mode m = current_mode := m
+let mode () = !current_mode
+
 (* Shadow frames shrink to their surviving mirrors at emission,
    below. OCAML_SA_NO_SHADOW_SHRINK=1 keeps the frame the generator
    sized, which is how the two sides of the measurement ran out of
@@ -478,6 +516,15 @@ let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
    binary; the kept digest carries the switch. *)
 let shadow_zero_elide =
   Sys.getenv_opt "OCAML_SA_NO_SHADOW_ZERO_ELIDE" = None
+
+(* The shadow rewrites are part of [Full]; [Std] keeps a live
+   function's entry exactly as generated. *)
+let shadow_shrink_on () = !current_mode = Full && shadow_shrink
+let shadow_reuse_on () = !current_mode = Full && shadow_reuse
+let shadow_inline_on () = !current_mode = Full && shadow_inline
+let shadow_outline_on () = !current_mode = Full && shadow_outline
+let shadow_leaf_on () = !current_mode = Full && shadow_leaf
+let shadow_zero_elide_on () = !current_mode = Full && shadow_zero_elide
 
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
@@ -4499,10 +4546,10 @@ type stats = {
 
 let stats_to_string s =
   Printf.sprintf
-    "dce: %d -> %d lines, functions %d -> %d, consts %d -> %d, \
+    "dce[%s]: %d -> %d lines, functions %d -> %d, consts %d -> %d, \
      externs %d -> %d, global slots %d of %d live, %d init chunks \
      removed, summaries %d hit / %d computed%s"
-    s.lines_before s.lines_after s.funcs_before s.funcs_after
+    (mode_to_string !current_mode) s.lines_before s.lines_after s.funcs_before s.funcs_after
     s.consts_before s.consts_after s.externs_before s.externs_after
     s.slots_live s.slots_total (List.length s.init_removed)
     s.summaries_hit s.summaries_missed
@@ -4995,7 +5042,7 @@ let add_int_buf buf n =
   Buffer.add_subbytes buf int_scratch first (20 - first)
 let mir = ref (Array.make (6 * 256) 0)
 let shadow_rewrites text p it g =
-  if not shadow_shrink then [||]
+  if not (shadow_shrink_on ()) then [||]
   else
     match g.g_cls with
     | None -> [||]
@@ -5202,7 +5249,7 @@ let shadow_rewrites text p it g =
                    licence and the pricing live with the walk that
                    coloured it. *)
                 let coloured =
-                  if not shadow_reuse then false
+                  if not (shadow_reuse_on ()) then false
                   else begin
                     let off = c.c_shadow_off in
                     let w = packed_width c.c_blob off in
@@ -5291,7 +5338,7 @@ let shadow_rewrites text p it g =
                    stays here, and the size rule has to afford the
                    zeroing lines past the call it replaces. *)
                 let outline =
-                  shadow_outline && check_ok && !state_load >= 0
+                  shadow_outline_on () && check_ok && !state_load >= 0
                   && !next > 0 && !next <= shadow_outline_max
                   && n + !next + 2 <= 2000
                 in
@@ -5299,7 +5346,7 @@ let shadow_rewrites text p it g =
                    still named, and the whole prologue past the
                    state load is the one load that names it. *)
                 let leaf =
-                  shadow_leaf && check_ok && !state_load >= 0
+                  shadow_leaf_on () && check_ok && !state_load >= 0
                   && !next = 0
                   &&
                   match !top with
@@ -5313,7 +5360,7 @@ let shadow_rewrites text p it g =
                    what the size rule has to afford. *)
                 let extra = if !next = 0 then 0 else 10 + !next in
                 let inline =
-                  (not outline) && (not leaf) && shadow_inline && is_st
+                  (not outline) && (not leaf) && shadow_inline_on () && is_st
                   && !state_load >= 0
                   && !next <= shadow_inline_max
                   && n + extra + 2 <= 2000
@@ -5325,7 +5372,7 @@ let shadow_rewrites text p it g =
                    shadow_zero_elide above). *)
                 let zero_elided =
                   let elided = Bytes.make !next '\x00' in
-                  if shadow_zero_elide && (outline || inline) then begin
+                  if shadow_zero_elide_on () && (outline || inline) then begin
                     let b = ref (push_b + 1 + check_span) in
                     let stop = ref false in
                     while (not !stop) && !b < n do
@@ -6230,10 +6277,11 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
 
 let shape_enabled = Sys.getenv_opt "OCAML_SA_SHAPE_DCE" <> Some "0"
 
-let shape_switches =
-  Printf.sprintf "%b/%b/%b/%d/%b/%d/%b/%b" shadow_shrink shadow_reuse
-    shadow_inline shadow_inline_max shadow_outline shadow_outline_max
-    shadow_leaf shadow_zero_elide
+let shape_switches () =
+  Printf.sprintf "%s/%b/%b/%b/%d/%b/%d/%b/%b"
+    (mode_to_string !current_mode) shadow_shrink shadow_reuse shadow_inline
+    shadow_inline_max shadow_outline shadow_outline_max shadow_leaf
+    shadow_zero_elide
 
 let fragment_projection (p : parsed) (cl : classified) =
   p.p_projection ^ cl.cl_projection
@@ -7142,18 +7190,18 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
 
 exception Splice_miss of string
 
-let kept_version_str =
-  if not shadow_shrink then "ocaml-sa-kept-7-noshadow\n"
-  else
-    "ocaml-sa-kept-7"
-    ^ (if shadow_reuse then "" else "-noreuse")
-    ^ (if shadow_inline then "-inl" ^ string_of_int shadow_inline_max
-       else "-noinl")
-    ^ (if shadow_outline then "-outl" ^ string_of_int shadow_outline_max
-       else "")
-    ^ (if shadow_leaf then "-leaf" else "")
-    ^ (if shadow_zero_elide then "-zelide" else "")
-    ^ "\n"
+let kept_version_str () =
+  "ocaml-sa-kept-8-" ^ mode_to_string !current_mode
+  ^ (if not (shadow_shrink_on ()) then "-noshadow"
+     else
+       (if shadow_reuse_on () then "" else "-noreuse")
+       ^ (if shadow_inline_on () then "-inl" ^ string_of_int shadow_inline_max
+          else "-noinl")
+       ^ (if shadow_outline_on () then "-outl" ^ string_of_int shadow_outline_max
+          else "")
+       ^ (if shadow_leaf_on () then "-leaf" else "")
+       ^ (if shadow_zero_elide_on () then "-zelide" else ""))
+  ^ "\n"
 
 type splice_item = {
   si_name : string;
@@ -7507,7 +7555,7 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
           let digest =
             if it.i_kind = Func && id >= 0 then begin
               let b = Buffer.create 160 in
-              Buffer.add_string b kept_version_str;
+              Buffer.add_string b (kept_version_str ());
               Buffer.add_subbytes b p.p_digests digest_off 32;
               Buffer.add_char b '\n';
               if ii = 0 then
@@ -7732,7 +7780,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
             if st.ss_version <> shape_state_version then miss "state version"
             else if st.ss_binary <> Lazy.force binary_digest then
               miss "frontend binary changed"
-            else if st.ss_switches <> shape_switches then
+            else if st.ss_switches <> shape_switches () then
               miss "shadow switches changed"
             else if st.ss_budgets <> partition_budgets then
               miss "chunk budgets changed"
@@ -8626,6 +8674,23 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
     let g = funcs.(id) in
     let fi = g.g_frag and it = item_of funcs_at.(id) in
     match g.g_cls with
+    | Some c when !current_mode = Std ->
+        (* Standard reachability: the whole live function stays,
+           every reference it spells is an edge, and no line,
+           slot store, carry store or shadow entry inside it is
+           second-guessed. Slot stores are still counted so the
+           stats line means the same thing in both modes. *)
+        Bytes.fill g.g_kept 0 (Bytes.length g.g_kept) '\x01';
+        for k = 0 to c.c_arg_off - 1 do
+          if Char.code (Bytes.unsafe_get c.c_blob k) = cls_slot_store then begin
+            let s =
+              slot_global.(fi).(packed_get_signed_at c.c_blob c.c_arg_off k)
+            in
+            seen_slots.(s) <- true;
+            live_slots.(s) <- true
+          end
+        done;
+        push_func_refs fi g.g_fp
     | Some c ->
         apply_guards id;
         g.g_pa_pure <-
@@ -8715,7 +8780,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
           if st.ss_version <> shape_state_version then miss "state version"
           else if st.ss_binary <> Lazy.force binary_digest then
             miss "frontend binary changed"
-          else if st.ss_switches <> shape_switches then
+          else if st.ss_switches <> shape_switches () then
             miss "shadow switches changed"
           else if st.ss_budgets <> partition_budgets then
             miss "chunk budgets changed"
@@ -8925,7 +8990,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
      the shape decision above: a hit installs the saved ones, and
      this scan -- which functions contain a rewrite at all, main
      and its segments, a handful -- runs only on a miss. *)
-  if shape_hit = None then
+  if shape_hit = None && !current_mode = Full then
   List.iter
     (fun (caller, _, k, res, callee, _) ->
       match Hashtbl.find_opt func_id callee with
@@ -9255,7 +9320,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
     done;
     Buffer.add_subbytes buf hex_scratch 0 (2 * String.length digest)
   in
-  let kept_version = kept_version_str in
+  let kept_version = kept_version_str () in
   let kept_digest p digest_off g pending_ranges extras =
     (* Nested digests rather than one buffer holding the bitmap
        and extras: Digest.bytes hashes the bitmap where it stands,
@@ -9966,7 +10031,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
       {
         ss_version = shape_state_version;
         ss_binary = Lazy.force binary_digest;
-        ss_switches = shape_switches;
+        ss_switches = shape_switches ();
         ss_budgets = partition_budgets;
         ss_projections = projections;
         ss_digests = digests;
