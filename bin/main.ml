@@ -31941,6 +31941,149 @@ let () =
         uf_vtables = f fr.uf_vtables; uf_consts = f fr.uf_consts;
         uf_bodies = f fr.uf_bodies; uf_init_text = f fr.uf_init_text }
     in
+    (* The meta index: one file holding every live entry's meta, so
+       a hot build opens it once instead of opening every .unit to
+       read a header and a meta (294 opens and reads, about half of
+       parent cache-read on the big target; the Marshal decode of
+       the metas themselves is the other half and stays). The index
+       is a hint vouched for the way the cmi stamp is: each line names an
+       entry and the stat stamp (size, mtime, inode, device) its
+       meta was recorded under, then a blank line, then the metas
+       concatenated, offsets absolute so a hit decodes in place
+       with Marshal.from_string at its offset and copies nothing.
+       A stamp that no longer matches -- torn write, pruned or
+       touched entry -- falls back to reading the entry itself,
+       which re-records it; a corrupt or missing index is just
+       every entry taking that path. Recording never loads the
+       index (a worker writing one unit must not read megabytes to
+       remember it, and workers never save); the parent loads on
+       first read, merging under anything already recorded, and
+       saves beside the .cmi index. Saving rewrites the whole file,
+       so it waits until enough entries are new to pay for it --
+       one edited unit a build stays unindexed for a few builds,
+       costing one open, until the batch is worth the rewrite; a
+       small cache, where the rewrite is trivial, saves at once.
+       An index grown past twice a live set is pruned to the
+       entries this build actually touched. OCAML_SA_NO_META_INDEX=1
+       turns it off for a same-binary A/B. *)
+    let meta_index_on = not (env_on "OCAML_SA_NO_META_INDEX") in
+    let meta_index_path =
+      Option.map (fun d -> Filename.concat d ".meta-index") cache_dir
+    in
+    (* name -> (stamp, blob, offset, length) *)
+    let meta_index = Hashtbl.create 512 in
+    let meta_index_loaded = ref false in
+    let meta_index_dirty = ref 0 in
+    let meta_index_touched = Hashtbl.create 512 in
+    let file_stamp path =
+      try
+        let st = Unix.stat path in
+        Some
+          (Printf.sprintf "%d:%Ld:%d:%d" st.Unix.st_size
+             (Int64.bits_of_float st.Unix.st_mtime) st.Unix.st_ino
+             st.Unix.st_dev)
+      with _ -> None
+    in
+    let load_meta_index () =
+      if meta_index_on && not !meta_index_loaded then begin
+        meta_index_loaded := true;
+        match meta_index_path with
+        | Some f -> (
+            try
+              let ic = open_in_bin f in
+              let blob =
+                Fun.protect
+                  ~finally:(fun () -> close_in ic)
+                  (fun () -> really_input_string ic (in_channel_length ic))
+              in
+              let rec lines pos =
+                match String.index_from_opt blob pos '\n' with
+                | None -> ()
+                | Some nl when nl = pos -> ()
+                | Some nl ->
+                    let line = String.sub blob pos (nl - pos) in
+                    (match String.split_on_char '\t' line with
+                     | [ name; stamp; off; len ] -> (
+                         match
+                           (int_of_string_opt off, int_of_string_opt len)
+                         with
+                         | Some off, Some len
+                           when off >= 0 && len >= 0
+                                && off + len <= String.length blob
+                                && not (Hashtbl.mem meta_index name) ->
+                             Hashtbl.replace meta_index name
+                               (stamp, blob, off, len)
+                         | _ -> ())
+                     | _ -> ());
+                    lines (nl + 1)
+              in
+              lines 0
+            with _ -> ())
+        | None -> ()
+      end
+    in
+    let record_meta name stamp meta =
+      if meta_index_on then begin
+        (match Hashtbl.find_opt meta_index name with
+         | Some (s, _, _, _) when s = stamp -> ()
+         | _ -> incr meta_index_dirty);
+        Hashtbl.replace meta_index name (stamp, meta, 0, String.length meta);
+        Hashtbl.replace meta_index_touched name ()
+      end
+    in
+    let save_meta_index () =
+      load_meta_index ();
+      match meta_index_path with
+      | Some f
+        when meta_index_on && !meta_index_dirty > 0
+             && (!meta_index_dirty >= 8
+                 || !meta_index_dirty * 4 >= Hashtbl.length meta_index
+                 || not (Sys.file_exists f)) -> (
+          try
+            if Hashtbl.length meta_index > 2048 then begin
+              let stale =
+                Hashtbl.fold
+                  (fun name _ acc ->
+                    if Hashtbl.mem meta_index_touched name then acc
+                    else name :: acc)
+                  meta_index []
+              in
+              List.iter (Hashtbl.remove meta_index) stale
+            end;
+            let entries =
+              Hashtbl.fold (fun n e acc -> (n, e) :: acc) meta_index []
+            in
+            let rec settle base =
+              let off = ref base in
+              let lines =
+                List.map
+                  (fun (name, (stamp, _, _, len)) ->
+                    let line =
+                      Printf.sprintf "%s\t%s\t%d\t%d\n" name stamp !off len
+                    in
+                    off := !off + len;
+                    line)
+                  entries
+              in
+              let header = String.concat "" lines ^ "\n" in
+              if String.length header <> base then
+                settle (String.length header)
+              else header
+            in
+            let header = settle 0 in
+            let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+            let oc = open_out_bin tmp in
+            output_string oc header;
+            List.iter
+              (fun (_, (_, blob, off, len)) ->
+                output_substring oc blob off len)
+              entries;
+            close_out oc;
+            Sys.rename tmp f;
+            meta_index_dirty := 0
+          with _ -> ())
+      | _ -> ()
+    in
     let cache_write_fragments name fragments wrap =
       match cache_dir with
       | None -> ()
@@ -31980,51 +32123,99 @@ let () =
           output_string oc meta;
           List.iter (output_string oc) texts;
           close_out oc;
-          Sys.rename tmp path
+          Sys.rename tmp path;
+          (match file_stamp path with
+           | Some stamp -> record_meta name stamp meta
+           | None -> ())
     in
     let cache_read_fragments name extract =
       match cache_dir with
       | None -> None
-      | Some d -> (
+      | Some d ->
           let path = Filename.concat d name in
-          try
-            let ic = open_in_bin path in
-            Fun.protect
-              ~finally:(fun () -> close_in ic)
-              (fun () ->
-                let size = in_channel_length ic in
-                let header = input_line ic in
-                let magic = "OCAML_SA_FRAG1 " in
-                if not (String.starts_with ~prefix:magic header) then None
-                else
-                  let meta_len =
-                    int_of_string
-                      (String.sub header (String.length magic)
-                         (String.length header - String.length magic))
-                  in
-                  let base = pos_in ic + meta_len in
-                  if meta_len < 0 || base > size then None
-                  else begin
-                    let meta = really_input_string ic meta_len in
-                    let value = Marshal.from_string meta 0 in
-                    let ok =
-                      List.for_all
-                        (fun fr ->
-                          List.for_all
-                            (fun sec ->
-                              match sec.Dce.sec_source with
-                              | Dce.Slice (p, off) ->
-                                  p = path && off >= base
-                                  && off + Dce.section_length sec <= size
-                                  && Dce.section_digest sec <> None
-                              | Dce.Inline _ -> false)
-                            [ fr.uf_vtables; fr.uf_consts; fr.uf_bodies;
-                              fr.uf_init_text ])
-                        (extract value)
-                    in
-                    if ok then Some value else None
-                  end)
-          with _ -> None)
+          let validate value size base =
+            List.for_all
+              (fun fr ->
+                List.for_all
+                  (fun sec ->
+                    match sec.Dce.sec_source with
+                    | Dce.Slice (p, off) ->
+                        p = path && off >= base
+                        && off + Dce.section_length sec <= size
+                        && Dce.section_digest sec <> None
+                    | Dce.Inline _ -> false)
+                  [ fr.uf_vtables; fr.uf_consts; fr.uf_bodies;
+                    fr.uf_init_text ])
+              (extract value)
+          in
+          let from_index =
+            if not meta_index_on then None
+            else begin
+              load_meta_index ();
+              match Hashtbl.find_opt meta_index name with
+              | Some (stamp, blob, off, len) -> (
+                  match file_stamp path with
+                  | Some s when s = stamp -> (
+                      try
+                        let value = Marshal.from_string blob off in
+                        let size =
+                          int_of_string
+                            (String.sub stamp 0 (String.index stamp ':'))
+                        in
+                        let base =
+                          String.length
+                            (Printf.sprintf "OCAML_SA_FRAG1 %d\n" len)
+                          + len
+                        in
+                        if validate value size base then begin
+                          Hashtbl.replace meta_index_touched name ();
+                          Some value
+                        end
+                        else None
+                      with _ -> None)
+                  | _ -> None)
+              | None -> None
+            end
+          in
+          (match from_index with
+           | Some _ as hit -> hit
+           | None -> (
+               try
+                 let before = file_stamp path in
+                 let ic = open_in_bin path in
+                 Fun.protect
+                   ~finally:(fun () -> close_in ic)
+                   (fun () ->
+                     let size = in_channel_length ic in
+                     let header = input_line ic in
+                     let magic = "OCAML_SA_FRAG1 " in
+                     if not (String.starts_with ~prefix:magic header) then
+                       None
+                     else
+                       let meta_len =
+                         int_of_string
+                           (String.sub header (String.length magic)
+                              (String.length header - String.length magic))
+                       in
+                       let base = pos_in ic + meta_len in
+                       if meta_len < 0 || base > size then None
+                       else begin
+                         let meta = really_input_string ic meta_len in
+                         let value = Marshal.from_string meta 0 in
+                         if validate value size base then begin
+                           (* Record only under a stamp that stood
+                              still across the read, so the index
+                              never vouches for a file this meta did
+                              not come from. *)
+                           (match (before, file_stamp path) with
+                            | Some s, Some s' when s = s' ->
+                                record_meta name s meta
+                            | _ -> ());
+                           Some value
+                         end
+                         else None
+                       end)
+               with _ -> None))
     in
     let cache_write_unit name result =
       cache_write_fragments name [ fst result ] (function
@@ -32714,6 +32905,7 @@ let () =
             !running;
           exit 1
         end;
+        save_meta_index ();
         List.map (fun name -> Hashtbl.find done_tbl name) user_names
       in
       (* ---------- single typing: one graph, one check a unit ---------- *)
@@ -34170,6 +34362,7 @@ let () =
           end
         done;
         save_cmi_index ();
+        save_meta_index ();
         if !failed then begin
           (* Workers in flight die first, whoever forked them; a
              pooled worker's server then reports the kill, and that

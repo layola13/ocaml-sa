@@ -419,6 +419,60 @@ def main():
           and run([out]).stdout == expected_out,
           "%d written / %d hits" % (written, hits))
 
+    # The meta index holds every live entry's meta in one file,
+    # vouched for by the same stat stamp. Anything the stamp does
+    # not vouch for -- a touched, torn or pruned .unit, a corrupt
+    # index -- must fall back to reading the entry itself and
+    # still answer the same program.
+    import glob
+    unit_cache = os.path.join(proj, "_ocaml_sa_build", ".unit-cache")
+    meta_index = os.path.join(unit_cache, ".meta-index")
+    r = build()
+    sa_before = open(out + ".sa", "rb").read()
+    check("meta index: written beside the unit cache",
+          r.returncode == 0 and os.path.isfile(meta_index)
+          and run([out]).stdout == expected_out)
+    units = sorted(glob.glob(os.path.join(unit_cache, "*.unit")))
+    lib_units = [u for u in units
+                 if os.path.basename(u).startswith("lib-")]
+    victim = lib_units[0] if lib_units else units[0]
+    st = os.stat(victim)
+    os.utime(victim, (st.st_atime + 2, st.st_mtime + 2))
+    r = build()
+    check("meta index: touched .unit still answers",
+          r.returncode == 0 and run([out]).stdout == expected_out
+          and open(out + ".sa", "rb").read() == sa_before,
+          r.stderr[-300:] if r.returncode else "")
+    with open(meta_index, "wb") as f:
+        f.write(b"not an index\n\n\x00\x01\x02")
+    r = build()
+    check("meta index: corrupt index falls back to the entries",
+          r.returncode == 0 and run([out]).stdout == expected_out
+          and open(out + ".sa", "rb").read() == sa_before,
+          r.stderr[-300:] if r.returncode else "")
+    data = bytearray(open(victim, "rb").read())
+    nl = data.index(b"\n")
+    for i in range(nl + 1, min(nl + 65, len(data))):
+        data[i] ^= 0xFF
+    with open(victim, "wb") as f:
+        f.write(data)
+    r = build()
+    check("meta index: same-size corrupted meta recomputes",
+          r.returncode == 0 and run([out]).stdout == expected_out
+          and open(out + ".sa", "rb").read() == sa_before,
+          r.stderr[-300:] if r.returncode else "")
+    os.remove(victim)
+    r = build()
+    check("meta index: pruned .unit recomputes",
+          r.returncode == 0 and run([out]).stdout == expected_out
+          and open(out + ".sa", "rb").read() == sa_before,
+          r.stderr[-300:] if r.returncode else "")
+    r = build({"OCAML_SA_NO_META_INDEX": "1"})
+    check("meta index: switched off answers the same",
+          r.returncode == 0 and run([out]).stdout == expected_out
+          and open(out + ".sa", "rb").read() == sa_before,
+          r.stderr[-300:] if r.returncode else "")
+
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
