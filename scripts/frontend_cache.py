@@ -60,7 +60,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import version_stamp
 
-ENV_KEYS = ["OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_SA_FN_LIMIT", "OCAML_SA_EXITS",
+ENV_KEYS = ["OCAML_SA_DCE", "OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_SA_FN_LIMIT", "OCAML_SA_EXITS",
             "OCAML_SA_NO_SHADOW_SHRINK", "OCAML_SA_NO_SHADOW_REUSE",
             "OCAML_SA_NO_SHADOW_INLINE", "OCAML_SA_SHADOW_INLINE_MAX",
             "OCAML_SA_NO_SHADOW_OUTLINE", "OCAML_SA_SHADOW_OUTLINE_MAX",

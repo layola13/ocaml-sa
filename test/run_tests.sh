@@ -219,6 +219,12 @@ else
   echo "FAIL dce"; sed 's/^/  /' "$WORK/dce.log"
   fail=$((fail+1)); failed="$failed dce"
 fi
+if python3 "$HERE/test/dce_modes.py" > "$WORK/dce_modes.log" 2>&1; then
+  echo "ok   $(cat "$WORK/dce_modes.log")"; pass=$((pass+1))
+else
+  echo "FAIL dce-modes"; sed 's/^/  /' "$WORK/dce_modes.log"
+  fail=$((fail+1)); failed="$failed dce-modes"
+fi
 # The reload pass on its own: dce.py's checker replays may-stale
 # over the emitted text, but no real program reaches the pass's
 # fallback graph or its derived-address refusals, so synthetic

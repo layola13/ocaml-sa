@@ -124,6 +124,19 @@ export SA_INLINE_DEPTH2="${SA_INLINE_DEPTH2:-0}"
 export SA_SLOT_SHARE="${SA_SLOT_SHARE:-1}"
 export SA_IMM32_MOV="${SA_IMM32_MOV:-1}"
 export SA_NO_INLINE="${SA_NO_INLINE:-1}"
+# DCE mode (user, 2026-12-25): full by default -- unreachable
+# items plus intra-function/shadow elimination in the frontend.
+# OCAML_SA_DCE=std keeps standard item reachability only (a live
+# item whole), =no (or OCAML_SA_NO_DCE=1) turns elimination off.
+# Unknown values die here and in the frontend, never silently
+# build another tier. The frontend cache key carries the mode.
+if [ -z "${OCAML_SA_DCE:-}" ] && [ -n "${OCAML_SA_NO_DCE:-}" ] && [ "${OCAML_SA_NO_DCE}" != "0" ]; then
+  OCAML_SA_DCE=no
+fi
+case "${OCAML_SA_DCE:-full}" in
+  full|std|no) export OCAML_SA_DCE="${OCAML_SA_DCE:-full}" ;;
+  *) echo "compile.sh: unknown OCAML_SA_DCE '${OCAML_SA_DCE}' (known: full, std, no)" >&2; exit 2 ;;
+esac
 # Heap arena tier. The backend's SA-level heap is a static .bss
 # arena sized by SA_HEAP_MB (MiB, 4..8192, default 256 at the
 # pin above), so the default binary reserves about 275MiB of
