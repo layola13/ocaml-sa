@@ -547,7 +547,8 @@ def check_shadow_entry(name, func, body, fails):
                 fails.append(
                     f"{name}: {func} loads a leaf top and also pushes "
                     f"or zeroes")
-            if "br v_sh -> L_SH_GO, L_SH_RET" in body:
+            if any(line.startswith("br v_sh -> L_SH_GO, ")
+                   for line in body):
                 fails.append(
                     f"{name}: {func} keeps the check its leaf frame "
                     f"deleted")
@@ -564,23 +565,30 @@ def check_shadow_entry(name, func, body, fails):
             # after the check -- ahead of it, a failed push's zero
             # is the store address.
             k, n = calls[0][0], -calls[0][1]
-            head = [f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
-                    "br v_sh -> L_SH_GO, L_SH_RET",
-                    "L_SH_RET:", "return 1", "L_SH_GO:"]
+            # The check branches to the shared return-1 exit when
+            # the body wrote one, and keeps its private return
+            # when it did not; both spellings are the check.
+            heads = [[f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
+                      "br v_sh -> L_SH_GO, L_XR", "L_SH_GO:"],
+                     [f"v_sh = call @ocaml_gc_shadow_push_st(v_shs, {-n})",
+                      "br v_sh -> L_SH_GO, L_SH_RET",
+                      "L_SH_RET:", "return 1", "L_SH_GO:"]]
+            head = next((h for h in heads if body[k:k + len(h)] == h),
+                        heads[0])
             entry_zeros = []
-            j = k + 5
+            j = k + len(head)
             while j < len(body) and ZERO_STORE.match(body[j]):
                 entry_zeros.append(int(ZERO_STORE.match(body[j]).group(1)) // 8)
                 j += 1
             mirrored = prologue_mirrored(body, j)
-            if (body[k:k + 5] != head
+            if (body[k:k + len(head)] != head
                     or entry_zeros != sorted(set(entry_zeros))
                     or any(slot >= n for slot in entry_zeros)
                     or set(entry_zeros) | mirrored != set(range(n))):
                 fails.append(
                     f"{name}: {func} outlined entry of {n} slots "
                     f"breaks: {body[k:j]!r} mirrored {sorted(mirrored)}")
-            if zeros[:len(entry_zeros)] != list(range(k + 5, j)):
+            if zeros[:len(entry_zeros)] != list(range(k + len(head), j)):
                 fails.append(
                     f"{name}: {func} zeroes outside its outlined entry")
             return n, "outline"
@@ -591,9 +599,11 @@ def check_shadow_entry(name, func, body, fails):
         if zeros and not calls:
             fails.append(f"{name}: {func} zeroes a frame it did not inline")
         if calls and "ocaml_gc_shadow_push_st" in body[calls[0][0]]:
-            want = ["br v_sh -> L_SH_GO, L_SH_RET",
-                    "L_SH_RET:", "return 1", "L_SH_GO:"]
-            if body[calls[0][0]+1:calls[0][0]+5] != want:
+            wants = [["br v_sh -> L_SH_GO, L_XR", "L_SH_GO:"],
+                     ["br v_sh -> L_SH_GO, L_SH_RET",
+                      "L_SH_RET:", "return 1", "L_SH_GO:"]]
+            if not any(body[calls[0][0]+1:calls[0][0]+1+len(w)] == w
+                       for w in wants):
                 fails.append(f"{name}: {func} pushes without the "
                              f"Stack_overflow check")
         return (calls[0][1], "call") if calls else (None, None)
@@ -628,9 +638,11 @@ def check_shadow_entry(name, func, body, fails):
     while j < len(body) and ZERO_STORE.match(body[j]):
         entry_zeros.append(int(ZERO_STORE.match(body[j]).group(1)) // 8)
         j += 1
-    tail = ["L_SH_DONE:",
-            "br v_sh -> L_SH_GO, L_SH_RET",
-            "L_SH_RET:", "return 1", "L_SH_GO:"]
+    tails = [["L_SH_DONE:", "br v_sh -> L_SH_GO, L_XR", "L_SH_GO:"],
+             ["L_SH_DONE:",
+              "br v_sh -> L_SH_GO, L_SH_RET",
+              "L_SH_RET:", "return 1", "L_SH_GO:"]]
+    tail = next((t for t in tails if body[j:j + len(t)] == t), tails[0])
     mirrored = prologue_mirrored(body, j + len(tail))
     if (body[i:i + 10] != head or body[j:j + len(tail)] != tail
             or entry_zeros != sorted(set(entry_zeros))

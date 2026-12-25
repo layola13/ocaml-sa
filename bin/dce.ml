@@ -5224,26 +5224,43 @@ let shadow_rewrites text p it g =
                   done;
                 (* The Stack_overflow check the printer wrote right
                    after the push, when it is exactly that shape and
-                   all four lines survived. The leaf entry deletes
-                   it with the frame, the outlined entry hangs its
-                   zeroing on its tail, and neither may guess at a
-                   check some other shape wrote. *)
-                let check_ok =
-                  is_st && push_b + 4 < n
-                  && Bytes.unsafe_get g.g_kept (push_b + 1) <> '\x00'
-                  && Bytes.unsafe_get g.g_kept (push_b + 2) <> '\x00'
-                  && Bytes.unsafe_get g.g_kept (push_b + 3) <> '\x00'
-                  && Bytes.unsafe_get g.g_kept (push_b + 4) <> '\x00'
-                  &&
-                  let line_is b pat =
-                    let a, z = line_range text p (it.i_head + 1 + b) in
-                    z - a = String.length pat && span_starts a z pat
-                  in
-                  line_is (push_b + 1) "    br v_sh -> L_SH_GO, L_SH_RET"
-                  && line_is (push_b + 2) "L_SH_RET:"
-                  && line_is (push_b + 3) "    return 1"
-                  && line_is (push_b + 4) "L_SH_GO:"
+                   all its lines survived. Two spellings: the older
+                   private return behind L_SH_RET, and the shared
+                   exit, where the branch names L_XR directly and
+                   the check is two lines shorter. [check_span]
+                   counts the lines from the branch through
+                   L_SH_GO in whichever spelling stands, so the
+                   rewrites below delete and hang zeroing by span
+                   rather than by the older shape's offsets. The
+                   leaf entry deletes it with the frame, the
+                   outlined entry hangs its zeroing on its tail,
+                   and neither may guess at a check some other
+                   shape wrote. *)
+                let line_is b pat =
+                  let a, z = line_range text p (it.i_head + 1 + b) in
+                  z - a = String.length pat && span_starts a z pat
                 in
+                let kept b =
+                  b < n && Bytes.unsafe_get g.g_kept b <> '\x00'
+                in
+                let check_span =
+                  if
+                    is_st && kept (push_b + 1) && kept (push_b + 2)
+                    && line_is (push_b + 1) "    br v_sh -> L_SH_GO, L_XR"
+                    && line_is (push_b + 2) "L_SH_GO:"
+                  then 2
+                  else if
+                    is_st && kept (push_b + 1) && kept (push_b + 2)
+                    && kept (push_b + 3) && kept (push_b + 4)
+                    && line_is (push_b + 1)
+                         "    br v_sh -> L_SH_GO, L_SH_RET"
+                    && line_is (push_b + 2) "L_SH_RET:"
+                    && line_is (push_b + 3) "    return 1"
+                    && line_is (push_b + 4) "L_SH_GO:"
+                  then 4
+                  else 0
+                in
+                let check_ok = check_span > 0 in
                 (* The outlined entry, when this frame earns one:
                    the helper takes the check segment, the zeroing
                    stays here, and the size rule has to afford the
@@ -5284,7 +5301,7 @@ let shadow_rewrites text p it g =
                 let zero_elided =
                   let elided = Bytes.make !next '\x00' in
                   if shadow_zero_elide && (outline || inline) then begin
-                    let b = ref (push_b + 5) in
+                    let b = ref (push_b + 1 + check_span) in
                     let stop = ref false in
                     while (not !stop) && !b < n do
                       if Bytes.unsafe_get g.g_kept !b = '\x00' then
@@ -5374,13 +5391,10 @@ let shadow_rewrites text p it g =
                   | Some (top_b, _, _, _, _) ->
                       let a =
                         Array.of_list
-                          [ (push_b, false, `Delete);
-                            (push_b + 1, false, `Delete);
-                            (push_b + 2, false, `Delete);
-                            (push_b + 3, false, `Delete);
-                            (push_b + 4, false, `Delete);
-                            ( top_b, false,
-                              `Text ("    v_sht = load v_shs+40\n", 1) ) ]
+                          ((top_b, false,
+                            `Text ("    v_sht = load v_shs+40\n", 1))
+                           :: List.init (1 + check_span) (fun i ->
+                                  (push_b + i, false, `Delete)))
                       in
                       Array.sort (fun (x, _, _) (y, _, _) -> compare x y) a;
                       a
@@ -5392,7 +5406,7 @@ let shadow_rewrites text p it g =
                      and only when it is exactly the shape above. *)
                   let check =
                     if check_ok then
-                      [ push_b + 1; push_b + 2; push_b + 3; push_b + 4 ]
+                      List.init check_span (fun i -> push_b + 1 + i)
                     else []
                   in
                   let rs =
@@ -5435,7 +5449,7 @@ let shadow_rewrites text p it g =
                   in
                   let go_rw =
                     if outline then
-                      [ ( push_b + 4, false,
+                      [ ( push_b + check_span, false,
                           `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + zero_kept) )
                       ]
                     else []

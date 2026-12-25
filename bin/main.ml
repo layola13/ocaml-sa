@@ -395,6 +395,7 @@ type func = { buf : Buffer.t; mutable tmp : int; mutable lab : int;
               mutable pending_jmp : string option;
               refs : (string, unit) Hashtbl.t;
               mutable exn_ret : bool;
+              mutable exn_ret_written : bool;
               mutable recur_at : int option;
               mutable recur_used : bool;
               (* Whether this body can return with the bounce flag
@@ -499,7 +500,7 @@ let new_func bounce =
        t);
     carry_fields = Hashtbl.create 8; reload_n = 0;
     tail = `Label; pending_jmp = None; refs = Hashtbl.create 32;
-    exn_ret = false; recur_at = None; recur_used = false; bounced = false;
+    exn_ret = false; exn_ret_written = false; recur_at = None; recur_used = false; bounced = false;
     may_raise = false; collects = false;
     uses_gc_state = false; uses_shadow_top = false;
     const_regs = Hashtbl.create 8; consts_rev = [];
@@ -2312,9 +2313,38 @@ let insert_reloads f text =
         | exception e -> rl_scratch_on := false; raise e
       end)
 
+(* One return-1 exit per function, shared by every path that used
+   to spell its own. A census of ococ 0.1.194's final SA counted
+   121,654 [return 1] lines: 32,891 the shared exception exit
+   itself, 39,255 raise sites, 15,407 bounce sites and 33,520
+   shadow-prologue Stack_overflow returns, each paying the
+   backend's whole epilogue for a value the exit at the end of
+   the function already returns. A raise or a bounce now jumps
+   to that exit instead -- the flag it set is the message, the
+   returned word was always the same dummy 1 -- and the prologue
+   check branches straight there when the body wrote one, which
+   deletes its private label and return. The jump is forward to
+   the end of the function, so the pure-outline-helper rule DCE
+   keeps still holds, and a jump written just before the exit
+   label falls through for free through [pending_jmp].
+   OCAML_SA_NO_RET1_SHARE=1 keeps every private return, which is
+   how the two sides of the measurement run out of one binary;
+   the switch is in the unit-cache flags key and the frontend
+   cache's environment list for the same reason the tick shape
+   is. *)
+let ret1_share = Sys.getenv_opt "OCAML_SA_NO_RET1_SHARE" = None
+
+let return_one f =
+  if ret1_share then begin
+    f.exn_ret <- true;
+    emit_plain f "jmp L_XR"
+  end
+  else emit_plain f "return 1"
+
 let emit_exn_ret f =
   if f.exn_ret then begin
     f.exn_ret <- false;
+    f.exn_ret_written <- true;
     label f "L_XR";
     emit_plain f "return 1"
   end
@@ -3545,7 +3575,7 @@ let builtin_id f name =
 let leave_for_handler f =
   match f.handler with
   | Some l -> emit_plain f "jmp %s" l
-  | None -> emit_plain f "return 1"
+  | None -> return_one f
 
 let raise_value f v =
   emit_plain f "store %s+%d, %s" f.bounce exn_val_off v;
@@ -11470,7 +11500,7 @@ let emit_bounce f clos regs =
   emit_plain f "store %s+8, %s" f.bounce clos;
   emit_plain f "store %s+16, %d" f.bounce (List.length regs);
   emit_plain f "store %s+0, 1" f.bounce;
-  emit_plain f "return 1"
+  return_one f
 
 let rec tail_cont f self =
   { cc_branch = (fun env e -> gen_tail f env self e);
@@ -11517,7 +11547,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
       label f le;
       (match else_e with
        | Some e -> gen_tail f env self e
-       | None -> emit_plain f "return 1")
+       | None -> return_one f)
   | Texp_match (scrut, cases, _) ->
       let _ =
         require_value scrut.exp_loc "a match scrutinee" scrut.exp_env scrut.exp_type
@@ -26717,7 +26747,10 @@ let drain_bodies () =
        takes the check with it. *)
     if g.shadow_n > 0 then
       Printf.bprintf bodies
-        "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
+        (if ret1_share && g.exn_ret_written then
+           "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_XR\nL_SH_GO:\n"
+         else
+           "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n")
         bounce g.shadow_n;
     Buffer.add_string bodies (entry_invariants g);
     let text = func_text g in
@@ -26787,7 +26820,10 @@ let print_init_func out (name, gb, carry_param, g) =
     Printf.bprintf out "    v_ab = stack_alloc %d\n" (8 * g.max_args);
   if g.shadow_n > 0 then
     Printf.bprintf out
-      "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n"
+      (if ret1_share && g.exn_ret_written then
+         "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_XR\nL_SH_GO:\n"
+       else
+         "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n")
       gb g.shadow_n;
   Buffer.add_string out (entry_invariants g);
   Buffer.add_string out (insert_reloads g (func_text g))
@@ -31953,6 +31989,7 @@ let () =
              dropped must not serve the side that keeps them. *)
           (if call_facts then "call-facts" else "no-call-facts");
           (if copy_prop_on then "copy-prop" else "no-copy-prop");
+          (if ret1_share then "ret1-share" else "no-ret1-share");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
