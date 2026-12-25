@@ -131,6 +131,66 @@ def main():
     check("next literal edit output", run([out]).stdout == "127 v78\n",
           repr(run([out]).stdout))
 
+    # State blobs: forcing every blob at load (the eager decode
+    # the raw segments replaced) splices to the same chunks.
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 43\n"
+          "let label = \"v79\"\n")
+    r = build({"OCAML_SA_NO_STATE_BLOBS": "1"})
+    check("eager state blobs splice hit",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+    check("eager state blobs output", run([out]).stdout == "130 v79\n",
+          repr(run([out]).stdout))
+    spliced = chunk_hashes()
+    r = build({"OCAML_SA_SHAPE_DCE": "0"})
+    check("eager spliced chunks byte-identical to full emit",
+          r.returncode == 0 and chunk_hashes() == spliced,
+          "%s vs %s" % (chunk_hashes(), spliced))
+
+    # A truncated state file (torn segment table) misses loudly,
+    # lands the right program, and the re-saved state splices
+    # again on the next edit.
+    state = os.path.join(proj, "_ocaml_sa_build", ".unit-cache",
+                         "dce", "shape-state.dce")
+    with open(state, "r+b") as f:
+        f.truncate(os.path.getsize(state) // 2)
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 44\n"
+          "let label = \"v80\"\n")
+    r = build()
+    check("truncated state misses loudly",
+          "dce splice: miss" in r.stderr, r.stderr[-400:])
+    check("truncated state output", run([out]).stdout == "133 v80\n",
+          repr(run([out]).stdout))
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 45\n"
+          "let label = \"v81\"\n")
+    r = build()
+    check("re-saved state splices again",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+    check("re-saved state output", run([out]).stdout == "136 v81\n",
+          repr(run([out]).stdout))
+
+    # A foreign header (a pre-blob state file) is a miss, not data.
+    with open(state, "r+b") as f:
+        f.write(b"X")
+    write(os.path.join(proj, "lib.ml"),
+          "let helper x = x * 3 + 1\n"
+          "let other x = x * 5 + 2\n"
+          "let base = 46\n"
+          "let label = \"v82\"\n")
+    r = build()
+    check("foreign state header misses loudly",
+          "dce splice: miss" in r.stderr, r.stderr[-400:])
+    check("foreign state header output",
+          run([out]).stdout == "139 v82\n", repr(run([out]).stdout))
+
     # A different call target moves the projection: full pass, loud.
     write(os.path.join(proj, "main.ml"),
           "let () =\n"
@@ -141,7 +201,7 @@ def main():
           r.stderr[-300:] if r.returncode else "")
     check("shape edit misses loudly",
           "dce shape: miss" in r.stderr, r.stderr[-400:])
-    check("shape edit output", run([out]).stdout == "212 v78\n",
+    check("shape edit output", run([out]).stdout == "232 v82\n",
           repr(run([out]).stdout))
 
     print("shape-dce: %d passed, %d failed" % (passed, len(failed)))

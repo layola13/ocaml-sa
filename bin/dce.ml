@@ -6112,6 +6112,88 @@ let shape_switches =
 let fragment_projection (p : parsed) (cl : classified) =
   p.p_projection ^ cl.cl_projection
 
+(* A large state table as a raw segment of the state file, not a
+   Marshal value: the splice touches most tables at a handful of
+   indices (a binary search over the names, the re-emitted items'
+   offsets and head digests, one fragment's kept slices), so
+   decoding all of them every edit paid for bytes nobody read.
+   A blob is either in memory (the save side, or a reader that
+   consumes it whole and forced it) or a slice of the state file
+   read by seek on demand. Slice reads bounds-check and raise;
+   both reuse paths read a raise as a loud miss, never as data. *)
+type blob_file = { bf_path : string; mutable bf_ic : in_channel option }
+
+type blob = {
+  bl_file : blob_file option;
+  bl_off : int;
+  bl_len : int;
+  mutable bl_data : bytes option;
+}
+
+let blob_of_bytes b =
+  { bl_file = None; bl_off = 0; bl_len = Bytes.length b; bl_data = Some b }
+
+let blob_len b = b.bl_len
+
+let blob_read b off len =
+  if off < 0 || len < 0 || off + len > b.bl_len then
+    failwith "shape state blob slice out of range";
+  match b.bl_data with
+  | Some data -> Bytes.sub_string data off len
+  | None -> (
+      match b.bl_file with
+      | None -> failwith "shape state blob has no file"
+      | Some bf ->
+          let ic =
+            match bf.bf_ic with
+            | Some ic -> ic
+            | None ->
+                let ic = open_in_bin bf.bf_path in
+                bf.bf_ic <- Some ic;
+                ic
+          in
+          seek_in ic (b.bl_off + off);
+          really_input_string ic len)
+
+(* Whole-blob readers (the partition index, the chunk reference
+   scan, the shape path's bulk tables) force once and then read
+   the bytes in place; the cache is per load, so the partition
+   patch in place still discards with a refused reuse. *)
+let blob_force b =
+  match b.bl_data with
+  | Some data -> data
+  | None -> (
+      match b.bl_file with
+      | None -> failwith "shape state blob has no file"
+      | Some bf ->
+          let ic =
+            match bf.bf_ic with
+            | Some ic -> ic
+            | None ->
+                let ic = open_in_bin bf.bf_path in
+                bf.bf_ic <- Some ic;
+                ic
+          in
+          let data = Bytes.create b.bl_len in
+          seek_in ic b.bl_off;
+          really_input ic data 0 b.bl_len;
+          b.bl_data <- Some data;
+          data)
+
+let blob_get b i =
+  match b.bl_data with
+  | Some data -> Bytes.get data i
+  | None -> (blob_read b i 1).[0]
+
+let blob_i32 b i =
+  match b.bl_data with
+  | Some data -> Int32.to_int (Bytes.get_int32_le data (4 * i))
+  | None ->
+      Int32.to_int
+        (Bytes.get_int32_le (Bytes.of_string (blob_read b (4 * i) 4)) 0)
+
+let blob_i32_len b = b.bl_len / 4
+
 type shape_state = {
   ss_version : string;
   ss_binary : string;
@@ -6123,21 +6205,21 @@ type shape_state = {
   ss_nconsts : int;
   ss_nexterns : int;
   ss_nslots : int;
-  ss_live_funcs : bytes;
-  ss_live_consts : bytes;
-  ss_live_externs : bytes;
-  ss_kept : bytes;
+  ss_live_funcs : blob;
+  ss_live_consts : blob;
+  ss_live_externs : blob;
+  ss_kept : blob;
   (* One little-endian int32 per function: the int array this
      replaces cost eight heap bytes per entry plus Marshal's
      per-int decode, for values a splice only sums and indexes. *)
-  ss_kept_lens : bytes;
-  ss_slots_live : bytes;
-  ss_slots_seen : bytes;
+  ss_kept_lens : blob;
+  ss_slots_live : blob;
+  ss_slots_seen : blob;
   ss_slots_all : bool;
   ss_init_removed : string list;
   ss_rewrites : (int * int * string) list;
   ss_warnings : string list;
-  ss_partition : bytes option;
+  ss_partition : blob option;
   (* Item names interned once: item offsets, chunk references
      and func digests all name the same emitted items, and
      spelling the name in each table was most of the state's
@@ -6169,16 +6251,16 @@ type shape_state = {
      few re-emitted items. Readers materialise only the names
      they touch, compare slices in place, and binary-search
      the sorted index for a name's item number. *)
-  ss_names : bytes;
-  ss_name_offs : bytes;
-  ss_name_sorted : bytes;
+  ss_names : blob;
+  ss_name_offs : blob;
+  ss_name_sorted : blob;
   ss_chunk_names : string array;
-  ss_chunk_heads : bytes;
-  ss_chunk_refs : bytes;
-  ss_item_offsets : bytes;
-  ss_head_digests : bytes;
-  ss_func_digest_idx : bytes;
-  ss_func_digests : bytes;
+  ss_chunk_heads : blob;
+  ss_chunk_refs : blob;
+  ss_item_offsets : blob;
+  ss_head_digests : blob;
+  ss_func_digest_idx : blob;
+  ss_func_digests : blob;
   ss_out_len : int;
   (* Segment splice: the emitted program beside the state, cut at
      fragment boundaries, and the per-fragment tables emission of
@@ -6190,9 +6272,16 @@ type shape_state = {
   ss_seg_bounds : int array;
   ss_seg_lines : int array;
   ss_frag_nlines : int array;
-  ss_item_func : int array array;
-  ss_item_const : int array array;
-  ss_item_extern : int array array;
+  (* Per-fragment item tables packed as one int32 blob each with
+     element offsets per fragment: as int array arrays they were
+     1.6MB of decode heap for the two or three fragments a splice
+     re-emits. *)
+  ss_item_func : blob;
+  ss_item_func_offs : int array;
+  ss_item_const : blob;
+  ss_item_const_offs : int array;
+  ss_item_extern : blob;
+  ss_item_extern_offs : int array;
   ss_cls_contexts : string array;
   ss_pending_bytes : string array;
   ss_pending_digests : string list array;
@@ -6201,7 +6290,7 @@ type shape_state = {
   ss_lines_after : int;
 }
 
-let shape_state_version = "shape-state-9"
+let shape_state_version = "shape-state-10"
 let shape_state_name = "shape-state.dce"
 
 (* Packed int32 table access. Every value packed this way --
@@ -6216,30 +6305,61 @@ let i32_pack_array a =
   Array.iteri (fun i v -> i32_set b i v) a;
   b
 
-let item_off st i k = i32_get st.ss_item_offsets (6 * i + k)
-let kept_len st i = i32_get st.ss_kept_lens i
+let item_off st i k = blob_i32 st.ss_item_offsets (6 * i + k)
+let kept_len st i = blob_i32 st.ss_kept_lens i
+
+let item_ids_len offs fi = offs.(fi + 1) - offs.(fi)
+
+let item_ids blob offs fi =
+  Array.init (item_ids_len offs fi) (fun k -> blob_i32 blob (offs.(fi) + k))
+
+(* Packed per-fragment item tables for the save side. *)
+let pack_item_ids (a : int array array) =
+  let offs = Array.make (Array.length a + 1) 0 in
+  Array.iteri (fun i v -> offs.(i + 1) <- offs.(i) + Array.length v) a;
+  let b = Bytes.create (4 * offs.(Array.length a)) in
+  Array.iteri
+    (fun i v -> Array.iteri (fun k x -> i32_set b (offs.(i) + k) x) v)
+    a;
+  (blob_of_bytes b, offs)
 
 (* Name blob access. [name_at] is the only materialising
    reader; [name_eq]/[name_find] work on the slice in place.
    [state_shape_ok] has already checked the offsets are
    monotone and land inside the blob before either reuse path
    calls these. *)
-let name_count st = i32_len st.ss_name_offs - 1
-let name_start st i = i32_get st.ss_name_offs i
-let name_len st i = i32_get st.ss_name_offs (i + 1) - name_start st i
-let name_at st i = Bytes.sub_string st.ss_names (name_start st i) (name_len st i)
+let name_count st = blob_i32_len st.ss_name_offs - 1
+let name_start st i = blob_i32 st.ss_name_offs i
+let name_len st i = blob_i32 st.ss_name_offs (i + 1) - name_start st i
+
+(* The offsets table is no longer scanned whole at load, so the
+   slice a reader touches vouches for itself: an offset pair
+   outside the blob raises and the reuse path misses. *)
+let name_slice st i =
+  let a = name_start st i in
+  let len = blob_i32 st.ss_name_offs (i + 1) - a in
+  if a < 0 || len < 0 || a + len > blob_len st.ss_names then
+    failwith "shape state name slice out of range";
+  (a, len)
+
+let name_at st i =
+  let a, len = name_slice st i in
+  blob_read st.ss_names a len
 
 let name_cmp st i s =
-  let a = name_start st i in
-  let la = name_len st i and lb = String.length s in
-  let m = min la lb in
-  let r = ref 0 and k = ref 0 in
-  while !r = 0 && !k < m do
-    let ca = Char.code (Bytes.unsafe_get st.ss_names (a + !k)) in
-    let cb = Char.code (String.unsafe_get s !k) in
-    if ca <> cb then r := ca - cb else incr k
-  done;
-  if !r <> 0 then !r else la - lb
+  match st.ss_names.bl_data with
+  | Some names ->
+      let a, la = name_slice st i in
+      let lb = String.length s in
+      let m = min la lb in
+      let r = ref 0 and k = ref 0 in
+      while !r = 0 && !k < m do
+        let ca = Char.code (Bytes.unsafe_get names (a + !k)) in
+        let cb = Char.code (String.unsafe_get s !k) in
+        if ca <> cb then r := ca - cb else incr k
+      done;
+      if !r <> 0 then !r else la - lb
+  | None -> String.compare (name_at st i) s
 
 let name_eq st i s = name_cmp st i s = 0
 
@@ -6247,11 +6367,13 @@ let name_eq st i s = name_cmp st i s = 0
    index; [None] when the saved state never emitted it, which
    the splice reads as a miss. *)
 let name_find st s =
-  let lo = ref 0 and hi = ref (i32_len st.ss_name_sorted - 1) in
+  let lo = ref 0 and hi = ref (blob_i32_len st.ss_name_sorted - 1) in
   let found = ref None in
   while !lo <= !hi && !found = None do
     let mid = (!lo + !hi) / 2 in
-    let i = i32_get st.ss_name_sorted mid in
+    let i = blob_i32 st.ss_name_sorted mid in
+    if i < 0 || i >= name_count st then
+      failwith "shape state sorted name index out of range";
     let c = name_cmp st i s in
     if c = 0 then found := Some i
     else if c < 0 then lo := mid + 1
@@ -6282,27 +6404,195 @@ let pack_names emitted =
     sorted;
   (blob, offs, i32_pack_array sorted)
 
-(* The state is one large file, not thousands of summaries, so
-   it decodes straight off the channel: reading it whole first
-   allocated a second copy of the file beside the decoded
-   graph, about 13.7MB of the splice's state alloc, for a
-   buffer Marshal only copied out of. A torn file raises and
-   answers None, a miss, exactly as a missing file does. *)
+(* The state file is a header line, the Marshal meta record --
+   the small fields plus the blob lengths -- and the blobs raw
+   in the order [shape_blobs] spells. Loading decodes the meta
+   alone (projections, digests, pending trivia: a few hundred
+   kilobytes on the big target against the whole state's
+   14.3MB) and hands back blob slices into the file; the exact
+   file size is checked against the segment table, so a torn or
+   truncated write is a miss before any slice is trusted, and
+   the header keeps a pre-blob state file a miss too.
+   OCAML_SA_NO_STATE_BLOBS=1 forces every blob at load, the
+   eager decode this replaced, for a same-binary A/B. *)
+type shape_meta = {
+  m_version : string;
+  m_binary : string;
+  m_switches : string;
+  m_budgets : (int * int) option;
+  m_projections : string array;
+  m_digests : string array;
+  m_nfuncs : int;
+  m_nconsts : int;
+  m_nexterns : int;
+  m_nslots : int;
+  m_slots_all : bool;
+  m_init_removed : string list;
+  m_rewrites : (int * int * string) list;
+  m_warnings : string list;
+  m_has_partition : bool;
+  m_chunk_names : string array;
+  m_out_len : int;
+  m_layout : string;
+  m_seg_file : string;
+  m_seg_bounds : int array;
+  m_seg_lines : int array;
+  m_frag_nlines : int array;
+  m_item_func_offs : int array;
+  m_item_const_offs : int array;
+  m_item_extern_offs : int array;
+  m_cls_contexts : string array;
+  m_pending_bytes : string array;
+  m_pending_digests : string list array;
+  m_pending_extras : string array;
+  m_preamble_end : int;
+  m_lines_after : int;
+  m_blob_lens : int array;
+}
+
+let shape_blobs st =
+  [| st.ss_live_funcs; st.ss_live_consts; st.ss_live_externs; st.ss_kept;
+     st.ss_kept_lens; st.ss_slots_live; st.ss_slots_seen;
+     (match st.ss_partition with
+      | Some b -> b
+      | None -> blob_of_bytes (Bytes.create 0));
+     st.ss_names; st.ss_name_offs; st.ss_name_sorted; st.ss_chunk_heads;
+     st.ss_chunk_refs; st.ss_item_offsets; st.ss_head_digests;
+     st.ss_func_digest_idx; st.ss_func_digests; st.ss_item_func;
+     st.ss_item_const; st.ss_item_extern |]
+
+let shape_state_header = "ocaml-sa-shape-state 10 "
+
 let shape_load cache_dir =
   match cache_dir with
   | None -> None
   | Some dir -> (
       try
-        let ic = open_in_bin (Filename.concat dir shape_state_name) in
+        let path = Filename.concat dir shape_state_name in
+        let ic = open_in_bin path in
         Fun.protect
           ~finally:(fun () -> close_in_noerr ic)
-          (fun () -> Some (Marshal.from_channel ic : shape_state))
+          (fun () ->
+            let header = input_line ic in
+            let hlen = String.length shape_state_header in
+            if String.length header <= hlen
+               || String.sub header 0 hlen <> shape_state_header
+            then failwith "shape state header";
+            let meta_len =
+              int_of_string
+                (String.sub header hlen (String.length header - hlen))
+            in
+            let meta_at = pos_in ic in
+            if meta_len < 0 then failwith "shape state meta length";
+            let meta : shape_meta =
+              Marshal.from_string (really_input_string ic meta_len) 0
+            in
+            let blobs_at = meta_at + meta_len in
+            let lens = meta.m_blob_lens in
+            if Array.length lens <> 20
+               || Array.exists (fun n -> n < 0) lens
+               || (Unix.stat path).Unix.st_size
+                  <> blobs_at + Array.fold_left ( + ) 0 lens
+            then failwith "shape state segment table";
+            let bf = { bf_path = path; bf_ic = None } in
+            let off = ref blobs_at in
+            let blob k =
+              let b =
+                { bl_file = Some bf; bl_off = !off; bl_len = lens.(k);
+                  bl_data = None }
+              in
+              off := !off + lens.(k);
+              b
+            in
+            let b = Array.init 20 blob in
+            let st =
+              { ss_version = meta.m_version; ss_binary = meta.m_binary;
+                ss_switches = meta.m_switches; ss_budgets = meta.m_budgets;
+                ss_projections = meta.m_projections;
+                ss_digests = meta.m_digests; ss_nfuncs = meta.m_nfuncs;
+                ss_nconsts = meta.m_nconsts; ss_nexterns = meta.m_nexterns;
+                ss_nslots = meta.m_nslots; ss_live_funcs = b.(0);
+                ss_live_consts = b.(1); ss_live_externs = b.(2);
+                ss_kept = b.(3); ss_kept_lens = b.(4);
+                ss_slots_live = b.(5); ss_slots_seen = b.(6);
+                ss_slots_all = meta.m_slots_all;
+                ss_init_removed = meta.m_init_removed;
+                ss_rewrites = meta.m_rewrites; ss_warnings = meta.m_warnings;
+                ss_partition = (if meta.m_has_partition then Some b.(7)
+                                else None);
+                ss_names = b.(8); ss_name_offs = b.(9);
+                ss_name_sorted = b.(10); ss_chunk_names = meta.m_chunk_names;
+                ss_chunk_heads = b.(11); ss_chunk_refs = b.(12);
+                ss_item_offsets = b.(13); ss_head_digests = b.(14);
+                ss_func_digest_idx = b.(15); ss_func_digests = b.(16);
+                ss_out_len = meta.m_out_len; ss_layout = meta.m_layout;
+                ss_seg_file = meta.m_seg_file;
+                ss_seg_bounds = meta.m_seg_bounds;
+                ss_seg_lines = meta.m_seg_lines;
+                ss_frag_nlines = meta.m_frag_nlines; ss_item_func = b.(17);
+                ss_item_func_offs = meta.m_item_func_offs;
+                ss_item_const = b.(18);
+                ss_item_const_offs = meta.m_item_const_offs;
+                ss_item_extern = b.(19);
+                ss_item_extern_offs = meta.m_item_extern_offs;
+                ss_cls_contexts = meta.m_cls_contexts;
+                ss_pending_bytes = meta.m_pending_bytes;
+                ss_pending_digests = meta.m_pending_digests;
+                ss_pending_extras = meta.m_pending_extras;
+                ss_preamble_end = meta.m_preamble_end;
+                ss_lines_after = meta.m_lines_after }
+            in
+            if Sys.getenv_opt "OCAML_SA_NO_STATE_BLOBS" = Some "1" then
+              Array.iter (fun bl -> ignore (blob_force bl)) b;
+            Some st)
       with _ -> None)
 
 let shape_save cache_dir st =
   match cache_dir with
   | None -> ()
-  | Some dir -> cache_write dir shape_state_name st
+  | Some dir ->
+      let __t = if dce_subtiming then Sys.time () else 0. in
+      (try
+         let blobs = shape_blobs st in
+         let meta =
+           { m_version = st.ss_version; m_binary = st.ss_binary;
+             m_switches = st.ss_switches; m_budgets = st.ss_budgets;
+             m_projections = st.ss_projections; m_digests = st.ss_digests;
+             m_nfuncs = st.ss_nfuncs; m_nconsts = st.ss_nconsts;
+             m_nexterns = st.ss_nexterns; m_nslots = st.ss_nslots;
+             m_slots_all = st.ss_slots_all;
+             m_init_removed = st.ss_init_removed;
+             m_rewrites = st.ss_rewrites; m_warnings = st.ss_warnings;
+             m_has_partition = st.ss_partition <> None;
+             m_chunk_names = st.ss_chunk_names; m_out_len = st.ss_out_len;
+             m_layout = st.ss_layout; m_seg_file = st.ss_seg_file;
+             m_seg_bounds = st.ss_seg_bounds; m_seg_lines = st.ss_seg_lines;
+             m_frag_nlines = st.ss_frag_nlines;
+             m_item_func_offs = st.ss_item_func_offs;
+             m_item_const_offs = st.ss_item_const_offs;
+             m_item_extern_offs = st.ss_item_extern_offs;
+             m_cls_contexts = st.ss_cls_contexts;
+             m_pending_bytes = st.ss_pending_bytes;
+             m_pending_digests = st.ss_pending_digests;
+             m_pending_extras = st.ss_pending_extras;
+             m_preamble_end = st.ss_preamble_end;
+             m_lines_after = st.ss_lines_after;
+             m_blob_lens = Array.map blob_len blobs }
+         in
+         let meta_text = Marshal.to_string meta [] in
+         let f = Filename.concat dir shape_state_name in
+         let tmp = Printf.sprintf "%s.tmp%d" f (Unix.getpid ()) in
+         let oc = open_out_bin tmp in
+         output_string oc shape_state_header;
+         output_string oc (string_of_int (String.length meta_text));
+         output_char oc '\n';
+         output_string oc meta_text;
+         Array.iter (fun bl -> output_bytes oc (blob_force bl)) blobs;
+         close_out oc;
+         Sys.rename tmp f
+       with _ -> ());
+      if dce_subtiming then
+        dce_sub.(12) <- dce_sub.(12) +. (Sys.time () -. __t)
 
 (* Kept bitmaps are 0/1 bytes by construction; the state carries
    them bit-packed and only the slices a path actually reads are
@@ -6331,6 +6621,7 @@ let kept_pack_funcs funcs =
   packed
 
 let kept_unpack_into packed off dst =
+  let packed = blob_force packed in
   for i = 0 to Bytes.length dst - 1 do
     let k = off + i in
     Bytes.unsafe_set dst i
@@ -6340,51 +6631,67 @@ let kept_unpack_into packed off dst =
        else '\x00')
   done
 
+(* One function's kept slice without forcing the whole bitmap:
+   read only the packed bytes the slice spans. *)
 let kept_unpack_slice packed off len =
   let dst = Bytes.make len '\x00' in
-  kept_unpack_into packed off dst;
+  if len > 0 then begin
+    let first = off / 8 in
+    let span = blob_read packed first ((off + len + 7) / 8 - first) in
+    for i = 0 to len - 1 do
+      let k = off + i in
+      Bytes.unsafe_set dst i
+        (if Char.code span.[k / 8 - first] land (1 lsl (k mod 8)) <> 0
+         then '\x01'
+         else '\x00')
+    done
+  end;
   dst
 
 (* The interned tables must agree with each other before either
    reuse path trusts an index; a torn or foreign state misses
-   loudly instead of indexing out of the tables. *)
+   loudly instead of indexing out of the tables. Lengths are
+   checked here; the big tables are no longer scanned whole --
+   that scan was part of the decode bill -- so each slice a
+   reader touches vouches for itself (name_slice, name_find,
+   blob_read bounds), and the chunk heads, small enough to
+   force, still have every run checked against the refs blob. *)
 let state_shape_ok st =
   let n = name_count st in
-  let idx_ok i = i >= 0 && i < n in
-  let packed_ok b =
-    Bytes.length b mod 4 = 0
-    &&
-    let ok = ref true in
-    for i = 0 to i32_len b - 1 do
-      if not (idx_ok (i32_get b i)) then ok := false
+  let offs_ok offs blob =
+    let ok = ref (Array.length offs >= 1 && offs.(0) = 0) in
+    for i = 0 to Array.length offs - 2 do
+      if offs.(i + 1) < offs.(i) then ok := false
     done;
     !ok
+    && 4 * offs.(Array.length offs - 1) = blob_len blob
   in
   n >= 0
-  && Bytes.length st.ss_name_offs mod 4 = 0
-  && Bytes.length st.ss_name_sorted = 4 * n
-  && packed_ok st.ss_name_sorted
+  && blob_len st.ss_name_offs mod 4 = 0
+  && blob_len st.ss_name_sorted = 4 * n
+  && blob_i32 st.ss_name_offs 0 = 0
+  && blob_i32 st.ss_name_offs n = blob_len st.ss_names
+  && blob_len st.ss_head_digests = 16 * n
+  && blob_len st.ss_item_offsets = 24 * n
+  && blob_len st.ss_kept_lens = 4 * st.ss_nfuncs
+  && blob_len st.ss_live_funcs = st.ss_nfuncs
+  && blob_len st.ss_live_consts = st.ss_nconsts
+  && blob_len st.ss_live_externs = st.ss_nexterns
+  && blob_len st.ss_slots_live = st.ss_nslots
+  && blob_len st.ss_slots_seen = st.ss_nslots
+  && blob_len st.ss_func_digests = 4 * blob_len st.ss_func_digest_idx
+  && blob_len st.ss_chunk_heads = 36 * Array.length st.ss_chunk_names
+  && blob_len st.ss_chunk_refs mod 4 = 0
+  && offs_ok st.ss_item_func_offs st.ss_item_func
+  && offs_ok st.ss_item_const_offs st.ss_item_const
+  && offs_ok st.ss_item_extern_offs st.ss_item_extern
   &&
-  (let ok = ref (i32_get st.ss_name_offs 0 = 0) in
-   for i = 0 to n - 1 do
-     if i32_get st.ss_name_offs (i + 1) < i32_get st.ss_name_offs i then
-       ok := false
-   done;
-   !ok && i32_get st.ss_name_offs n = Bytes.length st.ss_names)
-  && Bytes.length st.ss_head_digests = 16 * n
-  && Bytes.length st.ss_item_offsets = 24 * n
-  && Bytes.length st.ss_kept_lens = 4 * st.ss_nfuncs
-  && Bytes.length st.ss_func_digests = 4 * Bytes.length st.ss_func_digest_idx
-  && packed_ok st.ss_func_digest_idx
-  && Bytes.length st.ss_chunk_heads = 36 * Array.length st.ss_chunk_names
-  && packed_ok st.ss_chunk_refs
-  &&
-  let refs = i32_len st.ss_chunk_refs in
+  let refs = blob_i32_len st.ss_chunk_refs in
   let ok = ref true in
   for c = 0 to Array.length st.ss_chunk_names - 1 do
     for k = 0 to 3 do
-      let off = i32_get st.ss_chunk_heads (9 * c + 1 + 2 * k) in
-      let len = i32_get st.ss_chunk_heads (9 * c + 2 + 2 * k) in
+      let off = blob_i32 st.ss_chunk_heads (9 * c + 1 + 2 * k) in
+      let len = blob_i32 st.ss_chunk_heads (9 * c + 2 + 2 * k) in
       if off < 0 || len < 0 || off + len > refs then ok := false
     done
   done;
@@ -6394,23 +6701,21 @@ let state_shape_ok st =
    item carried no digest. The packed indices are in emitted
    order, so this is a binary search, not a rebuilt table. *)
 let saved_func_digest_hex st i =
-  let lo = ref 0 and hi = ref (i32_len st.ss_func_digest_idx - 1) in
+  let lo = ref 0 and hi = ref (blob_i32_len st.ss_func_digest_idx - 1) in
   let found = ref None in
   while !lo <= !hi && !found = None do
     let mid = (!lo + !hi) / 2 in
-    let v = i32_get st.ss_func_digest_idx mid in
+    let v = blob_i32 st.ss_func_digest_idx mid in
     if v = i then
       found :=
-        Some
-          (Digest.to_hex
-             (Bytes.sub_string st.ss_func_digests (16 * mid) 16))
+        Some (Digest.to_hex (blob_read st.ss_func_digests (16 * mid) 16))
     else if v < i then lo := mid + 1
     else hi := mid - 1
   done;
   !found
 
 let head_digest_eq st i hd =
-  Digest.string hd = Bytes.sub_string st.ss_head_digests (16 * i) 16
+  Digest.string hd = blob_read st.ss_head_digests (16 * i) 16
 
 (* One saved head's text, read from the segment file at the
    offsets the state names and checked against its digest; a
@@ -6429,13 +6734,19 @@ let seg_head_text st seg_ic i =
     with _ -> None
 
 let chunk_meta_of_state st =
+  (* Every name is materialised here, so the tables are forced
+     rather than seek-read a slice at a time. *)
+  ignore (blob_force st.ss_names);
+  ignore (blob_force st.ss_name_offs);
+  ignore (blob_force st.ss_chunk_heads);
+  ignore (blob_force st.ss_chunk_refs);
   let names c k =
-    let off = i32_get st.ss_chunk_heads (9 * c + 1 + 2 * k) in
-    let len = i32_get st.ss_chunk_heads (9 * c + 2 + 2 * k) in
-    List.init len (fun j -> name_at st (i32_get st.ss_chunk_refs (off + j)))
+    let off = blob_i32 st.ss_chunk_heads (9 * c + 1 + 2 * k) in
+    let len = blob_i32 st.ss_chunk_heads (9 * c + 2 + 2 * k) in
+    List.init len (fun j -> name_at st (blob_i32 st.ss_chunk_refs (off + j)))
   in
   List.init (Array.length st.ss_chunk_names) (fun c ->
-      ( i32_get st.ss_chunk_heads (9 * c),
+      ( blob_i32 st.ss_chunk_heads (9 * c),
         st.ss_chunk_names.(c),
         names c 0,
         names c 1,
@@ -6525,21 +6836,26 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
            recomputes or reloads. Copying the 2.4MB index to bytes
            and back to a string was two whole-index copies a leaf
            edit paid for a handful of 16-byte digest patches. *)
-        let index_bytes = saved in
+        (* The index is consumed whole and patched in place, and
+           the affected scan walks every chunk reference: force
+           both rather than seek-read them. *)
+        ignore (blob_force st.ss_chunk_heads);
+        ignore (blob_force st.ss_chunk_refs);
+        let index_bytes = blob_force saved in
         let ok = ref true in
         for c = 0 to Array.length st.ss_chunk_names - 1 do
-          let digest_off = i32_get st.ss_chunk_heads (9 * c) in
+          let digest_off = blob_i32 st.ss_chunk_heads (9 * c) in
           let name = st.ss_chunk_names.(c) in
           let run k =
-            let off = i32_get st.ss_chunk_heads (9 * c + 1 + 2 * k) in
-            let len = i32_get st.ss_chunk_heads (9 * c + 2 + 2 * k) in
+            let off = blob_i32 st.ss_chunk_heads (9 * c + 1 + 2 * k) in
+            let len = blob_i32 st.ss_chunk_heads (9 * c + 2 + 2 * k) in
             (off, len)
           in
           let affected k =
             let off, len = run k in
             let hit = ref false in
             for j = 0 to len - 1 do
-              if Hashtbl.mem changed (i32_get st.ss_chunk_refs (off + j))
+              if Hashtbl.mem changed (blob_i32 st.ss_chunk_refs (off + j))
               then hit := true
             done;
             !hit
@@ -6547,7 +6863,7 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
           if affected 0 || affected 1 || affected 2 || affected 3 then begin
             let idxs k =
               let off, len = run k in
-              List.init len (fun j -> i32_get st.ss_chunk_refs (off + j))
+              List.init len (fun j -> blob_i32 st.ss_chunk_refs (off + j))
             in
             let used = idxs 0 in
             let foreign = idxs 1 in
@@ -7082,6 +7398,9 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
             else if st.ss_layout <> layout then miss "slot layout changed"
             else if Array.length st.ss_seg_bounds <> nfrag + 1
                     || Array.length st.ss_digests <> nfrag
+                    || Array.length st.ss_item_func_offs <> nfrag + 1
+                    || Array.length st.ss_item_const_offs <> nfrag + 1
+                    || Array.length st.ss_item_extern_offs <> nfrag + 1
             then miss "fragment count changed"
             else if not (state_shape_ok st) then
               miss "state tables disagree"
@@ -7113,7 +7432,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         let j = ref (c + 1) in
                         while !j < nfrag && not reemit.(!j) do
                           reemit.(!j) <- true;
-                          if Array.length st.ss_item_func.(!j) > 0 then
+                          if item_ids_len st.ss_item_func_offs !j > 0 then
                             j := nfrag
                           else incr j
                         done)
@@ -7190,10 +7509,11 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                                (Printf.sprintf
                                   "projection changed in fragment %d" fi));
                         if Array.length p.p_items
-                           <> Array.length st.ss_item_func.(fi)
+                           <> item_ids_len st.ss_item_func_offs fi
                         then
                           raise (Splice_miss "item count changed"))
                       changed;
+                    ignore (blob_force st.ss_kept_lens);
                     let kept_off = Array.make (st.ss_nfuncs + 1) 0 in
                     for i = 0 to st.ss_nfuncs - 1 do
                       kept_off.(i + 1) <-
@@ -7231,12 +7551,15 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         let pb, pd, pe = !pending in
                         let p = Hashtbl.find parsed_of fi in
                         let cl = Hashtbl.find classified_of fi in
+                        let frag_item_func =
+                          item_ids st.ss_item_func st.ss_item_func_offs fi
+                        in
                         let item_of_func = Hashtbl.create 256 in
                         Array.iteri
                           (fun k v ->
                             if v >= 0 then
                               Hashtbl.replace item_of_func v k)
-                          st.ss_item_func.(fi);
+                          frag_item_func;
                         let func_of_id id =
                           let ii =
                             match Hashtbl.find_opt item_of_func id with
@@ -7252,7 +7575,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                           { g_frag = fi; g_item = ii; g_cls = cls;
                             g_fp = fp;
                             g_live =
-                              Bytes.get st.ss_live_funcs id <> '\x00';
+                              blob_get st.ss_live_funcs id <> '\x00';
                             g_kept =
                               kept_unpack_slice st.ss_kept kept_off.(id)
                                 (kept_len st id);
@@ -7298,12 +7621,17 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                         let items, lines, pending_out =
                           emit_fragment_splice ~resolve
                             ~text:(section_force texts.(fi)) ~p
-                            ~item_func:st.ss_item_func.(fi)
-                            ~item_const:st.ss_item_const.(fi)
-                            ~item_extern:st.ss_item_extern.(fi)
+                            ~item_func:frag_item_func
+                            ~item_const:
+                              (item_ids st.ss_item_const
+                                 st.ss_item_const_offs fi)
+                            ~item_extern:
+                              (item_ids st.ss_item_extern
+                                 st.ss_item_extern_offs fi)
                             ~func_of_id
-                            ~live_consts:st.ss_live_consts
-                            ~live_externs:st.ss_live_externs ~rewrites
+                            ~live_consts:(blob_force st.ss_live_consts)
+                            ~live_externs:(blob_force st.ss_live_externs)
+                            ~rewrites
                             ~has_rewrite ~pending_bytes:pb
                             ~pending_digests:pd ~pending_extras:pe
                             ~include_preamble:(fi = 0) ~base:seg_start
@@ -7423,7 +7751,7 @@ let try_splice ~cache_dir ~partition_budgets ~layout ~jobs ~resolve texts
                             let n = ref 0 in
                             Bytes.iter
                               (fun c -> if c <> '\x00' then incr n)
-                              b;
+                              (blob_force b);
                             !n
                           in
                           Some
@@ -8081,17 +8409,34 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                  && !proj_diff < 0
               then proj_diff := fi
             done;
+            (* The shape path consumes these tables whole; forcing
+               them here, inside the guard, turns a torn blob into
+               the same loud miss a torn Marshal value was, before
+               any of it is installed. *)
             let kept_lens_ok =
-              Bytes.length st.ss_kept_lens = 4 * Array.length funcs
-              && Array.for_all
-                   (fun (i, g) -> Bytes.length g.g_kept = kept_len st i)
-                   (Array.mapi (fun i g -> (i, g)) funcs)
-              && Bytes.length st.ss_kept
-                 = kept_packed_len
-                     (Array.fold_left
-                        (fun a g -> a + Bytes.length g.g_kept)
-                        0 funcs)
-              && state_shape_ok st
+              try
+                blob_len st.ss_kept_lens = 4 * Array.length funcs
+                && Array.length st.ss_digests = nfrag
+                && state_shape_ok st
+                && begin
+                     ignore (blob_force st.ss_kept_lens);
+                     ignore (blob_force st.ss_kept);
+                     ignore (blob_force st.ss_live_funcs);
+                     ignore (blob_force st.ss_live_consts);
+                     ignore (blob_force st.ss_live_externs);
+                     ignore (blob_force st.ss_slots_live);
+                     ignore (blob_force st.ss_slots_seen);
+                     true
+                   end
+                && Array.for_all
+                     (fun (i, g) -> Bytes.length g.g_kept = kept_len st i)
+                     (Array.mapi (fun i g -> (i, g)) funcs)
+                && blob_len st.ss_kept
+                   = kept_packed_len
+                       (Array.fold_left
+                          (fun a g -> a + Bytes.length g.g_kept)
+                          0 funcs)
+              with _ -> false
             in
             if !proj_diff >= 0 then
               miss
@@ -8102,23 +8447,23 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
               let off = ref 0 in
               Array.iteri
                 (fun id g ->
-                  g.g_live <- Bytes.get st.ss_live_funcs id <> '\x00';
+                  g.g_live <- blob_get st.ss_live_funcs id <> '\x00';
                   kept_unpack_into st.ss_kept !off g.g_kept;
                   off := !off + Bytes.length g.g_kept)
                 funcs;
               Array.iteri
                 (fun i _ ->
-                  live_consts.(i) <- Bytes.get st.ss_live_consts i <> '\x00')
+                  live_consts.(i) <- blob_get st.ss_live_consts i <> '\x00')
                 live_consts;
               Array.iteri
                 (fun i _ ->
                   live_externs.(i) <-
-                    Bytes.get st.ss_live_externs i <> '\x00')
+                    blob_get st.ss_live_externs i <> '\x00')
                 live_externs;
               Array.iteri
                 (fun i _ ->
-                  live_slots.(i) <- Bytes.get st.ss_slots_live i <> '\x00';
-                  seen_slots.(i) <- Bytes.get st.ss_slots_seen i <> '\x00')
+                  live_slots.(i) <- blob_get st.ss_slots_live i <> '\x00';
+                  seen_slots.(i) <- blob_get st.ss_slots_seen i <> '\x00')
                 live_slots;
               slots_all := st.ss_slots_all;
               removed_init := st.ss_init_removed;
@@ -9156,7 +9501,18 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
       match partition_budgets with
       | Some (budget_lines, budget_funcs) -> (
           match
-            Option.bind shape_hit (fun st ->
+            (try
+               Option.bind shape_hit (fun st ->
+                (* Bulk readers below walk every name, offset and
+                   digest; force those tables rather than seek-read
+                   them, and let a torn blob fall back to a fresh
+                   partition instead of raising out of the pass. *)
+                ignore (blob_force st.ss_names);
+                ignore (blob_force st.ss_name_offs);
+                ignore (blob_force st.ss_item_offsets);
+                ignore (blob_force st.ss_head_digests);
+                ignore (blob_force st.ss_func_digest_idx);
+                ignore (blob_force st.ss_func_digests);
                 let head_of_name = Hashtbl.create 4096 in
                 let digest_of_name = Hashtbl.create 4096 in
                 Array.iter
@@ -9173,14 +9529,14 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                   | Some hd when head_digest_eq st i hd -> ()
                   | _ -> Hashtbl.replace changed_idx i ()
                 done;
-                for k = 0 to i32_len st.ss_func_digest_idx - 1 do
-                  let i = i32_get st.ss_func_digest_idx k in
+                for k = 0 to blob_i32_len st.ss_func_digest_idx - 1 do
+                  let i = blob_i32 st.ss_func_digest_idx k in
                   match Hashtbl.find_opt digest_of_name (name_at st i) with
                   | Some cur
                     when cur
                          = Digest.to_hex
-                             (Bytes.sub_string st.ss_func_digests
-                                (16 * k) 16) ->
+                             (blob_read st.ss_func_digests (16 * k) 16)
+                      ->
                       ()
                   | _ -> Hashtbl.replace changed_idx i ()
                 done;
@@ -9201,16 +9557,20 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                     emitted;
                   !ok
                 in
-                partition_reuse st (Buffer.length out)
-                  (Buffer.sub out 0 preamble_end) ~offsets_ok
-                  ~changed:changed_idx
-                  ~head_of:(fun i ->
-                    Hashtbl.find_opt head_of_name (name_at st i))
-                  ~digest_of:(fun i ->
-                    Hashtbl.find_opt digest_of_name (name_at st i)))
+                match
+                  partition_reuse st (Buffer.length out)
+                    (Buffer.sub out 0 preamble_end) ~offsets_ok
+                    ~changed:changed_idx
+                    ~head_of:(fun i ->
+                      Hashtbl.find_opt head_of_name (name_at st i))
+                    ~digest_of:(fun i ->
+                      Hashtbl.find_opt digest_of_name (name_at st i))
+                with
+                | Some index -> Some (index, chunk_meta_of_state st)
+                | None -> None)
+             with _ -> None)
           with
-          | Some index ->
-              (Some index, chunk_meta_of_state (Option.get shape_hit))
+          | Some (index, meta) -> (Some index, meta)
           | None -> (
               try
                 let index, meta =
@@ -9267,6 +9627,9 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
             names an unknown item)\n"
      | Some chunk_meta_idx ->
     let names_blob, name_offs, name_sorted = pack_names emitted in
+    let item_func_b, item_func_o = pack_item_ids item_func in
+    let item_const_b, item_const_o = pack_item_ids item_const in
+    let item_extern_b, item_extern_o = pack_item_ids item_extern in
     shape_save cache_dir
       {
         ss_version = shape_state_version;
@@ -9280,28 +9643,32 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ss_nexterns = Array.length externs_at;
         ss_nslots = !nslots;
         ss_live_funcs =
-          Bytes.init (Array.length funcs) (fun i ->
-              if funcs.(i).g_live then '\x01' else '\x00');
-        ss_live_consts = bool_bytes live_consts;
-        ss_live_externs = bool_bytes live_externs;
-        ss_kept = kept_pack_funcs funcs;
+          blob_of_bytes
+            (Bytes.init (Array.length funcs) (fun i ->
+                 if funcs.(i).g_live then '\x01' else '\x00'));
+        ss_live_consts = blob_of_bytes (bool_bytes live_consts);
+        ss_live_externs = blob_of_bytes (bool_bytes live_externs);
+        ss_kept = blob_of_bytes (kept_pack_funcs funcs);
         ss_kept_lens =
-          i32_pack_array (Array.map (fun g -> Bytes.length g.g_kept) funcs);
-        ss_slots_live = bool_bytes live_slots;
-        ss_slots_seen = bool_bytes seen_slots;
+          blob_of_bytes
+            (i32_pack_array
+               (Array.map (fun g -> Bytes.length g.g_kept) funcs));
+        ss_slots_live = blob_of_bytes (bool_bytes live_slots);
+        ss_slots_seen = blob_of_bytes (bool_bytes seen_slots);
         ss_slots_all = !slots_all;
         ss_init_removed = !removed_init;
         ss_rewrites =
           Hashtbl.fold (fun (c, k) res acc -> (c, k, res) :: acc) rewrites [];
         ss_warnings = List.rev !warnings;
-        ss_partition = split_index;
-        ss_names = names_blob;
-        ss_name_offs = name_offs;
-        ss_name_sorted = name_sorted;
+        ss_partition = Option.map blob_of_bytes split_index;
+        ss_names = blob_of_bytes names_blob;
+        ss_name_offs = blob_of_bytes name_offs;
+        ss_name_sorted = blob_of_bytes name_sorted;
         ss_chunk_names =
           Array.of_list (List.map (fun (_, n, _, _, _, _) -> n) chunk_meta_idx);
         ss_chunk_heads =
-          (let heads = Bytes.create (36 * List.length chunk_meta_idx) in
+          blob_of_bytes
+            (let heads = Bytes.create (36 * List.length chunk_meta_idx) in
            let off = ref 0 in
            List.iteri
              (fun c (digest_off, _, u, f, w, cf) ->
@@ -9315,7 +9682,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
              chunk_meta_idx;
            heads);
         ss_chunk_refs =
-          (let total =
+          blob_of_bytes
+            (let total =
              List.fold_left
                (fun a (_, _, u, f, w, cf) ->
                  a + List.length u + List.length f + List.length w
@@ -9337,7 +9705,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
              chunk_meta_idx;
            refs);
         ss_item_offsets =
-          (let a = Bytes.create (24 * Array.length emitted) in
+          blob_of_bytes
+            (let a = Bytes.create (24 * Array.length emitted) in
            Array.iteri
              (fun i e ->
                i32_set a (6 * i) e.e_start;
@@ -9349,7 +9718,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
              emitted;
            a);
         ss_head_digests =
-          (let a = Bytes.make (16 * Array.length emitted) '\x00' in
+          blob_of_bytes
+            (let a = Bytes.make (16 * Array.length emitted) '\x00' in
            Array.iteri
              (fun i e ->
                Bytes.blit_string
@@ -9360,7 +9730,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
              emitted;
            a);
         ss_func_digest_idx =
-          (let pairs =
+          blob_of_bytes
+            (let pairs =
              Array.fold_right
                (fun e acc ->
                  if e.e_digest = "-" then acc
@@ -9372,7 +9743,8 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
            in
            i32_pack_array (Array.of_list (List.map fst pairs)));
         ss_func_digests =
-          (let pairs =
+          blob_of_bytes
+            (let pairs =
              Array.fold_right
                (fun e acc ->
                  if e.e_digest = "-" then acc
@@ -9393,9 +9765,12 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
         ss_seg_bounds = seg_bounds;
         ss_seg_lines = seg_lines;
         ss_frag_nlines = Array.map (fun p -> p.p_nlines) parsed;
-        ss_item_func = item_func;
-        ss_item_const = item_const;
-        ss_item_extern = item_extern;
+        ss_item_func = item_func_b;
+        ss_item_func_offs = item_func_o;
+        ss_item_const = item_const_b;
+        ss_item_const_offs = item_const_o;
+        ss_item_extern = item_extern_b;
+        ss_item_extern_offs = item_extern_o;
         ss_cls_contexts = cls_contexts;
         ss_pending_bytes = pending_bytes_a;
         ss_pending_digests = pending_digests_a;
