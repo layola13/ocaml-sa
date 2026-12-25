@@ -36,7 +36,8 @@ TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面�
 ococ 的 main 已经走远，不要直接编 main——新版可能带还没接的
 external，编不过是预期行为，不是流程坏了。只编钉死的 0.1.194，
 且必须打本仓库 patches/komodo194-v75.patch（21 个文件：启动/goal 懒加载/
-帧/TLS/锁修复集），再配同级 sqrequest（第 6 步）。漏任何一件，
+帧/TLS/锁修复集）并跑 patches/catalog-raw-194.py 去 catalog 双份
+（第 5 步），再配同级 sqrequest（第 6 步）。漏任何一件，
 编出来的都不是发包的程序。
 
 **警告：不要照旧版 README 编 0.1.48 裸编。** 那条配方
@@ -151,12 +152,25 @@ patches/flatten-ococ194.sh 里，脚本会核 ococ 的 HEAD 必须是
     ls ococ-src/*.ml | wc -l    # 304
     cd ococ-src && patch -p1 < ../ocaml-sa/patches/komodo194-v75.patch
     cd ~/sa-build
+    python3 ocaml-sa/patches/catalog-raw-194.py ococ-src
 
 补丁必须干净应用（21 个文件，0 FAILED）；有 reject 说明
 基线不对，停下来查 checkout，不要手工糊。补丁内容是发包
 程序和上游 194 的全部差：catalog 缓存、wellknown 锁外网络、
 stats SQL 快路径、消息批量 part 查询、timing 聚合、帧/keybind
 适配、TLS seam 等。
+
+打完补丁再跑 catalog-raw-194.py（体积刀，2026-12-25 落位）：
+删 catalog 双份——catalog_snapshot.ml 的 bundled snapshot blob
+stub 化，唯一 bundled 副本只剩 catalog_marshal.ml 的 raw Marshal
+payload（去 base64，schema/digest/shape/count 校验保留），
+openapi/web_shell 的 gzip 同样 raw 嵌入。脚本原地改 ococ-src，
+任一锚点或哈希对不上就响亮失败，二次运行也响亮失败（不幂等，
+防重复套）；正常输出 TOTAL blob save = 1100385。lion 若更新
+catalog snapshot，payload md5 断言会先炸：先在上游侧重新生成
+catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放行。
+这一步漏跑编得过、跑得起，只是二进制多约 1.12 MB 且 catalog
+存两份——发包口径以跑过为准。
 
 然后全量编译。--separate 是分离链接（前端和死代码消除仍看全
 程序，切口在后端汇编段），大程序都走这条；OCAML_SA_JOBS 是
@@ -169,7 +183,9 @@ stats SQL 快路径、消息批量 part 查询、timing 聚合、帧/keybind
     strip ~/sa-build/ococ
     ls -l ~/sa-build/ococ
 
-预期：退出码 0，strip 后约 103 MB 的 x86-64 可执行文件
+预期：退出码 0，strip 后约 102.6 MB 的 x86-64 可执行文件
+（catalog 去双份前约 103.7 MB，本刀 -1.12 MB，2026-12-25 实测
+102,597,000 B）
 （官方原生约 32 MB，体积账在 docs/ 里，没追平，如实写）。
 编译期间后端可能打 fn-size 警告（单个生成函数超过 2000 行
 的警告线；5000 是报错线，前端拆分器保证不越报错线），警告
