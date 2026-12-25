@@ -479,6 +479,29 @@ let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
 let shadow_zero_elide =
   Sys.getenv_opt "OCAML_SA_NO_SHADOW_ZERO_ELIDE" = None
 
+(* A field argument of an alloc helper needs no caller mirror for
+   that call. The mirror walk below endangers every operand of a
+   collecting call, because a helper may allocate before it roots
+   what it was handed; ocaml_blk1..6 are the audited exception,
+   generated in bin/main.ml to push every field on the shadow
+   stack before ocaml_alloc_st and reload it into the fresh block
+   after, so the helper roots the fields itself and the caller's
+   spill is redundant exactly when nothing past the call still
+   needs the value in updated form. That second half is not a new
+   question: a value live after the call enters danger when the
+   walk crosses the call backward, and a reload after the call
+   endangers its register outright, so exempting the operand use
+   alone drops only mirrors whose value the blk call consumes for
+   good. The 2026-12-25 residual census counted 86,996 spills
+   immediately before a blk call naming the spilled value, 73,889
+   of them linear-dead; the walk is the liveness-correct form of
+   that count. OCAML_SA_NO_DEAD_SPILL_BLK=1 endangers blk operands
+   like any other call's, which is how the two sides of the
+   measurement run out of one binary; the switch changes
+   classification itself, so the classify cache key and the shape
+   switches carry it, not only the kept digest. *)
+let dead_spill_blk = Sys.getenv_opt "OCAML_SA_NO_DEAD_SPILL_BLK" = None
+
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
 let dce_w0 = ref 0.
@@ -3207,6 +3230,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
   let cfg_label = scratch_bytes 4 nbody '\x00' in
   let cfg_term = scratch_bytes 5 nbody '\x00' in
   let cfg_collects = scratch_bytes 6 nbody '\x00' in
+  let cfg_blk = scratch_bytes 15 nbody '\x00' in
   let cfg_ok = ref true in
   for k = 0 to nbody - 1 do
     if
@@ -3254,11 +3278,18 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         x < tb.(k) && String.unsafe_get text x = 'c'
         && (span_starts text x tb.(k) "call_indirect "
            || span_starts text x tb.(k) "call ")
-    then Bytes.set cfg_collects k '\x01'
+    then Bytes.set cfg_collects k '\x01';
+    if
+      call_a.(k) >= 0
+      && (call_is k "ocaml_blk1" || call_is k "ocaml_blk2"
+         || call_is k "ocaml_blk3" || call_is k "ocaml_blk4"
+         || call_is k "ocaml_blk5" || call_is k "ocaml_blk6")
+    then Bytes.set cfg_blk k '\x01'
   done;
   let is_label k = Bytes.get cfg_label k <> '\x00' in
   let term k = Char.code (Bytes.get cfg_term k) in
   let collects k = Bytes.get cfg_collects k <> '\x00' in
+  let blk_call k = Bytes.get cfg_blk k <> '\x00' in
   (* Successors and label references. A terminator whose targets
      are not all labels in this function turns the whole function
      back to keeping every mirror and every check, for the reason
@@ -3324,7 +3355,11 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
      - it is an operand of the call, because a runtime helper may
        allocate before it roots what it was handed, and the
        trampoline says outright that the caller's frame holds the
-       closure for the whole call;
+       closure for the whole call -- ocaml_blk1..6 excepted, the
+       one audited shape that roots its field arguments on the
+       shadow stack before allocating, so a field the call
+       consumes for good needs no caller mirror (the switch and
+       its census are at [dead_spill_blk] above);
      - it was stored into v_ab with a call still ahead of it,
        which is the same argument one step earlier: the argument
        buffer is stack, nothing scans it, and ocaml_apply's general
@@ -3582,7 +3617,9 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
                 for i = op_start.(k) to op_start.(k + 1) - 1 do
                   let r = !operands.(i) in
                   set live r;
-                  if call || (argbuf && r <> argbuf_reg)
+                  if
+                    (call && not (dead_spill_blk && blk_call k))
+                    || (argbuf && r <> argbuf_reg)
                   then set danger r
                 done
               end
@@ -4792,7 +4829,11 @@ let chain_lookup inits =
   fun name -> Option.value (Hashtbl.find_opt tbl name) ~default:(None, false)
 
 let parse_key digest = "parse-" ^ cache_key [ "later"; digest ] ^ ".dce"
-let classify_key digest context = "cls-" ^ cache_key [ digest; context ] ^ ".dce"
+let classify_key digest context =
+  "cls-"
+  ^ cache_key
+      [ digest; context; (if dead_spill_blk then "deadspill" else "nodeadspill") ]
+  ^ ".dce"
 
 (* The context a section will almost certainly spell, without
    parsing it: the init section holds the unit's chunks in chain
@@ -6231,9 +6272,9 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
 let shape_enabled = Sys.getenv_opt "OCAML_SA_SHAPE_DCE" <> Some "0"
 
 let shape_switches =
-  Printf.sprintf "%b/%b/%b/%d/%b/%d/%b/%b" shadow_shrink shadow_reuse
+  Printf.sprintf "%b/%b/%b/%d/%b/%d/%b/%b/%b" shadow_shrink shadow_reuse
     shadow_inline shadow_inline_max shadow_outline shadow_outline_max
-    shadow_leaf shadow_zero_elide
+    shadow_leaf shadow_zero_elide dead_spill_blk
 
 let fragment_projection (p : parsed) (cl : classified) =
   p.p_projection ^ cl.cl_projection
@@ -8368,7 +8409,7 @@ and eliminate_parsed ~cache_dir ~sa_digest ?partition_budgets ~layout
                  (Hashtbl.find_opt edge_in name, Hashtbl.mem edge_out name))
            in
            cls_contexts.(fi) <- context;
-           ( "cls-" ^ cache_key [ digests.(fi); context ] ^ ".dce",
+           ( classify_key digests.(fi) context,
              String.length t,
              fun () -> classify_fragment t parsed.(fi) ~edges ))
          texts)
