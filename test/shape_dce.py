@@ -158,6 +158,16 @@ def main():
           chunk_hashes() == spliced,
           "%s vs %s" % (chunk_hashes(), spliced))
 
+    # Positional splice verification off (per-item name lookup,
+    # the same-binary A/B) splices to the same chunks as the
+    # positional batch reads.
+    r = build({"OCAML_SA_NO_SPLICE_POSITIONAL": "1"})
+    check("name-lookup splice hit",
+          "dce splice: hit" in r.stderr, r.stderr[-400:])
+    check("name-lookup chunks byte-identical",
+          chunk_hashes() == spliced,
+          "%s vs %s" % (chunk_hashes(), spliced))
+
     # A truncated state file (torn segment table) misses loudly,
     # lands the right program, and the re-saved state splices
     # again on the next edit.
