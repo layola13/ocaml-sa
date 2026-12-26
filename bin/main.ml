@@ -586,7 +586,8 @@ let call_kinds =
       "ocaml_getenv"; "ocaml_i64_to_string"; "ocaml_itimer";
       "ocaml_lazy_force"; "ocaml_lazy_from_val"; "ocaml_lazy_map";
       "ocaml_lazy_map_val"; "ocaml_list_append"; "ocaml_lit_float";
-      "ocaml_lit_sized"; "ocaml_lit_string"; "ocaml_marshal_in";
+      "ocaml_lit_sized"; "ocaml_lit_string"; "ocaml_lit_string_h";
+      "ocaml_marshal_in";
       "ocaml_aes_gcm_sa"; "ocaml_ecdsa_p256_verify_sa";
       "ocaml_ecdsa_p384_verify_sa"; "ocaml_x25519_sa";
       "ocaml_marshal_out"; "ocaml_md5_string";
@@ -1093,6 +1094,21 @@ let func_text f =
    load for one-binary A/B; the switch is in the unit-cache flags
    key and the frontend cache environment. *)
 let vgc_rename_on = Sys.getenv_opt "OCAML_SA_NO_VGC_RENAME" = None
+
+(* A short literal's length rides as the first byte of its @const
+   instead of a fourth call argument: the immediate cost about 5B
+   at each of 115,951 sites in ococ 194, the header byte 1B at
+   each of 41,459 distinct consts, and the backend packs consts
+   back to back in .rodata (only the section is 8-aligned), so
+   the byte is not padded up -- measured on a subset object,
+   277 of 278 adjacent const symbols sit exactly one const-length
+   apart. Net about 0.53MB on ococ 194. Literals of 255 bytes or
+   more keep the four-argument form. The three-argument helper
+   gets its own name so the old shape stays the contract other
+   .sa readers pin. OCAML_SA_NO_LIT_HDR=1 restores the old form
+   for one-binary A/B; the switch is in the unit-cache flags key
+   and the frontend cache environment. *)
+let lit_hdr_on = Sys.getenv_opt "OCAML_SA_NO_LIT_HDR" = None
 
 let entry_invariants ~state f =
   let b = Buffer.create 128 in
@@ -3809,11 +3825,19 @@ let gen_string_fresh f str =
    literal pushed ordinary functions over the outlining budget and
    a loop body came back as a closure call per iteration. *)
 let gen_string_literal f str =
-  let c = add_const str in
+  let n = String.length str in
   let slot = alloc_slot () in
   let r = fresh f in
-  emit f "%s = call @ocaml_lit_string(%s, %s, &%s, %d)" r f.bounce slot c
-    (String.length str);
+  if lit_hdr_on && n < 255 then begin
+    (* Sharing a const with a plain spelling of the prefixed bytes
+       is sound: the stored bytes are what both readers expect. *)
+    let c = add_const (String.make 1 (Char.chr n) ^ str) in
+    emit f "%s = call @ocaml_lit_string_h(%s, %s, &%s)" r f.bounce slot c
+  end
+  else begin
+    let c = add_const str in
+    emit f "%s = call @ocaml_lit_string(%s, %s, &%s, %d)" r f.bounce slot c n
+  end;
   r
 
 let gen_float_literal f bits =
@@ -19053,6 +19077,25 @@ L_MK:
     store p+0, v
     return v
 
+// The short-literal form: the length is the const's first byte,
+// read only on the cold build path, so the call site carries no
+// length immediate. Same slot discipline as ocaml_lit_string.
+@ocaml_lit_string_h(bounce: i64, off: i64, src: ptr) -> i64:
+L_ENTRY:
+    p = add bounce, off
+    v = load p+0
+    odd = and v, 1
+    br odd -> L_MK, L_OK
+L_OK:
+    return v
+L_MK:
+    n = load src+0 as u8
+    src1 = add src, 1
+    v = call @ocaml_bytes_alloc2(n, 3)
+    r = call @memmove(&v, &src1, n)
+    store p+0, v
+    return v
+
 @ocaml_lit_float(bounce: i64, off: i64, bits: i64) -> i64:
 L_ENTRY:
     p = add bounce, off
@@ -32469,6 +32512,7 @@ let () =
           (if alloc_helper_on then "alloc-helper12" else "no-alloc-helper");
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
+          (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with

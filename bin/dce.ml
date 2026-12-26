@@ -2043,7 +2043,8 @@ let parse_fragment ~first text =
    immediate is exactly what an unevaluated literal looks like. *)
 let pure_calls =
   [ "ocaml_alloc"; "ocaml_alloc_st"; "ocaml_str_of_const";
-    "ocaml_array_maybe_float"; "ocaml_lit_string"; "ocaml_lit_float";
+    "ocaml_array_maybe_float"; "ocaml_lit_string"; "ocaml_lit_string_h";
+    "ocaml_lit_float";
     "ocaml_lit_sized";
     (* The alloc helpers are alloc_st with the field stores folded
        in: they push the fields, allocate, store them into the
@@ -2071,7 +2072,8 @@ let bounce_receivers =
   [ "ocaml_apply"; "ocaml_run_bounce"; "ocaml_lazy_force"; "ocaml_lazy_map_val";
     "ocaml_array_make"; "ocaml_array_create_float"; "ocaml_array_sub";
     "ocaml_array_append"; "ocaml_array_concat"; "ocaml_uncaught";
-    "ocaml_lit_string"; "ocaml_lit_float"; "ocaml_lit_sized" ]
+    "ocaml_lit_string"; "ocaml_lit_string_h"; "ocaml_lit_float";
+    "ocaml_lit_sized" ]
 
 (* The two runtime functions allowed to know where the globals start.
    The marker reads every slot to root it, which is exactly why an
@@ -3974,6 +3976,7 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
            || call_is k "ocaml_blk9" || call_is k "ocaml_blk10"
            || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
            || call_is k "ocaml_lit_string"
+           || call_is k "ocaml_lit_string_h"
            || call_is k "ocaml_lit_float"
            || call_is k "ocaml_lit_sized"
            || call_is k "ocaml_str_of_const"
