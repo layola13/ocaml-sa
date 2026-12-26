@@ -2386,15 +2386,43 @@ let copy_prop f text =
    so no arm leaves the destination's slot holding another
    arm's value. A census of the landed pass's residual counted
    3,885 straight-line copies rejected only because their
-   destination had already been claimed by another arm.
+   destination had already been claimed by another arm. The
+   interval may also carry one br and its fallthrough label --
+   the call-result shape -- when the source occurs in the
+   interval only as pure reads of the same kind (renaming
+   rewrites them to the destination, which holds the value
+   from the definition on; no source occurrence before the
+   definition, so nothing reads the old source), no outside
+   jump enters an interval label, and a CFG walk of the other
+   arm shows the destination is never read before it is
+   redefined or the function returns; the no-call rule above
+   still holds, so no collection point is crossed. Counted on
+   the pre-reload text the pass actually sees, 2026-12-26:
+   11,204 such sites whole-stack, against 1 with the source
+   required absent (the final-text census that suggested
+   7,402 passing sites was counting a different shape).
    OCAML_SA_NO_BACKWARD_COPY=1 keeps every copy; the switch is
    in the unit-cache flags key and the frontend cache's
    environment list, like the forward pass's. *)
 let backward_copy_on = Sys.getenv_opt "OCAML_SA_NO_BACKWARD_COPY" = None
 
+(* OCAML_SA_BACKWARD_DEBUG=1 prints, per function, why br+label
+   interval copies were rejected: the whole-stack census counted
+   7,402 passing sites in the final text but the pass deleted
+   one, so the guards as the pass sees the pre-reload text need
+   counting, not guessing. Diagnostic only; off by default and
+   no semantic change either way. *)
+let backward_debug = Sys.getenv_opt "OCAML_SA_BACKWARD_DEBUG" <> None
+
 let backward_copy f text =
   if not backward_copy_on then text
   else begin
+    let dbg = Hashtbl.create 16 in
+    let bump k =
+      if backward_debug then
+        Hashtbl.replace dbg k
+          (Option.value (Hashtbl.find_opt dbg k) ~default:0 + 1)
+    in
     let lines = Array.of_list (String.split_on_char '\n' text) in
     let n = Array.length lines in
     let is_start c =
@@ -2497,6 +2525,162 @@ let backward_copy f text =
         let overlaps d i =
           List.exists (fun (a, b) -> d <= b && a <= i) !claimed_ranges
         in
+        (* For the br+label extension below: where each label sits
+           and how many jumps target it, over the whole function. *)
+        let trim s =
+          let len = String.length s in
+          let a = ref 0 in
+          while !a < len && s.[!a] = ' ' do incr a done;
+          let b = ref len in
+          while !b > !a && s.[!b - 1] = ' ' do decr b done;
+          String.sub s !a (!b - !a)
+        in
+        let label_of t =
+          let len = String.length t in
+          if len > 1 && t.[len - 1] = ':'
+             && not (String.contains t ' ')
+          then Some (String.sub t 0 (len - 1))
+          else None
+        in
+        let br_targets t =
+          (* br COND -> T1, T2 *)
+          if starts_at t 0 "br " then
+            match String.index_opt t '>' with
+            | Some g when g + 2 < String.length t ->
+                let rest =
+                  String.sub t (g + 2) (String.length t - g - 2)
+                in
+                (match String.split_on_char ',' rest with
+                 | [ t1; t2 ] -> Some (trim t1, trim t2)
+                 | _ -> None)
+            | _ -> None
+          else None
+        in
+        let jmp_target t =
+          if starts_at t 0 "jmp " then
+            Some (trim (String.sub t 4 (String.length t - 4)))
+          else None
+        in
+        let label_at = Hashtbl.create 64 in
+        let jump_targets = Hashtbl.create 64 in
+        for k = 0 to n - 1 do
+          let t = trim lines.(k) in
+          (match label_of t with
+           | Some name -> Hashtbl.replace label_at name k
+           | None -> ());
+          let bump name =
+            let c =
+              Option.value (Hashtbl.find_opt jump_targets name)
+                ~default:0
+            in
+            Hashtbl.replace jump_targets name (c + 1)
+          in
+          (match br_targets t with
+           | Some (t1, t2) -> bump t1; bump t2
+           | None -> ());
+          (match jmp_target t with
+           | Some name -> bump name
+           | None -> ())
+        done;
+        let line_has_token k tok =
+          let s = lines.(k) in
+          let len = String.length s in
+          let found = ref false in
+          let j = ref 0 in
+          while !j < len && not !found do
+            if is_start s.[!j] then begin
+              let e = ref !j in
+              while !e < len && is_ident s.[!e] do incr e done;
+              if String.sub s !j (!e - !j) = tok then found := true;
+              j := !e
+            end
+            else incr j
+          done;
+          !found
+        in
+        (* Walk the arm the copy is not on: safe when every path
+           reaches the copy's label, a destination definition
+           whose right-hand side does not read the destination,
+           or a return, without reading the destination first.
+           Anything unparsed or unbounded fails closed. *)
+        let other_arm_safe dest copy_label start =
+          let seen = Hashtbl.create 64 in
+          let steps = ref 0 in
+          let rec walk pc =
+            incr steps;
+            if !steps > 20000 || pc >= n then false
+            else begin
+              let t = trim lines.(pc) in
+              match label_of t with
+              | Some name when name = copy_label -> true
+              | Some _ ->
+                  if Hashtbl.mem seen pc then true
+                  else begin
+                    Hashtbl.add seen pc ();
+                    walk (pc + 1)
+                  end
+              | None ->
+                  if starts_at t 0 "return" then true
+                  else
+                    match br_targets t with
+                    | Some (t1, t2) -> (
+                        match
+                          ( Hashtbl.find_opt label_at t1,
+                            Hashtbl.find_opt label_at t2 )
+                        with
+                        | Some a, Some b -> walk a && walk b
+                        | _ -> false)
+                    | None -> (
+                        match jmp_target t with
+                        | Some name -> (
+                            match Hashtbl.find_opt label_at name with
+                            | Some a -> walk a
+                            | None -> false)
+                        | None ->
+                            if line_has_token pc dest then
+                              (* A definition of dest whose RHS does
+                                 not read dest ends the path safely;
+                                 the LHS token is the first token. *)
+                              let len = String.length t in
+                              let e = ref 0 in
+                              while !e < len && is_ident t.[!e] do
+                                incr e
+                              done;
+                              if String.sub t 0 !e = dest
+                                 && !e + 3 < len
+                                 && String.sub t !e 3 = " = "
+                              then
+                                not
+                                  (let rhs =
+                                     String.sub t (!e + 3)
+                                       (len - !e - 3)
+                                   in
+                                   let rl = String.length rhs in
+                                   let found = ref false in
+                                   let j = ref 0 in
+                                   while !j < rl && not !found do
+                                     if is_start rhs.[!j] then begin
+                                       let x = ref !j in
+                                       while
+                                         !x < rl && is_ident rhs.[!x]
+                                       do
+                                         incr x
+                                       done;
+                                       if
+                                         String.sub rhs !j (!x - !j)
+                                         = dest
+                                       then found := true;
+                                       j := !x
+                                     end
+                                     else incr j
+                                   done;
+                                   !found)
+                              else false
+                            else walk (pc + 1))
+            end
+          in
+          walk start
+        in
         let accepted = ref 0 in
         let candidates =
           List.sort (fun (a, _, _) (b, _, _) -> compare a b) copies
@@ -2539,18 +2723,34 @@ let backward_copy f text =
                        || not (Hashtbl.mem f.shadow_slots src))
                    && not (overlaps d i) ->
                 let interval_ok = ref true in
+                let interval_reason = ref "" in
+                let interval_reasons = ref [] in
+                let src_interval_class = ref "" in
+                let reject_interval r =
+                  if !interval_reason = "" then
+                    interval_reason := r;
+                  interval_reasons := r :: !interval_reasons;
+                  interval_ok := false
+                in
+                let interval_brs = ref [] in
+                let interval_labels = ref [] in
                 for k = d to i do
                   let s = lines.(k) in
-                  if String.contains s '"' then interval_ok := false;
+                  if String.contains s '"' then
+                    reject_interval "br_interval_quote";
                   if k > d && k < i then begin
                     let len = String.length s in
                     let a = ref 0 in
                     while !a < len && s.[!a] = ' ' do incr a done;
                     let t = String.sub s !a (len - !a) in
+                    (match label_of t with
+                     | Some name ->
+                         interval_labels := name :: !interval_labels
+                     | None -> ());
+                    if starts_at t 0 "br " then
+                      interval_brs := k :: !interval_brs;
                     if
-                      (String.length t > 0
-                       && t.[String.length t - 1] = ':')
-                      || starts_at t 0 "br " || starts_at t 0 "jmp"
+                      starts_at t 0 "jmp"
                       || starts_at t 0 "return"
                       || starts_at t 0 "call "
                       || starts_at t 0 "call_indirect"
@@ -2559,9 +2759,144 @@ let backward_copy f text =
                             && (starts_at s j "call " || has_call (j + 1))
                           in
                           has_call !a)
-                    then interval_ok := false
+                    then
+                      reject_interval
+                        (if starts_at t 0 "jmp" then
+                           "br_interval_jmp"
+                         else if starts_at t 0 "return" then
+                           "br_interval_return"
+                         else "br_interval_call")
                   end
                 done;
+                (* A straight-line interval needs nothing more. An
+                   interval with one br and its fallthrough label
+                   (the call-result shape: restore, load the
+                   exception slot, br to the handler arm, copy on
+                   the fallthrough arm) is taken only when the
+                   source occurs in the interval only as pure
+                   same-kind reads (see the classification
+                   below), no jump from elsewhere enters an
+                   interval label, and the other arm never reads
+                   the destination before redefining it or
+                   returning: renaming the definition then writes
+                   the destination early on a path where its old
+                   value is dead, and the fallthrough copy is
+                   already done. *)
+                (match (!interval_brs, !interval_labels) with
+                 | [], [] -> ()
+                 | [ br_line ], _ :: _ ->
+                     let src_interval_occs =
+                       List.filter (fun o -> d < o && o < i) src_occs
+                     in
+                     if src_interval_occs <> [] then begin
+                       (* Debug subclassification of the largest
+                          rejection bucket: renaming rewrites every
+                          interval line src -> dest, so a pure read
+                          (mirror store included) reads the same
+                          value from dest. The unsafe shapes are a
+                          source occurrence before its definition
+                          (the other arm or a loop may read the old
+                          source, which renaming stops writing), the
+                          source name doubling as a label or branch
+                          target (renaming would rewrite the target,
+                          not a register), a write to the source,
+                          and a kind change landing early on the
+                          other arm. Counted before any relaxation. *)
+                       let src_first = List.fold_left min i src_occs in
+                       let bad_shape =
+                         List.exists
+                           (fun k ->
+                             let t = trim lines.(k) in
+                             label_of t = Some src
+                             || (match br_targets t with
+                                 | Some (t1, t2) ->
+                                     t1 = src || t2 = src
+                                 | None -> false)
+                             || starts_at t 0 (src ^ " = "))
+                           src_interval_occs
+                       in
+                       src_interval_class :=
+                         if src_first < d then "before_def"
+                         else if bad_shape then "label_target_write"
+                         else if src_kind <> dest_kind then
+                           "kind_mismatch"
+                         else "read_ok";
+                       (* Pure reads are safe to rename: dest holds
+                          the source value from the definition on,
+                          the other-arm walk below still proves the
+                          old dest value dead there, and with no
+                          source occurrence before the definition
+                          nothing can read the old source. Whole-stack
+                          count 2026-12-26: 11,204 of 11,313
+                          src-in-interval sites are this shape, 106
+                          kind mismatches stay rejected. *)
+                       if !src_interval_class <> "read_ok" then
+                         reject_interval "br_src_in_interval"
+                     end;
+                     let extra_jumps =
+                       List.fold_left
+                         (fun acc name ->
+                           acc
+                           + Option.value
+                               (Hashtbl.find_opt jump_targets name)
+                               ~default:0)
+                         0 !interval_labels
+                       - 1
+                     in
+                     if extra_jumps <> 0 then
+                       reject_interval "br_extra_jumps";
+                     (match br_targets (trim lines.(br_line)) with
+                      | Some (t1, t2) ->
+                          let inside =
+                            List.filter
+                              (fun t -> List.mem t !interval_labels)
+                              [ t1; t2 ]
+                          in
+                          let outside =
+                            List.filter
+                              (fun t ->
+                                not (List.mem t !interval_labels))
+                              [ t1; t2 ]
+                          in
+                          (match (inside, outside) with
+                           | [ copy_label ], [ other ] -> (
+                               match Hashtbl.find_opt label_at other with
+                               | Some start ->
+                                   if
+                                     not
+                                       (other_arm_safe dest copy_label
+                                          start)
+                                   then
+                                     reject_interval
+                                       "br_other_arm_unsafe"
+                               | None ->
+                                   reject_interval
+                                     "br_other_label_missing")
+                           | _ ->
+                               reject_interval "br_arm_shape")
+                      | None ->
+                          reject_interval "br_targets_unparsed")
+                 | _ -> reject_interval "br_interval_shape");
+                if !interval_brs <> [] then
+                  bump
+                    (if !interval_ok then
+                       if !src_interval_class = "read_ok" then
+                         "br_accepted_src_read"
+                       else "br_accepted"
+                     else if
+                       !interval_reason = "br_src_in_interval"
+                       && backward_debug
+                     then
+                       "br_src_in_interval_" ^ !src_interval_class
+                       ^ (if
+                            List.exists
+                              (fun r -> r <> "br_src_in_interval")
+                              !interval_reasons
+                          then "_plus_other"
+                          else "_only")
+                     else if !interval_reason <> "" then
+                       !interval_reason
+                     else "br_interval_reject");
                 if !interval_ok then begin
                   incr accepted;
                   Hashtbl.add claimed_dests dest ();
@@ -2613,8 +2948,96 @@ let backward_copy f text =
                     Hashtbl.remove f.shadow_slots src
                   end
                 end
-            | _ -> ())
+            | _ ->
+                (* Debug only: classify br+label interval copies
+                   by the first guard that rejected them, using
+                   the nearest preceding source definition as the
+                   interval start the census would have used. *)
+                if backward_debug then begin
+                  let prev =
+                    List.fold_left
+                      (fun acc (d, srhs) ->
+                        if d < i then
+                          match acc with
+                          | Some (d0, _) when d0 >= d -> acc
+                          | _ -> Some (d, srhs)
+                        else acc)
+                      None src_defs
+                  in
+                  match prev with
+                  | Some (d, srhs) ->
+                      let has_br = ref false in
+                      let has_label = ref false in
+                      for k = d + 1 to i - 1 do
+                        let t = trim lines.(k) in
+                        if starts_at t 0 "br " then has_br := true;
+                        if label_of t <> None then has_label := true
+                      done;
+                      if !has_br && !has_label then
+                        bump
+                          (if List.length src_defs <> 1 then
+                             "br_src_defs_not_single"
+                           else if dest = src then "br_same_reg"
+                           else if reserved dest || reserved src then
+                             "br_reserved"
+                           else if
+                             starts_at dest 0 "v_k"
+                             || starts_at src 0 "v_k"
+                           then "br_v_k"
+                           else if
+                             Hashtbl.mem f.carry_fields dest
+                             || Hashtbl.mem f.carry_fields src
+                           then "br_carry"
+                           else if dest_kind = None || src_kind = None
+                           then "br_kind_none"
+                           else if
+                             src_kind = Some Value
+                             && dest_kind = Some Raw
+                           then "br_value_to_raw"
+                           else if is_copy_rhs srhs then "br_copy_rhs"
+                           else if
+                             may_collect && starts_at srhs 0 "call "
+                           then "br_may_collect"
+                           else if
+                             dest_kind = Some Raw && derived_rhs srhs
+                           then "br_raw_derived"
+                           else if
+                             not
+                               (match src_occs with
+                                | last :: _ -> last = i
+                                | [] -> false)
+                           then "br_src_not_last_occ"
+                           else if
+                             List.exists
+                               (fun o -> d <= o && o < i)
+                               dest_occs
+                           then "br_dest_in_interval"
+                           else if Hashtbl.mem claimed_srcs dest then
+                             "br_claimed_src_dest"
+                           else if Hashtbl.mem claimed_srcs src then
+                             "br_claimed_src_src"
+                           else if Hashtbl.mem claimed_dests src then
+                             "br_claimed_dest_src"
+                           else if
+                             Hashtbl.mem claimed_dests dest
+                             && not (Hashtbl.mem f.shadow_slots dest)
+                             && Hashtbl.mem f.shadow_slots src
+                           then "br_claimed_dest_repeat_slot"
+                           else if overlaps d i then "br_overlaps"
+                           else "br_guard_pass_unexpected")
+                  | None -> ()
+                end)
           candidates;
+        if backward_debug && Hashtbl.length dbg > 0 then begin
+          let parts =
+            Hashtbl.fold
+              (fun k v acc -> (k ^ "=" ^ string_of_int v) :: acc)
+              dbg []
+            |> List.sort compare
+          in
+          prerr_endline
+            ("backward-debug " ^ String.concat " " parts)
+        end;
         if !accepted = 0 then text
         else begin
           let b = Buffer.create (String.length text) in
