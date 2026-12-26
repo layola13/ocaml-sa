@@ -578,7 +578,7 @@ let call_kinds =
       "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
       "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7";
       "ocaml_blk8"; "ocaml_blk9"; "ocaml_blk10"; "ocaml_blk11";
-      "ocaml_blk12";
+      "ocaml_blk12"; "ocaml_blk2_t0"; "ocaml_blk3_t0"; "ocaml_blk3_t247";
       "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
       "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
       "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_bytes_alloc_checked"; "ocaml_digest_from_hex";
@@ -3700,6 +3700,26 @@ let alloc_raw f n tag =
    environment list, like the tick shape. *)
 let alloc_helper_on = Sys.getenv_opt "OCAML_SA_NO_ALLOC_HELPER" = None
 
+(* Tag-specialised alloc helpers, on unless
+   OCAML_SA_NO_BLK_TAG_VARIANT is set. The 2026-12-26 census of
+   the zhelp3 ococ 194 density SA counted every blk1..12 call
+   site's tag as a literal, and the distribution is extremely
+   concentrated: blk2 tag 0 is 106,804 of 108,348 sites, blk3
+   tag 0 plus tag 247 is 30,592 of 30,888. A variant per hot
+   (field count, tag) pair drops the tag argument at those
+   sites -- one fewer argument move or zero-register setup per
+   site, at the cost of one more tiny helper body per pair and
+   the fields shifting one argument slot earlier, which is what
+   the density and frame A/B measures. First tranche is exactly
+   the three pairs above; blk1 tag 0 and the blk4..12 tag 247
+   pairs wait on this tranche's readings. The switch is in the
+   unit-cache flags key and the frontend cache's environment
+   list, like the alloc helper's. *)
+let blk_tag_variant_on =
+  Sys.getenv_opt "OCAML_SA_NO_BLK_TAG_VARIANT" = None
+
+let blk_tag_variants = [ (2, 0); (3, 0); (3, 247) ]
+
 (* The write barrier, one call. [ocaml_modify_st] stores first and
    then remembers an old slot that learned a young value (and, once
    the major marks incrementally, greys a white one); it never
@@ -3745,8 +3765,12 @@ let alloc_block f tag fields =
     if alloc_helper_on && n >= 1 && n <= 12 then begin
       let st = gc_state_reg f in
       let r = fresh f in
-      emit f "%s = call @ocaml_blk%d(%s, %d, %s)" r n st tag
-        (String.concat ", " fields);
+      if blk_tag_variant_on && List.mem (n, tag) blk_tag_variants then
+        emit f "%s = call @ocaml_blk%d_t%d(%s, %s)" r n tag st
+          (String.concat ", " fields)
+      else
+        emit f "%s = call @ocaml_blk%d(%s, %d, %s)" r n st tag
+          (String.concat ", " fields);
       r
     end
     else begin
@@ -26376,6 +26400,26 @@ let runtime_for_exits () =
       done;
       Buffer.add_string b "    store st+40, fr\n    return r\n"
     done;
+    if blk_tag_variant_on then
+      List.iter
+        (fun (n, tag) ->
+          Printf.bprintf b "\n@ocaml_blk%d_t%d(st: i64" n tag;
+          for i = 0 to n - 1 do Printf.bprintf b ", f%d: i64" i done;
+          Buffer.add_string b ") -> i64:\nL_ENTRY:\n";
+          Buffer.add_string b "    fr = load st+40\n";
+          Printf.bprintf b "    nt = add fr, %d\n" (8 * n);
+          Buffer.add_string b "    store st+40, nt\n";
+          for i = 0 to n - 1 do
+            Printf.bprintf b "    store fr+%d, f%d\n" (8 * i) i
+          done;
+          Printf.bprintf b "    r = call @ocaml_alloc_st(st, %d, %d, 0)\n" n
+            tag;
+          for i = 0 to n - 1 do
+            Printf.bprintf b "    f%d = load fr+%d\n" i (8 * i);
+            Printf.bprintf b "    store r+%d, f%d\n" (8 * i) i
+          done;
+          Buffer.add_string b "    store st+40, fr\n    return r\n")
+        blk_tag_variants;
     s := Buffer.contents b
   end;
   !s
@@ -32510,6 +32554,8 @@ let () =
           (if backward_copy_on then "backward-copy" else "no-backward-copy");
           (if ret1_share then "ret1-share" else "no-ret1-share");
           (if alloc_helper_on then "alloc-helper12" else "no-alloc-helper");
+          (if blk_tag_variant_on then "blk-tag-variant"
+           else "no-blk-tag-variant");
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
