@@ -1296,6 +1296,20 @@ def check_object_asm(name, data):
 # check stays on the prelude text, which still goes through as.
 OBJECT_SECTIONS = {".text", ".rodata", ".data", ".data.rel.ro",
                    ".bss", ".note.GNU-stack"}
+# Backend COMDAT / function sections (audit 2026-12-26): regalloc
+# and FS recipes emit per-helper .text.sa_pr_*/.text.sa_pk_* and
+# per-const .rodata.sa_k_<md5> COMDAT groups, and SA_FUNCTION_SECTIONS
+# emits .text.sa_f_<fn>.  These are legal object-unit sections, but
+# only in the exact shape the backend spells: PROGBITS, alloc+exec
+# (text) or alloc-only (rodata), no write/TLS/merge flags, a real
+# SHT_GROUP whose COMDAT signature is the section suffix and whose
+# member list names the section (group flag required except plain
+# function sections), and no duplicate section name in one object
+# (a duplicate sa_k_ is the backend const-dedup bug, not a shape to
+# link).  Anything else keeps the old refusal.
+OBJECT_TEXT_SECTION = re.compile(
+    r"^\.text\.(sa_f_|sa_pr_|sa_pk_)[A-Za-z0-9_.$-]+$")
+OBJECT_RODATA_SECTION = re.compile(r"^\.rodata\.(sa_k_[0-9a-f]{32})$")
 OBJECT_HEAP_SYMBOLS = {"_start", "sa_heap", "SA_HEAP_BYTES",
                        "sa_modstate_tab"}
 
@@ -1327,7 +1341,7 @@ def check_object_elf(name, data, func_names, extern_names):
          sh_link, _info, _align, sh_entsize) = struct.unpack_from(
             "<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
         sections.append([sh_name, sh_type, sh_flags, sh_off,
-                         sh_size, sh_link, sh_entsize, ""])
+                         sh_size, sh_link, sh_entsize, "", _info])
     shstr = sections[e_shstrndx]
     shstrtab = data[shstr[3]:shstr[3] + shstr[4]]
 
@@ -1340,13 +1354,6 @@ def check_object_elf(name, data, func_names, extern_names):
 
     for s in sections:
         s[7] = cstr(shstrtab, s[0])
-    for s in sections:
-        # Allocatable sections are the ones that reach the
-        # program; symbol, string and relocation tables are the
-        # linker's bookkeeping and spell themselves.
-        if s[2] & 0x2 and s[7] not in OBJECT_SECTIONS:
-            bad("carrying allocatable section %r, which no object "
-                "unit is known to carry" % s[7])
     symtab = next((s for s in sections if s[1] == 2), None)
     if symtab is None or symtab[6] < 24 \
             or symtab[5] >= len(sections):
@@ -1360,6 +1367,55 @@ def check_object_elf(name, data, func_names, extern_names):
             "<IBBHQQ", data[symtab[3]:symtab[3] + symtab[4]]):
         if st_shndx != 0 and st_name:
             defined.add(cstr(strtab, st_name))
+    symbols = [cstr(strtab, st_name)
+               for (st_name, _i, _o, _x, _v, _z) in
+               struct.iter_unpack(
+                   "<IBBHQQ", data[symtab[3]:symtab[3] + symtab[4]])]
+    groups = {}
+    for g in sections:
+        if g[1] != 17:  # SHT_GROUP
+            continue
+        if g[5] != sections.index(symtab) or g[8] >= len(symbols) \
+                or g[4] < 4 or g[4] % 4:
+            bad("carrying a malformed SHT_GROUP section")
+        words = struct.unpack_from("<%dI" % (g[4] // 4), data, g[3])
+        if words[0] != 1:  # GRP_COMDAT
+            bad("carrying a non-COMDAT SHT_GROUP section")
+        groups[symbols[g[8]]] = set(words[1:])
+    seen_sections = set()
+    for idx, s in enumerate(sections):
+        if not s[2] & 0x2 or s[7] in OBJECT_SECTIONS:
+            continue
+        m = OBJECT_TEXT_SECTION.match(s[7])
+        want_flags = 0x6  # ALLOC|EXEC
+        if m is None:
+            m = OBJECT_RODATA_SECTION.match(s[7])
+            want_flags = 0x2  # ALLOC, read-only const
+        if m is None:
+            bad("carrying allocatable section %r, which no object "
+                "unit is known to carry" % s[7])
+        if s[7] in seen_sections:
+            bad("carrying duplicate section %r; same-content consts "
+                "must be deduplicated by the backend, not defined "
+                "twice in one object" % s[7])
+        seen_sections.add(s[7])
+        if s[1] != 1:  # SHT_PROGBITS
+            bad("carrying section %r of type %d, not PROGBITS"
+                % (s[7], s[1]))
+        suffix = s[7].split(".", 2)[2]
+        if s[2] == want_flags and s[7].startswith(".text.sa_f_"):
+            continue  # plain function section, no group promised
+        if s[2] != want_flags | 0x200:  # + SHF_GROUP
+            bad("carrying section %r with flags %#x, not the "
+                "backend COMDAT shape %#x" % (s[7], s[2],
+                                              want_flags | 0x200))
+        if suffix not in groups or idx not in groups[suffix]:
+            bad("carrying COMDAT section %r whose group signature "
+                "is not %r or does not list the section"
+                % (s[7], suffix))
+        if suffix not in defined:
+            bad("carrying COMDAT section %r without defining its "
+                "signature %r" % (s[7], suffix))
     heap = sorted(defined & OBJECT_HEAP_SYMBOLS)
     if heap:
         bad("defining %s, which belongs to the runtime prelude; "
