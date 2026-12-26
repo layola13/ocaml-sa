@@ -4226,6 +4226,38 @@ let modify_slot f slot v =
    unit-cache flags key and the frontend cache environment. *)
 let modify_helper_on = Sys.getenv_opt "OCAML_SA_NO_MODIFY_HELPER" = None
 
+(* The exact-completion fast path in ocaml_apply, on unless
+   OCAML_SA_NO_CLOSURE_EXACT is set. A curried group is one code
+   entry of arity N, so [fun i -> fun x -> x + i] partially applied
+   by Array.init is a closure whose supplied block holds [i], and
+   the completing call used to fall into ocaml_apply_general whole:
+   shadow frame, memset, three copy_words calls, a tick and a
+   staging copy, around a callee that adds two integers -- 42.3
+   ns a turn against stock's 4.9 on the 2026-12-26 closure corpus,
+   where the same call with nothing supplied (the fast path that
+   already existed) measured 17.2. The completing call needs none
+   of that machinery: it allocates nothing, runs no user code but
+   the callee, and the only work the general loop did for it was
+   assembling the full argument row. The fast path assembles that
+   row in the bounce argument area with two inline copy loops --
+   fresh arguments backwards, because an over-application stages
+   them in that same area and the row they complete starts s words
+   earlier, then the supplied words forwards -- and calls indirect
+   exactly as the nothing-supplied path does. The licence is the
+   same absence of a collection point between assembling the row
+   and the callee mirroring its parameters that the existing fast
+   path and the general loop's own staging copy already rest on:
+   nothing here allocates, ticks or drops the lock, the supplied
+   block is only read (a reused partial application is untouched),
+   and an arity past the bounce area's 1024 words keeps the
+   general loop, frame and all. Captures were never part of the
+   row: they sit in the closure from field 3 and the callee reads
+   them there, which is why this path is only about the supplied
+   prefix. The switch is in the unit-cache flags key and the
+   frontend cache environment, like the modify helper's; off, the
+   runtime text loses the block whole (see runtime_for_exits). *)
+let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
+
 let modify f base off v =
   if off = 0 then modify_slot f base v
   else if modify_helper_on then begin
@@ -23072,9 +23104,10 @@ L_ENTRY:
     // removes a shadow push (a modstate scan and a memset), a
     // shadow top and two restores from every ordinary call, and
     // the state pointer comes out of the shared buffer in one
-    // load. Anything else -- partial, over, supplied words, or a
-    // callee that bounces -- falls into the general loop below,
-    // frame and all, exactly as before.
+    // load. A completing call with supplied words takes the exact
+    // block at L_FEXACT below, on the same licence. Anything else
+    // -- partial, over, or a callee that bounces -- falls into the
+    // general loop below, frame and all, exactly as before.
     // No preemption tick here any more: every generated function
     // spends the budget in its own entry, which is the one place a
     // direct call, this indirect one and a bounce all pass. The
@@ -23085,7 +23118,7 @@ L_ENTRY:
     fsup = load clos0+16
     fhdr = load fsup-8
     fs = lshr fhdr, 10
-    br fs -> L_GENERAL0, L_F1
+    br fs -> L_FEXACT, L_F1
 L_F1:
     finfo = load clos0+8
     farity = ashr finfo, 56
@@ -23117,6 +23150,85 @@ L_FBOUNCE:
 L_GENERAL0:
     r = call @ocaml_apply_general(clos0, args0, n0, bounce, st)
     return r
+L_FEXACT:
+    // The completing call: supplied words in the closure, exactly
+    // the rest arriving now. Assemble the row in the bounce
+    // argument area and call, with no frame, memset, tick or
+    // copy_words call -- the general loop's whole apparatus for
+    // this shape. Fresh arguments copy backwards because an
+    // over-application stages them in this same area (its L_OSTAGE)
+    // and the completed row starts fs words before where they lie,
+    // so a forwards copy would overwrite words not yet read; the
+    // supplied block is heap and disjoint, and only read, so a
+    // reused partial application keeps its prefix. Nothing between
+    // here and the callee mirroring its parameters allocates, ticks
+    // or drops the lock, which is the licence the row's being
+    // unrooted (count cleared below, as the general loop's staging
+    // clears it) rests on. An arity past the area's 1024 words, a
+    // partial or an over-application keeps the general loop.
+    finfo = load clos0+8
+    farity = ashr finfo, 56
+    fwant = sub farity, fs
+    fex = eq n0, fwant
+    br fex -> L_FEFIT, L_GENERAL0
+L_FEFIT:
+    ffits = sle farity, 1024
+    br ffits -> L_FEARGS, L_GENERAL0
+L_FEARGS:
+    frow = add bounce, 8376
+    fone = eq fs, 1
+    br fone -> L_FE11, L_FELOOP
+L_FE11:
+    fone = eq n0, 1
+    br fone -> L_FE11B, L_FELOOP
+L_FE11B:
+    // The curried pair completing, unrolled: the fresh word loads
+    // before either store, because an over-application may have
+    // staged it at frow itself.
+    fv = load args0+0
+    store frow+8, fv
+    fv = load fsup+0
+    store frow+0, fv
+    jmp L_FECALL
+L_FELOOP:
+    fi = add n0, 0
+L_FEAL:
+    fmore = sgt fi, 0
+    br fmore -> L_FEAB, L_FESUP
+L_FEAB:
+    fi = sub fi, 1
+    foff = mul fi, 8
+    fsrc = add args0, foff
+    fv = load fsrc+0
+    fdi = add fs, fi
+    fdoff = mul fdi, 8
+    fdst = add frow, fdoff
+    store fdst+0, fv
+    jmp L_FEAL
+L_FESUP:
+    fi = 0
+L_FESL:
+    fmore = slt fi, fs
+    br fmore -> L_FESB, L_FECALL
+L_FESB:
+    foff = mul fi, 8
+    fsrc = add fsup, foff
+    fv = load fsrc+0
+    fdst = add frow, foff
+    store fdst+0, fv
+    fi = add fi, 1
+    jmp L_FESL
+L_FECALL:
+    store bounce+0, 0
+    store bounce+16, 0
+    fcode = load clos0+0
+    ftop = load st+40
+    fraw = call_indirect fcode(clos0, frow, bounce)
+    store st+40, ftop
+    fres = add fraw, 0
+    !fraw
+    fpend = load bounce+24
+    br fpend -> L_FRET, L_F2
 
 // The trampoline a direct call meets when its callee tail-bounced:
 // the same pickup ocaml_apply's L_FBOUNCE makes, as an entry of its
@@ -27779,6 +27891,33 @@ let runtime_for_exits () =
     sub "@extern sa_getitimer(which: i64, &interval: ptr, &value: ptr) -> i64\n" "";
     sub "r = call @sa_setitimer(which, iv, v, &out, &o2)" "r = -38";
     sub "r = call @sa_getitimer(which, &out, &o2)" "r = -38"
+  end;
+  if not closure_exact_on then begin
+    (* The off shape is the old text whole: the branch goes back to
+       the general loop and the exact block comes out, so an A/B
+       build carries none of it. The block runs from its label to
+       the blank line before the run_bounce comment. *)
+    sub "br fs -> L_FEXACT, L_F1" "br fs -> L_GENERAL0, L_F1";
+    sub
+      "A completing call with supplied words takes the exact\n    // block at L_FEXACT below, on the same licence. Anything else\n    // -- partial, over, or a callee that bounces -- falls into the"
+      "Anything else -- partial, over, supplied words, or a\n    // callee that bounces -- falls into the";
+    let start = "L_FEXACT:\n" in
+    let stop = "\n\n// The trampoline a direct call meets" in
+    let find pat from =
+      let n = String.length pat in
+      let rec go i =
+        if i + n > String.length !s then
+          failwith ("runtime_for_exits: lost " ^ pat)
+        else if String.sub !s i n = pat then i
+        else go (i + 1)
+      in
+      go from
+    in
+    let i = find start 0 in
+    let j = find stop i in
+    s :=
+      String.sub !s 0 i
+      ^ String.sub !s (j + 2) (String.length !s - j - 2)
   end;
   if alloc_helper_on then begin
     (* The alloc helpers alloc_block calls unless
@@ -33961,6 +34100,8 @@ let () =
           (if blk_tag_variant_on then "blk-tag-variant"
            else "no-blk-tag-variant");
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
+          (if closure_exact_on then "closure-exact"
+           else "no-closure-exact");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
           (if gen_cond_on then "gen-cond" else "no-gen-cond");
