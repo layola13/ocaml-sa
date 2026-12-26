@@ -317,7 +317,7 @@ VALUES = {
     # loop may only touch it before the tick; args and complete are
     # shadow or bounce addresses and stay true.
     "ocaml_make_bounce": V("e"),
-    "ocaml_apply": V("clos0", "args0", "fsup", "fraw", "fres", "clos", "args", "r"),
+    "ocaml_apply": V("clos0", "args0", "fsup", "fraw", "fres", "clos", "args", "r", "fv"),
     "ocaml_run_bounce": V("clos", "args", "r"),
     "ocaml_apply_general": V("clos", "src0", "supplied", "newsup",
                              "newclos", "rem", "res", "raw"),
