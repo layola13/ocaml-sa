@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.86）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.87）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -187,17 +187,25 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
     ls -l ~/sa-build/ococ
 
 预期：退出码 0，strip 后约 84.8 MB 的 x86-64 可执行文件
-（density 默认档；另有 regalloc 整栈实验档 v0.1.86：
+（density 默认档；另有 regalloc 整栈实验档 v0.1.87：
 SA_NO_INLINE/SLOT_SHARE/IMM32_MOV/REGALLOC/XMM15_ZERO/
 FUNCTION_SECTIONS/CLEAR_OUTLINE=1 + ld.lld --icf=all
 --gc-sections，后端异常检查 cmp-mem 融合、bool tag 融合、
 tick dec-mem（默认开，SA_EXN_CHECK/SA_BOOL_TAG/
 SA_TICK_DEC_MEM=0 可关）+ 前端条件上下文生成（比较直接
-br 原始 0/1、不物化 bool），strip 35,095,368 B（v0.1.85
-35,892,960 B，-797,592 B），冷编 separate 232.59s
-jobs=2、372 objects 0 direct-o fallback（load 约 2），
-TLS 中位 0.099s，干净 HOME 首帧同场对照 0.311s 对
-v0.1.85 的 0.309s；整栈档冷编慢、非默认，配方见
+br 原始 0/1、不物化 bool）+ float 未装箱（raw 表达式链、
+局部 float let、标量替换 float ref，OCAML_SA_NO_FLOAT_UNBOX=1
+可关；floatloop 合并后同机中位 8.88 ns/轮对关 53.27、原版
+1.38，load 约 2.5）+ 捕获闭包 exact 直调（supplied 前缀
+补全调用免 apply_general，OCAML_SA_NO_CLOSURE_EXACT=1 可关；
+closure 中位 33.55/min 19.65 ns/轮对关 56.35/54.05、原版
+5.11/4.87，中位受并行负载污染），strip 34,940,888 B
+（v0.1.86 35,095,368 B，-154,480 B），冷编 separate
+257.43s、总墙钟 402s jobs=2、372 objects 0 direct-o
+fallback（load 约 3-4，不进趋势），loopback TLS 5 轮中位
+0.147s/复测 0.159s 对同场 v0.1.86 的 0.130s/0.156s
+（load 约 3，中性），干净 HOME 首帧 0.266s 对同场
+v0.1.86 的 0.388s；整栈档冷编慢、非默认，配方见
 release notes）
 （alloc helper blk1-12、modify helper、dead shadow-spill、shadow
 零写交 helper、blk tag 专用变体默认开，DCE 默认 full，
@@ -223,7 +231,7 @@ v0.1.82 用此整编，loopback TLS 中位 0.137s 对 v0.1.81 的
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.86
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.87
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
