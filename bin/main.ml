@@ -4243,6 +4243,45 @@ let alloc_block f tag fields =
   if has_exit "signals" then check_exn f;
   r
 
+(* Field-copy outline for wide record updates, probe 2026-12-26.
+   The v0.1.83 binary census found continuous load/store field-copy
+   chains of >=5 words totalling 4,982,462B in 7,762 segments
+   (257-word chain x42), most of it { r with ... } on wide records
+   spelled load-per-kept-field before the allocation and
+   store-per-field after it. The shared entry already exists:
+   ocaml_copy_words is a forward word loop that neither collects
+   nor raises, so overlap behaviour is the inline sequence's own
+   (load i, store i, ascending), not memcpy's. This path allocates
+   first, copies every field through the one entry, then stores the
+   overrides; nothing between the header landing and the last store
+   can collect, the same no-zero argument alloc_block makes, and
+   the >256 remember / signal-check tail is alloc_block's. Base and
+   override values stay live across the allocation, so the mirror
+   roots them exactly as it rooted the loaded fields before.
+   OCAML_SA_FIELD_COPY_MIN sets the kept-field threshold (default
+   8); 0 disables. The switch is in the unit-cache flags key and
+   the frontend cache environment. *)
+let field_copy_min =
+  match Sys.getenv_opt "OCAML_SA_FIELD_COPY_MIN" with
+  | None -> 8
+  | Some v -> (
+      match int_of_string_opt v with
+      | Some n when n >= 0 -> n
+      | _ ->
+          failwith
+            ("ocaml-sa: OCAML_SA_FIELD_COPY_MIN is not a field count: " ^ v))
+
+let alloc_record_copy f tag base n overrides =
+  let r = alloc_raw f (string_of_int n) tag in
+  emit f "call @ocaml_copy_words(%s, %s, %d)" r base n;
+  List.iter
+    (fun (pos, v) -> emit_plain f "store %s+%d, %s" r (8 * pos) v)
+    overrides;
+  if n > 256 then
+    emit f "call @ocaml_gc_remember_block(%s, %s)" (gc_state_reg f) r;
+  if has_exit "signals" then check_exn f;
+  r
+
 (* OCaml 4.14.1 evaluates constructor fields, tuple components and
    call arguments right to left, in both bytecode and native code; I
    probed the installed toolchain before writing this. The manual
@@ -6969,20 +7008,34 @@ and gen_here f (env : env) e : string =
               [] (List.rev (Array.to_list fields))
           in
           let base = Option.map (gen f env) extended_expression in
-          let values =
-            Array.to_list fields
-            |> List.map (fun (lbl, def) ->
-                   match def with
-                   | Overridden _ -> List.assoc lbl.Types.lbl_pos overrides
-                   | Kept _ -> (
-                       match base with
-                       | Some r ->
-                           let v = fresh f in
-                           emit_kind (if is_float then Raw else Value) f "%s = load %s+%d" v r (8 * lbl.Types.lbl_pos);
-                           v
-                       | None -> unsupported loc "kept field without a record to extend"))
-          in
-          alloc_block f tag values)
+          let n = Array.length fields in
+          let kept = n - List.length overrides in
+          match base with
+          | Some r
+            when field_copy_min > 0 && kept >= field_copy_min
+                 && kept * 2 >= n ->
+              alloc_record_copy f tag r n overrides
+          | _ ->
+              let values =
+                Array.to_list fields
+                |> List.map (fun (lbl, def) ->
+                       match def with
+                       | Overridden _ ->
+                           List.assoc lbl.Types.lbl_pos overrides
+                       | Kept _ -> (
+                           match base with
+                           | Some r ->
+                               let v = fresh f in
+                               emit_kind
+                                 (if is_float then Raw else Value)
+                                 f "%s = load %s+%d" v r
+                                 (8 * lbl.Types.lbl_pos);
+                               v
+                           | None ->
+                               unsupported loc
+                                 "kept field without a record to extend"))
+              in
+              alloc_block f tag values)
   | Texp_field (r, _, lbl) -> (
       match lbl.Types.lbl_repres with
       | Types.Record_unboxed _ -> gen f env r
@@ -32996,6 +33049,7 @@ let () =
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
+          Printf.sprintf "field-copy-min-%d" field_copy_min;
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
