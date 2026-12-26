@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.84）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.85）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -187,12 +187,15 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
     ls -l ~/sa-build/ococ
 
 预期：退出码 0，strip 后约 84.8 MB 的 x86-64 可执行文件
-（density 默认档；另有 regalloc 整栈实验档 v0.1.83/v0.1.84：
+（density 默认档；另有 regalloc 整栈实验档 v0.1.85：
 SA_NO_INLINE/SLOT_SHARE/IMM32_MOV/REGALLOC/XMM15_ZERO/
 FUNCTION_SECTIONS/CLEAR_OUTLINE=1 + ld.lld --icf=all
---gc-sections，strip 40,342,840 B，冷编 separate 约 180s
-jobs=2、387 objects 0 direct-o fallback，TLS 中位 0.104s；
-整栈档冷编慢、非默认，配方见 release notes）
+--gc-sections，宽 record update 逐字段复制改走共享
+@ocaml_copy_words 入口，strip 35,892,960 B（v0.1.84
+40,342,840 B，-4,449,880 B），冷编 separate 约 164-180s
+jobs=2、374 objects 0 direct-o fallback，TLS 中位 0.102s，
+干净 HOME 首帧 0.21s；整栈档冷编慢、非默认，配方见
+release notes）
 （alloc helper blk1-12、modify helper、dead shadow-spill、shadow
 零写交 helper、blk tag 专用变体默认开，DCE 默认 full，
 2026-12-26 实测 84,755,088 B（backward br+label 后），
@@ -217,7 +220,7 @@ v0.1.82 用此整编，loopback TLS 中位 0.137s 对 v0.1.81 的
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.84
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.85
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
