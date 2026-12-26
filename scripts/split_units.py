@@ -1308,7 +1308,7 @@ OBJECT_SECTIONS = {".text", ".rodata", ".data", ".data.rel.ro",
 # (a duplicate sa_k_ is the backend const-dedup bug, not a shape to
 # link).  Anything else keeps the old refusal.
 OBJECT_TEXT_SECTION = re.compile(
-    r"^\.text\.(sa_f_|sa_pr_|sa_pk_)[A-Za-z0-9_.$-]+$")
+    r"^\.text\.(sa_f_|sa_pr_|sa_ep_|sa_pk_)[A-Za-z0-9_.$-]+$")
 OBJECT_RODATA_SECTION = re.compile(r"^\.rodata\.(sa_k_[0-9a-f]{32})$")
 OBJECT_HEAP_SYMBOLS = {"_start", "sa_heap", "SA_HEAP_BYTES",
                        "sa_modstate_tab"}
