@@ -5555,7 +5555,49 @@ let shadow_rewrites text p it g =
                       ((push_b, false, `Delete)
                       :: List.map (fun b -> (b, false, `Delete)) check)
                   in
-                  if !state_load >= 0 then
+                  (* The body names the collector state [v_shs]
+                     itself (the frontend's vgc rename), so the
+                     prologue load is the body's load too: keep it
+                     when a kept line past the prologue still names
+                     [v_shs], delete it only when nothing does.
+                     The scan stops at the first naming line, which
+                     in a collecting body is its first allocation. *)
+                  let body_names_state =
+                    let found = ref false and b = ref 0 in
+                    while not !found && !b < n do
+                      if
+                        !b <> !state_load && !b <> push_b
+                        && Bytes.unsafe_get g.g_kept !b <> '\x00'
+                      then begin
+                        let a, z =
+                          line_range text p (it.i_head + 1 + !b)
+                        in
+                        let rec scan i =
+                          i + 5 <= z
+                          && ((span_starts i z "v_shs"
+                               && (i = a
+                                   || not
+                                        (let c = text.[i - 1] in
+                                         (c >= 'a' && c <= 'z')
+                                         || (c >= 'A' && c <= 'Z')
+                                         || (c >= '0' && c <= '9')
+                                         || c = '_'))
+                               && (i + 5 = z
+                                   || not
+                                        (let c = text.[i + 5] in
+                                         (c >= 'a' && c <= 'z')
+                                         || (c >= 'A' && c <= 'Z')
+                                         || (c >= '0' && c <= '9')
+                                         || c = '_')))
+                              || scan (i + 1))
+                        in
+                        if scan a then found := true
+                      end;
+                      incr b
+                    done;
+                    !found
+                  in
+                  if !state_load >= 0 && not body_names_state then
                     rs := (!state_load, false, `Delete) :: !rs;
                   let a = Array.of_list !rs in
                   Array.sort

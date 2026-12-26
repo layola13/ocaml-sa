@@ -900,7 +900,8 @@ let emit_with shape f fmt =
       (if shape <> Shape_plain && String.length s > 2 && s.[0] = 'v'
          && s.[1] = '_' then begin
          let redefined =
-           starts_at s 0 "v_gc =" || starts_at s 0 "v_sht ="
+           starts_at s 0 "v_gc =" || starts_at s 0 "v_shs ="
+           || starts_at s 0 "v_sht ="
            || (starts_at s 0 "v_k"
                && (let rec digits i =
                      i < String.length s
@@ -1076,10 +1077,32 @@ let func_text f =
    because the direct call that asks for it mirrors its result; if
    that ever stops being true the printer says so instead of naming
    a [v_sh] nobody pushed. *)
-let entry_invariants f =
+(* The collector state is the same word the shadow prologue loads
+   into [v_shs] (bounce+16576), so the body names [v_shs] itself
+   instead of loading the word a second time into [v_gc]: 32,558
+   duplicate loads in ococ 194's post-DCE SA, 30,052 of them in
+   functions whose frame survives. The copy spelling (v_gc = add
+   v_shs, 0) measured +133,720B on the whole binary -- the backend
+   encodes the register copy longer than the load -- so the load
+   line goes entirely and only the name changes. A function
+   without a frame, and main -- whose push names no [v_shs] --
+   load the word into [v_shs] here. When DCE shrinks a frame to
+   nothing it used to delete the prologue state load; it now keeps
+   that load when the body still names [v_shs] (see the next=0
+   branch in dce.ml). OCAML_SA_NO_VGC_RENAME=1 keeps the [v_gc]
+   load for one-binary A/B; the switch is in the unit-cache flags
+   key and the frontend cache environment. *)
+let vgc_rename_on = Sys.getenv_opt "OCAML_SA_NO_VGC_RENAME" = None
+
+let entry_invariants ~state f =
   let b = Buffer.create 128 in
   if f.uses_gc_state then
-    Printf.bprintf b "    v_gc = load %s+16576\n" f.bounce;
+    if vgc_rename_on then begin
+      if not state then
+        Printf.bprintf b "    v_shs = load %s+16576\n" f.bounce
+    end
+    else
+      Printf.bprintf b "    v_gc = load %s+16576\n" f.bounce;
   if f.uses_shadow_top then begin
     if f.shadow_n = 0 then
       failwith
@@ -3593,7 +3616,7 @@ let gc_state_reg f =
   ignore (fresh f);
   f.lines <- f.lines + 1;
   f.uses_gc_state <- true;
-  "v_gc"
+  if vgc_rename_on then "v_shs" else "v_gc"
 
 (* The no-zero entry, and the only caller shape that may use it is
    [alloc_block] below (plus the float-array box, which is the same
@@ -26851,7 +26874,11 @@ let drop_settled_call_facts facts text =
                  | Some l3 -> (
                      match before l3 with
                      | Some l2 ->
-                         if line l2 = "    store v_gc+40, v_sht" then (
+                         if line l2
+                           = (if vgc_rename_on then
+                                "    store v_shs+40, v_sht"
+                              else "    store v_gc+40, v_sht")
+                        then (
                            match before l2 with
                            | Some l1 -> (
                                match before l1 with
@@ -27159,7 +27186,7 @@ let drain_bodies () =
          else
            "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n")
         bounce g.shadow_n;
-    Buffer.add_string bodies (entry_invariants g);
+    Buffer.add_string bodies (entry_invariants ~state:(g.shadow_n > 0) g);
     let text = func_text g in
     (* The emitter recorded this while the calls were written; asking
        the finished text meant four character-by-character scans of
@@ -27232,7 +27259,7 @@ let print_init_func out (name, gb, carry_param, g) =
        else
          "    v_shs = load %s+16576\n    v_sh = call @ocaml_gc_shadow_push_st(v_shs, %d)\n    br v_sh -> L_SH_GO, L_SH_RET\nL_SH_RET:\n    return 1\nL_SH_GO:\n")
       gb g.shadow_n;
-  Buffer.add_string out (entry_invariants g);
+  Buffer.add_string out (entry_invariants ~state:(g.shadow_n > 0) g);
   Buffer.add_string out (insert_reloads g (func_text g))
 
 let finish_fragment ~facts ctx unit_name init_names init_funcs bodies table =
@@ -27642,7 +27669,7 @@ let link ~source_name ?layout_file fragments =
     | None -> String.length body
   in
   Buffer.add_substring out body rest (eol - rest);
-  Buffer.add_string out (entry_invariants f);
+  Buffer.add_string out (entry_invariants ~state:false f);
   Buffer.add_substring out body eol (String.length body - eol);
   (* The sections stay apart, with the slot references still symbolic.
      Concatenating them here was a 170MB string the elimination then
@@ -32441,6 +32468,7 @@ let () =
           (if ret1_share then "ret1-share" else "no-ret1-share");
           (if alloc_helper_on then "alloc-helper12" else "no-alloc-helper");
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
+          (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
           (match library_cmi with
