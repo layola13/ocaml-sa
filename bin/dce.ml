@@ -1931,8 +1931,13 @@ let parse_fragment ~first text =
                                      "ocaml_blk4"; "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7";
                                      "ocaml_blk8"; "ocaml_blk9"; "ocaml_blk10";
                                      "ocaml_blk11"; "ocaml_blk12";
-                                     "ocaml_blk2_t0"; "ocaml_blk3_t0";
-                                     "ocaml_blk3_t247" ]
+                                     "ocaml_blk1_t0"; "ocaml_blk2_t0";
+                                     "ocaml_blk3_t0"; "ocaml_blk3_t247";
+                                     "ocaml_blk4_t247"; "ocaml_blk5_t247";
+                                     "ocaml_blk6_t247"; "ocaml_blk7_t247";
+                                     "ocaml_blk8_t247"; "ocaml_blk9_t247";
+                                     "ocaml_blk10_t247"; "ocaml_blk11_t247";
+                                     "ocaml_blk12_t247" ]
                              | None -> false)
                          || (starts_with rhs "load "
                              && String.length rhs > 6
@@ -2089,7 +2094,9 @@ let pure_calls =
     "ocaml_blk1"; "ocaml_blk2"; "ocaml_blk3"; "ocaml_blk4";
     "ocaml_blk5"; "ocaml_blk6"; "ocaml_blk7"; "ocaml_blk8";
     "ocaml_blk9"; "ocaml_blk10"; "ocaml_blk11"; "ocaml_blk12";
-    "ocaml_blk2_t0"; "ocaml_blk3_t0"; "ocaml_blk3_t247" ]
+    "ocaml_blk1_t0"; "ocaml_blk2_t0"; "ocaml_blk3_t0";
+    "ocaml_blk3_t247"; "ocaml_blk4_t247"; "ocaml_blk5_t247"; "ocaml_blk6_t247"; "ocaml_blk7_t247"; "ocaml_blk8_t247";
+    "ocaml_blk9_t247"; "ocaml_blk10_t247"; "ocaml_blk11_t247"; "ocaml_blk12_t247" ]
 
 let pure_ops =
   [ "add"; "sub"; "mul"; "sdiv"; "srem"; "udiv"; "urem"; "and"; "or";
@@ -2592,7 +2599,17 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
           || call_is def_k.(r) "ocaml_blk12"
           || call_is def_k.(r) "ocaml_blk2_t0"
           || call_is def_k.(r) "ocaml_blk3_t0"
-          || call_is def_k.(r) "ocaml_blk3_t247")
+          || call_is def_k.(r) "ocaml_blk3_t247"
+          || call_is def_k.(r) "ocaml_blk1_t0"
+          || call_is def_k.(r) "ocaml_blk4_t247"
+          || call_is def_k.(r) "ocaml_blk5_t247"
+          || call_is def_k.(r) "ocaml_blk6_t247"
+          || call_is def_k.(r) "ocaml_blk7_t247"
+          || call_is def_k.(r) "ocaml_blk8_t247"
+          || call_is def_k.(r) "ocaml_blk9_t247"
+          || call_is def_k.(r) "ocaml_blk10_t247"
+          || call_is def_k.(r) "ocaml_blk11_t247"
+          || call_is def_k.(r) "ocaml_blk12_t247")
   in
   dce_lap __t 5;
   (* Tokens of one span, in buffers the function reuses. This is
@@ -3395,7 +3412,17 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
          || call_is k "ocaml_blk9" || call_is k "ocaml_blk10"
          || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
          || call_is k "ocaml_blk2_t0" || call_is k "ocaml_blk3_t0"
-         || call_is k "ocaml_blk3_t247")
+         || call_is k "ocaml_blk3_t247"
+         || call_is k "ocaml_blk1_t0"
+         || call_is k "ocaml_blk4_t247"
+         || call_is k "ocaml_blk5_t247"
+         || call_is k "ocaml_blk6_t247"
+         || call_is k "ocaml_blk7_t247"
+         || call_is k "ocaml_blk8_t247"
+         || call_is k "ocaml_blk9_t247"
+         || call_is k "ocaml_blk10_t247"
+         || call_is k "ocaml_blk11_t247"
+         || call_is k "ocaml_blk12_t247")
     then Bytes.set cfg_blk k '\x01'
   done;
   let is_label k = Bytes.get cfg_label k <> '\x00' in
@@ -4018,6 +4045,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
            || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
            || call_is k "ocaml_blk2_t0" || call_is k "ocaml_blk3_t0"
            || call_is k "ocaml_blk3_t247"
+           || call_is k "ocaml_blk1_t0"
+           || call_is k "ocaml_blk4_t247"
+           || call_is k "ocaml_blk5_t247"
+           || call_is k "ocaml_blk6_t247"
+           || call_is k "ocaml_blk7_t247"
+           || call_is k "ocaml_blk8_t247"
+           || call_is k "ocaml_blk9_t247"
+           || call_is k "ocaml_blk10_t247"
+           || call_is k "ocaml_blk11_t247"
+           || call_is k "ocaml_blk12_t247"
            || call_is k "ocaml_lit_string"
            || call_is k "ocaml_lit_string_h"
            || call_is k "ocaml_lit_float"
@@ -4037,6 +4074,16 @@ let classify_function text p it ~params ~bounce ~edge_in ~edge_out ~slot_id =
         || call_is k "ocaml_blk11" || call_is k "ocaml_blk12"
         || call_is k "ocaml_blk2_t0" || call_is k "ocaml_blk3_t0"
         || call_is k "ocaml_blk3_t247"
+        || call_is k "ocaml_blk1_t0"
+        || call_is k "ocaml_blk4_t247"
+        || call_is k "ocaml_blk5_t247"
+        || call_is k "ocaml_blk6_t247"
+        || call_is k "ocaml_blk7_t247"
+        || call_is k "ocaml_blk8_t247"
+        || call_is k "ocaml_blk9_t247"
+        || call_is k "ocaml_blk10_t247"
+        || call_is k "ocaml_blk11_t247"
+        || call_is k "ocaml_blk12_t247"
       in
       (* A register whose one definition is an allocation, answered
          for a definition line rather than a name. *)
