@@ -1124,6 +1124,23 @@ let lit_hdr_on = Sys.getenv_opt "OCAML_SA_NO_LIT_HDR" = None
    unit-cache flags key. *)
 let gen_cond_on = Sys.getenv_opt "OCAML_SA_NO_GEN_COND" = None
 
+(* Floats without the box, on unless OCAML_SA_NO_FLOAT_UNBOX is set.
+   The 2026-12-26 root-cause profile charged a float accumulation
+   loop 38.0ns a turn against stock's 1.27, three box allocations a
+   turn (array read, fmul, fadd) plus the ref modify, where stock
+   keeps the accumulator in an xmm register and reads the float
+   array unboxed. The mechanism below is the sized ints' one widened
+   to float: a float expression in a raw position generates bits
+   (operators, Float primitives, float-array reads, derefs and
+   literals all fill bits, anything else generates ordinarily and
+   unboxes once), a local float let whose uses are all raw binds
+   bits, and a local [ref] of float that never escapes is scalar
+   replaced by one mutable raw register -- deref reads it, assign
+   writes it, and an ordinary deref boxes the bits once at that use.
+   The switch is in the unit-cache flags key and the frontend
+   cache's environment list, like gen_cond's. *)
+let float_unbox_on = Sys.getenv_opt "OCAML_SA_NO_FLOAT_UNBOX" = None
+
 let entry_invariants ~state f =
   let b = Buffer.create 128 in
   if f.uses_gc_state then
@@ -3294,7 +3311,20 @@ let rename name =
    buffer: [binding_reg] boxes it at every boundary that asks for a
    word, so the representation contract the rest of the compiler
    (and ruili's and xiaohuoche's .sa readers) rely on is unchanged. *)
-type binding = Reg of string | Sized_raw of int * string
+type binding =
+  | Reg of string
+  | Sized_raw of int * string
+  (* The raw f64 bits of a local float let the float analysis below
+     proved is only ever read in raw positions. [binding_reg] boxes
+     it at a boundary, exactly as it boxes sized bits. *)
+  | Float_raw of string
+  (* A non-escaping local [ref] of float, scalar replaced: the
+     register holds the cell's current bits and assign rewrites it.
+     This one has no word form at all -- a boundary that asks for
+     one is a shape the analysis was supposed to veto, so
+     [binding_reg] refuses by name rather than materialising a cell
+     whose writes would not propagate back. *)
+  | Float_ref of string
 type env = (Ident.t * binding) list
 
 let lookup env id =
@@ -4405,6 +4435,12 @@ let box_sized f kind raw = alloc_block f 255 [ const_reg f (Int64.of_int kind); 
 let binding_reg f = function
   | Reg r -> r
   | Sized_raw (kind, r) -> box_sized f kind r
+  | Float_raw r -> box_float f r
+  | Float_ref _ ->
+      failwith
+        "ocaml-sa: a scalar-replaced float ref reached a boundary \
+         that needs its cell; the float analysis should have vetoed \
+         this shape, so this is a compiler bug, not a program shape"
 
 let unbox_sized f r =
   let v = fresh f in
@@ -4670,9 +4706,9 @@ let load_locn f env loc = function
         | BIdent id -> (
             match lookup env id with
             | Some (Reg r) -> r
-            | Some (Sized_raw _) ->
+            | Some (Sized_raw _ | Float_raw _ | Float_ref _) ->
                 unsupported loc
-                  "runtime module %s (a sized integer cannot be a module)"
+                  "runtime module %s (a raw scalar cannot be a module)"
                   (Ident.name id)
             | None ->
                 unsupported loc
@@ -4794,8 +4830,8 @@ let exn_id_of_path f env loc path =
   | Path.Pident id -> (
       match lookup env id with
       | Some (Reg r) -> r
-      | Some (Sized_raw _) ->
-          unsupported loc "exception %s (a sized integer cannot be one)"
+      | Some (Sized_raw _ | Float_raw _ | Float_ref _) ->
+          unsupported loc "exception %s (a raw scalar cannot be one)"
             (Ident.name id)
       | None ->
           unsupported loc "exception %s whose declaration is not in scope here"
@@ -6629,6 +6665,293 @@ let sized_raw_let_plan bindings body =
       state
   end
 
+(* ---------- floats without the box ---------- *)
+
+(* The shape table is the audit, as it is for the sized ints: a row
+   says which arguments generation fills with bits and whether the
+   result is bits or an ordinary word. [gen_float_raw] below fills
+   exactly the raw positions this table names, the ordinary
+   generators ask it for their float operands, and the let analysis
+   walks with it, so the three cannot disagree about a use without
+   one of them being edited alone.
+
+   What this step does not do, named so nobody reads more into the
+   readings: function parameters and results still travel boxed (a
+   float argument is a box the caller made, unboxed once inside),
+   tuples, lists and mixed records still hold boxes, a float array
+   element read through a polymorphic alias still boxes (the raw
+   read needs the element type to say float), and a ref that
+   escapes, is captured by a closure or is aliased keeps its cell.
+   Inside those boundaries an expression chain, a local float and a
+   local float ref allocate nothing. *)
+type float_arg = Fraw | Ford
+
+let is_float_type e = classify e.exp_env e.exp_type = TFloat
+
+(* An exact-arity application of a float primitive, spelled the way
+   gen_apply will dispatch it. Returns the module (None for Stdlib
+   itself), the name, the arguments, which of them are bits, and
+   whether the result is bits. Array.get/set are here because
+   direct_prim lowers them at the call site whether or not the
+   vendored Array unit is in the compilation; the raw read and
+   write below are that lowering with the box left off and the
+   bounds check kept. *)
+let float_prim_app e =
+  match e.exp_desc with
+  | Texp_apply (fn, args) -> (
+      let fn = canon_ident fn in
+      let args = List.map (fun (_, a) -> a) args in
+      if List.exists (fun a -> a = None) args then None
+      else
+        let args = List.map Option.get args in
+        match fn.exp_desc with
+        | Texp_ident (path, _, _) when stdlib_arity fn = List.length args -> (
+            let math1 =
+              [ "sqrt"; "exp"; "log"; "log10"; "expm1"; "log1p"; "cos";
+                "sin"; "tan"; "acos"; "asin"; "atan"; "cosh"; "sinh";
+                "tanh"; "ceil"; "floor" ]
+            in
+            match stdlib_name path, stdlib_module path with
+            | Some name, _ -> (
+                match name, args with
+                | ("+." | "-." | "*." | "/." | "**" | "atan2" | "hypot"
+                  | "copysign" | "mod_float"), [ _; _ ] ->
+                    Some (None, name, args, [ Fraw; Fraw ], true)
+                | ("min" | "max"), [ a; _ ] when is_float_type a ->
+                    Some (None, name, args, [ Fraw; Fraw ], true)
+                | ("=" | "<>" | "<" | "<=" | ">" | ">=" | "compare"),
+                  [ a; _ ]
+                  when is_float_type a ->
+                    Some (None, name, args, [ Fraw; Fraw ], false)
+                | "ldexp", [ _; _ ] ->
+                    Some (None, name, args, [ Fraw; Ford ], true)
+                | ":=", [ _; v ] when is_float_type v ->
+                    Some (None, name, args, [ Ford; Fraw ], false)
+                | "!", [ _ ] when is_float_type e ->
+                    Some (None, name, args, [ Ford ], true)
+                | ("~-." | "~+." | "abs_float"), [ _ ] ->
+                    Some (None, name, args, [ Fraw ], true)
+                | ("float_of_int" | "float"), [ _ ] ->
+                    Some (None, name, args, [ Ford ], true)
+                | ("int_of_float" | "truncate" | "string_of_float"
+                  | "classify_float" | "frexp" | "modf"), [ _ ] ->
+                    Some (None, name, args, [ Fraw ], false)
+                | n, [ _ ] when List.mem n math1 ->
+                    Some (None, name, args, [ Fraw ], true)
+                | _ -> None)
+            | None, Some ("Float", name) -> (
+                match name, args with
+                | ("add" | "sub" | "mul" | "div" | "pow" | "fmod" | "rem"
+                  | "atan2" | "hypot" | "copysign" | "min" | "max"
+                  | "min_num" | "max_num"), [ _; _ ] ->
+                    Some (Some "Float", name, args, [ Fraw; Fraw ], true)
+                | ("compare" | "equal"), [ _; _ ] ->
+                    Some (Some "Float", name, args, [ Fraw; Fraw ], false)
+                | "ldexp", [ _; _ ] ->
+                    Some (Some "Float", name, args, [ Fraw; Ford ], true)
+                | ("neg" | "abs" | "trunc" | "round" | "succ" | "pred"),
+                  [ _ ] ->
+                    Some (Some "Float", name, args, [ Fraw ], true)
+                | "of_int", [ _ ] ->
+                    Some (Some "Float", name, args, [ Ford ], true)
+                | "of_bits", [ _ ] ->
+                    Some (Some "Float", name, args, [ Ford ], true)
+                | ("to_int" | "to_string" | "classify" | "is_nan"
+                  | "is_infinite" | "is_finite" | "is_integer" | "sign_bit"
+                  | "frexp" | "modf" | "to_bits"), [ _ ] ->
+                    Some (Some "Float", name, args, [ Fraw ], false)
+                | n, [ _ ] when List.mem n ("log2" :: math1) ->
+                    Some (Some "Float", name, args, [ Fraw ], true)
+                | _ -> None)
+            | None, Some (("Array" | "ArrayLabels"), name) -> (
+                match name, args with
+                | ("get" | "unsafe_get"), [ _; _ ] when is_float_type e ->
+                    Some (Some "Array", name, args, [ Ford; Ford ], true)
+                | ("set" | "unsafe_set"), [ _; _; v ] when is_float_type v ->
+                    Some
+                      (Some "Array", name, args, [ Ford; Ford; Fraw ], false)
+                | _ -> None)
+            | _ -> None)
+        | _ -> None)
+  | _ -> None
+
+(* The initialiser of a [ref] application, when that is the shape. *)
+let ref_init e =
+  match e.exp_desc with
+  | Texp_apply (fn, [ (_, Some init) ]) -> (
+      let fn = canon_ident fn in
+      match fn.exp_desc with
+      | Texp_ident (path, _, _)
+        when stdlib_name path = Some "ref" && stdlib_arity fn = 1 ->
+          Some init
+      | _ -> None)
+  | _ -> None
+
+(* Which bindings of a non-recursive let may bind raw or scalar
+   replace, decided by one walk of the body for the whole group,
+   the sized analysis's walk widened. A float candidate binds bits
+   only when every use sits in a raw position; an ordinary use
+   vetoes it, because boxing at each ordinary use would make
+   [x == x] false where stock says true. A ref candidate scalar
+   replaces only when every mention is a deref, a contents read or
+   an assign in this function: storing it, returning it, aliasing
+   it, comparing it or capturing it in a closure, a lazy thunk or a
+   module expression vetoes it and the cell is built exactly as
+   before. An ordinary deref of a replaced ref boxes the bits once
+   at that use; stock native does the same, probed -- [!s == !s] is
+   false there and true in bytecode, so no reading of the language
+   promises the box's identity. A candidate needs at least one use,
+   and very large bodies decline the analysis, both as the sized
+   plan has it. *)
+let float_let_plan bindings body =
+  if not float_unbox_on then []
+  else
+    let cands =
+      List.filter_map
+        (fun vb ->
+          match vb.vb_pat.pat_desc with
+          | Tpat_var (id, _) ->
+              if is_float_type vb.vb_expr then Some (id, `Raw)
+              else
+                Option.bind (ref_init vb.vb_expr) (fun init ->
+                    if is_float_type init then Some (id, `Ref) else None)
+          | _ -> None)
+        bindings
+    in
+    if cands = [] || fst (expr_weight_pair body) > 6000 then []
+    else begin
+      let state =
+        List.map (fun (id, k) -> (id, k, ref 0, ref false)) cands
+      in
+      let find id =
+        List.find_opt (fun (i, _, _, _) -> Ident.same i id) state
+      in
+      let cand_ident e =
+        match e.exp_desc with
+        | Texp_ident (Path.Pident id, _, _) -> find id
+        | _ -> None
+      in
+      (* A deref or contents read of a candidate ref, and an assign
+         to one, are the replaced cell's own operations wherever
+         they sit; everything else that mentions the name is an
+         escape. Inside a closure, lazy thunk or module expression
+         even those are escapes, because the register does not
+         travel. *)
+      let ref_read e =
+        match float_prim_app e with
+        | Some (None, "!", [ a ], _, _) -> (
+            match cand_ident a with
+            | Some (_, `Ref, _, _) as c -> c
+            | _ -> None)
+        | _ -> (
+            match e.exp_desc with
+            | Texp_field (r, _, lbl)
+              when lbl.Types.lbl_name = "contents" -> (
+                match cand_ident r with
+                | Some (_, `Ref, _, _) as c -> c
+                | _ -> None)
+            | _ -> None)
+      in
+      let rec ordinary in_fn e =
+        match ref_read e with
+        | Some (_, _, uses, bad) ->
+            if in_fn then bad := true else incr uses
+        | None -> (
+            match e.exp_desc with
+            | Texp_apply _ -> (
+                match float_prim_app e with
+                | Some (None, ":=", [ a; v ], _, _) -> (
+                    match cand_ident a with
+                    | Some (_, `Ref, uses, bad) ->
+                        if in_fn then bad := true else incr uses;
+                        raw in_fn v
+                    | _ ->
+                        ordinary in_fn a;
+                        raw in_fn v)
+                | Some (_, _, args, sigs, _) -> prim_args in_fn args sigs
+                | None -> descend in_fn e)
+            | Texp_setfield (r, _, lbl, v)
+              when lbl.Types.lbl_name = "contents" -> (
+                match cand_ident r with
+                | Some (_, `Ref, uses, bad) ->
+                    if in_fn then bad := true else incr uses;
+                    raw in_fn v
+                | _ -> descend in_fn e)
+            | Texp_ident (Path.Pident id, _, _) -> (
+                match find id with
+                | Some (_, _, _, bad) -> bad := true
+                | None -> ())
+            | Texp_function _ | Texp_lazy _ | Texp_letmodule _
+            | Texp_pack _ ->
+                descend true e
+            | Texp_open (od, body) -> (
+                match od.open_expr.mod_desc with
+                | Tmod_ident _ -> ordinary in_fn body
+                | _ ->
+                    (* The module expression is a boundary; the body
+                       is still this function. *)
+                    let it =
+                      { Tast_iterator.default_iterator with
+                        Tast_iterator.expr =
+                          (fun _ x -> ordinary true x) }
+                    in
+                    it.Tast_iterator.module_expr it od.open_expr;
+                    ordinary in_fn body)
+            | _ -> descend in_fn e)
+      and descend in_fn e =
+        let it =
+          { Tast_iterator.default_iterator with
+            Tast_iterator.expr = (fun _ x -> ordinary in_fn x) }
+        in
+        (* The iterator would hand [e] itself back to the callback;
+           walk its children instead by starting from the default
+           iterator's own descent on [e]. *)
+        Tast_iterator.default_iterator.Tast_iterator.expr it e
+      and prim_args in_fn args sigs =
+        List.iter2
+          (fun a -> function
+            | Fraw -> raw in_fn a
+            | Ford -> ordinary in_fn a)
+          args sigs
+      and raw in_fn e =
+        match ref_read e with
+        | Some (_, _, uses, bad) ->
+            if in_fn then bad := true else incr uses
+        | None -> (
+            match float_prim_app e with
+            | Some (_, _, args, sigs, true) -> prim_args in_fn args sigs
+            | _ -> (
+                match e.exp_desc with
+                | Texp_ident (Path.Pident id, _, _) -> (
+                    match find id with
+                    | Some (_, `Raw, uses, _) -> incr uses
+                    | Some (_, `Ref, _, bad) -> bad := true
+                    | None -> ())
+                | Texp_ident _ | Texp_constant _ -> ()
+                | Texp_let (_, bindings, body) ->
+                    List.iter (fun vb -> ordinary in_fn vb.vb_expr) bindings;
+                    raw in_fn body
+                | Texp_sequence (a, b) ->
+                    ordinary in_fn a;
+                    raw in_fn b
+                | Texp_open ({ open_expr = { mod_desc = Tmod_ident _; _ }; _ }, e) ->
+                    raw in_fn e
+                | Texp_ifthenelse (c, a, Some b) ->
+                    ordinary in_fn c;
+                    raw in_fn a;
+                    raw in_fn b
+                | Texp_field (r, _, lbl)
+                  when lbl.Types.lbl_repres = Types.Record_float ->
+                    ordinary in_fn r
+                | _ -> ordinary in_fn e))
+      in
+      ordinary false body;
+      List.filter_map
+        (fun (id, k, uses, bad) ->
+          if !uses > 0 && not !bad then Some (id, k) else None)
+        state
+    end
+
 let rec gen f (env : env) e : string =
   match folded_string e with
   | Some s ->
@@ -6972,7 +7295,14 @@ and gen_here f (env : env) e : string =
               od.open_bound_items
           in
           gen f env e)
-  | Texp_apply (fn, args) -> gen_apply f env loc (canon_ident fn) args
+  | Texp_apply (fn, args) -> (
+      (* A float-array write generates its value as bits; every
+         other application keeps the ordinary dispatch. *)
+      match float_prim_app e with
+      | Some (Some "Array", ("set" | "unsafe_set" as n), [ a; i; v ], _, _)
+        when float_unbox_on ->
+          gen_float_array_set f env (n = "set") a i v
+      | _ -> gen_apply f env loc (canon_ident fn) args)
   | Texp_function _ -> make_closure f env ~self:None ~display:"fun" e
   | Texp_tuple exprs ->
       List.iter
@@ -7010,9 +7340,14 @@ and gen_here f (env : env) e : string =
               (fun acc (lbl, def) ->
                 match def with
                 | Overridden (_, e) ->
-                    let v = gen f env e in
-                    (lbl.Types.lbl_pos,
-                     if is_float then unbox_float f v else v) :: acc
+                    let v =
+                      if is_float && float_unbox_on then
+                        gen_float_raw f env e
+                      else
+                        let v = gen f env e in
+                        if is_float then unbox_float f v else v
+                    in
+                    (lbl.Types.lbl_pos, v) :: acc
                 | Kept _ -> acc)
               [] (List.rev (Array.to_list fields))
           in
@@ -7046,6 +7381,9 @@ and gen_here f (env : env) e : string =
               in
               alloc_block f tag values)
   | Texp_field (r, _, lbl) -> (
+      match float_ref_reg env r with
+      | Some reg when lbl.Types.lbl_name = "contents" -> box_float f reg
+      | _ -> (
       match lbl.Types.lbl_repres with
       | Types.Record_unboxed _ -> gen f env r
       | Types.Record_float ->
@@ -7057,19 +7395,32 @@ and gen_here f (env : env) e : string =
           let p = gen f env r in
           let v = fresh f in
           emit_value f "%s = load %s+%d" v p (8 * lbl.Types.lbl_pos);
-          v)
-  | Texp_setfield (r, _, lbl, e) ->
-      (* The value evaluates before the target, as in 4.14.1. *)
-      let v = gen f env e in
-      let v =
-        if lbl.Types.lbl_repres = Types.Record_float then unbox_float f v
-        else v
-      in
-      let p = gen f env r in
-      if lbl.Types.lbl_repres = Types.Record_float then
-        emit_plain f "store %s+%d, %s" p (8 * lbl.Types.lbl_pos) v
-      else modify f p (8 * lbl.Types.lbl_pos) v;
-      unit_reg f
+          v))
+  | Texp_setfield (r, _, lbl, e) -> (
+      match float_ref_reg env r with
+      | Some reg when lbl.Types.lbl_name = "contents" ->
+          let bits = gen_float_raw f env e in
+          emit_raw f "%s = or %s, 0" reg bits;
+          unit_reg f
+      | _ ->
+          (* The value evaluates before the target, as in 4.14.1. A
+             float record's field takes bits straight from the raw
+             generator; the box the old path made only to unbox it
+             here is gone. *)
+          let v =
+            if lbl.Types.lbl_repres = Types.Record_float && float_unbox_on
+            then gen_float_raw f env e
+            else
+              let v = gen f env e in
+              if lbl.Types.lbl_repres = Types.Record_float then
+                unbox_float f v
+              else v
+          in
+          let p = gen f env r in
+          if lbl.Types.lbl_repres = Types.Record_float then
+            emit_plain f "store %s+%d, %s" p (8 * lbl.Types.lbl_pos) v
+          else modify f p (8 * lbl.Types.lbl_pos) v;
+          unit_reg f)
   | Texp_try (body, cases) ->
       let r = fresh f in
       let lj = fresh_label f "TJOIN" in
@@ -7268,8 +7619,14 @@ and gen_cases f env scrut cases ~cont ~fallthrough =
                if List.exists (Ident.same id) a then a else a @ [ id ])
              []
       in
-      if List.exists (fun id -> lookup env id = None) caps then
-        gen_cases_here f env scrut cases ~cont ~fallthrough
+      if
+        List.exists
+          (fun id ->
+            match lookup env id with
+            | None | Some (Float_ref _) -> true
+            | Some _ -> false)
+          caps
+      then gen_cases_here f env scrut cases ~cont ~fallthrough
       else
         let sid = Ident.create_local "scrut" in
         let params =
@@ -7362,14 +7719,15 @@ and gen_exception_decl ?display f env ec =
    and never for a recursive group (its names are addresses before
    they are values). *)
 and gen_let_env f env rec_flag bindings body =
-  let raw =
+  let raw, fraw =
     match rec_flag with
-    | Nonrecursive -> sized_raw_let_plan bindings body
-    | Recursive -> []
+    | Nonrecursive ->
+        (sized_raw_let_plan bindings body, float_let_plan bindings body)
+    | Recursive -> ([], [])
   in
-  gen_bindings ~raw f env rec_flag bindings
+  gen_bindings ~raw ~fraw f env rec_flag bindings
 
-and gen_binding ?(raw = []) f rhs_env acc vb =
+and gen_binding ?(raw = []) ?(fraw = []) f rhs_env acc vb =
   let pat = vb.vb_pat in
   match pat.pat_desc with
   | Tpat_var (id, _) when List.exists (fun (i, _) -> Ident.same i id) raw ->
@@ -7385,6 +7743,35 @@ and gen_binding ?(raw = []) f rhs_env acc vb =
         require_value pat.pat_loc "a let binding" pat.pat_env pat.pat_type
       in
       (id, Sized_raw (kind, r)) :: acc
+  | Tpat_var (id, _)
+    when List.exists (fun (i, _) -> Ident.same i id) fraw -> (
+      (* The float analysis proved the name never escapes as a
+         word or a cell, so the right-hand side generates bits and
+         the name is those bits -- copied into a register of its
+         own, because the raw right-hand side may be a replaced
+         ref's register itself ([let x = !s]) and the cell's next
+         assign must not move [x]. A replaced ref's register is
+         the cell: assign rewrites it, deref reads it, and nothing
+         else may name it. The copy is or-x-0, not the add-x-0 a
+         value takes: bits are not a root. *)
+      let kind = snd (List.find (fun (i, _) -> Ident.same i id) fraw) in
+      let bits =
+        match kind with
+        | `Raw -> gen_float_raw f rhs_env vb.vb_expr
+        | `Ref -> (
+            match ref_init vb.vb_expr with
+            | Some init -> gen_float_raw f rhs_env init
+            | None ->
+                failwith
+                  "ocaml-sa: a scalar-replaced float ref whose                    right-hand side is not a ref application")
+      in
+      let _ =
+        require_value pat.pat_loc "a let binding" pat.pat_env pat.pat_type
+      in
+      let v = rename (Ident.name id) in
+      emit_raw f "%s = or %s, 0" v bits;
+      (id, (match kind with `Raw -> Float_raw v | `Ref -> Float_ref v))
+      :: acc)
   | Tpat_var (id, _) ->
       (* A named syntactic function keeps its name and identity, so
          the code generator can still recognise a self tail call. *)
@@ -7538,14 +7925,14 @@ and rec_block_size locals e =
       | _ -> None)
   | _ -> None
 
-and gen_bindings ?(raw = []) f env rec_flag bindings =
+and gen_bindings ?(raw = []) ?(fraw = []) f env rec_flag bindings =
   match rec_flag with
   | Nonrecursive ->
       (* Every right-hand side sees the original environment, in
          source order. The old sequential fold let a later binding
          in a let/and group shadow names for its siblings, which
          stock OCaml does not do. *)
-      List.fold_left (fun acc vb -> gen_binding ~raw f env acc vb) env bindings
+      List.fold_left (fun acc vb -> gen_binding ~raw ~fraw f env acc vb) env bindings
   | Recursive ->
       let rec_ids = List.concat_map (fun vb -> pat_ids vb.vb_pat) bindings in
       let is_function vb =
@@ -8018,7 +8405,14 @@ and apply_unit f loc unit name regs =
    the size gate will say so out loud. *)
 and outline_closure f env e =
   let caps = free_vars e in
-  if List.exists (fun id -> lookup env id = None) caps then None
+  if
+    List.exists
+      (fun id ->
+        match lookup env id with
+        | None | Some (Float_ref _) -> true
+        | Some _ -> false)
+      caps
+  then None
   else
     let params =
       [ { p_id = None; p_name = "unit"; p_loc = e.exp_loc; p_pat = None;
@@ -8108,7 +8502,14 @@ and gen_array_fill f env a items =
                 acc (free_vars e))
             [] chunk
         in
-        if List.exists (fun id -> lookup env id = None) caps then
+        if
+          List.exists
+            (fun id ->
+              match lookup env id with
+              | None | Some (Float_ref _) -> true
+              | Some _ -> false)
+            caps
+        then
           (* The outline's rule: a capture that is not a register
              here declines the split, and the size gate says so out
              loud if that leaves the function too long. *)
@@ -10576,6 +10977,13 @@ and gen_cond f env e lt lf =
             in
             let compare_raw op physical =
               match args with
+              | [ a; b ]
+                when (not physical) && float_unbox_on && is_float_type a ->
+                  let y = gen_float_raw f env b in
+                  let x = gen_float_raw f env a in
+                  let k = fresh f in
+                  emit f "%s = call @ocaml_float_compare(%s, %s, 0)" k x y;
+                  cmp_bool op k
               | [ a; b ] ->
                   let y = gen f env b in
                   let x = gen f env a in
@@ -10636,6 +11044,12 @@ and gen_stdlib f env loc name args =
         (a, x, y)
     | _ -> unsupported loc "operator %s with %d arguments" name (List.length args)
   in
+  (* Float operands as bits when the mechanism is on; the box is
+     made once, where the result escapes this operator. *)
+  let fraw a =
+    if float_unbox_on then gen_float_raw f env a
+    else unbox_float f (gen f env a)
+  in
   let binop op trunc =
     let _, x, y = two () in
     let x = untag f x and y = untag f y in
@@ -10682,6 +11096,14 @@ and gen_stdlib f env loc name args =
     | _ -> either (eqc 1L) (eqc 0L)
   in
   let compare_op op =
+    match args with
+    | [ a; b ] when float_unbox_on && is_float_type a ->
+        let y = gen_float_raw f env b in
+        let x = gen_float_raw f env a in
+        let r = fresh f in
+        emit f "%s = call @ocaml_float_compare(%s, %s, 0)" r x y;
+        bool_reg f (cmp_bool op r)
+    | _ ->
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
@@ -10735,6 +11157,12 @@ and gen_stdlib f env loc name args =
     | _ -> unsupported loc "operator %s with %d arguments" name (List.length args)
   in
   let choose is_min =
+    match args with
+    | [ a; b ] when float_unbox_on && is_float_type a ->
+        let y = gen_float_raw f env b in
+        let x = gen_float_raw f env a in
+        box_float f (float_pick f is_min x y)
+    | _ ->
     let a, x, y = two () in
     let c = classify a.exp_env a.exp_type in
     (match c with
@@ -10770,21 +11198,29 @@ and gen_stdlib f env loc name args =
      le all answer 1 against NaN, so comparisons go through the
      runtime, which knows the unordered case. *)
   let fbinop op =
-    let _, x, y = two () in
-    let r = fresh f in
-    emit f "%s = %s %s, %s" r op (unbox_float f x) (unbox_float f y);
-    box_float f r
+    match args with
+    | [ a; b ] ->
+        let y = fraw b in
+        let x = fraw a in
+        let r = fresh f in
+        emit_raw f "%s = %s %s, %s" r op x y;
+        box_float f r
+    | _ -> unsupported loc "float operator with %d arguments" (List.length args)
   in
   let fcall1 fn a =
     let r = fresh f in
-    emit f "%s = call @%s(%s)" r fn (unbox_float f (gen f env a));
+    emit f "%s = call @%s(%s)" r fn (fraw a);
     box_float f r
   in
   let fcall2 fn =
-    let _, x, y = two () in
-    let r = fresh f in
-    emit f "%s = call @%s(%s, %s)" r fn (unbox_float f x) (unbox_float f y);
-    box_float f r
+    match args with
+    | [ a; b ] ->
+        let y = fraw b in
+        let x = fraw a in
+        let r = fresh f in
+        emit f "%s = call @%s(%s, %s)" r fn x y;
+        box_float f r
+    | _ -> unsupported loc "float operator with %d arguments" (List.length args)
   in
   match name with
   | "+" -> binop "add" true
@@ -10815,7 +11251,15 @@ and gen_stdlib f env loc name args =
   | "<=" -> compare_op "sle"
   | ">" -> compare_op "sgt"
   | ">=" -> compare_op "sge"
-  | "compare" ->
+  | "compare" -> (
+      match args with
+      | [ a; b ] when float_unbox_on && is_float_type a ->
+          let y = gen_float_raw f env b in
+          let x = gen_float_raw f env a in
+          let r = fresh f in
+          emit f "%s = call @ocaml_float_compare(%s, %s, 1)" r x y;
+          tag_int f r
+      | _ ->
       let a, x, y = two () in
       let c = classify a.exp_env a.exp_type in
       (match c with
@@ -10841,7 +11285,7 @@ and gen_stdlib f env loc name args =
         label f lj;
         tag_int f r
       end else
-        tag_int f (runtime_cmp 1 x y)
+        tag_int f (runtime_cmp 1 x y))
   | "min" -> choose true
   | "max" -> choose false
   | "&&" | "&" -> short_circuit true
@@ -10936,20 +11380,47 @@ and gen_stdlib f env loc name args =
   | "ref" ->
       one (fun a ->
           let _ = require_value a.exp_loc "a ref cell" a.exp_env a.exp_type in
-          alloc_block f 0 [ gen f env a ])
+          (* A float chain initialising an escaping cell generates
+             bits and boxes once into the cell; a literal or a name
+             keeps its shared box, which is cheaper than a fresh
+             one. *)
+          let v =
+            match float_prim_app a with
+            | Some (_, n, _, _, true)
+              when float_unbox_on && n <> "!" && n <> "~+." ->
+                box_float f (gen_float_raw f env a)
+            | _ -> gen f env a
+          in
+          alloc_block f 0 [ v ])
   | "!" ->
       one (fun a ->
-          let p = gen f env a in
-          let r = fresh f in
-          emit_value f "%s = load %s+0" r p;
-          r)
+          match float_ref_reg env a with
+          | Some r ->
+              (* An ordinary deref of a replaced cell boxes the
+                 bits once, at this use. *)
+              box_float f r
+          | None ->
+              let p = gen f env a in
+              let r = fresh f in
+              emit_value f "%s = load %s+0" r p;
+              r)
   | ":=" -> (
       match args with
-      | [ a; b ] ->
-          let v = gen f env b in
-          let p = gen f env a in
-          modify f p 0 v;
-          unit_reg f
+      | [ a; b ] -> (
+          match float_ref_reg env a with
+          | Some r ->
+              let bits = gen_float_raw f env b in
+              emit_raw f "%s = or %s, 0" r bits;
+              unit_reg f
+          | None ->
+              let v =
+                if float_unbox_on && is_float_type b then
+                  box_float f (gen_float_raw f env b)
+                else gen f env b
+              in
+              let p = gen f env a in
+              modify f p 0 v;
+              unit_reg f)
       | _ -> unsupported loc ":=")
   | "incr" | "decr" ->
       one (fun a ->
@@ -11057,15 +11528,19 @@ and gen_stdlib f env loc name args =
   | "hypot" -> fcall2 "sa_math_hypot"
   | "copysign" -> fcall2 "ocaml_copysign"
   | "mod_float" -> fcall2 "ocaml_fmod"
-  | "ldexp" ->
-      let _, x, y = two () in
-      let r = fresh f in
-      emit f "%s = call @ocaml_ldexp(%s, %s)" r (unbox_float f x) (untag f y);
-      box_float f r
+  | "ldexp" -> (
+      match args with
+      | [ a; b ] ->
+          let y = gen f env b in
+          let x = fraw a in
+          let r = fresh f in
+          emit f "%s = call @ocaml_ldexp(%s, %s)" r x (untag f y);
+          box_float f r
+      | _ -> unsupported loc "ldexp with %d arguments" (List.length args))
   | "~-." ->
       one (fun a ->
           let r = fresh f in
-          emit_raw f "%s = fneg %s" r (unbox_float f (gen f env a));
+          emit_raw f "%s = fneg %s" r (fraw a);
           box_float f r)
   | "~+." -> one (gen f env)
   | ("sqrt"|"exp"|"log"|"log10"|"expm1"|"log1p"|"cos"|"sin"|"tan"
@@ -11084,7 +11559,7 @@ and gen_stdlib f env loc name args =
          probed against 4.14.1. *)
       one (fun a ->
           let r = fresh f in
-          emit_raw f "%s = fptosi %s" r (unbox_float f (gen f env a));
+          emit_raw f "%s = fptosi %s" r (fraw a);
           tag_int f (trunc63 f r))
   | "string_of_format" ->
       (* A format is Format (tree, string), one block, so the string
@@ -11135,17 +11610,17 @@ and gen_stdlib f env loc name args =
       one (fun a ->
           let r = fresh f in
           emit f "%s = call @ocaml_string_of_float_bits(%s)" r
-            (unbox_float f (gen f env a));
+            (fraw a);
           r)
   | "classify_float" ->
       one (fun a ->
           let r = fresh f in
           emit f "%s = call @ocaml_classify_float(%s)" r
-            (unbox_float f (gen f env a));
+            (fraw a);
           tag_int f r)
   | "frexp" ->
       one (fun a ->
-          let bits = unbox_float f (gen f env a) in
+          let bits = fraw a in
           let m = fresh f in
           emit f "%s = call @ocaml_frexp_mant(%s)" m bits;
           let e = fresh f in
@@ -11153,7 +11628,7 @@ and gen_stdlib f env loc name args =
           alloc_block f 0 [ box_float f m; tag_int f e ])
   | "modf" ->
       one (fun a ->
-          let bits = unbox_float f (gen f env a) in
+          let bits = fraw a in
           let i = fresh f in
           emit f "%s = call @ocaml_trunc(%s)" i bits;
           let fr = fresh f in
@@ -11194,16 +11669,54 @@ and gen_float_sized f env loc m name args ~raw_result =
   (* Arguments still evaluate right to left, sized ones as bits.
      The signature table decides per position; a name it does not
      carry (the Float family, of_string) keeps ordinary words. *)
+  (* Float arguments generate bits when the float mechanism is on:
+     the same positions the shape table names raw, spelled here by
+     name because this lowering receives the name, not the
+     application. [fbits] below is then the identity; with the
+     switch off the arguments are boxes and it unboxes, exactly as
+     before. The sized conversions from float take the same door. *)
+  let float_sigs =
+    if not float_unbox_on then None
+    else
+      match m, name with
+      | "Float",
+        ("add" | "sub" | "mul" | "div" | "pow" | "fmod" | "rem" | "atan2"
+        | "hypot" | "copysign" | "min" | "max" | "min_num" | "max_num"
+        | "compare" | "equal") ->
+          Some [ Fraw; Fraw ]
+      | "Float", "ldexp" -> Some [ Fraw; Ford ]
+      | "Float",
+        ("neg" | "abs" | "trunc" | "round" | "succ" | "pred" | "sqrt"
+        | "exp" | "log" | "log10" | "log2" | "expm1" | "log1p" | "cos"
+        | "sin" | "tan" | "acos" | "asin" | "atan" | "cosh" | "sinh"
+        | "tanh" | "ceil" | "floor" | "to_int" | "to_string" | "classify"
+        | "is_nan" | "is_infinite" | "is_finite" | "is_integer"
+        | "sign_bit" | "frexp" | "modf" | "to_bits") ->
+          Some [ Fraw ]
+      | ("Int32" | "Int64" | "Nativeint"), ("of_float" | "bits_of_float") ->
+          Some [ Fraw ]
+      | _ -> None
+  in
+  let fbits x = if float_sigs <> None then x else unbox_float f x in
   let regs () =
-    match sized_prim_sig m name with
-    | Some (sigs, _) when List.length sigs = List.length args ->
+    match float_sigs with
+    | Some sigs when List.length sigs = List.length args ->
         List.rev
           (List.map2
              (fun a -> function
-               | Sraw _ -> gen_sized_raw f env a
-               | Sord -> gen f env a)
+               | Fraw -> gen_float_raw f env a
+               | Ford -> gen f env a)
              (List.rev args) (List.rev sigs))
-    | _ -> gen_right_to_left gen f env args
+    | _ -> (
+        match sized_prim_sig m name with
+        | Some (sigs, _) when List.length sigs = List.length args ->
+            List.rev
+              (List.map2
+                 (fun a -> function
+                   | Sraw _ -> gen_sized_raw f env a
+                   | Sord -> gen f env a)
+                 (List.rev args) (List.rev sigs))
+        | _ -> gen_right_to_left gen f env args)
   in
   let one k =
     arity 1; match regs () with [ x ] -> k x | _ -> assert false
@@ -11211,7 +11724,7 @@ and gen_float_sized f env loc m name args ~raw_result =
   let two k =
     arity 2; match regs () with [ x; y ] -> k x y | _ -> assert false
   in
-  let f1 fn = one (fun x -> box_float f (call fn [ unbox_float f x ])) in
+  let f1 fn = one (fun x -> box_float f (call fn [ fbits x ])) in
   (* Sized arguments already arrived as bits, so this is the
      identity it looks like; it stays spelled out because the
      operations below read as operations on bits. *)
@@ -11280,15 +11793,15 @@ and gen_float_sized f env loc m name args ~raw_result =
   if m = "Float" then
     (match name with
      | "add" -> two (fun x y -> let r = fresh f in
-           emit_raw f "%s = fadd %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+           emit_raw f "%s = fadd %s, %s" r (fbits x) (fbits y); box_float f r)
      | "sub" -> two (fun x y -> let r = fresh f in
-           emit_raw f "%s = fsub %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+           emit_raw f "%s = fsub %s, %s" r (fbits x) (fbits y); box_float f r)
      | "mul" -> two (fun x y -> let r = fresh f in
-           emit_raw f "%s = fmul %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+           emit_raw f "%s = fmul %s, %s" r (fbits x) (fbits y); box_float f r)
      | "div" -> two (fun x y -> let r = fresh f in
-           emit_raw f "%s = fdiv %s, %s" r (unbox_float f x) (unbox_float f y); box_float f r)
+           emit_raw f "%s = fdiv %s, %s" r (fbits x) (fbits y); box_float f r)
      | "neg" -> one (fun x -> let r = fresh f in
-           emit_raw f "%s = fneg %s" r (unbox_float f x); box_float f r)
+           emit_raw f "%s = fneg %s" r (fbits x); box_float f r)
      | "abs" -> f1 "ocaml_fabs"
      | "trunc" -> f1 "ocaml_trunc"
      | "round" -> f1 "ocaml_round"
@@ -11298,47 +11811,47 @@ and gen_float_sized f env loc m name args ~raw_result =
         |"acos"|"asin"|"atan"|"cosh"|"sinh"|"tanh"|"ceil"|"floor") ->
          f1 ("sa_math_" ^ name)
      | "log2" -> f1 "sa_math_log2"
-     | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ unbox_float f x; unbox_float f y ]))
-     | ("fmod" | "rem") -> two (fun x y -> box_float f (call "ocaml_fmod" [ unbox_float f x; unbox_float f y ]))
-     | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ unbox_float f x; unbox_float f y ]))
-     | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ unbox_float f x; unbox_float f y ]))
-     | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ unbox_float f x; unbox_float f y ]))
-     | "ldexp" -> two (fun x y -> box_float f (call "ocaml_ldexp" [ unbox_float f x; untag f y ]))
+     | "pow" -> two (fun x y -> box_float f (call "ocaml_pow" [ fbits x; fbits y ]))
+     | ("fmod" | "rem") -> two (fun x y -> box_float f (call "ocaml_fmod" [ fbits x; fbits y ]))
+     | "atan2" -> two (fun x y -> box_float f (call "sa_math_atan2" [ fbits x; fbits y ]))
+     | "hypot" -> two (fun x y -> box_float f (call "sa_math_hypot" [ fbits x; fbits y ]))
+     | "copysign" -> two (fun x y -> box_float f (call "ocaml_copysign" [ fbits x; fbits y ]))
+     | "ldexp" -> two (fun x y -> box_float f (call "ocaml_ldexp" [ fbits x; untag f y ]))
      | "of_int" -> one (fun x -> let r = fresh f in
            emit_raw f "%s = sitofp %s" r (untag f x); box_float f r)
      | "to_int" -> one (fun x -> let r = fresh f in
-           emit_raw f "%s = fptosi %s" r (unbox_float f x); tag_int f (trunc63 f r))
-     | "to_string" -> one (fun x -> call "ocaml_string_of_float_bits" [ unbox_float f x ])
-     | "classify" -> one (fun x -> tag_int f (call "ocaml_classify_float" [ unbox_float f x ]))
+           emit_raw f "%s = fptosi %s" r (fbits x); tag_int f (trunc63 f r))
+     | "to_string" -> one (fun x -> call "ocaml_string_of_float_bits" [ fbits x ])
+     | "classify" -> one (fun x -> tag_int f (call "ocaml_classify_float" [ fbits x ]))
      | ("is_nan"|"is_infinite"|"is_finite"|"is_integer"|"sign_bit") ->
          one (fun x ->
              bool_reg f
                (call "ocaml_float_pred"
-                  [ unbox_float f x;
+                  [ fbits x;
                     string_of_int
                       (match name with
                        | "is_nan" -> 0 | "is_infinite" -> 1
                        | "is_finite" -> 2 | "is_integer" -> 3 | _ -> 4) ]))
      | "compare" -> two (fun x y ->
-           tag_int f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "1" ]))
+           tag_int f (call "ocaml_float_compare" [ fbits x; fbits y; "1" ]))
      | "equal" -> two (fun x y ->
-           bool_reg f (test_eq f (call "ocaml_float_compare" [ unbox_float f x; unbox_float f y; "0" ]) 0L))
+           bool_reg f (test_eq f (call "ocaml_float_compare" [ fbits x; fbits y; "0" ]) 0L))
      | ("min"|"max"|"min_num"|"max_num") ->
          two (fun x y ->
              let code = match name with
                | "min" -> 0 | "max" -> 1 | "min_num" -> 2 | _ -> 3 in
              box_float f (call "ocaml_float_minmax"
-                            [ unbox_float f x; unbox_float f y; string_of_int code ]))
+                            [ fbits x; fbits y; string_of_int code ]))
      | "frexp" -> one (fun x ->
-           let b = unbox_float f x in
+           let b = fbits x in
            alloc_block f 0 [ box_float f (call "ocaml_frexp_mant" [ b ]);
                              tag_int f (call "ocaml_frexp_exp" [ b ]) ])
      | "modf" -> one (fun x ->
-           let b = unbox_float f x in
+           let b = fbits x in
            let i = call "ocaml_trunc" [ b ] in
            alloc_block f 0 [ box_float f (call "ocaml_modf_frac" [ b; i ]);
                              box_float f i ])
-     | "to_bits" -> one (fun x -> sized_out 64 (unbox_float f x))
+     | "to_bits" -> one (fun x -> sized_out 64 (fbits x))
      | "of_bits" -> one (fun x -> box_float f (sbits x))
      | "of_string" ->
          one (fun x ->
@@ -11379,7 +11892,7 @@ and gen_float_sized f env loc m name args ~raw_result =
      | "of_int" -> one (fun x -> sized_out kind (fin (untag f x)))
      | "to_int" -> one (fun x -> tag_int f (trunc63 f (sbits x)))
      | "of_float" -> one (fun x ->
-           sized_out kind (call "ocaml_sized_of_float" [ unbox_float f x; string_of_int kind ]))
+           sized_out kind (call "ocaml_sized_of_float" [ fbits x; string_of_int kind ]))
      | "to_float" -> one (fun x -> let r = fresh f in
            emit_raw f "%s = sitofp %s" r (sbits x); box_float f r)
      | "to_string" -> one (fun x -> call "ocaml_i64_to_string" [ sbits x ])
@@ -11388,7 +11901,7 @@ and gen_float_sized f env loc m name args ~raw_result =
      | "to_nativeint" -> one (fun x -> sized_out 65 (sbits x))
      | "of_int32" -> one (fun x -> sized_out kind (sbits x))
      | "of_int64" | "of_nativeint" -> one (fun x -> sized_out kind (fin (sbits x)))
-     | "bits_of_float" -> one (fun x -> sized_out kind (unbox_float f x))
+     | "bits_of_float" -> one (fun x -> sized_out kind (fbits x))
      | "float_of_bits" -> one (fun x -> box_float f (sbits x))
      | "compare" -> two (fun x y -> tag_int f (call "ocaml_i64_compare" [ sbits x; sbits y ]))
      | "unsigned_compare" -> two (fun x y ->
@@ -11454,7 +11967,7 @@ and gen_sized_raw f env e =
               match lookup env id with
               | Some (Sized_raw (_, r)) -> r
               | Some (Reg r) -> unbox_sized f r
-              | None -> fallback ())
+              | Some (Float_raw _ | Float_ref _) | None -> fallback ())
           | _ -> (
               match stdlib_module path with
               | Some (m, c) -> (
@@ -11487,6 +12000,292 @@ and gen_sized_raw f env e =
           label f lj;
           r
       | _ -> fallback ())
+
+
+(* The register of a scalar-replaced float ref named by [e], when
+   that is the shape. *)
+and float_ref_reg env e =
+  match e.exp_desc with
+  | Texp_ident (Path.Pident id, _, _) -> (
+      match lookup env id with
+      | Some (Float_ref r) -> Some r
+      | _ -> None)
+  | _ -> None
+
+(* Bounds for a raw float-array access: arr_get's own instructions,
+   because the exception and its timing are part of the shape. *)
+and float_array_bounds f a i =
+  let hdr = fresh f in
+  emit_raw f "%s = load %s-8" hdr a;
+  let len = fresh f in
+  emit_raw f "%s = lshr %s, 10" len hdr;
+  let e = fresh f in
+  emit f "%s = add %s, 1" e i;
+  let c = fresh f in
+  emit_raw f "%s = sgt %s, %s" c e len;
+  let neg = fresh f in
+  emit_raw f "%s = slt %s, 0" neg i;
+  let bad = fresh f in
+  emit_raw f "%s = or %s, %s" bad neg c;
+  raise_if f (test_eq f bad 1L)
+    (fun () -> raise_invalid f "index out of bounds")
+
+(* A float-array read that stays bits. The element type saying
+   float is the licence arr_get does not have: a non-empty float
+   array is tag 254 by representation -- literals convert through
+   ocaml_array_maybe_float, make and create_float allocate the tag,
+   sub/append/copy/marshal preserve it -- and the empty array,
+   the one float array with another tag, fails the bounds check
+   before any load. So the element loads straight out, the way
+   stock's array.get[float] does, with no tag test a turn. An
+   unsafe read of an empty array is undefined in stock too. *)
+and float_array_get_raw f safe a i =
+  let i = untag f i in
+  if safe then float_array_bounds f a i;
+  let off = fresh f in
+  emit_raw f "%s = mul %s, 8" off i;
+  let pp = fresh f in
+  emit f "%s = add %s, %s" pp a off;
+  let r = fresh f in
+  emit_raw f "%s = load %s+0" r pp;
+  r
+
+(* The write side, in ordinary position: the value generates bits
+   and stores bare into the tag-254 array the element type
+   promises (the read side's invariant, bounds first so the empty
+   array raises instead of storing). No barrier: the minor must
+   never take a bit pattern for a slot. Arguments evaluate right
+   to left -- value, index, array -- as the direct primitive's
+   did. *)
+and gen_float_array_set f env safe a_expr i_expr v_expr =
+  let bits = gen_float_raw f env v_expr in
+  let i = gen f env i_expr in
+  let a = gen f env a_expr in
+  let i = untag f i in
+  if safe then float_array_bounds f a i;
+  let off = fresh f in
+  emit_raw f "%s = mul %s, 8" off i;
+  let pp = fresh f in
+  emit f "%s = add %s, %s" pp a off;
+  emit_plain f "store %s+0, %s" pp bits;
+  unit_reg f
+
+(* Polymorphic min/max on float bits is the comparison form, not
+   Float.min: [min nan 1.] is [1.] because the test is [x <= y],
+   probed against stock. The runtime compare answers 3 against
+   NaN, which the pick reads the same way choose does. *)
+and float_pick f is_min x y =
+  let k = fresh f in
+  emit f "%s = call @ocaml_float_compare(%s, %s, 0)" k x y;
+  let a = test_eq f k (if is_min then -1L else 1L) in
+  let b = test_eq f k 0L in
+  let pick = fresh f in
+  emit_raw f "%s = or %s, %s" pick a b;
+  let r = fresh f in
+  let lt = fresh_label f "FPICKA" in
+  let le = fresh_label f "FPICKB" in
+  let lj = fresh_label f "FPICKJOIN" in
+  emit_plain f "br %s -> %s, %s" pick lt le;
+  label f lt;
+  emit_raw f "%s = or %s, 0" r x;
+  emit_plain f "jmp %s" lj;
+  label f le;
+  emit_raw f "%s = or %s, 0" r y;
+  label f lj;
+  r
+
+(* Float bits for an expression in a raw position. The shapes here
+   are exactly the raw context of [float_let_plan]: a producer
+   primitive from the shape table, a literal or module constant as
+   a plain constant (no literal-site call a loop iteration), a name
+   (raw bits as they are, a boxed word unboxed once, a replaced
+   ref's register read in place), a float-array read, a deref, a
+   float record's field, and the result positions of let, sequence,
+   a local open and if. Everything else -- a user call, a match, a
+   tuple field -- generates ordinarily and unboxes, which is also
+   what a producer chain does once the function is past its line
+   budget, so outlining keeps its say over pathological chains.
+   Arguments still evaluate right to left, float ones as bits. *)
+and gen_float_raw f env e =
+  let fallback () = unbox_float f (gen f env e) in
+  if not float_unbox_on then fallback ()
+  else if f.lines > line_budget && expr_weight e >= 16 then fallback ()
+  else
+    match float_prim_app e with
+    | Some (None, "!", [ a ], _, true) when float_ref_reg env a <> None ->
+        Option.get (float_ref_reg env a)
+    | Some (m, name, args, sigs, true) ->
+        let regs =
+          List.rev
+            (List.map2
+               (fun a -> function
+                 | Fraw -> gen_float_raw f env a
+                 | Ford ->
+                     if name = "of_bits" then gen_sized_raw f env a
+                     else gen f env a)
+               (List.rev args) (List.rev sigs))
+        in
+        let call fn rs =
+          let r = fresh f in
+          emit f "%s = call @%s(%s)" r fn (String.concat ", " rs);
+          r
+        in
+        let bin op =
+          match regs with
+          | [ x; y ] ->
+              let r = fresh f in
+              emit_raw f "%s = %s %s, %s" r op x y;
+              r
+          | _ -> assert false
+        in
+        let call2 fn =
+          match regs with
+          | [ x; y ] -> call fn [ x; y ]
+          | _ -> assert false
+        in
+        let call1 fn =
+          match regs with [ x ] -> call fn [ x ] | _ -> assert false
+        in
+        (match m, name with
+         | _, ("+." | "add") -> bin "fadd"
+         | _, ("-." | "sub") -> bin "fsub"
+         | _, ("*." | "mul") -> bin "fmul"
+         | _, ("/." | "div") -> bin "fdiv"
+         | _, ("**" | "pow") -> call2 "ocaml_pow"
+         | _, "atan2" -> call2 "sa_math_atan2"
+         | _, "hypot" -> call2 "sa_math_hypot"
+         | _, "copysign" -> call2 "ocaml_copysign"
+         | _, ("mod_float" | "fmod" | "rem") -> call2 "ocaml_fmod"
+         | Some "Float", ("min" | "max" | "min_num" | "max_num") ->
+             let code =
+               match name with
+               | "min" -> 0
+               | "max" -> 1
+               | "min_num" -> 2
+               | _ -> 3
+             in
+             (match regs with
+              | [ x; y ] ->
+                  call "ocaml_float_minmax" [ x; y; string_of_int code ]
+              | _ -> assert false)
+         | None, ("min" | "max") -> (
+             match regs with
+             | [ x; y ] -> float_pick f (name = "min") x y
+             | _ -> assert false)
+         | _, "ldexp" -> (
+             match regs with
+             | [ x; y ] -> call "ocaml_ldexp" [ x; untag f y ]
+             | _ -> assert false)
+         | None, "!" -> (
+             match args with
+             | [ a ] -> (
+                 match float_ref_reg env a with
+                 | Some r -> r
+                 | None ->
+                     (match regs with
+                      | [ p ] ->
+                          let v = fresh f in
+                          emit_value f "%s = load %s+0" v p;
+                          unbox_float f v
+                      | _ -> assert false))
+             | _ -> assert false)
+         | _, ("~-." | "neg") -> (
+             match regs with
+             | [ x ] ->
+                 let r = fresh f in
+                 emit_raw f "%s = fneg %s" r x;
+                 r
+             | _ -> assert false)
+         | _, "~+." -> (match regs with [ x ] -> x | _ -> assert false)
+         | _, ("abs_float" | "abs") -> call1 "ocaml_fabs"
+         | Some "Float", "trunc" -> call1 "ocaml_trunc"
+         | Some "Float", "round" -> call1 "ocaml_round"
+         | Some "Float", "succ" -> call1 "ocaml_fsucc"
+         | Some "Float", "pred" -> call1 "ocaml_fpred"
+         | _, ("float_of_int" | "float" | "of_int") -> (
+             match regs with
+             | [ x ] ->
+                 let r = fresh f in
+                 emit_raw f "%s = sitofp %s" r (untag f x);
+                 r
+             | _ -> assert false)
+         | Some "Float", "of_bits" ->
+             (match regs with [ x ] -> x | _ -> assert false)
+         | Some "Array", ("get" | "unsafe_get") -> (
+             match regs with
+             | [ a; i ] -> float_array_get_raw f (name = "get") a i
+             | _ -> assert false)
+         | _, n -> call1 ("sa_math_" ^ n))
+    | _ -> (
+        match e.exp_desc with
+        | Texp_constant (Const_float lit) ->
+            const_reg f (Int64.bits_of_float (float_of_string lit))
+        | Texp_ident (path, _, _) -> (
+            let path = canon_path path in
+            match path with
+            | Path.Pident id -> (
+                match lookup env id with
+                | Some (Float_raw r) -> r
+                | Some (Reg r) -> unbox_float f r
+                | _ -> fallback ())
+            | _ -> (
+                match stdlib_name path with
+                | Some
+                    ("nan" | "infinity" | "neg_infinity" | "max_float"
+                    | "min_float" | "epsilon_float" as c) ->
+                    float_bits_reg f
+                      (match c with
+                       | "nan" -> nan
+                       | "infinity" -> infinity
+                       | "neg_infinity" -> neg_infinity
+                       | "max_float" -> max_float
+                       | "min_float" -> min_float
+                       | _ -> epsilon_float)
+                | _ -> (
+                    match stdlib_module path with
+                    | Some (m, c) -> (
+                        match stdlib_const m c with
+                        | Some (`Float x) -> float_bits_reg f x
+                        | _ -> fallback ())
+                    | None -> fallback ())))
+        | Texp_field (r, _, lbl) when lbl.Types.lbl_name = "contents" -> (
+            match float_ref_reg env r with
+            | Some reg -> reg
+            | None ->
+                let p = gen f env r in
+                let v = fresh f in
+                emit_value f "%s = load %s+0" v p;
+                unbox_float f v)
+        | Texp_field (r, _, lbl)
+          when lbl.Types.lbl_repres = Types.Record_float ->
+            let p = gen f env r in
+            let v = fresh f in
+            emit_raw f "%s = load %s+%d" v p (8 * lbl.Types.lbl_pos);
+            v
+        | Texp_let (rec_flag, bindings, body) ->
+            gen_float_raw f (gen_let_env f env rec_flag bindings body) body
+        | Texp_sequence (a, b) ->
+            let _ = gen f env a in
+            gen_float_raw f env b
+        | Texp_open ({ open_expr = { mod_desc = Tmod_ident _; _ }; _ }, e) ->
+            gen_float_raw f env e
+        | Texp_ifthenelse (cond, then_e, Some else_e) ->
+            let r = fresh f in
+            let lt = fresh_label f "FTHEN" in
+            let le = fresh_label f "FELSE" in
+            let lj = fresh_label f "FJOIN" in
+            gen_cond f env cond lt le;
+            label f lt;
+            let a = gen_float_raw f env then_e in
+            (* or-x-0, not the add-x-0 copy: bits are not a root. *)
+            emit_raw f "%s = or %s, 0" r a;
+            emit_plain f "jmp %s" lj;
+            label f le;
+            let b = gen_float_raw f env else_e in
+            emit_raw f "%s = or %s, 0" r b;
+            label f lj;
+            r
+        | _ -> fallback ())
 
 and gen_stdlib_module f env loc m name args =
   (* Module primitives that are neither vendored nor table rows yet:
@@ -33165,6 +33964,7 @@ let () =
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
           (if gen_cond_on then "gen-cond" else "no-gen-cond");
+          (if float_unbox_on then "float-unbox" else "no-float-unbox");
           Printf.sprintf "field-copy-min-%d" field_copy_min;
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
