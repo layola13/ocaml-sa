@@ -580,6 +580,7 @@ let call_kinds =
       "ocaml_blk8"; "ocaml_blk9"; "ocaml_blk10"; "ocaml_blk11";
       "ocaml_blk12"; "ocaml_blk1_t0"; "ocaml_blk2_t0"; "ocaml_blk3_t0"; "ocaml_blk3_t247";
       "ocaml_blk4_t247"; "ocaml_blk5_t247"; "ocaml_blk6_t247"; "ocaml_blk7_t247"; "ocaml_blk8_t247"; "ocaml_blk9_t247"; "ocaml_blk10_t247"; "ocaml_blk11_t247"; "ocaml_blk12_t247";
+      "ocaml_blk1_t1"; "ocaml_blk1_t2"; "ocaml_blk1_t253"; "ocaml_blk1_t4"; "ocaml_blk1_t3"; "ocaml_blk1_t5"; "ocaml_blk2_t11"; "ocaml_blk2_t255"; "ocaml_blk2_t2"; "ocaml_blk2_t3"; "ocaml_blk2_t1"; "ocaml_blk4_t0"; "ocaml_blk5_t0"; "ocaml_blk6_t0"; "ocaml_blk7_t0"; "ocaml_blk8_t0"; "ocaml_blk9_t0"; "ocaml_blk10_t0"; "ocaml_blk11_t0"; "ocaml_blk12_t0";
       "ocaml_array_append"; "ocaml_array_concat"; "ocaml_array_create_float";
       "ocaml_array_get_word"; "ocaml_array_make"; "ocaml_array_maybe_float";
       "ocaml_array_sub"; "ocaml_bytes_alloc"; "ocaml_bytes_alloc_checked"; "ocaml_digest_from_hex";
@@ -3714,7 +3715,12 @@ let alloc_helper_on = Sys.getenv_opt "OCAML_SA_NO_ALLOC_HELPER" = None
    the density and frame A/B measures. First tranche was the
    three pairs above (-690,488B on ococ 194 density, subset
    9/9); second tranche adds blk1 tag 0 (25,899 sites) and the
-   blk4..12 tag 247 pairs (23,483 sites) on the same switch.
+   blk4..12 tag 247 pairs (23,483 sites, -249,080B) on the same
+   switch; third tranche adds the remaining census pairs above
+   100 sites -- blk1 tags 1/2/253/4/3/5 (14,379), blk2 tags
+   11/255/2/3/1 (1,135) and blk4..12 tag 0 (2,732), 18,246
+   sites in all. Pairs under 100 sites stay generic: a helper
+   body costs more than the argument moves it saves there.
    The switch is in the unit-cache flags key and the frontend cache's environment
    list, like the alloc helper's. *)
 let blk_tag_variant_on =
@@ -3722,7 +3728,11 @@ let blk_tag_variant_on =
 
 let blk_tag_variants =
   [ (1, 0); (2, 0); (3, 0); (3, 247); (4, 247); (5, 247); (6, 247);
-    (7, 247); (8, 247); (9, 247); (10, 247); (11, 247); (12, 247) ]
+    (7, 247); (8, 247); (9, 247); (10, 247); (11, 247); (12, 247);
+    (1, 1); (1, 2); (1, 253); (1, 4); (1, 3); (1, 5);
+    (2, 11); (2, 255); (2, 2); (2, 3); (2, 1);
+    (4, 0); (5, 0); (6, 0); (7, 0); (8, 0); (9, 0); (10, 0);
+    (11, 0); (12, 0) ]
 
 (* The write barrier, one call. [ocaml_modify_st] stores first and
    then remembers an old slot that learned a young value (and, once
