@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.81）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.82）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -186,16 +186,17 @@ catalog_marshal.ml 再更新脚本里钉死的哈希，不要盲目改哈希放�
     strip ~/sa-build/ococ
     ls -l ~/sa-build/ococ
 
-预期：退出码 0，strip 后约 87.2 MB 的 x86-64 可执行文件
-（alloc helper blk1-12、modify helper、dead shadow-spill 默认开、
-DCE 默认 full，2026-12-25 实测 87,244,200 B，比 v0.1.80 的
-92,222,672 B 小 4,978,472 B；后端
+预期：退出码 0，strip 后约 84.9 MB 的 x86-64 可执行文件
+（alloc helper blk1-12、modify helper、dead shadow-spill、shadow
+零写交 helper、blk tag 专用变体默认开，DCE 默认 full，
+2026-12-26 实测 84,902,768 B，比 v0.1.81 的
+87,244,200 B 小 2,341,432 B；后端
 bear-clear-outline-20261225 634d69a + bear-vtable-relro-20261225
 8365166 两分支合并（同基 bear-handshake-alloc-20261225
 b64306b，handshake 出口 sa_x25519/sa_ecdsa_p384_verify 在内），
 SA_CLEAR_OUTLINE=1 发包，vtable 修复使字符串回 .rodata；
-v0.1.81 用此整编，loopback TLS 中位 0.132s 对 v0.1.80 的
-0.129s，HTTP 200，帧 keys_steady CPU 0.280s 对 0.290s（60 键）；
+v0.1.82 用此整编，loopback TLS 中位 0.137s 对 v0.1.81 的
+0.132s，HTTP 200，干净 HOME 首帧 0.26s 对 0.359s；
 警告：不要用 bear-alloc-outline-20261225 5d8133f 编 sqrequest，
 该头缺 handshake 出口，握手 rc=99 静默死，v0.1.77 即此坑）
 （官方原生约 32 MB，体积账在 docs/ 里，没追平，如实写）。
@@ -210,7 +211,7 @@ v0.1.81 用此整编，loopback TLS 中位 0.132s 对 v0.1.80 的
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.81
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.82
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
