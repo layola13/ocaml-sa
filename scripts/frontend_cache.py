@@ -71,6 +71,7 @@ ENV_KEYS = ["OCAML_SA_DCE", "OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_S
             "OCAML_SA_NO_DEAD_SPILL_BLK", "OCAML_SA_NO_MODIFY_HELPER",
             "OCAML_SA_NO_VGC_RENAME", "OCAML_SA_NO_LIT_HDR",
             "OCAML_SA_NO_BLK_TAG_VARIANT",
+            "OCAML_SA_NO_FLOAT_UNBOX", "OCAML_SA_NO_GEN_COND",
             # audit 2026-12-26: threshold/readable/shape switches
             # change emitted .sa (or which saved answers are reused);
             # missing here, a hot build replayed the old setting.
