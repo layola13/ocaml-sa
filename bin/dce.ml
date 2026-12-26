@@ -517,6 +517,39 @@ let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
 let shadow_zero_elide =
   Sys.getenv_opt "OCAML_SA_NO_SHADOW_ZERO_ELIDE" = None
 
+(* The outlined entry's remaining zero stores, handed back to the
+   helper. Census of ococ 194's final SA (2026-12-26): 46,312
+   zero stores, 46,043 of them prologue zeroing after the outlined
+   push, only 269 dead-slot stores elsewhere; 28,520 entries push
+   a negative width and zero in the caller, 2,510 already push
+   positive and let the helper memset. A positive width is the
+   same push with the memset included, so an outlined entry whose
+   kept zero stores reach the threshold can flip its width sign
+   and drop the stores whole -- the helper zeroes slots the
+   prologue would have mirrored anyway, which is wasted work but
+   no correctness question, and the top is published before the
+   memset exactly as the caller-zeroing window already allows.
+   What it costs is a memset call inside the helper at every such
+   entry, against one store a slot in the caller; the threshold
+   is where that trade is priced. A hot recursive entry with one
+   kept zero store measured about 13% slower flipped (memset of
+   the whole frame against the one store), so the default starts
+   at three kept stores: on ococ 194 that flips 6,058 entries and
+   deletes 26,286 stores, against 20,312 entries and 46,312
+   stores at one. OCAML_SA_SHADOW_ZERO_HELPER_MIN moves the
+   threshold; 0 keeps the caller stores, which is how the two
+   sides of the measurement run out of one binary. The kept
+   digest and the shape switches carry the value. *)
+let shadow_zero_helper_min =
+  match Sys.getenv_opt "OCAML_SA_SHADOW_ZERO_HELPER_MIN" with
+  | None -> 3
+  | Some v -> (
+      match int_of_string_opt v with
+      | Some n when n >= 0 -> n
+      | _ ->
+          failwith
+            ("OCAML_SA_SHADOW_ZERO_HELPER_MIN is not a store count: " ^ v))
+
 (* The shadow rewrites are part of [Full]; [Std] keeps a live
    function's entry exactly as generated. *)
 let shadow_shrink_on () = !current_mode = Full && shadow_shrink
@@ -5615,13 +5648,21 @@ let shadow_rewrites text p it g =
                      backwards, an array of it and a sort a
                      function were a visible slice of emission for
                      an order the scan had in hand. *)
+                  (* The helper-zeroing flip: enough kept zero
+                     stores and the width goes positive, the
+                     memset inside the push does the zeroing and
+                     the stores below go whole. *)
+                  let zero_helper =
+                    outline && shadow_zero_helper_min > 0
+                    && zero_kept >= shadow_zero_helper_min
+                  in
                   let push_rw =
                     if inline then
                       (* References follow the shape: the overflow
                          branch still calls the push, a frame of no
                          slots calls nothing. *)
                       (push_b, !next > 0, `Text (inline_text ()))
-                    else if outline then
+                    else if outline && not zero_helper then
                       (* The negative width is the helper's
                          bump-without-zeroing contract; the zeroing
                          rides the check's tail below, past the
@@ -5634,7 +5675,7 @@ let shadow_rewrites text p it g =
                         `Pieces (push_pa, push_pb, !next, push_e, push_z) )
                   in
                   let go_rw =
-                    if outline then
+                    if outline && not zero_helper then
                       [ ( push_b + check_span, false,
                           `Text ("L_SH_GO:\n" ^ zero_stores (), 1 + zero_kept) )
                       ]
@@ -6392,10 +6433,10 @@ let partition_index ~budget_lines ~budget_funcs ~out ~preamble_end ~nfuncs
 let shape_enabled = Sys.getenv_opt "OCAML_SA_SHAPE_DCE" <> Some "0"
 
 let shape_switches () =
-  Printf.sprintf "%s/%b/%b/%b/%d/%b/%d/%b/%b/%b"
+  Printf.sprintf "%s/%b/%b/%b/%d/%b/%d/%b/%b/%d/%b"
     (mode_to_string !current_mode) shadow_shrink shadow_reuse shadow_inline
     shadow_inline_max shadow_outline shadow_outline_max shadow_leaf
-    shadow_zero_elide dead_spill_blk
+    shadow_zero_elide shadow_zero_helper_min dead_spill_blk
 
 let fragment_projection (p : parsed) (cl : classified) =
   p.p_projection ^ cl.cl_projection
@@ -7314,7 +7355,10 @@ let kept_version_str () =
        ^ (if shadow_outline_on () then "-outl" ^ string_of_int shadow_outline_max
           else "")
        ^ (if shadow_leaf_on () then "-leaf" else "")
-       ^ (if shadow_zero_elide_on () then "-zelide" else ""))
+       ^ (if shadow_zero_elide_on () then "-zelide" else "")
+       ^ (if shadow_zero_helper_min > 0 then
+            "-zhelp" ^ string_of_int shadow_zero_helper_min
+          else ""))
   ^ "\n"
 
 type splice_item = {
