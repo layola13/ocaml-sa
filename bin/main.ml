@@ -1112,6 +1112,18 @@ let vgc_rename_on = Sys.getenv_opt "OCAML_SA_NO_VGC_RENAME" = None
    and the frontend cache environment. *)
 let lit_hdr_on = Sys.getenv_opt "OCAML_SA_NO_LIT_HDR" = None
 
+(* A condition that is a comparison, a short-circuit pair or a [not]
+   branches on the raw 0/1 instead of materialising an OCaml bool
+   (shl/add) only for the consumer to untag it straight back
+   (ashr): the 2026-12-26 census counted 21,673 such tag-untag
+   sites in the branch position of ococ 194, about 0.25MB with the
+   copy/spill tail. [gen_cond] below is the condition-context
+   generator; everything it does not claim generates ordinarily
+   and untags, exactly as before. OCAML_SA_NO_GEN_COND=1 restores
+   the materialising form for one-binary A/B; the switch is in the
+   unit-cache flags key. *)
+let gen_cond_on = Sys.getenv_opt "OCAML_SA_NO_GEN_COND" = None
+
 let entry_invariants ~state f =
   let b = Buffer.create 128 in
   if f.uses_gc_state then
@@ -6853,12 +6865,11 @@ and gen_here f (env : env) e : string =
   | Texp_let (rec_flag, bindings, body) ->
       gen f (gen_let_env f env rec_flag bindings body) body
   | Texp_ifthenelse (cond, then_e, else_e) ->
-      let c = untag f (gen f env cond) in
       let r = fresh f in
       let lt = fresh_label f "THEN" in
       let le = fresh_label f "ELSE" in
       let lj = fresh_label f "JOIN" in
-      emit_plain f "br %s -> %s, %s" c lt le;
+      gen_cond f env cond lt le;
       label f lt;
       let a = gen f env then_e in
       emit_value f "%s = add %s, 0" r a;
@@ -6902,8 +6913,7 @@ and gen_here f (env : env) e : string =
       let le = fresh_label f "WEND" in
       emit_plain f "jmp %s" lc;
       label f lc;
-      let c = untag f (gen f env cond) in
-      emit_plain f "br %s -> %s, %s" c lb le;
+      gen_cond f env cond lb le;
       label f lb;
       let _ = gen f env body in
       emit_tick f;
@@ -6943,10 +6953,9 @@ and gen_here f (env : env) e : string =
       label f le;
       unit_reg f
   | Texp_assert e ->
-      let c = untag f (gen f env e) in
       let lo = fresh_label f "AOK" in
       let lp = fresh_label f "AFAIL" in
-      emit_plain f "br %s -> %s, %s" c lo lp;
+      gen_cond f env e lo lp;
       label f lp;
       raise_loc_exn f "Assert_failure" loc;
       label f lo;
@@ -7293,9 +7302,8 @@ and gen_cases_here f env scrut cases ~cont ~fallthrough =
       (match guard with
        | None -> cont.cc_branch env' rhs
        | Some g ->
-           let c = untag f (gen f env' g) in
            let lbody = fresh_label f "GUARD" in
-           emit_plain f "br %s -> %s, %s" c lbody lnext;
+           gen_cond f env' g lbody lnext;
            label f lbody;
            cont.cc_branch env' rhs);
       (* A case nothing can fall out of ends the match. Pattern
@@ -10508,6 +10516,116 @@ and module_prims : ((string * string) * prim_entry) list =
              r
          | _ -> assert false) }) ]
 
+(* Condition-context generation: emit a branch to [lt]/[lf] for a
+   bool expression without materialising the bool. The claimed
+   shapes are the Stdlib comparisons (word test, or the runtime
+   compare with its NaN/closure semantics untouched), physical
+   equality, [&&]/[||] with the same short-circuit order
+   [gen_stdlib]'s short_circuit uses, and [not] by swapping the
+   targets. Operand evaluation order matches the value form
+   exactly: right operand first for a comparison, left then
+   (maybe) right for a short-circuit pair. Anything else -- a
+   name, a call, a match, a primitive-table bool -- generates
+   ordinarily and untags. Past the line budget the ordinary path
+   also wins, so outlining keeps its say over a pathological
+   condition chain. *)
+and gen_cond f env e lt lf =
+  let fallback () =
+    let c = untag f (gen f env e) in
+    emit_plain f "br %s -> %s, %s" c lt lf
+  in
+  if not gen_cond_on || f.lines > line_budget then fallback ()
+  else
+    let e = canon_ident e in
+    match e.exp_desc with
+    | Texp_apply (fn, args) -> (
+        let fn = canon_ident fn in
+        let supplied = supplied_args args in
+        match
+          ( List.for_all Option.is_some supplied,
+            match fn.exp_desc with
+            | Texp_ident (path, _, _) -> stdlib_name path
+            | _ -> None )
+        with
+        | true, Some name when is_exact_stdlib fn (List.length supplied) -> (
+            let args = List.map Option.get supplied in
+            let loc = e.exp_loc in
+            let runtime_cmp total x y =
+              let r = fresh f in
+              emit f "%s = call @ocaml_compare(%s, %s, %d)" r x y total;
+              raise_if f (test_eq f r 2L)
+                (fun () -> raise_invalid f "compare: functional value");
+              r
+            in
+            let cmp_bool op k =
+              let either a b =
+                let r = fresh f in
+                emit_raw f "%s = or %s, %s" r a b;
+                r
+              in
+              match op with
+              | "eq" -> test_eq f k 0L
+              | "ne" ->
+                  let r = fresh f in
+                  emit_raw f "%s = ne %s, 0" r k;
+                  r
+              | "slt" -> test_eq f k (-1L)
+              | "sgt" -> test_eq f k 1L
+              | "sle" -> either (test_eq f k (-1L)) (test_eq f k 0L)
+              | _ -> either (test_eq f k 1L) (test_eq f k 0L)
+            in
+            let compare_raw op physical =
+              match args with
+              | [ a; b ] ->
+                  let y = gen f env b in
+                  let x = gen f env a in
+                  let c = classify a.exp_env a.exp_type in
+                  (match c with
+                   | TOther _ ->
+                       unsupported loc "comparison on %s" (ty_name c)
+                   | _ -> ());
+                  if physical || is_word c then begin
+                    let r = fresh f in
+                    emit f "%s = %s %s, %s" r op x y;
+                    r
+                  end
+                  else cmp_bool op (runtime_cmp 0 x y)
+              | _ -> assert false
+            in
+            let branch_raw r = emit_plain f "br %s -> %s, %s" r lt lf in
+            match name with
+            | "=" -> branch_raw (compare_raw "eq" false)
+            | "<>" -> branch_raw (compare_raw "ne" false)
+            | "==" -> branch_raw (compare_raw "eq" true)
+            | "!=" -> branch_raw (compare_raw "ne" true)
+            | "<" -> branch_raw (compare_raw "slt" false)
+            | "<=" -> branch_raw (compare_raw "sle" false)
+            | ">" -> branch_raw (compare_raw "sgt" false)
+            | ">=" -> branch_raw (compare_raw "sge" false)
+            | ("&&" | "&") -> (
+                match args with
+                | [ a; b ] ->
+                    let lmid = fresh_label f "ANDRHS" in
+                    gen_cond f env a lmid lf;
+                    label f lmid;
+                    gen_cond f env b lt lf
+                | _ -> fallback ())
+            | ("||" | "or") -> (
+                match args with
+                | [ a; b ] ->
+                    let lmid = fresh_label f "ORRHS" in
+                    gen_cond f env a lt lmid;
+                    label f lmid;
+                    gen_cond f env b lt lf
+                | _ -> fallback ())
+            | "not" -> (
+                match args with
+                | [ a ] -> gen_cond f env a lf lt
+                | _ -> fallback ())
+            | _ -> fallback ())
+        | _ -> fallback ())
+    | _ -> fallback ()
+
 and gen_stdlib f env loc name args =
   (* Two operands, right one first, as 4.14.1 does it. *)
   let two () =
@@ -10599,13 +10717,12 @@ and gen_stdlib f env loc name args =
   let short_circuit is_and =
     match args with
     | [ a; b ] ->
-        let x = untag f (gen f env a) in
         let r = fresh f in
         let l_rhs = fresh_label f "RHS" in
         let l_short = fresh_label f "SHORT" in
         let l_join = fresh_label f "JOIN" in
-        if is_and then emit_plain f "br %s -> %s, %s" x l_rhs l_short
-        else emit_plain f "br %s -> %s, %s" x l_short l_rhs;
+        if is_and then gen_cond f env a l_rhs l_short
+        else gen_cond f env a l_short l_rhs;
         label f l_rhs;
         let y = gen f env b in
         emit_value f "%s = add %s, 0" r y;
@@ -11353,12 +11470,11 @@ and gen_sized_raw f env e =
       | Texp_open ({ open_expr = { mod_desc = Tmod_ident _; _ }; _ }, e) ->
           gen_sized_raw f env e
       | Texp_ifthenelse (cond, then_e, Some else_e) ->
-          let c = untag f (gen f env cond) in
           let r = fresh f in
           let lt = fresh_label f "THEN" in
           let le = fresh_label f "ELSE" in
           let lj = fresh_label f "JOIN" in
-          emit_plain f "br %s -> %s, %s" c lt le;
+          gen_cond f env cond lt le;
           label f lt;
           let a = gen_sized_raw f env then_e in
           (* or-x-0, not the add-x-0 copy: bits are not a root. *)
@@ -12471,10 +12587,9 @@ and gen_tail_unfolded f env (self : (Ident.t * string list) option) e =
 and gen_tail_here f env (self : (Ident.t * string list) option) e =
   match e.exp_desc with
   | Texp_ifthenelse (cond, then_e, else_e) ->
-      let c = untag f (gen f env cond) in
       let lt = fresh_label f "TTHEN" in
       let le = fresh_label f "TELSE" in
-      emit_plain f "br %s -> %s, %s" c lt le;
+      gen_cond f env cond lt le;
       label f lt;
       gen_tail f env self then_e;
       label f le;
@@ -33049,6 +33164,7 @@ let () =
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
+          (if gen_cond_on then "gen-cond" else "no-gen-cond");
           Printf.sprintf "field-copy-min-%d" field_copy_min;
           Option.value (Sys.getenv_opt "OCAML_SA_FN_LIMIT") ~default:"";
           String.concat ":" user_includes;
