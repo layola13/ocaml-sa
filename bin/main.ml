@@ -4268,18 +4268,28 @@ let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
    128) inside a 1GiB memory, with a 512MiB total budget agreed
    with xiaohuoche (relay 99678, muse quota ruling 99673). On, the
    runtime text's reservation constants shrink to the audited
-   profile (overflow audit 2026-12-27): heap cap 32MiB (marker
-   stays cap/2 by construction, major ephemeron list floored at
-   32MiB), shadow 8MiB (the usable limit was already 8126464 plus
-   the 256KiB runtime reserve), fin/pend 2MiB with the entry cap
-   cut to match, nursery 16MiB with its bitmap and the
-   minor_heap_size word cap cut to match, remembered 16MiB and
-   dirty 4MiB with their push-site caps cut to match (both fall
-   back to a major scan on overflow), minor scan 16MiB, minor
-   ephemeron 8MiB, marshal 64MiB+16MiBx3 (m_ensure dies loudly
-   past it), main stack 8MiB. Sum about 266MiB plus the stack,
-   largest single reserve the 64MiB marshal buffer, inside both
-   caps. Every shrink keeps its loud overflow or fallback; the
+   profile (overflow audit 2026-12-27, stack/heap numbers re-cut
+   by xiaohuoche relay 99706, muse 99722): heap cap 64MiB (marker
+   stays cap/2 by construction, bitmap cap/64, major ephemeron
+   list floored at 32MiB; OCAML_SA_GC_MAX_KB may raise the cap to
+   128MiB, marker and ephemeron following cap/2, and past that
+   the startup dies loudly rather than silently reserving past
+   the quota), shadow usable limit 1MiB inside a 2MiB reserve
+   (the 256KiB runtime margin past the limit stays inside the
+   reserve, and Gc stack_limit reports the 1MiB in words), fin/pend
+   2MiB with the entry cap cut to match, nursery 16MiB with its
+   bitmap and the minor_heap_size word cap cut to match,
+   remembered 16MiB and dirty 4MiB with their push-site caps cut
+   to match (both fall back to a major scan on overflow), minor
+   scan 16MiB, minor ephemeron 8MiB, marshal 64MiB+16MiBx3
+   (m_ensure dies loudly past it), main stack 32MiB -- sized so
+   the shadow limit fires first: about 65536 frames at 16B of
+   shadow against at most about 27.5MiB of machine stack, where
+   the first cut's 8MiB stack trapped before Stack_overflow could
+   raise. Sum about 340MiB, largest single reserve the 64MiB
+   marshal buffer, inside both caps; raising the heap cap to
+   128MiB by env brings it to about 405MiB, still inside the
+   512MiB total. Every shrink keeps its loud overflow or fallback; the
    semantic caps that tighten (finaliser entries, marshal value
    size, heap cap) are stated here, not silent. Off, the runtime
    text is byte-identical to the native shape. The switch is in
@@ -27935,19 +27945,45 @@ let runtime_for_exits () =
     s := Buffer.contents buf
   in
   if wasm_profile_on then begin
-    (* Heap cap 2GiB -> 32MiB; marker (cap/2) and bitmap (cap/64)
-       scale with it. An explicit OCAML_SA_GC_MAX_KB still wins at
-       run time, and the marker/ephemeron sizing below stays safe
-       if it raises the cap. *)
-    sub_expect "    max_kb = 2097152\n" "    max_kb = 32768\n" 1;
-    (* Shadow 32MiB -> 8MiB, main and per-thread: the usable
-       limit is shadow+8126464 plus the 256KiB runtime reserve,
-       8MiB exactly; the rest was never touched. *)
+    (* Heap cap 2GiB -> 64MiB; marker (cap/2) and bitmap (cap/64)
+       scale with it. An explicit OCAML_SA_GC_MAX_KB may raise the
+       cap to 128MiB (marker/ephemeron follow cap/2, so their
+       unchecked-push proofs hold); past that, startup dies loudly
+       -- a bigger heap wants a quota re-cut, not a silent reserve
+       past the agreed total. *)
+    sub_expect "    max_kb = 2097152\n" "    max_kb = 65536\n" 1;
+    sub_expect
+      "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n"
+      "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n\
+       @const OCAML_GC_WASMMAX = utf8:\"OCAML_SA_GC_MAX_KB over the wasm profile cap of 131072 KiB (128 MiB); raising it further wants a quota re-cut, not a silent reserve\"\n"
+      1;
+    sub_expect "    max_kb = 65536\nL_2:\n"
+      "    max_kb = 65536\n\
+       L_2:\n\
+      \    mkbig = sgt max_kb, 131072\n\
+      \    br mkbig -> L_MKBIG, L_MKOK\n\
+       L_MKBIG:\n\
+      \    rmk = call @ocaml_gc_fatal(&OCAML_GC_WASMMAX, 131)\n\
+       L_MKOK:\n" 1;
+    (* Shadow reserve 32MiB -> 2MiB and usable limit 8126464 ->
+       1MiB, main and per-thread: about 65536 frames at 16B of
+       shadow, which the 32MiB main stack below outlasts (worst
+       generated frame about 420B, so about 27.5MiB), making
+       Stack_overflow fire before the machine stack traps. The
+       runtime's 256KiB margin past the limit stays inside the
+       2MiB reserve. Gc stack_limit reports the limit in words,
+       at init and after Gc.set alike. *)
     sub_expect "shadow = call @ocaml_gc_mmap(33554432, 3)"
-      "shadow = call @ocaml_gc_mmap(8388608, 3)" 2;
+      "shadow = call @ocaml_gc_mmap(2097152, 3)" 2;
+    sub_expect "    shend = add shadow, 8126464\n"
+      "    shend = add shadow, 1048576\n" 2;
+    sub_expect "    store st+1160, 1048576\n"
+      "    store st+1160, 131072\n" 1;
+    sub_expect "    store st+1160, 0\n" "    store st+1160, 131072\n" 1;
     (* Major ephemeron list: cap/2 at the native cap, floored at
-       32MiB so the unchecked push keeps its proof at heap 32MiB
-       (ephemeron block >= 32B, worst case heap/32 entries). *)
+       32MiB so the unchecked push keeps its proof at heap 64MiB
+       (ephemeron block >= 32B, worst case heap/32 entries); at
+       the env-raised 128MiB cap it follows cap/2 to 64MiB. *)
     sub_expect "    ephe = call @ocaml_gc_mmap(ms, 3)\n"
       "    esz = add ms, 0\n\
       \    esmall = slt esz, 33554432\n\
@@ -28021,9 +28057,11 @@ let runtime_for_exits () =
       "    b80 = call @ocaml_gc_mmap(16777216, 0)" 1;
     sub_expect "    store s+96, 2147483648\n"
       "    store s+96, 16777216\n" 1;
-    (* Main stack default 512MiB -> 8MiB, not below the shadow
-       usable limit; OCAML_SA_STACK_KB still overrides. *)
-    sub_expect "    return 536870912\n" "    return 8388608\n" 1
+    (* Main stack default 512MiB -> 32MiB, sized against the 1MiB
+       shadow limit above so Stack_overflow fires first;
+       OCAML_SA_STACK_KB still overrides, and thread stacks take
+       the same size from the same function. *)
+    sub_expect "    return 536870912\n" "    return 33554432\n" 1
   end;
   if not (has_exit "sigmask") then begin
     sub "@extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32\n" "";

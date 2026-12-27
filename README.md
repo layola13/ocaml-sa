@@ -300,12 +300,16 @@ SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 wasm 档：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时预留
 从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、remembered
 256MiB、marshal 8GiB+2GiB×3、主栈 512MiB）缩到 linear
-memory 配额内：堆 cap 32MiB、marker 16MiB（cap/2）、major
-ephemeron 表下限 32MiB、shadow 8MiB、fin/pend 各 2MiB、
+memory 配额内：堆 cap 64MiB、marker 32MiB（cap/2）、major
+ephemeron 表下限 32MiB、shadow 可用上限 1MiB（预留 2MiB，
+Gc stack_limit 同步报告）、fin/pend 各 2MiB、
 nursery 16MiB、remembered 16MiB、dirty 4MiB、minor scan
 16MiB、minor ephemeron 8MiB、marshal 64MiB+16MiB×3、主栈
-8MiB，合计约 266MiB 加主栈，单项最大 64MiB。语义上限随之
-收紧并明示：堆 cap 32MiB（OCAML_SA_GC_MAX_KB 仍可抬）、
+32MiB（与 shadow 上限配比，深递归先响亮 Stack_overflow 而
+不是先 trap），合计约 340MiB，单项最大 64MiB。语义上限随之
+收紧并明示：堆 cap 64MiB（OCAML_SA_GC_MAX_KB 可抬到
+128MiB、marker/ephemeron 随 cap/2 同步涨，超 128MiB 启动
+响亮 fatal，要更大堆须重切配额）、
 finaliser 条目上限 65528、marshal 值大小受 64MiB scratch
 限，溢出都是响亮 fatal 或回退扫描，不静默丢。关档时生成的
 SA 与原生档逐字节一致。
