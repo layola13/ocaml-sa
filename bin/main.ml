@@ -13725,7 +13725,7 @@ let runtime = {|
 @extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32
 @extern sa_thr_join(handle: u64, &out: ptr) -> i32
 @extern sa_thr_detach(handle: u64) -> i32
-@extern sa_thr_exit(result: u64) -> void
+@extern sa_thr_exit(result: u64) -> i32
 @extern sa_thr_tls_get() -> u64
 @extern sa_thr_tls_set(v: u64) -> i32
 @extern sa_thr_after_fork_child() -> i32
@@ -16165,7 +16165,7 @@ L_ENTRY:
     store st+1024, 0
     call @ocaml_thr_grant(st)
     call @ocaml_thr_os_unlock(st)
-    call @sa_thr_exit(0)
+    z = call @sa_thr_exit(0)
     return 0
 
 // Leaving the process, which is not the same as leaving a thread.

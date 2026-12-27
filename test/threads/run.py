@@ -40,6 +40,8 @@ def main():
         variants=[[]]
         if name=="21_exit_semantics":
             variants=[[v] for v in ("main-return","main-thread-exit","exit-in-thread","uncaught-main","flush-on-exit")]
+        if name=="25_deep_thread_exit":
+            variants=[[v] for v in ("worker","main")]
         def joined(prog,cwd):
             out=err=b""; rc=0
             for v in variants:
