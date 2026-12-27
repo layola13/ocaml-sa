@@ -4258,6 +4258,38 @@ let modify_helper_on = Sys.getenv_opt "OCAML_SA_NO_MODIFY_HELPER" = None
    runtime text loses the block whole (see runtime_for_exits). *)
 let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
 
+(* The wasm GC profile, on when OCAML_SA_WASM_PROFILE is set at
+   frontend time. The native reservations are address-space sized
+   (heap cap 2GiB, nursery 512MiB, remembered 256MiB, marshal
+   8GiB+2GiBx3, main stack 512MiB) because native mmap commits
+   nothing until touched; wasm linear memory has no such slack, so
+   the sa-wasm host caps a single anonymous reserve at
+   SA_WASM_GC_RESERVE_MIB (default 512, the build we target sets
+   128) inside a 1GiB memory, with a 512MiB total budget agreed
+   with xiaohuoche (relay 99678, muse quota ruling 99673). On, the
+   runtime text's reservation constants shrink to the audited
+   profile (overflow audit 2026-12-27): heap cap 32MiB (marker
+   stays cap/2 by construction, major ephemeron list floored at
+   32MiB), shadow 8MiB (the usable limit was already 8126464 plus
+   the 256KiB runtime reserve), fin/pend 2MiB with the entry cap
+   cut to match, nursery 16MiB with its bitmap and the
+   minor_heap_size word cap cut to match, remembered 16MiB and
+   dirty 4MiB with their push-site caps cut to match (both fall
+   back to a major scan on overflow), minor scan 16MiB, minor
+   ephemeron 8MiB, marshal 64MiB+16MiBx3 (m_ensure dies loudly
+   past it), main stack 8MiB. Sum about 266MiB plus the stack,
+   largest single reserve the 64MiB marshal buffer, inside both
+   caps. Every shrink keeps its loud overflow or fallback; the
+   semantic caps that tighten (finaliser entries, marshal value
+   size, heap cap) are stated here, not silent. Off, the runtime
+   text is byte-identical to the native shape. The switch is in
+   the unit-cache flags key and the frontend cache environment,
+   like the closure-exact switch; the substitutions themselves
+   live in runtime_for_exits and assert their counts, so a
+   constant that moves fails the build loudly instead of silently
+   shipping the native reservation to wasm. *)
+let wasm_profile_on = Sys.getenv_opt "OCAML_SA_WASM_PROFILE" <> None
+
 let modify f base off v =
   if off = 0 then modify_slot f base v
   else if modify_helper_on then begin
@@ -27880,6 +27912,119 @@ let runtime_for_exits () =
     in
     go 0; s := Buffer.contents buf
   in
+  (* The wasm profile substitutions, each with the count the
+     overflow audit found: a pattern that stops matching must
+     fail here, loudly, not ship the native reservation. *)
+  let sub_expect a b want =
+    let buf = Buffer.create (String.length !s) in
+    let n = String.length a in
+    let seen = ref 0 in
+    let rec go i =
+      if i + n <= String.length !s && String.sub !s i n = a then begin
+        incr seen; Buffer.add_string buf b; go (i + n)
+      end else if i < String.length !s then begin
+        Buffer.add_char buf !s.[i]; go (i + 1)
+      end
+    in
+    go 0;
+    if !seen <> want then
+      failwith
+        (Printf.sprintf
+           "runtime_for_exits: wasm profile pattern %S seen %d, want %d"
+           a !seen want);
+    s := Buffer.contents buf
+  in
+  if wasm_profile_on then begin
+    (* Heap cap 2GiB -> 32MiB; marker (cap/2) and bitmap (cap/64)
+       scale with it. An explicit OCAML_SA_GC_MAX_KB still wins at
+       run time, and the marker/ephemeron sizing below stays safe
+       if it raises the cap. *)
+    sub_expect "    max_kb = 2097152\n" "    max_kb = 32768\n" 1;
+    (* Shadow 32MiB -> 8MiB, main and per-thread: the usable
+       limit is shadow+8126464 plus the 256KiB runtime reserve,
+       8MiB exactly; the rest was never touched. *)
+    sub_expect "shadow = call @ocaml_gc_mmap(33554432, 3)"
+      "shadow = call @ocaml_gc_mmap(8388608, 3)" 2;
+    (* Major ephemeron list: cap/2 at the native cap, floored at
+       32MiB so the unchecked push keeps its proof at heap 32MiB
+       (ephemeron block >= 32B, worst case heap/32 entries). *)
+    sub_expect "    ephe = call @ocaml_gc_mmap(ms, 3)\n"
+      "    esz = add ms, 0\n\
+      \    esmall = slt esz, 33554432\n\
+      \    br esmall -> L_EPHEF, L_EPHED\n\
+       L_EPHEF:\n\
+      \    esz = 33554432\n\
+       L_EPHED:\n\
+      \    ephe = call @ocaml_gc_mmap(esz, 3)\n" 1;
+    (* Finaliser queue and pending calls 16MiB -> 2MiB, entry cap
+       524280 -> 65528 at all three sites; overflow stays the
+       loud fatal it already is. *)
+    sub_expect "    fin = call @ocaml_gc_mmap(16777216, 3)"
+      "    fin = call @ocaml_gc_mmap(2097152, 3)" 1;
+    sub_expect "    pend = call @ocaml_gc_mmap(16777216, 3)"
+      "    pend = call @ocaml_gc_mmap(2097152, 3)" 1;
+    sub_expect "524280" "65528" 3;
+    (* Nursery reserve 512MiB -> 16MiB, bitmap 8MiB -> 256KiB,
+       and the env knob clamped to the reserve so it cannot
+       mprotect past it. *)
+    sub_expect "    nur = call @ocaml_gc_mmap(536870912, 0)"
+      "    nur = call @ocaml_gc_mmap(16777216, 0)" 1;
+    sub_expect
+      "    nurbytes = and nurbytes, -4096\n    store st+1288, nurbytes\n"
+      "    nurbytes = and nurbytes, -4096\n\
+      \    nbig = sgt nurbytes, 16777216\n\
+      \    br nbig -> L_NCAP, L_NCAPD\n\
+       L_NCAP:\n\
+      \    nurbytes = 16777216\n\
+       L_NCAPD:\n\
+      \    store st+1288, nurbytes\n" 1;
+    sub_expect "    nbm = call @ocaml_gc_mmap(8388608, 3)"
+      "    nbm = call @ocaml_gc_mmap(262144, 3)" 1;
+    (* Remembered set 256MiB -> 16MiB: reserve, default cap and
+       the rend clamp all carry the constant; overflow already
+       falls back to scanning the major heap. *)
+    sub_expect "268435456" "16777216" 4;
+    (* Dirty ephemeron table 64MiB -> 4MiB, push-site cap cut
+       with it; overflow falls back to the ephemeron scan. *)
+    sub_expect "    dirty = call @ocaml_gc_mmap(67108864, 3)"
+      "    dirty = call @ocaml_gc_mmap(4194304, 3)" 1;
+    sub_expect "    cap = add base, 67108864\n"
+      "    cap = add base, 4194304\n" 1;
+    (* Minor scan stack 1GiB -> 16MiB (nursery-bound: entries
+       <= nursery/16, bytes <= nursery/2, so 8MiB would do) and
+       minor ephemeron list 64MiB -> 8MiB (duplicate pushes are
+       admitted, so the unique-count 4MiB is not proven). *)
+    sub_expect "    mnst = call @ocaml_gc_mmap(1073741824, 3)"
+      "    mnst = call @ocaml_gc_mmap(16777216, 3)" 1;
+    sub_expect "    mnep = call @ocaml_gc_mmap(67108864, 3)"
+      "    mnep = call @ocaml_gc_mmap(8388608, 3)" 1;
+    (* minor_heap_size word cap 67108864 (512MiB) -> 2097152
+       (16MiB), so Gc.set cannot mprotect past the reserve. *)
+    sub_expect "    big = sgt words, 67108864\n"
+      "    big = sgt words, 2097152\n" 1;
+    sub_expect "    words = 67108864\n" "    words = 2097152\n" 1;
+    (* Marshal scratch 8GiB+2GiBx3 -> 64MiB+16MiBx3; m_ensure
+       dies loudly past the reservation. *)
+    sub_expect "    b8 = call @ocaml_gc_mmap(8589934592, 0)"
+      "    b8 = call @ocaml_gc_mmap(67108864, 0)" 1;
+    sub_expect "    store s+24, 8589934592\n"
+      "    store s+24, 67108864\n" 1;
+    sub_expect "    b32 = call @ocaml_gc_mmap(2147483648, 0)"
+      "    b32 = call @ocaml_gc_mmap(16777216, 0)" 1;
+    sub_expect "    store s+48, 2147483648\n"
+      "    store s+48, 16777216\n" 1;
+    sub_expect "    b56 = call @ocaml_gc_mmap(2147483648, 0)"
+      "    b56 = call @ocaml_gc_mmap(16777216, 0)" 1;
+    sub_expect "    store s+72, 2147483648\n"
+      "    store s+72, 16777216\n" 1;
+    sub_expect "    b80 = call @ocaml_gc_mmap(2147483648, 0)"
+      "    b80 = call @ocaml_gc_mmap(16777216, 0)" 1;
+    sub_expect "    store s+96, 2147483648\n"
+      "    store s+96, 16777216\n" 1;
+    (* Main stack default 512MiB -> 8MiB, not below the shadow
+       usable limit; OCAML_SA_STACK_KB still overrides. *)
+    sub_expect "    return 536870912\n" "    return 8388608\n" 1
+  end;
   if not (has_exit "sigmask") then begin
     sub "@extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32\n" "";
     sub "@extern sa_sigpending(&out: ptr) -> i32\n" "";
@@ -34102,6 +34247,7 @@ let () =
           (if modify_helper_on then "modify-helper" else "no-modify-helper");
           (if closure_exact_on then "closure-exact"
            else "no-closure-exact");
+          (if wasm_profile_on then "wasm-profile" else "no-wasm-profile");
           (if vgc_rename_on then "vgc-rename" else "no-vgc-rename");
           (if lit_hdr_on then "lit-hdr" else "no-lit-hdr");
           (if gen_cond_on then "gen-cond" else "no-gen-cond");

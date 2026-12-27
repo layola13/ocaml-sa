@@ -297,6 +297,19 @@ startup.tui_enter 和 build_data.light.mutex_wait 两行。
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 里），不要随手改，改了读数和正确性口径都变。
 
+wasm 档：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时预留
+从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、remembered
+256MiB、marshal 8GiB+2GiB×3、主栈 512MiB）缩到 linear
+memory 配额内：堆 cap 32MiB、marker 16MiB（cap/2）、major
+ephemeron 表下限 32MiB、shadow 8MiB、fin/pend 各 2MiB、
+nursery 16MiB、remembered 16MiB、dirty 4MiB、minor scan
+16MiB、minor ephemeron 8MiB、marshal 64MiB+16MiB×3、主栈
+8MiB，合计约 266MiB 加主栈，单项最大 64MiB。语义上限随之
+收紧并明示：堆 cap 32MiB（OCAML_SA_GC_MAX_KB 仍可抬）、
+finaliser 条目上限 65528、marshal 值大小受 64MiB scratch
+限，溢出都是响亮 fatal 或回退扫描，不静默丢。关档时生成的
+SA 与原生档逐字节一致。
+
 产物自带版本戳：`readelf -n prog`（或 `strings prog | grep
 '^ocaml-sa 0'`）读 .note.ocaml_sa，strip 后仍在，一行写清
 前端版本、后端 pin 和堆档位，如 `ocaml-sa 0.1.58
