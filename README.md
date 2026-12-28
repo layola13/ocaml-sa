@@ -452,7 +452,8 @@ Gc 模块给真读数，Gc.get/set 控制记录可用：minor_heap_size
 
 标准库是映射不是重写。纯值的官方源码未改一字 vendored 在
 stdlib/，由 ocaml-sa 自己编译，覆盖 ococ 需要的面（sweep 枚举
-官方 .mli 逐个值对拍，覆盖和通过率见 docs/RESULT.md）；
+官方 .mli 逐个值对拍；账本里是各节落地时的带日期读数，
+当前面以本节为准）；
 系统和字节原语映射后端 sa_std，薄适配层补表示和语义差。
 Marshal 的流和原版 4.14.1 双向逐字节互通，环和物理共享都对；
 闭包只能在同一个 ocaml-sa 程序里往返，原版会响亮拒绝。
@@ -464,9 +465,10 @@ ococ 的 TUI 和 serve 就是在这一层上跑的。还没做的如实说：
 Bigarray、Str、Dynlink、Graphics 没做；回溯记录没接
 （Printexc 不印假帧）；Stack_overflow 还抓不住；
 ococ 的 sqrequest 已随包发（同级原名，快速开始第 6 步），
-decode_dl 仍是桩。细节和偏差清单见
+decode_dl 仍是桩。上面这份没做清单就是当前口径；
 docs/UNIX-RESULT.md、docs/THREADS-RESULT.md、
-docs/NOTTY-PRINTEXC-RESULT.md。
+docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
+不是当前偏差清单。
 
 ## 仓库里有什么
 
@@ -587,6 +589,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
+- scripts/readme_feature_pointer_claim_audit.py 功能段指针
+  与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
