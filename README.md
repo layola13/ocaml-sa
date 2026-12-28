@@ -266,8 +266,9 @@ rg 等可选；二进制本身是 ld 直链的，不依赖 libc。启动计时
 排查：OPENCODE_DEBUG_TIMING=<文件路径> ./ococ，日志里看
 startup.tui_enter 和 build_data.light.mutex_wait 两行。
 
-已知缺口如实写：pty 路径、decode_dl、回溯记录（backtrace）
-仍是桩，Printexc 不打印假帧。编得过、跑得起、和原版对拍过
+已知缺口如实写：decode_dl、回溯记录（backtrace）仍是桩，
+Printexc 不打印假帧；pty 路径是真的（pty_fd 出口默认开，
+test/signals 门禁对真后端跑 pty master）。编得过、跑得起、和原版对拍过
 的是上面这些，没验过的外部网络路径（真模型 API、OAuth 等）
 不在本文承诺里。
 
@@ -552,6 +553,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
+- scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里

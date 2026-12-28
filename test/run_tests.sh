@@ -452,9 +452,9 @@ else
 fi
 # notty and the Printexc deviations: the pure core and the Unix
 # surface against stock building the same vendored sources, winsize
-# and raw input on a real pty, and the two honest gaps (no recorded
-# backtrace, Term.create refusing without a signal exit) pinned as
-# ours so landing either one turns this red on purpose.
+# and raw input on a real pty, Term.create working over the
+# default-on signal exit, and the honest gap (no recorded
+# backtrace) pinned as ours so landing it turns this red on purpose.
 if python3 "$HERE/test/printexc_notty/run.py" > "$WORK/printexc_notty.log" 2>&1; then
   echo "ok   printexc-notty: $(tail -n 1 "$WORK/printexc_notty.log")"; pass=$((pass+1))
 else

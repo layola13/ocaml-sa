@@ -46,6 +46,7 @@ jobs:
           python3 scripts/gitignore_audit.py
           python3 scripts/last_run_evidence_audit.py
           python3 scripts/notty_term_claim_audit.py
+          python3 scripts/pty_stub_claim_audit.py
           python3 scripts/release_recipe_audit.py
           python3 scripts/root_catalog_audit.py
           python3 scripts/scripts_catalog_audit.py
