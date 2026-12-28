@@ -56,6 +56,7 @@ jobs:
           python3 scripts/examples_catalog_audit.py
           python3 scripts/examples_smoke_claim_audit.py
           python3 scripts/extern_decl_audit.py
+          python3 scripts/fixture_pair_surface_audit.py
           python3 scripts/fn_limit_linker_knob_claim_audit.py
           python3 scripts/frontend_cache_audit.py
           python3 scripts/gate_coverage_audit.py
