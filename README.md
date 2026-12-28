@@ -536,6 +536,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 静态审计（ci.yml 静态审计步全跑，只读源码）：
 
+- scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里
