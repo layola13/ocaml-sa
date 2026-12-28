@@ -879,6 +879,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/txt_surface_audit.py 跟踪 .txt 面（恰三件：utf8 输入与
   json spec 逐字对齐、reload golden 案例/裁决/终止、last-run
   ok 数与尾行自洽）
+- scripts/unicode_surface_audit.py 不可见字符面
+  （路径纯 ASCII 无空格、九种不可见码点零出现、控制字节
+  只在二进制夹具加 reload golden、bin 与 stdlib 纯 ASCII）
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/url_surface_audit.py 外链面（scheme 只在恰十件、
   字面 host 恰十九个、明文链只在 vendored/上游/工具链镜像、
