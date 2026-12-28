@@ -105,6 +105,7 @@ jobs:
           python3 scripts/tracked_size_surface_audit.py
           python3 scripts/tracked_uppercase_surface_audit.py
           python3 scripts/tracked_text_surface_audit.py
+          python3 scripts/tracked_underscore_surface_audit.py
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/txt_surface_audit.py
           python3 scripts/unix_ledger_claim_audit.py
