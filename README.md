@@ -813,6 +813,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   超阈文件集/扩展名集/顶层集恰为钉住的现集）
 - scripts/tracked_text_surface_audit.py 跟踪文件文本面（CRLF/BOM/
   二进制/尾换行例外集恰为钉住的夹具）
+- scripts/txt_surface_audit.py 跟踪 .txt 面（恰三件：utf8 输入与
+  json spec 逐字对齐、reload golden 案例/裁决/终止、last-run
+  ok 数与尾行自洽）
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/vendored_dir_claim_audit.py 目录定位覆盖开关
