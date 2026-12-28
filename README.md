@@ -732,6 +732,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里，
   生产源码的路径指针（test/examples/docs/scripts/bin/libraries）
   都指向真文件，外部指针只许注明在 ocaml-sci 的 OBJECT_MODE 一例
+- scripts/dune_surface_audit.py dune-project 与 bin/dune 的
+  lang、executable、libraries 声称与 README/CI 一致
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/env_knob_coverage_audit.py 生产源码每个 OCAML_SA_* 名字
   都在 README 登记（两个非环境标记除外）
