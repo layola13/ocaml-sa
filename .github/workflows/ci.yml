@@ -87,6 +87,7 @@ jobs:
           python3 scripts/separate_supply_audit.py
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/shell_source_surface_audit.py
+          python3 scripts/sa_source_surface_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
           python3 scripts/tracked_line_surface_audit.py

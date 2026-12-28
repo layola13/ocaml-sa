@@ -793,6 +793,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   声称与前端一致
 - scripts/shell_source_surface_audit.py 跟踪 shell 源码面
   （.sh 恰七件、set 两档纪律、rm -rf 全引号、无 eval/curl）
+- scripts/sa_source_surface_audit.py 跟踪 SA 源码面
+  （.sa 恰十二件、probe 脚手架、函数跨度警告线集）
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
