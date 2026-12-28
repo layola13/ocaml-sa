@@ -332,6 +332,18 @@ OCAML_SA_LD（链接器覆盖，默认优先 ld.lld、无则 ld，
 可覆盖回 plain ld，进 build stamp）、OCAML_SA_LD_THREADS
 （lld 默认 --threads=2，=0 恢复 lld 自带默认，
 非 lld 链接器同设响亮报错，写错也响亮报错，不进 stamp）。
+cmi 调试/二分开关：OCAML_SA_CMI_CACHE=1 让 forkserver 预载
+热依赖 .cmi 进 Env 缓存，默认关——ococ 上每个阈值都实测负收益
+（预载便宜，但每个 worker 继承活缓存、major GC 全程扫它，
+读数在 docs/CMI-REPRO.md），只作可复现性测试的杠杆与
+图/GC 平衡不同时的开关；OCAML_SA_CMI_HOT 是热阈值默认 8
+（依赖者数达到阈值才算热），写错静默回落 8、不响亮报错，
+设时自己核拼写；OCAML_SA_CMI_SCOPE 显式指定 .cmi 目录且保留
+（默认是每构建私有的临时目录、退出清理），
+两构建同指一目录恢复旧共享、明知故犯才设；OCAML_SA_CMI_TRACE=path 追加每
+worker 实际载入的 persistent units 到该文件，空为关；
+OCAML_SA_NO_CMI_STAT=1 强制每次全哈希校验 .cmi 缓存命中、
+不信 stat stamp（大小/mtime/inode/device），做 A/B 二分时用。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -621,6 +633,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
+- scripts/cmi_knob_claim_audit.py 五个 cmi 开关声称与前端一致
 - scripts/compile_default_output_claim_audit.py 默认输出与
   --help 声称与解析一致
 - scripts/compile_mode_claim_audit.py 三种编译模式各处口径一致
