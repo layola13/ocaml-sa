@@ -1,5 +1,12 @@
 # notty and Printexc: readings
 
+> Status (2026-12-28): dated readings from the parallel line
+> as it landed, not the current surface. The opening below
+> (smoked rather than gated, waiting in the merge queue) was
+> true when written; the surface is in the differential gate
+> now (test/printexc_notty, run by test/run_tests.sh), and the
+> current surface is README's feature section.
+
 A parallel line off `e0667d5`, smoked rather than gated, waiting its
 turn in the merge queue. Two halves that turned out to share a moral:
 the official and upstream sources do almost all the work, and the

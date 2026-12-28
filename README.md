@@ -517,7 +517,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 - docs/RESULT.md 各节完成历史读数总账（2026-12-17 开工起，
   当前面见功能段）
-- docs/COMPILE-PERF.md 编译时间去向与已落地优化账
+- docs/COMPILE-PERF.md 编译时间历史账（去向与已落地优化，
+  当前读数随发包报，当前面见功能段）
 - docs/UNIX-RESULT.md Unix 层历史读数（按 ococ 需求定尺寸；
   fork/exec/信号已真，当前面见功能段）
 - docs/UNIX-GAPS.md Unix 缺口对 ococ 的历史实测清单
@@ -526,7 +527,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
   （已进差分门禁，当前面见功能段）
 - docs/SIGNALS-RESULT.md 信号、termios 与 pty 的历史读数
   （默认开、已进门禁，当前面见功能段）
-- docs/NOTTY-PRINTEXC-RESULT.md notty 与 Printexc 读数
+- docs/NOTTY-PRINTEXC-RESULT.md notty 与 Printexc 历史读数
+  （已进差分门禁，当前面见功能段）
 
 给后端的需求单（当时向 bear 提的出口清单）：
 
@@ -552,6 +554,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
+- scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
+  账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
 - scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里

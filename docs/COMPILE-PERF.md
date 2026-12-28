@@ -1,5 +1,12 @@
 # Compile time: where it went, and the cuts that landed
 
+> Status (2026-12-28): dated readings from the compile-time
+> campaign as each cut landed, not the current surface. The
+> headline below (ococ 0.1.24, a full compile at about five
+> minutes) was true when written and is kept as the ledger;
+> the current surface is README's feature section, and current
+> compile readings are reported with each release, not here.
+
 A full ococ 0.1.24 (`ff080bf`, 262 .ml) compile took about five
 minutes against lion's native build at about 110 seconds. This
 section profiled first and cut second. The headline is not one hot
