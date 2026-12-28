@@ -808,6 +808,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tracked_basename_surface_audit.py 跟踪 basename 重名面
   （重名组恰十五组四十二件/main.ml 一项目一件/stdlib 源码
   重名恰四件 examples 对应件）
+- scripts/tracked_digit_surface_audit.py 跟踪数字面
+  （数字路径下限/编号套件外恰十九件确集/目录段零数字/
+  套件外 basename 不以数字开头）
 - scripts/tracked_directory_surface_audit.py 跟踪目录面
   （直属目录恰三十九个/中间目录恰二/单文件目录恰三/
   深度至多三段/九项目各有入口）
