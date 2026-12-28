@@ -13637,9 +13637,7 @@ and gen_tail_here f env (self : (Ident.t * string list) option) e =
 
 
 let runtime = {|
-@extern sa_print_bytes(&msg: ptr, len: u64) -> void
 @extern sa_io_write_all(handle: u64, &msg: ptr, len: u64) -> i32
-@extern sa_io_read(handle: u64, &buf: ptr, len: u64, &out: ptr) -> i32
 @extern memmove(&d: ptr, &s: ptr, n: u64) -> i64
 @extern memset(&d: ptr, c: i64, n: u64) -> i64
 @extern memcmp(&a: ptr, &b: ptr, n: u64) -> i64
@@ -13691,14 +13689,12 @@ let runtime = {|
 @extern sa_fs_file_sync(file: u64) -> i64
 @extern sa_fs_file_truncate(file: u64, new_size: u64) -> i64
 @extern sa_fs_hard_link(&from_path: ptr, from_len: u64, &to_path: ptr, to_len: u64) -> i64
-@extern sa_fs_set_permissions(&path: ptr, path_len: u64, mode: u32) -> i64
 @extern sa_fs_set_times_ms(&path: ptr, path_len: u64, accessed_ms: i64, modified_ms: i64) -> i64
 @extern sa_fs_symlink(&target_path: ptr, target_len: u64, &link_path: ptr, link_len: u64) -> i64
 @extern sa_net_tcp_stream_shutdown(stream: u64, how: u32) -> i64
 @extern sa_std_fd_dup_raw(fd: i32, &out_handle: ptr) -> i64
 @extern sa_std_fd_is_terminal(handle: u64, &out_flag: ptr) -> i64
 @extern sa_std_fs_canonicalize(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
-@extern sa_std_fs_metadata(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
 @extern sa_std_fs_read_link(&path: ptr, path_len: u64, &out_handle: ptr) -> i64
 @extern sa_std_net_addr_format(addr: u64, &out: ptr, out_cap: u64, &out_len: ptr) -> i64
 @extern sa_std_net_addr_list_next(list: u64, &out_ok: ptr, &out_addr: ptr) -> i64
@@ -13717,9 +13713,7 @@ let runtime = {|
 @extern sa_std_process_child_id(handle: u64, &out_pid: ptr) -> i64
 @extern sa_std_process_group_id() -> i64
 @extern sa_std_process_parent_id() -> i64
-@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i64
 @extern sa_std_process_spawn_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, &out_handle: ptr) -> i64
-@extern sa_std_process_try_wait_raw(handle: u64, &out_ready: ptr, &out_raw: ptr) -> i64
 @extern sa_std_process_user_id() -> i64
 @extern sa_pty_spawn_cwd(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &cwd: ptr, cwd_len: u64, &out_handle: ptr) -> i32
 @extern sa_pty_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i64
@@ -13754,7 +13748,6 @@ let runtime = {|
 @extern sa_thr_exit(result: u64) -> i32
 @extern sa_thr_tls_get() -> u64
 @extern sa_thr_tls_set(v: u64) -> i32
-@extern sa_thr_after_fork_child() -> i32
 @extern sa_thr_mutex_lock(&m: ptr) -> i32
 @extern sa_thr_mutex_unlock(&m: ptr) -> i32
 @extern sa_thr_cond_wait(&c: ptr, &m: ptr, timeout_ms: i64) -> i32
