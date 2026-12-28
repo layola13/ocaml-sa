@@ -1,5 +1,14 @@
 # What notty needs from the backend
 
+> Status (2026-12-28): a dated request list from the section
+> that landed this surface, not the current surface. The
+> present-tense asks below were true when written and are kept
+> as the record; the exits asked for have landed and are wired
+> in bin/main.ml (sa_signal_pending, sa_sigprocmask,
+> sa_sigpending), in the differential gate (test/printexc_notty
+> and test/signals, run by test/run_tests.sh). The current
+> surface is README's feature section.
+
 Measured on 2026-12-18 by vendoring notty 0.2.3 and uutf 1.0.4
 unmodified and compiling them, against backend `4f3e917`. The Unix
 gaps note already asks for signal delivery and a generic ioctl in

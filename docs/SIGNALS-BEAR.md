@@ -1,5 +1,14 @@
 # The exits signals, termios and the pty master need
 
+> Status (2026-12-28): a dated request list from the section
+> that landed this surface, not the current surface. The
+> not-yet-landed claims below (section 3, the kernel mask and
+> itimers) were true when written and are kept as the record;
+> the exits asked for have landed and are wired in bin/main.ml
+> (sa_sigprocmask, sa_sigpending, sa_signal_pending), in the
+> differential gate (test/signals, run by test/run_tests.sh).
+> The current surface is README's feature section.
+
 Bear landed most of this while the frontend was being written, which
 is the best outcome a note like this can have: signals and
 `sa_alarm` in dbd7e1a, the pty master in fcfeaee, `sa_ioctl` in

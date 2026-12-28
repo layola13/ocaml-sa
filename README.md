@@ -532,9 +532,12 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 给后端的需求单（当时向 bear 提的出口清单）：
 
-- docs/UNIX-BEAR.md Unix 需要后端提供的出口
-- docs/SIGNALS-BEAR.md 信号、termios 与 pty master 需要的出口
-- docs/NOTTY-BEAR.md notty 需要后端提供的出口
+- docs/UNIX-BEAR.md Unix 需要后端提供的出口（历史需求单，
+  所索出口已落地，当前面见功能段）
+- docs/SIGNALS-BEAR.md 信号、termios 与 pty master 历史需求单
+  （所索出口已落地，当前面见功能段）
+- docs/NOTTY-BEAR.md notty 需要后端提供的出口（历史需求单，
+  所索出口已落地，当前面见功能段）
 
 ### scripts/ 索引
 
@@ -551,6 +554,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 静态审计（ci.yml 静态审计步全跑，只读源码）：
 
+- scripts/bear_request_ledger_claim_audit.py 给 bear 的需求单
+  历史口径与接线门禁一致
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
