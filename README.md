@@ -135,8 +135,10 @@ hello.ml 用了 List.iter、List.fold_left 和 String.length，
 x86-64 ASM。死代码消除默认 full（OCAML_SA_DCE=full）：不可达整项、函数内
 死行和影子帧改写全开，所以 .sa 里只有真会跑到的代码。
 OCAML_SA_DCE=std 只做标准整项可达性（活项整项保留），
-OCAML_SA_DCE=no / --no-dce 关闭；编译器同名开关 --dce=full|std|no。
-想看读数给 --dce-stats。
+OCAML_SA_DCE=no / --no-dce 关闭；OCAML_SA_NO_DCE=1 是关闭的
+别名，但只在 OCAML_SA_DCE 未设时生效（=0 不关，已设 DCE 时以
+DCE 为准）；未知 DCE 值响亮退出，不静默换档。编译器同名开关
+--dce=full|std|no。想看读数给 --dce-stats。
 
 ### 5. 编译 ococ（0.1.194 + komodo 补丁）
 
@@ -588,6 +590,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
+- scripts/dce_env_claim_audit.py NO_DCE 别名与优先级
+  声称与 compile.sh 一致
 - scripts/design_notes_claim_audit.py DESIGN 与 SA-NOTES
   头部横幅与索引声称一致
 - scripts/design_record_claim_audit.py 设计记录读数年代
