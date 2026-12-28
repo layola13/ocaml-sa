@@ -26,7 +26,17 @@ Pinned, 2026-12-28:
   explanation lives in docs/SPAWN-TRANSFORM.md, and nothing
   caught the dead pointer (2026-12-28). Audit scripts are out
   of the scan: their docstrings use docs/NAME.md as a placeholder
-  shape, not a pointer.
+  shape, not a pointer;
+- the same scan covers every repo path pointer in production
+  sources (test/, examples/, docs/, scripts/, bin/, libraries/,
+  underscores and lowercase included): the first cut of the docs
+  scan only matched uppercase-and-hyphen names, so
+  scripts/split_units.py pointing at docs/OBJECT_MODE.md escaped
+  it entirely, and test/scripts/bin pointers were never checked
+  at all -- a rename or deletion would leave comments pointing
+  at nothing (2026-12-28). The one external pointer,
+  docs/OBJECT_MODE.md, lives in ocaml-sci and must say so on the
+  same line; no other missing path is allowed.
 
 Run: python3 scripts/docs_catalog_audit.py
 """
@@ -92,16 +102,32 @@ prod += sorted(p for p in glob.glob(os.path.join(ROOT, "scripts", "*.py"))
                if not os.path.basename(p).endswith("_audit.py"))
 prod += sorted(glob.glob(os.path.join(ROOT, "libraries", "*", "*.ml")))
 pointers = {}
+external = []
+path_re = re.compile(
+    r"\b((?:test|examples|docs|scripts|bin|libraries)"
+    r"/[A-Za-z0-9_./-]+\.(?:py|ml|mli|md|sh|txt|sa))\b")
 for path in prod:
     with open(path, errors="ignore") as f:
-        for name in re.findall(r"docs/([A-Z0-9-]+\.md)", f.read()):
-            pointers.setdefault(name, []).append(
-                os.path.relpath(path, ROOT))
-for name in sorted(pointers):
-    check("production pointer docs/%s exists" % name,
-          name in disk,
-          "pointed at by %s" % ", ".join(sorted(set(pointers[name]))))
+        for line in f:
+            for ref in path_re.findall(line):
+                if ref == "docs/OBJECT_MODE.md":
+                    external.append((os.path.relpath(path, ROOT), line))
+                else:
+                    pointers.setdefault(ref, []).append(
+                        os.path.relpath(path, ROOT))
+for ref in sorted(pointers):
+    check("production pointer %s exists" % ref,
+          os.path.isfile(os.path.join(ROOT, ref)),
+          "pointed at by %s" % ", ".join(sorted(set(pointers[ref]))))
+check("external pointer docs/OBJECT_MODE.md is the only one",
+      len(external) == 1
+      and external[0][0] == "scripts/split_units.py",
+      "found %s" % [(p, l.strip()[:60]) for p, l in external])
+check("external pointer says it lives in ocaml-sci",
+      bool(external) and "in ocaml-sci" in external[0][1],
+      "line: %r" % (external[0][1].strip()[:80] if external else ""))
 
 print("%d checks, %d failed"
-      % (3 + 2 * len(entries) + len(disk) + len(pointers), len(FAILS)))
+      % (3 + 2 * len(entries) + len(disk) + len(pointers) + 2,
+         len(FAILS)))
 sys.exit(1 if FAILS else 0)
