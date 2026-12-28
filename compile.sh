@@ -166,6 +166,43 @@ case "${OCAML_SA_TIER:-}" in
   small) export SA_HEAP_MB="${SA_HEAP_MB:-32}" ;;
   *) echo "compile.sh: unknown OCAML_SA_TIER '${OCAML_SA_TIER}' (known: ococ, sqrequest, small)" >&2; exit 2 ;;
 esac
+# Arguments are parsed and validated before the dune build below
+# (cli-flag audit 2026-12-28): --help used to be read as an input
+# file name, an unknown flag likewise, extra arguments were
+# silently ignored, and a missing -o/--project value died on
+# set -u -- all after a fresh tree had already paid for a build.
+# The three shapes in the header are the whole surface.
+usage() {
+  echo "usage: ./compile.sh [--separate|--single] prog.ml [-o prog]"
+  echo "       ./compile.sh [--separate|--single] --project DIR [-o prog]"
+}
+die() { echo "compile.sh: $*" >&2; usage >&2; exit 2; }
+SEPARATE="${OCAML_SA_SEPARATE:-}"
+# Boolean knobs: unset, empty, or 0 is off (env-knob audit 2026-12-28).
+if [ "$SEPARATE" = "0" ]; then SEPARATE=""; fi
+while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
+  if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
+  shift
+done
+MODE=""; IN=""; DIR=""; OUT=""
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --project)
+    [ $# -ge 2 ] || die "--project needs a directory"
+    MODE=project
+    DIR="$(cd "$2" 2>/dev/null && pwd)" || die "--project: no such directory: $2"
+    shift 2; OUT="$DIR/main" ;;
+  "") die "no input file" ;;
+  -*) die "unknown option: $1" ;;
+  *.ml) MODE=single; IN="$1"; OUT="${IN%.ml}"; shift ;;
+  *) die "input must be a .ml file: $1" ;;
+esac
+if [ "${1:-}" = "-o" ]; then
+  [ $# -ge 2 ] || die "-o needs an output path"
+  OUT="$2"; shift 2
+fi
+[ -n "$OUT" ] || die "empty output path"
+[ $# -eq 0 ] || die "unexpected argument: $1"
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -179,13 +216,8 @@ esac
 # know; OCAML_SA_DIRECT_O=0 goes back to object text plus as,
 # and OCAML_SA_LEGACY_STRIP=1 keeps the old strip path, both for
 # bisection. The runtime prelude goes through as in every mode.
-SEPARATE="${OCAML_SA_SEPARATE:-}"
-# Boolean knobs: unset, empty, or 0 is off (env-knob audit 2026-12-28).
-if [ "$SEPARATE" = "0" ]; then SEPARATE=""; fi
-while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
-  if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
-  shift
-done
+# SEPARATE and the mode/input/output are settled by the argument
+# parse above the dune build.
 
 # Vendored libraries (notty and uutf today, under libraries/) have no
 # stock .cmi to type-check against, so this script builds theirs
@@ -230,10 +262,7 @@ prepare_libraries() {
 }
 
 BACKEND_CACHE_ARGS=()
-if [ "${1:-}" = "--project" ]; then
-  DIR="$(cd "$2" && pwd)"; shift 2
-  OUT="$DIR/main"
-  if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
+if [ "$MODE" = project ]; then
   BUILD="$DIR/_ocaml_sa_build"; mkdir -p "$BUILD"
   # bear's batch content cache lives with the project's other
   # caches, so deleting the units directory beside the binary
@@ -349,9 +378,6 @@ if [ "${1:-}" = "--project" ]; then
     "${INC_ARGS[@]}" "${INPUT_ARGS[@]}" -- \
     "$HERE/_build/default/bin/main.exe" --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps" --digests "$BUILD/.digests.tsv" "${CMI_DIR_ARGS[@]}" -I "$BUILD" "${MLS[@]}" -o "$OUT.sa"
 else
-  IN="$1"; shift || true
-  OUT="${IN%.ml}"
-  if [ "${1:-}" = "-o" ]; then OUT="$2"; fi
   prepare_libraries "$IN"
   "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
 fi

@@ -33608,8 +33608,53 @@ let () =
        makes the two comparable in one tree. *)
     let cmi_dir = ref None in
   let args = Array.to_list Sys.argv |> List.tl in
+  (* CLI surface (cli-flag audit 2026-12-28): every flag parse
+     accepts is either in this usage line or an internal pipeline
+     flag (--unit-cache, --deps, --digests, --cmi-dir) that
+     compile.sh passes and users do not; scripts/cli_flag_audit.py
+     pins the classification so a new flag cannot land unlisted.
+     A value-taking option with no value names itself instead of
+     falling through to "unknown option", -- ends option parsing
+     so a file may start with a dash, and --exits takes the
+     --exits=... spelling --dce already had. Bare --dce before a
+     file name stays "enable full": the space form only claims
+     the next word when it is a mode name, which is also why
+     --dce bogus reads bogus as an input file and dies opening
+     it -- the documented spelling is --dce=mode. *)
+  let usage =
+    "usage: ocaml-sa [-I dir] [--dce=full|std|no] [--no-dce] \
+     [--dce-stats] [--dce-only] [--split-stream] [--readable-names] \
+     [--exits signals,sigmask,itimer,ioctl,pty_fd] [--version] \
+     [--help] <file.ml>... [-o out.sa]"
+  in
+  let set_exits v =
+    (* Backend exits this build may call, comma-separated:
+       signals, sigmask, itimer, ioctl, pty_fd. See the
+       capability comment at the top and docs/SIGNALS-BEAR.md.
+       An unknown name is an error, because a typo that silently
+       kept the old path would look exactly like a backend that
+       never landed the exit. *)
+    let names =
+      List.filter (fun x -> x <> "") (String.split_on_char ',' v)
+    in
+    List.iter
+      (fun n ->
+         if not (List.mem_assoc n exit_capabilities) then begin
+           Printf.eprintf
+             "ocaml-sa: unknown backend exit %s (known: %s)\n" n
+             (String.concat ", " (List.map fst exit_capabilities));
+           exit 2
+         end)
+      names;
+    exits_enabled := names
+  in
   let rec parse = function
     | [] -> ()
+    | "--" :: rest -> inputs := !inputs @ rest
+    | [ ("-o" | "-I" | "--unit-cache" | "--deps" | "--digests"
+        | "--cmi-dir" | "--exits") as opt ] ->
+        Printf.eprintf "ocaml-sa: option %s needs an argument\n" opt;
+        exit 2
     | "-o" :: o :: rest -> output := Some o; parse rest
     | "-I" :: d :: rest -> includes := !includes @ [ d ]; parse rest
     | "--no-dce" :: rest -> set_dce_mode Dce.No; parse rest
@@ -33618,7 +33663,7 @@ let () =
         set_dce_mode (Option.get (Dce.mode_of_string v));
         parse rest
     | "--dce" :: rest -> set_dce_mode Dce.Full; parse rest
-    | a :: rest when String.length a > 6 && String.sub a 0 6 = "--dce=" -> (
+    | a :: rest when String.length a >= 6 && String.sub a 0 6 = "--dce=" -> (
         let v = String.sub a 6 (String.length a - 6) in
         match Dce.mode_of_string v with
         | Some m -> set_dce_mode m; parse rest
@@ -33634,31 +33679,12 @@ let () =
     | "--deps" :: d :: rest -> deps_file := Some d; parse rest
     | "--digests" :: d :: rest -> digests_file := Some d; parse rest
     | "--cmi-dir" :: d :: rest -> cmi_dir := Some d; parse rest
-    | "--exits" :: v :: rest ->
-        (* Backend exits this build may call, comma-separated:
-           signals, sigmask, itimer, ioctl, pty_fd. See the
-           capability comment at the top and docs/SIGNALS-BEAR.md.
-           An unknown name is an error, because a typo that silently
-           kept the old path would look exactly like a backend that
-           never landed the exit. *)
-        let names =
-          List.filter (fun x -> x <> "") (String.split_on_char ',' v)
-        in
-        List.iter
-          (fun n ->
-             if not (List.mem_assoc n exit_capabilities) then begin
-               Printf.eprintf
-                 "ocaml-sa: unknown backend exit %s (known: %s)\n" n
-                 (String.concat ", " (List.map fst exit_capabilities));
-               exit 2
-             end)
-          names;
-        exits_enabled := names;
+    | "--exits" :: v :: rest -> set_exits v; parse rest
+    | a :: rest
+      when String.length a >= 8 && String.sub a 0 8 = "--exits=" ->
+        set_exits (String.sub a 8 (String.length a - 8));
         parse rest
-    | ("-h" | "--help") :: _ ->
-        print_endline
-          "usage: ocaml-sa [-I dir] [--dce=full|std|no] [--no-dce] [--dce-stats] [--split-stream] [--readable-names] [--exits signals,sigmask,itimer,ioctl,pty_fd] <file.ml>... [-o out.sa]";
-        exit 0
+    | ("-h" | "--help") :: _ -> print_endline usage; exit 0
     | ("-version" | "--version") :: _ ->
         Printf.printf "ocaml-sa %s (OCaml 4.14.1 to SA)\n"
           ocaml_sa_version;
@@ -33672,9 +33698,18 @@ let () =
   parse args;
   let inputs =
     match !inputs with
-    | [] -> prerr_endline "usage: ocaml-sa [-I dir] <file.ml>... [-o out.sa]"; exit 2
+    | [] -> prerr_endline usage; exit 2
     | l -> l
   in
+  (* --dce-only eliminates over one saved .sa; extra inputs used
+     to be silently dropped (only the head was read, while the
+     default output name came from the last input). *)
+  if !dce_only && List.length inputs > 1 then begin
+    Printf.eprintf
+      "ocaml-sa: --dce-only takes exactly one .sa file, got %d\n"
+      (List.length inputs);
+    exit 2
+  end;
   let output =
     match !output with
     | Some o -> o
