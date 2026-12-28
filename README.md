@@ -303,7 +303,7 @@ OCAML_SA_SEPARATE=1 给分离链接定默认（=0 为关），--single 能压回
 默认 4）、OCAML_SA_TIMING=1（每段计时）、OCAML_SA_NO_CACHE=1
 （关两级缓存，量冷编时用）、OCAML_SA_TIER（堆 arena 档位：
 默认/ococ 不动后端 256MiB，sqrequest 64MiB，small 32MiB；
-显式 SA_HEAP_MB 优先于档位）。布尔开关统一拼写：未设、空或
+显式 SA_HEAP_MB 优先于档位）、OCAML_SA_KEEP_SA=1（分离链接默认不落整份 .sa，前端流式喂 splitter；要整份给 bear 或二分时设它，保留整份 .sa 与 index 在产物旁）。布尔开关统一拼写：未设、空或
 =0 为关，其余为开（OCAML_SA_NO_FLOAT_UNBOX=0 不关 float 未装箱、
 OCAML_SA_WASM_PROFILE=0 不开 wasm 档，scripts/env_knob_audit.py
 钉住）。后端开关 SA_NO_CONSTPROP=1 和
@@ -602,6 +602,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
+- scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致

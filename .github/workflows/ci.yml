@@ -53,6 +53,7 @@ jobs:
           python3 scripts/gate_coverage_audit.py
           python3 scripts/gc_claim_audit.py
           python3 scripts/gitignore_audit.py
+          python3 scripts/keep_sa_claim_audit.py
           python3 scripts/last_run_evidence_audit.py
           python3 scripts/notty_term_claim_audit.py
           python3 scripts/pty_stub_claim_audit.py
