@@ -514,3 +514,46 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - docs/UNIX-BEAR.md Unix 需要后端提供的出口
 - docs/SIGNALS-BEAR.md 信号、termios 与 pty master 需要的出口
 - docs/NOTTY-BEAR.md notty 需要后端提供的出口
+
+### scripts/ 索引
+
+构建路径（compile.sh 每次构建调用）：
+
+- scripts/project_cmi.py 工程 .cmi：按依赖并行、按内容缓存、
+  类型检查后即停
+- scripts/frontend_cache.py 整程序前端缓存：键覆盖前端读的
+  一切，未变则整层命中
+- scripts/split_units.py 分单元汇编与链接；--chunks-only 只切
+  chunk 加 manifest 供非 asm 后端
+- scripts/version_stamp.py 链接二进制携带的版本戳（前端版本、
+  后端 pin、堆大小）
+
+静态审计（ci.yml 静态审计步全跑，只读源码）：
+
+- scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
+- scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
+- scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里
+- scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
+- scripts/examples_catalog_audit.py 示例目录与盘上、README、
+  门禁三处一致
+- scripts/extern_decl_audit.py 运行时模板的 @extern 声明
+- scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
+- scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
+- scripts/release_recipe_audit.py 发包配方各处口径一致
+- scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
+- scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
+- scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
+- scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
+
+手工工具（人手跑，不在构建路径上）：
+
+- scripts/setup-toolchain.sh 安装钉版工具链 OCaml 4.14.1 与
+  dune 3.14.0
+- scripts/github_release.py 经细粒度 token API 建 GitHub
+  tag 加 release，拒绝移动已有 tag
+- scripts/push_inc.py 经 Git Data API 推单个提交到 main，
+  每步哈希核对
+- scripts/spawn_census.py spawn 变换普查 v1：源码文本扫
+  Unix.fork 调用点并分类
+- scripts/spawn_census_typed.py spawn 普查 v2：读前端写的
+  Typedtree 普查 JSON 出评审表
