@@ -307,7 +307,7 @@ OCAML_SA_SEPARATE=1 给分离链接定默认（=0 为关），--single 能压回
 OCAML_SA_TIMING=1（每段计时）、OCAML_SA_NO_CACHE=1
 （关两级缓存，量冷编时用）、OCAML_SA_TIER（堆 arena 档位：
 默认/ococ 不动后端 256MiB，sqrequest 64MiB，small 32MiB；
-显式 SA_HEAP_MB 优先于档位）、OCAML_SA_KEEP_SA=1（分离链接默认不落整份 .sa，前端流式喂 splitter；要整份给 bear 或二分时设它，保留整份 .sa 与 index 在产物旁）。布尔开关统一拼写：未设、空或
+显式 SA_HEAP_MB 优先于档位）、OCAML_SA_KEEP_SA=1（分离链接默认不落整份 .sa，前端流式喂 splitter；要整份给 bear 或二分时设它，保留整份 .sa 与 index 在产物旁）。分离链接调参/二分开关：OCAML_SA_UNIT_LINES 与 OCAML_SA_UNIT_FUNCS 是分块预算（默认 60000 行/800 函数，前端与 splitter 同默认）、OCAML_SA_SEPARATE_STATS=1 打分块汇总、OCAML_SA_DIRECT_O=0 退回对象文本加 as（默认后端直写 .o）、OCAML_SA_LEGACY_STRIP=1 走旧 strip 路径（与显式设的 OCAML_SA_DIRECT_O 同设会响亮报错，二选一）、OCAML_SA_STOCK_CMI=1 恢复原版 ocamlc 阶段做二分对照。布尔开关统一拼写：未设、空或
 =0 为关，其余为开（OCAML_SA_NO_FLOAT_UNBOX=0 不关 float 未装箱、
 OCAML_SA_WASM_PROFILE=0 不开 wasm 档，scripts/env_knob_audit.py
 钉住）。后端开关 SA_NO_CONSTPROP=1 和
@@ -620,6 +620,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
+- scripts/separate_knob_claim_audit.py 分离链接调参/二分开关
+  声称与 compile.sh、splitter 一致
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
