@@ -80,6 +80,7 @@ jobs:
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
+          python3 scripts/tracked_text_surface_audit.py
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/unix_ledger_claim_audit.py
           python3 scripts/version_pin_audit.py
