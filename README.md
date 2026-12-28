@@ -550,6 +550,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
+- scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
@@ -636,4 +637,4 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - test/dce_scale.py DCE 规模读数脚本（合成大程序，手工跑）
 - test/unix_probes/ Unix 后端探针（手工以 nobody 跑）
 - test/reload_pass.golden.txt reload_pass.py 的 golden 期望
-- test/last-run.txt 上一轮门禁的逐项证据账
+- test/last-run.txt 0.1.2 时代门禁历史账（174 项、corpus 87 件；现 corpus 122 件，不是最新门禁证据）
