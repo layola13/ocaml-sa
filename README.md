@@ -707,6 +707,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 
 静态审计（ci.yml 静态审计步全跑，只读源码）：
 
+- scripts/audit_suffix_surface_audit.py 审计后缀面（_audit.py
+  全在 scripts 且计数下限/claim、surface、tracked 家族下限/
+  scripts 非审计 .py 工具恰八件/audit 字样只在后缀形）
 - scripts/bear_request_ledger_claim_audit.py 给 bear 的需求单
   历史口径与接线门禁一致
 - scripts/binary_fixture_surface_audit.py 跟踪二进制面（恰七对
