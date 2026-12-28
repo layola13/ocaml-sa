@@ -37,6 +37,7 @@ jobs:
           python3 scripts/changelog_audit.py
           python3 scripts/ci_audit_wiring_audit.py
           python3 scripts/cli_flag_audit.py
+          python3 scripts/cache_knob_claim_audit.py
           python3 scripts/cmi_knob_claim_audit.py
           python3 scripts/compile_default_output_claim_audit.py
           python3 scripts/compile_mode_claim_audit.py

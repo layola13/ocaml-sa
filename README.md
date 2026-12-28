@@ -372,6 +372,19 @@ mirror 的 leaf 不留帧）、OCAML_SA_NO_SHADOW_ZERO_ELIDE=1
 OCAML_SA_SHADOW_OUTLINE_MAX outline 零存转 memset 帧宽默认 16、
 OCAML_SA_SHADOW_ZERO_HELPER_MIN 零存交 helper 最小存数默认 3
 （=0 保留 caller 零存）；阈值须非负整数、写错响亮报错。
+缓存/调度开关（查热编为什么没命中、或做缓存 A/B 时用）：
+OCAML_SA_NO_DCE_CACHE=1 只关 DCE summary 缓存、单位缓存照留
+（整目录关掉是 OCAML_SA_NO_CACHE，见上），证明缓存输出与
+无缓存一致时用；OCAML_SA_DCE_WARM 默认关，正整数才开那么多
+summary warmer 在空槽里预热（本机约 1.5 核实测净亏、默认关
+是 2026-12-20 裁决，真多核机器再量），写错、零或未设都静默关、
+不响亮报错，jobs 不大于 1 时恒关；OCAML_SA_NO_BUNDLE_OVERLAP=1
+回旧式串行 join bundle 做 A/B（默认 bundle 与用户单元重叠跑，
+jobs 小于 2 本就串行）；OCAML_SA_BACKEND_PROFILE_LOG=path 追加后端
+timing/profile 原文到该文件（默认被 splitter 吞掉只报汇总），
+空为关、只追加不截断。OCAML_SA_BACKEND_CACHE 已退役：代码里
+只剩历史注释、没人读它，后端缓存默认开、关它用
+OCAML_SA_NO_CACHE，设了也不生效，不要拿它做 A/B。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -658,6 +671,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 
 - scripts/bear_request_ledger_claim_audit.py 给 bear 的需求单
   历史口径与接线门禁一致
+- scripts/cache_knob_claim_audit.py 构建缓存/调度开关
+  声称与前端、splitter 一致
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
