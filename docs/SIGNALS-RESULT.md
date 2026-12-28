@@ -1,5 +1,13 @@
 # Signals, termios and the pty stubs: the frontend half
 
+> Status (2026-12-28): dated readings from the section that
+> landed this surface, not the current surface. The stub and
+> off-by-default claims below were true when written and are
+> kept as the section's ledger. Signals, ioctl and the pty
+> master are real and on by default now, in the
+> differential gate (test/signals, run by test/run_tests.sh): the current
+> surface is README's feature section plus that harness.
+
 This line writes everything above the exits docs/SIGNALS-BEAR.md
 describes. SIGWINCH and SIGALRM came first, because they're the two
 handlers the target actually installs — notty's terminal and

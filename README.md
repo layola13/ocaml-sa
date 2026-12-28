@@ -520,8 +520,10 @@ docs/NOTTY-PRINTEXC-RESULT.md。
   fork/exec/信号已真，当前面见功能段）
 - docs/UNIX-GAPS.md Unix 缺口对 ococ 的历史实测清单
   （lockf 等已真，当前面见功能段）
-- docs/THREADS-RESULT.md Threads 运行时读数
-- docs/SIGNALS-RESULT.md 信号、termios 与 pty 桩的前端半边
+- docs/THREADS-RESULT.md Threads 运行时历史读数
+  （已进差分门禁，当前面见功能段）
+- docs/SIGNALS-RESULT.md 信号、termios 与 pty 的历史读数
+  （默认开、已进门禁，当前面见功能段）
 - docs/NOTTY-PRINTEXC-RESULT.md notty 与 Printexc 读数
 
 给后端的需求单（当时向 bear 提的出口清单）：
@@ -566,6 +568,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
+- scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致

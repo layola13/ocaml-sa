@@ -1,5 +1,13 @@
 # Threads 运行时（并发冲刺，2026-12-18）
 
+> Status (2026-12-28): dated readings from the sprint that
+> landed this surface, not the current surface. The smoke-only
+> claims below (edge semantics and byte-for-byte differential
+> testing left to merge time) were true when written and are
+> kept as the section's ledger. Threads are in the
+> differential gate now (test/threads corpus, run by test/run_tests.sh): the
+> current surface is README's feature section plus that corpus.
+
 这一轮的目标是全量写完、冒烟跑通，边角语义和逐字节对拍留合并期，
 所以下面的读数是冒烟读数，不是门禁读数。设计来自前置轮的
 DESIGN.md，形状照着它走：一把运行时锁、每线程一份影子栈、共享

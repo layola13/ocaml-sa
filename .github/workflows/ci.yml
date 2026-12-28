@@ -54,6 +54,7 @@ jobs:
           python3 scripts/scripts_catalog_audit.py
           python3 scripts/separate_supply_audit.py
           python3 scripts/test_catalog_audit.py
+          python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/unix_ledger_claim_audit.py
           python3 scripts/version_pin_audit.py
           python3 scripts/vendored_deps_audit.py
