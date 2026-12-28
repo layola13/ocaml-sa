@@ -482,3 +482,35 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 版本和发包：每个新功能或改进升 0.1.x，包发到 GitHub release
 标签。抬后端 pin、换 ococ 基线都是有意提交，读数写进提交
 信息，不悄悄追头。
+
+### docs/ 索引
+
+契约与设计（当前口径）：
+
+- docs/SEPARATE-SUPPLY.md separate 供料契约：非 asm 后端
+  （ruili emit_c 首用）怎么拿 chunk、manifest 与 index
+- docs/DESIGN.md 定位、路线图与总体设计
+- docs/SA-NOTES.md SA 语法笔记
+- docs/SEPLINK.md 分单元汇编链接（--separate）设计
+- docs/DCE-INCREMENTAL.md 增量 DCE 与把 DCE 已知信息交给拆分器
+- docs/SINGLE-TYPING.md 每单元只类型检查一次
+- docs/UNIT-CACHE.md 单元级名字、模块缓存与 worker
+- docs/WORKER-POOL.md 单元 worker 的 forkserver 与 fork 税账
+- docs/CMI-REPRO.md .cmi 字节可复现性与服务端缓存为何还没回本
+- docs/SPAWN-TRANSFORM.md spawn 前端变换（禁用态实现记录）
+
+账本与读数（带日期的历史读数，不是当前口径）：
+
+- docs/RESULT.md 各节完成读数总账（2026-12-17 开工起）
+- docs/COMPILE-PERF.md 编译时间去向与已落地优化账
+- docs/UNIX-RESULT.md Unix 层读数（按 ococ 需求定尺寸）
+- docs/UNIX-GAPS.md Unix 缺口对 ococ 的实测清单
+- docs/THREADS-RESULT.md Threads 运行时读数
+- docs/SIGNALS-RESULT.md 信号、termios 与 pty 桩的前端半边
+- docs/NOTTY-PRINTEXC-RESULT.md notty 与 Printexc 读数
+
+给后端的需求单（当时向 bear 提的出口清单）：
+
+- docs/UNIX-BEAR.md Unix 需要后端提供的出口
+- docs/SIGNALS-BEAR.md 信号、termios 与 pty master 需要的出口
+- docs/NOTTY-BEAR.md notty 需要后端提供的出口
