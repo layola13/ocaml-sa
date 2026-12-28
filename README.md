@@ -805,6 +805,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
+- scripts/tracked_duplicate_surface_audit.py 跟踪内容重复面
+  （唯一 blob 下限/重复组恰三件空 json spec/重复字节有界）
 - scripts/tracked_line_surface_audit.py 跟踪行面（tab/尾随空白/
   超长行文件集恰为钉住的现集）
 - scripts/tracked_path_surface_audit.py 跟踪路径面（ASCII/无空格/
