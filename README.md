@@ -810,6 +810,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
+- scripts/ocaml_filename_surface_audit.py 前端自身路径面
+  （Filename concat/basename/dirname/temp_file 确集、
+  quote/chop_extension/相对路径拼写全零）
 - scripts/ocaml_format_surface_audit.py 前端自身格式化与参数解析面
   （Printf/Format/Scanf/Arg/Printexc 确集、stdin 扫描/
   Format 标准输出/Arg usage/回溯打印拼写全零）
