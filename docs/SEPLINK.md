@@ -1,5 +1,11 @@
 # 分单元汇编链接（--separate）
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 结论先说：刀切在 DCE 之后、后端之前，前端一行没改。ococ 的 87 模块探针拿同一份
 922,646 行 `.sa` 重编，后端 CPU 从 194.2 秒降到 20.6 秒，`as` 的峰值内存从
 1,323 MiB 降到 79.8 MiB，程序照常跑通全部初始化。墙钟当时被其他线污染，

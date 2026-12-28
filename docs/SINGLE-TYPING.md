@@ -1,5 +1,11 @@
 # Single typing: each unit checked once
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 A project build used to type-check every unit twice. Stock ocamlc ran
 first, one process a file, because the project needed `.cmi` files;
 then the frontend checked each unit again through compiler-libs,

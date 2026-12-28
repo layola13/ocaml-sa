@@ -1,5 +1,11 @@
 # Unit-scoped names, a module cache, and workers
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 The compile-perf section ended at a wall it named honestly: the
 frontend was whole-program because its names were. Identifier
 stamps are process-global, and code generation allocated global

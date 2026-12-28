@@ -1,5 +1,11 @@
 # Canonical .cmi bytes, and why the server cache doesn't pay yet
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 The worker-stages section left a clear next target and a clear
 warning attached to it. Type checking is the biggest worker stage,
 project .cmi files are loaded over and over inside it, and the

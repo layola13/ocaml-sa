@@ -1,5 +1,11 @@
 # Incremental DCE, and handing the splitter what DCE already knows
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 The unit cache ended with elimination as the incremental build: about
 17s of CPU over 5.8M lines to answer a one-line edit, with the
 splitter re-lexing the result for another seven seconds. Profiling

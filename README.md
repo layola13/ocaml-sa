@@ -506,11 +506,17 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - docs/DESIGN.md 定位、路线图与总体设计
 - docs/SA-NOTES.md SA 语法笔记
 - docs/SEPLINK.md 分单元汇编链接（--separate）设计
+  （设计理由当前，读数为分节历史记录）
 - docs/DCE-INCREMENTAL.md 增量 DCE 与把 DCE 已知信息交给拆分器
+  （设计理由当前，读数为分节历史记录）
 - docs/SINGLE-TYPING.md 每单元只类型检查一次
+  （设计理由当前，读数为分节历史记录）
 - docs/UNIT-CACHE.md 单元级名字、模块缓存与 worker
+  （设计理由当前，读数为分节历史记录）
 - docs/WORKER-POOL.md 单元 worker 的 forkserver 与 fork 税账
+  （设计理由当前，读数为分节历史记录）
 - docs/CMI-REPRO.md .cmi 字节可复现性与服务端缓存为何还没回本
+  （设计理由当前，读数为分节历史记录）
 - docs/SPAWN-TRANSFORM.md spawn 前端变换（禁用态实现记录）
 
 账本与读数（带日期的历史读数，不是当前口径）：
@@ -562,6 +568,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
+- scripts/design_record_claim_audit.py 设计记录读数年代
+  与索引声称一致
 - scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记

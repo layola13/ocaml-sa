@@ -39,6 +39,7 @@ jobs:
           python3 scripts/cli_flag_audit.py
           python3 scripts/compile_perf_notty_ledger_claim_audit.py
           python3 scripts/corpus_numbering_audit.py
+          python3 scripts/design_record_claim_audit.py
           python3 scripts/design_roadmap_claim_audit.py
           python3 scripts/docs_catalog_audit.py
           python3 scripts/env_knob_audit.py

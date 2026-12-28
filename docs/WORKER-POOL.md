@@ -1,5 +1,11 @@
 # Forkservers for the unit workers, and what the fork tax turned out to be
 
+> Status (2026-12-28): the design rationale in this note is
+> current; the readings are a dated section record on the
+> baseline named below, not the current surface. The current
+> surface is README's feature section plus the release
+> readings that ship with each package.
+
 Single typing forks a worker for every unit, and the parent it forked
 from holds every fragment finished so far. The frontend CPU account
 of 2026-12-19 put that tax at 9±3 seconds on ococ and made it the
