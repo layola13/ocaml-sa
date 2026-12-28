@@ -386,7 +386,10 @@ examples/ 里每个已支持的大块至少有一个小而真的程序，带注�
 ./compile.sh examples/<名字>.ml -o /tmp/<名字> && /tmp/<名字>；
 多文件工程用 --project。全部进了 test/run_tests.sh 门禁，
 每轮和原版 4.14.1 逐字节对拍，原版和我们的在各自的新目录里跑，
-所以 file_io 能真写文件、sys_info 能真读 argv。
+所以 file_io 能真写文件、sys_info 能真读 argv。例外是
+examples/smoke.sa：第一小节的手写 SA（递归 fib、递归打印
+i64），不是 .ml 示例，不在上表、也不进门禁，编法记在
+docs/SA-NOTES.md（后端 check/build-asm）。
 
 | 示例 | 演示什么 | 怎么编 |
 |---|---|---|
@@ -581,6 +584,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/examples_catalog_audit.py 示例目录与盘上、README、
   门禁三处一致
+- scripts/examples_smoke_claim_audit.py 示例段 smoke.sa 例外
+  声称与门禁、SA-NOTES 一致
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
