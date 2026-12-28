@@ -780,6 +780,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   README 一致
 - scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
+- scripts/line_ending_surface_audit.py 行尾面（BOM 零出现、
+  CRLF 只在 pty.out 恰五处、孤 CR 只在十三件二进制夹具）
 - scripts/license_surface_audit.py 许可面（版权词只在
   vendored 与上游 stdlib 加两件既有审计、许可文件恰两件）
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
