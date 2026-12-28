@@ -59,6 +59,7 @@ jobs:
           python3 scripts/last_run_evidence_audit.py
           python3 scripts/notty_term_claim_audit.py
           python3 scripts/pty_stub_claim_audit.py
+          python3 scripts/readable_names_claim_audit.py
           python3 scripts/readme_feature_pointer_claim_audit.py
           python3 scripts/release_recipe_audit.py
           python3 scripts/result_ledger_claim_audit.py

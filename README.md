@@ -312,7 +312,12 @@ OCAML_SA_TIMING=1（每段计时）、OCAML_SA_NO_CACHE=1
 OCAML_SA_WASM_PROFILE=0 不开 wasm 档，scripts/env_knob_audit.py
 钉住）。后端开关 SA_NO_CONSTPROP=1 和
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
-里），不要随手改，改了读数和正确性口径都变。
+里），不要随手改，改了读数和正确性口径都变。调试 .sa 时
+OCAML_SA_READABLE_NAMES=1（前端旗 --readable-names 同义，
+经 compile.sh 用环境变量）把默认短拼写 v_sh/v_ab/L_XR 等在
+输出边界展开成长拼写 v_shadow/v_argbuf/L_EXNRET；代价是
+readable 构建丢 split index（偏移描述的是短拼写文本），
+分离链接时 splitter 回退读文本，慢但正确。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -614,6 +619,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
+- scripts/readable_names_claim_audit.py readable-names 开关
+  声称与前端一致
 - scripts/readme_feature_pointer_claim_audit.py 功能段指针
   与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
