@@ -551,6 +551,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
+- scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
 - scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
 
 手工工具（人手跑，不在构建路径上）：

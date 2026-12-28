@@ -3519,10 +3519,14 @@ let vendored_modules =
     ("Notty_uucp",
      [ "Notty_uucp_data"; "Array"; "Char"; "String"; "Uchar" ]);
     ("Notty_grapheme_cluster", [ "Notty_uucp"; "Array"; "Uchar" ]);
+    (* Option is declared because notty.ml calls Option.get and
+       Option.to_list; it was missing until the vendored-deps audit
+       (2026-12-28), masked by Notty_unix reaching Option through
+       Unix, so only a Notty-only program would have missed it. *)
     ("Notty",
      [ "Uutf"; "Notty_uucp"; "Notty_grapheme_cluster"; "Array"; "Buffer";
-       "Bytes"; "Char"; "Ephemeron"; "Format"; "Hashtbl"; "List"; "String";
-       "Uchar" ]);
+       "Bytes"; "Char"; "Ephemeron"; "Format"; "Hashtbl"; "List"; "Option";
+       "String"; "Uchar" ]);
     ("Notty_unix",
      [ "Notty"; "Unix"; "Buffer"; "Bytes"; "Hashtbl" ]);
     (* Threads, in Unix's shape and for the same reason: the files

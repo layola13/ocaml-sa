@@ -47,6 +47,7 @@ jobs:
           python3 scripts/separate_supply_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/version_pin_audit.py
+          python3 scripts/vendored_deps_audit.py
           python3 scripts/wasm_mem_v2_audit.py
 
       - name: Install OCaml 4.14.1 and dune
