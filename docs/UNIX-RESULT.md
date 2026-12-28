@@ -1,5 +1,15 @@
 # Unix, sized by ococ
 
+> Status (2026-12-28): dated readings from the section that
+> landed this surface, not the current surface. The refusal
+> claims below (fork/exec/signal handlers failing loudly for
+> want of a backend exit, lockf refusing by name) were true
+> when written and are kept as the section's ledger. Fork,
+> exec, signal handlers and lockf are real now: the current
+> surface is README's feature section, and the gate evidence
+> is the test/unix corpus (21_exec through 26_lockf) run by
+> test/run_unix.py against stock.
+
 The Unix unit covers every lowercase `Unix.` name ococ's main code
 uses. That's the headline, and it needs its qualifier in the same
 breath: covered doesn't mean true all the way down. Fork, exec in

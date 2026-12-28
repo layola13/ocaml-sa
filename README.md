@@ -516,8 +516,10 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 - docs/RESULT.md 各节完成读数总账（2026-12-17 开工起）
 - docs/COMPILE-PERF.md 编译时间去向与已落地优化账
-- docs/UNIX-RESULT.md Unix 层读数（按 ococ 需求定尺寸）
-- docs/UNIX-GAPS.md Unix 缺口对 ococ 的实测清单
+- docs/UNIX-RESULT.md Unix 层历史读数（按 ococ 需求定尺寸；
+  fork/exec/信号已真，当前面见功能段）
+- docs/UNIX-GAPS.md Unix 缺口对 ococ 的历史实测清单
+  （lockf 等已真，当前面见功能段）
 - docs/THREADS-RESULT.md Threads 运行时读数
 - docs/SIGNALS-RESULT.md 信号、termios 与 pty 桩的前端半边
 - docs/NOTTY-PRINTEXC-RESULT.md notty 与 Printexc 读数
@@ -565,6 +567,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
+- scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
 - scripts/vendored_provenance_audit.py vendored 来源声称与盘上一致
