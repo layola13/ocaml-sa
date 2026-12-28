@@ -797,6 +797,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_collection_surface_audit.py 前端自身集合面
   （List/Array/Option 确集、fold_right/unsafe 数组/
   seq 转换/排序稳定性切换拼写全零）
+- scripts/ocaml_container_surface_audit.py 前端自身容器面
+  （Queue/Stack/Set/Map 确集、未用入口与 Set.Make/
+  Map.Make 函子拼写全零）
 - scripts/ocaml_env_surface_audit.py 前端自身环境面
   （getenv_opt/argv/executable_name/set_signal 确集、
   平台形状拼写全零、Sys.getenv 只在注释）
