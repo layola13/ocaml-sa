@@ -33,6 +33,7 @@ jobs:
       # scripts/*_audit.py that is not named here goes red.
       - name: Static audits
         run: |
+          python3 scripts/absolute_path_surface_audit.py
           python3 scripts/address_surface_audit.py
           python3 scripts/audit_suffix_surface_audit.py
           python3 scripts/bear_request_ledger_claim_audit.py

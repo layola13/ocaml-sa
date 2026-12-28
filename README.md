@@ -707,6 +707,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 
 静态审计（ci.yml 静态审计步全跑，只读源码）：
 
+- scripts/absolute_path_surface_audit.py 绝对路径面（家目录路径
+  恰十四件 37 处、临时目录恰十三件 60 处、系统配置恰四件
+  11 处、可选软件恰两件两处，异机绝对路径拼写零出现）
 - scripts/address_surface_audit.py 裸地址面（点分四段只在恰八件
   共 27 处、字面值恰六个且回环占 22、回环主机名恰八件 15 处、
   邮箱形状零出现）
