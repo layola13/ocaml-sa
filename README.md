@@ -440,10 +440,14 @@ bytes，模式匹配含守卫、or、as 和异常模式；闭包和高阶函数
 .mli、函子、递归模块、第一类模块、对象和类，let rec 的环值，
 绑定运算符（let* / and+，顺序照原版）。尾调用常数栈。
 
-堆有真收集器：不移动的 mark-sweep，影子栈给精确根。
-OCAML_SA_GC_HEAP_KB / MAX_KB / OFF / POISON / VERBOSE / EVERY
-在启动时读一次，写错了响亮报错。Gc 模块给真读数；
-generational 控制（Gc.get/set 一类）响亮拒绝，不假装。
+堆有真收集器：nursery 分代加 major 增量 mark-sweep，
+影子栈给精确根。OCAML_SA_GC_HEAP_KB / MAX_KB / OFF /
+POISON / VERBOSE / EVERY 在启动时读一次，写错了响亮报错。
+Gc 模块给真读数，Gc.get/set 控制记录可用：minor_heap_size
+真改 nursery 大小，space_overhead 真调 major 节奏
+（test/gc_policy.py 在门禁里探这套数值契约）。真拒绝的
+只有 stock 内部面（get_minor_free、get_bucket、get_credit
+一类平滑桶和 credit，这台收集器没有），响亮拒绝，不假装。
 
 标准库是映射不是重写。纯值的官方源码未改一字 vendored 在
 stdlib/，由 ocaml-sa 自己编译，覆盖 ococ 需要的面（sweep 枚举
@@ -550,6 +554,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
+- scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
