@@ -40,6 +40,7 @@ jobs:
           python3 scripts/extern_decl_audit.py
           python3 scripts/frontend_cache_audit.py
           python3 scripts/gate_coverage_audit.py
+          python3 scripts/release_recipe_audit.py
           python3 scripts/separate_supply_audit.py
           python3 scripts/version_pin_audit.py
           python3 scripts/wasm_mem_v2_audit.py

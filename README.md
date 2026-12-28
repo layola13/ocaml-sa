@@ -470,12 +470,14 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - examples/ 示例（只交 .ml，.sa 一条命令生成，不存过期副本）
 - test/ 差分门禁：语料、负例、Unix/Threads/信号/GC/Marshal 等
 - scripts/ 项目脚本（依赖排序、拆分、缓存）和工具链安装
-- patches/ ococ 0.1.194 平铺脚本 + komodo194-v75.patch
-  （发包程序与上游 194 的全部差，快速开始第 5 步；192 的
-  flatten-ococ192.sh + komodo192-v74.patch 留作历史配方）
+- patches/ ococ 0.1.194 平铺脚本 + komodo194-v75.patch +
+  catalog-raw-194.py（发包程序与上游 194 的全部差，快速开始
+  第 5 步；192 的 flatten-ococ192.sh + komodo192-v74.patch
+  留作历史配方）
 - docs/ 设计、SA 笔记、编译性能账本和各节读数
 - .github/workflows/ CI 门禁（ci.yml）和 ococ 实验发包
-  （ococ-release.yml，钉版和本文同一套）
+  （ococ-release.yml：后端 pin 与 ci.yml 同一份、两处一起改；
+  ococ 钉的是历史实验基线 0.1.24，不是本文的 194）
 
 版本和发包：每个新功能或改进升 0.1.x，包发到 GitHub release
 标签。抬后端 pin、换 ococ 基线都是有意提交，读数写进提交
