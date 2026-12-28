@@ -798,6 +798,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （getenv_opt/argv/executable_name/set_signal 确集、
   平台形状拼写全零、Sys.getenv 只在注释）
 - scripts/ocaml_exception_surface_audit.py 前端自身异常面
+- scripts/ocaml_io_surface_audit.py 前端自身标准 IO 面
   （failwith/invalid_arg/raise/exit/at_exit 与内建异常
   拼写确集、Pervasives/register_exception/reraise 全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
