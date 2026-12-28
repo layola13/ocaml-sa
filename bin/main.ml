@@ -17819,12 +17819,12 @@ L_GROW:
     p = add base, cur
     len = sub bytes, cur
     r = call @mprotect(p, len, 3)
-    jmp L_SET
+    jmp L_SETV
 L_SHRINK:
     p = add base, bytes
     len = sub cur, bytes
     r = call @mprotect(p, len, 0)
-L_SET:
+L_SETV:
     bad = slt r, 0
     br bad -> L_BAD, L_OK
 L_BAD:
@@ -19596,8 +19596,8 @@ L_ENTRY:
     p = add st, 1120
     p = add p, off
     z = eq set, 0
-    br z -> L_GET, L_SET
-L_SET:
+    br z -> L_GET, L_SETV
+L_SETV:
     store p+0, v
     return v
 L_GET:
@@ -19992,8 +19992,8 @@ L_ENTRY:
     store out+8, 0
     o2 = add out, 8
     z = eq op, 0
-    br z -> L_SET, L_GET
-L_SET:
+    br z -> L_SETV, L_GET
+L_SETV:
     r = call @sa_setitimer(which, iv, v, &out, &o2)
     jmp L_MK
 L_GET:
@@ -22514,8 +22514,8 @@ L_ENTRY:
     store out+0, 0
     v = add fd, 1000000
     iss = ne set, 0
-    br iss -> L_SET, L_GET
-L_SET:
+    br iss -> L_SETV, L_GET
+L_SETV:
     st = call @sa_std_net_socket_setsockopt_int(v, level, opt, val)
     got = val
     jmp L_MK
@@ -23027,14 +23027,14 @@ L_ENTRY:
     i = 0
 L_FILL:
     more = slt i, words
-    br more -> L_FB, L_SET
+    br more -> L_FB, L_SETV
 L_FB:
     off = mul i, 8
     q = add p, off
     store q+0, 1
     i = add i, 1
     jmp L_FILL
-L_SET:
+L_SETV:
     store p+0, 0
     store p+16, 0
     store p+24, 0

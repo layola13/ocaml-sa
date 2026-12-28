@@ -5565,14 +5565,14 @@ L_ENTRY:
     i = 0
 L_FILL:
     more = slt i, words
-    br more -> L_FB, L_SET
+    br more -> L_FB, L_SETV
 L_FB:
     off = mul i, 8
     q = add p, off
     store q+0, 1
     i = add i, 1
     jmp L_FILL
-L_SET:
+L_SETV:
     store p+0, 0
     store p+16, 0
     store p+24, 0
