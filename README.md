@@ -707,6 +707,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 
 静态审计（ci.yml 静态审计步全跑，只读源码）：
 
+- scripts/address_surface_audit.py 裸地址面（点分四段只在恰八件
+  共 27 处、字面值恰六个且回环占 22、回环主机名恰八件 15 处、
+  邮箱形状零出现）
 - scripts/audit_suffix_surface_audit.py 审计后缀面（_audit.py
   全在 scripts 且计数下限/claim、surface、tracked 家族下限/
   scripts 非审计 .py 工具恰八件/audit 字样只在后缀形）
