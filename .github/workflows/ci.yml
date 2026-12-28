@@ -83,6 +83,7 @@ jobs:
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
+          python3 scripts/tracked_line_surface_audit.py
           python3 scripts/tracked_path_surface_audit.py
           python3 scripts/tracked_size_surface_audit.py
           python3 scripts/tracked_text_surface_audit.py
