@@ -736,6 +736,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
+- scripts/credential_shape_surface_audit.py 凭证形状面
+  （私钥头与访问键前缀零出现、相关词只在钉住的落点）
 - scripts/dce_env_claim_audit.py NO_DCE 别名与优先级
   声称与 compile.sh 一致
 - scripts/debt_marker_surface_audit.py 欠账标记面
@@ -846,7 +848,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tracked_line_surface_audit.py 跟踪行面（tab/尾随空白/
   超长行文件集恰为钉住的现集）
 - scripts/tracked_length_surface_audit.py 跟踪路径长度面
-  （五档长度带下限/超过四十五字符恰一件/至少四十字恰十八件/
+  （五档长度带下限/超过四十五字符恰一件/至少四十字恰十九件/
   至多十字恰六件）
 - scripts/tracked_depth_surface_audit.py 跟踪路径深度面
   （段数四档下限/四段恰三十四件确集/根文件恰六件/
@@ -868,7 +870,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （一至四词下限/五词恰六件/六词恰两件/词数上限六）
 - scripts/tracked_stem_surface_audit.py 跟踪 stem 长度面
   （唯一 stem 与长度带下限/单字符恰 direct_calls a 与 b/
-  至多两字符恰八件/至少三十字符恰十四件 scripts 审计）
+  至多两字符恰八件/至少三十字符恰十五件 scripts 审计）
 - scripts/tracked_underscore_surface_audit.py 跟踪下划线面
   （下划线路径/basename 下限/目录段恰七个 test 子目录/
   scripts 唯一无下划线例外/双下划线与首尾零）

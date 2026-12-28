@@ -49,6 +49,7 @@ jobs:
           python3 scripts/compile_mode_claim_audit.py
           python3 scripts/compile_perf_notty_ledger_claim_audit.py
           python3 scripts/corpus_numbering_audit.py
+          python3 scripts/credential_shape_surface_audit.py
           python3 scripts/dce_env_claim_audit.py
           python3 scripts/debt_marker_surface_audit.py
           python3 scripts/design_notes_claim_audit.py
