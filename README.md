@@ -476,8 +476,26 @@ bytes，模式匹配含守卫、or、as 和异常模式；闭包和高阶函数
 绑定运算符（let* / and+，顺序照原版）。尾调用常数栈。
 
 堆有真收集器：nursery 分代加 major 增量 mark-sweep，
-影子栈给精确根。OCAML_SA_GC_HEAP_KB / MAX_KB / OFF /
-POISON / VERBOSE / EVERY 在启动时读一次，写错了响亮报错。
+影子栈给精确根。运行时 GC 开关共十三个，启动时读一次，
+只认纯非负十进制，写错了响亮报错（带变量名 exit 2，空值
+也算写错）：OCAML_SA_GC_HEAP_KB 是初始堆（原生默认
+1024KiB），OCAML_SA_GC_MAX_KB 是堆 cap（默认
+2097152KiB（2GiB），初始堆超过 cap 时压到 cap；wasm 档
+cap 口径见上文），OCAML_SA_GC_RETURN_KB 是 sweep 归还
+整页的最小跨度（默认 64KiB）。布尔开关大于 0 为开：
+OCAML_SA_GC_OFF 关收集器（堆只涨不收、增长翻倍）、
+OCAML_SA_GC_POISON 把死块填 0x5a、
+OCAML_SA_GC_VERBOSE 每轮收集在 stderr 打一行、
+OCAML_SA_GC_EVERY 每次分配都收集、
+OCAML_SA_GC_NO_RETURN 不归还空闲页；
+OCAML_SA_GC_OLD_GROW 已退役，仍解析（写错照样响亮
+报错）但设了也不生效。压力测试开关大于 0 才生效：
+OCAML_SA_GC_MINOR_EVERY=n 每 n 次分配前跑一轮 minor、
+OCAML_SA_GC_NURSERY_KB 定 nursery 大小并给 Gc.set 的
+minor_heap_size 封顶、OCAML_SA_GC_REMEMBERED_MAX 是
+remembered set 条目上限、OCAML_SA_GC_SLICE_WORDS 给
+增量 major 每片工作封顶（全量收集与 cap 紧急收集不受
+它限）。
 Gc 模块给真读数，Gc.get/set 控制记录可用：minor_heap_size
 真改 nursery 大小，space_overhead 真调 major 节奏
 （test/gc_policy.py 在门禁里探这套数值契约）。真拒绝的
@@ -628,6 +646,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
+- scripts/gc_runtime_knob_claim_audit.py 十三个 GC 运行时
+  开关声称与运行时一致
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
 - scripts/jobs_default_claim_audit.py JOBS 默认三处口径与
   README 一致
