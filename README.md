@@ -542,6 +542,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
+- scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
 
@@ -557,3 +558,68 @@ docs/NOTTY-PRINTEXC-RESULT.md。
   Unix.fork 调用点并分类
 - scripts/spawn_census_typed.py spawn 普查 v2：读前端写的
   Typedtree 普查 JSON 出评审表
+
+### test/ 索引
+
+门禁入口与差分语料（run_tests.sh 全跑，对原版 4.14.1 逐字节
+对拍；哪件在门禁、哪件手工由 gate_coverage_audit 钉住）：
+
+- test/run_tests.sh 差分门禁入口：语料加全部专项脚本
+- test/corpus/ 语言核心语料（编号 .ml，stdout 逐字节对拍）
+- test/neg/ 负例语料（应当响亮失败的形状）
+- test/uncaught/ 未捕获异常语料（退出码与报错形状）
+- test/io/ IO/Sys 语料（.ml 加 .json 输入规格）
+- test/run_io.py IO/Sys 差分 harness（文件系统副作用一起判）
+- test/unix/ Unix 语料（fd、pipe、select、进程等）
+- test/run_unix.py Unix 差分 harness（unix.cma 参考构建）
+- test/threads/ Threads 语料（create/join、mutex、condition）
+- test/threads_smoke/ Threads 冒烟程序（threads/run.py 引用）
+- test/signals/ 信号、termios 与 pty 语料加 shim
+- test/gc/ GC 压力语料（分配远超堆大小）
+- test/run_gc.py GC 差分 harness（对原版 4.14.1）
+- test/gc_pressure/ GC 高压语料（毒化死空间形状）
+- test/gc_pressure.py GC 高压 harness（远超真实频率回收）
+- test/marshal/ Marshal 互操作程序
+- test/marshal_interop.py Marshal 与原版双向互操作对拍
+- test/printexc_notty/ Printexc 与 notty 语料加 runner
+- test/cli/ AI 风格小工具语料（wc、日志过滤、CSV 汇总等）
+- test/cli_harness.py cli 语料真跑对拍 harness
+- test/projects/ 多文件工程语料（diamond、functors、labels 等）
+- test/snapshot/ 发射快照（prog.ml 与 .sa 期望逐字钉住）
+
+专项门禁脚本（run_tests.sh 逐个点名）：
+
+- test/aes_gcm.py 主线前端的 AES-GCM 原语对拍
+- test/bundle_overlap.py bundle 任务重叠时字节不动
+- test/chunk_identity.py chunk 身份由 kept digest 组成、查说谎
+- test/cmi_repro.py forkserver .cmi 缓存字节可复现
+- test/comdat_guard.py ELF COMDAT/函数节守卫约束
+- test/compile_perf.py 编译时间切刀的缓存说谎面（不断言速度）
+- test/content_digest.py 快速内容摘要的身份说谎面
+- test/dce.py 死代码消除在可能删错处对拍
+- test/dce_cache.py 增量 DCE 与 split index 的说谎面
+- test/dce_modes.py DCE 三档：full 默认、std、no
+- test/dep_order.py ocamldep 链接顺序对原版 -sort
+- test/fn_size.py 单函数行数门（sci 2000 警告、5000 拒绝）
+- test/gc_gate.py 运行时根纪律机械检查
+- test/gc_policy.py 增量回收器的数值契约探针
+- test/prefix_scope.py .cmi 作用域：一构建一目录
+- test/printf_matrix.py Printf 格式矩阵逐字节对拍
+- test/readable_names.py 可读名字开关：默认短拼写、按需长拼写
+- test/reload_pass.py reload pass 单独对 golden 输出
+- test/scale.py 大程序才有的规模形状（数据表等）
+- test/scanf_matrix.py Scanf 矩阵逐字节对拍
+- test/seplink.py 分单元链接的边界不可见性
+- test/shape_dce.py 形状门控的 DCE 复用：字面改命中、形状改未命中
+- test/shape_projection.py 形状投影审计（叶字面测试够不到的改动）
+- test/spawn_disabled.py spawn 变换禁用态的两半边
+- test/stdlib_sweep.py vendored 标准库函数级差分扫掠
+- test/unit_cache.py 单元缓存的说谎面（不断言速度）
+
+手工探针与数据（不在门禁里，理由见 gate_coverage_audit）：
+
+- test/cyclic_probes/ 循环值探针（先看原版行为，未进门禁）
+- test/dce_scale.py DCE 规模读数脚本（合成大程序，手工跑）
+- test/unix_probes/ Unix 后端探针（手工以 nobody 跑）
+- test/reload_pass.golden.txt reload_pass.py 的 golden 期望
+- test/last-run.txt 上一轮门禁的逐项证据账
