@@ -180,19 +180,22 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
   槽位里，因为每个函数本来就收到那个指针。运行时边界失败回
   哨兵、调用点抛，消息才对得上每条原语在原版里的名字。
 
-## 路线图（都还没实现，先基础语法、后标准库）
+## 路线图（基础语法与标准库已落地）
+
+下面是当初的节次账，基础语法与标准库各档均已落地；当前面以 README
+「现在支持什么」一节为准，这里只留每节的形状与前置条件备查。
 
 基础语法，每节标前置条件：
 
-1. 堆值地基（完成，堆模型待 muse 裁决、临时 arena）：元组、记录
+1. 堆值地基（完成）：元组、记录
    （含可变字段、with、unboxed）、变体（含内联记录、unboxed）、
    列表、option、result 和它们的模式匹配都进了，模式含嵌套、
    或模式带绑定、as、守卫落空。表示换成 4.14.1 统一布局，
-   结构比较和物理相等已分开。还差环值（let rec 值要回填）和
-   函数闭上顶层值（SA 无可变全局）。
+   结构比较和物理相等已分开。let rec 环值（回填）与函数闭上
+   顶层值后来都进了，见 README 功能段。
 2. 动态字符串和 bytes（完成）：tag 252 真表示，字面量成真值，拼接、
    长度、索引、子串、可变 bytes 和别名、blit 重叠都进了，结构比较
-   认 tag。String/Bytes 模块系统性覆盖留标准库阶段。
+   认 tag。String/Bytes 模块系统性覆盖在标准库阶段补齐。
 3. 闭包和高阶函数（完成）：tag 247 闭包、部分应用和超应用、
    本地和顶层 let rec、闭包进堆结构、标准库原语包装。蹦床加
    bounce 缓冲保常数栈也不吃 arena，互递归尾调用涨栈的旧偏差
@@ -203,40 +206,40 @@ Typemod.type_implementation，代码生成走 Typedtree。类型错误和未绑�
    被后端堵死，SA 没有非局部跳转，证据在 RESULT。
 5. 可变状态做全（完成）：普通数组 tag 0，共享空数组住在缓冲槽位里，
    原语面按 array.ml 的形状做，越界抛真 Invalid_argument 并逐条
-   对齐消息。浮点数组 tag 254 按名字拒绝，等浮点那节。逃逸 ref 和
+   对齐消息。浮点数组 tag 254 在下一节浮点落地。逃逸 ref 和
    while/for 的剩余面补了语料证明。.sa 快照 diff 进了测试门禁。
 6. 浮点和定宽整数（完成）：float tag 253 装箱，浮点数组和全 float
    记录 tag 254 unboxed，tag 判定在运行时，因为多态代码也会造出
    和读到浮点数组。比较带 total 标志分 NaN 的两种语义，
    string_of_float 走精确大整数展开，13091 个位型对拍零不一致。
    定宽整数是 tag 255。后端 fcmp 和 pow 的坑记在 SA-NOTES。
-7. 模块和工程级编译（完成，先不做函子）：整程序展平，模块值住共享
+7. 模块和工程级编译（完成）：整程序展平，模块值住共享
    缓冲槽位，ocamldep 定序加 ocamlc 写 .cmi，我们自己走
    compiler-libs 拿 Typedtree。别名、include、open、子模块、签名
    约束和抽象类型都进了，一条命令编多文件目录。函子、递归模块、
-   first-class 和 let module 要运行时模块块，响亮拒绝留后面的节。
+   first-class 和 let module 的运行时模块块在第 8 条落地。
 8. 剩下的语言面：标签和可选参数（完成）、多态变体（完成，官方
    hash、行多态交给 Typedtree、强制转换是恒等）、lazy（完成，
    tag 246 悬置、tag 250 forward、现成值不悬置，blackholing 和
    异常记忆在运行时，compare 跟随 forward 但从不强制）、函子
    （完成，运行时块只给需要的路径，普通模块仍展平、快照未动；
-   递归模块和一等模块共用同一块）、对象和类、GADT 的可编译
-   部分。按日常代码命中率排，对象大概率最后。
+   递归模块和一等模块共用同一块）、对象和类（完成）、GADT 的
+   可编译部分。
 
-标准库，基础语法立住之后系统做，顺序按依赖。路线用户已定：OCaml
+标准库在基础语法立住之后按依赖系统做完，四档均已落地。路线用户已定：OCaml
 标准库映射到 sa_std 标准库，不在我们的运行时里从零重造，以映射加
 薄适配层为主；真异常和求值顺序、4.14.1 值布局和字符串表示、精确
 浮点格式化这类语义对不上的地方，才在适配层里自己补。
 
-1. Stdlib 本体：运算符全集、option/result 辅助、字符串和整数转换、
+1. Stdlib 本体（完成）：运算符全集、option/result 辅助、字符串和整数转换、
    Printf 的常用格式。前置是字符串、闭包、异常。
-2. List、String、Bytes、Char、Array、Buffer、Seq。前置是堆值、
+2. List、String（完成）、Bytes、Char、Array、Buffer、Seq。前置是堆值、
    闭包、异常，Array 还要可变状态那一节。
-3. Hashtbl、Map、Set、Queue、Stack、Sort、Random、Digest 这一档
+3. Hashtbl、Map（完成）、Set、Queue、Stack、Sort、Random、Digest 这一档
    纯计算库。前置是模块和函子的可编译部分，Map/Set 是函子。
-4. IO 和系统面：In_channel/Out_channel、Filename、Sys 的常用面。
+4. IO 和系统面（完成）：In_channel/Out_channel、Filename、Sys 的常用面。
    前置是 SA 后端 extern 家族实测，ocaml-sci 内置了 sa_std extern，
    但契约在 sci 仓，要先把那条路打通。
 
-之后才轮到性能和扩展：unboxed、栈分配、模式或所有权标注，
-每样都要有自己的对拍基线。
+性能与扩展（unboxed、栈分配、模式或所有权标注）是后续线，每样
+都要有自己的对拍基线；已落地的性能面见 README 与 CHANGELOG。

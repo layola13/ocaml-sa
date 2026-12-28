@@ -547,6 +547,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
+- scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/examples_catalog_audit.py 示例目录与盘上、README、
