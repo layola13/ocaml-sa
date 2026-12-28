@@ -1,11 +1,17 @@
 # Vendored OCaml standard library units
 
-These `.ml` files are unmodified copies of the OCaml 4.14.1 standard
-library sources from the installed toolchain (`/usr/lib/ocaml/*.ml`,
+Most of these `.ml` files are unmodified copies of the OCaml
+4.14.1 standard library sources from the installed toolchain (`/usr/lib/ocaml/*.ml`,
 `ocamlc -version` = 4.14.1), taken on 2026-12-17. Each file keeps its
 own copyright header: GNU Lesser General Public License version 2.1
 with the special exception on linking described in OCaml's LICENSE
 file.
+
+The exceptions are ours, not vendored official source: `unix.ml`,
+`thread.ml`, `mutex.ml`, `condition.ml`, `event.ml` and
+`semaphore.ml`, written over the runtime unit's cores because the
+official units lean on runtime internals this compiler replaces.
+They carry no INRIA copyright header; every other unit here does.
 
 They are here because the standard-library plan is mapping, not
 reimplementation: a pure-value module whose official source only
@@ -127,3 +133,10 @@ false, because no call stack is recorded here and claiming otherwise
 would be the one lie in the section. `docs/NOTTY-PRINTEXC-RESULT.md`
 has the probes. Third-party libraries live under `libraries/`
 instead, with their own README.
+
+The Marshal, Weak and Threads sections added `marshal.ml`, `weak.ml`,
+`ephemeron.ml` and `obj.ml`, again unmodified official sources, and
+the five ours units named at the top beside `unix.ml`: `thread.ml`,
+`mutex.ml`, `condition.ml`, `event.ml` and `semaphore.ml` are faces
+over the runtime unit's scheduler and lock cores, type-checked
+against the stock 4.14.1 `.cmi` files like everything else here.

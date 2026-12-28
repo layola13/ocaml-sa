@@ -49,7 +49,8 @@ stats 全历史双扫、wellknown 同步两跳串行叠加，干净 HOME 不触�
 历史对照，不再是可安装版本。
 
 不用另外克隆的东西：OCaml 4.14.1 标准库源码 vendored 在本仓库
-stdlib/（官方源码未改一字），notty 0.2.3
+stdlib/（官方源码未改一字，unix/thread 等 6 件自写除外，
+见 stdlib/README.md），notty 0.2.3
 （e035d069370da436f1fc53525c1e16bff3ed687e）和 uutf 1.0.4
 （28f8d4437e354f01c59b04dcf6588bfc8b6a1e09）vendored 在 libraries/，
 都是 ococ 需要的版本，编译时自动带上，不用 opam。
@@ -471,7 +472,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - bin/ 前端本体（main.ml 生成 SA、dce.ml 死代码消除、
   spawn_plan.ml spawn 计划，dune 构建）
 - compile.sh 一条命令入口：单文件、--project、--separate
-- stdlib/ vendored 官方 4.14.1 标准库源码（未改一字）
+- stdlib/ vendored 官方 4.14.1 标准库源码（未改一字，6 件自写除外：
+  unix/thread/mutex/condition/event/semaphore，见 stdlib/README.md）
 - libraries/ vendored notty / uutf（见 libraries/README.md）
 - examples/ 示例（只交 .ml，.sa 一条命令生成，不存过期副本）
 - test/ 差分门禁：语料、负例、Unix/Threads/信号/GC/Marshal 等
@@ -553,6 +555,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
+- scripts/vendored_provenance_audit.py vendored 来源声称与盘上一致
 - scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
 
 手工工具（人手跑，不在构建路径上）：
