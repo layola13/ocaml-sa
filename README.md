@@ -836,6 +836,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_string_surface_audit.py 前端自身字符串与字节面
   （String/Bytes/Buffer/Char 确集、seq 转换/escaped/
   Bytes.to_string 安全拷贝/Buffer 截断拼写全零）
+- scripts/ocaml_sys_surface_audit.py 前端自身 Sys 面
+  （file_exists/remove/rename/time/readdir/command 确集、
+  chdir/opaque_identity/is_regular_file 拼写全零）
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
 - scripts/patch_surface_audit.py 两代 ococ 补丁内部形状
