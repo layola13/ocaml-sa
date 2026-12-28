@@ -83,6 +83,7 @@ jobs:
           python3 scripts/notty_term_claim_audit.py
           python3 scripts/ocaml_env_surface_audit.py
           python3 scripts/ocaml_file_surface_audit.py
+          python3 scripts/ocaml_format_surface_audit.py
           python3 scripts/ocaml_net_time_surface_audit.py
           python3 scripts/ocaml_process_surface_audit.py
           python3 scripts/ocaml_runtime_surface_audit.py
