@@ -4286,13 +4286,32 @@ let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
    loudly past it), main stack 8MiB -- sized so the shadow
    limit fires first: about 16384 frames at 16B of shadow
    against at most about 6.9MiB of machine stack (worst
-   generated frame about 420B). Eager reservations sum to
-   about 48MiB at the default cap (measured 2026-12-28: the
-   v1 profile grew ococ --version linear memory to 204.7MiB
-   with only 14.1MiB of nonzero pages; reserves are span,
-   not use, and wasm linear memory charges for span).
-   Raising the heap cap to 128MiB by env brings the eager
-   sum to about 274MiB, still inside the 512MiB total.
+   generated frame about 420B). Reservation accounting at the
+   default cap (static audit 2026-12-28,
+   scripts/wasm_mem_v2_audit.py): the prot-3 reserves taken at
+   GC init sum to 27.83MiB (marker and ephemeron 8MiB each,
+   remembered 4MiB, minor scan and minor ephemeron 2MiB each,
+   dirty and the uncut alarms table 1MiB each, fin/pend/shadow
+   512KiB each, bitmaps and small tables the rest); the prot-0
+   spans sum to exactly 48MiB (heap cap 16MiB, nursery 4MiB,
+   marshal 16MiB+4MiBx3 taken on first marshal, not at init);
+   with the 8MiB main stack the total reserved span is
+   83.83MiB. Which of that a host charges to linear memory
+   depends on its mmap: a bump host charges span, a
+   lazy-commit host charges the prot-3 part plus the committed
+   heap (1MiB by default) and nursery (2MiB) -- measured
+   2026-12-28, the v1 profile grew ococ --version linear
+   memory to 204.7MiB with only 14.1MiB of nonzero pages, so
+   span is the number to keep honest. Raising the heap cap to
+   128MiB by env brings the total span to 309.58MiB, still
+   inside the 512MiB total. Env knobs that could walk around
+   the profile are fenced in the substitutions below:
+   OCAML_SA_GC_MAX_KB under 1024 KiB dies loudly (a zero cap
+   would mmap a zero heap and mprotect past it), and
+   OCAML_SA_STACK_KB is held to 8192..16384 KiB (under 8MiB
+   the machine stack traps before the shadow limit can raise
+   Stack_overflow; over 16MiB only buys span the shadow limit
+   never lets a program use).
    Semantic caps that tighten further in this cut: default
    heap 16MiB (env raises it), shadow/stack depth about
    16384 frames, finaliser entries 16380, marshal value
@@ -27962,15 +27981,21 @@ let runtime_for_exits () =
     sub_expect
       "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n"
       "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n\
-       @const OCAML_GC_WASMMAX = utf8:\"OCAML_SA_GC_MAX_KB over the wasm profile cap of 131072 KiB (128 MiB); raising it further wants a quota re-cut, not a silent reserve\"\n"
+       @const OCAML_GC_WASMMAX = utf8:\"OCAML_SA_GC_MAX_KB over the wasm profile cap of 131072 KiB (128 MiB); raising it further wants a quota re-cut, not a silent reserve\"\n\
+       @const OCAML_GC_WASMMIN = utf8:\"OCAML_SA_GC_MAX_KB under the wasm profile floor of 1024 KiB (1 MiB); a smaller heap cap cannot hold the committed heap\"\n"
       1;
     sub_expect "    max_kb = 16384\nL_2:\n"
       "    max_kb = 16384\n\
        L_2:\n\
       \    mkbig = sgt max_kb, 131072\n\
-      \    br mkbig -> L_MKBIG, L_MKOK\n\
+      \    br mkbig -> L_MKBIG, L_MK1\n\
        L_MKBIG:\n\
       \    rmk = call @ocaml_gc_fatal(&OCAML_GC_WASMMAX, 131)\n\
+       L_MK1:\n\
+      \    mksmall = slt max_kb, 1024\n\
+      \    br mksmall -> L_MKSMALL, L_MKOK\n\
+       L_MKSMALL:\n\
+      \    rmk2 = call @ocaml_gc_fatal(&OCAML_GC_WASMMIN, 118)\n\
        L_MKOK:\n" 1;
     (* Shadow reserve 32MiB -> 512KiB and usable limit 8126464 ->
        256KiB, main and per-thread: about 16384 frames at 16B of
@@ -28064,6 +28089,20 @@ let runtime_for_exits () =
        OCAML_SA_STACK_KB still overrides, and thread stacks take
        the same size from the same function. *)
     sub_expect "    return 536870912\n" "    return 8388608\n" 1;
+    (* The stack knob itself is fenced to 8192..16384 KiB in
+       this profile (native allows 256..1048576): under 8MiB
+       the machine stack traps before the 256KiB shadow limit
+       raises Stack_overflow, over 16MiB is span no program
+       can reach past that limit. The range message and its
+       length move with the bounds. *)
+    sub_expect
+      "@const OCAML_STACK_RANGE = utf8:\"OCAML_SA_STACK_KB out of range (256 to 1048576 KiB), got \"\n"
+      "@const OCAML_STACK_RANGE = utf8:\"OCAML_SA_STACK_KB out of range (8192 to 16384 KiB), got \"\n"
+      1;
+    sub_expect "    lo = slt kb, 256\n" "    lo = slt kb, 8192\n" 1;
+    sub_expect "    hi = sgt kb, 1048576\n" "    hi = sgt kb, 16384\n" 1;
+    sub_expect "call @ocaml_gc_fatal_num(&OCAML_STACK_RANGE, 57, kb)"
+      "call @ocaml_gc_fatal_num(&OCAML_STACK_RANGE, 56, kb)" 1;
     (* Synchronous thread spawn: sa-wasm sa_thr_create runs the
        entry inline on the creator's stack (single-threaded wasm),
        so the creator must hand the GIL to the new descriptor
