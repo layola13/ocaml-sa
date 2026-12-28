@@ -293,6 +293,8 @@ test/signals 门禁对真后端跑 pty master）。编得过、跑得起、和�
 
 三种模式 --separate/--single/--chunks-only 可叠写、最后一个为准；
 OCAML_SA_SEPARATE=1 给分离链接定默认（=0 为关），--single 能压回去。
+省略 -o 时单文件产物是输入名去掉 .ml 后缀、工程产物落 DIR/main；
+./compile.sh --help（-h 同）打用法，帮助旗只认在输入位置。
 
 项目模式下 .mli 接口不匹配报的是官方诊断：stock ocamlc 先写
 .cmi，我们的编译器再用 compiler-libs 类型检查每个实现
@@ -578,6 +580,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
+- scripts/compile_default_output_claim_audit.py 默认输出与
+  --help 声称与解析一致
 - scripts/compile_mode_claim_audit.py 三种编译模式各处口径一致
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
