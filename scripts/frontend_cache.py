@@ -9,10 +9,15 @@ where nothing the frontend reads has moved: relinking after a
 backend change, rerunning a build to see whether it still passes,
 the second half of a bisect.
 
-The key carries the frontend binary's size and mtime, the flags and
-the environment switches that change output, every input source,
-every .cmi on the include path, and the vendored stdlib and library
-sources, because the frontend reads those off disk at run time.
+The key carries the frontend binary's stat identity (dev, inode,
+size, nanosecond mtime), the flags and the environment switches
+that change output, every input source, every .cmi on the include
+path, and the vendored stdlib and library sources -- including
+the trees OCAML_SA_STDLIB / _LIBRARIES / _LIBRARY_CMI point at and
+a cwd-relative stdlib/libraries, because the frontend reads those
+off disk at run time. A named --digests file that cannot be read
+dies loudly: its .mli digests and .cmi stamp have no other way
+into the key.
 Anything it reads that is not in the key would be a stale hit, so
 the list errs on the side of hashing a directory whole. It does not
 re-hash what the .cmi phase just hashed: project_cmi.py hands its
@@ -94,19 +99,46 @@ def digest_file(h, path):
             h.update(chunk)
 
 
+def hash_tree(h, root, suffixes):
+    for dirpath, _, names in os.walk(root):
+        for f in sorted(names):
+            if f.endswith(suffixes):
+                digest_file(h, os.path.join(dirpath, f))
+
+
 def compute_key(a, cmd):
     h = hashlib.sha256()
     st = os.stat(cmd[0])
-    h.update(("%s %d %d %s" % (cmd[0], st.st_size, int(st.st_mtime),
-                               " ".join(cmd[1:]))).encode())
+    # Dev/ino/size/mtime_ns, the backend_identity spelling in
+    # split_units.py. Size plus second-granularity mtime let a
+    # same-size frontend rebuild inside one second -- or a cp -p
+    # restore of an older binary -- hit the previous frontend's
+    # cached .sa (audit 2026-12-28).
+    h.update(("%s:%d:%d:%d:%d %s" % (
+        cmd[0], st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+        " ".join(cmd[1:]))).encode())
     for k in ENV_KEYS:
         h.update(("%s=%s" % (k, os.environ.get(k, ""))).encode())
     digests = {}
-    if a.digests and os.path.exists(a.digests):
+    if a.digests:
+        # Named but unreadable is a broken build, not a cache gap:
+        # in single-typing mode the .mli digests and the .cmi stamp
+        # live only in this file, so degrading to no digests made
+        # an interface-only edit a stale hit. Die loudly; a caller
+        # with no digests to hand over omits the flag.
         try:
-            digests = json.load(open(a.digests))
-        except (ValueError, OSError):
-            digests = {}
+            with open(a.digests) as f:
+                digests = json.load(f)
+        except (ValueError, OSError) as e:
+            sys.stderr.write(
+                "ocaml-sa: frontend cache: cannot read digests "
+                "%s: %s\n" % (a.digests, e))
+            raise SystemExit(2)
+        if not isinstance(digests, dict):
+            sys.stderr.write(
+                "ocaml-sa: frontend cache: digests %s is not a "
+                "JSON object\n" % a.digests)
+            raise SystemExit(2)
     if digests.get("stamp"):
         h.update(("cmi-stamp " + digests["stamp"]).encode())
     src = digests.get("src", {})
@@ -143,11 +175,32 @@ def compute_key(a, cmd):
                     else:
                         digest_file(h, os.path.join(d, f))
     for sub in ("stdlib", "libraries"):
-        root = os.path.join(a.here, sub)
-        for dirpath, _, names in os.walk(root):
-            for f in sorted(names):
-                if f.endswith((".ml", ".mli")):
-                    digest_file(h, os.path.join(dirpath, f))
+        hash_tree(h, os.path.join(a.here, sub), (".ml", ".mli"))
+    # The vendored trees the frontend may actually read instead of
+    # (or beside) the ones above: OCAML_SA_STDLIB / _LIBRARIES /
+    # _LIBRARY_CMI point elsewhere, and ./stdlib / ./libraries in
+    # the working directory win over the exe-relative candidates.
+    # ENV_KEYS carries the env values, but editing the pointed-at
+    # tree moved nothing in the key (audit 2026-12-28). Hashing a
+    # tree the frontend ends up not reading costs a miss, never a
+    # stale hit, so every candidate that exists is hashed.
+    for env, suffixes in (("OCAML_SA_STDLIB", (".ml", ".mli")),
+                          ("OCAML_SA_LIBRARIES", (".ml", ".mli")),
+                          ("OCAML_SA_LIBRARY_CMI", (".cmi",))):
+        root = os.environ.get(env)
+        if root and os.path.isdir(root):
+            h.update(("env-tree " + env + " ").encode())
+            hash_tree(h, root, suffixes)
+    for sub, marker in (("stdlib", "list.ml"),
+                        ("libraries", os.path.join("notty", "notty.ml"))):
+        if os.path.exists(os.path.join(sub, marker)):
+            h.update(("cwd-tree " + sub + " ").encode())
+            hash_tree(h, sub, (".ml", ".mli"))
+    if os.path.exists(os.path.join("_build", "ocaml-sa-libraries",
+                                   "notty.cmi")):
+        h.update(b"cwd-tree library-cmi ")
+        hash_tree(h, os.path.join("_build", "ocaml-sa-libraries"),
+                  (".cmi",))
     return h.hexdigest()
 
 
