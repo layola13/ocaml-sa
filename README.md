@@ -816,6 +816,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tracked_extension_surface_audit.py 跟踪扩展名面
   （扩展名恰十七种/稀有扩展名确数与落点/cmi-cmo 与 sa-out
   配对/无扩展名、多点名、点文件确集）
+- scripts/tracked_hyphen_surface_audit.py 跟踪连字符面
+  （连字符恰二十六件落点确集/目录段零连字符/.ml/.mli/.json
+  零连字符/多连字符恰两件）
 - scripts/tracked_executable_surface_audit.py 跟踪执行位面
   （执行位恰二十四件逐件对齐/.sh 全执行/非脚本零执行/
   shebang 与扩展名相符）

@@ -98,6 +98,7 @@ jobs:
           python3 scripts/tracked_duplicate_surface_audit.py
           python3 scripts/tracked_extension_surface_audit.py
           python3 scripts/tracked_executable_surface_audit.py
+          python3 scripts/tracked_hyphen_surface_audit.py
           python3 scripts/tracked_line_surface_audit.py
           python3 scripts/tracked_path_surface_audit.py
           python3 scripts/tracked_size_surface_audit.py
