@@ -344,6 +344,20 @@ cmi 调试/二分开关：OCAML_SA_CMI_CACHE=1 让 forkserver 预载
 worker 实际载入的 persistent units 到该文件，空为关；
 OCAML_SA_NO_CMI_STAT=1 强制每次全哈希校验 .cmi 缓存命中、
 不信 stat stamp（大小/mtime/inode/device），做 A/B 二分时用。
+诊断/剖析开关（追编译时间、越过 OCAML_SA_TIMING 的阶段粗账时
+用）：OCAML_SA_PROFILE=path 在 unit worker 内 SIGPROF 采样，
+每样本带 section、40 帧，worker 退出时追加到该路径；
+OCAML_SA_PROFILE_MS 是采样间隔毫秒默认 4，写错静默回落 4ms、
+不响亮报错，设时自己核拼写；OCAML_SA_DCE_PROFILE=path 是
+DCE summary worker 内的同形采样，固定 2ms、12 帧；
+OCAML_SA_DCE_TIMING=1 打 DCE 分相计时（cpu/wall/alloc）到
+stderr，OCAML_SA_DCE_SUBTIMING=1 再拆 summary worker 子相账；
+OCAML_SA_DCE_STATS=1 等同 --dce-stats，打消除统计到 stderr；
+OCAML_SA_BACKWARD_DEBUG=1 逐函数打 br+label 拷贝被拒原因
+计数，只诊断、不改语义；OCAML_SA_SPAWN_CENSUS=path 追加
+每 fork 调用点一条记录（spawn 变换本身仍禁用，只计数），
+缓存命中单元不计、须冷跑才数得全。路径类空为关、只追加不截断，
+布尔类未设/空/=0 为关。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -647,6 +661,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/design_record_claim_audit.py 设计记录读数年代
   与索引声称一致
 - scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
+- scripts/diagnostic_knob_claim_audit.py 八个诊断/剖析开关声称与前端一致
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/examples_catalog_audit.py 示例目录与盘上、README、

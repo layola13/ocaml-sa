@@ -46,6 +46,7 @@ jobs:
           python3 scripts/design_notes_claim_audit.py
           python3 scripts/design_record_claim_audit.py
           python3 scripts/design_roadmap_claim_audit.py
+          python3 scripts/diagnostic_knob_claim_audit.py
           python3 scripts/docs_catalog_audit.py
           python3 scripts/env_knob_audit.py
           python3 scripts/examples_catalog_audit.py
