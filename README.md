@@ -404,6 +404,26 @@ OCAML_SA_NO_TICK_SLIM=1 tick 恢复 sle 形状（运行时站点恒瘦形）。
 默认 8、=0 关，须非负整数、写错响亮报错。全族进 frontend cache
 环境键，翻开关热编不会串档回旧设置。
 
+流水线开关（同二进制 A/B 与后端能力门）：OCAML_SA_EXITS 是后端
+exit 能力名单（逗号分隔 signals、sigmask、itimer、ioctl、pty_fd、
+term_restore），未设时除 itimer 外五项默认开，设了以名单为准
+（空名单全关），写错名字响亮报错 exit 2，与 --exits 同校验。
+OCAML_SA_SHAPE_DCE 是唯一默认开的布尔开关，只有 =0 关 shape
+DCE（其余值都开）。其余 NO_* 布尔拼写同上（未设、空或 =0 为关，
+要关设 =1）：OCAML_SA_NO_STATE_BLOBS=1 强制 shape 状态 blob
+加载时全解码、OCAML_SA_NO_INDEX_STREAM=1 索引物化不流式、
+OCAML_SA_NO_SPLICE_POSITIONAL=1 splice 恢复逐项名字查找、
+OCAML_SA_NO_SPLIT_SPLICE=1 强制 split stream 版本 1、
+OCAML_SA_NO_META_INDEX=1 关 .cmi meta 索引、
+OCAML_SA_NO_WORKER_POOL=1 worker 恢复从父进程 fork、
+OCAML_SA_NO_SPLIT_INDEX=1 splitter 不用分区/条目索引。
+OCAML_SA_WORKER_SPACE_OVERHEAD 覆盖 worker 与 bundle 子进程的
+Gc space_overhead（默认无 OCAMLRUNPARAM 时 1000，写错静默忽略、
+不响亮报错）。OCAML_SA_SPLIT_TIMING=1 打印 splitter 分阶段
+墙钟。EXITS、SHAPE_DCE 与四个 NO_SPLIT_SPLICE/NO_STATE_BLOBS/
+NO_SPLICE_POSITIONAL/NO_INDEX_STREAM 进 frontend cache 环境键，
+翻开关热编不串档；其余五项只影响当次进程形状或计时，不进键。
+
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
 remembered 256MiB、marshal 8GiB+2GiB×3、主栈 512MiB）缩到
@@ -731,6 +751,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
+- scripts/pipeline_knob_claim_audit.py 流水线开关与 EXITS
+  能力名单声称与前端、splitter 一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
 - scripts/readable_names_claim_audit.py readable-names 开关
   声称与前端一致
