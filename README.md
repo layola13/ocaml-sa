@@ -841,6 +841,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   顶层九类下限）
 - scripts/tracked_path_surface_audit.py 跟踪路径面（ASCII/无空格/
   无大小写冲突/模式集/无符号链接与子模块）
+- scripts/tracked_portable_audit.py 跟踪可移植名面（Windows
+  保留设备名零/目录与 basename 大小写变体零/字符集确集）
 - scripts/tracked_size_surface_audit.py 跟踪体积/类型面（总量与
   超阈文件集/扩展名集/顶层集恰为钉住的现集）
 - scripts/tracked_small_surface_audit.py 跟踪极小文件面
