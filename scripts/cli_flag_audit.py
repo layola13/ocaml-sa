@@ -23,12 +23,12 @@ This audit pins the agreements:
 - The loud-error arms stay: missing option argument names the
   option, -- ends option parsing, --exits= is accepted,
   --dce-only refuses several inputs, unknown options exit 2.
-- compile.sh validates its three documented shapes before the
+- compile.sh validates its documented shapes before the
   dune build, and the validation actually behaves: --help exits
   0, unknown/extra/missing-value shapes exit 2 naming the
   problem.  Only shapes that die in validation are run, so the
   audit never builds anything.
-- README keeps documenting the three compile.sh shapes.
+- README keeps documenting the compile.sh shapes.
 
 Run: python3 scripts/cli_flag_audit.py   (exit 0 = all green)
 """
@@ -112,6 +112,8 @@ for args, want_rc, want_text in [
     (["--help"], 0, "usage: ./compile.sh"),
     (["-h"], 0, "usage: ./compile.sh"),
     (["--separate", "--help"], 0, "usage: ./compile.sh"),
+    (["--chunks-only", "--help"], 0, "--chunks-only cuts"),
+    (["--chunks-only", "--bogus"], 2, "unknown option: --bogus"),
     (["--bogus"], 2, "unknown option: --bogus"),
     (["prog.ml", "extra.ml"], 2, "unexpected argument: extra.ml"),
     (["prog.ml", "-o"], 2, "-o needs an output path"),
@@ -130,7 +132,8 @@ for args, want_rc, want_text in [
 
 for shape in ["./compile.sh prog.ml -o prog",
               "./compile.sh --project DIR -o prog",
-              "./compile.sh --separate --project DIR -o prog"]:
+              "./compile.sh --separate --project DIR -o prog",
+              "./compile.sh --chunks-only --project DIR -o prog"]:
     check("README documents %s" % shape, shape in readme)
 
 print()

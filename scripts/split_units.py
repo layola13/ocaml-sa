@@ -193,6 +193,19 @@ page-cache IO, not computation.
 usage: split_units.py (PROG.sa | -) --backend PATH --out PROG
                       [--dir DIR] [--jobs N] [--budget-lines N]
                       [--budget-funcs N] [--stats]
+       split_units.py (PROG.sa | -) --chunks-only --out PROG
+                      [--dir DIR] [--budget-lines N]
+                      [--budget-funcs N] [--stats]
+
+--chunks-only is the supply shape for a non-asm backend (ruili's
+emit_c, docs/SEPARATE-SUPPLY.md): cut the chunks and write
+manifest.json, run no backend, link nothing, write no build
+stamp. The chunks land in <out>.chunks unless --dir says
+otherwise, so a supply run never rewrites the .sa files or the
+manifest of the linked build's <out>.units beside it. No
+--backend is needed (the consumer's machine may not have one);
+passing one anyway lets chunk stamps from a linked build hit,
+so unchanged chunk files are not rewritten.
 """
 import argparse
 import bisect
@@ -1926,6 +1939,7 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
             "cached": cached, "stubs_removed": stubs,
         })
     doc = {"source": "<stream>" if a.sa == "-" else os.path.basename(a.sa), "items_from": source,
+           "chunks_only": bool(getattr(a, "chunks_only", False)),
            "budget_lines": a.budget_lines, "budget_funcs": a.budget_funcs,
            "jobs": jobs, "linker": linker, "asm_mode": mode,
            "runtime_prelude": prelude_info,
@@ -1938,7 +1952,18 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
               indent=1)
     for n in notes:
         sys.stderr.write("ocaml-sa: separate: %s\n" % n)
-    if a.stats:
+    if a.stats and getattr(a, "chunks_only", False):
+        biggest = max(manifest, key=lambda m: m["sa_lines"])
+        sys.stderr.write(
+            "ocaml-sa: chunks-only: %d chunks (%d units), %d functions, "
+            "biggest chunk %s at %d .sa lines / %d functions, split %.2fs, "
+            "wall %.2fs, %d chunks cached, items from %s, in %s\n"
+            % (len(manifest), len({m["unit"] for m in manifest if m["unit"]}),
+               sum(m["functions"] for m in manifest), biggest["name"],
+               biggest["sa_lines"], biggest["functions"], t_split,
+               doc["total_s"],
+               sum(1 for m in manifest if m["cached"]), source, directory))
+    elif a.stats:
         biggest = max(manifest, key=lambda m: m["sa_lines"])
         sys.stderr.write(
             "ocaml-sa: separate: %d objects (%d units), %d functions, "
@@ -1964,7 +1989,15 @@ def write_manifest(a, chunks, results, notes, source, jobs, t_split,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("sa")
-    ap.add_argument("--backend", required=True)
+    ap.add_argument("--backend",
+                    help="the asm backend; required unless "
+                         "--chunks-only, where it is optional and "
+                         "only lets linked-build chunk stamps hit")
+    ap.add_argument("--chunks-only", action="store_true",
+                    help="cut chunks and manifest.json only: no "
+                         "backend, no link, no build stamp; chunks "
+                         "land in <out>.chunks unless --dir says "
+                         "otherwise (docs/SEPARATE-SUPPLY.md)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--dir")
     ap.add_argument("--backend-cache-dir",
@@ -1982,8 +2015,18 @@ def main():
                     default=os.environ.get("OCAML_SA_SEPARATE_STATS")
                     not in (None, "", "0"))
     a = ap.parse_args()
+    if not a.chunks_only and not a.backend:
+        ap.error("--backend is required unless --chunks-only")
+    if a.chunks_only and a.backend_cache_dir:
+        ap.error("--backend-cache-dir has no meaning with "
+                 "--chunks-only (no backend runs)")
     jobs = a.jobs or min(4, os.cpu_count() or 1)
-    directory = a.dir or (a.out + ".units")
+    # A supply run gets its own directory by default: rewriting
+    # the linked build's <out>.units chunk files and manifest
+    # under different budgets would leave that build's stamps
+    # describing files nobody compiled.
+    directory = a.dir or (a.out + (".chunks" if a.chunks_only
+                                   else ".units"))
     os.makedirs(directory, exist_ok=True)
     t0 = time.time()
     # The inputs every chunk identity carries beside the chunk's
@@ -1994,11 +2037,16 @@ def main():
     # quietly outliving the setting that built them.
     constprop = os.environ.get("SA_NO_CONSTPROP", "")
     mode = asm_mode()
-    linker = choose_linker()
-    st0 = os.stat(a.backend)
+    linker = None if a.chunks_only else choose_linker()
+    # Chunks-only without a backend still needs a stamp identity
+    # to compose chunk digests from; the placeholder never matches
+    # a linked build's stamp, so such a run rewrites every chunk
+    # file instead of trusting one it cannot name. Passing
+    # --backend restores the linked build's identity and its hits.
+    backend_id = (backend_identity(a.backend, os.stat(a.backend))
+                  if a.backend else "chunks-only")
     stamp_inputs = json.dumps(
-        [backend_identity(a.backend, st0), sa_env_items(),
-         mode]).encode()
+        [backend_id, sa_env_items(), mode]).encode()
     # The linker is in the build stamp's tail, not in chunk
     # identities: switching it must relink, not rebuild objects
     # that did not change, and not reuse the other linker's binary
@@ -2006,11 +2054,12 @@ def main():
     # spelled the same in scripts/frontend_cache.py's hot cutoff.
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     stamp_digest = hashlib.sha256(
-        version_stamp.stamp_string(here, a.backend).encode()
+        version_stamp.stamp_string(
+            here, a.backend or "chunks-only").encode()
     ).hexdigest()[:16]
     stamp_tail = ("%s %d %d constprop=%s saenv=%s ld=%s mode=%s "
                   "stamp=%s") % (
-        backend_identity(a.backend, st0),
+        backend_id,
         a.budget_lines, a.budget_funcs, constprop, sa_env_digest(),
         linker, mode, stamp_digest)
     stamp_path = os.path.join(directory, ".build-stamp")
@@ -2134,7 +2183,7 @@ def main():
     # input has no whole-program digest to cut off on -- that hash
     # is what streaming removed -- and cuts off one layer down,
     # where unchanged chunk digests skip ld.
-    if (not streamed and os.path.exists(a.out)
+    if (not a.chunks_only and not streamed and os.path.exists(a.out)
             and os.path.exists(stamp_path)
             and open(stamp_path).read().strip() == build_stamp
             and os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")):
@@ -2317,9 +2366,15 @@ def main():
                       sa_lines=sa_lines)
         chunk_digests.append((ch["name"], digest))
         stamp_file = path[:-3] + ".stamp"
+        # Chunks-only does not need the object to trust the chunk
+        # file: the stamp beside it was written by a linked build
+        # that compiled exactly this digest. It still needs the
+        # .sa itself -- a deleted chunk file is rewritten, never
+        # described by the manifest as if it were there.
         if (os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")
                 and os.path.exists(path)
-                and os.path.exists(path[:-3] + ".o")
+                and (a.chunks_only
+                     or os.path.exists(path[:-3] + ".o"))
                 and os.path.exists(stamp_file)
                 and open(stamp_file).read().strip() == digest):
             results[ch["name"]] = (0.0, True, 0.0, [], None)
@@ -2339,9 +2394,16 @@ def main():
             for piece in pieces:
                 f.write(piece)
                 f.write(b"\n")
-        work.append((ch["sa_lines"],
-                     (ch["name"], ch["runtime"], func_names, path,
-                      all_extern_names(), digest, mode)))
+        if a.chunks_only:
+            # The chunk file is the product; no backend work, and
+            # no stamp either -- a stamp is a linked build's claim
+            # that an object exists for this digest, and writing
+            # one here would make that claim false.
+            results[ch["name"]] = (0.0, False, 0.0, [], None)
+        else:
+            work.append((ch["sa_lines"],
+                         (ch["name"], ch["runtime"], func_names, path,
+                          all_extern_names(), digest, mode)))
     mark("chunks")
     if split_timing:
         for (l0, t_a), (l1, t_b) in zip(marks, marks[1:]):
@@ -2361,7 +2423,11 @@ def main():
         for name, digest in chunk_digests:
             mh.update(("%s %s\n" % (name, digest)).encode())
         build_stamp = "%s %s" % (mh.hexdigest(), stamp_tail)
-    if (not work and os.path.exists(a.out)
+    if a.chunks_only:
+        backend_batch = {"wall_s": 0.0, "work_s": 0.0, "hits": 0,
+                         "misses": 0, "files": 0, "fallbacks": []}
+        t_ld, prelude_info = 0.0, None
+    elif (not work and os.path.exists(a.out)
             and os.path.exists(stamp_path)
             and open(stamp_path).read().strip() == build_stamp
             and os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")):
@@ -2379,6 +2445,26 @@ def main():
             prelude=lambda: build_runtime_prelude(
                 a, directory, prelude_pieces(), all_extern_names(),
                 stamp_inputs))
+    if a.chunks_only:
+        # A chunk the previous supply run wrote and this one does
+        # not is stale supply: a consumer globbing the directory
+        # would feed emit_c a unit the program no longer has.
+        # Only files the previous manifest claimed are removed,
+        # and only their .sa -- objects and stamps belong to
+        # linked builds and are not this run's to delete.
+        prev_path = os.path.join(directory, "manifest.json")
+        if os.path.exists(prev_path):
+            try:
+                prev = json.load(open(prev_path))
+            except (ValueError, OSError):
+                prev = {}
+            current = {ch["name"] for ch in chunks}
+            for old in prev.get("chunks", []):
+                name = old.get("name")
+                if name and name not in current:
+                    stale = os.path.join(directory, name + ".sa")
+                    if os.path.exists(stale):
+                        os.remove(stale)
     write_manifest(a, chunks, results, notes, source, jobs, t_split,
                    t_ld, backend_batch, directory, t0, linker, mode,
                    prelude_info)

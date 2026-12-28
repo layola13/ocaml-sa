@@ -284,6 +284,7 @@ startup.tui_enter 和 build_data.light.mutex_wait 两行。
     ./compile.sh prog.ml -o prog              # 单文件：OCaml -> SA -> ASM -> 可执行文件
     ./compile.sh --project DIR -o prog        # 多文件工程（DIR 顶层 .ml/.mli，ocamldep 定序）
     ./compile.sh --separate --project DIR -o prog   # 大程序用分离链接
+    ./compile.sh --chunks-only --project DIR -o prog   # 只切 prog.chunks/ 供非 asm 后端，不链接
     ./_build/default/bin/main.exe --version   # 前端版本
 
 项目模式下 .mli 接口不匹配报的是官方诊断：stock ocamlc 先写

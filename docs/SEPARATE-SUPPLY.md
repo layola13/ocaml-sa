@@ -15,22 +15,41 @@ RSS 约 4.2GB 无产物。separate 把这件事变成逐 chunk 喂：单 chunk �
 
 ## 一、怎么拿到 chunk
 
-两条现成路径，产物同形：
+三条现成路径，chunk 与清单同形：
 
-1. **separate 构建的 units 目录**（推荐，清单现成）：
+1. **纯供料 `--chunks-only`**（推荐，2026-12-28 落地）：
+   `./compile.sh --chunks-only --project DIR -o prog`（单文件
+   `./compile.sh --chunks-only prog.ml -o prog` 同理）只切 chunk，
+   不跑 asm 后端、不链接，产物在 `prog.chunks/` 下：每个 chunk 一份
+   `<chunk名>.sa`，外加 `manifest.json` 清单，命令回显 `prog.chunks`
+   一行。工程形状走流式 partition 直切，不写整 `.sa`，也不查热
+   cutoff（那回答的是「二进制是否最新」，供料要的是 chunk 目录
+   真被写出来）；单文件形状整 `.sa` 留在 `prog.sa` 旁。模式 flag
+   是 last-wins：`--chunks-only --separate` 回到链接构建，
+   `--separate --chunks-only` 是供料。直接跑 splitter 同理：
+   `python3 scripts/split_units.py PROG.sa --chunks-only --out PROG`
+   （流式输入把 `PROG.sa` 换成 `-`；`--dir DIR` 指定目录，缺省
+   `<out>.chunks`，与链接构建的 `<out>.units` 分开，供料不改写
+   链接构建的 chunk 文件与清单）。`--chunks-only` 不需要
+   `--backend`（消费方机器上可以没有 asm 后端）；带上 `--backend`
+   时链接构建的 chunk stamp 可命中、未变的 chunk 文件不重写，
+   不带则每份 chunk 文件都重写。供料不写 build stamp、不写 chunk
+   stamp（stamp 是「此 digest 已有 object」的链接构建声明），
+   上一份清单里有、这一份没有的 chunk `.sa` 会被清掉，glob 目录
+   的消费方不会吃到程序已没有的单元。`--backend-cache-dir` 与
+   `--chunks-only` 同给响亮报错（没有后端在跑）。
+2. **separate 构建的 units 目录**（顺带要 asm 二进制时）：
    `./compile.sh --separate --project DIR -o prog` 后，chunk 在
-   `prog.units/` 下：每个 chunk 一份 `<chunk名>.sa`，外加 `manifest.json`
-   清单。注意这条路会顺带跑 asm 后端并链接出 `prog`；chunk `.sa` 与清单
-   是构建的副产物，emit_c 直接消费它们即可，不必等链接。
-   单文件形状 `./compile.sh --separate prog.ml -o prog` 同理。
-   环境开关 `OCAML_SA_SEPARATE=1` 等价于 `--separate`（`=0` 为关）。
-2. **保留整 SA + index**（要自己切时）：`OCAML_SA_KEEP_SA=1` 时 separate
-   不走流式，整 `.sa` 与同名 `.sa.idx` 留在二进制旁；或直接跑
+   `prog.units/` 下，清单同形；这条路顺带跑 asm 后端并链接出
+   `prog`。单文件形状 `./compile.sh --separate prog.ml -o prog`
+   同理。环境开关 `OCAML_SA_SEPARATE=1` 等价于 `--separate`
+   （`=0` 为关）。
+3. **保留整 SA + index**（要自己切时）：`OCAML_SA_KEEP_SA=1` 时
+   separate 不走流式，整 `.sa` 与同名 `.sa.idx` 留在二进制旁；
+   或直接跑
    `python3 scripts/split_units.py PROG.sa --backend PATH --out PROG`
-   （`--dir DIR` 指定 units 目录，缺省 `<out>.units`）。splitter 目前
-   强制要 `--backend` 并完成 asm 链接，没有「只切 chunk 不链接」的模式；
-   ruili 若需要纯供料模式（省掉 asm 那一遍），回中继说一声，komodo 加
-   `--chunks-only`，不让 emit_c 为拿 chunk 先付一遍 asm。
+   完成链接构建（`--dir DIR` 指定 units 目录，缺省 `<out>.units`；
+   不带 `--chunks-only` 时 `--backend` 必填，缺了响亮报错）。
 
 预算：chunk 同时受行数与函数数约束，缺省 `OCAML_SA_UNIT_LINES=60000`、
 `OCAML_SA_UNIT_FUNCS=800`（splitter 的 `--budget-lines` / `--budget-funcs`
@@ -73,8 +92,10 @@ RSS 约 4.2GB 无产物。separate 把这件事变成逐 chunk 喂：单 chunk �
 ## 三、manifest.json 清单字段
 
 顶层：`source`（整 SA 文件名，流式时为 `<stream>`）、`items_from`
-（`partition` / `index` / `text`，说明划分从哪来）、`budget_lines`、
-`budget_funcs`、`jobs`、`linker`、`asm_mode`、`runtime_prelude`、`notes`
+（`partition` / `index` / `text`，说明划分从哪来）、`chunks_only`
+（布尔，这份清单是不是纯供料切的）、`budget_lines`、
+`budget_funcs`、`jobs`、`linker`（供料时为 null）、`asm_mode`、
+`runtime_prelude`、`notes`
 （孤儿/共享等说明数组）、`chunks`、`split_s`、`ld_s`、`backend_batch`、
 `total_s`。emit_c 需要的是 `budget_lines`、`budget_funcs`、`notes`、`chunks`，
 其余是 asm 路径的账，可忽略。
@@ -119,8 +140,9 @@ RSS 约 4.2GB 无产物。separate 把这件事变成逐 chunk 喂：单 chunk �
   const span 表、函数表（name id + span）、init 与 segment 的 name id 表。
   预算与请求不一致、或任何偏移越界，splitter 拒绝该 index 并退回读文本。
 
-emit_c 的建议接法：先用路径一的 units 目录加清单逐 chunk 喂（零新代码），
-TU 大小用 `OCAML_SA_UNIT_LINES` / `OCAML_SA_UNIT_FUNCS` 调；跑通 ococ 后
-若 asm 那一遍的成本碍事，再要 `--chunks-only` 或直接吃版本 4 流。
+emit_c 的建议接法：用路径一的 `--chunks-only` 供料目录加清单逐 chunk
+喂（零新代码，不付 asm 那一遍），TU 大小用 `OCAML_SA_UNIT_LINES` /
+`OCAML_SA_UNIT_FUNCS` 调；跑通 ococ 后若还想省前端流式那一遍，
+再直接吃版本 4 流。
 chunk 内的 extern 全集、foreign 名单、init 名单都在清单里，emit_c 不需要
 为了拿这些再全量扫一遍整 SA——那正是 103531 里 4.2GB 驻留的来源。

@@ -4,6 +4,8 @@
 #        ./compile.sh --project DIR [-o prog]
 #        ./compile.sh --separate --project DIR [-o prog]
 #        ./compile.sh --separate prog.ml [-o prog]
+#        ./compile.sh --chunks-only --project DIR [-o prog]
+#        ./compile.sh --chunks-only prog.ml [-o prog]
 #
 # A project is the .ml and .mli files at the top of DIR. ocamldep
 # decides the order and reports dependency cycles with the official
@@ -172,17 +174,30 @@ esac
 # file name, an unknown flag likewise, extra arguments were
 # silently ignored, and a missing -o/--project value died on
 # set -u -- all after a fresh tree had already paid for a build.
-# The three shapes in the header are the whole surface.
+# The shapes in the header are the whole surface.
 usage() {
-  echo "usage: ./compile.sh [--separate|--single] prog.ml [-o prog]"
-  echo "       ./compile.sh [--separate|--single] --project DIR [-o prog]"
+  echo "usage: ./compile.sh [--separate|--single|--chunks-only] prog.ml [-o prog]"
+  echo "       ./compile.sh [--separate|--single|--chunks-only] --project DIR [-o prog]"
+  echo "       --chunks-only cuts prog.chunks/ (chunk .sa files plus"
+  echo "       manifest.json) for a non-asm backend and links nothing"
 }
 die() { echo "compile.sh: $*" >&2; usage >&2; exit 2; }
 SEPARATE="${OCAML_SA_SEPARATE:-}"
+CHUNKS_ONLY=""
 # Boolean knobs: unset, empty, or 0 is off (env-knob audit 2026-12-28).
 if [ "$SEPARATE" = "0" ]; then SEPARATE=""; fi
-while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
-  if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
+# Mode flags are last-wins, as --separate/--single already were:
+# --chunks-only is separate cutting without the asm backend or
+# the link (supply for a non-asm backend, docs/SEPARATE-SUPPLY.md),
+# so it sets SEPARATE too, and a later --separate or --single
+# takes the supply shape back off.
+while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ] \
+   || [ "${1:-}" = "--chunks-only" ]; do
+  case "$1" in
+    --separate) SEPARATE=1; CHUNKS_ONLY="" ;;
+    --single) SEPARATE=""; CHUNKS_ONLY="" ;;
+    --chunks-only) SEPARATE=1; CHUNKS_ONLY=1 ;;
+  esac
   shift
 done
 MODE=""; IN=""; DIR=""; OUT=""
@@ -353,6 +368,19 @@ if [ "$MODE" = project ]; then
                   --unit-cache "$BUILD/.unit-cache" --deps "$BUILD/.deps"
                   --digests "$BUILD/.digests.tsv" "${CMI_DIR_ARGS[@]}"
                   -I "$BUILD" "${MLS[@]}" --split-stream)
+    if [ -n "$CHUNKS_ONLY" ]; then
+      # Supply run: stream the partition straight into the
+      # splitter's chunks-only cut. No backend is named (the
+      # consumer's machine may not have one), no hot cutoff is
+      # consulted -- that cutoff answers "is the binary current",
+      # and this run's product is the chunk directory, which it
+      # must actually write -- and no frontend key is promoted,
+      # so a later linked build still validates its own cutoff.
+      "${FRONTEND_CMD[@]}" | python3 "$HERE/scripts/split_units.py" - \
+        --chunks-only --out "$OUT"
+      echo "$OUT.chunks"
+      exit 0
+    fi
     set +e
     python3 "$HERE/scripts/frontend_cache.py" --here "$HERE" \
       --out "$OUT" --check "$BUILD/.frontend-key" \
@@ -382,7 +410,16 @@ else
   prepare_libraries "$IN"
   "$HERE/_build/default/bin/main.exe" "$IN" -o "$OUT.sa"
 fi
-if [ -n "$SEPARATE" ]; then
+if [ -n "$CHUNKS_ONLY" ]; then
+  # Single file, or a project under OCAML_SA_KEEP_SA=1: the whole
+  # .sa is already beside the output, cut it supply-style and
+  # link nothing. The .sa stays -- it is the index's pair and
+  # the consumer may want the whole file as well as the chunks.
+  python3 "$HERE/scripts/split_units.py" "$OUT.sa" \
+    --chunks-only --out "$OUT"
+  echo "$OUT.chunks"
+  exit 0
+elif [ -n "$SEPARATE" ]; then
   python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT" \
     "${BACKEND_CACHE_ARGS[@]}"
 else
