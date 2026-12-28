@@ -548,6 +548,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
+- scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里

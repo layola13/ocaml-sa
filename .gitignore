@@ -14,3 +14,10 @@ test/_work_compile_perf/
 test/_work_dce_cache/
 test/_work_chunk_identity/
 test/_work_spawn/
+test/_work_aes_gcm/
+test/_work_bundle_overlap/
+test/_work_cmi_repro/
+test/_work_content_digest/
+test/_work_prefix_scope/
+test/_work_shape_dce/
+test/_work_shape_projection/
