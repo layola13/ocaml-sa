@@ -79,7 +79,12 @@ ENV_KEYS = ["OCAML_SA_DCE", "OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_S
             "OCAML_SA_SHADOW_ZERO_HELPER_MIN", "OCAML_SA_FIELD_COPY_MIN",
             "OCAML_SA_READABLE_NAMES", "OCAML_SA_SHAPE_DCE",
             "OCAML_SA_STDLIB", "OCAML_SA_LIBRARIES",
-            "OCAML_SA_LIBRARY_CMI"]
+            "OCAML_SA_LIBRARY_CMI",
+            # env-knob audit 2026-12-28: DCE/emission switches that
+            # change the .sa (or its partition) and were missing, so
+            # a hot build replayed the old setting.
+            "OCAML_SA_NO_SPLIT_SPLICE", "OCAML_SA_NO_STATE_BLOBS",
+            "OCAML_SA_NO_SPLICE_POSITIONAL", "OCAML_SA_NO_INDEX_STREAM"]
 
 
 def digest_file(h, path):
@@ -150,8 +155,8 @@ def check(a, cmd, t0):
     key = compute_key(a, cmd)
     with open(a.check + ".pending", "w") as f:
         f.write(key + "\n")
-    timing = bool(os.environ.get("OCAML_SA_TIMING"))
-    if os.environ.get("OCAML_SA_NO_CACHE"):
+    timing = os.environ.get("OCAML_SA_TIMING") not in (None, "", "0")
+    if os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"):
         return 3
     stored = ""
     if os.path.exists(a.check):
@@ -186,6 +191,7 @@ def check(a, cmd, t0):
             os.environ.get("OCAML_SA_UNIT_FUNCS", "800"),
             os.environ.get("SA_NO_CONSTPROP", ""), sa_env, linker,
             "legacy-strip" if os.environ.get("OCAML_SA_LEGACY_STRIP")
+            not in (None, "", "0")
             else "object+direct-o"
             if os.environ.get("OCAML_SA_DIRECT_O", "1")
             not in ("", "0") else "object", stamp_digest)
@@ -237,12 +243,12 @@ def main():
     t0 = time.time()
     if a.check:
         return check(a, cmd, t0)
-    if os.environ.get("OCAML_SA_NO_CACHE"):
+    if os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"):
         return subprocess.run(cmd).returncode
     key = compute_key(a, cmd)
     os.makedirs(a.cache_dir, exist_ok=True)
     cached = os.path.join(a.cache_dir, key + ".sa")
-    timing = bool(os.environ.get("OCAML_SA_TIMING"))
+    timing = os.environ.get("OCAML_SA_TIMING") not in (None, "", "0")
     def place(src, dst):
         if os.path.exists(dst):
             os.remove(dst)

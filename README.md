@@ -293,7 +293,10 @@ startup.tui_enter 和 build_data.light.mutex_wait 两行。
 默认 4）、OCAML_SA_TIMING=1（每段计时）、OCAML_SA_NO_CACHE=1
 （关两级缓存，量冷编时用）、OCAML_SA_TIER（堆 arena 档位：
 默认/ococ 不动后端 256MiB，sqrequest 64MiB，small 32MiB；
-显式 SA_HEAP_MB 优先于档位）。后端开关 SA_NO_CONSTPROP=1 和
+显式 SA_HEAP_MB 优先于档位）。布尔开关统一拼写：未设、空或
+=0 为关，其余为开（OCAML_SA_NO_FLOAT_UNBOX=0 不关 float 未装箱、
+OCAML_SA_WASM_PROFILE=0 不开 wasm 档，scripts/env_knob_audit.py
+钉住）。后端开关 SA_NO_CONSTPROP=1 和
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 里），不要随手改，改了读数和正确性口径都变。
 

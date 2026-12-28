@@ -198,13 +198,13 @@ def main():
     ap.add_argument("--digests-out")
     ap.add_argument("--digests-tsv-out")
     ap.add_argument("--stats", action="store_true",
-                    default=bool(os.environ.get("OCAML_SA_TIMING")))
+                    default=os.environ.get("OCAML_SA_TIMING") not in (None, "", "0"))
     ap.add_argument("--graph-only", action="store_true",
                     help="dependency graph and source digests only; "
                          "the frontend type-checks each unit once "
                          "and writes its own .cmi")
     ap.add_argument("--no-cache", action="store_true",
-                    default=bool(os.environ.get("OCAML_SA_NO_CACHE")))
+                    default=os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"))
     a = ap.parse_args()
     t0 = time.time()
     jobs = a.jobs or min(4, os.cpu_count() or 1)

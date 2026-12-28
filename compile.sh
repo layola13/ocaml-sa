@@ -180,6 +180,8 @@ esac
 # and OCAML_SA_LEGACY_STRIP=1 keeps the old strip path, both for
 # bisection. The runtime prelude goes through as in every mode.
 SEPARATE="${OCAML_SA_SEPARATE:-}"
+# Boolean knobs: unset, empty, or 0 is off (env-knob audit 2026-12-28).
+if [ "$SEPARATE" = "0" ]; then SEPARATE=""; fi
 while [ "${1:-}" = "--separate" ] || [ "${1:-}" = "--single" ]; do
   if [ "$1" = "--separate" ]; then SEPARATE=1; else SEPARATE=""; fi
   shift
@@ -285,7 +287,7 @@ if [ "${1:-}" = "--project" ]; then
   # docs/SINGLE-TYPING.md has the design and the readings.
   CMI_DIR_ARGS=()
   INC_ARGS=()
-  if [ -n "${OCAML_SA_STOCK_CMI:-}" ]; then
+  if [ -n "${OCAML_SA_STOCK_CMI:-}" ] && [ "${OCAML_SA_STOCK_CMI}" != "0" ]; then
     INC_ARGS=(--include "$BUILD")
   else
     CMI_ARGS+=(--graph-only)
@@ -299,7 +301,7 @@ if [ "${1:-}" = "--project" ]; then
   mapfile -t MLS < "$BUILD/.mls"
   INPUT_ARGS=()
   for f in "${MLS[@]}"; do INPUT_ARGS+=(--input "$f"); done
-  if [ -n "$SEPARATE" ] && [ -z "${OCAML_SA_KEEP_SA:-}" ]; then
+  if [ -n "$SEPARATE" ] && { [ -z "${OCAML_SA_KEEP_SA:-}" ] || [ "${OCAML_SA_KEEP_SA}" = "0" ]; }; then
     # Separate linking is the one path where the splitter is the
     # .sa's only reader, so the whole file is never written: the
     # frontend streams DCE's partition index (version 4: the
@@ -357,7 +359,7 @@ if [ -n "$SEPARATE" ]; then
   python3 "$HERE/scripts/split_units.py" "$OUT.sa" --backend "$SA" --out "$OUT" \
     "${BACKEND_CACHE_ARGS[@]}"
 else
-  if [ -n "${OCAML_SA_NO_CACHE:-}" ]; then
+  if [ -n "${OCAML_SA_NO_CACHE:-}" ] && [ "${OCAML_SA_NO_CACHE}" != "0" ]; then
     "$SA" build-asm "$OUT.sa" -o "$OUT.s"
   else
     # One file goes through bear's batch cache by default at

@@ -43,6 +43,17 @@ let timing_on =
   match Sys.getenv_opt "OCAML_SA_TIMING" with
   | Some ("" | "0") | None -> false
   | Some _ -> true
+
+(* Boolean environment knobs share one spelling everywhere in the
+   frontend, compile.sh, and the splitter: unset, empty, or "0" is
+   off, anything else is on (env-knob audit 2026-12-28).  Presence
+   semantics made OCAML_SA_NO_FLOAT_UNBOX=0 disable float unboxing
+   and OCAML_SA_WASM_PROFILE=0 turn the wasm profile on, the opposite
+   of what the value says; the driver env_on below already spelled
+   it this way, and now every reader does. *)
+let env_flag name =
+  match Sys.getenv_opt name with Some ("" | "0") | None -> false | Some _ -> true
+
 let timing_tbl : (string, float ref * float ref * int ref) Hashtbl.t =
   Hashtbl.create 16
 let timing_order = ref []
@@ -118,7 +129,8 @@ let count_add label n =
    can be trusted. Off, none of this exists: the wrappers install
    only under timing, and a section change is one boolean read. *)
 let accounting_on =
-  timing_on || Sys.getenv_opt "OCAML_SA_PROFILE" <> None
+  timing_on || (match Sys.getenv_opt "OCAML_SA_PROFILE" with
+                 | Some v -> v <> "" | None -> false)
 let type_section = ref "other"
 let with_section label f =
   if not accounting_on then f ()
@@ -1095,7 +1107,7 @@ let func_text f =
    branch in dce.ml). OCAML_SA_NO_VGC_RENAME=1 keeps the [v_gc]
    load for one-binary A/B; the switch is in the unit-cache flags
    key and the frontend cache environment. *)
-let vgc_rename_on = Sys.getenv_opt "OCAML_SA_NO_VGC_RENAME" = None
+let vgc_rename_on = not (env_flag "OCAML_SA_NO_VGC_RENAME")
 
 (* A short literal's length rides as the first byte of its @const
    instead of a fourth call argument: the immediate cost about 5B
@@ -1110,7 +1122,7 @@ let vgc_rename_on = Sys.getenv_opt "OCAML_SA_NO_VGC_RENAME" = None
    .sa readers pin. OCAML_SA_NO_LIT_HDR=1 restores the old form
    for one-binary A/B; the switch is in the unit-cache flags key
    and the frontend cache environment. *)
-let lit_hdr_on = Sys.getenv_opt "OCAML_SA_NO_LIT_HDR" = None
+let lit_hdr_on = not (env_flag "OCAML_SA_NO_LIT_HDR")
 
 (* A condition that is a comparison, a short-circuit pair or a [not]
    branches on the raw 0/1 instead of materialising an OCaml bool
@@ -1122,7 +1134,7 @@ let lit_hdr_on = Sys.getenv_opt "OCAML_SA_NO_LIT_HDR" = None
    and untags, exactly as before. OCAML_SA_NO_GEN_COND=1 restores
    the materialising form for one-binary A/B; the switch is in the
    unit-cache flags key. *)
-let gen_cond_on = Sys.getenv_opt "OCAML_SA_NO_GEN_COND" = None
+let gen_cond_on = not (env_flag "OCAML_SA_NO_GEN_COND")
 
 (* Floats without the box, on unless OCAML_SA_NO_FLOAT_UNBOX is set.
    The 2026-12-26 root-cause profile charged a float accumulation
@@ -1139,7 +1151,7 @@ let gen_cond_on = Sys.getenv_opt "OCAML_SA_NO_GEN_COND" = None
    writes it, and an ordinary deref boxes the bits once at that use.
    The switch is in the unit-cache flags key and the frontend
    cache's environment list, like gen_cond's. *)
-let float_unbox_on = Sys.getenv_opt "OCAML_SA_NO_FLOAT_UNBOX" = None
+let float_unbox_on = not (env_flag "OCAML_SA_NO_FLOAT_UNBOX")
 
 let entry_invariants ~state f =
   let b = Buffer.create 128 in
@@ -2128,7 +2140,7 @@ let insert_reloads_inner f text =
    binary; the switch is in the unit-cache flags key and the
    frontend cache's environment list for the same reason the tick
    shape is. *)
-let copy_prop_on = Sys.getenv_opt "OCAML_SA_NO_COPY_PROP" = None
+let copy_prop_on = not (env_flag "OCAML_SA_NO_COPY_PROP")
 
 let copy_prop f text =
   if not copy_prop_on then text
@@ -2433,7 +2445,7 @@ let copy_prop f text =
    OCAML_SA_NO_BACKWARD_COPY=1 keeps every copy; the switch is
    in the unit-cache flags key and the frontend cache's
    environment list, like the forward pass's. *)
-let backward_copy_on = Sys.getenv_opt "OCAML_SA_NO_BACKWARD_COPY" = None
+let backward_copy_on = not (env_flag "OCAML_SA_NO_BACKWARD_COPY")
 
 (* OCAML_SA_BACKWARD_DEBUG=1 prints, per function, why br+label
    interval copies were rejected: the whole-stack census counted
@@ -2441,7 +2453,7 @@ let backward_copy_on = Sys.getenv_opt "OCAML_SA_NO_BACKWARD_COPY" = None
    one, so the guards as the pass sees the pre-reload text need
    counting, not guessing. Diagnostic only; off by default and
    no semantic change either way. *)
-let backward_debug = Sys.getenv_opt "OCAML_SA_BACKWARD_DEBUG" <> None
+let backward_debug = env_flag "OCAML_SA_BACKWARD_DEBUG"
 
 let backward_copy f text =
   if not backward_copy_on then text
@@ -3142,7 +3154,7 @@ let insert_reloads f text =
    the switch is in the unit-cache flags key and the frontend
    cache's environment list for the same reason the tick shape
    is. *)
-let ret1_share = Sys.getenv_opt "OCAML_SA_NO_RET1_SHARE" = None
+let ret1_share = not (env_flag "OCAML_SA_NO_RET1_SHARE")
 
 let return_one f =
   if ret1_share then begin
@@ -3587,7 +3599,23 @@ let exits_enabled : string list ref =
             so it is on like the other four. *)
          [ "signals"; "sigmask"; "ioctl"; "pty_fd"; "term_restore" ]
      | Some v ->
-         List.filter (fun x -> x <> "") (String.split_on_char ',' v))
+         (* Same validation as --exits below: a typo here silently
+            dropped every backend exit, which looks exactly like a
+            backend that never landed them (env-knob audit
+            2026-12-28). *)
+         let names =
+           List.filter (fun x -> x <> "") (String.split_on_char ',' v)
+         in
+         List.iter
+           (fun n ->
+              if not (List.mem_assoc n exit_capabilities) then begin
+                Printf.eprintf
+                  "ocaml-sa: unknown backend exit %s (known: %s)\n" n
+                  (String.concat ", " (List.map fst exit_capabilities));
+                exit 2
+              end)
+           names;
+         names)
 
 let has_exit name = List.mem name !exits_enabled
 
@@ -3717,7 +3745,7 @@ type functor_info = {
    measurement; the bounce test keeps its older rule either way. *)
 type known_code = string * int * bool * bool * bool
 
-let call_facts = Sys.getenv_opt "OCAML_SA_NO_CALL_FACTS" = None
+let call_facts = not (env_flag "OCAML_SA_NO_CALL_FACTS")
 
 type module_runtime = {
   mr_values : (string * locn * known_code option) list;
@@ -4165,7 +4193,7 @@ let alloc_raw f n tag =
    stencil, which is what the density A/B measures. The switch is
    in the unit-cache flags key and the frontend cache's
    environment list, like the tick shape. *)
-let alloc_helper_on = Sys.getenv_opt "OCAML_SA_NO_ALLOC_HELPER" = None
+let alloc_helper_on = not (env_flag "OCAML_SA_NO_ALLOC_HELPER")
 
 (* Tag-specialised alloc helpers, on unless
    OCAML_SA_NO_BLK_TAG_VARIANT is set. The 2026-12-26 census of
@@ -4189,7 +4217,7 @@ let alloc_helper_on = Sys.getenv_opt "OCAML_SA_NO_ALLOC_HELPER" = None
    The switch is in the unit-cache flags key and the frontend cache's environment
    list, like the alloc helper's. *)
 let blk_tag_variant_on =
-  Sys.getenv_opt "OCAML_SA_NO_BLK_TAG_VARIANT" = None
+  not (env_flag "OCAML_SA_NO_BLK_TAG_VARIANT")
 
 let blk_tag_variants =
   [ (1, 0); (2, 0); (3, 0); (3, 247); (4, 247); (5, 247); (6, 247);
@@ -4224,7 +4252,7 @@ let modify_slot f slot v =
    collects and never raises, same contract as modify_st, and
    DCE reads it as the store it is. The switch is in the
    unit-cache flags key and the frontend cache environment. *)
-let modify_helper_on = Sys.getenv_opt "OCAML_SA_NO_MODIFY_HELPER" = None
+let modify_helper_on = not (env_flag "OCAML_SA_NO_MODIFY_HELPER")
 
 (* The exact-completion fast path in ocaml_apply, on unless
    OCAML_SA_NO_CLOSURE_EXACT is set. A curried group is one code
@@ -4256,7 +4284,7 @@ let modify_helper_on = Sys.getenv_opt "OCAML_SA_NO_MODIFY_HELPER" = None
    prefix. The switch is in the unit-cache flags key and the
    frontend cache environment, like the modify helper's; off, the
    runtime text loses the block whole (see runtime_for_exits). *)
-let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
+let closure_exact_on = not (env_flag "OCAML_SA_NO_CLOSURE_EXACT")
 
 (* The wasm GC profile, on when OCAML_SA_WASM_PROFILE is set at
    frontend time. The native reservations are address-space sized
@@ -4324,7 +4352,7 @@ let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
    live in runtime_for_exits and assert their counts, so a
    constant that moves fails the build loudly instead of silently
    shipping the native reservation to wasm. *)
-let wasm_profile_on = Sys.getenv_opt "OCAML_SA_WASM_PROFILE" <> None
+let wasm_profile_on = env_flag "OCAML_SA_WASM_PROFILE"
 
 let modify f base off v =
   if off = 0 then modify_slot f base v
@@ -4679,7 +4707,7 @@ let raise_value f v =
    measurement; the runtime site keeps the slim shape either way,
    one line. The fresh name and the line count are spent either
    way, for the reason const_reg spends its own. *)
-let tick_slim = Sys.getenv_opt "OCAML_SA_NO_TICK_SLIM" = None
+let tick_slim = not (env_flag "OCAML_SA_NO_TICK_SLIM")
 
 let emit_tick f =
   let b = fresh f in
@@ -6168,8 +6196,13 @@ let line_budget = 700
    the chunker walks into nested structures now. *)
 let fn_limit =
   match Sys.getenv_opt "OCAML_SA_FN_LIMIT" with
-  | Some v -> int_of_string v
   | None -> 2000
+  | Some v -> (
+      match int_of_string_opt v with
+      | Some n when n > 0 -> n
+      | _ ->
+          failwith
+            ("ocaml-sa: OCAML_SA_FN_LIMIT is not a line count: " ^ v))
 (* Tightened again when the signal poll landed: every allocation now
    checks the pending flag, and sweep's outlined helper came back at
    2,038 lines under the old numbers. *)
@@ -34090,9 +34123,18 @@ let () =
       | _ -> None
     in
     let jobs =
+      (* 0 (or unset) is auto, matching split_units.py and
+         project_cmi.py, which read the same variable; anything
+         unparsable or negative is loud instead of silently 4. *)
       match Sys.getenv_opt "OCAML_SA_JOBS" with
-      | Some v -> (match int_of_string_opt v with Some n when n > 0 -> n | _ -> 4)
-      | None -> 4
+      | None | Some "0" -> 4
+      | Some v -> (
+          match int_of_string_opt v with
+          | Some n when n > 0 -> n
+          | _ ->
+              Printf.eprintf
+                "ocaml-sa: OCAML_SA_JOBS is not a job count: %s\n" v;
+              exit 2)
     in
 
     (* Elimination summaries live beside the unit cache, because they
@@ -37155,7 +37197,7 @@ let () =
                OCAML_SA_NO_SPLIT_SPLICE=1 forces version 1, the
                differential switch. *)
             if Dce.index_length index > 0 && Dce.output_has_seg sa
-               && Sys.getenv_opt "OCAML_SA_NO_SPLIT_SPLICE" = None
+               && not (env_flag "OCAML_SA_NO_SPLIT_SPLICE")
             then Dce.output_write_split_stream stdout index sa
             else begin
               Printf.printf "ocaml-sa-split-stream 1 %d %d\n"

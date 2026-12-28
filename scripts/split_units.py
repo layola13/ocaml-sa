@@ -247,7 +247,7 @@ def asm_mode():
     # scripts/frontend_cache.py spells the tail the same way;
     # keep them in step.
     direct = os.environ.get("OCAML_SA_DIRECT_O", "1") not in ("", "0")
-    if os.environ.get("OCAML_SA_LEGACY_STRIP"):
+    if os.environ.get("OCAML_SA_LEGACY_STRIP") not in (None, "", "0"):
         if direct and "OCAML_SA_DIRECT_O" in os.environ:
             die("OCAML_SA_LEGACY_STRIP and OCAML_SA_DIRECT_O are "
                 "both set; direct .o emission lives in object "
@@ -448,7 +448,7 @@ def load_index(index_bytes, sa, sa_digest, sa_len=None):
     grouping. The version in the header is where that negotiation
     happens.
     """
-    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
+    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX") not in (None, "", "0"):
         return None
     try:
         # Bytes end to end, names decoded field by field: 77k items
@@ -576,7 +576,7 @@ def load_partition_index(index_bytes, sa_len, budget_lines, budget_funcs):
     trusted is what version 3 trusted: that the digests and spans
     the frontend composed name the text they claim to.
     """
-    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX"):
+    if not index_bytes or os.environ.get("OCAML_SA_NO_SPLIT_INDEX") not in (None, "", "0"):
         return None
     try:
         nl = index_bytes.index(b"\n")
@@ -1572,7 +1572,7 @@ def run_backend_batch(backend, paths, jobs, cache_dir, mode="object"):
         cmd.append("--object")
         if mode == "object+direct-o":
             cmd.append("--emit-obj")
-    if cache_dir and not os.environ.get("OCAML_SA_NO_CACHE"):
+    if cache_dir and os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0"):
         # Namespace by every SA_* variable: bear's cache key at the
         # e81e0c6 pin names SA_NO_INLINE but not the density
         # switches SA_SLOT_SHARE/SA_IMM32_MOV (compile.sh turns all
@@ -1795,7 +1795,7 @@ def build_runtime_prelude(a, directory, pieces, extern_names,
     digest = h.hexdigest()
     info = {"name": "runtime-prelude", "cached": False,
             "backend_s": 0.0, "as_s": 0.0, "asm_lines": None}
-    if (not os.environ.get("OCAML_SA_NO_CACHE")
+    if (os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")
             and os.path.exists(sa_path) and os.path.exists(o_path)
             and os.path.exists(stamp_file)
             and open(stamp_file).read().strip() == digest):
@@ -1979,7 +1979,8 @@ def main():
     ap.add_argument("--budget-funcs", type=int,
                     default=int(os.environ.get("OCAML_SA_UNIT_FUNCS", "800")))
     ap.add_argument("--stats", action="store_true",
-                    default=bool(os.environ.get("OCAML_SA_SEPARATE_STATS")))
+                    default=os.environ.get("OCAML_SA_SEPARATE_STATS")
+                    not in (None, "", "0"))
     a = ap.parse_args()
     jobs = a.jobs or min(4, os.cpu_count() or 1)
     directory = a.dir or (a.out + ".units")
@@ -2136,7 +2137,7 @@ def main():
     if (not streamed and os.path.exists(a.out)
             and os.path.exists(stamp_path)
             and open(stamp_path).read().strip() == build_stamp
-            and not os.environ.get("OCAML_SA_NO_CACHE")):
+            and os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")):
         # The manifest describes the last build, so it says cached
         # rather than keeping the cold run's timings as if they just
         # happened again.
@@ -2160,7 +2161,7 @@ def main():
     # lump is index parse, partition, waiting for the SA to finish
     # crossing the pipe, and hashing chunks, in proportions a lump
     # cannot show. Wall, not CPU: the drain wait is the point.
-    split_timing = bool(os.environ.get("OCAML_SA_SPLIT_TIMING"))
+    split_timing = os.environ.get("OCAML_SA_SPLIT_TIMING") not in (None, "", "0")
     marks = [("start", time.time())]
 
     def mark(label):
@@ -2316,7 +2317,7 @@ def main():
                       sa_lines=sa_lines)
         chunk_digests.append((ch["name"], digest))
         stamp_file = path[:-3] + ".stamp"
-        if (not os.environ.get("OCAML_SA_NO_CACHE")
+        if (os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")
                 and os.path.exists(path)
                 and os.path.exists(path[:-3] + ".o")
                 and os.path.exists(stamp_file)
@@ -2363,7 +2364,7 @@ def main():
     if (not work and os.path.exists(a.out)
             and os.path.exists(stamp_path)
             and open(stamp_path).read().strip() == build_stamp
-            and not os.environ.get("OCAML_SA_NO_CACHE")):
+            and os.environ.get("OCAML_SA_NO_CACHE") in (None, "", "0")):
         backend_batch = {"wall_s": 0.0, "work_s": 0.0, "hits": 0,
                          "misses": 0, "files": 0, "fallbacks": []}
         t_ld, prelude_info = 0.0, None

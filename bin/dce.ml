@@ -364,7 +364,14 @@ let int_of_digits s =
    own timing says DCE as a lump; this says which part of it a build
    actually paid for, which is the difference between a cache that
    works and one that only looks like it does. *)
-let dce_timing = Sys.getenv_opt "OCAML_SA_DCE_TIMING" <> None
+(* Boolean knobs: unset, empty, or "0" is off, anything else on --
+   the same spelling as bin/main.ml env_flag and compile.sh
+   (env-knob audit 2026-12-28).  OCAML_SA_SHAPE_DCE below is the one
+   default-on knob and keeps its =0-off spelling. *)
+let env_flag name =
+  match Sys.getenv_opt name with Some ("" | "0") | None -> false | Some _ -> true
+
+let dce_timing = env_flag "OCAML_SA_DCE_TIMING"
 
 (* DCE modes, user-set 2026-12-25: [Full] is the default and is
    the pass described at the top of this file whole -- unreachable
@@ -409,7 +416,7 @@ let mode () = !current_mode
    sized, which is how the two sides of the measurement ran out of
    one binary; the kept digest carries the switch, because the two
    settings emit different text from the same span and bitmap. *)
-let shadow_shrink = Sys.getenv_opt "OCAML_SA_NO_SHADOW_SHRINK" = None
+let shadow_shrink = not (env_flag "OCAML_SA_NO_SHADOW_SHRINK")
 
 (* Slots whose lifetimes never overlap share one slot, on top of the
    shrink. The classifier colours them where the danger sets are
@@ -417,7 +424,7 @@ let shadow_shrink = Sys.getenv_opt "OCAML_SA_NO_SHADOW_SHRINK" = None
    OCAML_SA_NO_SHADOW_REUSE=1 makes emission ignore it and compact
    alone, which is how the two sides of that measurement ran out of
    one binary with the same summaries. *)
-let shadow_reuse = Sys.getenv_opt "OCAML_SA_NO_SHADOW_REUSE" = None
+let shadow_reuse = not (env_flag "OCAML_SA_NO_SHADOW_REUSE")
 
 (* The push itself, written out at the entry for frames up to a
    threshold. Compaction and reuse narrowed ococ's frames 60% and
@@ -434,7 +441,7 @@ let shadow_reuse = Sys.getenv_opt "OCAML_SA_NO_SHADOW_REUSE" = None
    which is how the two sides of the measurement ran out of one
    binary; OCAML_SA_SHADOW_INLINE_MAX moves the threshold for the
    same reason, and the kept digest carries both. *)
-let shadow_inline = Sys.getenv_opt "OCAML_SA_NO_SHADOW_INLINE" = None
+let shadow_inline = not (env_flag "OCAML_SA_NO_SHADOW_INLINE")
 
 let shadow_inline_max =
   match Sys.getenv_opt "OCAML_SA_SHADOW_INLINE_MAX" with
@@ -471,7 +478,7 @@ let shadow_inline_max =
    which the zeroing is wide enough to go back to memset inside
    the helper, the same pricing the inline threshold already
    carried. *)
-let shadow_outline = Sys.getenv_opt "OCAML_SA_NO_SHADOW_OUTLINE" = None
+let shadow_outline = not (env_flag "OCAML_SA_NO_SHADOW_OUTLINE")
 
 let shadow_outline_max =
   match Sys.getenv_opt "OCAML_SA_SHADOW_OUTLINE_MAX" with
@@ -495,7 +502,7 @@ let shadow_outline_max =
    entry is kept exact and checked rather than claimed as a
    saving. OCAML_SA_NO_SHADOW_LEAF=1 keeps the older entry for the
    same one-binary measurement. *)
-let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
+let shadow_leaf = not (env_flag "OCAML_SA_NO_SHADOW_LEAF")
 
 (* The entry zeroing, minus the slots the prologue itself mirrors.
    The outlined and inlined entries zero every slot after the push,
@@ -515,7 +522,7 @@ let shadow_leaf = Sys.getenv_opt "OCAML_SA_NO_SHADOW_LEAF" = None
    which is how the two sides of the measurement run out of one
    binary; the kept digest carries the switch. *)
 let shadow_zero_elide =
-  Sys.getenv_opt "OCAML_SA_NO_SHADOW_ZERO_ELIDE" = None
+  not (env_flag "OCAML_SA_NO_SHADOW_ZERO_ELIDE")
 
 (* The outlined entry's remaining zero stores, handed back to the
    helper. Census of ococ 194's final SA (2026-12-26): 46,312
@@ -579,7 +586,7 @@ let shadow_zero_elide_on () = !current_mode = Full && shadow_zero_elide
    measurement run out of one binary; the switch changes
    classification itself, so the classify cache key and the shape
    switches carry it, not only the kept digest. *)
-let dead_spill_blk = Sys.getenv_opt "OCAML_SA_NO_DEAD_SPILL_BLK" = None
+let dead_spill_blk = not (env_flag "OCAML_SA_NO_DEAD_SPILL_BLK")
 
 let dce_t0 = ref 0.
 let dce_a0 = ref 0.
@@ -608,7 +615,7 @@ let dce_mark label =
    is: parse offsets/walk/build/digest/assemble, classify
    shape/closure/main/pure/mirror/exn/blob, and the cache write.
    Off, a lap is one boolean read a function. *)
-let dce_subtiming = Sys.getenv_opt "OCAML_SA_DCE_SUBTIMING" <> None
+let dce_subtiming = env_flag "OCAML_SA_DCE_SUBTIMING"
 let dce_sub = Array.make 16 0.
 let dce_sub_n = Array.make 16 0
 let dce_lap t i =
@@ -7023,7 +7030,7 @@ let shape_load cache_dir =
                 ss_preamble_end = meta.m_preamble_end;
                 ss_lines_after = meta.m_lines_after }
             in
-            if Sys.getenv_opt "OCAML_SA_NO_STATE_BLOBS" = Some "1" then
+            if env_flag "OCAML_SA_NO_STATE_BLOBS" then
               Array.iter (fun bl -> ignore (blob_force bl)) b;
             Some st)
       with _ -> None)
@@ -7442,7 +7449,7 @@ let partition_reuse st out_len preamble ~offsets_ok ~changed ~head_of
           Some
             (match saved.bl_file, saved.bl_data with
              | Some bf, None
-               when Sys.getenv_opt "OCAML_SA_NO_INDEX_STREAM" = None ->
+               when not (env_flag "OCAML_SA_NO_INDEX_STREAM") ->
                  Index_file
                    { ix_path = bf.bf_path;
                      ix_off = saved.bl_off;
@@ -7913,7 +7920,7 @@ let emit_fragment_splice ~resolve ~text ~p ~item_func ~item_const
    the wrong item. OCAML_SA_NO_SPLICE_POSITIONAL=1 keeps the
    per-item name lookup, the same-binary A/B. *)
 let splice_positional =
-  Sys.getenv_opt "OCAML_SA_NO_SPLICE_POSITIONAL" = None
+  not (env_flag "OCAML_SA_NO_SPLICE_POSITIONAL")
 
 let splice_changed_idx st overrides =
   let changed_idx = Hashtbl.create 64 in
