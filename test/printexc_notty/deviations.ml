@@ -1,9 +1,12 @@
-(* The honest gaps, pinned as ours. This program is not differential:
-   stock records a real backtrace once record_backtrace true runs and
-   its Term.create succeeds, and pretending either works here would
-   be worse than saying so. The harness checks these exact answers,
-   so the day a signal exit or call-site instrumentation lands, this
-   case fails loudly and somebody gets to delete it. *)
+(* One honest gap and one landed capability, pinned as ours. This
+   program is not differential on the backtrace half: stock records
+   a real backtrace once record_backtrace true runs, we record
+   none, and pretending otherwise would be worse than saying so.
+   Term.create is the opposite pin: it waited on the backend
+   signal exit, that exit is default-on since 0.1.10, and the
+   harness expects it to succeed, so a regression there fails
+   loudly here. The day call-site instrumentation lands, the
+   backtrace half fails loudly and somebody gets to delete it. *)
 let () =
   Printexc.record_backtrace true;
   let bt =

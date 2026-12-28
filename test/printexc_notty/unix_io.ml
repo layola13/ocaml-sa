@@ -3,8 +3,8 @@
    fails, output_image picks the dumb cap for a non-terminal, and
    the explicit-cap forms write their escape bytes. The pty half of
    winsize lives in the harness, which can set a real size, and
-   Term.create is a pinned deviation until the backend has a signal
-   exit. *)
+   Term.create itself is covered by deviations.ml, which expects it
+   to succeed now that the signal exit is default-on. *)
 open Notty
 
 let show_ws label fd =

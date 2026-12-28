@@ -27,8 +27,11 @@ These are the versions ococ pins (`"notty" {>= "0.2.3"}` in its opam
 file, and its spike notes record uutf 1.0.4 beside it), which is the
 point: the target program's TUI is built on them.
 
-`Term.create` does not work yet. It installs a SIGWINCH handler, the
-backend has no signal exit, and `Sys.signal` with a handler raises
-`Failure` by design. `docs/NOTTY-BEAR.md` has the measured gap list
-and `docs/NOTTY-PRINTEXC-RESULT.md` the readings for everything that
-does work.
+`Term.create` works: it installs a SIGWINCH handler through the
+backend signal exit, which the frontend enables by default (the
+signals capability in `bin/main.ml`). The gate evidence is
+`test/printexc_notty/`: its deviations case expects `Term.create`
+to succeed and release, and its tcattr case compares termios
+byte-for-byte against stock on a pty. `docs/NOTTY-BEAR.md` and
+`docs/NOTTY-PRINTEXC-RESULT.md` are the dated request and readings
+from before the signal exit landed.

@@ -3,8 +3,7 @@
    diffing, and Unescape over the key, mouse and paste sequences a
    TUI really receives. The Tmachine half matters because it is what
    Term.image writes, and it needs no terminal, so the frame bytes
-   compare against stock directly even while Term.create waits on a
-   signal exit. *)
+   compare against stock directly without needing a terminal. *)
 open Notty
 
 let hex s =
