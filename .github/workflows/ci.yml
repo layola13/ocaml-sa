@@ -71,6 +71,7 @@ jobs:
           python3 scripts/scripts_catalog_audit.py
           python3 scripts/separate_knob_claim_audit.py
           python3 scripts/separate_supply_audit.py
+          python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
           python3 scripts/threads_signals_ledger_claim_audit.py

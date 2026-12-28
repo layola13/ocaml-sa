@@ -357,7 +357,21 @@ OCAML_SA_BACKWARD_DEBUG=1 逐函数打 br+label 拷贝被拒原因
 计数，只诊断、不改语义；OCAML_SA_SPAWN_CENSUS=path 追加
 每 fork 调用点一条记录（spawn 变换本身仍禁用，只计数），
 缓存命中单元不计、须冷跑才数得全。路径类空为关、只追加不截断，
-布尔类未设/空/=0 为关。
+布尔类未设/空/=0 为关。shadow 帧二分开关（做帧宽/入口成本
+A/B 时用，只在 DCE Full 生效，std/no 档入口照生成样保留、
+翻它们量不到东西）：OCAML_SA_NO_SHADOW_SHRINK=1 保留生成器
+定的帧宽（默认按存活 mirror 收缩）、OCAML_SA_NO_SHADOW_REUSE=1
+忽略槽位着色、只做压缩（默认生命周期不重叠的槽共享）、
+OCAML_SA_NO_SHADOW_INLINE=1 push 处处保留调用（默认小帧
+内联 bump/界检/零存）、OCAML_SA_NO_SHADOW_OUTLINE=1 恢复
+整段内联入口（默认检查段 outline 回 helper）、
+OCAML_SA_NO_SHADOW_LEAF=1 保留旧 leaf 入口（默认无存活
+mirror 的 leaf 不留帧）、OCAML_SA_NO_SHADOW_ZERO_ELIDE=1
+保留全部零存（默认省掉 prologue 随即 mirror 的槽的零存）。
+三个阈值：OCAML_SA_SHADOW_INLINE_MAX 内联帧宽阈值默认 16、
+OCAML_SA_SHADOW_OUTLINE_MAX outline 零存转 memset 帧宽默认 16、
+OCAML_SA_SHADOW_ZERO_HELPER_MIN 零存交 helper 最小存数默认 3
+（=0 保留 caller 零存）；阈值须非负整数、写错响亮报错。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -694,6 +708,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/separate_knob_claim_audit.py 分离链接调参/二分开关
   声称与 compile.sh、splitter 一致
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
+- scripts/shadow_knob_claim_audit.py 九个 shadow 帧开关
+  声称与前端一致
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
