@@ -3,8 +3,9 @@
 一个新的 OCaml 编译器：把 OCaml 代码编译成 SA，再由 ocaml-sci 后端出
 x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可控的低层
 表达；区别是中间层和后端全是自己的，整条链路能审计、能差分验证。
-定位和路线图见 docs/DESIGN.md，SA 语法笔记见 docs/SA-NOTES.md，
-当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
+定位和路线图见 docs/DESIGN.md，SA 语法笔记见 docs/SA-NOTES.md。
+当前面看下面「现在支持什么」一节；docs/RESULT.md 是各节完成时的
+历史读数总账，docs/COMPILE-PERF.md 是编译时间历史账，都不是当前口径。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
 另走 v0.1.x release 标签，当前 v0.1.87）。已经能把 lion 的 ococ
@@ -514,7 +515,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 账本与读数（带日期的历史读数，不是当前口径）：
 
-- docs/RESULT.md 各节完成读数总账（2026-12-17 开工起）
+- docs/RESULT.md 各节完成历史读数总账（2026-12-17 开工起，
+  当前面见功能段）
 - docs/COMPILE-PERF.md 编译时间去向与已落地优化账
 - docs/UNIX-RESULT.md Unix 层历史读数（按 ococ 需求定尺寸；
   fork/exec/信号已真，当前面见功能段）
@@ -565,6 +567,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
+- scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致

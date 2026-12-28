@@ -1,5 +1,13 @@
 # ocaml-sa RESULT（2026-12-17 开工）
 
+> Status (2026-12-28): dated readings from each section as it
+> landed, not the current surface. The early claims below (a
+> local project with no remote and no pushes, section two in
+> progress, Typedtree/heap values/closures/exceptions/floats/
+> standard library not yet done) were true when written and are
+> kept as the project's ledger. The current surface is README's
+> feature section plus the differential gate corpus.
+
 目标：全新编译器，把 OCaml 代码编译成 SA 代码，再用 ocaml-sci 后端到 x86-64 ASM。
 本地工程 ~/workspace/projects/ocaml-sa，不加远端、不推送。ocaml-sci 只当后端和裁判，不改它。
 
