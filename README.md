@@ -758,6 +758,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   README 一致
 - scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
+- scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
+  标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
