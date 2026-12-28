@@ -785,6 +785,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
 - scripts/vendored_provenance_audit.py vendored 来源声称与盘上一致
 - scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
+- scripts/workflow_surface_audit.py 两个 workflow 的触发、权限、
+  runner 与 timeout 面与声称一致
 
 手工工具（人手跑，不在构建路径上）：
 

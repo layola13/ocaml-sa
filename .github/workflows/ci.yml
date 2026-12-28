@@ -87,6 +87,7 @@ jobs:
           python3 scripts/vendored_deps_audit.py
           python3 scripts/vendored_provenance_audit.py
           python3 scripts/wasm_mem_v2_audit.py
+          python3 scripts/workflow_surface_audit.py
 
       - name: Install OCaml 4.14.1 and dune
         run: |
