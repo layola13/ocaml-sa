@@ -4,6 +4,8 @@
 #        ./compile.sh --project DIR [-o prog]
 #        ./compile.sh --separate --project DIR [-o prog]
 #        ./compile.sh --separate prog.ml [-o prog]
+#        ./compile.sh --single --project DIR [-o prog]
+#        ./compile.sh --single prog.ml [-o prog]
 #        ./compile.sh --chunks-only --project DIR [-o prog]
 #        ./compile.sh --chunks-only prog.ml [-o prog]
 #

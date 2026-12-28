@@ -287,8 +287,12 @@ test/signals 门禁对真后端跑 pty master）。编得过、跑得起、和�
     ./compile.sh prog.ml -o prog              # 单文件：OCaml -> SA -> ASM -> 可执行文件
     ./compile.sh --project DIR -o prog        # 多文件工程（DIR 顶层 .ml/.mli，ocamldep 定序）
     ./compile.sh --separate --project DIR -o prog   # 大程序用分离链接
+    ./compile.sh --single --project DIR -o prog   # 显式整编（压回分离/只切档）
     ./compile.sh --chunks-only --project DIR -o prog   # 只切 prog.chunks/ 供非 asm 后端，不链接
     ./_build/default/bin/main.exe --version   # 前端版本
+
+三种模式 --separate/--single/--chunks-only 可叠写、最后一个为准；
+OCAML_SA_SEPARATE=1 给分离链接定默认（=0 为关），--single 能压回去。
 
 项目模式下 .mli 接口不匹配报的是官方诊断：stock ocamlc 先写
 .cmi，我们的编译器再用 compiler-libs 类型检查每个实现
@@ -574,6 +578,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
+- scripts/compile_mode_claim_audit.py 三种编译模式各处口径一致
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
