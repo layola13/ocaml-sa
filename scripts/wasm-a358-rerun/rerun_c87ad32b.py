@@ -76,6 +76,7 @@ FIRST5_MMAP_SUM = 71575976          # 68.260 MiB, run-version4.log
 BASELINE_FINAL_BYTES = 214630400    # 204.6875 MiB after --version
 BASELINE_INSTANTIATE_BYTES = 3014656  # 2.875 MiB
 GATE_KB = 3 * 1024 * 1024
+EXPECTED_WASM_SIZE = 115584545  # wasm-v1 ococ.wasm, leg-2 caliber pin
 
 
 def mem_available_kb():
@@ -109,6 +110,12 @@ def verdict_test_wasm(text):
                         f"got {passed} passed; {failed} failed")
     if bad:
         problems.append("FAIL lines: " + ", ".join(bad))
+    if len(ok) != passed:
+        problems.append(f"ok lines {len(ok)} != passed {passed}; "
+                        "summary without matching ok lines is not a pass")
+    dup = sorted({n for n in ok if ok.count(n) > 1})
+    if dup:
+        problems.append("duplicate ok lines: " + ", ".join(dup))
     for name in NEW_CHECKS:
         if name not in ok:
             problems.append(f"c87ad32b check missing/not ok: {name}")
@@ -129,6 +136,11 @@ def classify_trace(summary):
     lines.append(f"mmap calls: {len(mmaps)}, lens={lens}")
     lines.append(f"first5 mmap sum: {sum(lens[:5])}B "
                  f"(baseline {FIRST5_MMAP_SUM}B)")
+    extra_large = [n for n in lens[5:] if n >= 1048576]
+    if extra_large:
+        problems.append(f"mmap beyond first five with len>=1MiB: "
+                        f"{extra_large}; caliber changed (README: "
+                        "sixth large mmap must be reported loudly)")
     if sum(lens[:5]) != FIRST5_MMAP_SUM:
         problems.append("first five mmap lens diverge from v1 baseline; "
                         "caliber changed, do not compare totals directly")
@@ -155,24 +167,39 @@ def classify_trace(summary):
     if summary.get("guest_out", "").find("opencode v2.6.6") < 0:
         problems.append("guest --version output lacks 'opencode v2.6.6': "
                         + repr(summary.get("guest_out", "")[:200]))
-    if summary.get("exit_code") not in (0, None):
-        problems.append(f"guest exit_code={summary['exit_code']}")
+    if summary.get("threw"):
+        problems.append(f"guest main threw: {summary['threw']}")
+    if summary.get("exit_code") != 0:
+        problems.append(f"guest exit_code={summary.get('exit_code')!r} "
+                        "(must be exactly 0; None means main threw or "
+                        "never returned a code)")
+    if summary.get("heap_ptr", -1) in (-1, None):
+        problems.append("heap_ptr missing (-1): sa_heap_ptr export "
+                        "absent, trace caliber broken")
     return lines, problems
 
 
 def run(cmd, log_path=None, timeout=None, env=None, cwd=None):
     print("+", " ".join(cmd), flush=True)
     t0 = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True,
-                       timeout=timeout, env=env, cwd=cwd)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env, cwd=cwd)
+        rc, out = p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired as e:
+        rc = 124
+        out = ((e.stdout or b"").decode("utf-8", "replace")
+               if isinstance(e.stdout, bytes) else (e.stdout or ""))
+        out += ((e.stderr or b"").decode("utf-8", "replace")
+                if isinstance(e.stderr, bytes) else (e.stderr or ""))
+        out += f"\n[rerun] TIMEOUT after {timeout}s\n"
     wall = time.time() - t0
-    out = p.stdout + p.stderr
     if log_path:
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(out)
-            f.write(f"\n[rerun] rc={p.returncode} wall={wall:.1f}s\n")
-    print(f"  rc={p.returncode} wall={wall:.1f}s")
-    return p.returncode, out
+            f.write(f"\n[rerun] rc={rc} wall={wall:.1f}s\n")
+    print(f"  rc={rc} wall={wall:.1f}s")
+    return rc, out
 
 
 def find_dune():
@@ -225,6 +252,20 @@ def self_check():
     check("32MiB host mmap flagged", classify_trace(bad)[1] != [])
     bad2 = dict(base, final_bytes=BASELINE_FINAL_BYTES + 1048576)
     check("final byteLength drift flagged", classify_trace(bad2)[1] != [])
+    check("ok-count mismatch rejected",
+          verdict_test_wasm("\n".join(
+              [f"ok   {n}" for n in NEW_CHECKS]
+              + ["319 passed; 0 failed"])) != [])
+    check("duplicate ok rejected",
+          verdict_test_wasm(good.replace("ok   check 1", "ok   check 0")) != [])
+    bad3 = dict(base, mmap_calls=base["mmap_calls"] + [{"len": 10485760}])
+    check("sixth large mmap flagged", classify_trace(bad3)[1] != [])
+    check("threw flagged even with version output",
+          classify_trace(dict(base, threw="boom", exit_code=None))[1] != [])
+    check("exit_code None flagged",
+          classify_trace(dict(base, exit_code=None))[1] != [])
+    check("heap_ptr -1 flagged",
+          classify_trace(dict(base, heap_ptr=-1))[1] != [])
     check("gate: 0.48GiB blocked", not gate_ok(480 * 1024))
     check("gate: 3GiB passes", gate_ok(GATE_KB))
     check("constants pinned",
@@ -246,8 +287,19 @@ def check_only(args):
                         ("evidence dir", args.evidence_dir)):
         print(label, path, "exists" if os.path.isdir(path) else "MISSING")
     wasm = os.path.join(args.evidence_dir, "ococ.wasm")
-    print("ococ.wasm", os.path.getsize(wasm) if os.path.exists(wasm)
-          else "MISSING")
+    size = os.path.getsize(wasm) if os.path.exists(wasm) else None
+    print("ococ.wasm", size if size is not None else "MISSING",
+          "" if size == EXPECTED_WASM_SIZE
+          else f"!= pinned {EXPECTED_WASM_SIZE} (leg-2 caliber drift)")
+    for name in ("ococ.wasm.glue.mjs", "host.mjs"):
+        fp = os.path.join(args.evidence_dir, name)
+        print(name, os.path.getsize(fp) if os.path.exists(fp) else "MISSING")
+    if os.path.isdir(args.backend_repo):
+        rc = subprocess.run(
+            ["git", "-C", args.backend_repo, "cat-file", "-e",
+             TEST_HEAD + "^{commit}"], capture_output=True).returncode
+        print("c87ad32b object in backend repo:",
+              "present" if rc == 0 else "MISSING (fetch before gate run)")
     return 0 if gate_ok(avail) else 3
 
 
@@ -288,6 +340,10 @@ def main():
                        "origin", f"refs/heads/{TEST_BRANCH}",
                        f"refs/heads/{FROZEN_BRANCH}"],
                       os.path.join(args.out, "ls-remote.log"), timeout=120)
+        if rc != 0:
+            problems.append(f"ls-remote failed rc={rc}; heads unverified, "
+                            "not a head-moved verdict")
+            return finish(args, summary, problems)
         heads = dict((l.split()[1].rsplit("/", 1)[-1], l.split()[0])
                      for l in out.splitlines() if len(l.split()) == 2)
         summary.append(f"remote {TEST_BRANCH}={heads.get(TEST_BRANCH)}")
@@ -300,6 +356,12 @@ def main():
         if problems:
             return finish(args, summary, problems)
 
+    if args.skip_remote:
+        summary.append("SKIPPED remote head verification (--skip-remote); "
+                       "PASS here does not cover head pinning")
+    if args.skip_trace:
+        summary.append("SKIPPED trace leg (--skip-trace); PASS here "
+                       "covers leg 1 only")
     wt = os.path.join(args.out, "ocaml-sci-c87ad32b")
     if os.path.exists(wt):
         print(f"REFUSE: {wt} already exists; inspect/remove by hand",
@@ -311,6 +373,8 @@ def main():
     if rc != 0:
         return 2
     env = dict(os.environ)
+    for var in ("SA_WASM_NO_STRUCTURED", "SA_WASM_NO_COALESCE"):
+        env.pop(var, None)
     env["PATH"] = os.path.dirname(dune) + os.pathsep + env.get("PATH", "")
     rc, _ = run([dune, "build", "-j1", "test/test_wasm.exe"],
                 os.path.join(args.out, "dune-build.log"),
