@@ -100,6 +100,7 @@ jobs:
           python3 scripts/tracked_line_surface_audit.py
           python3 scripts/tracked_path_surface_audit.py
           python3 scripts/tracked_size_surface_audit.py
+          python3 scripts/tracked_uppercase_surface_audit.py
           python3 scripts/tracked_text_surface_audit.py
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/txt_surface_audit.py

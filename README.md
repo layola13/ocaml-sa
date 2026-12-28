@@ -822,6 +822,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   无大小写冲突/模式集/无符号链接与子模块）
 - scripts/tracked_size_surface_audit.py 跟踪体积/类型面（总量与
   超阈文件集/扩展名集/顶层集恰为钉住的现集）
+- scripts/tracked_uppercase_surface_audit.py 跟踪大写面
+  （大写恰三十二件逐件对齐/.md 全大写/目录段全小写/
+  docs 大写连字符/README 与 LICENSE 分布确集）
 - scripts/tracked_text_surface_audit.py 跟踪文件文本面（CRLF/BOM/
   二进制/尾换行例外集恰为钉住的夹具）
 - scripts/txt_surface_audit.py 跟踪 .txt 面（恰三件：utf8 输入与
