@@ -802,6 +802,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/probe_output_surface_audit.py 跟踪 probe .out 读数面
   （恰十一件、每件恰一 exit 行、CR 只在 pty、易变字段普查）
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
+- scripts/python_call_surface_audit.py 跟踪 Python 危险调用面
+  （动态求值/导入与 os shell-out 全零、compile 与 shell=True
+  各恰一处、网络 import 只在发包脚本、exec_module 恰五件）
 - scripts/python_source_surface_audit.py 跟踪 Python 源码面
   （.py 普查与三树分布、蛇形命名、连字符例外一件、无包标记与字节码）
 - scripts/readable_names_claim_audit.py readable-names 开关
