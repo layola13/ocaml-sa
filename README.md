@@ -747,6 +747,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/debt_marker_surface_audit.py 欠账标记面
   （欠账标记只在 vendored 与上游 stdlib 加 CHANGELOG
   引文、自有源码零标记）
+- scripts/debug_surface_audit.py 调试残留面（交互调试拼写
+  全树零出现、assert 恰十三条落四件、无调试模块 import）
 - scripts/design_notes_claim_audit.py DESIGN 与 SA-NOTES
   头部横幅与索引声称一致
 - scripts/design_record_claim_audit.py 设计记录读数年代
