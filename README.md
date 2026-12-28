@@ -325,7 +325,13 @@ OCAML_SA_STDLIB、OCAML_SA_LIBRARIES 与 OCAML_SA_LIBRARY_CMI
 查 notty.cmi），指错目录不响亮报错、会落到相对目录
 stdlib/libraries（library-cmi 为 _build/ocaml-sa-libraries）
 再到可执行文件相对目录；经 compile.sh 时
-library-cmi 由脚本自动导出，不用手设。
+library-cmi 由脚本自动导出，不用手设。函数上限与链接器开关：
+OCAML_SA_FN_LIMIT 是单函数行数上限（默认 2000，须正整数、
+写错响亮报错；只是量测覆盖，抬高不算过 2000 规则）、
+OCAML_SA_LD（链接器覆盖，默认优先 ld.lld、无则 ld，
+可覆盖回 plain ld，进 build stamp）、OCAML_SA_LD_THREADS
+（lld 默认 --threads=2，=0 恢复 lld 自带默认，
+非 lld 链接器同设响亮报错，写错也响亮报错，不进 stamp）。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -617,6 +623,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/examples_smoke_claim_audit.py 示例段 smoke.sa 例外
   声称与门禁、SA-NOTES 一致
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
+- scripts/fn_limit_linker_knob_claim_audit.py 函数上限与
+  链接器开关声称与前端、splitter 一致
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
