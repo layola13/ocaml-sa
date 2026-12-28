@@ -711,6 +711,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   历史口径与接线门禁一致
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
   声称与前端、splitter 一致
+- scripts/case_spec_surface_audit.py io/unix 用例 .json spec 形状
+  （字段集与两 runner 一致、variants 不重名、stdin/fixtures 不逃逸）
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
