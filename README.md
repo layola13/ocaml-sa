@@ -813,6 +813,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   深度至多三段/九项目各有入口）
 - scripts/tracked_duplicate_surface_audit.py 跟踪内容重复面
   （唯一 blob 下限/重复组恰三件空 json spec/重复字节有界）
+- scripts/tracked_executable_surface_audit.py 跟踪执行位面
+  （执行位恰二十四件逐件对齐/.sh 全执行/非脚本零执行/
+  shebang 与扩展名相符）
 - scripts/tracked_line_surface_audit.py 跟踪行面（tab/尾随空白/
   超长行文件集恰为钉住的现集）
 - scripts/tracked_path_surface_audit.py 跟踪路径面（ASCII/无空格/

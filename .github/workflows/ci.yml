@@ -96,6 +96,7 @@ jobs:
           python3 scripts/tracked_basename_surface_audit.py
           python3 scripts/tracked_directory_surface_audit.py
           python3 scripts/tracked_duplicate_surface_audit.py
+          python3 scripts/tracked_executable_surface_audit.py
           python3 scripts/tracked_line_surface_audit.py
           python3 scripts/tracked_path_surface_audit.py
           python3 scripts/tracked_size_surface_audit.py
