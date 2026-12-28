@@ -791,6 +791,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/mli_interface_surface_audit.py 跟踪 .mli 接口面
   （恰十六件、自有接口不超十六行、vendored 头与声明普查下限）
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
+- scripts/ocaml_arg_surface_audit.py 前端自身命令行面
+  （Arg/argv/Sys.argv 确集、parse_expand/read_arg 与
+  spec 构造子拼写全零）
 - scripts/ocaml_collection_surface_audit.py 前端自身集合面
   （List/Array/Option 确集、fold_right/unsafe 数组/
   seq 转换/排序稳定性切换拼写全零）

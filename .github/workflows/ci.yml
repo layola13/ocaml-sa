@@ -81,6 +81,7 @@ jobs:
           python3 scripts/markdown_surface_audit.py
           python3 scripts/mli_interface_surface_audit.py
           python3 scripts/notty_term_claim_audit.py
+          python3 scripts/ocaml_arg_surface_audit.py
           python3 scripts/ocaml_collection_surface_audit.py
           python3 scripts/ocaml_env_surface_audit.py
           python3 scripts/ocaml_exception_surface_audit.py
