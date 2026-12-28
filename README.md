@@ -764,6 +764,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
+- scripts/mli_interface_surface_audit.py 跟踪 .mli 接口面
+  （恰十六件、自有接口不超十六行、vendored 头与声明普查下限）
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
