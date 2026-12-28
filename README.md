@@ -709,6 +709,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 
 - scripts/bear_request_ledger_claim_audit.py 给 bear 的需求单
   历史口径与接线门禁一致
+- scripts/binary_fixture_surface_audit.py 跟踪二进制面（恰七对
+  .cmi/.cmo、4.14 magic、与同名 .ml 配对、总量上限）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
