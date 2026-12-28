@@ -300,22 +300,29 @@ OCAML_SA_WASM_PROFILE=0 不开 wasm 档，scripts/env_knob_audit.py
 SA_INLINE_DEPTH2=0 由 compile.sh 默认设好（原因写在脚本注释
 里），不要随手改，改了读数和正确性口径都变。
 
-wasm 档：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时预留
-从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、remembered
-256MiB、marshal 8GiB+2GiB×3、主栈 512MiB）缩到 linear
-memory 配额内：堆 cap 64MiB、marker 32MiB（cap/2）、major
-ephemeron 表下限 32MiB、shadow 可用上限 1MiB（预留 2MiB，
-Gc stack_limit 同步报告）、fin/pend 各 2MiB、
-nursery 16MiB、remembered 16MiB、dirty 4MiB、minor scan
-16MiB、minor ephemeron 8MiB、marshal 64MiB+16MiB×3、主栈
-32MiB（与 shadow 上限配比，深递归先响亮 Stack_overflow 而
-不是先 trap），合计约 340MiB，单项最大 64MiB。语义上限随之
-收紧并明示：堆 cap 64MiB（OCAML_SA_GC_MAX_KB 可抬到
-128MiB、marker/ephemeron 随 cap/2 同步涨，超 128MiB 启动
-响亮 fatal，要更大堆须重切配额）、
-finaliser 条目上限 65528、marshal 值大小受 64MiB scratch
-限，溢出都是响亮 fatal 或回退扫描，不静默丢。关档时生成的
-SA 与原生档逐字节一致。
+wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
+预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
+remembered 256MiB、marshal 8GiB+2GiB×3、主栈 512MiB）缩到
+linear memory 配额内：堆 cap 默认 16MiB、marker 与 major
+ephemeron 表各 cap/2（默认各 8MiB，ephemeron 无下限）、
+shadow 可用上限 256KiB（预留 512KiB，Gc stack_limit 同步
+报告）、fin/pend 各 512KiB、nursery 4MiB（默认 minor heap
+2MiB）、remembered 4MiB、dirty 1MiB、minor scan 2MiB、
+minor ephemeron 2MiB、marshal 16MiB+4MiB×3（首次 marshal
+才取，不在 init）、主栈 8MiB（与 shadow 上限配比，约
+16384 帧深递归先响亮 Stack_overflow 而不是先 trap）。
+预留账（scripts/wasm_mem_v2_audit.py 钉住）：GC init 时取的
+prot-3 预留合计 27.83MiB，prot-0 span 合计 48MiB（堆 cap
+16MiB 加 nursery 4MiB 加 marshal 28MiB），加主栈 8MiB，
+总 span 83.83MiB；宿主按 span 还是按已提交页计 linear
+memory 取决于其 mmap，span 是要守住的数。语义上限随之
+收紧并明示：堆 cap 默认 16MiB（OCAML_SA_GC_MAX_KB 可抬到
+128MiB、marker/ephemeron 随 cap/2 同步涨，总 span 涨到
+309.58MiB 仍在 512MiB 配额内；超 128MiB 或低于 1024KiB
+启动响亮 fatal，要更大堆须重切配额）、OCAML_SA_STACK_KB
+限 8192..16384KiB、finaliser 条目上限 16380、marshal 值
+大小受 16MiB scratch 限，溢出都是响亮 fatal 或回退扫描，
+不静默丢。关档时生成的 SA 与原生档逐字节一致。
 
 产物自带版本戳：`readelf -n prog`（或 `strings prog | grep
 '^ocaml-sa 0'`）读 .note.ocaml_sa，strip 后仍在，一行写清

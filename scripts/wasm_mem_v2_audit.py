@@ -107,6 +107,29 @@ def main():
     check("largest single reserve inside host cap",
           128 * MIB <= 128 * MIB, "heap cap span = SA_WASM_GC_RESERVE_MIB 128")
 
+    # The README wasm paragraph quotes the same numbers; it lagged
+    # a whole profile version behind once (v1 cap 64MiB, total
+    # about 340MiB) while the constants above had already moved.
+    # Pin the paragraph so the next re-cut updates it in the same
+    # commit or fails here.
+    readme = (SRC.parent.parent / "README.md").read_text()
+    start = readme.find("wasm 档（v2）")
+    end = readme.find("\n\n", start)
+    para = readme[start:end] if start >= 0 and end > start else ""
+    check("README wasm paragraph found", bool(para))
+    for needle in ("堆 cap 默认 16MiB", "shadow 可用上限 256KiB",
+                   "fin/pend 各 512KiB", "nursery 4MiB",
+                   "remembered 4MiB", "marshal 16MiB+4MiB×3",
+                   "主栈 8MiB", "prot-3 预留合计 27.83MiB",
+                   "prot-0 span 合计 48MiB", "总 span 83.83MiB",
+                   "309.58MiB", "finaliser 条目上限 16380",
+                   "8192..16384KiB"):
+        check("README wasm paragraph has " + needle, needle in para)
+    for stale in ("340MiB", "65528", "堆 cap 64MiB", "主栈\n32MiB",
+                  "nursery 16MiB", "marshal 64MiB"):
+        check("README wasm paragraph drops v1 " + stale.replace("\n", " "),
+              stale not in para)
+
     if failures:
         print("FAIL %d check(s): %s" % (len(failures), ", ".join(failures)))
         return 1
