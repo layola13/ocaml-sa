@@ -4269,27 +4269,34 @@ let closure_exact_on = Sys.getenv_opt "OCAML_SA_NO_CLOSURE_EXACT" = None
    with xiaohuoche (relay 99678, muse quota ruling 99673). On, the
    runtime text's reservation constants shrink to the audited
    profile (overflow audit 2026-12-27, stack/heap numbers re-cut
-   by xiaohuoche relay 99706, muse 99722): heap cap 64MiB (marker
+   by xiaohuoche relay 99706, muse 99722): heap cap 16MiB (marker
    stays cap/2 by construction, bitmap cap/64, major ephemeron
-   list floored at 32MiB; OCAML_SA_GC_MAX_KB may raise the cap to
+   list cap/2 with no floor; OCAML_SA_GC_MAX_KB may raise the cap to
    128MiB, marker and ephemeron following cap/2, and past that
    the startup dies loudly rather than silently reserving past
-   the quota), shadow usable limit 1MiB inside a 2MiB reserve
+   the quota), shadow usable limit 256KiB inside a 512KiB reserve
    (the 256KiB runtime margin past the limit stays inside the
-   reserve, and Gc stack_limit reports the 1MiB in words), fin/pend
-   2MiB with the entry cap cut to match, nursery 16MiB with its
-   bitmap and the minor_heap_size word cap cut to match,
-   remembered 16MiB and dirty 4MiB with their push-site caps cut
-   to match (both fall back to a major scan on overflow), minor
-   scan 16MiB, minor ephemeron 8MiB, marshal 64MiB+16MiBx3
-   (m_ensure dies loudly past it), main stack 32MiB -- sized so
-   the shadow limit fires first: about 65536 frames at 16B of
-   shadow against at most about 27.5MiB of machine stack, where
-   the first cut's 8MiB stack trapped before Stack_overflow could
-   raise. Sum about 340MiB, largest single reserve the 64MiB
-   marshal buffer, inside both caps; raising the heap cap to
-   128MiB by env brings it to about 405MiB, still inside the
-   512MiB total. Every shrink keeps its loud overflow or fallback; the
+   reserve, and Gc stack_limit reports the 256KiB in words),
+   fin/pend 512KiB with the entry cap cut to match, nursery
+   4MiB (default minor heap is 2MiB) with its bitmap and the
+   minor_heap_size word cap cut to match, remembered 4MiB and
+   dirty 1MiB with their push-site caps cut to match (both
+   fall back to a major scan on overflow), minor scan 2MiB,
+   minor ephemeron 2MiB, marshal 16MiB+4MiBx3 (m_ensure dies
+   loudly past it), main stack 8MiB -- sized so the shadow
+   limit fires first: about 16384 frames at 16B of shadow
+   against at most about 6.9MiB of machine stack (worst
+   generated frame about 420B). Eager reservations sum to
+   about 48MiB at the default cap (measured 2026-12-28: the
+   v1 profile grew ococ --version linear memory to 204.7MiB
+   with only 14.1MiB of nonzero pages; reserves are span,
+   not use, and wasm linear memory charges for span).
+   Raising the heap cap to 128MiB by env brings the eager
+   sum to about 274MiB, still inside the 512MiB total.
+   Semantic caps that tighten further in this cut: default
+   heap 16MiB (env raises it), shadow/stack depth about
+   16384 frames, finaliser entries 16380, marshal value
+   16MiB -- all loud or stated, none silent. Every shrink keeps its loud overflow or fallback; the
    semantic caps that tighten (finaliser entries, marshal value
    size, heap cap) are stated here, not silent. Off, the runtime
    text is byte-identical to the native shape. The switch is in
@@ -27945,123 +27952,118 @@ let runtime_for_exits () =
     s := Buffer.contents buf
   in
   if wasm_profile_on then begin
-    (* Heap cap 2GiB -> 64MiB; marker (cap/2) and bitmap (cap/64)
+    (* Heap cap 2GiB -> 16MiB; marker (cap/2) and bitmap (cap/64)
        scale with it. An explicit OCAML_SA_GC_MAX_KB may raise the
        cap to 128MiB (marker/ephemeron follow cap/2, so their
        unchecked-push proofs hold); past that, startup dies loudly
        -- a bigger heap wants a quota re-cut, not a silent reserve
        past the agreed total. *)
-    sub_expect "    max_kb = 2097152\n" "    max_kb = 65536\n" 1;
+    sub_expect "    max_kb = 2097152\n" "    max_kb = 16384\n" 1;
     sub_expect
       "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n"
       "@const OCAML_GC_MAX_KB = utf8:\"OCAML_SA_GC_MAX_KB\"\n\
        @const OCAML_GC_WASMMAX = utf8:\"OCAML_SA_GC_MAX_KB over the wasm profile cap of 131072 KiB (128 MiB); raising it further wants a quota re-cut, not a silent reserve\"\n"
       1;
-    sub_expect "    max_kb = 65536\nL_2:\n"
-      "    max_kb = 65536\n\
+    sub_expect "    max_kb = 16384\nL_2:\n"
+      "    max_kb = 16384\n\
        L_2:\n\
       \    mkbig = sgt max_kb, 131072\n\
       \    br mkbig -> L_MKBIG, L_MKOK\n\
        L_MKBIG:\n\
       \    rmk = call @ocaml_gc_fatal(&OCAML_GC_WASMMAX, 131)\n\
        L_MKOK:\n" 1;
-    (* Shadow reserve 32MiB -> 2MiB and usable limit 8126464 ->
-       1MiB, main and per-thread: about 65536 frames at 16B of
-       shadow, which the 32MiB main stack below outlasts (worst
-       generated frame about 420B, so about 27.5MiB), making
+    (* Shadow reserve 32MiB -> 512KiB and usable limit 8126464 ->
+       256KiB, main and per-thread: about 16384 frames at 16B of
+       shadow, which the 8MiB main stack below outlasts (worst
+       generated frame about 420B, so about 6.9MiB), making
        Stack_overflow fire before the machine stack traps. The
        runtime's 256KiB margin past the limit stays inside the
-       2MiB reserve. Gc stack_limit reports the limit in words,
+       512KiB reserve. Gc stack_limit reports the limit in words,
        at init and after Gc.set alike. *)
     sub_expect "shadow = call @ocaml_gc_mmap(33554432, 3)"
-      "shadow = call @ocaml_gc_mmap(2097152, 3)" 2;
+      "shadow = call @ocaml_gc_mmap(524288, 3)" 2;
     sub_expect "    shend = add shadow, 8126464\n"
-      "    shend = add shadow, 1048576\n" 2;
+      "    shend = add shadow, 262144\n" 2;
     sub_expect "    store st+1160, 1048576\n"
-      "    store st+1160, 131072\n" 1;
-    sub_expect "    store st+1160, 0\n" "    store st+1160, 131072\n" 1;
-    (* Major ephemeron list: cap/2 at the native cap, floored at
-       32MiB so the unchecked push keeps its proof at heap 64MiB
-       (ephemeron block >= 32B, worst case heap/32 entries); at
-       the env-raised 128MiB cap it follows cap/2 to 64MiB. *)
-    sub_expect "    ephe = call @ocaml_gc_mmap(ms, 3)\n"
-      "    esz = add ms, 0\n\
-      \    esmall = slt esz, 33554432\n\
-      \    br esmall -> L_EPHEF, L_EPHED\n\
-       L_EPHEF:\n\
-      \    esz = 33554432\n\
-       L_EPHED:\n\
-      \    ephe = call @ocaml_gc_mmap(esz, 3)\n" 1;
-    (* Finaliser queue and pending calls 16MiB -> 2MiB, entry cap
-       524280 -> 65528 at all three sites; overflow stays the
+      "    store st+1160, 32768\n" 1;
+    sub_expect "    store st+1160, 0\n" "    store st+1160, 32768\n" 1;
+    (* Major ephemeron list stays ms = cap/2 (no floor):
+       entries are 8B, an ephemeron block is at least 24B, so
+       cap/3 bytes of entries is the bound and cap/2 covers it
+       at every cap. The old 32MiB floor only inflated small
+       caps. *)
+    (* Finaliser queue and pending calls 16MiB -> 512KiB, entry cap
+       524280 -> 16380 at all three sites; overflow stays the
        loud fatal it already is. *)
     sub_expect "    fin = call @ocaml_gc_mmap(16777216, 3)"
-      "    fin = call @ocaml_gc_mmap(2097152, 3)" 1;
+      "    fin = call @ocaml_gc_mmap(524288, 3)" 1;
     sub_expect "    pend = call @ocaml_gc_mmap(16777216, 3)"
-      "    pend = call @ocaml_gc_mmap(2097152, 3)" 1;
-    sub_expect "524280" "65528" 3;
-    (* Nursery reserve 512MiB -> 16MiB, bitmap 8MiB -> 256KiB,
+      "    pend = call @ocaml_gc_mmap(524288, 3)" 1;
+    sub_expect "524280" "16380" 3;
+    (* Nursery reserve 512MiB -> 4MiB (default minor heap 2MiB),
+       bitmap 8MiB -> 64KiB,
        and the env knob clamped to the reserve so it cannot
        mprotect past it. *)
     sub_expect "    nur = call @ocaml_gc_mmap(536870912, 0)"
-      "    nur = call @ocaml_gc_mmap(16777216, 0)" 1;
+      "    nur = call @ocaml_gc_mmap(4194304, 0)" 1;
     sub_expect
       "    nurbytes = and nurbytes, -4096\n    store st+1288, nurbytes\n"
       "    nurbytes = and nurbytes, -4096\n\
-      \    nbig = sgt nurbytes, 16777216\n\
+      \    nbig = sgt nurbytes, 4194304\n\
       \    br nbig -> L_NCAP, L_NCAPD\n\
        L_NCAP:\n\
-      \    nurbytes = 16777216\n\
+      \    nurbytes = 4194304\n\
        L_NCAPD:\n\
       \    store st+1288, nurbytes\n" 1;
     sub_expect "    nbm = call @ocaml_gc_mmap(8388608, 3)"
-      "    nbm = call @ocaml_gc_mmap(262144, 3)" 1;
-    (* Remembered set 256MiB -> 16MiB: reserve, default cap and
+      "    nbm = call @ocaml_gc_mmap(65536, 3)" 1;
+    (* Remembered set 256MiB -> 4MiB: reserve, default cap and
        the rend clamp all carry the constant; overflow already
        falls back to scanning the major heap. *)
-    sub_expect "268435456" "16777216" 4;
-    (* Dirty ephemeron table 64MiB -> 4MiB, push-site cap cut
+    sub_expect "268435456" "4194304" 4;
+    (* Dirty ephemeron table 64MiB -> 1MiB, push-site cap cut
        with it; overflow falls back to the ephemeron scan. *)
     sub_expect "    dirty = call @ocaml_gc_mmap(67108864, 3)"
-      "    dirty = call @ocaml_gc_mmap(4194304, 3)" 1;
+      "    dirty = call @ocaml_gc_mmap(1048576, 3)" 1;
     sub_expect "    cap = add base, 67108864\n"
-      "    cap = add base, 4194304\n" 1;
-    (* Minor scan stack 1GiB -> 16MiB (nursery-bound: entries
-       <= nursery/16, bytes <= nursery/2, so 8MiB would do) and
-       minor ephemeron list 64MiB -> 8MiB (duplicate pushes are
-       admitted, so the unique-count 4MiB is not proven). *)
+      "    cap = add base, 1048576\n" 1;
+    (* Minor scan stack 1GiB -> 2MiB (nursery-bound: entries
+       <= nursery/16, bytes <= nursery/2 at the 4MiB nursery)
+       and minor ephemeron list 64MiB -> 2MiB (same nursery/2
+       ratio as the v1 cut; duplicate pushes are admitted, so
+       the unique-count bound is not proven, as before). *)
     sub_expect "    mnst = call @ocaml_gc_mmap(1073741824, 3)"
-      "    mnst = call @ocaml_gc_mmap(16777216, 3)" 1;
+      "    mnst = call @ocaml_gc_mmap(2097152, 3)" 1;
     sub_expect "    mnep = call @ocaml_gc_mmap(67108864, 3)"
-      "    mnep = call @ocaml_gc_mmap(8388608, 3)" 1;
-    (* minor_heap_size word cap 67108864 (512MiB) -> 2097152
-       (16MiB), so Gc.set cannot mprotect past the reserve. *)
+      "    mnep = call @ocaml_gc_mmap(2097152, 3)" 1;
+    (* minor_heap_size word cap 67108864 (512MiB) -> 524288
+       (4MiB), so Gc.set cannot mprotect past the reserve. *)
     sub_expect "    big = sgt words, 67108864\n"
-      "    big = sgt words, 2097152\n" 1;
-    sub_expect "    words = 67108864\n" "    words = 2097152\n" 1;
-    (* Marshal scratch 8GiB+2GiBx3 -> 64MiB+16MiBx3; m_ensure
+      "    big = sgt words, 524288\n" 1;
+    sub_expect "    words = 67108864\n" "    words = 524288\n" 1;
+    (* Marshal scratch 8GiB+2GiBx3 -> 16MiB+4MiBx3; m_ensure
        dies loudly past the reservation. *)
     sub_expect "    b8 = call @ocaml_gc_mmap(8589934592, 0)"
-      "    b8 = call @ocaml_gc_mmap(67108864, 0)" 1;
+      "    b8 = call @ocaml_gc_mmap(16777216, 0)" 1;
     sub_expect "    store s+24, 8589934592\n"
-      "    store s+24, 67108864\n" 1;
+      "    store s+24, 16777216\n" 1;
     sub_expect "    b32 = call @ocaml_gc_mmap(2147483648, 0)"
-      "    b32 = call @ocaml_gc_mmap(16777216, 0)" 1;
+      "    b32 = call @ocaml_gc_mmap(4194304, 0)" 1;
     sub_expect "    store s+48, 2147483648\n"
-      "    store s+48, 16777216\n" 1;
+      "    store s+48, 4194304\n" 1;
     sub_expect "    b56 = call @ocaml_gc_mmap(2147483648, 0)"
-      "    b56 = call @ocaml_gc_mmap(16777216, 0)" 1;
+      "    b56 = call @ocaml_gc_mmap(4194304, 0)" 1;
     sub_expect "    store s+72, 2147483648\n"
-      "    store s+72, 16777216\n" 1;
+      "    store s+72, 4194304\n" 1;
     sub_expect "    b80 = call @ocaml_gc_mmap(2147483648, 0)"
-      "    b80 = call @ocaml_gc_mmap(16777216, 0)" 1;
+      "    b80 = call @ocaml_gc_mmap(4194304, 0)" 1;
     sub_expect "    store s+96, 2147483648\n"
-      "    store s+96, 16777216\n" 1;
-    (* Main stack default 512MiB -> 32MiB, sized against the 1MiB
+      "    store s+96, 4194304\n" 1;
+    (* Main stack default 512MiB -> 8MiB, sized against the 256KiB
        shadow limit above so Stack_overflow fires first;
        OCAML_SA_STACK_KB still overrides, and thread stacks take
        the same size from the same function. *)
-    sub_expect "    return 536870912\n" "    return 33554432\n" 1;
+    sub_expect "    return 536870912\n" "    return 8388608\n" 1;
     (* Synchronous thread spawn: sa-wasm sa_thr_create runs the
        entry inline on the creator's stack (single-threaded wasm),
        so the creator must hand the GIL to the new descriptor
