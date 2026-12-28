@@ -800,6 +800,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_exception_surface_audit.py 前端自身异常面
 - scripts/ocaml_io_surface_audit.py 前端自身标准 IO 面
 - scripts/ocaml_lazy_surface_audit.py 前端自身延迟与小模块面
+- scripts/ocaml_lexing_surface_audit.py 前端自身词法与字符面
+  （Lexing 位置/Char/Uchar/Stream 确集、
+  Parsing/Genlex 全零）
   （Lazy/lazy/force 与 Seq/Result/Queue/Stack/Fun/
   Atomic/Either 确集、Domain/Effect/Graphics 全零）
   （failwith/invalid_arg/raise/exit/at_exit 与内建异常
