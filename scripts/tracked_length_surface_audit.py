@@ -5,8 +5,8 @@ The tracked tree's path-length surface was unpinned (found
 2026-12-28): 713 tracked paths run 7 to 48 chars -- at most 15
 chars 43 files, 16-25 chars 245, 26-35 chars 362, 36-45 chars
 62, and exactly one over 45 (the 48-char compile_perf notty
-ledger claim audit); at least 40 chars are exactly nineteen
-(sixteen scripts audits, the notty grapheme pair, one threads
+ledger claim audit); at least 40 chars are exactly twenty
+(seventeen scripts audits, the notty grapheme pair, one threads
 case), and at most 10 chars are exactly six root/bin short
 names.  tracked_path only caps the longest path at 64 and
 tracked_stem only pins stem lengths, so the whole-path long
@@ -22,7 +22,7 @@ Pinned, 2026-12-28 (counts include this audit itself):
   26-35 chars 362, 36-45 chars 63;
 - paths over 45 chars are exactly the one known 48-char
   audit, and no path exceeds 48 chars;
-- paths of at least 40 chars are exactly the known nineteen;
+- paths of at least 40 chars are exactly the known twenty;
 - paths of at most 10 chars are exactly the known six, and
   the shortest path stays 7 chars (VERSION);
 - README's scripts index lists this audit; ci.yml runs it.
@@ -41,6 +41,7 @@ LONG = ["libraries/notty/notty_grapheme_cluster.ml",
         "scripts/bear_request_ledger_claim_audit.py",
         "scripts/compile_default_output_claim_audit.py",
         "scripts/compile_perf_notty_ledger_claim_audit.py",
+        "scripts/conflict_marker_surface_audit.py",
         "scripts/credential_shape_surface_audit.py",
         "scripts/fn_limit_linker_knob_claim_audit.py",
         "scripts/readme_feature_pointer_claim_audit.py",
