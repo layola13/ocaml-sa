@@ -385,6 +385,24 @@ timing/profile 原文到该文件（默认被 splitter 吞掉只报汇总），
 空为关、只追加不截断。OCAML_SA_BACKEND_CACHE 已退役：代码里
 只剩历史注释、没人读它，后端缓存默认开、关它用
 OCAML_SA_NO_CACHE，设了也不生效，不要拿它做 A/B。
+优化二分开关（体积/速度某一刀疑似退步时，用一个二进制做 A/B
+逐刀关掉定位）：十二个 NO_* 各关一刀——
+OCAML_SA_NO_ALLOC_HELPER=1 关 blk 分配 helper、
+OCAML_SA_NO_BLK_TAG_VARIANT=1 关 tag 专用 blk 变体、
+OCAML_SA_NO_MODIFY_HELPER=1 关字段写 helper、
+OCAML_SA_NO_DEAD_SPILL_BLK=1 恢复 blk 操作数 caller mirror、
+OCAML_SA_NO_COPY_PROP=1 保留全部拷贝、
+OCAML_SA_NO_BACKWARD_COPY=1 保留 join 拷贝、
+OCAML_SA_NO_RET1_SHARE=1 保留各函数私有 return-1 出口、
+OCAML_SA_NO_CALL_FACTS=1 每调用点保留 shadow-top 恢复与异常检查、
+OCAML_SA_NO_GEN_COND=1 条件上下文恢复物化 bool、
+OCAML_SA_NO_LIT_HDR=1 短字面量恢复旧拼写、
+OCAML_SA_NO_VGC_RENAME=1 GC 状态寄存器恢复 v_gc 名、
+OCAML_SA_NO_TICK_SLIM=1 tick 恢复 sle 形状（运行时站点恒瘦形）。
+布尔拼写同上：未设、空或 =0 为关，所以 =0 不关优化，要关设 =1。
+另 OCAML_SA_FIELD_COPY_MIN 是 record 更新整块拷贝的保留字段阈值，
+默认 8、=0 关，须非负整数、写错响亮报错。全族进 frontend cache
+环境键，翻开关热编不会串档回旧设置。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -711,6 +729,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
+- scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
+  与 FIELD_COPY_MIN 声称与前端一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
 - scripts/readable_names_claim_audit.py readable-names 开关
   声称与前端一致
