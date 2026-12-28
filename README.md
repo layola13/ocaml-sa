@@ -776,6 +776,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   README 一致
 - scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
 - scripts/last_run_evidence_audit.py last-run 历史账的年代与覆盖口径
+- scripts/license_surface_audit.py 许可面（版权词只在
+  vendored 与上游 stdlib 加两件既有审计、许可文件恰两件）
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
 - scripts/mli_interface_surface_audit.py 跟踪 .mli 接口面
