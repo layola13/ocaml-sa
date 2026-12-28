@@ -833,6 +833,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tracked_length_surface_audit.py 跟踪路径长度面
   （五档长度带下限/超过四十五字符恰一件/至少四十字恰十七件/
   至多十字恰六件）
+- scripts/tracked_depth_surface_audit.py 跟踪路径深度面
+  （段数四档下限/四段恰三十四件确集/根文件恰六件/
+  顶层九类下限）
 - scripts/tracked_path_surface_audit.py 跟踪路径面（ASCII/无空格/
   无大小写冲突/模式集/无符号链接与子模块）
 - scripts/tracked_size_surface_audit.py 跟踪体积/类型面（总量与
