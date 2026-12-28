@@ -803,6 +803,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_process_surface_audit.py 前端自身进程面
   （fork/wait/kill/pipe 确集、shell-out 与 exec 全零、
   Sys.command 只在注释与错误串）
+- scripts/ocaml_runtime_surface_audit.py 前端自身运行时内省面
+  （Marshal/Obj/Gc/Thread/Mutex/Condition 确集、digest 解串/
+  Obj.dup/Thread.kill/随机播种/Dynlink 全零）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
