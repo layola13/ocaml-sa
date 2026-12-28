@@ -757,6 +757,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
+- scripts/patch_surface_audit.py 两代 ococ 补丁内部形状
+  （21 件同集、a/b 配对、路径不逃逸、flatten 不漂移）
 - scripts/pipeline_knob_claim_audit.py 流水线开关与 EXITS
   能力名单声称与前端、splitter 一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
