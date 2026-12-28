@@ -870,6 +870,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   json spec 逐字对齐、reload golden 案例/裁决/终止、last-run
   ok 数与尾行自洽）
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
+- scripts/url_surface_audit.py 外链面（scheme 只在恰十件、
+  字面 host 恰十九个、明文链只在 vendored/上游/工具链镜像、
+  异 scheme 零出现）
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/vendored_dir_claim_audit.py 目录定位覆盖开关
   声称与前端一致
