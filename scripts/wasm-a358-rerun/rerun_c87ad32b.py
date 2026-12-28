@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""One-click rerun for the a35817d3 wasm test head (muse dispatch 103214).
+"""One-click rerun for the c87ad32b wasm test head.
+
+Originally the a35817d3 kit (muse dispatch 103214); re-pinned to
+c87ad32b / 319 by muse ruling 103244 (supersedes the a358 315 pin).
 
 Two legs, both gated on MemAvailable >= 3 GiB (backend ococ compile
 peaked at 2274 MiB RSS; test_wasm alone is lighter but the gate is the
 agreed trigger, do not lower it silently):
 
-1. test_wasm at a35817d3 (layola13/ocaml-sci, branch
-   komodo-fs-extern-local): clean detached worktree, dune build -j1
-   test/test_wasm.exe, run it, expect exactly "315 passed; 0 failed"
-   and the four alloc/release checks added by a35817d3 present as ok.
+1. test_wasm at c87ad32b (layola13/ocaml-sci, branch
+   komodo-fs-extern-local; a35817d3 + a73542b9 free-list size
+   classes + c87ad32b code-section structured/coalesce): clean
+   detached worktree, dune build -j1 test/test_wasm.exe, run it
+   with SA_WASM_NO_STRUCTURED and SA_WASM_NO_COALESCE explicitly
+   removed from the environment (muse 103223), expect exactly
+   "319 passed; 0 failed" and the eight checks added across
+   a35817d3/a73542b9/c87ad32b present as ok.
 2. alloc/reserve trace of ococ.wasm --version (existing wasm-v1 build,
    backend 614be22a + local patch, frontend feat/wasm-v1-20261228
    7b3f940, env GC_MAX_KB=65536 GC_HEAP_KB=8192): every host mmap /
@@ -18,7 +25,9 @@ agreed trigger, do not lower it silently):
    33554432). This leg answers where those three land (host mmap vs
    in-wasm bump); it does NOT measure a35817d3's alloc/release reuse,
    which leg 1's churn checks cover. Rebuilding ococ.wasm with the
-   a35817d3 backend is a separate heavy step (frontend SA not kept).
+   c87ad32b backend (no NO_STRUCTURED/NO_COALESCE, code-section
+   -22% extrapolation to verify) is a separate heavy step
+   (frontend SA not kept).
 
 Modes:
   --self-check   parsers/classifier/gate on synthetic fixtures only.
@@ -42,16 +51,20 @@ import subprocess
 import sys
 import time
 
-A358 = "a35817d3ed98293e6ff23f6c117ff217b4f73191"
+TEST_HEAD = "c87ad32b477f2b700e62b5af72c9d0f64e0c22ce"
 FROZEN = "614be22a67c98cf42d9ada2f0f32a2b034835e4f"
 TEST_BRANCH = "komodo-fs-extern-local"
 FROZEN_BRANCH = "xiaohuoche-sa-wasm"
-EXPECTED_PASSED = 315
+EXPECTED_PASSED = 319
 NEW_CHECKS = [
     "alloc release reuse pages bounded",
     "mem alloc release churn bounded",
     "mem alloc release reuse zeroed homeslot",
     "mem release nonroot noop",
+    "mem sizeclass exact bucket preserves large",
+    "mem sizeclass doublefree small rejected",
+    "mega structured interval-coalesce runs",
+    "mega counted structured",
 ]
 # Frontend wasm-v1 profile at cap 64 MiB (evidence wasm-runtime-mem-20261228).
 THREE_32MIB = {
@@ -98,7 +111,7 @@ def verdict_test_wasm(text):
         problems.append("FAIL lines: " + ", ".join(bad))
     for name in NEW_CHECKS:
         if name not in ok:
-            problems.append(f"a35817d3 check missing/not ok: {name}")
+            problems.append(f"c87ad32b check missing/not ok: {name}")
     return problems
 
 
@@ -180,10 +193,12 @@ def self_check():
 
     good = "\n".join([f"ok   check {i}" for i in range(311)]
                      + [f"ok   {n}" for n in NEW_CHECKS]
-                     + ["315 passed; 0 failed"])
-    check("315 fixture passes", verdict_test_wasm(good) == [])
-    check("314 fixture rejected",
-          verdict_test_wasm(good.replace("315 passed", "314 passed")) != [])
+                     + ["319 passed; 0 failed"])
+    check("319 fixture passes", verdict_test_wasm(good) == [])
+    check("318 fixture rejected",
+          verdict_test_wasm(good.replace("319 passed", "318 passed")) != [])
+    check("315 (old a358 pin) fixture rejected",
+          verdict_test_wasm(good.replace("319 passed", "315 passed")) != [])
     check("missing new check rejected",
           verdict_test_wasm(good.replace(NEW_CHECKS[0], "renamed")) != [])
     check("FAIL line rejected",
@@ -213,8 +228,9 @@ def self_check():
     check("gate: 0.48GiB blocked", not gate_ok(480 * 1024))
     check("gate: 3GiB passes", gate_ok(GATE_KB))
     check("constants pinned",
-          A358.startswith("a35817d3") and len(A358) == 40
-          and FROZEN.startswith("614be22a") and EXPECTED_PASSED == 315)
+          TEST_HEAD.startswith("c87ad32b") and len(TEST_HEAD) == 40
+          and FROZEN.startswith("614be22a") and EXPECTED_PASSED == 319
+          and len(NEW_CHECKS) == 8)
     print(f"self-check: {'PASS' if not fails else 'FAIL ' + str(fails)}")
     return 0 if not fails else 1
 
@@ -243,7 +259,7 @@ def main():
         "~/workspace/projects/ocaml-sci-wasm-komodo"))
     ap.add_argument("--evidence-dir", default=os.path.expanduser(
         "~/workspace/projects/komodo-evidence/wasm-v1-20261228"))
-    ap.add_argument("--out", default="a35817d3-rerun-out")
+    ap.add_argument("--out", default="c87ad32b-rerun-out")
     ap.add_argument("--skip-remote", action="store_true",
                     help="skip ls-remote head verification (offline)")
     ap.add_argument("--skip-trace", action="store_true")
@@ -276,21 +292,21 @@ def main():
                      for l in out.splitlines() if len(l.split()) == 2)
         summary.append(f"remote {TEST_BRANCH}={heads.get(TEST_BRANCH)}")
         summary.append(f"remote {FROZEN_BRANCH}={heads.get(FROZEN_BRANCH)}")
-        if heads.get(TEST_BRANCH) != A358:
-            problems.append("remote test head moved off a35817d3; "
+        if heads.get(TEST_BRANCH) != TEST_HEAD:
+            problems.append("remote test head moved off c87ad32b; "
                             "stop and re-dispatch, do not chase")
         if heads.get(FROZEN_BRANCH) != FROZEN:
             problems.append("frozen candidate 614be22a drifted")
         if problems:
             return finish(args, summary, problems)
 
-    wt = os.path.join(args.out, "ocaml-sci-a35817d3")
+    wt = os.path.join(args.out, "ocaml-sci-c87ad32b")
     if os.path.exists(wt):
         print(f"REFUSE: {wt} already exists; inspect/remove by hand",
               file=sys.stderr)
         return 2
     rc, _ = run(["git", "-C", args.backend_repo, "worktree", "add",
-                 "--detach", os.path.abspath(wt), A358],
+                 "--detach", os.path.abspath(wt), TEST_HEAD],
                 os.path.join(args.out, "worktree.log"), timeout=300)
     if rc != 0:
         return 2
@@ -303,8 +319,13 @@ def main():
         problems.append("dune build test_wasm failed")
         return finish(args, summary, problems)
     exe = os.path.join(wt, "_build/default/test/test_wasm.exe")
+    run_env = dict(env)
+    for var in ("SA_WASM_NO_STRUCTURED", "SA_WASM_NO_COALESCE"):
+        run_env.pop(var, None)
+    summary.append("test_wasm env: SA_WASM_NO_STRUCTURED and "
+                   "SA_WASM_NO_COALESCE removed")
     rc, out = run([exe], os.path.join(args.out, "test_wasm.log"),
-                  timeout=1800, cwd=wt)
+                  timeout=1800, env=run_env, cwd=wt)
     try:
         problems += verdict_test_wasm(out)
         passed, failed, _, _ = parse_test_wasm(out)
@@ -336,7 +357,7 @@ def main():
 
 def finish(args, summary, problems):
     verdict = "PASS" if not problems else "FAIL"
-    text = (f"# a35817d3 rerun verdict: {verdict}\n\n"
+    text = (f"# c87ad32b rerun verdict: {verdict}\n\n"
             + "\n".join("- " + s for s in summary)
             + ("\n\nProblems:\n" + "\n".join("- " + p for p in problems)
                if problems else "\n\nNo problems.\n"))
