@@ -800,6 +800,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_format_surface_audit.py 前端自身格式化与参数解析面
   （Printf/Format/Scanf/Arg/Printexc 确集、stdin 扫描/
   Format 标准输出/Arg usage/回溯打印拼写全零）
+- scripts/ocaml_hash_surface_audit.py 前端自身哈希与摘要面
+  （Hashtbl/Digest 确集、randomize/seeded hash/
+  seq 转换/Digest channel 拼写全零）
 - scripts/ocaml_net_time_surface_audit.py 前端自身网络与时间面
   （网络拼写全零、gettimeofday/Sys.time/sleepf/select/
   setitimer/getpid 确集、日历与主机身份拼写全零）
