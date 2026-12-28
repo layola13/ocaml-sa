@@ -774,6 +774,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/pipeline_knob_claim_audit.py 流水线开关与 EXITS
   能力名单声称与前端、splitter 一致
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
+- scripts/python_source_surface_audit.py 跟踪 Python 源码面
+  （.py 普查与三树分布、蛇形命名、连字符例外一件、无包标记与字节码）
 - scripts/readable_names_claim_audit.py readable-names 开关
   声称与前端一致
 - scripts/readme_feature_pointer_claim_audit.py 功能段指针

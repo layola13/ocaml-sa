@@ -75,6 +75,7 @@ jobs:
           python3 scripts/patch_surface_audit.py
           python3 scripts/pipeline_knob_claim_audit.py
           python3 scripts/pty_stub_claim_audit.py
+          python3 scripts/python_source_surface_audit.py
           python3 scripts/readable_names_claim_audit.py
           python3 scripts/readme_feature_pointer_claim_audit.py
           python3 scripts/release_recipe_audit.py
