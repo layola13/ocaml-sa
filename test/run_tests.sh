@@ -517,6 +517,15 @@ else
   echo "FAIL aes-gcm"; sed 's/^/  /' "$WORK/aes_gcm.log"
   fail=$((fail+1)); failed="$failed aes-gcm"
 fi
+# COMDAT guard: the separate-link object guard admits only the
+# exact backend section shape. Landed 2026-12-26, wired into the
+# gate 2026-12-28 after gate_coverage_audit found it unrun.
+if python3 "$HERE/test/comdat_guard.py" > "$WORK/comdat_guard.log" 2>&1; then
+  echo "ok   comdat-guard: $(tail -n 1 "$WORK/comdat_guard.log")"; pass=$((pass+1))
+else
+  echo "FAIL comdat-guard"; sed 's/^/  /' "$WORK/comdat_guard.log"
+  fail=$((fail+1)); failed="$failed comdat-guard"
+fi
 # Single-function size gate: sci warns past 2000 lines and refuses
 # past 5000, and the frontend splits rather than asking the backend
 # to raise anything. Every .sa this run generated gets measured.
