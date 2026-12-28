@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""One-click rerun for the a35817d3 wasm test head (muse dispatch 103214).
+
+Two legs, both gated on MemAvailable >= 3 GiB (backend ococ compile
+peaked at 2274 MiB RSS; test_wasm alone is lighter but the gate is the
+agreed trigger, do not lower it silently):
+
+1. test_wasm at a35817d3 (layola13/ocaml-sci, branch
+   komodo-fs-extern-local): clean detached worktree, dune build -j1
+   test/test_wasm.exe, run it, expect exactly "315 passed; 0 failed"
+   and the four alloc/release checks added by a35817d3 present as ok.
+2. alloc/reserve trace of ococ.wasm --version (existing wasm-v1 build,
+   backend 614be22a + local patch, frontend feat/wasm-v1-20261228
+   7b3f940, env GC_MAX_KB=65536 GC_HEAP_KB=8192): every host mmap /
+   mprotect and every linear-memory grow is logged, then classified
+   against the three 32 MiB-class frontend reservations (major marker
+   stack 33558528, major ephemeron list 33558528, main stack
+   33554432). This leg answers where those three land (host mmap vs
+   in-wasm bump); it does NOT measure a35817d3's alloc/release reuse,
+   which leg 1's churn checks cover. Rebuilding ococ.wasm with the
+   a35817d3 backend is a separate heavy step (frontend SA not kept).
+
+Modes:
+  --self-check   parsers/classifier/gate on synthetic fixtures only.
+                 No build, no node, safe at any memory level.
+  --check-only   report environment and gate state, run nothing heavy.
+                 Exit 3 while the memory gate is unmet.
+  (default)      run both legs, write logs + summary.md under --out.
+                 Refuses (exit 3) below the memory gate; --force is
+                 deliberately not offered.
+
+Exit codes: 0 pass, 1 verdict mismatch, 2 environment/setup error,
+3 memory gate unmet.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+A358 = "a35817d3ed98293e6ff23f6c117ff217b4f73191"
+FROZEN = "614be22a67c98cf42d9ada2f0f32a2b034835e4f"
+TEST_BRANCH = "komodo-fs-extern-local"
+FROZEN_BRANCH = "xiaohuoche-sa-wasm"
+EXPECTED_PASSED = 315
+NEW_CHECKS = [
+    "alloc release reuse pages bounded",
+    "mem alloc release churn bounded",
+    "mem alloc release reuse zeroed homeslot",
+    "mem release nonroot noop",
+]
+# Frontend wasm-v1 profile at cap 64 MiB (evidence wasm-runtime-mem-20261228).
+THREE_32MIB = {
+    "major marker stack": 33558528,
+    "major ephemeron list": 33558528,
+    "main stack": 33554432,
+}
+FIRST5_MMAP_SUM = 71575976          # 68.260 MiB, run-version4.log
+BASELINE_FINAL_BYTES = 214630400    # 204.6875 MiB after --version
+BASELINE_INSTANTIATE_BYTES = 3014656  # 2.875 MiB
+GATE_KB = 3 * 1024 * 1024
+
+
+def mem_available_kb():
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1])
+    raise RuntimeError("MemAvailable not found in /proc/meminfo")
+
+
+def gate_ok(avail_kb, gate_kb=GATE_KB):
+    return avail_kb >= gate_kb
+
+
+def parse_test_wasm(text):
+    """Return (passed, failed, ok_names, fail_names) or raise ValueError."""
+    m = list(re.finditer(r"^(\d+) passed; (\d+) failed\s*$", text, re.M))
+    if not m:
+        raise ValueError("no 'N passed; M failed' summary line")
+    passed, failed = int(m[-1].group(1)), int(m[-1].group(2))
+    ok = re.findall(r"^ok\s+(.+?)\s*$", text, re.M)
+    bad = re.findall(r"^FAIL\s+(.+?)(?:\s+\(.*\))?\s*$", text, re.M)
+    return passed, failed, ok, bad
+
+
+def verdict_test_wasm(text):
+    passed, failed, ok, bad = parse_test_wasm(text)
+    problems = []
+    if (passed, failed) != (EXPECTED_PASSED, 0):
+        problems.append(f"expected {EXPECTED_PASSED} passed; 0 failed, "
+                        f"got {passed} passed; {failed} failed")
+    if bad:
+        problems.append("FAIL lines: " + ", ".join(bad))
+    for name in NEW_CHECKS:
+        if name not in ok:
+            problems.append(f"a35817d3 check missing/not ok: {name}")
+    return problems
+
+
+def classify_trace(summary):
+    """summary: dict from trace-version.mjs final [trace-summary] line.
+
+    Returns (lines, problems). The three 32 MiB reservations are
+    expected NOT to appear as host mmap lens (revised split: static
+    2.875 + mmap 68.3 + non-mmap bump 133.5 = 204.6875 MiB); if one
+    does appear, that is a finding to report, not silently pass.
+    """
+    lines, problems = [], []
+    mmaps = summary["mmap_calls"]
+    lens = [c["len"] for c in mmaps]
+    lines.append(f"mmap calls: {len(mmaps)}, lens={lens}")
+    lines.append(f"first5 mmap sum: {sum(lens[:5])}B "
+                 f"(baseline {FIRST5_MMAP_SUM}B)")
+    if sum(lens[:5]) != FIRST5_MMAP_SUM:
+        problems.append("first five mmap lens diverge from v1 baseline; "
+                        "caliber changed, do not compare totals directly")
+    for label, size in THREE_32MIB.items():
+        hit = [c for c in mmaps if c["len"] == size]
+        lines.append(f"{label} {size}B: "
+                     + (f"host mmap x{len(hit)}" if hit
+                        else "no host mmap (in-wasm bump/reserve)"))
+        if hit:
+            problems.append(f"{label} arrived as host mmap; revised "
+                            "68.3/133.5 split needs rework")
+    inst, final = summary["instantiate_bytes"], summary["final_bytes"]
+    lines.append(f"linear: instantiate {inst}B ({inst/1048576:.3f}MiB), "
+                 f"final {final}B ({final/1048576:.4f}MiB), "
+                 f"heap_ptr {summary['heap_ptr']}, grows {summary['grows']}")
+    if inst != BASELINE_INSTANTIATE_BYTES:
+        problems.append(f"instantiate byteLength {inst} != baseline "
+                        f"{BASELINE_INSTANTIATE_BYTES}")
+    if final != BASELINE_FINAL_BYTES:
+        problems.append(f"final byteLength {final} != baseline "
+                        f"{BASELINE_FINAL_BYTES} "
+                        f"(delta {final-BASELINE_FINAL_BYTES}B); "
+                        "same-caliber rerun must match or explain")
+    if summary.get("guest_out", "").find("opencode v2.6.6") < 0:
+        problems.append("guest --version output lacks 'opencode v2.6.6': "
+                        + repr(summary.get("guest_out", "")[:200]))
+    if summary.get("exit_code") not in (0, None):
+        problems.append(f"guest exit_code={summary['exit_code']}")
+    return lines, problems
+
+
+def run(cmd, log_path=None, timeout=None, env=None, cwd=None):
+    print("+", " ".join(cmd), flush=True)
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       timeout=timeout, env=env, cwd=cwd)
+    wall = time.time() - t0
+    out = p.stdout + p.stderr
+    if log_path:
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(out)
+            f.write(f"\n[rerun] rc={p.returncode} wall={wall:.1f}s\n")
+    print(f"  rc={p.returncode} wall={wall:.1f}s")
+    return p.returncode, out
+
+
+def find_dune():
+    for cand in (os.environ.get("DUNE"), shutil.which("dune"),
+                 os.path.expanduser("~/workspace/toolchain/usr/bin/dune")):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def self_check():
+    fails = []
+
+    def check(name, cond):
+        print(("ok   " if cond else "FAIL ") + name)
+        if not cond:
+            fails.append(name)
+
+    good = "\n".join([f"ok   check {i}" for i in range(311)]
+                     + [f"ok   {n}" for n in NEW_CHECKS]
+                     + ["315 passed; 0 failed"])
+    check("315 fixture passes", verdict_test_wasm(good) == [])
+    check("314 fixture rejected",
+          verdict_test_wasm(good.replace("315 passed", "314 passed")) != [])
+    check("missing new check rejected",
+          verdict_test_wasm(good.replace(NEW_CHECKS[0], "renamed")) != [])
+    check("FAIL line rejected",
+          verdict_test_wasm(good + "\nFAIL boom  (detail)") != [])
+    try:
+        parse_test_wasm("no summary here")
+        check("missing summary raises", False)
+    except ValueError:
+        check("missing summary raises", True)
+
+    base = {
+        "mmap_calls": [{"len": n} for n in
+                       (1313192, 4096, 67108864, 1052672, 2097152)],
+        "instantiate_bytes": BASELINE_INSTANTIATE_BYTES,
+        "final_bytes": BASELINE_FINAL_BYTES,
+        "heap_ptr": 210096128, "grows": 9,
+        "guest_out": "opencode v2.6.6\n", "exit_code": 0,
+    }
+    lines, problems = classify_trace(base)
+    check("baseline trace fixture passes", problems == [])
+    check("three 32MiB classified as bump",
+          sum("in-wasm bump" in l for l in lines) == 3)
+    bad = dict(base, mmap_calls=base["mmap_calls"] + [{"len": 33558528}])
+    check("32MiB host mmap flagged", classify_trace(bad)[1] != [])
+    bad2 = dict(base, final_bytes=BASELINE_FINAL_BYTES + 1048576)
+    check("final byteLength drift flagged", classify_trace(bad2)[1] != [])
+    check("gate: 0.48GiB blocked", not gate_ok(480 * 1024))
+    check("gate: 3GiB passes", gate_ok(GATE_KB))
+    check("constants pinned",
+          A358.startswith("a35817d3") and len(A358) == 40
+          and FROZEN.startswith("614be22a") and EXPECTED_PASSED == 315)
+    print(f"self-check: {'PASS' if not fails else 'FAIL ' + str(fails)}")
+    return 0 if not fails else 1
+
+
+def check_only(args):
+    avail = mem_available_kb()
+    print(f"MemAvailable {avail}kB ({avail/1048576:.2f}GiB), "
+          f"gate {GATE_KB/1048576:.0f}GiB: "
+          f"{'OPEN' if gate_ok(avail) else 'BLOCKED'}")
+    print("dune:", find_dune() or "NOT FOUND")
+    print("node:", shutil.which("node") or "NOT FOUND")
+    for label, path in (("backend repo", args.backend_repo),
+                        ("evidence dir", args.evidence_dir)):
+        print(label, path, "exists" if os.path.isdir(path) else "MISSING")
+    wasm = os.path.join(args.evidence_dir, "ococ.wasm")
+    print("ococ.wasm", os.path.getsize(wasm) if os.path.exists(wasm)
+          else "MISSING")
+    return 0 if gate_ok(avail) else 3
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--backend-repo", default=os.path.expanduser(
+        "~/workspace/projects/ocaml-sci-wasm-komodo"))
+    ap.add_argument("--evidence-dir", default=os.path.expanduser(
+        "~/workspace/projects/komodo-evidence/wasm-v1-20261228"))
+    ap.add_argument("--out", default="a35817d3-rerun-out")
+    ap.add_argument("--skip-remote", action="store_true",
+                    help="skip ls-remote head verification (offline)")
+    ap.add_argument("--skip-trace", action="store_true")
+    args = ap.parse_args()
+
+    if args.self_check:
+        return self_check()
+    if args.check_only:
+        return check_only(args)
+
+    avail = mem_available_kb()
+    if not gate_ok(avail):
+        print(f"REFUSE: MemAvailable {avail/1048576:.2f}GiB < 3GiB gate; "
+              "not hard-running. Rerun when the gate opens.",
+              file=sys.stderr)
+        return 3
+    dune = find_dune()
+    if not dune or not shutil.which("node"):
+        print("REFUSE: dune or node not found", file=sys.stderr)
+        return 2
+    os.makedirs(args.out, exist_ok=True)
+    summary, problems = [], []
+
+    if not args.skip_remote:
+        rc, out = run(["git", "-C", args.backend_repo, "ls-remote",
+                       "origin", f"refs/heads/{TEST_BRANCH}",
+                       f"refs/heads/{FROZEN_BRANCH}"],
+                      os.path.join(args.out, "ls-remote.log"), timeout=120)
+        heads = dict((l.split()[1].rsplit("/", 1)[-1], l.split()[0])
+                     for l in out.splitlines() if len(l.split()) == 2)
+        summary.append(f"remote {TEST_BRANCH}={heads.get(TEST_BRANCH)}")
+        summary.append(f"remote {FROZEN_BRANCH}={heads.get(FROZEN_BRANCH)}")
+        if heads.get(TEST_BRANCH) != A358:
+            problems.append("remote test head moved off a35817d3; "
+                            "stop and re-dispatch, do not chase")
+        if heads.get(FROZEN_BRANCH) != FROZEN:
+            problems.append("frozen candidate 614be22a drifted")
+        if problems:
+            return finish(args, summary, problems)
+
+    wt = os.path.join(args.out, "ocaml-sci-a35817d3")
+    if os.path.exists(wt):
+        print(f"REFUSE: {wt} already exists; inspect/remove by hand",
+              file=sys.stderr)
+        return 2
+    rc, _ = run(["git", "-C", args.backend_repo, "worktree", "add",
+                 "--detach", os.path.abspath(wt), A358],
+                os.path.join(args.out, "worktree.log"), timeout=300)
+    if rc != 0:
+        return 2
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(dune) + os.pathsep + env.get("PATH", "")
+    rc, _ = run([dune, "build", "-j1", "test/test_wasm.exe"],
+                os.path.join(args.out, "dune-build.log"),
+                timeout=1800, env=env, cwd=wt)
+    if rc != 0:
+        problems.append("dune build test_wasm failed")
+        return finish(args, summary, problems)
+    exe = os.path.join(wt, "_build/default/test/test_wasm.exe")
+    rc, out = run([exe], os.path.join(args.out, "test_wasm.log"),
+                  timeout=1800, cwd=wt)
+    try:
+        problems += verdict_test_wasm(out)
+        passed, failed, _, _ = parse_test_wasm(out)
+        summary.append(f"test_wasm: {passed} passed; {failed} failed "
+                       f"(rc={rc})")
+    except ValueError as e:
+        problems.append(f"test_wasm output unparsable: {e} (rc={rc})")
+    if rc != 0:
+        problems.append(f"test_wasm exit code {rc}")
+
+    if not args.skip_trace:
+        here = os.path.dirname(os.path.abspath(__file__))
+        rc, out = run(["node", os.path.join(here, "trace-version.mjs"),
+                       args.evidence_dir],
+                      os.path.join(args.out, "trace-version.log"),
+                      timeout=600)
+        m = [l for l in out.splitlines()
+             if l.startswith("[trace-summary] ")]
+        if rc != 0 or not m:
+            problems.append(f"trace runner failed rc={rc}, "
+                            "see trace-version.log")
+        else:
+            trace = json.loads(m[-1][len("[trace-summary] "):])
+            lines, tproblems = classify_trace(trace)
+            summary += lines
+            problems += tproblems
+    return finish(args, summary, problems)
+
+
+def finish(args, summary, problems):
+    verdict = "PASS" if not problems else "FAIL"
+    text = (f"# a35817d3 rerun verdict: {verdict}\n\n"
+            + "\n".join("- " + s for s in summary)
+            + ("\n\nProblems:\n" + "\n".join("- " + p for p in problems)
+               if problems else "\n\nNo problems.\n"))
+    with open(os.path.join(args.out, "summary.md"), "w",
+              encoding="utf-8") as f:
+        f.write(text)
+    print(text)
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
