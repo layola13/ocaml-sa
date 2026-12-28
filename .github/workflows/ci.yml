@@ -38,6 +38,7 @@ jobs:
           python3 scripts/audit_suffix_surface_audit.py
           python3 scripts/bear_request_ledger_claim_audit.py
           python3 scripts/binary_fixture_surface_audit.py
+          python3 scripts/blank_surface_audit.py
           python3 scripts/changelog_audit.py
           python3 scripts/ci_audit_wiring_audit.py
           python3 scripts/cli_flag_audit.py
