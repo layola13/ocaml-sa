@@ -776,7 +776,7 @@ let analyze_child child =
                program can ask for one and the field stays 0. The
                checklist maps three setpgid forms that the language
                surface does not have; the plan keeps the slot and
-               docs/SPAWN-DISABLED.md says why it is empty. *)
+               docs/SPAWN-TRANSFORM.md says why it is empty. *)
             pgid = 0;
             exec = Some (kind, path, argv, env);
             guards = !guards;

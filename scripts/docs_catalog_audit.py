@@ -18,7 +18,15 @@ Pinned, 2026-12-28:
 - every index entry carries a one-line description after the
   path, so the index says what each doc is for;
 - every doc on disk opens with an H1 title, so the index entry
-  and the document itself both say what it is.
+  and the document itself both say what it is;
+- every docs/NAME.md pointer in production sources (bin/,
+  compile.sh, non-audit scripts/, libraries/) names a file that
+  exists -- bin/spawn_plan.ml pointed at docs/SPAWN-DISABLED.md
+  for why the plan pgid stays 0, a file that never existed; the
+  explanation lives in docs/SPAWN-TRANSFORM.md, and nothing
+  caught the dead pointer (2026-12-28). Audit scripts are out
+  of the scan: their docstrings use docs/NAME.md as a placeholder
+  shape, not a pointer.
 
 Run: python3 scripts/docs_catalog_audit.py
 """
@@ -78,6 +86,22 @@ for name in disk:
     check("%s opens with an H1 title" % name,
           first.startswith("# "), "first line: %r" % first[:60])
 
-print("%d checks, %d failed" % (3 + 2 * len(entries) + len(disk),
-                                len(FAILS)))
+prod = sorted(glob.glob(os.path.join(ROOT, "bin", "*.ml")))
+prod.append(os.path.join(ROOT, "compile.sh"))
+prod += sorted(p for p in glob.glob(os.path.join(ROOT, "scripts", "*.py"))
+               if not os.path.basename(p).endswith("_audit.py"))
+prod += sorted(glob.glob(os.path.join(ROOT, "libraries", "*", "*.ml")))
+pointers = {}
+for path in prod:
+    with open(path, errors="ignore") as f:
+        for name in re.findall(r"docs/([A-Z0-9-]+\.md)", f.read()):
+            pointers.setdefault(name, []).append(
+                os.path.relpath(path, ROOT))
+for name in sorted(pointers):
+    check("production pointer docs/%s exists" % name,
+          name in disk,
+          "pointed at by %s" % ", ".join(sorted(set(pointers[name]))))
+
+print("%d checks, %d failed"
+      % (3 + 2 * len(entries) + len(disk) + len(pointers), len(FAILS)))
 sys.exit(1 if FAILS else 0)
