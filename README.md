@@ -463,7 +463,13 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 
 ## 仓库里有什么
 
-- bin/ 前端本体（单个 main.ml，生成 SA 的全部逻辑）
+- README.md 本文：快速开始、编译口径与仓库索引
+- CHANGELOG.md 版本账：0.1.x 每版读数与裁判口径
+- VERSION 前端版本号单行文件（各处拼写由审计钉一致）
+- dune-project dune 工程声明（lang dune 3.0，name ocaml-sa）
+- .gitignore 构建残留与测试工作目录忽略清单
+- bin/ 前端本体（main.ml 生成 SA、dce.ml 死代码消除、
+  spawn_plan.ml spawn 计划，dune 构建）
 - compile.sh 一条命令入口：单文件、--project、--separate
 - stdlib/ vendored 官方 4.14.1 标准库源码（未改一字）
 - libraries/ vendored notty / uutf（见 libraries/README.md）
@@ -475,7 +481,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
   第 5 步；192 的 flatten-ococ192.sh + komodo192-v74.patch
   留作历史配方）
 - docs/ 设计、SA 笔记、编译性能账本和各节读数
-- .github/workflows/ CI 门禁（ci.yml）和 ococ 实验发包
+- .github/ workflows：CI 门禁（ci.yml）和 ococ 实验发包
   （ococ-release.yml：后端 pin 与 ci.yml 同一份、两处一起改；
   ococ 钉的是历史实验基线 0.1.24，不是本文的 194）
 
@@ -540,6 +546,7 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/release_recipe_audit.py 发包配方各处口径一致
+- scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
