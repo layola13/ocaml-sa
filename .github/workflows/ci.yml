@@ -25,6 +25,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Static audits first: they read sources only (the two that
+      # spawn processes run validation shapes and synthetic inputs,
+      # never a build), so a drift they pin fails in seconds
+      # instead of after the toolchain and backend builds.
+      # ci_audit_wiring_audit keeps this list complete: a new
+      # scripts/*_audit.py that is not named here goes red.
+      - name: Static audits
+        run: |
+          python3 scripts/ci_audit_wiring_audit.py
+          python3 scripts/cli_flag_audit.py
+          python3 scripts/env_knob_audit.py
+          python3 scripts/extern_decl_audit.py
+          python3 scripts/frontend_cache_audit.py
+          python3 scripts/separate_supply_audit.py
+          python3 scripts/wasm_mem_v2_audit.py
+
       - name: Install OCaml 4.14.1 and dune
         run: |
           sudo apt-get update
