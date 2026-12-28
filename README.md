@@ -838,6 +838,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   docs 大写连字符/README 与 LICENSE 分布确集）
 - scripts/tracked_text_surface_audit.py 跟踪文件文本面（CRLF/BOM/
   二进制/尾换行例外集恰为钉住的夹具）
+- scripts/tracked_stem_surface_audit.py 跟踪 stem 长度面
+  （唯一 stem 与长度带下限/单字符恰 direct_calls a 与 b/
+  至多两字符恰八件/至少三十字符恰十四件 scripts 审计）
 - scripts/tracked_underscore_surface_audit.py 跟踪下划线面
   （下划线路径/basename 下限/目录段恰七个 test 子目录/
   scripts 唯一无下划线例外/双下划线与首尾零）
