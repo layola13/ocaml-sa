@@ -28061,7 +28061,25 @@ let runtime_for_exits () =
        shadow limit above so Stack_overflow fires first;
        OCAML_SA_STACK_KB still overrides, and thread stacks take
        the same size from the same function. *)
-    sub_expect "    return 536870912\n" "    return 33554432\n" 1
+    sub_expect "    return 536870912\n" "    return 33554432\n" 1;
+    (* Synchronous thread spawn: sa-wasm sa_thr_create runs the
+       entry inline on the creator's stack (single-threaded wasm),
+       so the creator must hand the GIL to the new descriptor
+       before create and take it back after, or ocaml_thr_entry
+       spins in wait_gil against a cond_wait that cannot block
+       (ococ --version append_log_line, profiled 2026-12-28).
+       The thunk therefore runs to completion inside Thread.create;
+       a thunk that parks on join/condition of a thread that has
+       not run yet still cannot progress -- that wants real
+       workers, stated here rather than faked. *)
+    sub_expect
+      "    c = call @ocaml_thr_create_os(&d, &out, stk)\n"
+      "    call @ocaml_thr_save(me)\n\
+       \    store st+1024, d\n\
+       \    c = call @ocaml_thr_create_os(&d, &out, stk)\n\
+       \    store st+1024, me\n\
+       \    call @ocaml_thr_restore(me)\n"
+      1;
   end;
   if not (has_exit "sigmask") then begin
     sub "@extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32\n" "";
@@ -29792,7 +29810,7 @@ let thr_self () =
   let me = thr_current_id () in
   let rec go = function
     | [] -> thr_main_record
-    | r :: rest -> if r.t_id = me then r else go rest
+    | r :: rest -> if r.t_id = me || (me <> 0 && r.t_id = -1) then r else go rest
   in
   go !thr_registry
 
@@ -29810,11 +29828,11 @@ let thr_mark_done r =
 let thr_thread_create f =
   let r = { t_token = thr_token_raw (); t_id = -1; t_done = false;
             t_joiners = [] } in
+  thr_registry := r :: !thr_registry;
   let id = thr_spawn_raw (fun () -> f (); thr_mark_done r) in
   if id < 0 then
     raise (Sys_error ("Thread.create: " ^ strerror (-id)));
   r.t_id <- id;
-  thr_registry := r :: !thr_registry;
   r
 
 let thr_join r =
@@ -33876,8 +33894,42 @@ let () =
             needed
     in
     let typecheck_runtime () =
+      let source =
+        if not wasm_profile_on then io_runtime_source
+        else begin
+          (* Synchronous spawn (see runtime_for_exits): a worker
+             that delays past a short bound cannot be resumed on
+             this stack, and the log-trim daemon delays an hour
+             inside Thread.create, which hung ococ --version in
+             the trim loop when sleep returned at once. Park it by
+             ending the thread (record marked done, join answers);
+             short delays and main-thread delays sleep for real
+             through the host. A finite long delay in a worker
+             therefore ends that thread in the wasm profile --
+             stated, not faked; real workers lift it. *)
+          let a =
+            "let thr_delay d =\n  if d > 0.0 then ignore (thr_sleep_ns (int_of_float (d *. 1e9)))\n"
+          in
+          let b =
+            "let thr_delay d =\n  if d > 10.0 && thr_current_id () <> 0 then thr_exit ()\n  else if d > 0.0 then ignore (thr_sleep_ns (int_of_float (d *. 1e9)))\n"
+          in
+          let i = try String.index_from io_runtime_source 0 'l' with _ -> -1 in
+          ignore i;
+          let rec find j =
+            if j + String.length a > String.length io_runtime_source then
+              failwith "wasm profile: thr_delay pattern not found"
+            else if String.sub io_runtime_source j (String.length a) = a
+            then j
+            else find (j + 1)
+          in
+          let j = find 0 in
+          String.sub io_runtime_source 0 j ^ b
+          ^ String.sub io_runtime_source (j + String.length a)
+              (String.length io_runtime_source - j - String.length a)
+        end
+      in
       (runtime_unit_name,
-       typecheck ~phase:"runtime" ~source:io_runtime_source ~libraries:false
+       typecheck ~phase:"runtime" ~source ~libraries:false
          ~includes:[] ~unit:runtime_unit_name "ocaml_sa_runtime.ml")
     in
     let exact_needed units =
