@@ -830,6 +830,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   shebang 与扩展名相符）
 - scripts/tracked_line_surface_audit.py 跟踪行面（tab/尾随空白/
   超长行文件集恰为钉住的现集）
+- scripts/tracked_length_surface_audit.py 跟踪路径长度面
+  （五档长度带下限/超过四十五字符恰一件/至少四十字恰十七件/
+  至多十字恰六件）
 - scripts/tracked_path_surface_audit.py 跟踪路径面（ASCII/无空格/
   无大小写冲突/模式集/无符号链接与子模块）
 - scripts/tracked_size_surface_audit.py 跟踪体积/类型面（总量与
