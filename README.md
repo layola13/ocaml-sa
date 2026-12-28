@@ -891,6 +891,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （路径纯 ASCII 无空格、九种不可见码点零出现、控制字节
   只在二进制夹具加 reload golden、bin 与 stdlib 纯 ASCII）
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
+- scripts/unsafe_surface_audit.py 不安全面（类型不安全转换
+  恰三十一处落十件、bin 未检查访问恰 206 处、原始字段
+  变异只在钉住的落点、warning 抑制属性恰六处落六件测试）
 - scripts/url_surface_audit.py 外链面（scheme 只在恰十件、
   字面 host 恰十九个、明文链只在 vendored/上游/工具链镜像、
   异 scheme 零出现）
