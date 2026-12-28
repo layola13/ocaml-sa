@@ -765,6 +765,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
+- scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
+  普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
 - scripts/patch_surface_audit.py 两代 ococ 补丁内部形状

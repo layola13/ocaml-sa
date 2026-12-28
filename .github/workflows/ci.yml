@@ -70,6 +70,7 @@ jobs:
           python3 scripts/last_run_evidence_audit.py
           python3 scripts/markdown_surface_audit.py
           python3 scripts/notty_term_claim_audit.py
+          python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/opt_knob_claim_audit.py
           python3 scripts/patch_surface_audit.py
           python3 scripts/pipeline_knob_claim_audit.py
