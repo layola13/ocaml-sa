@@ -152,17 +152,41 @@ def classify_trace(summary):
         if hit:
             problems.append(f"{label} arrived as host mmap; revised "
                             "68.3/133.5 split needs rework")
-    inst, final = summary["instantiate_bytes"], summary["final_bytes"]
-    lines.append(f"linear: instantiate {inst}B ({inst/1048576:.3f}MiB), "
-                 f"final {final}B ({final/1048576:.4f}MiB), "
-                 f"heap_ptr {summary['heap_ptr']}, grows {summary['grows']}")
+    inst, final = summary.get("instantiate_bytes"), summary.get("final_bytes")
+    def mib(n):
+        return f"{n/1048576:.4f}MiB" if isinstance(n, (int, float)) else "n/a"
+    lines.append(f"linear: instantiate {inst}B ({mib(inst)}), "
+                 f"final {final}B ({mib(final)}), "
+                 f"heap_ptr {summary.get('heap_ptr')}, "
+                 f"grows {summary.get('grows')}")
+    if summary.get("instantiate_error"):
+        problems.append("instantiate threw: "
+                        f"{summary['instantiate_error']}; no guest ran, "
+                        "mmap/grow lines above are partial evidence only")
+    if summary.get("missing_hooks"):
+        problems.append(f"host hooks missing, not traced: "
+                        f"{summary['missing_hooks']}; mmap lens above "
+                        "are incomplete, caliber broken")
+    if summary.get("grow_failures"):
+        problems.append(f"memory grow failures: "
+                        f"{summary['grow_failures']}; linear-memory "
+                        "caliber broken")
+    mmap_errors = [c for c in mmaps if c.get("error")]
+    if mmap_errors:
+        problems.append(f"host mmap threw x{len(mmap_errors)}: "
+                        f"{[c['error'] for c in mmap_errors]}")
+    if summary.get("guest_out_truncated"):
+        problems.append("guest_out truncated at 64KiB in trace runner; "
+                        "--version output caliber changed")
     if inst != BASELINE_INSTANTIATE_BYTES:
         problems.append(f"instantiate byteLength {inst} != baseline "
                         f"{BASELINE_INSTANTIATE_BYTES}")
     if final != BASELINE_FINAL_BYTES:
+        delta = (final - BASELINE_FINAL_BYTES
+                 if isinstance(final, (int, float)) else "n/a")
         problems.append(f"final byteLength {final} != baseline "
                         f"{BASELINE_FINAL_BYTES} "
-                        f"(delta {final-BASELINE_FINAL_BYTES}B); "
+                        f"(delta {delta}B); "
                         "same-caliber rerun must match or explain")
     if summary.get("guest_out", "").find("opencode v2.6.6") < 0:
         problems.append("guest --version output lacks 'opencode v2.6.6': "
@@ -266,6 +290,18 @@ def self_check():
           classify_trace(dict(base, exit_code=None))[1] != [])
     check("heap_ptr -1 flagged",
           classify_trace(dict(base, heap_ptr=-1))[1] != [])
+    check("missing host hook flagged",
+          classify_trace(dict(base, missing_hooks=["mprotect"]))[1] != [])
+    check("grow failure flagged",
+          classify_trace(dict(base, grow_failures=1))[1] != [])
+    check("mmap error record flagged",
+          classify_trace(dict(base, mmap_calls=[
+              dict(c, error="boom") if i == 0 else c
+              for i, c in enumerate(base["mmap_calls"])]))[1] != [])
+    check("instantiate error flagged, None bytes do not crash",
+          classify_trace(dict(base, instantiate_error="boom-inst",
+                              instantiate_bytes=None,
+                              final_bytes=None))[1] != [])
     check("gate: 0.48GiB blocked", not gate_ok(480 * 1024))
     check("gate: 3GiB passes", gate_ok(GATE_KB))
     check("constants pinned",

@@ -87,11 +87,12 @@ muse 103223）是另一重步（前端 SA 155MB 未留盘、后端编译
 
 ## 自检覆盖
 
---self-check 用合成 fixture 验（19 项）：319 过/318 拒/旧 315
+--self-check 用合成 fixture 验（23 项）：319 过/318 拒/旧 315
 拒/八项缺一拒/FAIL 行拒/无汇总行抛错/ok 行数不符拒/ok 重名
 拒；trace 基准过、三笔分类为 bump、32MiB 以 mmap 出现被抓、
 第六笔大 mmap 被抓、final byteLength 漂移被抓、guest 抛错/
 exit_code 非 0/heap_ptr 缺失被抓；内存门 0.48GiB 挡、3GiB
 放行；头号常量钉死。审计记录见 AUDIT-20261228.md（muse
-103419）。自检过只证明脚本判读逻辑对，不证明 319 与 trace
+103419）与 AUDIT-TRACE-20261228.md（muse 103438，后者带
+node test-trace-stub.mjs 假 glue/host 实跑 8/8）。自检过只证明脚本判读逻辑对，不证明 319 与 trace
 本机已亲跑。
