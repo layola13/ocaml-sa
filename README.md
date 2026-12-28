@@ -825,13 +825,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tracked_hyphen_surface_audit.py 跟踪连字符面
   （连字符恰二十六件落点确集/目录段零连字符/.ml/.mli/.json
   零连字符/多连字符恰两件）
+- scripts/tracked_initial_surface_audit.py 跟踪首字符面
+  （数字首只落四编号套件且 NN_/NNN_ 形状/小写首恰 a 至 w、
+  j 与 q 各恰一件/大写首全 .md 除 VERSION/点首恰两 .gitignore）
 - scripts/tracked_executable_surface_audit.py 跟踪执行位面
   （执行位恰二十四件逐件对齐/.sh 全执行/非脚本零执行/
   shebang 与扩展名相符）
 - scripts/tracked_line_surface_audit.py 跟踪行面（tab/尾随空白/
   超长行文件集恰为钉住的现集）
 - scripts/tracked_length_surface_audit.py 跟踪路径长度面
-  （五档长度带下限/超过四十五字符恰一件/至少四十字恰十七件/
+  （五档长度带下限/超过四十五字符恰一件/至少四十字恰十八件/
   至多十字恰六件）
 - scripts/tracked_depth_surface_audit.py 跟踪路径深度面
   （段数四档下限/四段恰三十四件确集/根文件恰六件/
