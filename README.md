@@ -504,7 +504,9 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - docs/SEPARATE-SUPPLY.md separate 供料契约：非 asm 后端
   （ruili emit_c 首用）怎么拿 chunk、manifest 与 index
 - docs/DESIGN.md 定位、路线图与总体设计
+  （定位当前，前段现在时声称为逐节历史记录）
 - docs/SA-NOTES.md SA 语法笔记
+  （2026-12-17 第一小节笔记，第一版声称为历史记录）
 - docs/SEPLINK.md 分单元汇编链接（--separate）设计
   （设计理由当前，读数为分节历史记录）
 - docs/DCE-INCREMENTAL.md 增量 DCE 与把 DCE 已知信息交给拆分器
@@ -568,6 +570,8 @@ docs/NOTTY-PRINTEXC-RESULT.md。
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
+- scripts/design_notes_claim_audit.py DESIGN 与 SA-NOTES
+  头部横幅与索引声称一致
 - scripts/design_record_claim_audit.py 设计记录读数年代
   与索引声称一致
 - scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
