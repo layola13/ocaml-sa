@@ -368,10 +368,12 @@ ococ 0.1.187 全量工程，墙钟；负载会影响，量级参考）：
 - density 默认档：compile.sh 默认设 `SA_SLOT_SHARE=1
   SA_IMM32_MOV=1 SA_NO_INLINE=1`（另有 `SA_NO_CONSTPROP=1`、
   `SA_INLINE_DEPTH2=0`，原因在脚本注释里）。这是日常编译和冷/热
-  读数的档，编译快、体积较大（ococ 192 上 strip 约 103.7MB）。
+  读数的档，编译快、体积较大（ococ 192 年代读数：strip 约
+  103.7MB；194 当前读数见上面第 5 步）。
 - regalloc 发布档：手动 `SA_REGALLOC=1` opt-in，默认永不开。
-  体积小得多（ococ 192 上约 69.4MB，整栈组合约 56.1MB），但冷编
-  慢约一倍量级（separate 约 221.6s），只适合发包时用；帧读数
+  体积小得多（ococ 192 年代读数：约 69.4MB，整栈组合约
+  56.1MB，separate 冷编约 221.6s；194 当前读数见上面第 5 步），
+  但冷编慢约一倍量级，只适合发包时用；帧读数
   不差于 density。发包前要补齐正确性 gate，不要拿它当日常档。
 
 bear 的定义级增量缓存（defcache）还在他那边 opt-in 验证，
@@ -603,6 +605,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
+- scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
