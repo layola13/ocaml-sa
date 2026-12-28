@@ -7,10 +7,10 @@
 # The result is the pristine tree patches/komodo194-v75.patch
 # applies to (patch -p1). Do not skip the stubs or the patch:
 # a bare flatten is not the shipped program.
-# usage: flatten-ococ192.sh OCOC_REPO OUT_DIR
+# usage: flatten-ococ194.sh OCOC_REPO OUT_DIR
 set -euo pipefail
-OCOC=${1:?usage: flatten-ococ192.sh OCOC_REPO OUT_DIR}
-OUT=${2:?usage: flatten-ococ192.sh OCOC_REPO OUT_DIR}
+OCOC=${1:?usage: flatten-ococ194.sh OCOC_REPO OUT_DIR}
+OUT=${2:?usage: flatten-ococ194.sh OCOC_REPO OUT_DIR}
 REF=054bc18c9debd03d5da9062392bb08bc07ab75b9
 HEAD=$(git -C "$OCOC" rev-parse HEAD)
 if [ "$HEAD" != "$REF" ]; then
