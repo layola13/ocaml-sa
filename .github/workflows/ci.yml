@@ -72,6 +72,7 @@ jobs:
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/unix_ledger_claim_audit.py
           python3 scripts/version_pin_audit.py
+          python3 scripts/vendored_dir_claim_audit.py
           python3 scripts/vendored_deps_audit.py
           python3 scripts/vendored_provenance_audit.py
           python3 scripts/wasm_mem_v2_audit.py

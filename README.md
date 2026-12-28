@@ -317,7 +317,15 @@ OCAML_SA_READABLE_NAMES=1（前端旗 --readable-names 同义，
 经 compile.sh 用环境变量）把默认短拼写 v_sh/v_ab/L_XR 等在
 输出边界展开成长拼写 v_shadow/v_argbuf/L_EXNRET；代价是
 readable 构建丢 split index（偏移描述的是短拼写文本），
-分离链接时 splitter 回退读文本，慢但正确。
+分离链接时 splitter 回退读文本，慢但正确。目录定位覆盖：
+OCAML_SA_STDLIB、OCAML_SA_LIBRARIES 与 OCAML_SA_LIBRARY_CMI
+分别指 vendored 标准库、vendored 库与库 .cmi 目录，搬动前端
+或目录后用它们指路；覆盖值只是候选列首位，还要过哨兵文件校验
+（stdlib 查 list.ml、libraries 查 notty/notty.ml、library-cmi
+查 notty.cmi），指错目录不响亮报错、会落到相对目录
+stdlib/libraries（library-cmi 为 _build/ocaml-sa-libraries）
+再到可执行文件相对目录；经 compile.sh 时
+library-cmi 由脚本自动导出，不用手设。
 
 wasm 档（v2）：前端编译时设 OCAML_SA_WASM_PROFILE=1，运行时
 预留从原生地址空间口径（堆 cap 2GiB、nursery 512MiB、
@@ -635,6 +643,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
 - scripts/unix_ledger_claim_audit.py Unix 账本历史口径与门禁一致
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
+- scripts/vendored_dir_claim_audit.py 目录定位覆盖开关
+  声称与前端一致
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
 - scripts/vendored_provenance_audit.py vendored 来源声称与盘上一致
 - scripts/wasm_mem_v2_audit.py wasm GC profile v2 预留算术
