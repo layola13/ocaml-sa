@@ -3,6 +3,7 @@
 # usage: ./compile.sh prog.ml [-o prog]
 #        ./compile.sh --project DIR [-o prog]
 #        ./compile.sh --separate --project DIR [-o prog]
+#        ./compile.sh --separate prog.ml [-o prog]
 #
 # A project is the .ml and .mli files at the top of DIR. ocamldep
 # decides the order and reports dependency cycles with the official
