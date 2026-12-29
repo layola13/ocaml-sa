@@ -1267,6 +1267,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   哈希走 vendored stdlib Digest 面加 sa_md5 宿主 extern，
   TLS 传输在 SA extern 宿主契约侧，不带
   mirage-crypto/digestif 式加密库）
+- scripts/ocaml_gui_library_surface_audit.py 前端自身
+  OCaml 既有 GUI 工具包库缺席面（全部跟踪 .ml 对
+  lablgtk/Lablgtk、bogue/Bogue、tsdl/Tsdl、sdl/Sdl/SDL、
+  raylib/Raylib、gtk/Gtk/GTK、qt/Qt/QT、gui/Gui/GUI、
+  Window、widget/Widget、opengl/OpenGL、glfw/Glfw/GLFW、
+  imgui/ImGui、curses/Curses/ncurses 全零，
+  window/notty/Notty 词仅前端注释、示例、探针与
+  vendored notty 终端库确集；显示面走 vendored
+  Unix/notty 终端输出加 SA extern 宿主契约，
+  不带 lablgtk/bogue/tsdl 式 GUI 工具包）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
