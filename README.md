@@ -923,6 +923,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   74 格有人、25 家族单一元数只覆盖 28 条，家族名预测不
   了元数；fs 最宽 1..6 六档、pty/thr/unix 各五档、元数
   3 铺 20 家族最广、7/8/11 元不存在）
+- scripts/family_param_type_joint_contract_audit.py extern
+  家族与参数类型联合普查（39 家族乘 7 种参数类型 273 格
+  只有 88 格有人、pty 最宽 6 种、f64 只在 math、u16 只
+  在 pty；11 家族单一参数类型覆盖 37 条、12 家族从不吃
+  ptr）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
