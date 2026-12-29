@@ -1843,6 +1843,30 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   reserves 1 仅容量预留义、aggregate 3/core 21/fault 2/
   loader 1/waste 5/claim 9 仅编译器与 vendored 义；
   矿业工具走 SA extern 宿主契约，不带矿业库）
+- scripts/ocaml_forestry_library_surface_audit.py 前端自身
+  OCaml 既有林业库缺席面（全部 443 个跟踪 .ml 对
+  forester/forest/logging/sawmill/lumber/afforestation、
+  reforestation/silviculture/arboriculture/wood/pulp、
+  plantation/canopy/sapling/seedling/stump/bark/trunk、
+  foliage/pine/oak/spruce/cedar/bamboo/harvester/feller、
+  skidder/chainsaw/thinning/clearcut/coppice/pollarding、
+  grafting/orchards/vineyards/wildfire/prescribed_burn、
+  firebreak/forest_fire/dendrochronology/tree_ring、
+  biomass/old_growth/riparian/stumpage/board_foot、
+  cordwood/firewood/charcoal/woodchip/pellet/resin、
+  turpentine/lignin/cellulose/xylem/phloem/cambium、
+  heartwood/sapwood/veneer/plywood/glulam/mass_timber、
+  ranger/forest_service/national_forest/timberland、
+  woodland/grove/thicket/underbrush/snag/deadwood、
+  litterfall 等 170 词全零，agriculture 已钉的
+  forestry/timber/orchard/vineyard 单词本节避开；
+  tree 81/trees 7/branch 83/branches 16/leaf 85/
+  leaves 96 仅 AST 与编译器义、nursery 56 仅 GC
+  苗圃义、pruning 2/slash 3/reserve 14/reserves 1/
+  log 160/root 207/roots 52/ring 23/stand 10/stands 30/
+  survey 1/inventory 5/density 7/height 44/growth 16/
+  yield 10 仅编译器与 vendored 义；林业工具走 SA
+  extern 宿主契约，不带林业库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
