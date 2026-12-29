@@ -928,6 +928,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   只有 88 格有人、pty 最宽 6 种、f64 只在 math、u16 只
   在 pty；11 家族单一参数类型覆盖 37 条、12 家族从不吃
   ptr）
+- scripts/family_first_param_joint_contract_audit.py extern
+  家族与首参类型联合普查（39 家族乘 7 种首参含零参档 273
+  格只有 57 格有人、term 最宽 4 种首参、u32 只在 term 居
+  首一次、u16 从不居首；27 家族单一首参覆盖 51 条但 22
+  个是单例、fs/std_net 各两种首参整族可覆盖）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
