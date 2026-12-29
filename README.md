@@ -1528,6 +1528,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   insurance/policy/claim/claims/coverage 词仅编译器
   比喻与分配策略义确集；保单理赔数据面走 vendored
   stdlib 核心加 SA extern 宿主契约，不带保险库）
+- scripts/ocaml_construction_library_surface_audit.py 前端自身
+  OCaml 既有建筑/施工库缺席面（全部 443 个跟踪 .ml 对
+  contractor/subcontractor/blueprint/scaffolding/crane、
+  rebar/drywall/hvac/roofing/masonry/carpentry、
+  excavation/bulldozer/forklift/hardhat/building_permit、
+  foundation/slab/beam/truss/joist/plywood/lumber、
+  cement/asphalt/gravel/insulation/electrician/plumber、
+  demolition/renovation/architect/bim/revit/autocad、
+  takeoff/punch_list/change_order/osha/formwork/shoring
+  等建筑库词全零，construction/concrete/plumbing/
+  column/architecture/estimate 词仅编译器构造与布局义
+  确集；项目工地数据面走 vendored stdlib 核心加 SA
+  extern 宿主契约，不带建筑/施工库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
