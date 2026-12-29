@@ -1359,6 +1359,20 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   windows 词仅随机探针、终端鼠标、代码片段与滑动
   窗口义确集；输入输出面走 vendored notty 加 Unix
   与 SA extern 宿主契约，不带 Tsdl/raylib 式游戏库）
+- scripts/ocaml_scientific_library_surface_audit.py 前端自身
+  OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
+  gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
+  blas/Blas/BLAS、lapack/Lapack/LAPACK、
+  fftw/Fftw/FFTW、fft/FFT、probability/Probability、
+  tensor/Tensor、matrices、Vector、Algebra、
+  physics/Physics、chemistry/Chemistry、
+  biology/Biology、genome/Genome、dna/DNA、rna/RNA、
+  protein/Protein 全零，Numerical/numeric/Numeric/
+  matrix/vector/vectors/algebra/statistics/
+  regression/Regression/simulation/scientific/
+  Scientific 词仅 vendored 与前端义确集；数值面走
+  vendored stdlib 数值核心加数组与 SA extern 宿主
+  契约，不带 GSL/Lacaml 式科学计算库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
