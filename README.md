@@ -1610,6 +1610,21 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_biology_genomics_library_surface_audit.py 前端自身
 - scripts/ocaml_chemistry_materials_library_surface_audit.py 前端自身
 - scripts/ocaml_electronics_embedded_library_surface_audit.py 前端自身
+- scripts/ocaml_human_resources_recruitment_library_surface_audit.py 前端自身
+  OCaml 既有人力资源/招聘库缺席面（全部 443 个跟踪 .ml 对
+  human_resources/recruitment/interview/hiring/onboarding、
+  payroll/salary/employee/workforce/vacancy/applicant、
+  workday/greenhouse/benefits/pension/timesheet/roster、
+  appraisal/staffing/talent/cv/ats/career/mentor/training、
+  offer_letter/sourcing/agency/contractor/overtime/holiday、
+  vacation/attendance/feedback/surveys/vesting/severance 等
+  170 词全零，candidate 22/candidates 12/resumes 2/hr 16/
+  leave 27/shift 23/shifts 5/lever 1/union 26/job 82/
+  jobs 37/promotion 1/intern 7/interns 1/credential 1/
+  retention 2/goal 4/survey 1 仅 .cmi 与内联候选、线程恢复、
+  Map 高度变量、算术移位、集合并、并行 job 与字符串驻留义
+  确集；人事数据面走 vendored stdlib 核心加 SA extern
+  宿主契约，不带人力资源/招聘库）
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、
