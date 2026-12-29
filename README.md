@@ -1606,6 +1606,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   仅示例记录与条件变量等待义确集；菜单与订单数据面
   走 vendored stdlib 核心加 SA extern 宿主契约，
   不带餐饮库）
+- scripts/ocaml_astronomy_space_library_surface_audit.py 前端自身
+  OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
+  astronomy/telescope/planet/galaxy/nebula/asteroid、
+  comet/orbit/satellite/spacecraft/astronaut/nasa、
+  constellation/cosmology/exoplanet/pulsar/quasar 等
+  118 词全零，astronomical 4/star 2/iss 6/universe 2/
+  sun 1/fits 51 仅预算比喻、星号与生成变量、stock
+  universe、语料字符串与普通动词义确集；星表与历表
+  数据面走 vendored stdlib 核心加 SA extern 宿主契约，
+  不带天文/航天库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
