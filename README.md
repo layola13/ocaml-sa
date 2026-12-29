@@ -1345,6 +1345,20 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   vendored String/Bytes/Buffer 加 Unix socket 与
   SA extern 宿主契约，不带 letters/mrmime 式
   邮件库）
+- scripts/ocaml_game_library_surface_audit.py 前端自身
+  OCaml 既有游戏库缺席面（全部跟踪 .ml 对
+  Tsdl/tsdl、SDL/sdl/SDL2、raylib/Raylib、
+  gamelle/Gamelle、Game/games、sprite/Sprite、
+  opengl/OpenGL/GL、glfw/GLFW、vulkan/Vulkan、
+  unity/Unity、godot/Godot、joystick/Joystick、
+  gamepad/Gamepad、keyboard/Keyboard、shader/Shader、
+  texture/Texture、vertex/Vertex、pixel/Pixel、
+  framebuffer/Framebuffer、renderer/Renderer、
+  Window、canvas/Canvas 全零，无跟踪 shader/sprite
+  文件，game/mouse/Mouse/fragment/Fragment/window/
+  windows 词仅随机探针、终端鼠标、代码片段与滑动
+  窗口义确集；输入输出面走 vendored notty 加 Unix
+  与 SA extern 宿主契约，不带 Tsdl/raylib 式游戏库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
