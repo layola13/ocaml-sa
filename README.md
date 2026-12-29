@@ -2301,6 +2301,34 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   identity/status/values/category/decision/language/power/reasoning/
   response/trust/validity/norm/chunking 计数见脚本 WORD_TOTALS）；
   心理学工具走 SA extern 宿主契约，不带心理学库）
+- scripts/ocaml_sociology_library_surface_audit.py 前端自身
+  OCaml 既有社会学库缺席面（全部 443 个跟踪 .ml 对
+  sociology/anthropology/ethnography/demography/kinship、
+  social_stratification/social_mobility/class_structure/caste_system、
+  symbolic_interactionism/labeling_theory/deviance/social_control、
+  social_capital/social_network_analysis/weak_ties/structural_holes、
+  collective_action/social_movements/resource_mobilization、
+  ethnic_identity/racial_inequality/segregation/gentrification、
+  urban_sociology/rural_sociology/suburbanization/megacities、
+  sociology_of_gender/intersectionality/patriarchy/feminist_theory、
+  family_sociology/kinship_systems/exogamy/endogamy、
+  demographic_transition/fertility_rates/mortality_rates/aging_society、
+  secularization/sociology_of_religion/sociology_of_health、
+  criminology/mass_incarceration/surveillance_studies/panopticon、
+  anomie_durkheim/mechanical_solidarity/organic_solidarity、
+  rationalization_weber/iron_cage/charismatic_authority、
+  habitus/cultural_capital_bourdieu/social_reproduction、
+  participant_observation/thick_description/grounded_theory、
+  gini_coefficient/income_inequality/socioeconomic_status 等
+  821 词全零，psychology 已钉心理面、
+  human_resources_recruitment 已钉人力面、government 已钉
+  政府面、nonprofit_charity 已钉公益面均不覆盖社会与结构
+  本身；歧义词仅编译器、构建与 vendored 义（state/field/
+  group/work/identity/values/status/custom/family/structure/
+  class/census/generation/rights/change/language/power/trust/
+  race/migration/population/policy/age/sample/death/birth/
+  authority/capital/network/norm 计数见脚本 WORD_TOTALS）；
+  社会学工具走 SA extern 宿主契约，不带社会学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
