@@ -1191,6 +1191,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   bytecode 一词仅既有普查处，前端自编 OCaml 源码到
   SA、不带字节码解释器，仅以 stock 字节码交付的程序
   在此无执行步骤）
+- scripts/ocaml_editor_tooling_surface_audit.py 前端自身
+  编辑器工具缺席面（无跟踪 .ocamlformat/.merlin 配置，
+  全部跟踪 .ml 对 ocamlformat/merlin/ocp-indent/
+  ocaml-lsp 全零，前端自编 OCaml 源码到 SA、不带
+  格式化器或语言服务器，用户工程的编辑器集成在此
+  无步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
