@@ -772,6 +772,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   unix_probes .sa/.out 与生成器/run 名单、snapshot 期望）
 - scripts/fn_limit_linker_knob_claim_audit.py 函数上限与
   链接器开关声称与前端、splitter 一致
+- scripts/fork_spawn_pipe_close_contract_audit.py fork/spawn/
+  pipe-close 失败契约（fork ENOSYS 前端 loud 抛 Unix_error、
+  open_process 异常关管道两端再抛、u_spawn 无调用方未复活；
+  sunny 106637 serve 卡 sqlite 子进程 fork 的前端面）
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
