@@ -1209,6 +1209,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   bin/main.ml 散文各 1 处，前端自编 OCaml 源码到 SA、
   不带覆盖率插桩或报告步骤，用户工程靠 bisect_ppx
   的覆盖率在此无步骤）
+- scripts/ocaml_js_target_surface_audit.py 前端自身
+  OCaml 到 JS 既有工具链缺席面（全部跟踪 .ml 对
+  js_of_ocaml/jsoo/melange/bucklescript/rescript 全零，
+  无跟踪 .js/.mjs/.ts 文件，JavaScript 词仅 vendored
+  stdlib/random.ml 注释 2 处；JS 输出走 SA JS 后端，
+  不带 js_of_ocaml/Melange 式互操作面）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
