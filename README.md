@@ -1235,6 +1235,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   4 处自家 fork 探针；并发走 vendored Thread/Event 面
   加 SA extern 宿主契约，不带 Lwt/Async/Eio 式协作
   异步运行时）
+- scripts/ocaml_web_framework_surface_audit.py 前端自身
+  OCaml 既有 Web 框架/HTTP 库缺席面（全部跟踪 .ml 对
+  dream/Dream/opium/Opium/cohttp/Cohttp/httpaf/Httpaf/
+  conduit/Conduit/websocket/WebSocket 全零，http/HTTP/
+  https 词仅 vendored filename/bytes/unix、notty 字素表
+  与 unix server 示例/探针确集；联网走 vendored Unix
+  socket 面加 SA extern 宿主契约，不带 Dream/Cohttp 式
+  Web 框架）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
