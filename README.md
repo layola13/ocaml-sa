@@ -884,6 +884,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Atomic 面（裸名 main 5、引号依赖行 2、点号仅
   make 预载探针、open/mangled 全零、小写缝 main
   散文 5、tracked 路径恰三条、非 bin 提及确集）
+- scripts/ocaml_fun_surface_audit.py 前端自身 Fun
+  面（裸名 dce 8/main 39、引号单元名 main 13、点号
+  恰 protect/Finally_raised/id、const/flip/negate
+  只以引号对出现、open/mangled 全零、非 bin 提及确集）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
