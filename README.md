@@ -2384,6 +2384,47 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   live/map/name/old/parent/population/register/size/state/table/
   total/value/worker 等，census 33 为编译器普查义，计数见脚本
   WORD_TOTALS）；人口学工具走 SA extern 宿主契约，不带人口学库）
+- scripts/ocaml_architecture_library_surface_audit.py 前端自身
+  OCaml 既有建筑学库缺席面（全部 443 个跟踪 .ml 对
+  architecture/architectural/architect/architrave、bauhaus/brutalism/
+  baroque/rococo/neoclassical/neogothic/romanesque、vernacular_architecture/
+  modernist_architecture/postmodern_architecture/deconstructivism/
+  parametricism/biophilic_design/passive_house/net_zero_building、
+  building_information_modeling/ifc_schema/revit/archicad/sketchup、
+  floor_plan/elevation_drawing/section_drawing/facade/curtain_wall/
+  mullion/transom/fenestration/clerestory/dormer/mansard/gambrel/eaves/
+  cornice/frieze/pediment/entablature/doric_order/ionic_order/
+  corinthian_order/pilaster/buttress/flying_buttress/barrel_vault/
+  groin_vault/rib_vault/cupola/rotunda/atrium/colonnade/loggia/portico/
+  peristyle/narthex/nave/transept/apse/chancel/cloister/minaret/stupa/
+  pagoda/courtyard_house/rowhouse/townhouse/brownstone/skyscraper/highrise/
+  supertall/megatall/podium_tower/mixed_use_development/zoning_code/
+  building_code/fire_code/egress_stair/stairwell/elevator_core/
+  structural_grid/bay_spacing/floor_plate/floor_area_ratio/setback_line/
+  building_envelope/rainscreen/cladding_system/glazing_system/daylighting/
+  brise_soleil/louver_system/hvac_design/fire_sprinkler/smoke_control/
+  shear_wall/moment_frame/braced_frame/truss_system/space_frame/
+  shell_structure/tensile_structure/pile_foundation/raft_foundation/
+  landscape_architecture/site_plan/grading_plan/hardscape/softscape/
+  urban_design/masterplan/streetscape/public_realm/placemaking/
+  interior_architecture/space_planning/adjacency_diagram/massing_model/
+  axonometric/isometric_drawing/perspective_drawing/detail_drawing/
+  wall_section/door_schedule/finish_schedule/specification_section/
+  construction_document/schematic_design/design_development/punch_list/
+  shop_drawing/architectural_history/architectural_theory/
+  critical_regionalism/new_urbanism/form_based_code/historic_preservation/
+  adaptive_reuse/heritage_conservation/landmark_designation/
+  leed_certification/breeam/embodied_carbon/operational_carbon/
+  energy_modeling/daylight_simulation/acoustic_design/
+  means_of_egress/occupant_load/exit_width/travel_distance/building_permit/
+  occupancy_permit/certificate_of_occupancy/design_review_board/
+  architect_license 等 4778 词全零，construction 已钉施工面、geospatial 已钉
+  空间面、real_estate 已钉房地产面均不覆盖建筑学本身；歧义词仅编译器、构建、
+  运行时与 vendored 义（architecture 1 为后端义、building/design/plan/
+  structure/wall/floor/room/space/site/land/house/city/window/door/core/
+  frame/section/model/code/fire/access/open/closed/level/height/width/
+  area/grid/line/point/shadow/finish 等，计数见脚本 WORD_TOTALS）；
+  建筑学工具走 SA extern 宿主契约，不带建筑学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
