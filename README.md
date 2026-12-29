@@ -826,6 +826,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   vendored 与上游 stdlib 加两件既有审计、许可文件恰两件）
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
+- scripts/math_contract_audit.py 数学契约
+  （二十出口无能力门宿主必须全供、裸 f64 bits 过界不装箱、
+  atan2/hypot 参数序不换、log2 只有 Float.log2、无 pow 出口
+  前端用 log/exp 加整数平方乘、数学调用不是收集点宿主必须
+  纯函数不分配不回调不陷阱、定义域错答 NaN/inf 不抛异常、
+  负零必须保留）
 - scripts/memory_contract_audit.py 内存契约
   （mmap/mprotect 两裸系统调用无能力门宿主必须全供、无
   munmap/madvise/brk 出口、只匿名 fd=-1 flags 只 16418/
