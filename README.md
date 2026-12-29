@@ -1541,6 +1541,22 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   column/architecture/estimate 词仅编译器构造与布局义
   确集；项目工地数据面走 vendored stdlib 核心加 SA
   extern 宿主契约，不带建筑/施工库）
+- scripts/ocaml_manufacturing_library_surface_audit.py 前端自身
+  OCaml 既有制造业/工业自动化库缺席面（全部 443 个跟踪 .ml 对
+  manufacturing/factory/assembly_line/production_line、
+  scada/plc/mes/erp/mrp、machining/milling/lathe/cnc/welding、
+  conveyor/quality_control/spc/six_sigma/lean_manufacturing、
+  kanban/just_in_time/work_order/bill_of_materials、
+  throughput/yield_rate/defect_rate/oee/downtime/uptime、
+  workcell/robot_arm/actuator/industrial_automation、
+  process_control/modbus/opcua/profibus/ethercat、
+  siemens/fanuc/kuka、supply_chain/procurement、
+  warehouse_management/tooling/serial_number/inspection、
+  tolerance/calibration/maintenance/spare_parts/plant
+  等制造业库词全零，assembly/production/machine/batch/lot/
+  bom/BOM 词仅编译器组装、捕获输出、抽象机、批处理与
+  Unicode 字节序标记义确集；工厂产线数据面走 vendored
+  stdlib 核心加 SA extern 宿主契约，不带制造业库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
