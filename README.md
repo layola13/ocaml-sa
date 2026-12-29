@@ -1757,6 +1757,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   printers 10/printing 55/binding 46/issue 1/issues 3
   仅编译器 pretty-printer 与变量绑定义确集；目录与编辑
   提供方走 SA extern 宿主契约，不带出版库）
+- scripts/ocaml_environment_library_surface_audit.py 前端自身
+  OCaml 既有环境/生态库缺席面（全部 443 个跟踪 .ml 对
+  environmental/ecosystem/conservation/pollution/
+  recycling/landfill/sustainability/deforestation、
+  habitat/endangered/wildlife/wetland/watershed、
+  sanitation/ozone/toxic/carbon_offset/ipcc 等 107 词
+  全零，environment 97/emission 32/recycled 4/waste 5/
+  cleanup 13 仅编译器环境、代码发射、值回收与资源清理义
+  确集；环境数据与提供方走 SA extern 宿主契约，
+  不带环境/生态库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、

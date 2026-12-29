@@ -218,6 +218,7 @@ jobs:
           python3 scripts/ocaml_quantum_computing_library_surface_audit.py
           python3 scripts/ocaml_music_library_surface_audit.py
           python3 scripts/ocaml_publishing_library_surface_audit.py
+          python3 scripts/ocaml_environment_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
