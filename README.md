@@ -1243,6 +1243,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   与 unix server 示例/探针确集；联网走 vendored Unix
   socket 面加 SA extern 宿主契约，不带 Dream/Cohttp 式
   Web 框架）
+- scripts/ocaml_database_library_surface_audit.py 前端自身
+  OCaml 既有数据库库缺席面（全部跟踪 .ml 对 caqti/Caqti/
+  pgocaml/PGOCaml/Sqlite3/mysql/postgresql/redis/mongodb
+  全零，sqlite3/sqlite/SQLite/sql/database 词仅
+  unix_sqlite 示例、vendored unix 与 unix/threads 探针
+  确集——长命 sqlite3 子进程形状而非数据库绑定；持久化
+  走 vendored Unix/文件面加子进程与 SA extern 宿主契约，
+  不带 Caqti/PGOCaml 式数据库库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
