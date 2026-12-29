@@ -816,6 +816,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/examples_smoke_claim_audit.py 示例段 smoke.sa 例外
   声称与门禁、SA-NOTES 一致
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
+- scripts/extern_namespace_contract_audit.py extern 命名空间普查
+  （150 条只有 32 条 sa_std_、118 条直挂 sa_，std 子家族
+  net 15/process 8/fs 7/fd 2；fs、fd、net 三家族名两层都
+  出现、剥 std_ 不撞全名但家族归属全错；18 条两段裸 POSIX
+  名无家族段，12 条名字带数字且数字承重，最长名 37 字符）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
