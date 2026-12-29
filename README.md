@@ -773,6 +773,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/examples_smoke_claim_audit.py 示例段 smoke.sa 例外
   声称与门禁、SA-NOTES 一致
 - scripts/extern_decl_audit.py 运行时模板的 @extern 声明
+- scripts/fd_io_contract_audit.py fd 读写/close 契约
+  （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
+  放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
+  bounce_in 钳制、dup 陈旧 errno 守卫）
 - scripts/fixture_pair_surface_audit.py 配对夹具不落单（.mli/.ml、
   unix_probes .sa/.out 与生成器/run 名单、snapshot 期望）
 - scripts/fn_limit_linker_knob_claim_audit.py 函数上限与
