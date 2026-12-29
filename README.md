@@ -1675,6 +1675,24 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   形状、notty 命名、tie-breaking 与 socket 简写义确集；
   目录与产品数据面走 vendored stdlib 核心加 SA extern
   宿主契约，不带时尚/服装库）
+- scripts/ocaml_quantum_computing_library_surface_audit.py 前端自身
+  OCaml 既有量子计算库缺席面（全部 443 个跟踪 .ml 对
+  qubit/superposition/entanglement/hadamard/cnot/pauli、
+  shor/grover/qiskit/cirq/qasm/openqasm/variational/vqe、
+  qaoa/ansatz/hamiltonian/unitary/quantum_circuit、
+  quantum_gate/quantum_state/surface_code/stabilizer、
+  decoherence/tomography/bloch/phase_estimation/deutsch、
+  post_quantum/kyber/dilithium/sphincs/falcon/mceliece、
+  ntru/isogeny/supersingular/rainbow/picnic/pqc/qkd/bb84、
+  quantum_key_distribution/quantum_network/quantum_sensor、
+  quantum_simulation/fermionic/jordan_wigner/transpiler、
+  quantum_compiler/quantum_backend/ion_trap/trapped_ion、
+  superconducting/photonic/neutral_atom/majorana/anyon 等
+  110 词全零，quantum 3/circuit 5/circuits 1/gate 21/
+  phase 89/spin 24/density 7/simulation 2/hash 176 仅线程
+  时间片、短路与 gate 散文、编译阶段、忙等测试、二进制
+  density 账、simulation 散文与哈希表义确集；量子设备与
+  PQC 提供方走 SA extern 宿主契约，不带量子计算库）
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、
