@@ -1867,6 +1867,32 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   survey 1/inventory 5/density 7/height 44/growth 16/
   yield 10 仅编译器与 vendored 义；林业工具走 SA
   extern 宿主契约，不带林业库）
+- scripts/ocaml_fisheries_aquaculture_library_surface_audit.py 前端自身
+  OCaml 既有渔业/水产库缺席面（全部 443 个跟踪 .ml 对
+  fisherman/fishing/angler/trawler/longline/seine、
+  gillnet/hatchery/fish_farm/broodstock/fry/fingerling、
+  smolt/roe/shrimp/lobster/oyster/seaweed/kelp/salmon、
+  tuna/bycatch/overfishing/fish_stock/marine_reserve、
+  closed_season/seafood/aerator/dissolved_oxygen、
+  pellet_feed/sea_lice/fish_ladder/estuary/telemetry、
+  otolith/cpue/codend/mesh_size/turtle_excluder、
+  pot_trap/cast_net/live_bait/fly_tying/waders/skiff、
+  outboard_motor/livewell/downrigger/jigging、
+  ice_fishing/mangrove/seagrass/intertidal/benthic、
+  pelagic/eutrophication/hypoxia/algal_bloom、
+  depuration/fish/cage/pond/tank/vessel/ocean/sea、
+  marine/river/lake/water/tide/salinity/oxygen/algae、
+  species/habitat/harvest/market/permit/larva/egg、
+  embryo/disease/parasite/vaccine/sediment/nutrient
+  等 300 词全零，agriculture 已钉的 aquaculture/
+  fishery/fisheries 单词本节避开；spawn 70/spawning 3
+  仅进程派生义、quota 7 仅构建/内存配额义、feeding 3/
+  tagging 4/popping 1/net 5/trap 7/traps 4/feed 6/
+  catch 20/catches 19/landing 8/ship 2/ships 5/
+  stream 37/current 104/wave 1/depth 33/migration 9/
+  yield 10/license 1/hatch 1/escape 20/waste 5/pot 4/
+  scale 72/tags 59 仅编译器与 vendored 义；渔业工具
+  走 SA extern 宿主契约，不带渔业库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
