@@ -2211,6 +2211,28 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   构建与 vendored 义（grapheme 为 notty 义、mark 为 GC
   与编译器义，其余计数见脚本 WORD_TOTALS）；字体排印
   工具走 SA extern 宿主契约，不带字体排印库）
+- scripts/ocaml_theatre_library_surface_audit.py 前端自身
+  OCaml 既有戏剧与表演艺术库缺席面（全部 443 个跟踪 .ml 对
+  theatre/dramaturgy/playwright/libretto/proscenium、
+  stagecraft/backstage/upstage/fly_loft/cyclorama/scrim、
+  followspot/footlights/fresnel/gobo/dimmer_board、
+  scenic_designer/costume_designer/prop_master/understudy、
+  soliloquy/monologue/fourth_wall/dress_rehearsal、
+  stanislavski/brecht/verfremdungseffekt/epic_theatre、
+  west_end/broadway/matinee/curtain_call/playbill、
+  plie/pirouette/fouette/arabesque/pointe_shoes/tutu、
+  corps_de_ballet/prima_ballerina/choreography/labanotation、
+  tap_dance/flamenco/ballroom_dance/lindy_hop/breakdancing、
+  trapeze/tightrope/juggler/contortionist/clowning、
+  puppetry/marionette/bunraku/ventriloquist/illusionist、
+  musical_theatre/reprise/overture/pit_orchestra、
+  audition/headshot/actors_equity/box_office/front_of_house、
+  performance_rights/grand_rights/mechanical_rights 等
+  649 词全零，music 已钉音乐面、video 已钉视频面、
+  game 已钉游戏面均不覆盖舞台面；歧义词仅编译器、
+  构建与 vendored 义（trampoline/blocking/aside 为
+  编译器义，其余计数见脚本 WORD_TOTALS）；戏剧工具
+  走 SA extern 宿主契约，不带戏剧/表演艺术库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
