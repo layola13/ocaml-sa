@@ -2798,6 +2798,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   地址解析拼写全零）
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
+- scripts/param_name_contract_audit.py 参数名普查
+  （365 个参数只有 150 个不同名字、85 个单例、34 个高频名
+  覆盖 218 个；15 个名字跨类型复用、名字定不了宽度，sig 与
+  value 各三种类型；out/out_* 62 处 61 处 ptr 槽、out_cap
+  是唯一 u64 容量入参，141 个 ptr 里 140 个带 &、唯一例外
+  thr_create 的 *entry）
 - scripts/patch_surface_audit.py 两代 ococ 补丁内部形状
   （21 件同集、a/b 配对、路径不逃逸、flatten 不漂移）
 - scripts/pipeline_knob_claim_audit.py 流水线开关与 EXITS
