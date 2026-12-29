@@ -1286,6 +1286,17 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   词仅子进程探针、notty 终端图像与 DCE 位图确集；
   字节面走 vendored Bytes/Buffer 加 SA extern
   宿主契约，不带 imagelib/camlimages 式图像编解码库）
+- scripts/ocaml_audio_library_surface_audit.py 前端自身
+  OCaml 既有音频库缺席面（全部跟踪 .ml 对
+  alsa/Alsa/ALSA、portaudio/PortAudio、
+  pulseaudio/PulseAudio、jack/Jack、sndfile/Sndfile、
+  vorbis/Vorbis、opus/Opus、flac/FLAC、mp3/MP3、
+  wav/WAV、midi/Midi/MIDI、Sound、audio/Audio、
+  music/Music、ogg/OGG、aac/AAC、speaker/Speaker、
+  microphone/Microphone、volume/Volume 全零，
+  无跟踪音频文件，sound 词仅 bin/main.ml 英文义确集；
+  字节面走 vendored Bytes/Buffer 加 SA extern
+  宿主契约，不带 alsa/portaudio 式音频库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

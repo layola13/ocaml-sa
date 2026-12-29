@@ -179,6 +179,7 @@ jobs:
           python3 scripts/ocaml_crypto_library_surface_audit.py
           python3 scripts/ocaml_gui_library_surface_audit.py
           python3 scripts/ocaml_image_library_surface_audit.py
+          python3 scripts/ocaml_audio_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
