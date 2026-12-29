@@ -1031,6 +1031,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   dce/spawn_plan 全零、前端从不直调 Stack、open/mangled/
   Stdlib.Stack 与 push/pop/top 等余入口全零、vendored
   stack.ml 在、非 bin 提及 6 文件共 75 次）
+- scripts/ocaml_mutex_surface_audit.py 前端自身 Mutex 面
+  （裸名 main 10 为引号单元名 3 加点号 3 加注释 4、点号
+  仅引号 Mutex.create 与 Sys_error 串内 lock/unlock、
+  前端从不直调 Mutex、open/mangled/Stdlib.Mutex 与
+  t/try_lock/protect 全零、vendored mutex.ml 在、
+  非 bin 提及 24 文件共 176 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
