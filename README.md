@@ -1333,6 +1333,18 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Format 打印义确集；文本面走 vendored
   String/Bytes/Buffer 加 Format/Printf 与 SA extern
   宿主契约，不带 camlpdf 式文档库）
+- scripts/ocaml_email_library_surface_audit.py 前端自身
+  OCaml 既有邮件库缺席面（全部跟踪 .ml 对
+  Letters、mrmime/Mrmime、emile/Emile、
+  colombe/Colombe、sendmail/Sendmail、smtp/SMTP、
+  imap/IMAP、pop3/POP3、mime/MIME、email/Email、
+  mail/Mail、mailbox/Mailbox、inbox/Inbox、
+  gmail/Gmail、attachment/Attachment、
+  multipart/Multipart 全零，无跟踪邮件文件，
+  letters/base64 词仅英文与编码义确集；字节面走
+  vendored String/Bytes/Buffer 加 Unix socket 与
+  SA extern 宿主契约，不带 letters/mrmime 式
+  邮件库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

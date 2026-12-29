@@ -183,6 +183,7 @@ jobs:
           python3 scripts/ocaml_video_library_surface_audit.py
           python3 scripts/ocaml_machine_learning_library_surface_audit.py
           python3 scripts/ocaml_document_library_surface_audit.py
+          python3 scripts/ocaml_email_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
