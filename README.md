@@ -770,6 +770,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   都指向真文件，外部指针只许注明在 ocaml-sci 的 OBJECT_MODE 一例
 - scripts/dune_surface_audit.py dune-project 与 bin/dune 的
   lang、executable、libraries 声称与 README/CI 一致
+- scripts/env_argv_exit_contract_audit.py env/argv/exit 契约
+  （九出口无能力门宿主必须全供、sa_env_get 名字 ptr+len
+  无 NUL 且 null 为未设/空串为真描述符、GC 环境旋钮读错
+  sys_exit(2) 响亮死、Sys.argv 逐 C 字符串且负 argc 钳 0、
+  Unix.environment 读 /proc/self/environ 与 Sys.getenv 读
+  宿主表两路、putenv 双写、exit 先 do_at_exit 再 sys_exit
+  全进程且不先放 GIL）
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/env_knob_coverage_audit.py 生产源码每个 OCAML_SA_* 名字
   都在 README 登记（两个非环境标记除外）
