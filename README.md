@@ -939,6 +939,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   u16 只在 pty 居末一次；27 家族单一末参覆盖 50 条但 22
   个是单例、末参 ptr 54 条比首参 48 还多、u64 29 比首参
   42 少，句柄居首、缓冲居尾）
+- scripts/boundary_pair_joint_contract_audit.py extern
+  首参乘末参联合普查（136 条有参声明 6 种首参乘 7 种末参
+  42 格只有 17 格有人、ptr-ptr 26/u64-ptr 21/f64-f64 20
+  前三对占 67 条；对角 76 条里 41 条是元数 1、f64 两端
+  封死、单例只有 u64-u16 与 u32-ptr）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
