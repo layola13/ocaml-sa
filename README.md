@@ -2168,6 +2168,43 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   supply/tax/trade/trust/value/values 计数见脚本
   WORD_TOTALS）；经济学工具走 SA extern 宿主契约，
   不带经济学库）
+- scripts/ocaml_geography_library_surface_audit.py 前端自身
+  OCaml 既有地理学库缺席面（全部 443 个跟踪 .ml 对
+  geography/geographer/physical_geography/human_geography、
+  geomorphology/climatology/hydrology/biogeography、
+  cartography/map_projection/mercator_projection/atlas/
+  gazetteer、latitude/longitude/prime_meridian/equator/
+  hemisphere、toponymy/place_names/choronym/demonym、
+  landform/watershed/drainage_basin/floodplain/delta/
+  estuary、glacier/moraine/fjord/caldera/karst、
+  desertification/savanna/steppe/tundra/taiga/rainforest/
+  mangrove/wetland、coastline/continental_shelf/
+  archipelago/atoll/peninsula/isthmus/strait、
+  urbanization/megacity/metropolitan_area/urban_sprawl/
+  primate_city、settlement_pattern/population_density/
+  push_factors/pull_factors、geopolitics/heartland_theory/
+  rimland_theory、regional_science/spatial_analysis/
+  central_place_theory/gravity_model/distance_decay、
+  biome/ecoregion/phytogeography/zoogeography/
+  island_biogeography、climate_classification/
+  koppen_classification/microclimate/urban_heat_island、
+  land_use_change/land_cover_change/deforestation_geography、
+  fieldwork_geography/participatory_mapping/counter_mapping、
+  mental_map/cognitive_mapping、formal_region/
+  functional_region/vernacular_region、exclusive_economic_zone/
+  maritime_boundary、rank_size_rule/urban_hierarchy、
+  food_desert/brownfield_geography、permafrost/treeline/
+  snowline、fluvial_geomorphology/coastal_geomorphology/
+  aeolian_geomorphology 等 1190 词全零，geospatial 已钉
+  GIS 工具面、geology 已钉地质面、oceanography 已钉海洋面、
+  weather 已钉气象面均不覆盖地理学本身；歧义词仅编译器、
+  构建、运行时与 vendored 义（access/area/boundary/
+  channel/city/current/datum/delta/field/global/land/
+  local/location/map/migration/network/park/peak/place/
+  plain/population/port/region/regs/reserve/route/scale/
+  site/space/state/survey/trade/transport/world/zone
+  计数见脚本 WORD_TOTALS）；地理学工具走 SA extern
+  宿主契约，不带地理学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
