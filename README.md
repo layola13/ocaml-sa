@@ -864,6 +864,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Dynlink 面（裸名/引号单元名/点号入口/open/
   Dynlink__/小写缝全零、无 vendored dynlink 单元，
   绑 README 没做声明）
+- scripts/ocaml_bigarray_surface_audit.py 前端自身
+  Bigarray 面（裸名仅 main Gc custom_* 注释 1 处、
+  引号单元名/点号入口/open/Bigarray__/小写缝全零、
+  无 vendored bigarray 单元，绑 README 没做声明）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
