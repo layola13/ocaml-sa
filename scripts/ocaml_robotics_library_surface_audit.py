@@ -69,7 +69,7 @@ STDLIB_ML = [
 ZERO_WORDS = ['ros', 'ROS', 'Robot', 'robot', 'robotics', 'Robotics', 'sensor', 'Sensor', 'sensors', 'Sensors', 'actuator', 'Actuator', 'actuators', 'arduino', 'Arduino', 'raspberry', 'Raspberry', 'mqtt', 'MQTT', 'zigbee', 'Zigbee', 'bluetooth', 'Bluetooth', 'i2c', 'I2C', 'gpio', 'GPIO', 'servo', 'Servo', 'motor', 'Motor', 'motors', 'lidar', 'Lidar', 'ultrasonic', 'gyroscope', 'accelerometer', 'imu', 'IMU', 'drone', 'Drone', 'drones', 'firmware', 'Firmware', 'microcontroller', 'Microcontroller', 'stm32', 'esp32', 'avr', 'atmel', 'modbus', 'Modbus', 'canbus', 'opcua', 'scada', 'SCADA', 'plc', 'PLC', 'automation', 'Automation', 'industrial', 'Industrial', 'telemetry', 'Telemetry', 'iot', 'IoT', 'wearables', 'smartwatch']
 QUOTED_ZERO = ['"ros"', '"robot"', '"robotics"', '"sensor"', '"arduino"', '"mqtt"']
 WORD_COUNTS = {'embedded': {'bin/dce.ml': 1, 'bin/main.ml': 5, 'bin/spawn_plan.ml': 1, 'stdlib/unix.ml': 1, 'test/corpus/122_literal_identity.ml': 1, 'test/corpus/22_string_basic.ml': 1}}
-SELF = "scripts/ocaml_blockchain_library_surface_audit.py"
+SELF = "scripts/ocaml_robotics_library_surface_audit.py"
 
 
 def check(name, ok, detail=""):

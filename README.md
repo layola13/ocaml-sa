@@ -1393,6 +1393,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   plc、telemetry/iot 等机器人库词全零，embedded 词仅
   前端嵌入义确集；设备面走 vendored stdlib Unix 核心加
   SA extern 宿主契约，不带 ROS 式机器人库）
+- scripts/ocaml_observability_library_surface_audit.py 前端自身
+  OCaml 既有可观测性库缺席面（全部 443 个跟踪 .ml 对
+  prometheus/opentelemetry、grafana/jaeger/zipkin、
+  sentry/datadog/splunk、syslog/flamegraph 等可观测性
+  库词全零，vector/histogram/profiling/perf/slo 词仅
+  前端与探针义确集；上报面走 vendored stdlib
+  Printexc/Format 核心加 SA extern 宿主契约，不带
+  Prometheus 式可观测性库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
