@@ -303,6 +303,7 @@ jobs:
           python3 scripts/snapshot_extern_drift_audit.py
           python3 scripts/socket_materialize_contract_audit.py
           python3 scripts/sockopt_nonblock_contract_audit.py
+          python3 scripts/strerror_table_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
           python3 scripts/time_contract_audit.py

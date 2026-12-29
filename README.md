@@ -2873,6 +2873,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   记住物化时重放且 status 忽略、set_nonblocking 名为
   tcp_stream 实为通用 O_NONBLOCK 开关管道普通文件也走它
   任何非零 status 塌成 EBADF 9）
+- scripts/strerror_table_audit.py strerror 分表普查
+  （运行时表 33 项与 Unix.error_message 附加表 36 项不重叠、
+  并集恰覆盖 67 个命名 errno 加运行时独有 26/122、
+  error_of_errno 与 errno_of_error 互逆、EWOULDBLOCK 只是
+  11 的别名、未知 errno 两边同落 Unknown error n）
 - scripts/terminal_contract_audit.py 终端契约
   （六出口声明永不剥离宿主必须全供、只有 restore 对有
   term_restore 能力门且默认开、isatty 只读 out flag 不读
