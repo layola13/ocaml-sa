@@ -290,6 +290,7 @@ jobs:
           python3 scripts/readme_feature_pointer_claim_audit.py
           python3 scripts/release_recipe_audit.py
           python3 scripts/result_ledger_claim_audit.py
+          python3 scripts/return_shape_contract_audit.py
           python3 scripts/root_catalog_audit.py
           python3 scripts/runtime_plumbing_contract_audit.py
           python3 scripts/scripts_catalog_audit.py

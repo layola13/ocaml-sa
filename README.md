@@ -2847,6 +2847,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
+- scripts/return_shape_contract_audit.py 返回值形状普查
+  （150 条 extern 声明返回恰四类：i64 87、i32 41、f64 20、
+  u64 2，无 void 无 ptr 返回，句柄描述符只走 out 槽；i32 是
+  宽度不是 status，fork 答 pid、umask 答旧 mask、fcntl 答值；
+  f64 返回恰 20 条 sa_math_*，f64 参数 22 个也只在 math 家族
+  （18 一元加 atan2/hypot 二元），浮点过界只有这一条路且以
+  f64 值过界不以 i64 位模式；u64 返回恰 modstate_get_u64 与
+  thr_tls_get 两 getter，setter 答 i32，整字回来不许符号扩展；
+  参数 365 个 ptr141/u64 113/i32 35/u32 29/f64 22/i64 21/
+  u16 4，u16 恰 pty 两处 cols/rows，新出口返回形状未登记即红）
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
 - scripts/runtime_plumbing_contract_audit.py 运行时管线契约
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
