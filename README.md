@@ -1062,6 +1062,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Notty.I.empty/Uutf.decoder 与注释内 Notty_unix.Term，
   前端从不直调 vendored 库、open/mangled/Stdlib.Notty 全零、
   六库单元在、非 bin Notty 提及 4 文件共 9 次、Uutf 1 文件 2 次）
+- scripts/ocaml_compiler_libs_surface_audit.py 前端自身
+  compiler-libs 核心面（Typedtree/Asttypes 只 open 无点号、
+  Tast_iterator/Env/Ident/Location/Predef/Types/Path 点号构成
+  逐件钉住、余十五单元只在 main、十九命名单元全零、
+  非 bin Typedtree 提及 2 文件各 1 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
