@@ -1221,6 +1221,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   无跟踪 .wasm/.wat 文件，wasm 词仅 bin/main.ml 15 处
   自家 WASM 剖面；WASM 输出走 SA WASM 后端，宿主契约
   是 SA extern 集，不带 WASI/Emscripten 式宿主面）
+- scripts/ocaml_platform_target_surface_audit.py 前端自身
+  操作系统/平台目标面（全部跟踪 .ml 对 android/iOS/
+  macos/darwin/mingw/msvc/freebsd 全零，windows/Linux/
+  cygwin/win32/POSIX 词仅 vendored filename/unix 与
+  bin/main.ml 及一处 sys 常量探针确集；前端发
+  target-neutral SA，平台选择在 SA 后端与 extern
+  宿主契约，不带 per-OS 前端分支）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

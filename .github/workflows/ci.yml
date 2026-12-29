@@ -171,6 +171,7 @@ jobs:
           python3 scripts/ocaml_coverage_tooling_surface_audit.py
           python3 scripts/ocaml_js_target_surface_audit.py
           python3 scripts/ocaml_wasm_target_surface_audit.py
+          python3 scripts/ocaml_platform_target_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
