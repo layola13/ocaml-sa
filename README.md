@@ -1203,6 +1203,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   crowbar/fuzz/ppx_expect 全零，前端自编 OCaml 源码
   到 SA、不带单元/属性/fuzz 测试框架，用户工程靠
   Alcotest/QCheck/expect test 的测试在此无步骤）
+- scripts/ocaml_coverage_tooling_surface_audit.py 前端自身
+  OCaml 覆盖率工具缺席面（全部跟踪 .ml 对 bisect_ppx/
+  Bisect/coveralls/codecov 全零，coverage/bisect 词仅
+  bin/main.ml 散文各 1 处，前端自编 OCaml 源码到 SA、
+  不带覆盖率插桩或报告步骤，用户工程靠 bisect_ppx
+  的覆盖率在此无步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
