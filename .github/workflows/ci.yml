@@ -99,6 +99,7 @@ jobs:
           python3 scripts/mem_block_contract_audit.py
           python3 scripts/memory_contract_audit.py
           python3 scripts/mli_interface_surface_audit.py
+          python3 scripts/name_tail_contract_audit.py
           python3 scripts/notty_term_claim_audit.py
           python3 scripts/ocaml_arg_surface_audit.py
           python3 scripts/ocaml_callback_surface_audit.py

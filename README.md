@@ -842,6 +842,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   ptr 到 u64 63 加 u64 到 ptr 53 占过半；f64 只与 f64 相邻
   2 次、从不与 ptr 或整数混排；名字对却有 160 种，
   path 到 path_len 19 次居首，照名字封送压不下去）
+- scripts/name_tail_contract_audit.py extern 名字尾段普查
+  （150 条出口 123 种尾段、104 种只出现一次，19 种尾段被
+  46 条共用：id 5、ns 4、close/dir/wait 各 3 且跨家族语义
+  不等价；10 条尾段带数字且数字承重，注册键只能用全名，
+  照尾段动词分发会在共用尾段上撞车）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
