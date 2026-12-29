@@ -824,6 +824,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_marshal_surface_audit.py 前端自身 Marshal 面
   （裸 Marshal 与完整入口确集、Closures 标志、七个 marshal
   运行时缝与六个 caml 值通道名确集、No_sharing/Compat_32 全零）
+- scripts/ocaml_weak_ephemeron_surface_audit.py 前端自身
+  Weak/Ephemeron 面（裸 Weak/Ephemeron 与入口确集、
+  caml_weak 五名/caml_ephe 十四名/ocaml_ephe 六名与 GC 侧
+  四名运行时缝确集、open 与 sa_ 第二命名空间全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
