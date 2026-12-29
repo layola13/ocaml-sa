@@ -920,6 +920,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   面（裸名 dce 106/main 35/spawn_plan 2、引号单元名
   main 14 加引号点号拼写 6、open/mangled/Stdlib.Char/
   Char.t 全零、非 bin 提及 49 文件共 215 次）
+- scripts/ocaml_digest_surface_audit.py 前端自身
+  Digest 面（裸名 dce 36/main 38、引号单元名 main
+  16 为 arity 表 4 行加原语表 12 行、官方
+  digest.ml 未 vendored 由前端自实现、open/
+  mangled/Stdlib.Digest/Digest.t/subbytes 全零、
+  非 bin 提及 13 文件共 126 次）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
