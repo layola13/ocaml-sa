@@ -9,11 +9,14 @@ seq conversions and make_matrix zero (found
 2026-12-29); the rest of the Array module surface
 was unpinned.  Census: bare Array dce 320 (all
 dotted), main 128 against dotted 77, spawn_plan 10
-against dotted 9.  The main surplus of 51 is
-exactly the 41 quoted unit names, the two quoted
-"Array.make" entry names, one Stdlib.Array spelling
-(the vendored-unit resolution path) and ten comment
-mentions; spawn_plan's surplus is its one quoted
+against dotted 9.  Main's 128 is exactly 74 plain
+dotted entries, 43 quoted spellings (41 quoted unit
+names plus two quoted "Array.make" entry names),
+one Stdlib.Array spelling (the vendored-unit
+resolution path) and ten comment mentions; the
+dotted regex total of 77 already includes the two
+quoted entry names and the sentence-final
+Stdlib.Array.  Spawn_plan's surplus is its one quoted
 unit name in a Stdlib path row.  The in-use dotted
 entries the collection audit does not name are, in
 dce, mapi 5, exists 2, fold_right 2 and
