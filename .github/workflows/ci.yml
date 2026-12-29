@@ -157,6 +157,7 @@ jobs:
           python3 scripts/ocaml_legacy_pervasives_stream_surface_audit.py
           python3 scripts/ocaml_dbm_surface_audit.py
           python3 scripts/ocaml_toplevel_surface_audit.py
+          python3 scripts/ocaml_debugger_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py

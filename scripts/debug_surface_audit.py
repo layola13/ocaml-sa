@@ -5,8 +5,10 @@ The tracked tree's debug surface was unpinned (found 2026-12-28):
 of 729 tracked files, the interactive-debug spellings (the
 three-letter Python debug modules, the builtin stop call, the
 trace-setting call and the JS console call) appear nowhere at all,
-the one upstream runtime comment word appears exactly once in
-stdlib/marshal.ml, and Python assert statements (AST census, so
+the upstream runtime comment word appears exactly once in
+stdlib/marshal.ml and, since 2026-12-29, in the known
+counts in README.md and the ocamldebug absence audit that
+pins that surface, and Python assert statements (AST census, so
 strings and comments do not count) total exactly thirteen across
 four known files, with no debug-module import anywhere.  debt_marker
 pins debt words, but a debugging session's residue was unpinned:
@@ -26,8 +28,9 @@ Pinned, 2026-12-28 (counts include this audit itself):
   the counts);
 - the interactive-debug spellings appear in no tracked
   UTF-8-decodable file;
-- the upstream runtime comment word appears exactly once, in
-  stdlib/marshal.ml;
+- the upstream runtime comment word appears in exactly the
+  known files and counts (stdlib/marshal.ml once, plus the
+  README index entry and absence audit added 2026-12-29);
 - Python assert statements are exactly the known thirteen,
   per file, and no .py imports a debug module;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -50,7 +53,11 @@ ZERO_PAT = re.compile(r"\b(%s)\b" % "|".join(
     re.escape(s) for s in ZERO))
 COMMENT_WORD = "debug" + "ger"
 COMMENT_PAT = re.compile(r"\b%s\b" % COMMENT_WORD)
-COMMENT_EXPECTED = {"stdlib/marshal.ml": 1}
+COMMENT_EXPECTED = {
+    "README.md": 3,
+    "scripts/ocaml_debugger_surface_audit.py": 13,
+    "stdlib/marshal.ml": 1,
+}
 ASSERT_EXPECTED = {
     "patches/catalog-raw-194.py": 6,
     "scripts/push_inc.py": 4,

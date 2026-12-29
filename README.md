@@ -1133,6 +1133,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Genprintval/Topcommon/Toplevel/toplevel 全零，
   无 toploop/toplevel 路径，AOT 前端无 REPL，
   用户自有 Toploop 继续遮蔽缺席的 stock 名）
+- scripts/ocaml_debugger_surface_audit.py 前端自身
+  ocamldebug 调试器缺席面（vendored stdlib 41 单元
+  无 debugger 单元，全部跟踪 .ml 对 Debugger/
+  Debugcom/ocamldebug/caml_debug 全零，debugger 一词
+  仅 stdlib/marshal.ml 上游注释 1 处，无 debugger
+  路径，AOT 前端无字节码解释器可挂调试器，用户
+  自有 Debugger 继续遮蔽缺席的 stock 名）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
