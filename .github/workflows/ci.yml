@@ -98,6 +98,7 @@ jobs:
           python3 scripts/ocaml_process_surface_audit.py
           python3 scripts/ocaml_runtime_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
+          python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
           python3 scripts/ocaml_sys_surface_audit.py
           python3 scripts/ocaml_thread_surface_audit.py

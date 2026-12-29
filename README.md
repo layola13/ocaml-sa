@@ -841,6 +841,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Obj.dup/Thread.kill/随机播种/Dynlink 全零）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
+- scripts/ocaml_str_surface_audit.py 前端自身 Str 面
+  （不链接 Str、裸 Str/regex 只在 dce 注释、八个
+  ocaml_str_* 运行时名确集各定义一次、Str 入口/
+  regexp/caml_re_*/sa_str_* 拼写全零）
 - scripts/ocaml_string_surface_audit.py 前端自身字符串与字节面
   （String/Bytes/Buffer/Char 确集、seq 转换/escaped/
   Bytes.to_string 安全拷贝/Buffer 截断拼写全零）
