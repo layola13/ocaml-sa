@@ -302,6 +302,7 @@ jobs:
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/shell_source_surface_audit.py
           python3 scripts/sa_source_surface_audit.py
+          python3 scripts/signature_shape_contract_audit.py
           python3 scripts/signal_contract_audit.py
           python3 scripts/snapshot_expected_surface_audit.py
           python3 scripts/snapshot_extern_drift_audit.py

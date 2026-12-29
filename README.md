@@ -2878,6 +2878,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   声称与前端一致
 - scripts/shell_source_surface_audit.py 跟踪 shell 源码面
   （.sh 恰七件、set 两档纪律、rm -rf 全引号、无 eval/curl）
+- scripts/signature_shape_contract_audit.py 签名形状普查
+  （150 条 extern 按参数类型列加返回折叠恰 69 种形状、45 种
+  单例、105 条与他人同形，11 种大族覆盖 76 条；最大族
+  f64 到 f64 恰 18 条一元数学、零参到 i64 恰 11 条纯读数、
+  ptr/u64 到 i64 恰 8 条，宿主照形状族写通用封送、新形状
+  即新义务未登记先红）
 - scripts/signal_contract_audit.py 信号契约
   （signals/sigmask/itimer 三能力族、sigmask/itimer 可剥离
   答 -38、signals/alarm 出口永不剥离宿主必须供 import、
