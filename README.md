@@ -1152,6 +1152,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   全部跟踪 .ml 对 ocamllex/ocamlyacc/Lexgen 全零，
   无 lex/yacc 路径，AOT 前端不跑词法/语法生成器，
   用户 .mll/.mly 工程在此无生成步骤）
+- scripts/ocaml_ppx_camlp4_surface_audit.py 前端自身
+  ppx/camlp4 预处理缺席面（全部跟踪 .ml 对
+  ppx/camlp4/camlp5/Ppxlib/Ast_mapper 全零，跟踪
+  .ml/.mli 无 deriving 属性，Parsetree 仅 main 1 处
+  前端自读属性，无 ppx/camlp 路径，AOT 前端不跑
+  预处理，用户 ppx 扩展在此无展开步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
