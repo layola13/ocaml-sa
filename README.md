@@ -852,6 +852,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_seq_surface_audit.py 前端自身 Seq 面
   （裸 Seq 与引号单元名确集、点号入口仅 Seq.map、
   小写 seq 缝词形确集、open/Seq__ 全零）
+- scripts/ocaml_either_surface_audit.py 前端自身
+  Either 面（裸名仅 dce 注释英文 Either 2 处、
+  引号单元名/点号入口/open/Either__ 全零、无
+  vendored either 单元）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
