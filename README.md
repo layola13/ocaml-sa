@@ -1827,6 +1827,22 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   仅编译器标识集、哨兵值与载荷字段义、audit 17/
   credential 1/secret 14/cookie 2 仅编译器与 vendored 义；
   安全工具走 SA extern 宿主契约，不带网络安全库）
+- scripts/ocaml_mining_library_surface_audit.py 前端自身
+  OCaml 既有矿业库缺席面（全部 443 个跟踪 .ml 对
+  mining/miner/mineral/ore/excavation/drill、blasting/
+  quarry/shaft/open_pit/tailings/slag、smelting/refinery/
+  beneficiation/flotation/leaching、iron_ore/bauxite/
+  rare_earth/gemstone、limestone/granite/marble/pit/vein/
+  lode/deposit、assay/geology/geotechnical/borehole/
+  prospecting、mining_claim/concession/royalty/reclamation、
+  haulage/dragline/crushing/grinding/concentrator、
+  tailings_dam/subsidence/strata/ore_body/overburden、
+  gold/coal/copper/lithium/diamond、sand/gravel/rock/
+  tunnel/bench/mill/shovel 等 112 词全零，mine 53 仅
+  编译器义、seam 13/seams 4 仅代码接缝义、reserve 14/
+  reserves 1 仅容量预留义、aggregate 3/core 21/fault 2/
+  loader 1/waste 5/claim 9 仅编译器与 vendored 义；
+  矿业工具走 SA extern 宿主契约，不带矿业库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
