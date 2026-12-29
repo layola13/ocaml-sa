@@ -892,6 +892,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   参数类型有向转移普查（229 个相邻对、49 种有向转移只有
   25 种真出现；ptr 到 u64 与 u64 到 ptr 合计 116 占一半
   以上；ptr 到 u32 从未出现而反向 9 次；f64 只自转移）
+- scripts/type_boundary_contract_audit.py extern
+  首末参数类型普查（136 条有参首参 ptr 48/u64 42/f64 20、
+  u32 居首只有 epoll_create、u16 从不居首；末参 ptr 54、
+  u16 居末只有 pty_resize；多参首末同型 35/95）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
