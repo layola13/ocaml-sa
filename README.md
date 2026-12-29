@@ -983,6 +983,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Int.t 与余入口全零、vendored int.ml 的
   of_string 在注释里、非 bin 提及 19 文件共
   93 次）
+- scripts/ocaml_int32_surface_audit.py 前端自身 Int32
+  面（裸名 dce 10 为点号 9 加注释 1、main 26 为引号
+  单元名 10 加点号 8 加注释 8 且真调用仅 of_int/to_int
+  各 1、spawn_plan 全零、open/mangled/Stdlib.Int32/
+  Int32.t 与余入口全零、无 vendored int32.ml 只走引号
+  派发行、非 bin 提及 13 文件共 120 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

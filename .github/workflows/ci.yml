@@ -131,6 +131,7 @@ jobs:
           python3 scripts/ocaml_bool_surface_audit.py
           python3 scripts/ocaml_float_surface_audit.py
           python3 scripts/ocaml_int_surface_audit.py
+          python3 scripts/ocaml_int32_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
