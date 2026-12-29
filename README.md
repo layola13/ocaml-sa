@@ -2802,6 +2802,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （组合出口无 raw bind/listen、bind 内已 listen、压缩状态
   net_fail 按上下文命名 errno、失败 fd=-1、connect/accept
   放 GIL；sunny serve 过 sqlite 后的下一关前端面）
+- scripts/terminal_contract_audit.py 终端契约
+  （六出口声明永不剥离宿主必须全供、只有 restore 对有
+  term_restore 能力门且默认开、isatty 只读 out flag 不读
+  status 预置 0、raw 是 session 不是 termios 且成功必须
+  答非零 session 否则永不 leave、winsize u16 row/col
+  非零 status 塌成 0 即 None 不许编造 80x24、restore
+  序列按长度传 status 全程被忽略无信号宿主答 0 是明示
+  静默角）
 - scripts/thread_contract_audit.py 线程契约
   （十出口无能力门宿主必须全供、create 失败答负 errno
   不许同步跑 thunk、栈 512MiB 默认 env 256..1048576KiB

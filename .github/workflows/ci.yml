@@ -316,6 +316,7 @@ jobs:
           python3 scripts/tracked_token_surface_audit.py
           python3 scripts/tracked_stem_surface_audit.py
           python3 scripts/tracked_underscore_surface_audit.py
+          python3 scripts/terminal_contract_audit.py
           python3 scripts/thread_contract_audit.py
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/txt_surface_audit.py
