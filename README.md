@@ -2233,6 +2233,30 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   构建与 vendored 义（trampoline/blocking/aside 为
   编译器义，其余计数见脚本 WORD_TOTALS）；戏剧工具
   走 SA extern 宿主契约，不带戏剧/表演艺术库）
+- scripts/ocaml_oceanography_library_surface_audit.py 前端自身
+  OCaml 既有海洋学与海洋科学库缺席面（全部 443 个跟踪 .ml 对
+  oceanography/bathymetry/hydrography/nautical_chart、
+  continental_shelf/abyssal_plain/mid_ocean_ridge/seamount、
+  tidal_range/spring_tide/neap_tide/storm_surge/tsunami、
+  ocean_current/upwelling/ekman_transport/geostrophic、
+  thermohaline_circulation/gulf_stream/kuroshio/el_nino、
+  thermocline/halocline/pycnocline/mixed_layer_depth、
+  phytoplankton/zooplankton/biological_pump/ocean_acidification、
+  argo_float/profiling_float/underwater_glider/submersible、
+  sediment_core/turbidite/hydrothermal_vent/black_smoker、
+  cold_seep/methane_hydrate/submarine_canyon/rip_current、
+  sea_level_rise/steric_height/rossby_wave/kelvin_wave、
+  atlantic_ocean/pacific_ocean/indian_ocean/arctic_ocean、
+  southern_ocean/marine_heatwave/deoxygenation/sea_ice、
+  ice_shelf/iceberg_calving/grounding_line/meltwater_plume、
+  antarctic_bottom_water/north_atlantic_deep_water/water_mass、
+  mesoscale_eddy/potential_vorticity/submesoscale/frontogenesis、
+  kelp_forest/seagrass_meadow/salt_marsh/mangrove_forest 等
+  772 词全零，fisheries 已钉渔业面、weather 已钉气象面、
+  geospatial 已钉地理空间面均不覆盖海洋本身；歧义词仅编译器、
+  构建与 vendored 义（channel/current/depth/front/lens/ring/
+  surface/wave/bottom/delta 计数见脚本 WORD_TOTALS）；海洋学
+  工具走 SA extern 宿主契约，不带海洋学/海洋科学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
