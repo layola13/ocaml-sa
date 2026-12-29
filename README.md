@@ -1215,6 +1215,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   无跟踪 .js/.mjs/.ts 文件，JavaScript 词仅 vendored
   stdlib/random.ml 注释 2 处；JS 输出走 SA JS 后端，
   不带 js_of_ocaml/Melange 式互操作面）
+- scripts/ocaml_wasm_target_surface_audit.py 前端自身
+  OCaml 到 WASM 既有工具链缺席面（全部跟踪 .ml 对
+  wasm_of_ocaml/wasi/WASI/emscripten/WebAssembly 全零，
+  无跟踪 .wasm/.wat 文件，wasm 词仅 bin/main.ml 15 处
+  自家 WASM 剖面；WASM 输出走 SA WASM 后端，宿主契约
+  是 SA extern 集，不带 WASI/Emscripten 式宿主面）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
