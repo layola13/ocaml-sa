@@ -1367,6 +1367,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   仅前端源码位置与英文义确集，无跟踪 geo 文件；
   数值面走 vendored stdlib 数值核心加数组与 SA extern
   宿主契约，不带 geojson/GDAL 式地理空间库）
+- scripts/ocaml_natural_language_library_surface_audit.py 前端自身
+  OCaml 既有自然语言处理库缺席面（全部 443 个跟踪 .ml 对
+  nltk/spacy/transformers、bert/gpt/llm、tokenizer、
+  stemming/lemmatization、sentiment、word2vec/glove、
+  embeddings、chatbot、linguistics、nlp、ocr/tesseract、
+  whisper、lexicon、stopwords、tfidf 等自然语言库词
+  全零，syntax/semantics/translation/vocab 词仅语言
+  语义与测试词确集；文本面走 vendored stdlib 字符串
+  核心加数组与 SA extern 宿主契约，不带 nltk/spacy
+  式自然语言处理库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
