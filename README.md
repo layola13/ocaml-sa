@@ -2357,6 +2357,33 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   政府面均不覆盖犯罪学本身；歧义词仅编译器、构建、运行时与
   vendored 义（bodies/body/cell/cells/charge/charged/charges/claim/claims/corrupt/corruption/crime/danger/dangerous/dead/death/... 计数见脚本 WORD_TOTALS）；犯罪学工具走
   SA extern 宿主契约，不带犯罪学库）
+- scripts/ocaml_demography_library_surface_audit.py 前端自身
+  OCaml 既有人口学库缺席面（全部 443 个跟踪 .ml 对
+  demography/demographer/demographic_transition、fertility/
+  total_fertility_rate/age_specific_fertility_rate、mortality/
+  infant_mortality_rate/life_expectancy/life_table、lee_carter_model/
+  cohort_component_method/leslie_matrix、net_reproduction_rate/
+  replacement_level/population_momentum、migration_rate/
+  internal_migration/return_migration/refugee_flow/remittances、
+  urbanization/megacity/suburbanization、census_tract/
+  post_enumeration_survey/dual_system_estimation、vital_statistics/
+  birth_registration/marriage_rate/divorce_rate/nuptiality、
+  household_size/headship_rate/family_formation、parity/
+  contraceptive_prevalence/abortion_rate、population_aging/
+  median_age/age_structure/cohort_analysis、dependency_ratio/
+  demographic_dividend/youth_bulge、segregation_index/
+  dissimilarity_index、paleodemography/historical_demography/
+  formal_demography/biodemography、population_projection/
+  euler_lotka_equation/reproductive_value、small_area_estimation/
+  gridded_population/dasymetric_mapping、climate_migration/
+  disaster_displacement、pronatalist_policy/one_child_policy、
+  demographic_health_survey/ipums/census_microdata_sample 等 6101 词全零，
+  sociology 已钉社会学面、geography 已钉地理学面、political_science 已钉
+  政治学面均不覆盖人口学本身；歧义词仅编译器、构建、运行时与
+  vendored 义（age/area/child/city/count/death/family/head/land/
+  live/map/name/old/parent/population/register/size/state/table/
+  total/value/worker 等，census 33 为编译器普查义，计数见脚本
+  WORD_TOTALS）；人口学工具走 SA extern 宿主契约，不带人口学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
