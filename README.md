@@ -847,6 +847,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   46 条共用：id 5、ns 4、close/dir/wait 各 3 且跨家族语义
   不等价；10 条尾段带数字且数字承重，注册键只能用全名，
   照尾段动词分发会在共用尾段上撞车）
+- scripts/name_token_contract_audit.py extern 名字词表普查
+  （150 条出口去 sa 前缀共 402 词次、172 个不同词，118 个
+  只出现一次，54 个共用词覆盖 284 词次，头部 std 32、fs 21、
+  math 20 全是层与家族词；两对前缀名 spawn/spawn_command_ext
+  与 setsockopt/setsockopt_int，照前缀匹配会截错，注册只能
+  用全名）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
