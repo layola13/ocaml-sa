@@ -863,6 +863,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   宽度普查（150 条出口参数总宽 0 到 80 字节、合计 2,640，
   120 条 8 的倍数、30 条 4 mod 8、无奇数宽，u16 全成对；
   最宽 aes_gcm 两条 80 字节，宽过 12 参的 spawn 76）
+- scripts/param_alignment_contract_audit.py extern 参数对齐
+  填充普查（按自然对齐排帧 133 条零内部填充、16 条填 4、
+  唯一 sa_term_epoll_ctl 填 8，合计 72 字节；尾填 16 条各
+  4，只有 waitpid 两头都填，对齐总宽 2,776 对紧凑 2,640，
+  最宽帧 spawn 补齐后与 aes 两条同为 80）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
