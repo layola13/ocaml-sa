@@ -1401,6 +1401,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端与探针义确集；上报面走 vendored stdlib
   Printexc/Format 核心加 SA extern 宿主契约，不带
   Prometheus 式可观测性库）
+- scripts/ocaml_finance_library_surface_audit.py 前端自身
+  OCaml 既有金融/交易/会计库缺席面（全部 443 个跟踪 .ml 对
+  finance/trading、bloomberg/reuters/nasdaq/forex、
+  portfolio/dividend、invoice/billing/payment、
+  stripe/paypal、quantlib/orderbook/backtest、
+  arbitrage/derivative/futures、mortgage/actuarial/
+  payroll/revenue 等金融库词全零，ledger/accounting/
+  ticker/credit/insurance/tax/loss/shares/swap/budget
+  词仅前端与探针义确集；资金面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带交易系统式金融库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
