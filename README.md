@@ -950,6 +950,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_printexc_surface_audit.py 前端自身 Printexc 面
   （裸 Printexc 与入口确集、九个 caml backtrace 外部缝确集、
   print/backtrace_slots/第二命名空间拼写全零）
+- scripts/ocaml_printf_surface_audit.py 前端自身 Printf
+  面（裸名 dce 40/main 147/spawn_plan 5、引号单元名
+  main 8 为 vendored 依赖行加六个依赖方加快速路径
+  匹配器、open/mangled/Stdlib.Printf/Printf.t 与
+  ifprintf 等延续入口全零、非 bin 提及 180 文件共
+  1123 次）
 - scripts/ocaml_runtime_surface_audit.py 前端自身运行时内省面
   （Marshal/Obj/Gc/Thread/Mutex/Condition 确集、digest 解串/
   Obj.dup/Thread.kill/随机播种/Dynlink 全零）
