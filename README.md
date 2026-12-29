@@ -1385,6 +1385,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Token/contract/validator/proof 词仅前端记账、词法与
   契约义确集；哈希面走 vendored stdlib Digest 核心加
   SA extern 宿主契约，不带 Tezos 式区块链库）
+- scripts/ocaml_robotics_library_surface_audit.py 前端自身
+  OCaml 既有机器人/IoT 库缺席面（全部 443 个跟踪 .ml 对
+  ros/robot/robotics、sensor/actuator、arduino/
+  raspberry、mqtt/zigbee/bluetooth、gpio/servo/motor、
+  lidar/drone、firmware/microcontroller、modbus/scada/
+  plc、telemetry/iot 等机器人库词全零，embedded 词仅
+  前端嵌入义确集；设备面走 vendored stdlib Unix 核心加
+  SA extern 宿主契约，不带 ROS 式机器人库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
