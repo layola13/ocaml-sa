@@ -888,6 +888,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   面（裸名 dce 8/main 39、引号单元名 main 13、点号
   恰 protect/Finally_raised/id、const/flip/negate
   只以引号对出现、open/mangled 全零、非 bin 提及确集）
+- scripts/ocaml_unit_surface_audit.py 前端自身 Unit
+  面（裸名 main 4 全构造子、引号/点号/open/mangled/
+  Stdlib.Unit 全零、无 vendored unit.ml、小写缝
+  dce 51/main 383/spawn_plan 13、非 bin 提及确集）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
