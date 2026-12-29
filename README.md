@@ -1079,6 +1079,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   ocamldep 定序、ocamlc 出 cmi 当裁判、无 package
   flags；findlib/opam/ocamlbuild/menhir/camlp4/ppx 等
   十四件 bin 全零）
+- scripts/ocaml_parsing_genlex_surface_audit.py 前端自身
+  Parsing/Genlex 面（vendored stdlib 39 单元无
+  parsing.ml/genlex.ml，bin 对两单元及 Parse_error/
+  parser_tables/caml_parse 等八 token 全零，小写
+  parsing 仅 dce 2/main 3 的英文词；非 bin .ml 仅
+  camlinternalFormat 注释 Parsing 1 与 examples 自备
+  Parse_error 4）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
