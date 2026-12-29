@@ -2106,6 +2106,30 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   flag 195/standard 44/colour 15/color 10/cross 23 仅
   编译器、构建与 vendored 义；旗帜工具走 SA extern
   宿主契约，不带旗帜学库）
+- scripts/ocaml_numismatics_library_surface_audit.py 前端自身
+  OCaml 既有钱币学库缺席面（全部 443 个跟踪 .ml 对
+  numismatics/numismatist/coinage/mintmark/planchet/flan、
+  obverse/exergue/seigniorage/debasement/coin_hoard、
+  doubled_die/broadstrike/brockage/mule_coin/pattern_coin、
+  die_variety/reeded_edge/collar_strike/counterstamp、
+  coin_catalog/coin_grading/sheldon_scale/mint_state、
+  slabbed_coin/certified_coin/pcgs/ngc/population_report、
+  price_guide/greysheet/melt_value/bullion_value/key_date、
+  rarity_scale/toning/verdigris/cartwheel_luster、
+  gold_coin/silver_coin/bimetallic_coin/clad_coinage、
+  morgan_dollar/buffalo_nickel/wheat_penny/mercury_dime、
+  saint_gaudens/double_eagle/sovereign_coin/guinea_coin、
+  sixpence/farthing_coin/ducat_coin/thaler/kopek、
+  tetradrachm/denarius/sestertius/dirham_coin/dinar_coin、
+  sycee/tael_coin/cash_coin/peso_coin/escudo_coin 等
+  294 词全零，heraldry 已钉纹章面、vexillology 已钉
+  旗帜面、genealogy 已钉家谱面均不覆盖钱币面；
+  coins 1/mint 2/minted 4/minting 1/die 20/dies 32/
+  proof 5/rare 1/common 12/population 7/census 33/
+  quarter 3/dollar 2/trade 5/standing 6/walking 7/
+  union 26/won 14/reverse 16 仅编译器、构建与
+  vendored 义；钱币工具走 SA extern 宿主契约，
+  不带钱币学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、

@@ -234,6 +234,7 @@ jobs:
           python3 scripts/ocaml_archaeology_library_surface_audit.py
           python3 scripts/ocaml_heraldry_library_surface_audit.py
           python3 scripts/ocaml_vexillology_library_surface_audit.py
+          python3 scripts/ocaml_numismatics_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
