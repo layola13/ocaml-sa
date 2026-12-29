@@ -1029,6 +1029,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   3 个以上 ptr 的 10 条全封在 0 i64 行，吃 i64 的
   16 条带 ptr 与不带正好 8/8 且至多 2 ptr；众数格
   0/0 占 61，i64 最大格 1/0 只有 7）
+- scripts/i64_count_u64_count_joint_contract_audit.py
+  extern i64 路数乘 u64 路数联合普查（i64 计数 0 到 3
+  共 4 档乘 u64 计数 0 到 4 共 5 档 20 格只有 9 格
+  有人，行总量 134/13/1/2、列总量 67/61/16/4/2；
+  2 个以上 u64 的 22 条全封在 0 i64 行，两路同行
+  只有 file_seek 与 set_times_ms 两条；i64 独行 14、
+  u64 独行 81、两路皆无 53；众数格 0/1 占 59）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
