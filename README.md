@@ -1049,6 +1049,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端从不直调 Semaphore、open/mangled/Stdlib.Semaphore 与
   Counting/Binary 余入口全零、vendored semaphore.ml 在、
   非 bin 提及 2 文件共 24 次）
+- scripts/ocaml_event_surface_audit.py 前端自身 Event 面
+  （裸名 main 7 为引号单元名 3 加点号 3 加注释 1、点号
+  仅错误串内 choose/sync 与引号 new_channel、
+  前端从不直调 Event、open/mangled/Stdlib.Event 与
+  channel/event/select/wrap_abort 全零、vendored event.ml 在、
+  非 bin 提及 3 文件共 62 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
