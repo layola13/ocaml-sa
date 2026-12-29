@@ -1491,6 +1491,18 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   stock 原版、位置与示例记录数据义确集；零售数据面走
   vendored stdlib 核心加 SA extern 宿主契约，不带零售/
   电商库）
+- scripts/ocaml_hospitality_library_surface_audit.py 前端自身
+  OCaml 既有酒店/旅游预订库缺席面（全部 443 个跟踪 .ml 对
+  hospitality/hotel/tourism/tourist/vacation/holiday、
+  booking/guest/checkin/checkout/itinerary/airline、
+  airport/ticket/passenger/luggage/cruise/resort/hostel、
+  motel/lodging/accommodation/concierge/housekeeping、
+  breakfast/buffet/sightseeing/tour/guide/visa/passport、
+  expedia/airbnb/tripadvisor/kayak/trivago/hostelworld 等
+  酒店旅游库词全零，travel/travelling/reservation/flight、
+  destination/occupancy 词仅编译器遍历、分配预留、在飞与
+  跳转目标义确集；酒店旅游数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带酒店/旅游预订库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
