@@ -2061,6 +2061,10 @@ let select reads writes excepts timeout =
        CI, where 99 is closed, caught the difference. Status 2 from
        epoll_ctl is the bad descriptor; status 6 is the refused
        regular file that really does count as ready. *)
+    (* -38 is the runtime sentinel for epoll_create itself
+       failing -- a host with no epoll at all. That is ENOSYS,
+       loud, never the silent empty timeout zero masks gave. *)
+    if Array.exists (fun m -> m = -38) masks then fail_e ENOSYS "select" "";
     if Array.exists (fun m -> m = -2) masks then fail_e EBADF "select" "";
     let mask_of fd =
       let rec go i =

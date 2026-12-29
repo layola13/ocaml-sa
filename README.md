@@ -2732,6 +2732,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/script_surface_audit.py 每个跟踪脚本的 shebang、
   执行位与语法（bash -n / python 编译）都对得上
+- scripts/select_epoll_contract_audit.py select/epoll 契约
+  （每调新建 epoll、ctl 状态取负入掩码、create 失败 -38
+  哨兵抛 ENOSYS 不再静默超时、refused 全集就绪、EINTR）
 - scripts/separate_knob_claim_audit.py 分离链接调参/二分开关
   声称与 compile.sh、splitter 一致
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致

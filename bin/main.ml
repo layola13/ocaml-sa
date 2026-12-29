@@ -22331,7 +22331,24 @@ L_ZE:
     store out+8, 0
     st = call @sa_term_epoll_create(524288, &out)
     bad = ne st, 0
-    br bad -> L_RET, L_EP
+    br bad -> L_NC, L_EP
+L_NC:
+    // No epoll on this host: every mask answers the tagged
+    // -38 sentinel, which unix.ml raises as ENOSYS. The
+    // zero masks this used to return read as a timeout, so
+    // a host without epoll hung select silently instead of
+    // failing loudly. -38 is outside the compressed ctl
+    // status space (small positives, negated per fd).
+    i = 0
+L_NCL:
+    more = slt i, n
+    br more -> L_NCB, L_RET
+L_NCB:
+    off = mul i, 8
+    q = add a, off
+    store q+0, -75
+    i = add i, 1
+    jmp L_NCL
 L_EP:
     ep = load out+0
     i = 0
