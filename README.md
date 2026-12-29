@@ -1377,6 +1377,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   语义与测试词确集；文本面走 vendored stdlib 字符串
   核心加数组与 SA extern 宿主契约，不带 nltk/spacy
   式自然语言处理库）
+- scripts/ocaml_blockchain_library_surface_audit.py 前端自身
+  OCaml 既有区块链库缺席面（全部 443 个跟踪 .ml 对
+  blockchain/bitcoin/ethereum/tezos、solidity、wallet、
+  cryptocurrency、mining、satoshi、web3、defi、nft、
+  staking、merkle 等区块链库词全零，ledger/token/
+  Token/contract/validator/proof 词仅前端记账、词法与
+  契约义确集；哈希面走 vendored stdlib Digest 核心加
+  SA extern 宿主契约，不带 Tezos 式区块链库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
