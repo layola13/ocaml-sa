@@ -845,6 +845,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Camlinternal 面（裸名与引号单元名确集、点号入口仅
   Type_mismatch/output_acc/concat_fmt/Undefined、
   open/不存在内部单元/小写缝全零）
+- scripts/ocaml_complex_surface_audit.py 前端自身
+  Complex 面（裸名仅预载探针 Complex.zero 字符串 1 处、
+  引号单元名/小写缝/open/Complex__ 全零、无 vendored
+  complex 单元）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
