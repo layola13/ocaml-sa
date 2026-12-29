@@ -2289,6 +2289,34 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   change/changes/child/children/choice/city/class/classes/...
   计数见脚本 WORD_TOTALS）；政治学工具走 SA extern
   宿主契约，不带政治学库）
+- scripts/ocaml_linguistics_library_surface_audit.py 前端自身
+  OCaml 既有语言学库缺席面（全部 443 个跟踪 .ml 对
+  linguistics/linguist/phonetics/phonology/morphology/syntax/
+  semantics/pragmatics、sociolinguistics/psycholinguistics/
+  neurolinguistics/historical_linguistics/comparative_linguistics、
+  phoneme/allophone/morpheme/allomorph/grapheme/syllable/
+  diphthong/fricative/plosive/affricate、vowel_harmony/umlaut/
+  ablaut/lenition/assimilation/metathesis/epenthesis、ergative/
+  absolutive/nominative/accusative/dative/genitive/locative、
+  causative/applicative/passive/antipassive/evidential/mirativity、
+  universal_grammar/phrase_structure/dependency_grammar/
+  categorial_grammar/minimalism/x_bar_theory、wh_movement/
+  relative_clause/control_raising/binding_theory/anaphora/
+  coreference、presupposition/implicature/speech_act/illocutionary/
+  politeness/honorifics、etymology/cognate/false_friend/sound_change/
+  grimm_law/grammaticalization、dialect/dialectology/isogloss/
+  pidgin/creole/diglossia/code_switching、lexicography/dictionary/
+  thesaurus/glossary/wordnet/framenet、language_acquisition/
+  critical_period/endangered_language/language_revitalization/
+  bilingualism/multilingualism、corpus_linguistics/concordance/
+  lemmatization/treebank/word_embedding 等 1916 词全零，
+  natural_language 已钉 NLP 工具面、anthropology 已钉人类学面、
+  philosophy 已钉哲学面均不覆盖语言学本身；歧义词仅
+  编译器、构建、运行时与 vendored 义（abstract/active/actual/
+  age/ages/alignment/alphabet/answer/answers/area/back/barrier/
+  base/bases/books/borrowing/bound/branch/branches/case/cases/...
+  计数见脚本 WORD_TOTALS）；语言学工具走 SA extern
+  宿主契约，不带语言学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
