@@ -800,6 +800,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/env_knob_audit.py 每个 OCAML_SA_* 环境开关都有登记
 - scripts/env_knob_coverage_audit.py 生产源码每个 OCAML_SA_* 名字
   都在 README 登记（两个非环境标记除外）
+- scripts/errno_contract_audit.py errno 契约普查
+  （sa_last_errno 恰二十个调用点二十个包装、五处 GIL 窗内
+  无条件捕获十五处失败分支读、宿主答正数 errno、五取负
+  十一原样四配对、只有 mkfifo 改 5 与 dup 改 9 两处守零、
+  其余十八处宿主不置 errno 就静默变成功形状）
 - scripts/examples_catalog_audit.py 示例目录与盘上、README、
   门禁三处一致
 - scripts/examples_smoke_claim_audit.py 示例段 smoke.sa 例外

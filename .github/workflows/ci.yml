@@ -69,6 +69,7 @@ jobs:
           python3 scripts/env_argv_exit_contract_audit.py
           python3 scripts/env_knob_audit.py
           python3 scripts/env_knob_coverage_audit.py
+          python3 scripts/errno_contract_audit.py
           python3 scripts/examples_catalog_audit.py
           python3 scripts/examples_smoke_claim_audit.py
           python3 scripts/extern_decl_audit.py
