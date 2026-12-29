@@ -1479,6 +1479,18 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   field/fields 词仅编译器裁剪、随机种子与记录字段义
   确集；农业数据面走 vendored stdlib 核心加 SA extern
   宿主契约，不带农业/食品库）
+- scripts/ocaml_retail_library_surface_audit.py 前端自身
+  OCaml 既有零售/电商库缺席面（全部 443 个跟踪 .ml 对
+  retail/ecommerce/commerce/shop/shopping/storefront、
+  cart/checkout/basket/customer/merchant/sku/discount、
+  coupon/refund/invoice/payment/billing/marketplace、
+  amazon/shopify/woocommerce/magento/cashier/receipt、
+  loyalty/wishlist/seller/buyer/purchase/transaction 等
+  零售库词全零，store/order/stock/pos/catalog/inventory、
+  price/sale/shipping/delivery 词仅编译器存储与排序、
+  stock 原版、位置与示例记录数据义确集；零售数据面走
+  vendored stdlib 核心加 SA extern 宿主契约，不带零售/
+  电商库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
