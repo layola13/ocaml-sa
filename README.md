@@ -747,6 +747,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
 - scripts/credential_shape_surface_audit.py 凭证形状面
   （私钥头与访问键前缀零出现、相关词只在钉住的落点）
+- scripts/crypto_random_contract_audit.py crypto/random 契约
+  （七出口无能力门宿主必须全供、sa_md5 写恰十六字节且
+  前端不读状态、aes_gcm nonce 固定十二字节短答 status 1
+  不穿透且容量恰好、ecdsa 固定宽 64/96 前端先验、x25519
+  固定 32 字节小阶全零原样回、random seed 六十四字节
+  重试十六次后时钟加 pid 兜底不报错）
 - scripts/dce_env_claim_audit.py NO_DCE 别名与优先级
   声称与 compile.sh 一致
 - scripts/debt_marker_surface_audit.py 欠账标记面
