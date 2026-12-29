@@ -2022,6 +2022,43 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   grandchild 8/inheritance 1/twin 2/father 6/parent 185/
   child 234/children 34 仅编译器、进程与 vendored 义；
   家谱工具走 SA extern 宿主契约，不带家谱库）
+- scripts/ocaml_archaeology_library_surface_audit.py 前端自身
+  OCaml 既有考古库缺席面（全部 443 个跟踪 .ml 对
+  archaeologist/excavate/artefact/stratigraphy/radiocarbon、
+  carbon_dating/pottery/shard/sherd/lithic/flint/obsidian、
+  microlith/handaxe/biface/tumulus/barrow/cairn/dolmen、
+  menhir/megalith/henge/hillfort/settlement/prehistoric、
+  neolithic/mesolithic/paleolithic/bronze_age/iron_age、
+  hominid/neanderthal/denisovan/palaeontology/dinosaur、
+  trilobite/ammonite/coprolite/petroglyph/pictograph、
+  burial_mound/grave_goods/hoard/midden/bone_tool/antler、
+  kiln/crucible/quern/loom_weight/spindle_whorl/fibula、
+  torc/coin_hoard/denarius/amphora/terra_sigillata/samian、
+  roman_villa/mosaic_floor/hypocaust/bathhouse/aqueduct、
+  votive_offering/reliquary/shrine/priory/grange/tithe_barn、
+  motte_and_bailey/drawbridge/portcullis/earthwork/rampart、
+  palisade/posthole/stakehole/cesspit/garderobe/fieldwalking、
+  geophysics/magnetometry/cropmark/soilmark/ring_ditch、
+  cursus/long_barrow/chambered_tomb/passage_grave/stone_circle、
+  ogham/runestone/epigraphy/numismatics/treasure_trove、
+  portable_antiquities/heritage_asset/scheduled_monument、
+  context_record/context_sheet/harris_matrix/single_context、
+  finds_processing/wet_sieving/flotation_sample/pollen_sample、
+  micromorphology/phytolith/isotope_analysis/ancient_dna、
+  archaeogenetics/zooarchaeology/archaeobotany/osteology、
+  human_remains/inhumation/urn_burial/cist_burial/mass_grave、
+  shipwreck/crannog/lake_dwelling/acropolis/agora/necropolis、
+  ossuary/charnel_house/trench/stone/coin/roman/medieval、
+  ancient/heritage/period/culture/industry/assemblage、
+  ceramic/glass 等 260 词全零，biology 已钉的
+  archaeology/fossil/paleontology/museum/archive、construction
+  与 mining 已钉的 excavation、forestry 已钉的
+  dendrochronology、fashion 已钉的 brooch、photography
+  已钉的 aerial_photography 单词本节避开；artifact 1/
+  feature 1/survey 1/bone 9/sample 12/finds 18/layer 34/
+  context 43/plan 51/phase 89/site 105/section 111 仅
+  编译器、构建与 vendored 义；考古工具走 SA extern
+  宿主契约，不带考古库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
