@@ -164,6 +164,7 @@ jobs:
           python3 scripts/ocaml_opam_findlib_surface_audit.py
           python3 scripts/ocaml_ocamlbuild_surface_audit.py
           python3 scripts/ocaml_menhir_surface_audit.py
+          python3 scripts/ocaml_objinfo_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py

@@ -1179,6 +1179,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   menhir 路径，前端自解析 OCaml 源码、不跑解析器
   生成器，用户仅以 Menhir .mly 文法存在的解析器在
   此无生成步骤）
+- scripts/ocaml_objinfo_surface_audit.py 前端自身
+  ocamlobjinfo/stock 对象文件缺席面（跟踪 .cmo/.cmi
+  恰七对 CLI 夹具、无 .cma/.cmx/.cmxa，全部跟踪 .ml
+  对 ocamlobjinfo/Objinfo/cmo/cma/cmx/cmxa 全零，前端
+  自编 OCaml 源码到 SA、不读不查 stock 字节码或原生
+  对象，仅以 .cma/.cmxa 交付的库在此无摄入步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
