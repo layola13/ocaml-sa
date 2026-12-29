@@ -1516,6 +1516,18 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   properties 词仅编译器列表与属性义确集；房产租赁数据面
   走 vendored stdlib 核心加 SA extern 宿主契约，不带
   房产/租赁库）
+- scripts/ocaml_insurance_library_surface_audit.py 前端自身
+  OCaml 既有保险库缺席面（全部 443 个跟踪 .ml 对
+  insurer/policyholder/underwriting/actuarial/premium、
+  deductible/copay/coinsurance/reinsurance/annuity、
+  claimant/liability/casualty/indemnity/beneficiary、
+  insured/uninsured/rider/endorsement/solvency、
+  geico/allstate/prudential/metlife/aflac、
+  life_insurance/health_insurance/auto_insurance、
+  loss_ratio/combined_ratio 等保险库词全零，
+  insurance/policy/claim/claims/coverage 词仅编译器
+  比喻与分配策略义确集；保单理赔数据面走 vendored
+  stdlib 核心加 SA extern 宿主契约，不带保险库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
