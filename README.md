@@ -904,6 +904,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   参数类型存在与返回类型联合普查（含 ptr 的 81 条只回
   i64 56/i32 25、f64 入参 20 条全回 f64、含 u32 回 i32
   只有 sa_fs_mkfifo、含 u64 回 u64 只有 modstate_get_u64）
+- scripts/arity_return_joint_contract_audit.py extern
+  元数与返回类型联合普查（10 种元数乘 4 种返回 40 格只有
+  21 格有人、元数 1 唯一四种返回齐全、元数 3 起 62 条只回
+  i64/i32、元数 4 回 i32 只有 sa_thr_create）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
