@@ -1112,6 +1112,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   num.ml/big_int.ml/ratio.ml，全部跟踪 .ml 对
   Big_int/Ratio/Arith_status 与 Zarith 全零，Num
   仅本地 variant 构造子；无 num/big_int/ratio 路径）
+- scripts/ocaml_spacetime_memprof_surface_audit.py 前端自身
+  Spacetime/Memprof 缺席面（vendored stdlib 41 单元无
+  spacetime.ml，全部跟踪 .ml 对 Spacetime/Memprof/
+  Eventlog 全零，profiling 仅 bin/dce 注释 2 处；
+  无 spacetime/memprof/profiling 路径）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

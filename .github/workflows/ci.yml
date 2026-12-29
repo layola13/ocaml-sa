@@ -153,6 +153,7 @@ jobs:
           python3 scripts/ocaml_domain_effect_surface_audit.py
           python3 scripts/ocaml_oo_surface_audit.py
           python3 scripts/ocaml_num_bigint_surface_audit.py
+          python3 scripts/ocaml_spacetime_memprof_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
