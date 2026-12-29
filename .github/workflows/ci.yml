@@ -149,6 +149,7 @@ jobs:
           python3 scripts/ocaml_toolchain_surface_audit.py
           python3 scripts/ocaml_parsing_genlex_surface_audit.py
           python3 scripts/ocaml_threadunix_surface_audit.py
+          python3 scripts/ocaml_runtime_events_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py

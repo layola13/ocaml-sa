@@ -1092,6 +1092,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   timed_wait 全零、wait_pid 仅 main 注释 1；非 bin
   .ml 仅 stdlib/thread.ml 头注释明说不在加其
   wait_pid 转发 Unix 各 1）
+- scripts/ocaml_runtime_events_surface_audit.py 前端自身
+  Runtime_events 缺席面（vendored stdlib 41 单元无
+  runtime_events.ml，全部跟踪 .ml 对 Runtime_events
+  各拼写、caml_runtime_events_* 入口与 user_event/
+  ring_buffer 全零，无 runtime_event 路径）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
