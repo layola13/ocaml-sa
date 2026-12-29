@@ -970,6 +970,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   open/mangled/Stdlib.Bool/Bool.t 与余入口全零、
   vendored bool.ml 的 of_string 在注释里、非 bin
   提及 5 文件共 25 次）
+- scripts/ocaml_float_surface_audit.py 前端自身 Float
+  面（裸名 main 74 为引号单元名 34 加点号 14 加
+  `Float 标签 12 加注释 14、dce/spawn_plan 全零、
+  入口走引号派发对、无 vendored float.ml、open/
+  mangled/Float.t 与余入口全零、非 bin 提及 12
+  文件共 66 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
