@@ -1127,6 +1127,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   缺席面（vendored stdlib 41 单元无 dbm.ml，全部跟踪
   .ml 对 Dbm/dbm/caml_dbm/Dbm_error/opendbm/DBM 全零，
   无 dbm 路径，用户自有 Dbm 继续遮蔽缺席的 stock 名）
+- scripts/ocaml_toplevel_surface_audit.py 前端自身
+  toplevel 缺席面（vendored stdlib 41 单元无
+  toploop.ml，全部跟踪 .ml 对 Toploop/Topdirs/
+  Genprintval/Topcommon/Toplevel/toplevel 全零，
+  无 toploop/toplevel 路径，AOT 前端无 REPL，
+  用户自有 Toploop 继续遮蔽缺席的 stock 名）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
