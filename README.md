@@ -859,6 +859,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   37；49 条不超过 12 字节，5 条至少 30 字节且全在 std 层，
   长度在 27、29、31 与 33 到 36 处有空档，32 字节固定槽宽
   恰截断最长那一条）
+- scripts/signature_width_contract_audit.py extern 签名字节
+  宽度普查（150 条出口参数总宽 0 到 80 字节、合计 2,640，
+  120 条 8 的倍数、30 条 4 mod 8、无奇数宽，u16 全成对；
+  最宽 aes_gcm 两条 80 字节，宽过 12 参的 spawn 76）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
