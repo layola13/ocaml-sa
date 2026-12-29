@@ -807,6 +807,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （getenv_opt/argv/executable_name/set_signal 确集、
   平台形状拼写全零、Sys.getenv 只在注释）
 - scripts/ocaml_exception_surface_audit.py 前端自身异常面
+- scripts/ocaml_gc_surface_audit.py 前端自身 Gc 面
+  （Gc 入口与十一个原语行确集、79 个 ocaml_gc_* 运行时名
+  确集、Memprof/full_major/平滑内部拼写全零）
 - scripts/ocaml_io_surface_audit.py 前端自身标准 IO 面
   （stdin/stdout/stderr/flush 与 print/prerr/input/output
   确集、sa_io_* 运行时名确集、input_all 等拼写全零）

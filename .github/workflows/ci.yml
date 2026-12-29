@@ -87,6 +87,7 @@ jobs:
           python3 scripts/ocaml_container_surface_audit.py
           python3 scripts/ocaml_env_surface_audit.py
           python3 scripts/ocaml_exception_surface_audit.py
+          python3 scripts/ocaml_gc_surface_audit.py
           python3 scripts/ocaml_io_surface_audit.py
           python3 scripts/ocaml_lazy_surface_audit.py
           python3 scripts/ocaml_lexing_surface_audit.py
