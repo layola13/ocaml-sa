@@ -1999,6 +1999,29 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   capture 35/raw 169/hdr 152/ghost 8 仅编译器与
   vendored 义；摄影工具走 SA extern 宿主契约，
   不带摄影库）
+- scripts/ocaml_genealogy_library_surface_audit.py 前端自身
+  OCaml 既有家谱库缺席面（全部 443 个跟踪 .ml 对
+  genealogist/family_tree/kinship/lineage/heredity、
+  surname/maiden_name/obituary/cemetery/gravestone、
+  marriage_certificate/census_record/parish_register、
+  gedcom/familysearch/myheritage/findagrave/haplogroup、
+  cousin/nephew/niece/spouse/widow/widower/orphan、
+  heir/heirloom/bloodline/progeny/offspring/forebear、
+  matrilineal/patrilineal/consanguinity/baptism/burial、
+  funeral/memorial/epitaph/tombstone/mausoleum/crypt、
+  ancestor/descendant/descendants/twins/triplet、
+  vital_record/birth_record/death_record/marriage_record、
+  naturalization/passenger_list/immigration_record、
+  land_deed/tax_record/church_record/cemetery_record、
+  soundex/metaphone/record_linkage/entity_resolution、
+  pedigree_chart/descendant_chart/ahnentafel/fan_chart、
+  kinship_calculator/cousin_removed/great_grandparent、
+  aunt/uncle/brother/sister/mother/husband/wife/bride 等
+  131 词全零，legal 已钉的 marriage/divorce、biology
+  已钉的 ancestry/ancestors 单词本节避开；grandparent 1/
+  grandchild 8/inheritance 1/twin 2/father 6/parent 185/
+  child 234/children 34 仅编译器、进程与 vendored 义；
+  家谱工具走 SA extern 宿主契约，不带家谱库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
