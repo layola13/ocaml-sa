@@ -1893,6 +1893,55 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   yield 10/license 1/hatch 1/escape 20/waste 5/pot 4/
   scale 72/tags 59 仅编译器与 vendored 义；渔业工具
   走 SA extern 宿主契约，不带渔业库）
+- scripts/ocaml_veterinary_pet_care_library_surface_audit.py 前端自身
+  OCaml 既有兽医/宠物照护库缺席面（全部 443 个跟踪 .ml 对
+  veterinary/veterinarian/vet_clinic/animal_hospital、
+  pet_care/companion_animal/puppy/kitten/canine/feline、
+  equine/bovine/porcine/rabbit/hamster/ferret/parrot、
+  kennel/cattery/boarding/grooming/pet_sitter、
+  dog_walker/leash/muzzle/litter_box/spay/neuter、
+  microchip/rabies/distemper/parvovirus/heartworm、
+  flea/deworming/dermatitis/otitis/gingivitis、
+  periodontal/anesthesia/sedation/euthanasia/necropsy、
+  biopsy/radiograph/cruciate/hip_dysplasia/pyometra、
+  dystocia/whelping/foaling/calving/foal/calf/lamb、
+  piglet/alpaca/donkey/pony/stallion/mare/gelding、
+  bull/heifer/sow/boar/ewe/ram/hoof_trimming/farrier、
+  horseshoe/saddle/bridle/wellness_exam、
+  vaccination_record/bloodwork/urinalysis/fecal_exam、
+  heart_murmur/echocardiogram/oxygen_therapy、
+  fluid_therapy/iv_catheter/wound_care/bandaging、
+  splint/weight_management/body_condition_score、
+  senior_pet/hospice_pet/pain_management、
+  separation_anxiety/breed_standard/pedigree、
+  kennel_club/dog_show/show_jumping/dressage/rodeo、
+  sled_dog/mushing/search_rescue_dog/detection_dog、
+  herding_dog/guard_dog/police_dog、
+  wildlife_rehabilitation/radio_collar/gps_collar、
+  registry_pet/lost_pet/pet_insurance/pet_license、
+  rabies_tag/health_certificate/animal_transport、
+  horse_trailer/pet_carrier/travel_crate、
+  positive_reinforcement/shock_collar、
+  retractable_leash/treat_pouch/poop_bag、
+  automatic_feeder/water_fountain/pet_camera、
+  gps_tracker/pet_door/underground_fence、
+  puzzle_feeder/snuffle_mat/slow_feeder/heat_lamp、
+  uvb_light/basking_spot/dental_chew/rawhide/kibble、
+  wet_food/raw_diet/prescription_diet/renal_diet、
+  puppy_food/kitten_food/food_allergy/allergy_testing
+  等 370 词全零，agriculture 已钉的 livestock/cattle/
+  animal/horse、healthcare 已钉的 clinic/clinical 与
+  既有审计已钉的 collar/crate/litter/shelter/adoption/
+  foster_care/llama/cow 单词本节避开；dog 7/cat 54
+  仅示例串与 String.cat 拼接义、harness 29 仅测试
+  harness 义、fetch 6 仅缓存 fetch 义、treat 3 仅
+  动词义、kid 14/doe 8/buck 4/bone 9 仅生成与
+  vendored 名义、stable 3 仅形容词义、rescue 1 仅
+  注释动词义、weight 6 仅子树/函数权重义、
+  tracking 2/colon 2 仅 vendored 义、door 5/gate 21/
+  node 134 仅编译器门与 AST 节点义、behavior 1/
+  pain 1 仅注释义；兽医工具走 SA extern 宿主契约，
+  不带兽医库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
