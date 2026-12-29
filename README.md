@@ -831,6 +831,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   引用全是 math 一元函数，靠 3 处 sa_math_ 前缀拼接到达，
   照字面判死代码会误删；最热 sa_io_write_all 83 处、
   sa_last_errno 24 处，前四出口占四成引用）
+- scripts/param_position_contract_audit.py 参数位置普查
+  （136 条有参声明首参 ptr 48/u64 42/f64 20/i32 16/i64 9，
+  u32 首参只有 sa_term_epoll_create；末参 ptr 54/u64 29，
+  u16 末参只有 sa_pty_resize；out 槽 62 个在 50 条声明里、
+  48 个在末位但 14 个不在，unix_pair 与 pipe 的 out 在首位，
+  照「out 必在最后」封送会错位）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
