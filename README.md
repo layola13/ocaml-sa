@@ -2257,6 +2257,29 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   构建与 vendored 义（channel/current/depth/front/lens/ring/
   surface/wave/bottom/delta 计数见脚本 WORD_TOTALS）；海洋学
   工具走 SA extern 宿主契约，不带海洋学/海洋科学库）
+- scripts/ocaml_geology_library_surface_audit.py 前端自身
+  OCaml 既有地质学与地球科学库缺席面（全部 443 个跟踪 .ml 对
+  geology/seismology/volcanology/stratigraphy/paleontology、
+  plate_tectonics/subduction/mid_ocean_ridge/accretionary_wedge、
+  earthquake/aftershock/epicenter/seismograph/moment_magnitude、
+  volcano/eruption/lava/magma_chamber/caldera/pyroclastic、
+  anticline/syncline/unconformity/cross_bedding/graded_bedding、
+  basalt/granite/gabbro/gneiss/schist/marble/quartzite、
+  quartz/feldspar/olivine/garnet/calcite/dolomite/pyrite、
+  trilobite/ammonite/brachiopod/stromatolite/foraminifera、
+  radiometric_dating/uranium_lead/potassium_argon/radiocarbon、
+  glacier/moraine/drumlin/esker/cirque/fjord/loess/karst、
+  aquifer/water_table/hydraulic_conductivity/darcy_law、
+  seismic_reflection/gravity_survey/magnetometer/well_logging、
+  craton/orogen/suture_zone/pangaea/gondwana/rodinia、
+  turbidite/contourite/hemipelagic/manganese_nodule、
+  liquefaction/landslide/rockfall/debris_flow/paleoseismology 等
+  987 词全零，geospatial 已钉地理空间面、oceanography 已钉海洋面、
+  weather 已钉气象面、environment 已钉环境面均不覆盖固体地球本身；
+  歧义词仅编译器、构建与 vendored 义（magnitude/fault/fold/stock/
+  regression/compaction/matrix 与 channel/current/depth/surface/
+  wave/bottom/front/lens/ring/delta 计数见脚本 WORD_TOTALS）；
+  地质学工具走 SA extern 宿主契约，不带地质学/地球科学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
