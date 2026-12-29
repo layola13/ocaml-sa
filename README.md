@@ -1784,6 +1784,17 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   homeless/orphanage 等 144 词全零，grant 1/grants 1/
   trust 6 仅编译器与 vendored 义确集；捐赠数据与支付
   提供方走 SA extern 宿主契约，不带非营利/慈善库）
+- scripts/ocaml_i18n_localization_library_surface_audit.py 前端自身
+  OCaml 既有国际化/本地化库缺席面（全部 443 个跟踪 .ml 对
+  i18n/l10n/internationalization/localization/gettext、
+  ngettext/msgid/msgstr/cldr/icu/collation、
+  transliteration/camomile/shift_jis/gb18030/big5、
+  bcp47/multilingual 等 126 词全零，locale 2/setlocale 1
+  仅 C locale strerror 注释、translation 1 仅 CR 转换、
+  uutf 7/uucp 1/grapheme 2 仅 notty 终端栈、iconv 96
+  仅 Printf 内部转换名、uppercase 7/lowercase 12/
+  capitalize 7 仅 ASCII vendored 大小写；locale 数据与
+  翻译目录走 SA extern 宿主契约，不带 i18n 库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
