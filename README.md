@@ -2155,6 +2155,40 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   local_stamp 为 timestamp 与编译器义、collector/
   collection 为 GC 义，其余计数见脚本 WORD_TOTALS）；
   集邮工具走 SA extern 宿主契约，不带集邮库）
+- scripts/ocaml_horology_library_surface_audit.py 前端自身
+  OCaml 既有钟表/计时库缺席面（全部 443 个跟踪 .ml 对
+  horology/horologist/watchmaking/clockmaking、
+  timepiece/wristwatch/pocket_watch/chronometer、
+  chronograph/tourbillon/escapement/balance_wheel、
+  hairspring/mainspring/pallet_fork/escape_wheel、
+  impulse_jewel/ruby_bearing/incabloc/overcoil、
+  going_train/gear_train/cannon_pinion/motion_work、
+  keyless_work/crown_wheel/ratchet_wheel/mainplate、
+  guilloche/enamel_dial/mother_of_pearl/dauphine_hands、
+  hour_hand/minute_hand/second_hand/subdial、
+  power_reserve/date_window/annual_calendar、
+  perpetual_calendar/moonphase/equation_of_time、
+  world_time/flyback/rattrapante/column_wheel、
+  automatic_winding/micro_rotor/oscillating_weight、
+  tachymeter/telemeter/pulsometer/rotating_bezel、
+  sapphire_crystal/screw_down_crown/caseback、
+  spring_bar/deployant_clasp/tang_buckle/oyster_bracelet、
+  water_resistance/helium_escape_valve/dive_watch、
+  marine_chronometer/pendulum_clock/minute_repeater、
+  grande_sonnerie/alarm_clock/cuckoo_clock/quartz_watch、
+  smartwatch/bicompax/tricompax/panda_dial/daytona、
+  submariner/speedmaster/datejust/nautilus/royal_oak、
+  calibre/caliber/isochronism/amplitude/beat_rate、
+  cosc_certified/geneva_seal/rose_gold/platinum_case、
+  diamond_bezel/skeleton_dial/flying_tourbillon、
+  jumping_hour/retrograde_hand/sidereal_time、
+  Rolex/Omega/Patek/Cartier/Seiko/Casio 等 780 词全零，
+  numismatics 已钉钱币面、philately 已钉集邮面、
+  heraldry 已钉纹章面均不覆盖钟表面；歧义词仅
+  编译器、构建与 vendored 义（watch/watches/clock 为
+  Unix 与 vendored 义、alarm 为信号义、fork 为进程义，
+  其余计数见脚本 WORD_TOTALS）；钟表工具走 SA extern
+  宿主契约，不带钟表/计时库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
