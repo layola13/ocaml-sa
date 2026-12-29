@@ -853,6 +853,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   math 20 全是层与家族词；两对前缀名 spawn/spawn_command_ext
   与 setsockopt/setsockopt_int，照前缀匹配会截错，注册只能
   用全名）
+- scripts/name_length_contract_audit.py extern 名字长度普查
+  （150 条出口名长 6 到 37 字节、总长 2,407 字节，最短
+  sa_md5、最长 sa_std_net_tcp_stream_set_nonblocking 独占
+  37；49 条不超过 12 字节，5 条至少 30 字节且全在 std 层，
+  长度在 27、29、31 与 33 到 36 处有空档，32 字节固定槽宽
+  恰截断最长那一条）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
