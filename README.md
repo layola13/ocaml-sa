@@ -1102,6 +1102,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   domain.ml/effect.ml，全部跟踪 .ml 对 Domain/Effect
   与 perform/discontinue/Multicore/Fiber 全零，
   无 domain/effect 路径；4.14.1 钉下无多核单元）
+- scripts/ocaml_oo_surface_audit.py 前端自身 Oo
+  缺席面（vendored stdlib 41 单元无 oo.ml，全部
+  跟踪 .ml 对 Oo/CamlinternalOO/caml_oo 全零，
+  无 oo/object 路径；bin/main 对类明示
+  unsupported classes，响亮报错不半吊子解析）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
