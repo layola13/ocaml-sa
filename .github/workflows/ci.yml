@@ -299,6 +299,7 @@ jobs:
           python3 scripts/sa_source_surface_audit.py
           python3 scripts/signal_contract_audit.py
           python3 scripts/snapshot_expected_surface_audit.py
+          python3 scripts/snapshot_extern_drift_audit.py
           python3 scripts/socket_materialize_contract_audit.py
           python3 scripts/sockopt_nonblock_contract_audit.py
           python3 scripts/test_catalog_audit.py

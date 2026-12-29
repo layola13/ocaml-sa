@@ -2852,6 +2852,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/snapshot_expected_surface_audit.py 跟踪 snapshot
   .expected 发射面（恰两件、首行版本对 VERSION、extern/const/
   函数普查、DCE 子集与四分之一体积、函数跨度警告线）
+- scripts/snapshot_extern_drift_audit.py snapshot extern 头
+  与运行时模板漂移（快照多七个已删死声明、模板多 itimer
+  一对默认剥离、交集 156 签名全同、DCE 27 为模板子集）
 - scripts/socket_materialize_contract_audit.py socket 物化契约
   （组合出口无 raw bind/listen、bind 内已 listen、压缩状态
   net_fail 按上下文命名 errno、失败 fd=-1、connect/accept
