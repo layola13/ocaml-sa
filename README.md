@@ -2756,6 +2756,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   声称与前端一致
 - scripts/shell_source_surface_audit.py 跟踪 shell 源码面
   （.sh 恰七件、set 两档纪律、rm -rf 全引号、无 eval/curl）
+- scripts/signal_contract_audit.py 信号契约
+  （signals/sigmask/itimer 三能力族、sigmask/itimer 可剥离
+  答 -38、signals/alarm 出口永不剥离宿主必须供 import、
+  install 后端先行、poll 升序入队 kind 3、分配每 1024 块
+  轮询、alarm 一天上限拒答不缩短）
 - scripts/sa_source_surface_audit.py 跟踪 SA 源码面
   （.sa 恰十二件、probe 脚手架、函数跨度警告线集）
 - scripts/snapshot_expected_surface_audit.py 跟踪 snapshot
