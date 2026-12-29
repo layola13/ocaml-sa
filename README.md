@@ -760,6 +760,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   与索引声称一致
 - scripts/design_roadmap_claim_audit.py DESIGN 路线图声称与落地一致
 - scripts/diagnostic_knob_claim_audit.py 八个诊断/剖析开关声称与前端一致
+- scripts/dns_resolve_contract_audit.py DNS 解析契约
+  （三出口 status 家族无 errno、host 不带 NUL 靠 host_len、
+  GIL 只在解析调用放开、失败静默空表、64 地址上限、格式化
+  字符串回解析丢弃不可解析者、addr list 句柄无 free 出口
+  每解析漏一个的已知缺口）
 - scripts/docs_catalog_audit.py 每份 docs 都在 README docs 索引里，
   生产源码的路径指针（test/examples/docs/scripts/bin/libraries）
   都指向真文件，外部指针只许注明在 ocaml-sci 的 OBJECT_MODE 一例
