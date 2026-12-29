@@ -1453,6 +1453,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   dispatch/driver/fuel 词仅编译器在飞、socket 端口、容器、
   路线与驱动义确集；交通数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带 GTFS 式交通库）
+- scripts/ocaml_energy_library_surface_audit.py 前端自身
+  OCaml 既有能源/电力库缺席面（全部 443 个跟踪 .ml 对
+  energy/solar/photovoltaic、wind/turbine/battery、
+  electricity/voltage/kilowatt、petroleum/oil/coal、
+  nuclear/renewable/hydroelectric/geothermal/biomass、
+  carbon/methane/utility/inverter/charger、transformer/
+  substation/refinery/uranium/reactor、smart_meter/
+  tariff/consumption/outage/blackout 等能源库词全零，
+  grid/current/emission/charging/generator/pipeline/
+  demand/supply/capacity/load/peak/utilities 词仅编译器
+  当前、代码发射、生成器、流水线与加载义确集；能源
+  数据面走 vendored stdlib 核心加 SA extern 宿主契约，
+  不带电力/能源库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
