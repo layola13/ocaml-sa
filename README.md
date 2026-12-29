@@ -860,6 +860,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Result 面（裸名 4 处构成确集、引号单元名在依赖表、
   点号入口仅 bind 注释与 map 探针名、小写 result
   缝词形确集、open/Result__ 全零）
+- scripts/ocaml_dynlink_surface_audit.py 前端自身
+  Dynlink 面（裸名/引号单元名/点号入口/open/
+  Dynlink__/小写缝全零、无 vendored dynlink 单元，
+  绑 README 没做声明）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
