@@ -834,6 +834,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_stdlib_surface_audit.py 前端自身 Stdlib 面
   （裸 Stdlib 与点号入口确集、引号单元名与 Stdlib__ 前缀、
   小写 stdlib 生成器缝确集、open/Pervasives 与第二命名空间全零）
+- scripts/ocaml_labels_surface_audit.py 前端自身 Labels 面
+  （大写 *Labels 普查与引号单元名确集、别名映射箭头计数、
+  StdLabels 路径拼写与后缀构造、MoreLabels 与第二命名空间全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
