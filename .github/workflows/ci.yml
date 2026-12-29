@@ -281,6 +281,7 @@ jobs:
           python3 scripts/shell_source_surface_audit.py
           python3 scripts/sa_source_surface_audit.py
           python3 scripts/snapshot_expected_surface_audit.py
+          python3 scripts/socket_materialize_contract_audit.py
           python3 scripts/test_catalog_audit.py
           python3 scripts/tier_size_claim_audit.py
           python3 scripts/tracked_basename_surface_audit.py

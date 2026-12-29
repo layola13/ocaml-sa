@@ -2744,6 +2744,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/snapshot_expected_surface_audit.py 跟踪 snapshot
   .expected 发射面（恰两件、首行版本对 VERSION、extern/const/
   函数普查、DCE 子集与四分之一体积、函数跨度警告线）
+- scripts/socket_materialize_contract_audit.py socket 物化契约
+  （组合出口无 raw bind/listen、bind 内已 listen、压缩状态
+  net_fail 按上下文命名 errno、失败 fd=-1、connect/accept
+  放 GIL；sunny serve 过 sqlite 后的下一关前端面）
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
