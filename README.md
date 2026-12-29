@@ -710,6 +710,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/absolute_path_surface_audit.py 绝对路径面（家目录路径
   恰十四件 37 处、临时目录恰十三件 60 处、系统配置恰四件
   11 处、可选软件恰两件两处，异机绝对路径拼写零出现）
+- scripts/accept_stream_contract_audit.py accept/stream 契约
+  （kind 分 tcp/unix、放 GIL、失败 cfd=-1 状态入 r.(1) 按
+  net_fail likely EAGAIN、peer 格式化失败静默 any/0 已钉、
+  recv MSG_PEEK -(1000+status)、send 单写、shutdown 走
+  sa_net_ 出口）
 - scripts/address_surface_audit.py 裸地址面（点分四段只在恰八件
   共 27 处、字面值恰六个且回环占 22、回环主机名恰八件 15 处、
   邮箱形状零出现）
