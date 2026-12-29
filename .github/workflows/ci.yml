@@ -111,6 +111,7 @@ jobs:
           python3 scripts/ocaml_fun_surface_audit.py
           python3 scripts/ocaml_unit_surface_audit.py
           python3 scripts/ocaml_option_surface_audit.py
+          python3 scripts/ocaml_list_surface_audit.py
           python3 scripts/ocaml_file_surface_audit.py
           python3 scripts/ocaml_filename_surface_audit.py
           python3 scripts/ocaml_format_surface_audit.py
