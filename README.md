@@ -2113,6 +2113,35 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   year/age/state/family/custom/collection/copy
   计数见脚本 WORD_TOTALS）；史学工具走 SA extern
   宿主契约，不带史学库）
+- scripts/ocaml_philosophy_library_surface_audit.py 前端自身
+  OCaml 既有哲学库缺席面（全部 443 个跟踪 .ml 对
+  philosophy/philosopher/metaphysics/ontology/
+  epistemology/ethics/metaethics/aesthetics、
+  phenomenology/hermeneutics/existentialism/stoicism/
+  platonism/kantian/hegelian/utilitarianism/deontology/
+  consequentialism/virtue_ethics、philosophy_of_mind/
+  philosophy_of_language/philosophy_of_science/
+  philosophy_of_law、analytic_philosophy/
+  continental_philosophy/ancient_philosophy/
+  contemporary_philosophy/eastern_philosophy/
+  western_philosophy、bioethics/medical_ethics/
+  environmental_ethics/animal_ethics/computer_ethics/
+  ai_alignment_philosophy 等 1051 词全零，psychology
+  已钉心理面、sociology 已钉社会面、history 已钉史学面、
+  legal 已钉法律面均不覆盖哲学本身；歧义词仅编译器、
+  构建、运行时与 vendored 义（value/values/good/bad/
+  right/wrong/duty/reason/knowledge/truth/mind/body/
+  logic/argument/meaning/identity/self/person/action/
+  time/space/cause/effect/form/matter/being/nothing/
+  void/whole/part/order/rule/norm/limit/category/
+  abstract/concrete/possible/necessary/character/
+  habit/custom/will/choice/decision/purpose/end/means/
+  origin/source/principle/definition/theory/practice/
+  language/reference/word/name/sign/symbol/reality/
+  appearance/essence/existence/becoming/relation/
+  capacity/goal/equality/power/authority/rights
+  计数见脚本 WORD_TOTALS）；哲学工具走 SA extern
+  宿主契约，不带哲学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
