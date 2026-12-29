@@ -1359,6 +1359,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   windows 词仅随机探针、终端鼠标、代码片段与滑动
   窗口义确集；输入输出面走 vendored notty 加 Unix
   与 SA extern 宿主契约，不带 Tsdl/raylib 式游戏库）
+- scripts/ocaml_geospatial_library_surface_audit.py 前端自身
+  OCaml 既有地理空间库缺席面（全部 443 个跟踪 .ml 对
+  geojson/GDAL/PROJ、latitude/longitude、gps、
+  leaflet/mapbox、shapefile、postgis 等地理空间库词
+  全零，bearing/location/Location/locations/maps 词
+  仅前端源码位置与英文义确集，无跟踪 geo 文件；
+  数值面走 vendored stdlib 数值核心加数组与 SA extern
+  宿主契约，不带 geojson/GDAL 式地理空间库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
