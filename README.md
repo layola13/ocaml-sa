@@ -978,6 +978,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   两路皆无 47，众数格 1 u64 占 61；u64 出口按
   61/16/4/2 分 1/2/3/4 个、最宽 aes-gcm 对 4 u64；
   两路总量 22 对 113，f64 对 ptr 与 u64 皆封死）
+- scripts/f64_u64_ptr_three_lane_joint_contract_audit.py
+  extern f64 乘 u64 乘 ptr 三路联合普查（3 乘 5 乘 7
+  共 105 格只有 19 格有人；无一条出口三路同行，路数
+  分布 0 路 30、1 路 56、2 路 64、3 路恰 0；唯一同行
+  对是 u64 加 ptr 占满全部 64 条两路出口，20 条 f64
+  全是独行 sa_math；ptr 档 5 为空、6 只有 aes-gcm 对
+  兼最宽 4 u64 加 6 ptr；三路总量 22/113/141）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
