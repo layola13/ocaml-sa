@@ -888,6 +888,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   4:4，无一条用 5 种以上；u32/u16 从不单独成型；纯同型
   多参只有 11 条，重复最深 aes_gcm 两条各 6 个 ptr、
   无一条重复 5 次）
+- scripts/type_transition_contract_audit.py extern
+  参数类型有向转移普查（229 个相邻对、49 种有向转移只有
+  25 种真出现；ptr 到 u64 与 u64 到 ptr 合计 116 占一半
+  以上；ptr 到 u32 从未出现而反向 9 次；f64 只自转移）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
