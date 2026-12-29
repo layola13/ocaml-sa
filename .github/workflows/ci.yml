@@ -192,6 +192,7 @@ jobs:
           python3 scripts/ocaml_observability_library_surface_audit.py
           python3 scripts/ocaml_finance_library_surface_audit.py
           python3 scripts/ocaml_healthcare_library_surface_audit.py
+          python3 scripts/ocaml_education_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py

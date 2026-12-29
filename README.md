@@ -1419,6 +1419,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   全零，diagnostic/pressure 词仅编译诊断与 GC/寄存器
   压力义确集；健康数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带 FHIR 式医疗库）
+- scripts/ocaml_education_library_surface_audit.py 前端自身
+  OCaml 既有教育/在线学习库缺席面（全部 443 个跟踪 .ml 对
+  moodle/scorm/xapi、curriculum/syllabus/quiz/gradebook、
+  classroom/student/teacher/school、course/homework/exam/
+  grade、enrollment/lecture/tutorial、elearning/coursera/
+  education 等教育库词全零，lesson/assignment/textbook/
+  degree 词仅英文与图度数义确集；学习数据面走 vendored
+  stdlib 核心加 SA extern 宿主契约，不带 Moodle 式教育库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
