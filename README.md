@@ -2130,6 +2130,31 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   union 26/won 14/reverse 16 仅编译器、构建与
   vendored 义；钱币工具走 SA extern 宿主契约，
   不带钱币学库）
+- scripts/ocaml_philately_library_surface_audit.py 前端自身
+  OCaml 既有集邮库缺席面（全部 443 个跟踪 .ml 对
+  philately/philatelist/philatelic/stamp_catalog、
+  postage_stamp/revenue_stamp/commemorative_stamp、
+  souvenir_sheet/miniature_sheet/plate_block/gutter_pair、
+  tete_beche/se_tenant/imperforate/perforation_gauge、
+  first_day_cover/cachet_cover/flown_cover/postal_history、
+  postal_stationery/aerogramme/overprint/surcharge_stamp、
+  watermark_stamp/never_hinged/original_gum/regummed_stamp、
+  reperforated_stamp/plate_variety/selvedge/plate_proof、
+  specimen_stamp/postmark/circular_date_stamp/meter_indicia、
+  dead_letter_office/returned_to_sender/registered_mail、
+  scott_catalogue/michel_catalogue/stanley_gibbons、
+  penny_black/twopenny_blue/mulready_envelope/inverted_jenny、
+  treskilling_yellow/universal_postal_union/reply_coupon、
+  stamp_dealer/stamp_auction/thematic_stamp/topical_collection、
+  photogravure_stamp/phosphor_stamp/cinderella_stamp、
+  christmas_seal/pony_express/balloon_mail/censored_mail、
+  disinfected_mail/postal_censorship 等 474 词全零，
+  numismatics 已钉钱币面、vexillology 已钉旗帜面、
+  heraldry 已钉纹章面均不覆盖集邮面；歧义词仅
+  编译器、构建与 vendored 义（stamp/stamps/
+  local_stamp 为 timestamp 与编译器义、collector/
+  collection 为 GC 义，其余计数见脚本 WORD_TOTALS）；
+  集邮工具走 SA extern 宿主契约，不带集邮库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
