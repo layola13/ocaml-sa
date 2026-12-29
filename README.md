@@ -1055,6 +1055,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端从不直调 Event、open/mangled/Stdlib.Event 与
   channel/event/select/wrap_abort 全零、vendored event.ml 在、
   非 bin 提及 3 文件共 62 次）
+- scripts/ocaml_notty_uutf_surface_audit.py 前端自身 Notty/Uutf 库面
+  （六库单元裸名全在 main：Notty 8 为引号 4 加点号 1 加注释 3、
+  Notty_unix 7、Notty_uucp 4 全引号、Notty_uucp_data 3 全引号、
+  Notty_grapheme_cluster 4、Uutf 5；点号仅引号预载探针
+  Notty.I.empty/Uutf.decoder 与注释内 Notty_unix.Term，
+  前端从不直调 vendored 库、open/mangled/Stdlib.Notty 全零、
+  六库单元在、非 bin Notty 提及 4 文件共 9 次、Uutf 1 文件 2 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
