@@ -1002,6 +1002,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Stdlib.Nativeint/Nativeint.t 与余入口全零、无
   vendored nativeint.ml 只走引号派发行、非 bin 提及
   11 文件共 46 次）
+- scripts/ocaml_hashtbl_surface_audit.py 前端自身
+  Hashtbl 面（裸名 dce 128 全点号、main 408 为引号
+  单元名 5 加点号 400 加注释 3、spawn_plan 3 全点号、
+  点号入口确集含 Make 2 与 Hashtbl.t 20、引号点号仅
+  Hashtbl.create 1、open/mangled/Stdlib.Hashtbl 与
+  reset/copy/seq/randomize 等余入口全零、vendored
+  hashtbl.ml 在、非 bin 提及 24 文件共 189 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
