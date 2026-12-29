@@ -1557,6 +1557,20 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   bom/BOM 词仅编译器组装、捕获输出、抽象机、批处理与
   Unicode 字节序标记义确集；工厂产线数据面走 vendored
   stdlib 核心加 SA extern 宿主契约，不带制造业库）
+- scripts/ocaml_weather_library_surface_audit.py 前端自身
+  OCaml 既有天气/气候库缺席面（全部 443 个跟踪 .ml 对
+  weather/climate/forecast/meteorology、temperature/
+  humidity/rainfall/precipitation/snowfall/dewpoint、
+  celsius/fahrenheit/kelvin/thermometer/hygrometer/
+  anemometer、grib/netcdf/openweathermap/accuweather/
+  noaa/ecmwf、hurricane/tornado/cyclone/typhoon/
+  blizzard/drought/heatwave/monsoon、pollen/uv_index/
+  air_quality/climatology/isotherm/isobar、
+  thunderstorm/lightning/hail/fog/frost/snowpack、
+  sunrise/sunset/solstice/equinox/seasonal/rainy/
+  sunny/cloudy/drizzle 等天气库词全零，avalanche 6 仅
+  splitmix64 哈希雪崩义确集；预报观测数据面走 vendored
+  stdlib 核心加 SA extern 宿主契约，不带天气库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
