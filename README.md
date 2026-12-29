@@ -2811,6 +2811,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/release_recipe_audit.py 发包配方各处口径一致
 - scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
 - scripts/root_catalog_audit.py 顶层布局条目与盘上一致
+- scripts/runtime_plumbing_contract_audit.py 运行时管线契约
 - scripts/scripts_catalog_audit.py 每个 scripts 文件都在本索引里
 - scripts/script_surface_audit.py 每个跟踪脚本的 shebang、
   执行位与语法（bash -n / python 编译）都对得上
