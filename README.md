@@ -911,6 +911,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   main 37 加引号 Bytes.create 3、string 未点名的 17 个
   在用入口含端序存取与 blit 家族、open/mangled/
   Stdlib.Bytes 全零、非 bin 提及 73 文件共 430 次）
+- scripts/ocaml_buffer_surface_audit.py 前端自身 Buffer
+  面（裸名 dce 209/main 145/spawn_plan 9、引号单元名
+  main 18 加引号 Buffer.create 1、string 未点名的 11 个
+  在用入口、open/mangled/Stdlib.Buffer 全零、
+  非 bin 提及 36 文件共 338 次）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
