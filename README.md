@@ -823,6 +823,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
 - scripts/gc_runtime_knob_claim_audit.py 十三个 GC 运行时
   开关声称与运行时一致
+- scripts/gil_release_contract_audit.py GIL 释放契约
+  （恰二十个 release/acquire 窗口、十九窗单出口加 accept
+  窗 tcp/unix 分支、二十一个可阻塞出口全名单、其余出口
+  持锁阻塞即冻全 VM、单线程 token 0 快路径、窗口内地址
+  只许栈槽与 per-thread scratch 永不堆地址、五窗在
+  acquire 前捕获 errno 宿主须在出口返回时已定版）
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
 - scripts/jobs_default_claim_audit.py JOBS 默认三处口径与
   README 一致

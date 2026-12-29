@@ -80,6 +80,7 @@ jobs:
           python3 scripts/gate_coverage_audit.py
           python3 scripts/gc_claim_audit.py
           python3 scripts/gc_runtime_knob_claim_audit.py
+          python3 scripts/gil_release_contract_audit.py
           python3 scripts/gitignore_audit.py
           python3 scripts/jobs_default_claim_audit.py
           python3 scripts/keep_sa_claim_audit.py
