@@ -2790,6 +2790,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （组合出口无 raw bind/listen、bind 内已 listen、压缩状态
   net_fail 按上下文命名 errno、失败 fd=-1、connect/accept
   放 GIL；sunny serve 过 sqlite 后的下一关前端面）
+- scripts/thread_contract_audit.py 线程契约
+  （十出口无能力门宿主必须全供、create 失败答负 errno
+  不许同步跑 thunk、栈 512MiB 默认 env 256..1048576KiB
+  越界响亮死、worker 立即 detach 且状态不读、join 全运行时
+  只用一次在 main bootstrap、exit 必须不返回、tls 一字
+  0/1/描述符三义、cond_wait 只发 -1 且 broadcast 必须唤醒
+  全部等待者、tick 10ms 预算 20000）
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
