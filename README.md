@@ -718,6 +718,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/address_surface_audit.py 裸地址面（点分四段只在恰八件
   共 27 处、字面值恰六个且回环占 22、回环主机名恰八件 15 处、
   邮箱形状零出现）
+- scripts/arity_contract_audit.py 参数个数普查（150 条 extern
+  分布 0:14/1:41/2:33/3:30/4:16/5:9/6:3，146 条至多 6 参、
+  118 条至多 3 参；7、8、11 参断档一条没有，宽出口恰四条：
+  pty_spawn_cwd 9、aes_gcm 两条各 10、spawn_command_ext 12
+  封顶，宿主逐参对的只有这四条；零参恰 14 条，十二条纯读数
+  加 fork/setsid 两个动作，新出口参数个数未登记即红）
 - scripts/audit_suffix_surface_audit.py 审计后缀面（_audit.py
   全在 scripts 且计数下限/claim、surface、tracked 家族下限/
   scripts 非审计 .py 工具恰八件/audit 字样只在后缀形）
