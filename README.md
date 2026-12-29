@@ -2819,6 +2819,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （组合出口无 raw bind/listen、bind 内已 listen、压缩状态
   net_fail 按上下文命名 errno、失败 fd=-1、connect/accept
   放 GIL；sunny serve 过 sqlite 后的下一关前端面）
+- scripts/sockopt_nonblock_contract_audit.py sockopt/nonblock 契约
+  （四出口声明永不剥离宿主必须全供、无一有能力门、handle
+  是 fd+1000000、压缩 status 经 net_fail 命名 likely 92、
+  选项号是 Linux 号原样过界宿主自己翻译、float 选项只写
+  不读经 16 字节 timeval level 硬编码 1 读回答前端记的值、
+  SO_LINGER 按名拒、占位 socket 的选项与 nonblock 前端
+  记住物化时重放且 status 忽略、set_nonblocking 名为
+  tcp_stream 实为通用 O_NONBLOCK 开关管道普通文件也走它
+  任何非零 status 塌成 EBADF 9）
 - scripts/terminal_contract_audit.py 终端契约
   （六出口声明永不剥离宿主必须全供、只有 restore 对有
   term_restore 能力门且默认开、isatty 只读 out flag 不读
