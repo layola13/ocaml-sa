@@ -1228,6 +1228,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   bin/main.ml 及一处 sys 常量探针确集；前端发
   target-neutral SA，平台选择在 SA 后端与 extern
   宿主契约，不带 per-OS 前端分支）
+- scripts/ocaml_async_runtime_surface_audit.py 前端自身
+  OCaml 既有异步运行时库缺席面（全部跟踪 .ml 对
+  lwt/Lwt/Lwt_unix/Async/Async_kernel/eio/Eio/miou/Miou
+  全零，async 小写词仅 test/threads/24_fork_threads.ml
+  4 处自家 fork 探针；并发走 vendored Thread/Event 面
+  加 SA extern 宿主契约，不带 Lwt/Async/Eio 式协作
+  异步运行时）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
