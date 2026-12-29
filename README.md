@@ -1795,6 +1795,17 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   仅 Printf 内部转换名、uppercase 7/lowercase 12/
   capitalize 7 仅 ASCII vendored 大小写；locale 数据与
   翻译目录走 SA extern 宿主契约，不带 i18n 库）
+- scripts/ocaml_accessibility_library_surface_audit.py 前端自身
+  OCaml 既有无障碍库缺席面（全部 443 个跟踪 .ml 对
+  accessibility/a11y/screen_reader/braille/wcag/aria、
+  assistive/voiceover/talkback/caption/subtitle、
+  sign_language/speech_to_text/text_to_speech/espeak、
+  whisper/liblouis/universal_design/reduced_motion、
+  contrast_ratio 等 99 词全零，blink 1/mouse 14 仅
+  notty 终端栈、cursor 26/outline 20/semantic 7/
+  visible 10/hidden 24 仅编译器与 vendored 义、voice 1
+  仅 vendored Unix；辅助技术走 SA extern 宿主契约，
+  不带无障碍库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
