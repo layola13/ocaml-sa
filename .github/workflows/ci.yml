@@ -281,6 +281,7 @@ jobs:
           python3 scripts/probe_output_surface_audit.py
           python3 scripts/process_control_contract_audit.py
           python3 scripts/process_identity_contract_audit.py
+          python3 scripts/ptr_len_contract_audit.py
           python3 scripts/pty_contract_audit.py
           python3 scripts/pty_stub_claim_audit.py
           python3 scripts/python_call_surface_audit.py

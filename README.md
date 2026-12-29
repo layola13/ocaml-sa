@@ -2817,6 +2817,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   setsid 负 errno 按名抛 spawn 路径忽略结果、setpgid/getpgid/
   getsid 三 op 无 OCaml 调用方 dispatch else 即 getsid、umask
   答旧 mask 不查 i32 边界截断且须与文件创建出口同一进程状态）
+- scripts/ptr_len_contract_audit.py ptr+len 配对普查
+  （150 条 extern 声明 141 个 ptr 参数分两类：64 个带长度
+  字紧跟其后、bounce 只拷恰好 n 字节不写 NUL 宿主必须按
+  长度读写不许扫 C 字符串，其中 57 个 len 形宿主读恰好
+  len 字节、7 个 cap 形宿主至多写 cap，长度字 62 个 u64
+  加 fd_read/fd_write 两个 i64；77 个不带长度尺寸由契约
+  钉死，out/old 槽、stat 144B 三处、crypto 定长、sigset/
+  itimer、mutex/cond 五处、entry 函数指针，新 ptr 无长度
+  未登记即红）
 - scripts/pty_contract_audit.py pty 契约
   （十一出口声明永不剥离宿主必须全供、只有 master_fd 有
   pty_fd 能力门且默认开关时 spawn 按名拒不假造描述符、
