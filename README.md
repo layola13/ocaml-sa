@@ -1258,6 +1258,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端注释与 json 打印链 corpus 探针确集；二进制序列化走
   vendored stdlib Marshal 面，文本编码是用户程序自写
   Buffer/Bytes，不带 Yojson/Sexplib 式序列化库）
+- scripts/ocaml_crypto_library_surface_audit.py 前端自身
+  OCaml 既有加密库缺席面（全部跟踪 .ml 对 mirage_crypto/
+  Mirage_crypto、digestif/Digestif、nocrypto/Nocrypto、
+  x509/X509、tls/Tls、ssl/Ssl/SSL、aes/AES、rsa/RSA、
+  crypto/Crypto、certificate/Certificate 全零，
+  TLS/openssl/sha256/md5/MD5 词仅前端注释与探针确集；
+  哈希走 vendored stdlib Digest 面加 sa_md5 宿主 extern，
+  TLS 传输在 SA extern 宿主契约侧，不带
+  mirage-crypto/digestif 式加密库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
