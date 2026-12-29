@@ -1015,6 +1015,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   返回仅 thr_tls_get 与 modstate_get_u64 两条，2 个
   以上 u64 参只回 i32/i64；众数格 1 u64 回 i64 占
   47，4 u64 行只有 aes_gcm 一对且全回 i32）
+- scripts/i64_count_return_joint_contract_audit.py
+  extern i64 路计数乘返回类型联合普查（i64 计数 0 到 3
+  共 4 档乘 4 种返回共 16 格只有 8 格有人，计数总量
+  134/13/1/2、仅 16 条出口吃 i64 参共 21 个；f64 与
+  u64 返回全封在 0 i64 行，吃 i64 参只回 i32/i64，
+  2 个以上只有 set_times_ms/setitimer/ioctl 三条且
+  全回 i64；众数格 0 i64 回 i64 占 75 正好半面）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
