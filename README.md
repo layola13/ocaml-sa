@@ -1297,6 +1297,16 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   无跟踪音频文件，sound 词仅 bin/main.ml 英文义确集；
   字节面走 vendored Bytes/Buffer 加 SA extern
   宿主契约，不带 alsa/portaudio 式音频库）
+- scripts/ocaml_video_library_surface_audit.py 前端自身
+  OCaml 既有视频库缺席面（全部跟踪 .ml 对
+  gstreamer/GStreamer、vlc/VLC、mp4/MP4、mkv/MKV、
+  h264/H264、h265、hevc、vp8、vp9、av1、webm/WebM、
+  video/Video、movie/Movie、film/Film、camera/Camera、
+  webcam/Webcam、subtitle/Subtitle 全零，无跟踪视频
+  文件，streaming/codec/encoder/decoder 词仅流式发射、
+  unix 注释与 uutf UTF 编解码确集；字节面走 vendored
+  Bytes/Buffer 加 SA extern 宿主契约，不带
+  gstreamer/vlc 式视频库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
