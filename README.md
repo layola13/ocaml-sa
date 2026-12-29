@@ -850,6 +850,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_thread_surface_audit.py 前端自身线程面
   （Thread/Mutex/Condition/Event/Semaphore 与 46 个
   sa_thr_* 名确集、Thread.join 等未用入口与 Domain 全零）
+- scripts/ocaml_unix_surface_audit.py 前端自身 Unix 余面
+  （裸 Unix/wait 状态/errno/open flag/stat 字段/itimer
+  与 sa_unix/sa_fd/sa_fs_* 运行时名确集、tty/凭证/
+  地址解析拼写全零）
 - scripts/opt_knob_claim_audit.py 十二个 NO_* 优化二分开关
   与 FIELD_COPY_MIN 声称与前端一致
 - scripts/patch_surface_audit.py 两代 ococ 补丁内部形状
