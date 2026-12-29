@@ -772,6 +772,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   引文、自有源码零标记）
 - scripts/debug_surface_audit.py 调试残留面（交互调试拼写
   全树零出现、assert 恰十三条落四件、无调试模块 import）
+- scripts/decl_order_contract_audit.py extern 声明顺序普查
+  （150 条分 52 段交错、39 家族里 8 家族被拆开，env 散
+  4 段；只有 math 20 末尾整段、thr 10、unix 9 整段，
+  fs/std_net/pty 各有孤出口落在 128/129/95；54/149 相邻
+  降序，不是字母序也不是家族序）
 - scripts/design_notes_claim_audit.py DESIGN 与 SA-NOTES
   头部横幅与索引声称一致
 - scripts/design_record_claim_audit.py 设计记录读数年代
