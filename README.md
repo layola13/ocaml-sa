@@ -2762,6 +2762,17 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   能力名单声称与前端、splitter 一致
 - scripts/probe_output_surface_audit.py 跟踪 probe .out 读数面
   （恰十一件、每件恰一 exit 行、CR 只在 pty、易变字段普查）
+- scripts/process_control_contract_audit.py 进程控制契约
+  （kill/waitpid/execve/lockf 四出口声明永不剥离宿主必须全供、
+  无一有能力门不能做的宿主自己答负 errno 不许假成功、返回是
+  负 errno 家族不是压缩 status、kill pid 原样过界信号是 Linux
+  号抽象号前端翻译无表项按 EINVAL 拒信号 0 是存在探针且不放
+  GIL、waitpid options 只有 WNOHANG 1 与 WUNTRACED 2 放 GIL
+  阻塞等 out 预置 0 读 i32 原始 wait status 前端解码 EINTR
+  -4 特殊、execve argv/envp 是 16 字节 ptr/len 对向量各封顶
+  1024 前端答 -7 空 argv 前端替成 prog 继承与空环境是两种
+  调用只有失败返回 cloexec 前端先关、lockf fd 裸过界 cmd
+  顺序 0 到 5 放 GIL 语义是 POSIX 记录锁不是 flock）
 - scripts/process_identity_contract_audit.py 进程身份/会话/umask 契约
   （十出口声明永不剥离宿主必须全供、无一有能力门、身份四出口
   无 status 无错误通道 u_ids 每 call 全问四件不缓存、group_id
