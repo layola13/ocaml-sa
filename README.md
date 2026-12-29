@@ -2317,6 +2317,46 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   base/bases/books/borrowing/bound/branch/branches/case/cases/...
   计数见脚本 WORD_TOTALS）；语言学工具走 SA extern
   宿主契约，不带语言学库）
+- scripts/ocaml_criminology_library_surface_audit.py 前端自身
+  OCaml 既有犯罪学库缺席面（全部 443 个跟踪 .ml 对
+  criminology/criminologist/penology/victimology、recidivism/
+  desistance/deterrence/incapacitation/retribution/rehabilitation、
+  restorative_justice/broken_windows/hot_spots_policing、
+  criminogenic/anomie/strain_theory/labeling_theory/
+  social_disorganization/routine_activity/rational_choice、
+  biosocial/neurocriminology/forensic_psychology、delinquency/
+  juvenile_delinquency/psychopathy/serial_killer/homicide/
+  manslaughter、burglary/robbery/larceny/embezzlement/forgery/
+  smuggling/human_trafficking/money_laundering/extortion/
+  racketeering/organized_crime、hate_crime/domestic_violence/
+  sexual_assault/stalking/kidnapping/terrorism/cybercrime/
+  phishing/ransomware/identity_theft、white_collar_crime/
+  corporate_crime/environmental_crime、probation/parole/
+  incarceration/felony/misdemeanor/plea_bargaining/sentencing/
+  mandatory_minimum/death_penalty/solitary_confinement、
+  expungement/diversion_program/drug_court/electronic_monitoring、
+  pretrial_detention/grand_jury/voir_dire/prosecutor/public_defender、
+  search_warrant/probable_cause/miranda_rights/exclusionary_rule/
+  habeas_corpus/mens_rea/actus_reus、insanity_defense/castle_doctrine/
+  double_jeopardy/sentencing_guidelines、criminal_profiling/
+  geographic_profiling/crime_mapping/predictive_policing、
+  forensic_science/toxicology/autopsy/crime_scene/chain_of_custody、
+  eyewitness_identification/false_confession/wrongful_conviction/
+  exoneration/witness_protection、clearance_rate/victimization_rate/
+  dark_figure/fear_of_crime/collective_efficacy、defensible_space/
+  situational_prevention/target_hardening/community_policing、
+  use_of_force/qualified_immunity/mass_incarceration/
+  school_to_prison_pipeline、juvenile_justice/reentry/halfway_house/
+  collateral_consequences/felon_disenfranchisement、asset_forfeiture/
+  extradition_treaty/international_criminal_court/war_crimes、
+  classical_criminology/positivist_criminology/critical_criminology/
+  feminist_criminology/green_criminology、reintegrative_shaming/
+  secondary_deviance/differential_association/social_learning_theory/
+  code_of_the_street/focused_deterrence 等 2055 词全零，
+  legal 已钉法律面、sociology 已钉社会学面、government 已钉
+  政府面均不覆盖犯罪学本身；歧义词仅编译器、构建、运行时与
+  vendored 义（bodies/body/cell/cells/charge/charged/charges/claim/claims/corrupt/corruption/crime/danger/dangerous/dead/death/... 计数见脚本 WORD_TOTALS）；犯罪学工具走
+  SA extern 宿主契约，不带犯罪学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
