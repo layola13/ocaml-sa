@@ -332,6 +332,7 @@ jobs:
           python3 scripts/type_position_contract_audit.py
           python3 scripts/type_return_joint_contract_audit.py
           python3 scripts/arity_return_joint_contract_audit.py
+          python3 scripts/boundary_return_joint_contract_audit.py
           python3 scripts/tracked_basename_surface_audit.py
           python3 scripts/tracked_depth_surface_audit.py
           python3 scripts/tracked_digit_surface_audit.py
