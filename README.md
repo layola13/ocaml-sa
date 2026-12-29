@@ -989,6 +989,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   各 1、spawn_plan 全零、open/mangled/Stdlib.Int32/
   Int32.t 与余入口全零、无 vendored int32.ml 只走引号
   派发行、非 bin 提及 13 文件共 120 次）
+- scripts/ocaml_int64_surface_audit.py 前端自身 Int64
+  面（裸名 dce 8 为点号 5 加 open 2 加注释 1、main 169
+  为引号单元名 10 加点号 148 加注释 11、spawn_plan
+  全零、mangled/Stdlib.Int64/Int64.t 与余入口全零、
+  无 vendored int64.ml 只走引号派发行、非 bin 提及
+  25 文件共 255 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
