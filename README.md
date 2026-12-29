@@ -826,6 +826,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   net 15/process 8/fs 7/fd 2；fs、fd、net 三家族名两层都
   出现、剥 std_ 不撞全名但家族归属全错；18 条两段裸 POSIX
   名无家族段，12 条名字带数字且数字承重，最长名 37 字符）
+- scripts/extern_reference_contract_audit.py extern 引用形状普查
+  （150 条声明外字面引用共 328 处、89 条恰 1 次；15 条零字面
+  引用全是 math 一元函数，靠 3 处 sa_math_ 前缀拼接到达，
+  照字面判死代码会误删；最热 sa_io_write_all 83 处、
+  sa_last_errno 24 处，前四出口占四成引用）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
