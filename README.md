@@ -2239,6 +2239,56 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   义（age/ages/authority/birth/bodies/body/bone/boundaries/boundary/care/cares/change/changes/child/children/city/class/classes/clothing/conflicts/control/custom/dance/death/...
   计数见脚本 WORD_TOTALS）；人类学工具走 SA extern
   宿主契约，不带人类学库）
+- scripts/ocaml_political_science_library_surface_audit.py 前端自身
+  OCaml 既有政治学库缺席面（全部 443 个跟踪 .ml 对
+  political_science/political_scientist/comparative_politics/
+  international_relations/political_theory/public_policy/
+  public_administration/psephology、democratization/
+  democratic_backsliding/authoritarianism/totalitarianism/
+  dictatorship/autocracy/oligarchy/kleptocracy/theocracy、
+  federalism/federation/confederation/devolution/
+  subsidiarity、parliament/parliamentary_system/
+  presidential_system/bicameral/unicameral/separation_of_powers/
+  checks_and_balances、electoral_system/proportional_representation/
+  first_past_the_post/ranked_choice_voting/gerrymandering/
+  referendum/plebiscite、political_party/party_system/
+  partisanship/polarization/ideology/liberalism/conservatism/
+  populism/nationalism/libertarianism、interest_group/lobbying/
+  civil_society/social_movement/protest/revolution/coup_d_etat/
+  insurgency、campaign/campaign_finance/canvassing/
+  voter_registration/disenfranchisement/suffrage/polling/
+  public_opinion/exit_poll、diplomacy/foreign_policy/treaty/
+  international_law/united_nations/european_union/nato/
+  deterrence/sanctions/peacekeeping/conflict_resolution、
+  hegemony/balance_of_power/soft_power/hard_power/sovereignty/
+  secession/decolonization/imperialism、social_contract/
+  popular_sovereignty/human_rights/civil_liberties/
+  habeas_corpus/bill_of_rights、corruption/clientelism/
+  patronage/machine_politics/civil_service/bureaucracy、
+  policy_cycle/policymaking/policy_analysis/policy_diffusion、
+  veto_player/filibuster/cloture/agenda_setting/pork_barrel/
+  logrolling、impeachment/term_limits/lame_duck/divided_government/
+  gridlock/roll_call_vote/committee_system/oversight、
+  transitional_justice/truth_commission/lustration/amnesty、
+  consociationalism/power_sharing/coalition_government/
+  minority_government/caretaker_government、prime_minister/
+  chancellor/head_of_state/head_of_government/cabinet、
+  local_government/municipal_government/global_governance/
+  multilevel_governance/state_capacity/nation_building、
+  welfare_regime/varieties_of_capitalism/austerity/
+  redistribution/inequality_politics、security_dilemma/
+  democratic_peace/audience_costs/rally_round_the_flag、
+  free_trade_agreement/customs_union/common_market/
+  monetary_union/privatization/deregulation 等 3512 词全零，
+  government 已钉政府面、legal 已钉法律面、economics 已钉
+  经济面、sociology 已钉社会学面、history 已钉历史面、
+  philosophy 已钉哲学面均不覆盖政治学本身；歧义词仅
+  编译器、构建、运行时与 vendored 义（action/actions/age/
+  ages/argument/arguments/assembly/authority/behavior/
+  behaviour/behaviours/budget/budgets/candidate/capital/
+  change/changes/child/children/choice/city/class/classes/...
+  计数见脚本 WORD_TOTALS）；政治学工具走 SA extern
+  宿主契约，不带政治学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
