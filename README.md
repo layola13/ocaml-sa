@@ -837,6 +837,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   u16 末参只有 sa_pty_resize；out 槽 62 个在 50 条声明里、
   48 个在末位但 14 个不在，unix_pair 与 pipe 的 out 在首位，
   照「out 必在最后」封送会错位）
+- scripts/param_pair_contract_audit.py 参数类型相邻对普查
+  （95 条至少两参声明共 229 个相邻类型对、只有 25 种，
+  ptr 到 u64 63 加 u64 到 ptr 53 占过半；f64 只与 f64 相邻
+  2 次、从不与 ptr 或整数混排；名字对却有 160 种，
+  path 到 path_len 19 次居首，照名字封送压不下去）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
