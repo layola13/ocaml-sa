@@ -33645,12 +33645,13 @@ let () =
   let usage =
     "usage: ocaml-sa [-I dir] [--dce=full|std|no] [--no-dce] \
      [--dce-stats] [--dce-only] [--split-stream] [--readable-names] \
-     [--exits signals,sigmask,itimer,ioctl,pty_fd] [--version] \
+     [--exits signals,sigmask,itimer,ioctl,pty_fd,term_restore] [--version] \
      [--help] <file.ml>... [-o out.sa]"
   in
   let set_exits v =
     (* Backend exits this build may call, comma-separated:
-       signals, sigmask, itimer, ioctl, pty_fd. See the
+       signals, sigmask, itimer, ioctl, pty_fd, term_restore.
+       See the
        capability comment at the top and docs/SIGNALS-BEAR.md.
        An unknown name is an error, because a typo that silently
        kept the old path would look exactly like a backend that

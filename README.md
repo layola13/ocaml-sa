@@ -731,6 +731,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
   声称与前端、splitter 一致
+- scripts/capability_contract_audit.py 能力门契约
+  （六项能力位 1..32 表唯一定义、默认五开 itimer 关、
+  OCAML_SA_EXITS 与 --exits 都是整表替换空名单全关、
+  写错名字 exit 2、mask 编译期立即数宿主不能运行时
+  协商、sigmask/itimer 关时运行时文本剥声明答 -38、
+  其余四项 OCaml 侧查 mask 按名拒绝）
 - scripts/case_spec_surface_audit.py io/unix 用例 .json spec 形状
   （字段集与两 runner 一致、variants 不重名、stdin/fixtures 不逃逸）
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
