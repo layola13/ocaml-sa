@@ -1427,6 +1427,20 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   education 等教育库词全零，lesson/assignment/textbook/
   degree 词仅英文与图度数义确集；学习数据面走 vendored
   stdlib 核心加 SA extern 宿主契约，不带 Moodle 式教育库）
+- scripts/ocaml_legal_library_surface_audit.py 前端自身
+  OCaml 既有法律/合规库缺席面（全部 443 个跟踪 .ml 对
+  law/lawyer/attorney/court/jury、statute/regulation/
+  compliance/litigation、plaintiff/defendant/liability/
+  tort、patent/trademark/gdpr/privacy、jurisdiction/
+  arbitration/lawsuit/testimony、constitution/legislation/
+  treaty/notary/probate/custody/divorce/immigration/
+  criminal/felony/sanctions/antitrust/bankruptcy/mortgage/
+  tenant/zoning/ordinance/fiduciary/shareholder/disclosure/
+  docusign/lexis/westlaw 等法律库词全零，legal/judge/
+  contract/clauses/copyright/license/verdict/witness/
+  evidence/will/civil 词仅编译合法性、接口契约、vendored
+  许可头与英文义确集；法律数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带 Lexis 式法律库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
