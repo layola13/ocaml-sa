@@ -1625,6 +1625,23 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Map 高度变量、算术移位、集合并、并行 job 与字符串驻留义
   确集；人事数据面走 vendored stdlib 核心加 SA extern
   宿主契约，不带人力资源/招聘库）
+- scripts/ocaml_logistics_supply_chain_library_surface_audit.py 前端自身
+  OCaml 既有物流/供应链库缺席面（全部 443 个跟踪 .ml 对
+  logistics/supply_chain/warehouse/shipment/freight/pallet、
+  barcode/sku/courier/parcel/customs/tariff/procurement、
+  supplier/purchase_order/waybill/consignee/depot、
+  fulfillment/stocktake/lead_time/cold_chain/intermodal、
+  last_mile/fleet/telematics/cross_dock/putaway/carton、
+  rfid/conveyor/inbound/outbound/incoterms/reefer/hazmat、
+  shelf_life/traceability/quarantine/bonded/demurrage、
+  sortation/locker/drone_delivery 等 212 词全零，
+  inventory 5/shipping 3/cargo 1/dispatch 7/dispatched 1/
+  container 21/containers 4/vendor 4/delivery 5/
+  delivered 3/reorder 2/slotting 1/manifest 20/tms 5/
+  lane 2/lanes 2/hub 1 仅编译器清单、代码交付、派发表、
+  值容器、vendor 字符串、信号投递、manifest 文件与
+  SIMD lane 义确集；货物数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带物流/供应链库）
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、
