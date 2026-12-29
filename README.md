@@ -1073,6 +1073,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   注释、从不点号/引号/open；小写 lambda 仅 main 注释 1，
   bytecomp/optcomp/middle_end 与库拼写全零，前端停在
   Typedtree 层不依赖 stock 后端管线）
+- scripts/ocaml_toolchain_surface_audit.py 前端自身外部
+  OCaml 工具链面（bin 只在 main 提及 ocamldep 14、ocamlc
+  10、ocamlopt 1、ocamlfind 1 且从不引号，驱动靠
+  ocamldep 定序、ocamlc 出 cmi 当裁判、无 package
+  flags；findlib/opam/ocamlbuild/menhir/camlp4/ppx 等
+  十四件 bin 全零）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
