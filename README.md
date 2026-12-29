@@ -965,6 +965,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   5 条、x25519 独占 3 ptr 零 u64；最宽 aes-gcm 对
   4 u64 6 ptr、次宽 spawn ext 与 pty spawn cwd
   3 u64 4 ptr）
+- scripts/f64_count_ptr_count_joint_contract_audit.py
+  extern f64 个数乘 ptr 个数联合普查（3 个 f64 档乘
+  6 个 ptr 档 18 格只有 8 格有人、呈 L 形；f64 与 ptr
+  永不同行、两路同行恰 0，单 f64 20、单 ptr 81、
+  两路皆无 49；20 条 f64 出口全是 sa_math 且全回 f64、
+  只有 atan2/hypot 带 2 个 f64；两路总量 22 对 141）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
