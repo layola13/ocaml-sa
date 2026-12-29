@@ -873,6 +873,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   的 u32 四连；单型 52 条里 41 条是单参，多参同型只
   11 条；一声明最多 4 种类型共 4 条；u64 出现在 83
   条、ptr 81 条，两者皆无的 50 条占三分之一）
+- scripts/return_type_contract_audit.py extern 返回类型
+  普查（返回值只有 i64 87、i32 41、f64 20、u64 2 四种，
+  无 ptr/u32/u16/void 返回；f64 恰是 math 整族，u64 只有
+  modstate_get_u64 与 thr_tls_get 两条，其余整数返回全
+  有符号）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
