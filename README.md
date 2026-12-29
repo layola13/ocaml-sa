@@ -953,6 +953,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_runtime_surface_audit.py 前端自身运行时内省面
   （Marshal/Obj/Gc/Thread/Mutex/Condition 确集、digest 解串/
   Obj.dup/Thread.kill/随机播种/Dynlink 全零）
+- scripts/ocaml_scanf_surface_audit.py 前端自身 Scanf
+  面（裸名 main 10 为注释 8 加引号单元名 1 加引号
+  Scanf.sscanf 1、dce/spawn_plan 全零、官方 scanf.ml
+  整源 vendored 依赖行确集、open/mangled/Scanf.t
+  全零、非 bin 提及 18 文件共 140 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
