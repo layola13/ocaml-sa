@@ -2059,6 +2059,30 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   context 43/plan 51/phase 89/site 105/section 111 仅
   编译器、构建与 vendored 义；考古工具走 SA extern
   宿主契约，不带考古库）
+- scripts/ocaml_heraldry_library_surface_audit.py 前端自身
+  OCaml 既有纹章库缺席面（全部 443 个跟踪 .ml 对
+  herald/heraldry/heraldic/blazon/blazonry/armorial、
+  coat_of_arms/escutcheon/inescutcheon/banneret/gonfalon、
+  tincture/argent/gules/azure/vert/sable/purpure/ermine、
+  vair/potent/chequy/lozengy/bendy/paly/barry/chevron、
+  canton/bordure/orle/martlet/annulet/fleur_de_lis、
+  lion_rampant/lion_passant/eagle_displayed/griffin/wyvern、
+  supporters/compartment/mantling/lambrequin/torse/wreath、
+  coronet/mural_crown/naval_crown/celestial_crown/fess/pale、
+  bend/saltire/cross_pattee/cross_moline/gyron/quartering、
+  impalement/marshaling/augmentation/dexter/nombril/armiger、
+  grant_of_arms/armorial_bearing/counterchanged/voided、
+  fimbriated/cotised/engrailed/indented/embattled/dancetty、
+  murrey/sanguine/tenne/heraldic_beast/heraldic_bird、
+  heraldic_monster/heraldic_plant/heraldic_star/heraldic_lion、
+  heraldic_eagle/heraldic_dragon/heraldic_griffin、
+  heraldic_unicorn/heraldic_phoenix 等 214 词全零，
+  genealogy 已钉家谱面、archaeology 已钉考古面均不覆盖
+  纹章面；base 397/cross 23/star 2/sun 1/rose 1/ship 2/
+  anchor 2/stag 21/bear 58/dog 7/cat 54/fox 4/order 320/
+  charge 2/ordinary 133/label 344/quarter 3/proper 1/
+  colour 15/field 187/point 85/honor 1 仅编译器、构建与
+  vendored 义；纹章工具走 SA extern 宿主契约，不带纹章库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
