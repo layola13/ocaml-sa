@@ -950,6 +950,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   f64 20 与 u64 2 返回全在零 ptr 区、带缓冲 81 条只回
   i32/i64、3 个以上 ptr 时 i32 占 7/10、6 ptr 的
   aes-gcm 对回 i32）
+- scripts/ptr_count_arity_joint_contract_audit.py extern
+  ptr 个数乘元数联合普查（6 个 ptr 档乘 10 个元数档
+  60 格只有 24 格有人、无元数 7/8/11、无恰好 5 个
+  ptr；元数 3 按 ptr 拆 5/10/14/1、参数表长度预判
+  不了缓冲数；元数 6 以上只有 7 条、最宽 spawn ext
+  元数 12 只带 4 个 ptr、ptr 占多数仅 26 条、全 ptr
+  仅 6 条）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
