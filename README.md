@@ -872,6 +872,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Graphics 面（裸名/引号单元名/点号入口/open/
   Graphics__/小写缝全零、无 vendored graphics 单元，
   绑 README 没做声明，未做四件至此齐）
+- scripts/ocaml_channel_surface_audit.py 前端自身
+  In_channel/Out_channel 面（裸名 main 3/4、引号依赖行、
+  点号仅 stdin/stdout 预载探针、open/mangled 全零、
+  小写 channel 缝确集、vendored 单元在位）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
