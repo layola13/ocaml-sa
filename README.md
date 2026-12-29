@@ -2280,6 +2280,27 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   regression/compaction/matrix 与 channel/current/depth/surface/
   wave/bottom/front/lens/ring/delta 计数见脚本 WORD_TOTALS）；
   地质学工具走 SA extern 宿主契约，不带地质学/地球科学库）
+- scripts/ocaml_psychology_library_surface_audit.py 前端自身
+  OCaml 既有心理学库缺席面（全部 443 个跟踪 .ml 对
+  psychology/psychometrics/cognition/cognitive_dissonance、
+  classical_conditioning/operant_conditioning/reinforcement_schedule、
+  working_memory/episodic_memory/semantic_memory/forgetting_curve、
+  selective_attention/inattentional_blindness/stroop_effect、
+  perception/psychophysics/signal_detection_theory/gestalt、
+  developmental_psychology/attachment_theory/theory_of_mind、
+  social_psychology/conformity/bystander_effect/groupthink、
+  extraversion/introversion/neuroticism/big_five、
+  clinical_psychology/psychotherapy/cognitive_behavioral_therapy、
+  schizophrenia/bipolar_disorder/anxiety_disorder/phobia、
+  intelligence_quotient/fluid_intelligence/crystallized_intelligence、
+  likert_scale/cronbach_alpha/item_response_theory 等
+  711 词全零，healthcare 已钉医疗面、education 已钉教育面、
+  human_resources_recruitment 已钉人力面、natural_language 已钉
+  自然语言面均不覆盖心智与行为本身；歧义词仅编译器、构建与
+  vendored 义（behavior/behaviour/learning/memory/sleep/stress 与
+  identity/status/values/category/decision/language/power/reasoning/
+  response/trust/validity/norm/chunking 计数见脚本 WORD_TOTALS）；
+  心理学工具走 SA extern 宿主契约，不带心理学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
