@@ -2205,6 +2205,40 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   site/space/state/survey/trade/transport/world/zone
   计数见脚本 WORD_TOTALS）；地理学工具走 SA extern
   宿主契约，不带地理学库）
+- scripts/ocaml_anthropology_library_surface_audit.py 前端自身
+  OCaml 既有人类学库缺席面（全部 443 个跟踪 .ml 对
+  anthropology/anthropologist/cultural_anthropology/
+  social_anthropology/biological_anthropology/
+  linguistic_anthropology、ethnography/ethnographer/
+  participant_observation/fieldnotes/thick_description、
+  kinship/descent_group/lineage/clan/moiety/totem/
+  exogamy/endogamy/bridewealth/matrilineal/patrilineal、
+  ritual/liminality/communitas/rite_of_passage/shaman/
+  divination/witchcraft/animism、myth/folklore/trickster/
+  taboo、gift_economy/kula_ring/potlatch/reciprocity、
+  chiefdom/big_man/segmentary_lineage/acephalous/
+  hunter_gatherer/pastoralism/transhumance/swidden、
+  cultural_relativism/ethnocentrism/emic/etic、
+  franz_boas/margaret_mead/malinowski/levi_strauss/geertz、
+  hominin/australopithecus/homo_erectus/neanderthal/
+  denisovan/paleoanthropology/bioarchaeology/
+  forensic_anthropology、primatology/primatologist、
+  bipedalism/encephalization/grandmother_hypothesis/
+  gene_culture_coevolution/dual_inheritance_theory、
+  language_endangerment/language_revitalization/
+  sapir_whorf/code_switching/diglossia、
+  cultural_consensus_analysis/free_listing/pile_sort、
+  material_culture/object_biography/multispecies_ethnography、
+  visual_anthropology/ethnographic_film/sensory_ethnography、
+  lithic_analysis/oldowan/acheulean/hand_axe/microlith、
+  cave_art/venus_figurine/bog_body/megalith/dolmen/menhir、
+  gobekli_tepe/catalhoyuk/stonehenge/cahokia 等 2122 词全零，
+  sociology 已钉社会学面、archaeology 已钉考古面、
+  history 已钉历史面、genealogy 已钉谱系面均不覆盖
+  人类学本身；歧义词仅编译器、构建、运行时与 vendored
+  义（age/ages/authority/birth/bodies/body/bone/boundaries/boundary/care/cares/change/changes/child/children/city/class/classes/clothing/conflicts/control/custom/dance/death/...
+  计数见脚本 WORD_TOTALS）；人类学工具走 SA extern
+  宿主契约，不带人类学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
