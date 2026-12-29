@@ -2142,6 +2142,32 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   capacity/goal/equality/power/authority/rights
   计数见脚本 WORD_TOTALS）；哲学工具走 SA extern
   宿主契约，不带哲学库）
+- scripts/ocaml_economics_library_surface_audit.py 前端自身
+  OCaml 既有经济学库缺席面（全部 443 个跟踪 .ml 对
+  economics/economist/microeconomics/macroeconomics/
+  econometrics、monetary_policy/fiscal_policy/
+  central_bank/inflation/unemployment/gdp、
+  supply_and_demand/elasticity/consumer_surplus/
+  deadweight_loss、externality/public_goods/
+  moral_hazard/adverse_selection、game_theory/
+  nash_equilibrium/pareto_efficiency、perfect_competition/
+  monopoly/oligopoly/cartel/antitrust、
+  comparative_advantage/trade_deficit/exchange_rate、
+  business_cycle/recession/phillips_curve、
+  gini_coefficient/income_inequality/poverty_rate、
+  labour_economics/health_economics/
+  development_economics/environmental_economics、
+  behavioral_economics/mechanism_design/auction_theory、
+  carbon_tax/cap_and_trade/pigouvian_tax/coase_theorem
+  等 652 词全零，finance 已钉金融面、government 已钉
+  政府面、sociology 已钉社会面、philosophy 已钉哲学面
+  均不覆盖经济学本身；歧义词仅编译器、构建、运行时
+  与 vendored 义（allocation/budget/cost/cycle/debt/
+  demand/environment/exchange/growth/land/local/loss/
+  option/policy/price/public/quota/rate/share/stock/
+  supply/tax/trade/trust/value/values 计数见脚本
+  WORD_TOTALS）；经济学工具走 SA extern 宿主契约，
+  不带经济学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
