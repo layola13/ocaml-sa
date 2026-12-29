@@ -2083,6 +2083,29 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   charge 2/ordinary 133/label 344/quarter 3/proper 1/
   colour 15/field 187/point 85/honor 1 仅编译器、构建与
   vendored 义；纹章工具走 SA extern 宿主契约，不带纹章库）
+- scripts/ocaml_vexillology_library_surface_audit.py 前端自身
+  OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
+  vexillology/vexillologist/flagpole/flagstaff/ensign、
+  pennant/burgee/guidon/vexillum/labarum/oriflamme、
+  standard_bearer/colour_party/hoist/fly/defacement、
+  national_flag/civil_flag/naval_ensign/union_jack/halyard、
+  half_mast/flag_etiquette/flag_code/flag_protocol、
+  flag_folding/flag_ceremony/signal_flag/semaphore_flag、
+  answering_pennant/international_code_of_signals、
+  checkered_flag/parade_flag/regimental_colour、
+  flag_design/flag_ratio/flag_construction_sheet、
+  flag_fabric/bunting_cloth/embroidered_flag/flag_grommet、
+  flag_finial/swallowtail_flag/triangular_pennant、
+  battle_streamer/flag_museum/flag_register/pride_flag、
+  rainbow_flag/pirate_flag/jolly_roger/surrender_flag、
+  quarantine_flag/distress_flag/triband/tricolour/tricolor、
+  nordic_cross_flag/banner/stripe/streamer/ribbon/pole、
+  staff/jack 等 214 词全零，heraldry 已钉纹章面（含
+  banneret/gonfalon/canton/saltire 本节避开）、genealogy
+  已钉家谱面、archaeology 已钉考古面均不覆盖旗帜面；
+  flag 195/standard 44/colour 15/color 10/cross 23 仅
+  编译器、构建与 vendored 义；旗帜工具走 SA extern
+  宿主契约，不带旗帜学库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
