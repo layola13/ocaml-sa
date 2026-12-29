@@ -86,6 +86,7 @@ jobs:
           python3 scripts/line_ending_surface_audit.py
           python3 scripts/license_surface_audit.py
           python3 scripts/markdown_surface_audit.py
+          python3 scripts/memory_contract_audit.py
           python3 scripts/mli_interface_surface_audit.py
           python3 scripts/notty_term_claim_audit.py
           python3 scripts/ocaml_arg_surface_audit.py

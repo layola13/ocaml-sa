@@ -826,6 +826,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   vendored 与上游 stdlib 加两件既有审计、许可文件恰两件）
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
+- scripts/memory_contract_audit.py 内存契约
+  （mmap/mprotect 两裸系统调用无能力门宿主必须全供、无
+  munmap/madvise/brk 出口、只匿名 fd=-1 flags 只 16418/
+  16434 prot 只 0/3、失败答负 errno 响亮死不重试、
+  MAP_FIXED 换页必须答准地址否则 RETMAP 死、预留 prot-0
+  不许按跨度收费、commit 从底 mprotect、页大小 4096 写死）
 - scripts/mli_interface_surface_audit.py 跟踪 .mli 接口面
   （恰十六件、自有接口不超十六行、vendored 头与声明普查下限）
 - scripts/notty_term_claim_audit.py Term.create 可用声称与门禁一致
