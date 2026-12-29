@@ -1609,6 +1609,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_astronomy_space_library_surface_audit.py 前端自身
 - scripts/ocaml_biology_genomics_library_surface_audit.py 前端自身
 - scripts/ocaml_chemistry_materials_library_surface_audit.py 前端自身
+- scripts/ocaml_electronics_embedded_library_surface_audit.py 前端自身
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、

@@ -210,6 +210,7 @@ jobs:
           python3 scripts/ocaml_astronomy_space_library_surface_audit.py
           python3 scripts/ocaml_biology_genomics_library_surface_audit.py
           python3 scripts/ocaml_chemistry_materials_library_surface_audit.py
+          python3 scripts/ocaml_electronics_embedded_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
