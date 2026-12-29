@@ -1020,6 +1020,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   点号入口全空前端从不直调 Map、open/mangled/
   Stdlib.Map 与 Make/empty/add/find 等余入口全零、
   vendored map.ml 在、非 bin 提及 7 文件共 18 次）
+- scripts/ocaml_queue_surface_audit.py 前端自身 Queue 面
+  （裸名 main 13 为引号单元名 2 加点号 9 加注释 2、点号真
+  代码仅 code_queue 工作队列 t/create/add/is_empty/pop
+  五处、引号 Queue.create 1 与注释 Empty 3、open/mangled
+  与 push/take/peek/transfer 等余入口全零、vendored
+  queue.ml 在、非 bin 提及 7 文件共 44 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
