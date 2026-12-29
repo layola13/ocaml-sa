@@ -19,7 +19,9 @@ Fourteen further tools -- findlib, opam, ocamlbuild,
 ocamlmktop, ocamldebug, ocamlprof, ocamldoc, ocamllex,
 ocamlyacc, camlp4, menhir, ppx, ocamlrun, ocamlobjinfo --
 appear nowhere in bin.  No tracked path carries any of the
-eighteen tool names as a whole token (this audit aside),
+eighteen tool names as a whole token (this audit and the
+ocamldoc and ocamllex/ocamlyacc absence audits aside,
+whose own filenames carry the tool names they pin),
 and non-bin .ml mentions are exactly ocamldep/ocamlc once
 each in examples/project/main.ml, ocamlc once in
 test/corpus/99_printexc.ml and ocamlopt once in
@@ -31,8 +33,8 @@ Pinned, 2026-12-29:
 - the four named tools exactly as censused per file,
   never quoted;
 - the fourteen unnamed tools nowhere in bin;
-- tracked tool-token paths exactly none (this audit
-  aside);
+- tracked tool-token paths exactly none (this audit and
+  the two tool-named absence audits aside);
 - non-bin tracked .ml tool mentions exactly as censused;
 - README's scripts index lists this audit; ci.yml
   runs it.
@@ -65,6 +67,11 @@ ZERO = [
     "ocamlyacc", "camlp4", "menhir", "ppx", "ocamlrun",
     "ocamlobjinfo",
 ]
+TOOL_NAMED_AUDITS = {
+    "scripts/ocaml_toolchain_surface_audit.py",
+    "scripts/ocaml_ocamldoc_surface_audit.py",
+    "scripts/ocaml_ocamllex_ocamlyacc_surface_audit.py",
+}
 NON_BIN = {
     "ocamldep": {"examples/project/main.ml": 1},
     "ocamlc": {"examples/project/main.ml": 1,
@@ -121,7 +128,7 @@ for token in sorted(list(NAMED) + ZERO):
         p for p in tracked
         if re.search(r"(?<![a-z])" + token + r"(?![a-z0-9])",
                      p.lower())
-        and p != "scripts/ocaml_toolchain_surface_audit.py")
+        and p not in TOOL_NAMED_AUDITS)
     check("tracked %s-token paths exactly none" % token,
           paths == [], str(paths))
 for tool, expected in sorted(NON_BIN.items()):

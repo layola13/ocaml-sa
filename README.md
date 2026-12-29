@@ -1146,6 +1146,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   ocamldoc/odoc 全零，无 odoc 路径，AOT 前端不
   生成文档，用户自有 Odoc_info 继续遮蔽缺席的
   stock 名）
+- scripts/ocaml_ocamllex_ocamlyacc_surface_audit.py 前端自身
+  ocamllex/ocamlyacc 生成器缺席面（无跟踪 .mll/.mly
+  源，vendored stdlib 41 单元无 lexing/parsing 单元，
+  全部跟踪 .ml 对 ocamllex/ocamlyacc/Lexgen 全零，
+  无 lex/yacc 路径，AOT 前端不跑词法/语法生成器，
+  用户 .mll/.mly 工程在此无生成步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
