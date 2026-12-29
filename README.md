@@ -993,6 +993,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （0 路 tls_get、1 路 modstate_get_u64）；2 路出口
   只回 i32 16 或 i64 48；返回总量 i64 87、i32 41、
   f64 20、u64 2，i64 在每个存在的路数档皆众数）
+- scripts/arity_lane_count_joint_contract_audit.py
+  extern arity 乘路数联合普查（arity 0 到 12 共 13 档
+  乘路数 0/1/2/3 共 52 格只有 17 格有人，arity 跳过
+  7/8/11，3 路整列空；众数格 arity 1 一路 32、次
+  arity 3 两路 19；0 路最宽 arity 3、1 路最宽 5，
+  arity 6 以上 7 条全是两路 u64 加 ptr、最宽 12 参
+  spawn_command_ext，宽签名必是缓冲签名）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
