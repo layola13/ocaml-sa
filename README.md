@@ -803,6 +803,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   pipe-close 失败契约（fork ENOSYS 前端 loud 抛 Unix_error、
   open_process 异常关管道两端再抛、u_spawn 无调用方未复活；
   sunny 106637 serve 卡 sqlite 子进程 fork 的前端面）
+- scripts/fs_path_contract_audit.py FS 路径契约（二十六出口
+  无能力门宿主必须全供、两族错误形状不可混：fs 族 status 加
+  sa_last_errno 与 stat/access/chmod 族负 errno、open 的 sa
+  访问位加 Linux custom 位与句柄 fd+1000000、exists status 0
+  为真、readdir 快照无 free 且 entry 状态/kind 被忽略、stat
+  144 字节内核布局、read_link 512 截断与 canonicalize 坏链
+  原样回两静默角明示）
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
