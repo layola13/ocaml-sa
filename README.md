@@ -1251,6 +1251,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   确集——长命 sqlite3 子进程形状而非数据库绑定；持久化
   走 vendored Unix/文件面加子进程与 SA extern 宿主契约，
   不带 Caqti/PGOCaml 式数据库库）
+- scripts/ocaml_serialization_library_surface_audit.py 前端自身
+  OCaml 既有序列化库缺席面（全部跟踪 .ml 对 yojson/Yojson/
+  sexplib/Sexplib/bin_prot/Bin_prot/ppx_deriving/protobuf/
+  msgpack/bson/toml/yaml 全零，json/Json/JSON/serial 词仅
+  前端注释与 json 打印链 corpus 探针确集；二进制序列化走
+  vendored stdlib Marshal 面，文本编码是用户程序自写
+  Buffer/Bytes，不带 Yojson/Sexplib 式序列化库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
