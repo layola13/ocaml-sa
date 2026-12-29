@@ -913,6 +913,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   24 格只有 11 格有人、末参 7 种 28 格只有 13 格；f64 在
   任一边界 20 条全回 f64、有参 u64 返回只有首末皆 u64 的
   sa_modstate_get_u64、ptr 边界只回 i64/i32）
+- scripts/family_return_joint_contract_audit.py extern
+  家族与返回类型联合普查（39 家族乘 4 种返回 156 格只有
+  44 格有人、34 家族单一返回覆盖 104 条；混合家族只有
+  fs/pty/term/thr/modstate 五个且例外逐条有名、std_ 层
+  32 条全回 i64）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
