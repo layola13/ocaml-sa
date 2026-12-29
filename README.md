@@ -868,6 +868,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   唯一 sa_term_epoll_ctl 填 8，合计 72 字节；尾填 16 条各
   4，只有 waitpid 两头都填，对齐总宽 2,776 对紧凑 2,640，
   最宽帧 spawn 补齐后与 aes 两条同为 80）
+- scripts/type_run_contract_audit.py extern 参数类型连跑
+  普查（101 条每步换型、最长连跑 4 只有 chown/fchown
+  的 u32 四连；单型 52 条里 41 条是单参，多参同型只
+  11 条；一声明最多 4 种类型共 4 条；u64 出现在 83
+  条、ptr 81 条，两者皆无的 50 条占三分之一）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
