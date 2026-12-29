@@ -1776,6 +1776,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   policy 5/public 9/service 8/authority 3 仅编译器候选、
   代码普查与 GC 策略义确集；公民数据与提供方走 SA extern
   宿主契约，不带政府/公共部门库）
+- scripts/ocaml_nonprofit_charity_library_surface_audit.py 前端自身
+  OCaml 既有非营利/慈善库缺席面（全部 443 个跟踪 .ml 对
+  nonprofit/charity/philanthropy/donation/donor、
+  fundraiser/crowdfunding/volunteer/ngo/foundation、
+  endowment/beneficiary/humanitarian/food_bank/shelter、
+  homeless/orphanage 等 144 词全零，grant 1/grants 1/
+  trust 6 仅编译器与 vendored 义确集；捐赠数据与支付
+  提供方走 SA extern 宿主契约，不带非营利/慈善库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
