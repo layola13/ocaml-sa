@@ -1043,6 +1043,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   完全不相交、同行 0 条，f64 独行 20 条正是 sa_math
   全族（18 条一元加 atan2/hypot 二元，纯 f64 进出）、
   i64 独行 16、两路皆无 114；众数格 0/0 占 114）
+- scripts/i32_count_return_joint_contract_audit.py
+  extern i32 路数乘返回类型联合普查（i32 计数 0 到 3
+  共 4 档乘 4 种返回 16 格只有 9 格有人，行总量
+  124/18/7/1；吃 i32 的 26 条只回 i32/i64 共 15/11，
+  f64 与 u64 返回全封在 0 i32 行；2 个以上尾巴 8 条
+  7 条回 i32，3 i32 行只有 sa_dup2；众数格 0/i64
+  占 76）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
