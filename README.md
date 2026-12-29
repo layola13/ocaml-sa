@@ -1598,6 +1598,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   leads 5/segment 62/churn 153/retention 2/funnels 1 仅编译器/
   运行时义确集；活动与受众数据面走 vendored stdlib
   核心加 SA extern 宿主契约，不带营销库）
+- scripts/ocaml_food_restaurant_library_surface_audit.py 前端自身
+  OCaml 既有餐饮/菜谱库缺席面（全部 443 个跟踪 .ml 对
+  restaurant/menu/recipe/chef/cuisine/ingredient、
+  catering/michelin/yelp/doordash/takeout、allergen/
+  vegan/cookbook 等餐饮库词全零，kitchen 1/waiter 10
+  仅示例记录与条件变量等待义确集；菜单与订单数据面
+  走 vendored stdlib 核心加 SA extern 宿主契约，
+  不带餐饮库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
