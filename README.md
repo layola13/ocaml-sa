@@ -1942,6 +1942,42 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   node 134 仅编译器门与 AST 节点义、behavior 1/
   pain 1 仅注释义；兽医工具走 SA extern 宿主契约，
   不带兽医库）
+- scripts/ocaml_waste_recycling_library_surface_audit.py 前端自身
+  OCaml 既有废弃物/回收库缺席面（全部 443 个跟踪 .ml 对
+  composting/incinerator/incineration/trash/rubbish、
+  dumpster/curbside/segregation/hazardous_waste、
+  medical_waste/electronic_waste/ewaste/solid_waste、
+  waste_management/waste_disposal/waste_collection、
+  garbage_collection/trash_collection/recycling_center、
+  recycling_bin/recycling_plant/material_recovery/mrf、
+  transfer_station/landfill_gas/leachate/biogas、
+  anaerobic_digestion/food_waste/organic_waste、
+  yard_waste/green_waste/compost_bin/vermicompost、
+  plastic_recycling/glass_recycling/paper_recycling、
+  metal_recycling/scrap_metal/scrap_yard/junkyard、
+  salvage/demolition_waste/construction_waste/rubble、
+  debris/asbestos_removal/soil_remediation、
+  bioremediation/chemical_waste/toxic_waste、
+  radioactive_waste/sewerage/septic_tank/stormwater、
+  biosolids/sludge/dewatering/digester/clarifier、
+  activated_sludge/water_treatment/potable_water、
+  water_utility/sewer_utility/street_sweeping、
+  littering/illegal_dumping/fly_tipping/bulky_waste、
+  mattress_recycling/textile_recycling/bottle_deposit、
+  deposit_return/reverse_vending/single_stream、
+  waste_audit/waste_diversion/zero_waste/upcycling、
+  circular_economy/downcycling/reuse_center、
+  battery_recycling/tire_recycling/mercury_waste、
+  sharps_container/biohazard_waste/waste_manifest、
+  landfill_liner/landfill_cap/methane_capture、
+  waste_to_energy/pyrolysis/gasification/rendering_plant、
+  manure_management/digestate/biochar_production、
+  wood_waste/mulch_production/tree_waste 等 164 词全零，
+  environment 已钉的 recycling/recycle/landfill/compost/
+  wastewater/sewage/sanitation/litter/waste 单词本节
+  避开；garbage 45 仅 GC 义、refuse 26 仅动词义、
+  sorting 3 仅列表排序与语料注释义；废弃物工具走
+  SA extern 宿主契约，不带废弃物/回收库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
