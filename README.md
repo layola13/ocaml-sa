@@ -794,6 +794,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_arg_surface_audit.py 前端自身命令行面
   （Arg/argv/Sys.argv 确集、parse_expand/read_arg 与
   spec 构造子拼写全零）
+- scripts/ocaml_callback_surface_audit.py 前端自身 Callback 面
+  （前端不调用 Callback、register 只在注释与预载探针、
+  caml_register_named_value 丢弃注册、call-in 拼写全零）
 - scripts/ocaml_collection_surface_audit.py 前端自身集合面
   （List/Array/Option 确集、fold_right/unsafe 数组/
   seq 转换/排序稳定性切换拼写全零）
