@@ -223,6 +223,7 @@ jobs:
           python3 scripts/ocaml_nonprofit_charity_library_surface_audit.py
           python3 scripts/ocaml_i18n_localization_library_surface_audit.py
           python3 scripts/ocaml_accessibility_library_surface_audit.py
+          python3 scripts/ocaml_cybersecurity_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py

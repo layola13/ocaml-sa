@@ -1806,6 +1806,27 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   visible 10/hidden 24 仅编译器与 vendored 义、voice 1
   仅 vendored Unix；辅助技术走 SA extern 宿主契约，
   不带无障碍库）
+- scripts/ocaml_cybersecurity_library_surface_audit.py 前端自身
+  OCaml 既有网络安全库缺席面（全部 443 个跟踪 .ml 对
+  cybersecurity/infosec/siem/soar/edr/xdr、intrusion_detection/
+  firewall/antivirus/malware/ransomware/phishing、cve/cvss/
+  owasp/pentest/threat_intelligence/yara、snort/suricata/zeek/
+  splunk/crowdstrike/clamav/virustotal、honeypot/dlp/zero_trust/
+  soc/incident_response、digital_forensics/chain_of_custody/
+  audit_trail、iso_27001/pci_dss/password_manager/
+  secrets_management、credential_stuffing/brute_force/
+  bot_detection、modsecurity/fail2ban/wazuh/osquery、
+  wireshark/tcpdump/nmap/metasploit/nessus、tenable/openvas/
+  sqlmap/hashcat/exploit/shellcode、rootkit/keylogger/trojan/
+  backdoor/botnet、lateral_movement/privilege_escalation/
+  exfiltration、data_breach/attack_surface/phishing_simulation、
+  security/virus/worm/sandbox/forensic/compliance、breach/
+  attack/threat/vulnerability/incident/password、
+  authentication/authorization/encryption/decryption/
+  certificate 等 158 词全零，ids 49/sentinel 31/payload 30
+  仅编译器标识集、哨兵值与载荷字段义、audit 17/
+  credential 1/secret 14/cookie 2 仅编译器与 vendored 义；
+  安全工具走 SA extern 宿主契约，不带网络安全库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
