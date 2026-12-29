@@ -900,6 +900,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   参数类型绝对位置普查（12 个参数位逐位分布钉死；第 1 位
   u64 42 反超 ptr 31、第 2 位起 ptr 居首；f64 只在第
   0/1 位、i64 第 4 位起绝迹、u16 只在第 1/2/4/5 位各 1）
+- scripts/type_return_joint_contract_audit.py extern
+  参数类型存在与返回类型联合普查（含 ptr 的 81 条只回
+  i64 56/i32 25、f64 入参 20 条全回 f64、含 u32 回 i32
+  只有 sa_fs_mkfifo、含 u64 回 u64 只有 modstate_get_u64）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
