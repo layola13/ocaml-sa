@@ -1411,6 +1411,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   ticker/credit/insurance/tax/loss/shares/swap/budget
   词仅前端与探针义确集；资金面走 vendored stdlib 核心加
   SA extern 宿主契约，不带交易系统式金融库）
+- scripts/ocaml_healthcare_library_surface_audit.py 前端自身
+  OCaml 既有医疗/健康库缺席面（全部 443 个跟踪 .ml 对
+  fhir/hl7/dicom、medical/patient/diagnosis/clinical、
+  hospital/pharmacy/vaccine/disease、genome/ehr/emr、
+  snomed/hipaa/radiology、healthcare/health 等医疗库词
+  全零，diagnostic/pressure 词仅编译诊断与 GC/寄存器
+  压力义确集；健康数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带 FHIR 式医疗库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
