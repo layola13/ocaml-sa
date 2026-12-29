@@ -2762,6 +2762,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   能力名单声称与前端、splitter 一致
 - scripts/probe_output_surface_audit.py 跟踪 probe .out 读数面
   （恰十一件、每件恰一 exit 行、CR 只在 pty、易变字段普查）
+- scripts/process_identity_contract_audit.py 进程身份/会话/umask 契约
+  （十出口声明永不剥离宿主必须全供、无一有能力门、身份四出口
+  无 status 无错误通道 u_ids 每 call 全问四件不缓存、group_id
+  是真 gid 无 getpgrp 出口、有效 id 走 /proc/self/status 缺失
+  静默退回真 id、child_id status 不读预置 0 失败静默答 pid 0、
+  setsid 负 errno 按名抛 spawn 路径忽略结果、setpgid/getpgid/
+  getsid 三 op 无 OCaml 调用方 dispatch else 即 getsid、umask
+  答旧 mask 不查 i32 边界截断且须与文件创建出口同一进程状态）
 - scripts/pty_contract_audit.py pty 契约
   （十一出口声明永不剥离宿主必须全供、只有 master_fd 有
   pty_fd 能力门且默认开关时 spawn 按名拒不假造描述符、
