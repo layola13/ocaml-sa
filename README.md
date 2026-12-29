@@ -828,6 +828,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Weak/Ephemeron 面（裸 Weak/Ephemeron 与入口确集、
   caml_weak 五名/caml_ephe 十四名/ocaml_ephe 六名与 GC 侧
   四名运行时缝确集、open 与 sa_ 第二命名空间全零）
+- scripts/ocaml_obj_surface_audit.py 前端自身 Obj 面
+  （裸 Obj 与完整入口确集、caml_obj 十名/ocaml_obj 三名与
+  GC 侧 is_obj 三谓词运行时缝确集、open 与 sa_ 第二命名空间全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
