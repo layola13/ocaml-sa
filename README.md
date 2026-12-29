@@ -1642,6 +1642,21 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   值容器、vendor 字符串、信号投递、manifest 文件与
   SIMD lane 义确集；货物数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带物流/供应链库）
+- scripts/ocaml_telecommunications_library_surface_audit.py 前端自身
+  OCaml 既有电信库缺席面（全部 443 个跟踪 .ml 对
+  telecom/telephony/voip/sip/pstn/pbx/ivr/dtmf/voicemail、
+  caller_id/cellular/gsm/cdma/lte/5g/roaming/sim_card/esim、
+  imei/imsi/sms/rcs/text_message/base_station/cell_tower、
+  handover/volte/webrtc/rtp/stun/ice_candidate/sip_trunk、
+  did_number/number_portability/interconnect/prepaid、
+  postpaid/cdr/charging_system/hotspot/tethering/modem、
+  broadband/gpon/ftth/isp/mimo/beamforming/mmwave、
+  starlink/phone_number/dialing/ringtone/missed_call 等
+  178 词全零，mms 2/operator 12/operators 7/handoff 1/
+  ran 59/network 1/band 1/voice 1 仅毫秒参数名、
+  let-operator 语法、Mutex FIFO 交接、run 过去式与
+  注释散文义确集；通信数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带电信库）
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、
