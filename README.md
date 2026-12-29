@@ -2773,6 +2773,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/threads_signals_ledger_claim_audit.py Threads/信号账本历史口径与门禁一致
 - scripts/test_catalog_audit.py 每个 test 顶层件都在 README test 索引里
 - scripts/tier_size_claim_audit.py 两档体积读数的年代与当前口径一致
+- scripts/time_contract_audit.py 时间契约
+  （四出口无能力门宿主必须全供、deadline 走墙钟不走
+  instant、instant 只作 tick 节奏且必须单调、cpu 供
+  Sys.time、sleep 状态被忽略、times 读 /proc 静默零、
+  日历纯 OCaml 加 TZif 无出口）
 - scripts/tracked_basename_surface_audit.py 跟踪 basename 重名面
   （重名组恰十五组四十二件/main.ml 一项目一件/stdlib 源码
   重名恰四件 examples 对应件）
