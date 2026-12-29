@@ -1165,6 +1165,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   走显式 include 目录加 vendored 库源码，用户仅靠
   opam 文件或 findlib META 描述的工程在此无包解析
   步骤）
+- scripts/ocaml_ocamlbuild_surface_audit.py 前端自身
+  ocamlbuild 构建系统缺席面（无跟踪 _tags/
+  myocamlbuild.ml/.itarget/_build，全部跟踪 .ml 对
+  ocamlbuild/Myocamlbuild_plugin/Ocamlbuild_plugin
+  全零，无 ocamlbuild 路径，前端自驱编译走显式
+  include 目录加 vendored 库源码，用户仅靠 _tags
+  或 myocamlbuild.ml 规则描述的工程在此无构建
+  描述解释步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

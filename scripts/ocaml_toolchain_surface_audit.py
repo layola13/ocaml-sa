@@ -20,8 +20,8 @@ ocamlmktop, ocamldebug, ocamlprof, ocamldoc, ocamllex,
 ocamlyacc, camlp4, menhir, ppx, ocamlrun, ocamlobjinfo --
 appear nowhere in bin.  No tracked path carries any of the
 eighteen tool names as a whole token (this audit and the
-ocamldoc, ocamllex/ocamlyacc, ppx/camlp4 and
-opam/findlib absence audits aside, whose own filenames carry the tool names
+ocamldoc, ocamllex/ocamlyacc, ppx/camlp4,
+opam/findlib and ocamlbuild absence audits aside, whose own filenames carry the tool names
 they pin),
 and non-bin .ml mentions are exactly ocamldep/ocamlc once
 each in examples/project/main.ml, ocamlc once in
@@ -35,7 +35,7 @@ Pinned, 2026-12-29:
   never quoted;
 - the fourteen unnamed tools nowhere in bin;
 - tracked tool-token paths exactly none (this audit and
-  the four tool-named absence audits aside);
+  the five tool-named absence audits aside);
 - non-bin tracked .ml tool mentions exactly as censused;
 - README's scripts index lists this audit; ci.yml
   runs it.
@@ -74,6 +74,7 @@ TOOL_NAMED_AUDITS = {
     "scripts/ocaml_ocamllex_ocamlyacc_surface_audit.py",
     "scripts/ocaml_ppx_camlp4_surface_audit.py",
     "scripts/ocaml_opam_findlib_surface_audit.py",
+    "scripts/ocaml_ocamlbuild_surface_audit.py",
 }
 NON_BIN = {
     "ocamldep": {"examples/project/main.ml": 1},
