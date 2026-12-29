@@ -1748,6 +1748,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   sampling 4/beat 2/beats 7 仅规模账、记号散文、GC 调优、
   变量名、混合与采样义确集；音频设备与流媒体提供方走
   SA extern 宿主契约，不带音乐库）
+- scripts/ocaml_publishing_library_surface_audit.py 前端自身
+  OCaml 既有出版/编辑库缺席面（全部 443 个跟踪 .ml 对
+  publishing/publisher/isbn/issn/ebook/manuscript、
+  journal/newspaper/bibliography/citation/footnote、
+  bookstore/kindle/gutenberg/peer_review/copyediting/
+  proofreading 等 94 词全零，books 1/author 1/printer 55/
+  printers 10/printing 55/binding 46/issue 1/issues 3
+  仅编译器 pretty-printer 与变量绑定义确集；目录与编辑
+  提供方走 SA extern 宿主契约，不带出版库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
