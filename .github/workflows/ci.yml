@@ -97,6 +97,7 @@ jobs:
           python3 scripts/ocaml_stdlib_surface_audit.py
           python3 scripts/ocaml_labels_surface_audit.py
           python3 scripts/ocaml_random_surface_audit.py
+          python3 scripts/ocaml_camlinternal_surface_audit.py
           python3 scripts/ocaml_file_surface_audit.py
           python3 scripts/ocaml_filename_surface_audit.py
           python3 scripts/ocaml_format_surface_audit.py
