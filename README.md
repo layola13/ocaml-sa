@@ -821,6 +821,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Atomic/Either 确集、Domain/Effect/Graphics 全零）
   （failwith/invalid_arg/raise/exit/at_exit 与内建异常
   拼写确集、Pervasives/register_exception/reraise 全零）
+- scripts/ocaml_marshal_surface_audit.py 前端自身 Marshal 面
+  （裸 Marshal 与完整入口确集、Closures 标志、七个 marshal
+  运行时缝与六个 caml 值通道名确集、No_sharing/Compat_32 全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
