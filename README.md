@@ -918,6 +918,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   44 格有人、34 家族单一返回覆盖 104 条；混合家族只有
   fs/pty/term/thr/modstate 五个且例外逐条有名、std_ 层
   32 条全回 i64）
+- scripts/family_arity_joint_contract_audit.py extern
+  家族与元数联合普查（39 家族乘 10 个元数档 390 格只有
+  74 格有人、25 家族单一元数只覆盖 28 条，家族名预测不
+  了元数；fs 最宽 1..6 六档、pty/thr/unix 各五档、元数
+  3 铺 20 家族最广、7/8/11 元不存在）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
