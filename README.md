@@ -1607,9 +1607,51 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   走 vendored stdlib 核心加 SA extern 宿主契约，
   不带餐饮库）
 - scripts/ocaml_astronomy_space_library_surface_audit.py 前端自身
+  OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
+  astronomy/telescope/planet/galaxy/nebula/asteroid、
+  comet/orbit/satellite/spacecraft/astronaut/nasa、
+  constellation/cosmology/exoplanet/pulsar/quasar 等
+  118 词全零，astronomical 4/star 2/iss 6/universe 2/
+  sun 1/fits 51 仅预算比喻、星号与生成变量、stock
+  universe、语料字符串与普通动词义确集；星表与历表
+  数据面走 vendored stdlib 核心加 SA extern 宿主契约，
+  不带天文/航天库）
 - scripts/ocaml_biology_genomics_library_surface_audit.py 前端自身
+  OCaml 既有生物/基因组库缺席面（全部 443 个跟踪 .ml 对
+  biology/genomics/dna/rna/protein/gene/chromosome、
+  sequencing/fasta/fastq/crispr/nucleotide/codon、
+  ribosome/organism/taxonomy/phylogeny/bacteria/virus、
+  antibody/vaccine/neuron/ecology/biodiversity 等
+  131 词全零，translation 1/cell 130/cells 15/mutation 8/
+  mutations 1/variant 22/variants 10/alignment 1/
+  artifact 1 仅编译器与运行时义确集；序列与注释数据面
+  走 vendored stdlib 核心加 SA extern 宿主契约，
+  不带生物/基因组库）
 - scripts/ocaml_chemistry_materials_library_surface_audit.py 前端自身
+  OCaml 既有化学/材料库缺席面（全部 443 个跟踪 .ml 对
+  chemistry/molecule/periodic/covalent/catalyst/reagent、
+  benzene/ethanol/polymer/titration/chromatography、
+  spectroscopy/crystallography/alloy/pharmaceutical、
+  toxicology/hydrocarbon/ester/ketone/peptide/ligand、
+  rdkit/smiles/inchi 等 163 词全零，atom 8/atoms 10/
+  atomic 13/element 39/elements 48/lead 3/xyz 12 仅
+  立即值与 reader atom 表、集合元素、lead 片段与测试
+  占位字符串义确集；分子与材料数据面走 vendored
+  stdlib 核心加 SA extern 宿主契约，不带化学/材料库）
 - scripts/ocaml_electronics_embedded_library_surface_audit.py 前端自身
+  OCaml 既有电子/嵌入式库缺席面（全部 443 个跟踪 .ml 对
+  electronics/microcontroller/arduino/raspberry/gpio、
+  i2c/spi/uart/pwm/adc/dac/transistor/capacitor/resistor、
+  schematic/pcb/spice/kicad/verilog/vhdl/fpga/stm32/esp32、
+  firmware/bootloader/oscilloscope/voltage/ohm/impedance、
+  analog/waveform/ethernet/wifi/bluetooth/zigbee/lora、
+  nfc/antenna/router 等 132 词全零，embedded 10/relay 6/
+  circuit 5/circuits 1/arm 45/charging 1/current 104/
+  signal 122/signals 33/digital 2/baud 2/rf 6/receiver 5/
+  switch 55/switches 11/hub 1 仅嵌入数据、短路求值、目标
+  架构名、当前状态、Unix 信号与 switch 分发义确集；
+  设备与总线访问走 SA extern 宿主契约，
+  不带电子/嵌入式库）
 - scripts/ocaml_human_resources_recruitment_library_surface_audit.py 前端自身
   OCaml 既有人力资源/招聘库缺席面（全部 443 个跟踪 .ml 对
   human_resources/recruitment/interview/hiring/onboarding、
@@ -1693,15 +1735,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   时间片、短路与 gate 散文、编译阶段、忙等测试、二进制
   density 账、simulation 散文与哈希表义确集；量子设备与
   PQC 提供方走 SA extern 宿主契约，不带量子计算库）
-  OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
-  astronomy/telescope/planet/galaxy/nebula/asteroid、
-  comet/orbit/satellite/spacecraft/astronaut/nasa、
-  constellation/cosmology/exoplanet/pulsar/quasar 等
-  118 词全零，astronomical 4/star 2/iss 6/universe 2/
-  sun 1/fits 51 仅预算比喻、星号与生成变量、stock
-  universe、语料字符串与普通动词义确集；星表与历表
-  数据面走 vendored stdlib 核心加 SA extern 宿主契约，
-  不带天文/航天库）
+- scripts/ocaml_music_library_surface_audit.py 前端自身
+  OCaml 既有音乐库缺席面（全部 443 个跟踪 .ml 对
+  music/melody/harmony/rhythm/tempo/chord/octave/piano、
+  guitar/violin/playlist/spotify/midi/synthesizer、
+  sequencer/daw/ableton/musescore/lilypond/musicxml、
+  sheet_music/clef/metronome/bpm/pitch/tablature/lyrics、
+  orchestra/symphony/concerto/opera/jazz/vinyl/turntable、
+  mastering/equalizer/reverb/vocoder/autotune/sampler、
+  soundcloud/bandcamp/karaoke/podcast 等 121 词全零，
+  scale 72/scales 1/notation 1/tuning 2/dj 2/mixing 3/
+  sampling 4/beat 2/beats 7 仅规模账、记号散文、GC 调优、
+  变量名、混合与采样义确集；音频设备与流媒体提供方走
+  SA extern 宿主契约，不带音乐库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
