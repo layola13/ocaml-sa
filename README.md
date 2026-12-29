@@ -776,6 +776,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   都指向真文件，外部指针只许注明在 ocaml-sci 的 OBJECT_MODE 一例
 - scripts/dune_surface_audit.py dune-project 与 bin/dune 的
   lang、executable、libraries 声称与 README/CI 一致
+- scripts/dup2_fcntl_contract_audit.py dup2/fcntl 契约
+  （两出口声明永不剥离无能力门宿主必须全供、描述符裸过界
+  返回负 errno 家族、dup2 flags 只有 0 与 524288 O_CLOEXEC
+  前者清目标 cloexec 后者原子置位、src 等于 dst 时无 cloexec
+  路径不进出口命名了才进出口由宿主判 EBADF、别名必须同 open
+  file description 原子替换不许按路径重开不放 GIL、fcntl 只
+  有 cmd 2 与 1030 两命令、内部调用忽略 fcntl 结果但登记表
+  照更新宿主不真置位就静默漏描述符进 exec）
 - scripts/env_argv_exit_contract_audit.py env/argv/exit 契约
   （九出口无能力门宿主必须全供、sa_env_get 名字 ptr+len
   无 NUL 且 null 为未设/空串为真描述符、GC 环境旋钮读错
