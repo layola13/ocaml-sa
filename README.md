@@ -1008,6 +1008,13 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   signal 4 条零路等六家；std_net/fs/pty 全拆 1/2 路
   且两路众数；只有 term/thr/unix 跨三档，env 与
   std_process 跳过一路整档 0/2 分裂）
+- scripts/u64_count_return_joint_contract_audit.py
+  extern u64 路计数乘返回类型联合普查（u64 计数 0 到 4
+  共 5 档乘 4 种返回共 20 格只有 12 格有人，计数总量
+  67/61/16/4/2；f64 返回 20 条全封在 0 u64 行，u64
+  返回仅 thr_tls_get 与 modstate_get_u64 两条，2 个
+  以上 u64 参只回 i32/i64；众数格 1 u64 回 i64 占
+  47，4 u64 行只有 aes_gcm 一对且全回 i32）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
