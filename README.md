@@ -849,6 +849,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Complex 面（裸名仅预载探针 Complex.zero 字符串 1 处、
   引号单元名/小写缝/open/Complex__ 全零、无 vendored
   complex 单元）
+- scripts/ocaml_seq_surface_audit.py 前端自身 Seq 面
+  （裸 Seq 与引号单元名确集、点号入口仅 Seq.map、
+  小写 seq 缝词形确集、open/Seq__ 全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
