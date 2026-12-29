@@ -1277,6 +1277,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   vendored notty 终端库确集；显示面走 vendored
   Unix/notty 终端输出加 SA extern 宿主契约，
   不带 lablgtk/bogue/tsdl 式 GUI 工具包）
+- scripts/ocaml_image_library_surface_audit.py 前端自身
+  OCaml 既有图像库缺席面（全部跟踪 .ml 对
+  imagelib/Imagelib、camlimages/Camlimages、FFmpeg、
+  png/Png/PNG、jpeg/Jpeg/JPEG、jpg/JPG、gif/Gif/GIF、
+  bmp/BMP、webp/WebP、svg/Svg/SVG、Image、pixel/Pixel、
+  Bitmap 全零，无跟踪图片文件，ffmpeg/image/bitmap
+  词仅子进程探针、notty 终端图像与 DCE 位图确集；
+  字节面走 vendored Bytes/Buffer 加 SA extern
+  宿主契约，不带 imagelib/camlimages 式图像编解码库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
