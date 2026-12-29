@@ -840,6 +840,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端用 log/exp 加整数平方乘、数学调用不是收集点宿主必须
   纯函数不分配不回调不陷阱、定义域错答 NaN/inf 不抛异常、
   负零必须保留）
+- scripts/mem_block_contract_audit.py 内存块契约
+  （memset/memmove/memcmp 三裸出口无能力门宿主必须全供、
+  memset 十五调十二零两毒 90 一变量 c 取低字节恰填 n、
+  memmove 十七调须真重叠安全非 memcpy、指针不对齐 n 可零、
+  memcmp 两调只读等零与符号须无符号字节序、幅度不读）
 - scripts/memory_contract_audit.py 内存契约
   （mmap/mprotect 两裸系统调用无能力门宿主必须全供、无
   munmap/madvise/brk 出口、只匿名 fd=-1 flags 只 16418/
