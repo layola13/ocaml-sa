@@ -837,6 +837,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/ocaml_labels_surface_audit.py 前端自身 Labels 面
   （大写 *Labels 普查与引号单元名确集、别名映射箭头计数、
   StdLabels 路径拼写与后缀构造、MoreLabels 与第二命名空间全零）
+- scripts/ocaml_random_surface_audit.py 前端自身 Random 面
+  （裸 Random 与引号单元名确集、点号入口仅 Random.int、
+  ocaml_random_seed/sa_crypto_random_bytes 熵缝确集、
+  open/Random__/Random.State 全零）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
