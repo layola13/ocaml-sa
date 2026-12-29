@@ -1173,6 +1173,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   include 目录加 vendored 库源码，用户仅靠 _tags
   或 myocamlbuild.ml 规则描述的工程在此无构建
   描述解释步骤）
+- scripts/ocaml_menhir_surface_audit.py 前端自身
+  Menhir 解析器生成器缺席面（无跟踪 .mly/.mll 源，
+  全部跟踪 .ml 对 menhir/Menhir/MenhirLib 全零，无
+  menhir 路径，前端自解析 OCaml 源码、不跑解析器
+  生成器，用户仅以 Menhir .mly 文法存在的解析器在
+  此无生成步骤）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
