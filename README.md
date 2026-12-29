@@ -1123,6 +1123,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Pervasives 全零，Stream 仅 bin/main 注释 3 处加 lazy
   项目自有 stream 模块 6 处，用户自有 Stream 继续遮蔽
   缺席的旧名）
+- scripts/ocaml_dbm_surface_audit.py 前端自身 Dbm
+  缺席面（vendored stdlib 41 单元无 dbm.ml，全部跟踪
+  .ml 对 Dbm/dbm/caml_dbm/Dbm_error/opendbm/DBM 全零，
+  无 dbm 路径，用户自有 Dbm 继续遮蔽缺席的 stock 名）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
