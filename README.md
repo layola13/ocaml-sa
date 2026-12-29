@@ -1026,6 +1026,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   五处、引号 Queue.create 1 与注释 Empty 3、open/mangled
   与 push/take/peek/transfer 等余入口全零、vendored
   queue.ml 在、非 bin 提及 7 文件共 44 次）
+- scripts/ocaml_stack_surface_audit.py 前端自身 Stack 面
+  （裸名 main 3 为引号单元名 2 加引号 Stack.create 1、
+  dce/spawn_plan 全零、前端从不直调 Stack、open/mangled/
+  Stdlib.Stack 与 push/pop/top 等余入口全零、vendored
+  stack.ml 在、非 bin 提及 6 文件共 75 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
