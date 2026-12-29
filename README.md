@@ -1307,6 +1307,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   unix 注释与 uutf UTF 编解码确集；字节面走 vendored
   Bytes/Buffer 加 SA extern 宿主契约，不带
   gstreamer/vlc 式视频库）
+- scripts/ocaml_machine_learning_library_surface_audit.py 前端自身
+  OCaml 既有机器学习库缺席面（全部跟踪 .ml 对
+  owl/Owl、torch/Torch、pytorch/PyTorch、
+  tensorflow/TensorFlow、onnx/ONNX、sklearn、
+  keras/Keras、neural/Neural、tensor/Tensor、
+  gradient/Gradient、inference/Inference、
+  dataset/Dataset、transformer/Transformer、
+  embedding/Embedding、llm/LLM、gpt/GPT、
+  llama/Llama、openai/OpenAI 全零，无跟踪模型
+  文件，matrix/vector/model/learning 词仅前端与
+  探针非 ML 义确集；数值面走 vendored Float/Array
+  加 SA extern 宿主契约，不带 Owl/Torch 式机器
+  学习库）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
