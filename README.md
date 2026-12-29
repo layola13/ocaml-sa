@@ -841,6 +841,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   只许栈槽与 per-thread scratch 永不堆地址、五窗在
   acquire 前捕获 errno 宿主须在出口返回时已定版）
 - scripts/gitignore_audit.py .gitignore 覆盖每个 test 工作目录
+- scripts/handle_shape_contract_audit.py 句柄形状普查
+  （同一 fd 三种形状：open_options/dup_raw 的 out 是句柄字
+  fd+1000000 三处前端减偏移、net 家族六出口七描述符的 out
+  是指针且首字裸 fd 不减、十处句柄入参前端先加 1000000、
+  dup 裸 fd 进句柄字出、readdir 的 1000000 是条数上限不是
+  句柄）
 - scripts/jobs_default_claim_audit.py JOBS 默认三处口径与
   README 一致
 - scripts/keep_sa_claim_audit.py KEEP_SA 声称与 compile.sh 一致
