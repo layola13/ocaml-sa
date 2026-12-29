@@ -2762,6 +2762,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   能力名单声称与前端、splitter 一致
 - scripts/probe_output_surface_audit.py 跟踪 probe .out 读数面
   （恰十一件、每件恰一 exit 行、CR 只在 pty、易变字段普查）
+- scripts/pty_contract_audit.py pty 契约
+  （十一出口声明永不剥离宿主必须全供、只有 master_fd 有
+  pty_fd 能力门且默认开关时 spawn 按名拒不假造描述符、
+  spawn argv 十六字节对进 8192 栈缓冲无界检查是明示角、
+  cwd 空继承坏 cwd 与缺程序同走 127 子进程、pid 的
+  status 不读预置 0 失败静默答 pid 0、master 借用答
+  非零 status 塌成 -9 立即 dup 加 cloexec、read/write/
+  poll 放 GIL 其余五出口握 GIL 必须便宜、close 双半
+  handle 半 status 被忽略宿主不真挂断子进程永不见 EOF）
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
 - scripts/python_call_surface_audit.py 跟踪 Python 危险调用面
   （动态求值/导入与 os shell-out 全零、compile 与 shell=True

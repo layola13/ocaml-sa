@@ -273,6 +273,7 @@ jobs:
           python3 scripts/patch_surface_audit.py
           python3 scripts/pipeline_knob_claim_audit.py
           python3 scripts/probe_output_surface_audit.py
+          python3 scripts/pty_contract_audit.py
           python3 scripts/pty_stub_claim_audit.py
           python3 scripts/python_call_surface_audit.py
           python3 scripts/python_source_surface_audit.py
