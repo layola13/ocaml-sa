@@ -901,6 +901,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   main 20/spawn_plan 2、collection 未点名的 17 个在用
   入口、open List main 1、Stdlib.List main 5、mangled
   全零、非 bin 提及 178 文件共 970 次）
+- scripts/ocaml_array_surface_audit.py 前端自身 Array
+  面（裸名 dce 320/main 128/spawn_plan 10、引号单元名
+  main 41/spawn_plan 1、collection 未点名的 9 个在用
+  入口、Stdlib.Array main 1、open/mangled 全零、
+  非 bin 提及 96 文件共 546 次）
 - scripts/ocaml_file_surface_audit.py 前端自身文件面
   （channel 开关/Unix 描述符 IO/stat/目录确集、
   unlink/chmod/access 等破坏与元数据拼写全零）
