@@ -1441,6 +1441,18 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   evidence/will/civil 词仅编译合法性、接口契约、vendored
   许可头与英文义确集；法律数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带 Lexis 式法律库）
+- scripts/ocaml_transportation_library_surface_audit.py 前端自身
+  OCaml 既有交通/物流库缺席面（全部 443 个跟踪 .ml 对
+  logistics/freight/airline/airport、aviation/gtfs/transit/
+  subway、railway/train/taxi/ferry、maritime/vessel/
+  warehouse/fleet、vehicle/truck/courier/parcel、shipment/
+  routing/navigation/gps、traffic/highway/timetable/
+  passenger、customs/tariff/supply_chain 等交通库词全零，
+  Transport/shipping/cargo/flight/port/container/inventory/
+  delivery/tracking/route/toll/road/parking/reservation/
+  dispatch/driver/fuel 词仅编译器在飞、socket 端口、容器、
+  路线与驱动义确集；交通数据面走 vendored stdlib 核心加
+  SA extern 宿主契约，不带 GTFS 式交通库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
