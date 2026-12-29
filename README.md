@@ -1037,6 +1037,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   前端从不直调 Mutex、open/mangled/Stdlib.Mutex 与
   t/try_lock/protect 全零、vendored mutex.ml 在、
   非 bin 提及 24 文件共 176 次）
+- scripts/ocaml_condition_surface_audit.py 前端自身 Condition 面
+  （裸名 main 8 为引号单元名 3 加点号 2 加注释 3、点号
+  仅引号 Condition.create 与 Sys_error 串内 wait、
+  前端从不直调 Condition、open/mangled/Stdlib.Condition 与
+  t/signal/broadcast 全零、vendored condition.ml 在、
+  非 bin 提及 12 文件共 47 次）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面
