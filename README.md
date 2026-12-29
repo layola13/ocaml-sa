@@ -1657,6 +1657,24 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   let-operator 语法、Mutex FIFO 交接、run 过去式与
   注释散文义确集；通信数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带电信库）
+- scripts/ocaml_fashion_apparel_library_surface_audit.py 前端自身
+  OCaml 既有时尚/服装库缺席面（全部 443 个跟踪 .ml 对
+  apparel/garment/textile/fabric/sewing/tailoring/couture、
+  boutique/wardrobe/outfit/runway/designer/luxury/size_chart、
+  pattern_making/embroidery/knitting/weaving/lookbook/thrift、
+  sneaker/footwear/handbag/jewelry/eyewear/sunglasses、
+  cosmetics/makeup/skincare/perfume/lipstick/mascara/salon、
+  fashion_week/menswear/womenswear/activewear/swimwear、
+  tuxedo/hoodie/jeans/dress/leather/cotton/wool/silk/denim、
+  zipper/collar/sleeve/scarf/gloves/heels/sandals/boots、
+  earrings/necklace/bracelet/diamond/pearl/ruby/emerald、
+  gold/silver/moisturizer/serum/sunscreen/shampoo/manicure、
+  massage/aromatherapy 等 213 词全零，fashion 1/clothing 2/
+  uniform 6/button 7/needle 23/stitch 6/seam 13/seams 4/
+  belt 1/tie 8/ties 8/sock 13/facial 2 仅比喻、uniform 值
+  形状、notty 命名、tie-breaking 与 socket 简写义确集；
+  目录与产品数据面走 vendored stdlib 核心加 SA extern
+  宿主契约，不带时尚/服装库）
   OCaml 既有天文/航天库缺席面（全部 443 个跟踪 .ml 对
   astronomy/telescope/planet/galaxy/nebula/asteroid、
   comet/orbit/satellite/spacecraft/astronaut/nasa、
