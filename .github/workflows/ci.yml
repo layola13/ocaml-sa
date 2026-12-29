@@ -229,6 +229,7 @@ jobs:
           python3 scripts/ocaml_fisheries_aquaculture_library_surface_audit.py
           python3 scripts/ocaml_veterinary_pet_care_library_surface_audit.py
           python3 scripts/ocaml_waste_recycling_library_surface_audit.py
+          python3 scripts/ocaml_photography_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py

@@ -1978,6 +1978,27 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   避开；garbage 45 仅 GC 义、refuse 26 仅动词义、
   sorting 3 仅列表排序与语料注释义；废弃物工具走
   SA extern 宿主契约，不带废弃物/回收库）
+- scripts/ocaml_photography_library_surface_audit.py 前端自身
+  OCaml 既有摄影库缺席面（全部 443 个跟踪 .ml 对
+  photography/photographer/photograph/aperture/shutter、
+  exif/dslr/mirrorless/tripod/monopod/gimbal/strobe、
+  softbox/light_meter/exposure_compensation/focal_length、
+  depth_of_field/bokeh/vignetting/chromatic_aberration、
+  white_balance/raw_converter/demosaic/bayer_filter、
+  full_frame/medium_format/film_grain/darkroom/enlarger、
+  contact_sheet/photo_album/wedding_photography、
+  focus_stacking/exposure_bracketing/panorama_stitching、
+  golden_hour/long_exposure/nd_filter/polarizing_filter、
+  lens_hood/camera_bag/cfexpress/lightroom/darktable、
+  gphoto/intervalometer/burst_mode/rolling_shutter、
+  dynamic_range/tone_curve/color_grading/film_simulation、
+  lens_flare/star_trail/drone_photography/macro_lens、
+  telephoto_lens/fisheye_lens/prime_lens/zoom_lens 等
+  148 词全零，video 已钉的 camera 单词本节避开；
+  lens 15 仅 lengths 复数义、image 19/frame 224/
+  capture 35/raw 169/hdr 152/ghost 8 仅编译器与
+  vendored 义；摄影工具走 SA extern 宿主契约，
+  不带摄影库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
