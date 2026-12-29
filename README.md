@@ -2189,6 +2189,28 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Unix 与 vendored 义、alarm 为信号义、fork 为进程义，
   其余计数见脚本 WORD_TOTALS）；钟表工具走 SA extern
   宿主契约，不带钟表/计时库）
+- scripts/ocaml_typography_library_surface_audit.py 前端自身
+  OCaml 既有字体排印库缺席面（全部 443 个跟踪 .ml 对
+  typography/typeface/font_family/font_weight、
+  kerning/ligature/glyph/glyph_outline/advance_width、
+  ascender/descender/cap_height/x_height/em_square、
+  text_layout/line_breaking/letter_spacing/justification、
+  hyphenation/grapheme_cluster/bidi_algorithm/text_shaping、
+  opentype/truetype/woff2/cmap_table/gsub_table/gpos_table、
+  small_caps/oldstyle_figures/tabular_figures/slashed_zero、
+  calligraphy/blackletter/fraktur/letterpress/typesetting、
+  imposition/galley_proof/widows_orphans/baseline_grid、
+  pica/didot/cicero/em_dash/en_dash/thin_space、
+  braille_patterns/contracted_braille/nemeth_code、
+  harfbuzz/freetype/fontforge/variable_font/variation_axis、
+  hinting/subpixel_rendering/font_fallback/font_subsetting、
+  helvetica/garamond/bodoni/caslon/baskerville、
+  roboto_font/open_sans/noto_sans/twemoji/font_awesome 等
+  568 词全零，publishing 已钉出版面、document 已钉文档面、
+  image 已钉图像面均不覆盖字体排印面；歧义词仅编译器、
+  构建与 vendored 义（grapheme 为 notty 义、mark 为 GC
+  与编译器义，其余计数见脚本 WORD_TOTALS）；字体排印
+  工具走 SA extern 宿主契约，不带字体排印库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
