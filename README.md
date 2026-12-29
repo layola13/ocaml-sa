@@ -883,6 +883,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   9 种从未共现；ptr+u64 占 64 条、次名 u32+u64 只 16 条；
   f64 与任何类型都不共现，u16 只与 ptr/u64 共现；最稀有
   i64+u32 只有 file_seek 一条）
+- scripts/type_variety_contract_audit.py extern 单声明
+  类型种数与同型重复普查（种数分布 0:14 1:52 2:63 3:17
+  4:4，无一条用 5 种以上；u32/u16 从不单独成型；纯同型
+  多参只有 11 条，重复最深 aes_gcm 两条各 6 个 ptr、
+  无一条重复 5 次）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
