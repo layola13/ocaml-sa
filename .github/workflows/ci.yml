@@ -345,6 +345,7 @@ jobs:
           python3 scripts/f64_count_ptr_count_joint_contract_audit.py
           python3 scripts/f64_count_u64_count_joint_contract_audit.py
           python3 scripts/f64_u64_ptr_three_lane_joint_contract_audit.py
+          python3 scripts/lane_count_return_joint_contract_audit.py
           python3 scripts/tracked_basename_surface_audit.py
           python3 scripts/tracked_depth_surface_audit.py
           python3 scripts/tracked_digit_surface_audit.py
