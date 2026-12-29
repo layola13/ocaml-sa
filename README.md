@@ -1503,6 +1503,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   destination/occupancy 词仅编译器遍历、分配预留、在飞与
   跳转目标义确集；酒店旅游数据面走 vendored stdlib 核心加
   SA extern 宿主契约，不带酒店/旅游预订库）
+- scripts/ocaml_real_estate_library_surface_audit.py 前端自身
+  OCaml 既有房产/租赁库缺席面（全部 443 个跟踪 .ml 对
+  real_estate/realtor/zillow/redfin/trulia/mls/listings、
+  landlord/tenant/lease/renting/rental/rent/apartment、
+  condo/condominium/townhouse/duplex/foreclosure/escrow、
+  appraisal/broker/brokerage/housing/homeowner/cap_rate、
+  square_feet/sqft/bedroom/bathroom/eviction/sublease、
+  hoa/deed/title_insurance/closing_costs/down_payment、
+  property_tax/rent_roll/occupancy_rate/lease_term、
+  security_deposit 等房产库词全零，listing/property/
+  properties 词仅编译器列表与属性义确集；房产租赁数据面
+  走 vendored stdlib 核心加 SA extern 宿主契约，不带
+  房产/租赁库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
