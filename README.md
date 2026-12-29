@@ -805,6 +805,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   平台形状拼写全零、Sys.getenv 只在注释）
 - scripts/ocaml_exception_surface_audit.py 前端自身异常面
 - scripts/ocaml_io_surface_audit.py 前端自身标准 IO 面
+  （stdin/stdout/stderr/flush 与 print/prerr/input/output
+  确集、sa_io_* 运行时名确集、input_all 等拼写全零）
 - scripts/ocaml_lazy_surface_audit.py 前端自身延迟与小模块面
 - scripts/ocaml_lexing_surface_audit.py 前端自身词法与字符面
   （Lexing 位置/Char/Uchar/Stream 确集、

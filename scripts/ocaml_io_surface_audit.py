@@ -14,13 +14,23 @@ ocaml_format pins Printf/Format, but the standard
 channels and flush/input/output spellings themselves
 were unpinned: one new stdin read or flush slipped
 into bin would quietly add an input channel or change
-diagnostic timing, surfacing only at review.
+diagnostic timing, surfacing only at review. Extended
+2026-12-29 to the remaining IO spellings the first
+pass left out: print_bytes, prerr_char/bytes/int/
+float, output_substring, input_value/output_value
+(Marshal channel seam), and the sa_io_* runtime names
+(sa_io_write_all 84, all in main; no leading word
+boundary, ocaml_-prefixed primitive names included) --
+the exact seam the WASM/JS/C backends must each supply
+or refuse loudly. Text-mode openers and out_channel
+spellings are zero, joining input_all.
 
 Pinned, 2026-12-28 (counts include this audit itself):
 - tracked census at least 740, bin .ml set exactly the
   known three;
 - standard-IO counts exactly as censused, per file;
-- input_all spelling appears nowhere in bin;
+- input_all/open_in_text/open_out_text/out_channel
+  spellings appear nowhere in bin;
 - README's scripts index lists this audit; ci.yml
   runs it.
 
@@ -76,8 +86,21 @@ EXACT = {
     r"\breally_input_string\b": {'bin/dce.ml': 3, 'bin/main.ml': 7},
     r"\bIn_channel\b": {'bin/main.ml': 3},
     r"\bOut_channel\b": {'bin/main.ml': 4},
+    r"\bprint_bytes\b": {'bin/main.ml': 2},
+    r"\bprerr_char\b": {'bin/main.ml': 2},
+    r"\bprerr_bytes\b": {'bin/main.ml': 2},
+    r"\bprerr_int\b": {'bin/main.ml': 2},
+    r"\bprerr_float\b": {'bin/main.ml': 2},
+    r"\boutput_substring\b": {'bin/main.ml': 5},
+    r"\binput_value\b": {'bin/main.ml': 11},
+    r"\boutput_value\b": {'bin/main.ml': 8},
+    r"sa_io_write_all\b": {'bin/main.ml': 84},
+    r"sa_ioctl\b": {'bin/main.ml': 2},
+    r"sa_ioctl_buf\b": {'bin/main.ml': 1},
+    r"sa_ioctl_arg\b": {'bin/main.ml': 1},
 }
-ZERO = [r"\binput_all\b"]
+ZERO = [r"\binput_all\b", r"\bopen_in_text\b",
+        r"\bopen_out_text\b", r"\bout_channel\b"]
 
 
 def check(name, ok, detail=""):
@@ -114,7 +137,7 @@ for pattern in ZERO:
         n = len(re.findall(pattern, texts[p]))
         if n:
             zero_hits[p + " " + pattern] += n
-check("no input_all in bin", not zero_hits, str(dict(zero_hits)))
+check("no unused IO entry points in bin", not zero_hits, str(dict(zero_hits)))
 readme = read_text("README.md")
 ci = read_text(".github/workflows/ci.yml")
 check("README scripts index lists this audit",
