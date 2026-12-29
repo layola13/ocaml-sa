@@ -204,6 +204,7 @@ jobs:
           python3 scripts/ocaml_construction_library_surface_audit.py
           python3 scripts/ocaml_manufacturing_library_surface_audit.py
           python3 scripts/ocaml_weather_library_surface_audit.py
+          python3 scripts/ocaml_sports_fitness_library_surface_audit.py
           python3 scripts/ocaml_scientific_library_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py

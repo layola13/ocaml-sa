@@ -1571,6 +1571,22 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   sunny/cloudy/drizzle 等天气库词全零，avalanche 6 仅
   splitmix64 哈希雪崩义确集；预报观测数据面走 vendored
   stdlib 核心加 SA extern 宿主契约，不带天气库）
+- scripts/ocaml_sports_fitness_library_surface_audit.py 前端自身
+  OCaml 既有体育/健身库缺席面（全部 443 个跟踪 .ml 对
+  sports/fitness/athlete/football/soccer/basketball/
+  baseball/tennis/golf/hockey/olympics/marathon/
+  triathlon/workout/gym/yoga/swimming/wrestling/
+  stadium/tournament/championship/scoreboard/
+  standings/playoffs/coach/players/teams/racing/
+  medal/doping、strava/garmin/fitbit/heart_rate/
+  calories/pedometer/weightlifting/crossfit/pilates/
+  treadmill/dumbbell/barbell/squat/deadlift/cardio/
+  endurance/stamina/nutrition/protein/hydration/
+  wearable/cycling 等体育健身库词全零，
+  exercise 2/boxing 2/league 1/referee 10/player 4/
+  race 16/steps 11/running 84 仅编译器/测试义确集；赛事与活动
+  数据面走 vendored stdlib 核心加 SA extern 宿主
+  契约，不带体育健身库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
