@@ -1466,6 +1466,19 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   当前、代码发射、生成器、流水线与加载义确集；能源
   数据面走 vendored stdlib 核心加 SA extern 宿主契约，
   不带电力/能源库）
+- scripts/ocaml_agriculture_library_surface_audit.py 前端自身
+  OCaml 既有农业/食品库缺席面（全部 443 个跟踪 .ml 对
+  agriculture/farm/irrigation/livestock/harvest、
+  tractor/fertilizer/pesticide/soil/greenhouse、
+  cattle/dairy/poultry/wheat/corn/rice/soybean、
+  vineyard/orchard/pasture/ranch/agronomy、
+  horticulture/aquaculture/fishery/forestry/timber、
+  food/recipe/restaurant/grocery/nutrition/cuisine、
+  chef/diet/organic/vegan/acre/hectare/animal 等
+  农业库词全零，crop/seed/seeds/kitchen/yield/
+  field/fields 词仅编译器裁剪、随机种子与记录字段义
+  确集；农业数据面走 vendored stdlib 核心加 SA extern
+  宿主契约，不带农业/食品库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
