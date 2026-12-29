@@ -1767,6 +1767,15 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   cleanup 13 仅编译器环境、代码发射、值回收与资源清理义
   确集；环境数据与提供方走 SA extern 宿主契约，
   不带环境/生态库）
+- scripts/ocaml_government_library_surface_audit.py 前端自身
+  OCaml 既有政府/公共部门库缺席面（全部 443 个跟踪 .ml 对
+  government/municipal/mayor/election/voter/ballot、
+  referendum/democracy/ministry/civil_service/citizen、
+  passport/treasury/police/firefighter/embassy/fema 等
+  115 词全零，candidate 22/candidates 12/census 33/
+  policy 5/public 9/service 8/authority 3 仅编译器候选、
+  代码普查与 GC 策略义确集；公民数据与提供方走 SA extern
+  宿主契约，不带政府/公共部门库）
 - scripts/ocaml_scientific_library_surface_audit.py 前端自身
   OCaml 既有科学计算库缺席面（全部跟踪 .ml 对
   gsl/Gsl/GSL、lacaml/Lacaml、eigen/Eigen、
