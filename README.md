@@ -2083,6 +2083,36 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   charge 2/ordinary 133/label 344/quarter 3/proper 1/
   colour 15/field 187/point 85/honor 1 仅编译器、构建与
   vendored 义；纹章工具走 SA extern 宿主契约，不带纹章库）
+- scripts/ocaml_history_library_surface_audit.py 前端自身
+  OCaml 既有史学库缺席面（全部 443 个跟踪 .ml 对
+  historiography/historian/primary_source/source_criticism、
+  archival_research/finding_aids/codicology/paleography/
+  diplomatics/epigraphy、oral_history/collective_memory/
+  public_history/digital_history/historical_gis、
+  economic_history/social_history/cultural_history/
+  political_history/intellectual_history/microhistory/
+  longue_duree/annales_school、ancient_history/
+  medieval_history/early_modern_history/contemporary_history、
+  colonial_history/slavery_history/labor_history/
+  womens_history/gender_history/environmental_history/
+  military_history/legal_history/religious_history、
+  heritage_studies/museum_studies/museology/historic_preservation、
+  prosopography/biography_studies/historical_atlas/
+  historical_gazetteer/cliometrics/quantitative_history、
+  holocaust_studies/genocide_history/memory_politics/
+  transitional_justice_history、historical_demography/
+  parish_registers_history/census_history 等
+  1480 词全零，genealogy 已钉家谱面、heraldry 已钉
+  纹章面、archaeology 已钉考古面、numismatics 已钉
+  钱币面均不覆盖过去与史学本身；歧义词仅编译器、
+  构建、运行时与 vendored 义（history 本身仅增长、
+  哈希表与弱缓存历史，record/source/memory/era/past/
+  present/event/evidence/fact/theory/method/catalog/
+  register/index/story/truth/origin/change/cause/
+  effect/account/letter/paper/map/name/text/time/
+  year/age/state/family/custom/collection/copy
+  计数见脚本 WORD_TOTALS）；史学工具走 SA extern
+  宿主契约，不带史学库）
 - scripts/ocaml_vexillology_library_surface_audit.py 前端自身
   OCaml 既有旗帜学库缺席面（全部 443 个跟踪 .ml 对
   vexillology/vexillologist/flagpole/flagstaff/ensign、
