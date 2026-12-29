@@ -1067,6 +1067,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   Tast_iterator/Env/Ident/Location/Predef/Types/Path 点号构成
   逐件钉住、余十五单元只在 main、十九命名单元全零、
   非 bin Typedtree 提及 2 文件各 1 次）
+- scripts/ocaml_backend_units_surface_audit.py 前端自身
+  bytecomp/optcomp 后端单元面（52 个命名后端单元 48 个
+  bin 全零，Closure/Inlining/Split/Emit 各 1 且全在 dce
+  注释、从不点号/引号/open；小写 lambda 仅 main 注释 1，
+  bytecomp/optcomp/middle_end 与库拼写全零，前端停在
+  Typedtree 层不依赖 stock 后端管线）
 - scripts/ocaml_source_surface_audit.py 跟踪 OCaml 源码面（.ml/.mli
   普查与五树分布、小写蛇形命名、camlinternal 三件例外、bin 恰三件）
 - scripts/ocaml_str_surface_audit.py 前端自身 Str 面

@@ -145,6 +145,7 @@ jobs:
           python3 scripts/ocaml_event_surface_audit.py
           python3 scripts/ocaml_notty_uutf_surface_audit.py
           python3 scripts/ocaml_compiler_libs_surface_audit.py
+          python3 scripts/ocaml_backend_units_surface_audit.py
           python3 scripts/ocaml_source_surface_audit.py
           python3 scripts/ocaml_str_surface_audit.py
           python3 scripts/ocaml_string_surface_audit.py
