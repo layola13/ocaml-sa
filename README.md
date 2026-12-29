@@ -1000,6 +1000,14 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   arity 3 两路 19；0 路最宽 arity 3、1 路最宽 5，
   arity 6 以上 7 条全是两路 u64 加 ptr、最宽 12 参
   spawn_command_ext，宽签名必是缓冲签名）
+- scripts/family_lane_count_joint_contract_audit.py
+  extern family 乘路数联合普查（39 family 乘路数
+  0/1/2/3 共 156 格只有 53 格有人，3 路整列空；
+  28 个 mono 路数 family 覆盖 59 条但 22 个是单例，
+  多出口 mono 只有 math 20 条一路、std_fs 7 条两路、
+  signal 4 条零路等六家；std_net/fs/pty 全拆 1/2 路
+  且两路众数；只有 term/thr/unix 跨三档，env 与
+  std_process 跳过一路整档 0/2 分裂）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
