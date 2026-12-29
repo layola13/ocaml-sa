@@ -933,6 +933,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   格只有 57 格有人、term 最宽 4 种首参、u32 只在 term 居
   首一次、u16 从不居首；27 家族单一首参覆盖 51 条但 22
   个是单例、fs/std_net 各两种首参整族可覆盖）
+- scripts/family_last_param_joint_contract_audit.py extern
+  家族与末参类型联合普查（39 家族乘 8 种末参含零参档 312
+  格只有 61 格有人、fs/pty/thr/unix 并列最宽 4 种末参、
+  u16 只在 pty 居末一次；27 家族单一末参覆盖 50 条但 22
+  个是单例、末参 ptr 54 条比首参 48 还多、u64 29 比首参
+  42 少，句柄居首、缓冲居尾）
 - scripts/fd_io_contract_audit.py fd 读写/close 契约
   （sa_fd_read/write/close 吃裸 fd 非 fd+1000000、read/write
   放 GIL 并紧贴取 errno、close 不放 GIL 宿主挂死带全 VM、
