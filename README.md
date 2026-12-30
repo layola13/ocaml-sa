@@ -1154,6 +1154,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   bounce_in 钳制、dup 陈旧 errno 守卫）
 - scripts/fixture_pair_surface_audit.py 配对夹具不落单（.mli/.ml、
   unix_probes .sa/.out 与生成器/run 名单、snapshot 期望）
+- scripts/flatten_sh_surface_audit.py flatten 两代脚本承重面
+  （HEAD/REF 校验、前缀 sed、探针桩断言与 ENOSYS 清单逐行钉死）
 - scripts/fn_limit_linker_knob_claim_audit.py 函数上限与
   链接器开关声称与前端、splitter 一致
 - scripts/fork_spawn_pipe_close_contract_audit.py fork/spawn/
