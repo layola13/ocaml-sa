@@ -27,5 +27,20 @@ Acceptance gates:
 3. ococ --version/--help in Chrome exit0 (BROWSER_OK).
 4. Memory reported split: linear span / nonzero pages / browser RSS.
 
+FS layer (browser-opfs-fs23-static, 2026-12-30): opfs-fs.mjs
+implements the FS 23 extern surface (open/exists/stat/lstat/fstat,
+dir entries snapshot, dup/dup2/fcntl/pipe, seek/truncate/sync,
+rename/mkdir/rmdir/remove, canonicalize, cwd, winsize/isatty shapes)
+with the semantics table's return conventions. OPFS traversal and
+createSyncAccessHandle are async while guest externs are synchronous,
+so the worker preloads the OPFS tree at start and keeps a sync handle
+per existing file (writes go through synchronously); files/dirs
+created during the run queue an async persist drained by flushAsync()
+after main returns. Symlinks/hard links refuse loudly (ENOSYS, OPFS
+has none), NONBLOCK open refuses EINVAL, O_PATH gives a metadata fd.
+host.mjs takes opts.makeFs for this override; the server/CI path
+passes none and is unchanged. Self-test with a fake OPFS tree:
+node scripts/wasm-browser/opfs-fs.test.mjs (63 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
-net externs (no fake success).
+net externs (no fake success), Chrome BROWSER_OK run.

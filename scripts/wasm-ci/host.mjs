@@ -220,6 +220,19 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
 
 
+  // Browser FS override (scripts/wasm-browser/opfs-fs.mjs): when the
+  // worker supplies makeFs, its externs replace the in-memory FS
+  // above wholesale. Server/CI path passes no makeFs and is unchanged.
+  if (opts.makeFs) {
+    Object.assign(host, opts.makeFs({
+      mem, readStr, readBytes, allocDesc,
+      setErrno: (e) => { host._errno = e; },
+      writeOut, writeErr,
+      readStdin: opts.readStdin, unreadStdin: opts.unreadStdin,
+      winsize: opts.winsize, terminal: !!opts.terminal,
+    }));
+  }
+
   for (const n of ["sa_time_instant_ns","sa_time_cpu_ns","sa_time_unix_ns","sa_time_sleep_ns","sa_crypto_random_bytes","sa_env_get","sa_signal_pending","sa_modstate_get_u64","sa_modstate_set_u64","mmap","mprotect","memset","memmove","memcmp"]) {
     const orig = host[n]; let c=0;
     if (orig) host[n]=(...a)=>{ c++; if(c<=5||c%100000===0) writeErr("[cnt] "+n+" #"+c+" "+a.map(String).join(",")+"\n"); return orig(...a); };

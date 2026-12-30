@@ -3,6 +3,7 @@
 // main thread and buffered here; an empty buffer reads as EOF.
 // Glue entry shape pinned with xiaohuoche cluster115 (646edb76):
 // instantiateSaWasm(bytes|WebAssembly.Module, host).
+import { BrowserFs } from "./opfs-fs.mjs";
 
 let stdinBuf = new Uint8Array(0);
 let winsize = { cols: 80, rows: 24 };
@@ -19,6 +20,11 @@ function readStdin() {
   const out = stdinBuf;
   stdinBuf = new Uint8Array(0);
   return out; // empty = EOF, exact for batch runs; see README limitation
+}
+function unreadStdin(bytes) { // guest read less than queued: put back
+  const next = new Uint8Array(bytes.length + stdinBuf.length);
+  next.set(bytes); next.set(stdinBuf, bytes.length);
+  stdinBuf = next;
 }
 
 async function opfsRoot() {
@@ -53,7 +59,14 @@ self.onmessage = async (ev) => {
   try {
     const root = await opfsRoot();
     const probe = await opfsProbe(root);
-    self.postMessage({ type: "opfs-ok", probe, winsize });
+    // FS 23 layer: preload OPFS tree (async) so guest externs can be
+    // synchronous; new files persist via flushAsync after main.
+    const fs = new BrowserFs();
+    await fs.preloadOpfs(root);
+    fs.persistQueue.push({ kind: "mkdir", path: "/home" },
+      { kind: "mkdir", path: "/home/ococ" });
+    self.postMessage({ type: "opfs-ok", probe, winsize,
+      fsFiles: fs.files.size, fsDirs: fs.dirs.size });
     // Streaming compile: no whole-file Buffer residency (server peak lesson).
     const module = await WebAssembly.compileStreaming(fetch(wasmUrl));
     const glue = await import(msg.glueUrl);
@@ -64,13 +77,19 @@ self.onmessage = async (ev) => {
       env: { HOME: "/home/ococ" },
       writeOut: (s) => self.postMessage({ type: "stdout", s }),
       writeErr: (s) => self.postMessage({ type: "stderr", s }),
-      readStdin,
+      readStdin, unreadStdin,
+      winsize: () => winsize,
+      terminal: !!msg.terminal,
+      makeFs: (ctx) => fs.externs(ctx),
     });
     api = await glue.instantiateSaWasm(module, host);
     const linearMiB = api.instance.exports.memory.buffer.byteLength / 1048576;
     self.postMessage({ type: "instantiated", linearMiB });
-    const rc = api.main ? api.main() : 0;
-    self.postMessage({ type: "exit", rc, linearMiB });
+    let rc = 0;
+    try { rc = api.main ? api.main() : 0; }
+    catch (e) { if (e && e.exitCode !== undefined) rc = e.exitCode; else throw e; }
+    const persisted = await fs.flushAsync();
+    self.postMessage({ type: "exit", rc, linearMiB, persisted });
   } catch (e) {
     self.postMessage({ type: "error", message: String(e && e.stack || e) });
   }
