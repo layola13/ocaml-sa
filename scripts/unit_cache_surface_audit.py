@@ -29,6 +29,9 @@ Pinned, 2026-12-31:
 - torn entries: every .unit halved or emptied, frontend
   cache dropped, recompute byte-identical to before;
 - worker type error refuses with the official diagnostic;
+- EXPECTED_TOTAL 18 pinned with its case-total gate (red
+  probe 2026-12-31: deleting the cold/cacheless/interface
+  build-rc checks, 18 to 15, left this audit green);
 - summary line and exit shape exact;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -139,6 +142,10 @@ check("worker type error official diagnostic exact",
           'r.returncode != 0' in code
       and 'and "has type bool" in r.stderr, '
           'r.stderr[-300:])' in code)
+check("case total pinned exact",
+      "EXPECTED_TOTAL = 18" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code)
 check("summary and exit shape exact",
       'print("unit-cache: %d passed, %d failed" % '
       '(passed, len(failed)))' in code

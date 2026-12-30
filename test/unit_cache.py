@@ -21,6 +21,11 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_unit_cache")
+# 18 named checks: the total is pinned so a dropped check (the
+# build-rc checks are not individually named by the surface
+# audit) fails the gate instead of passing with fewer claims
+# about cache scope and honesty.
+EXPECTED_TOTAL = 18
 passed, failed = 0, []
 
 
@@ -195,6 +200,11 @@ def main():
     check("worker type error refuses", r.returncode != 0
           and "has type bool" in r.stderr, r.stderr[-300:])
 
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
+        print("FAIL case total %d != %d"
+              % (passed + len(failed) - 1, EXPECTED_TOTAL))
     print("unit-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
