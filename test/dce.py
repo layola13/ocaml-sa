@@ -26,6 +26,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "dce")
 os.makedirs(WORK, exist_ok=True)
 
+# The case roster is pinned: deleting a case must fail loudly,
+# not shrink the gate to fewer shapes that still read green.
+EXPECTED_CASES = 15
+
 CASES = {
     # A dead function and everything only it mentioned.
     "dead_fn": ("""
@@ -869,6 +873,8 @@ def check_entry_counterexamples(fails):
 
 def main():
     fails = []
+    if len(CASES) != EXPECTED_CASES:
+        fails.append(f"case total {len(CASES)} != {EXPECTED_CASES}")
     check_reload_counterexamples(fails)
     check_entry_counterexamples(fails)
     for name, (source, absent, present) in sorted(CASES.items()):

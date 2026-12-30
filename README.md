@@ -758,6 +758,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （删引用杀子树、恢复复活、cached 与 uncached 字节全等、split index
   与 text 同 chunk、stale index 拒用、packed widths、torn summaries、
   warmer/cmi stamp/meta index 矩阵逐行钉）
+- scripts/dce_surface_audit.py test/dce 死代码消除门
+  （15 例名册与总数钉、stock 差分、absent/present 针、shadow
+  frame/outlined/shared 非零、overflow 与 guard 段逐行钉）
 - scripts/content_digest_surface_audit.py test/content_digest 摘要身份门
 - scripts/dep_order_surface_audit.py test/dep_order 链接顺序门
 - scripts/comdat_guard_surface_audit.py test/comdat_guard ELF 守卫门
