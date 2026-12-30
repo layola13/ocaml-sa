@@ -34,7 +34,10 @@ Pinned, 2026-12-31:
   intact, failed calibration removes the mode;
 - slice calibration thresholds exact (slices, median
   work, both phases, minors inside, cycles);
-- suite case collection, SKIP and --only filtering;
+- suite case collection, SKIP and --only filtering, plus
+  per-suite EXPECTED_SUITE_COUNTS pins (pressure 8, gc 13,
+  corpus 122, threads 23 after SKIP; --only exempt) so a
+  deleted program cannot shrink the gate silently;
 - churn-stack scale-down only under every mode;
 - verbose quiet for spawn/fork cases only;
 - differential: stdout, exit code and stderr (GC lines
@@ -165,6 +168,13 @@ check("case collection exact",
       in code
       and "if name in SKIP or (A.only and A.only not in name): "
           "continue" in code)
+check("suite count gate exact",
+      'EXPECTED_SUITE_COUNTS = {"pressure": 8, "gc": 13, '
+      '"corpus": 122, "threads": 23}' in code
+      and "if not A.only and len(mine) != "
+          "EXPECTED_SUITE_COUNTS[suite]:" in code
+      and any("without updating EXPECTED_SUITE_COUNTS" in l
+              for l in code))
 check("churn scale-down exact",
       'if name == "threads/19_churn_stack" and mode == "every":'
       in code

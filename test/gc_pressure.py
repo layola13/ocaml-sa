@@ -95,6 +95,13 @@ SUITES = {"pressure": "test/gc_pressure", "gc": "test/gc",
 # runner retries; both keep their home in test/threads/run.py rather
 # than getting a second, weaker reading here.
 SKIP = {"threads/21_exit_semantics", "threads/13_socket_server"}
+# Per-suite case counts after SKIP, pinned so deleting a pressure,
+# GC, corpus or threads program cannot shrink the gate silently
+# (red probe 2026-12-31: a 7-case pressure subset had no expected
+# count to trip and would have greened).  Adding a program means
+# bumping its suite here in the same commit.  An explicit --only
+# subset is exempt: that shrink is the operator's stated intent.
+EXPECTED_SUITE_COUNTS = {"pressure": 8, "gc": 13, "corpus": 122, "threads": 23}
 GC_LINE = re.compile(rb"^ocaml-sa gc: (?:collect|minor|major|compact)\b.*$", re.M)
 
 ap = argparse.ArgumentParser()
@@ -260,10 +267,16 @@ let () =
 # --- suites ----------------------------------------------------------
 cases = []
 for suite in A.suite.split(","):
+    mine = []
     for src in sorted((HERE / SUITES[suite]).glob("*.ml")):
         name = f"{suite}/{src.stem}"
         if name in SKIP or (A.only and A.only not in name): continue
-        cases.append((suite, name, src))
+        mine.append((suite, name, src))
+    if not A.only and len(mine) != EXPECTED_SUITE_COUNTS[suite]:
+        sys.exit(f"FAILED: suite {suite} has {len(mine)} cases, "
+                 f"expected {EXPECTED_SUITE_COUNTS[suite]} -- a program was "
+                 f"added or deleted without updating EXPECTED_SUITE_COUNTS")
+    cases += mine
 
 with ThreadPoolExecutor(A.jobs) as ex:
     builds = list(ex.map(lambda c: (c, build(c[2], WORK / c[1])), cases))
