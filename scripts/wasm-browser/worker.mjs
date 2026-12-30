@@ -1,9 +1,25 @@
 // Browser worker: owns the wasm instance and OPFS sync handles.
+// No SAB (user ruling 2026-12-30): stdin bytes are pre-posted by the
+// main thread and buffered here; an empty buffer reads as EOF.
 // Glue entry shape pinned with xiaohuoche cluster115 (646edb76):
 // instantiateSaWasm(bytes|WebAssembly.Module, host).
-import { assertCrossOriginIsolated, sabRequest, KIND_STDIN } from "./sab-bridge.mjs";
 
-assertCrossOriginIsolated();
+let stdinBuf = new Uint8Array(0);
+let winsize = { cols: 80, rows: 24 };
+
+function pushStdin(data) {
+  const bytes = typeof data === "string"
+    ? new TextEncoder().encode(data) : new Uint8Array(data);
+  const next = new Uint8Array(stdinBuf.length + bytes.length);
+  next.set(stdinBuf); next.set(bytes, stdinBuf.length);
+  stdinBuf = next;
+}
+
+function readStdin() {
+  const out = stdinBuf;
+  stdinBuf = new Uint8Array(0);
+  return out; // empty = EOF, exact for batch runs; see README limitation
+}
 
 async function opfsRoot() {
   if (!navigator.storage || !navigator.storage.getDirectory) {
@@ -27,22 +43,28 @@ async function opfsProbe(root) {
 }
 
 self.onmessage = async (ev) => {
-  const { sab, wasmUrl, argv } = ev.data;
+  const msg = ev.data || {};
+  if (msg.type === "stdin") { pushStdin(msg.data); return; }
+  if (msg.type === "winsize") { winsize = msg.winsize; return; }
+  if (msg.type !== "start") return;
+  const { wasmUrl, argv } = msg;
+  if (msg.winsize) winsize = msg.winsize;
+  if (msg.stdin) pushStdin(msg.stdin);
   try {
     const root = await opfsRoot();
     const probe = await opfsProbe(root);
-    self.postMessage({ type: "opfs-ok", probe });
+    self.postMessage({ type: "opfs-ok", probe, winsize });
     // Streaming compile: no whole-file Buffer residency (server peak lesson).
     const module = await WebAssembly.compileStreaming(fetch(wasmUrl));
-    const glue = await import(ev.data.glueUrl);
-    const { makeOcamlSaHost } = await import(ev.data.hostUrl);
+    const glue = await import(msg.glueUrl);
+    const { makeOcamlSaHost } = await import(msg.hostUrl);
     let api = null;
     const host = makeOcamlSaHost(() => api, {
       argv: argv || ["ococ", "--version"],
       env: { HOME: "/home/ococ" },
       writeOut: (s) => self.postMessage({ type: "stdout", s }),
       writeErr: (s) => self.postMessage({ type: "stderr", s }),
-      readStdin: () => sabRequest(sab, KIND_STDIN),
+      readStdin,
     });
     api = await glue.instantiateSaWasm(module, host);
     const linearMiB = api.instance.exports.memory.buffer.byteLength / 1048576;
