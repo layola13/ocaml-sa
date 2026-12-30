@@ -98,6 +98,17 @@ into readings.env -- a missing result line is caught by
 readings-account in the summary step, which exits red when
 the readings shape is complete).
 
+Artifact/readings shape added 2026-12-31: release readings.env
+produced keys pinned exactly with the notes step's consumed
+set checked against them, asset+sha256 in both upload
+branches with the xz round-trip, smoke version against
+OCOC_TAG, and ci's backend clone-dir short form.  The same
+round found this audit red on the branch: the probe evidence
+greps were anchored in 452a208 without updating the
+seventeen-line inventory above, so the pin failed on the very
+drift it exists to catch -- inventory updated to the anchored
+forms.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -367,22 +378,80 @@ check("probe || true lines exactly the seventeen informational",
           'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero"'
           ' "$B/run-$name.log" | head -20 || true',
           'grep "^\\[result\\]" "$B/run-$name.log" >> "$B/readings.env" || true',
-          'grep "stream compile" "$B/run-$name.log" >> "$B/readings.env" || true',
-          'grep "after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true',
+          'grep "^\\[mem\\] stream compile" "$B/run-$name.log"'
+          ' >> "$B/readings.env" || true',
+          'grep "^\\[mem\\] after release bytes" "$B/run-$name.log"'
+          ' >> "$B/readings.env" || true',
           'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes"'
           ' "$B/run-liftoff.log" | head -20 || true',
           'grep "^\\[result\\]" "$B/run-liftoff.log" >> "$B/readings.env" || true',
-          'grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true',
+          'grep "^\\[mem\\] after release bytes" "$B/run-liftoff.log"'
+          ' >> "$B/readings.env" || true',
           'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes"'
           ' "$B/run-module.log" | head -20 || true',
           'grep "^\\[result\\]" "$B/run-module.log" >> "$B/readings.env" || true',
-          'grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true',
+          'grep "^\\[mem\\] after release bytes" "$B/run-module.log"'
+          ' >> "$B/readings.env" || true',
           'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes"'
           ' "$B/run-module-liftoff.log" | head -20 || true',
           'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true',
-          'grep "after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true'],
+          'grep "^\\[mem\\] after release bytes" "$B/run-module-liftoff.log"'
+          ' >> "$B/readings.env" || true'],
       repr([line.strip() for line in probe_code.splitlines()
             if "|| true" in line]))
+
+# Artifact/readings shape (2026-12-31): the release notes step
+# sources readings.env under set -u, so a key the notes expand
+# but no step produced kills the notes step after the whole
+# compile, and a key produced twice silently overrides on
+# source.  Pin the produced key list exactly, the notes'
+# consumed set against it (FN_LIMIT_USED is consumed by the
+# shell conditional before the heredoc; ASSET/BACKEND_SHA/
+# GITHUB_SHA are env, FN_TEXT/SEPARATE/VERSION/WARNINGS are
+# locals), the asset+sha256 pair in both upload branches, the
+# xz round-trip verification, the smoke version string against
+# OCOC_TAG, and ci's backend clone-dir short form (the release
+# side was pinned by release_recipe_audit, ci's was not).
+rel_produced = re.findall(r'echo "([A-Z][A-Z0-9_]*)=', rel_code)
+check("release readings.env keys exactly the seventeen, no dupes",
+      rel_produced == ["RUNNER_NPROC", "RUNNER_MEM_MIB",
+                       "RUNNER_DISK_FREE_GIB", "SRC_ML_COUNT",
+                       "FN_LIMIT_USED", "COMPILE_DEFAULT_WALL_S",
+                       "COMPILE_FINAL_WALL_S", "MEM_PEAK_USED_MIB",
+                       "MEM_BASELINE_USED_MIB", "TIME_MAX_RSS_KB",
+                       "SA_BYTES", "BINARY_BYTES",
+                       "STRIPPED_BYTES", "STRIPPED_SHA256",
+                       "XZ_WALL_S", "XZ_BYTES", "XZ_SHA256"],
+      repr(rel_produced))
+rel_notes = rel_code.split("写 release 说明", 1)[1].split(
+    "用 GITHUB_TOKEN", 1)[0]
+rel_consumed = sorted(set(re.findall(
+    r"\$\{([A-Z][A-Z0-9_]*)\}", rel_notes)))
+check("release notes consume exactly produced minus FN_LIMIT_USED"
+      " plus env/locals",
+      rel_consumed == sorted(
+          [k for k in rel_produced if k != "FN_LIMIT_USED"]
+          + ["ASSET", "BACKEND_SHA", "FN_TEXT", "GITHUB_SHA",
+             "SEPARATE", "VERSION", "WARNINGS"])
+      and 'if [ "$FN_LIMIT_USED" = 4900 ]' in rel_notes,
+      repr(rel_consumed))
+check("release uploads asset+sha256 in both branches, xz verified",
+      rel_code.count('"$B/$ASSET" "$B/$ASSET.sha256"') == 2
+      and 'sha256sum "$ASSET" > "$ASSET.sha256"' in rel_code
+      and 'xz -t "$ASSET"' in rel_code
+      and "xz -dc" in rel_code)
+rel_tag = re.search(r"OCOC_TAG:\s*\S+-(0\.1\.\d+)", rel)
+check("release smoke version string matches OCOC_TAG version",
+      rel_tag is not None
+      and 'grep -q "opencode-fast %s" "$B/help.out"'
+      % rel_tag.group(1) in rel_code)
+ci_backend = re.search(r"BACKEND_SHA: ([0-9a-f]{40})", ci)
+check("ci backend clone dirs use the pin short form",
+      ci_backend is not None
+      and set(re.findall(r"ocaml-sci-([0-9a-f]+)", ci_code))
+      == {ci_backend.group(1)[:7]}
+      and 'git checkout "$BACKEND_SHA"' in ci_code
+      and "test -x _build/default/bin/main.exe" in ci_code)
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
