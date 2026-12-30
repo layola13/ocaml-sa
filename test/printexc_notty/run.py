@@ -39,6 +39,16 @@ LIB_SOURCES = [
     "libraries/notty/notty_unix.mli", "libraries/notty/notty_unix.ml",
 ]
 
+# Roster pins (2026-12-31): the four cases are referenced by
+# hardcoded name, so a fifth .ml landing here was silently never
+# run, a mistyped only selector ran zero cases and exited 0, and
+# asking for pty alone silently skipped the winsize case because
+# unix_io had not been built. The roster and selector set now die
+# before any build, and pty builds unix_io itself when needed.
+EXPECTED_CASES = {"core", "unix_io", "deviations", "tcattr"}
+EXPECTED_CASE_COUNT = 4
+SELECTORS = EXPECTED_CASES | {"pty"}
+
 passed = failed = 0
 
 
@@ -153,8 +163,15 @@ def pty_run(prog, rows, cols, send=b""):
 
 
 def main():
-    os.makedirs(WORK, exist_ok=True)
     only = sys.argv[1:]
+    cases = sorted(f[:-3] for f in os.listdir(CASES)
+                   if f.endswith(".ml"))
+    bad = [n for n in only if n not in SELECTORS]
+    if cases != sorted(EXPECTED_CASES) \
+            or len(EXPECTED_CASES) != EXPECTED_CASE_COUNT or bad:
+        print(f"FAIL roster cases {cases} unknown-only {bad}")
+        return 1
+    os.makedirs(WORK, exist_ok=True)
     ours = {}
     for name in ("core", "unix_io"):
         if not only or name in only:
@@ -167,10 +184,13 @@ def main():
                     b"Term.create ok\n")
             report(r.stdout == want and r.returncode == 0, "deviations",
                    repr(r.stdout[:200]))
-    if (not only or "pty" in only) and ours.get("unix_io"):
-        out, code, _, _ = pty_run(ours["unix_io"], 41, 123)
-        report(b"stdout winsize: Some (123,41)" in out and code == 0,
-               "winsize on a 123x41 pty", repr(out[:160]))
+    if not only or "pty" in only:
+        prog = ours.get("unix_io") or build_ours("unix_io")
+        if prog:
+            out, code, _, _ = pty_run(prog, 41, 123)
+            report(b"stdout winsize: Some (123,41)" in out
+                   and code == 0,
+                   "winsize on a 123x41 pty", repr(out[:160]))
     if not only or "tcattr" in only:
         prog, ref = build_ours("tcattr"), build_ref("tcattr")
         if prog and ref:

@@ -34,6 +34,14 @@ WORK = os.path.join(HERE, "_smoke")
 os.makedirs(WORK, exist_ok=True)
 FAIL = []
 
+# Roster pins (2026-12-31): the five programs are referenced by
+# hardcoded name, so a sixth .ml landing here was silently never
+# run, and a mistyped only selector matched no block, printed
+# FAILURES: none and exited 0. Both now die before any build.
+EXPECTED_PROGRAMS = {"signals", "termios", "real", "pty", "refusals"}
+EXPECTED_PROGRAM_COUNT = 5
+SELECTORS = {"", "signals", "termios", "real", "refusals"}
+
 
 def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (("  " + detail) if detail else ""))
@@ -126,6 +134,14 @@ def run_pty(prog, mode, *args):
 
 def main():
     only = sys.argv[1] if len(sys.argv) > 1 else ""
+    programs = sorted(f[:-3] for f in os.listdir(HERE)
+                      if f.endswith(".ml"))
+    if programs != sorted(EXPECTED_PROGRAMS) \
+            or len(EXPECTED_PROGRAMS) != EXPECTED_PROGRAM_COUNT \
+            or only not in SELECTORS:
+        print(f"FAIL roster programs {programs} "
+              f"unknown-only {only!r}")
+        return 1
 
     if only in ("", "signals"):
         src = os.path.join(HERE, "signals.ml")

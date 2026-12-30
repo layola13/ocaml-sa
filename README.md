@@ -795,6 +795,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （corpus/neg/uncaught/projects/examples 与 stock 字节对比、
   WANT 22 条诊断、snapshot 字节相同、32 个 python harness 名册、
   末尾 fail 门逐行钉）
+- scripts/subharness_roster_surface_audit.py 三个子 harness
+  名册门（threads 25 例加 smoke 5 例、signals 5 例、
+  printexc_notty 4 例加 pty，未知 only 选择子响亮拒绝）
 - scripts/dce_scale_surface_audit.py test/dce_scale DCE 规模
   读数脚本（vanish/stay 收缩断言、stats 解析、与 stock 差分、
   五形状名册逐行钉）

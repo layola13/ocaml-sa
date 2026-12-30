@@ -17,14 +17,27 @@ WORK=os.path.join(ROOT,"test/_work/threads")
 # case matches stock whole and the entry is gone rather than
 # narrowed.
 KNOWN={}
+# Roster pins (2026-12-31): the case list is a dynamic listdir, so a
+# deleted case used to shrink the gate silently, an extra smoke file
+# was never run, an orphan KNOWN entry lingered, and a mistyped only
+# selector ran zero cases and exited 0. All four now die before any
+# build, naming both counts.
+EXPECTED_CASES=25
+SMOKE=("smoke1","smoke2","smoke3","plain","exit1")
+EXPECTED_SMOKE=5
 def run(cmd,cwd,t=60):
     try: return subprocess.run(cmd,cwd=cwd,capture_output=True,timeout=t)
     except subprocess.TimeoutExpired as e: return subprocess.CompletedProcess(cmd,-99,e.stdout or b"",(e.stderr or b"")+b"TIMEOUT")
 def main():
+    cases=sorted(f[:-3] for f in os.listdir(HERE) if f.endswith(".ml"))
+    smoke=sorted(f[:-3] for f in os.listdir(os.path.join(ROOT,"test/threads_smoke")) if f.endswith(".ml"))
+    only=sys.argv[1:]
+    bad=[n for n in only if n not in cases and n not in SMOKE]
+    if len(cases)!=EXPECTED_CASES or smoke!=sorted(SMOKE) or len(SMOKE)!=EXPECTED_SMOKE or not set(KNOWN)<=set(cases) or bad:
+        print(f"FAIL roster cases {len(cases)}/{EXPECTED_CASES} smoke {smoke} known-orphans {sorted(set(KNOWN)-set(cases))} unknown-only {bad}")
+        return 1
     shutil.rmtree(WORK,ignore_errors=True); os.makedirs(WORK)
     passed=known=0; failed=[]
-    only=sys.argv[1:]
-    cases=sorted(f[:-3] for f in os.listdir(HERE) if f.endswith(".ml"))
     for name in cases:
         if only and name not in only: continue
         src=os.path.join(HERE,name+".ml")
@@ -63,7 +76,7 @@ def main():
                 if x!=y: print(f"  ref {x[:160]}\n  got {y[:160]}"); break
             if a.stderr!=b.stderr: print(f"  stderr ref {a.stderr[:200]}\n  got {b.stderr[:200]}")
             if len(a.stdout.splitlines())!=len(b.stdout.splitlines()): print(f"  lines {len(a.stdout.splitlines())}/{len(b.stdout.splitlines())} tail {b.stdout.splitlines()[-2:] if b.stdout else []}")
-    for name in ("smoke1","smoke2","smoke3","plain","exit1"):
+    for name in SMOKE:
         if only and name not in only: continue
         od=os.path.join(WORK,name); os.makedirs(od,exist_ok=True)
         r=run([os.path.join(ROOT,"compile.sh"),os.path.join(ROOT,"test/threads_smoke",name+".ml"),"-o",od+"/p"],od,300)

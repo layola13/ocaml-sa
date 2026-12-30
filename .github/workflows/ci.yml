@@ -78,6 +78,7 @@ jobs:
           python3 scripts/stdlib_sweep_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py
           python3 scripts/run_tests_surface_audit.py
+          python3 scripts/subharness_roster_surface_audit.py
           python3 scripts/dce_scale_surface_audit.py
           python3 scripts/catalog_raw_surface_audit.py
           python3 scripts/cli_harness_surface_audit.py
