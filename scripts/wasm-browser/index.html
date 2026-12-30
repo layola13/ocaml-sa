@@ -21,14 +21,20 @@ try {
     () => show(gate.timeout()), probe.timeoutMs);
   const worker = new Worker("./worker.mjs", { type: "module" });
   worker.onmessage = (ev) => {
-    log(JSON.stringify(ev.data));
+    // Log line truncated: a spewing guest must not grow the DOM
+    // without bound (gate caps the evidence the same way).
+    const line = JSON.stringify(ev.data) ?? String(ev.data);
+    log(line.length > 500
+      ? line.slice(0, 500) + "...[truncated " + line.length + " chars]"
+      : line);
     const v = gate.feed(ev.data);
     if (v) { clearTimeout(timer); show(v); }
   };
   worker.onerror = (e) => {
-    log("worker error: " + e.message);
+    const message = e.message || "worker error event with no message";
+    log("worker error: " + message);
     clearTimeout(timer);
-    show(gate.feed({ type: "error", message: e.message }));
+    show(gate.feed({ type: "error", message }));
   };
   worker.postMessage(probe.start);
 } catch (e) {

@@ -103,5 +103,22 @@ value, a thrown exitCode property, or the glue-wrapped message
 tail (the wrap drops the property, server-proven). Self-test:
 node scripts/wasm-browser/contract.test.mjs (39 checks).
 
+Gate messages (browser-gate-messages-static, 2026-12-30): the
+worker-to-main direction is validated like every other boundary.
+gate.mjs used to trust whatever the worker posted: unknown message
+types were silently ignored, stdout/stderr payloads were
+string-coerced into the banner check, opfs-ok/instantiated lit
+their stages with no fields checked, and an exit with no
+linearMiB/persisted, a non-integer rc, or memory readings that
+shrink (wasm memory only grows) still read BROWSER_OK. Now every
+message is checked against the shape worker.mjs actually posts —
+probe string, winsize, fs counts, finite non-negative linearMiB
+reconciling between instantiated and exit, integer rc, persisted
+count — duplicates and out-of-order stages refuse, guest output is
+capped (1M chars), an OPFS flushError on the error path surfaces in
+the verdict instead of vanishing, and index.html truncates its log
+lines the same way. Self-test:
+node scripts/wasm-browser/gate.test.mjs (40 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

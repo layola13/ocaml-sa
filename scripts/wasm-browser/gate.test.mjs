@@ -6,12 +6,19 @@ const check = (name, cond) => {
   n++;
   if (!cond) { bad++; console.log("FAIL", name); }
 };
-const version = () => makeGate({ expect: /opencode v[0-9]/ });
+const version = (opts = {}) =>
+  makeGate({ expect: /opencode v[0-9]/, ...opts });
+// Message shapes exactly as worker.mjs posts them.
+const opfsOk = { type: "opfs-ok", probe: "opfs-ok",
+  winsize: { cols: 80, rows: 24 }, fsFiles: 3, fsDirs: 2 };
+const instantiated = { type: "instantiated", linearMiB: 54.75 };
+const exitOk = { type: "exit", rc: 0, linearMiB: 56.5,
+  linearBeforeMiB: 54.75, persisted: 2 };
+const stages = (g) => { g.feed(opfsOk); g.feed(instantiated); return g; };
 const full = (g, out = "opencode v2.6.6\n") => {
-  g.feed({ type: "opfs-ok" });
-  g.feed({ type: "instantiated" });
+  stages(g);
   g.feed({ type: "stdout", s: out });
-  return g.feed({ type: "exit", rc: 0 });
+  return g.feed(exitOk);
 };
 
 check("full run is BROWSER_OK", full(version()).marker === "BROWSER_OK");
@@ -21,62 +28,168 @@ check("rc0 with wrong stdout fails",
   full(version(), "hello\n").ok === false);
 check("missing opfs-ok fails", (() => {
   const g = version();
-  g.feed({ type: "instantiated" });
   g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
-  const v = g.feed({ type: "exit", rc: 0 });
+  const v = g.feed(exitOk);
   return !v.ok && v.reasons.join().includes("opfs-ok");
 })());
 check("missing instantiated fails", (() => {
   const g = version();
-  g.feed({ type: "opfs-ok" });
+  g.feed(opfsOk);
   g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
-  return !g.feed({ type: "exit", rc: 0 }).ok;
+  const v = g.feed(exitOk);
+  return !v.ok && v.reasons.join().includes("instantiated");
 })());
 check("nonzero rc fails even with banner", (() => {
-  const g = version();
-  g.feed({ type: "opfs-ok" }); g.feed({ type: "instantiated" });
+  const g = stages(version());
   g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
-  return !g.feed({ type: "exit", rc: 1 }).ok;
+  return !g.feed({ ...exitOk, rc: 1 }).ok;
 })());
 check("stdout split across posts still matches", (() => {
-  const g = version();
-  g.feed({ type: "opfs-ok" }); g.feed({ type: "instantiated" });
+  const g = stages(version());
   g.feed({ type: "stdout", s: "opencode " });
   g.feed({ type: "stdout", s: "v2.6.6\n" });
-  return g.feed({ type: "exit", rc: 0 }).ok;
+  return g.feed(exitOk).ok;
 })());
 check("stderr does not satisfy stdout expectation", (() => {
-  const g = version();
-  g.feed({ type: "opfs-ok" }); g.feed({ type: "instantiated" });
+  const g = stages(version());
   g.feed({ type: "stderr", s: "opencode v2.6.6\n" });
-  return !g.feed({ type: "exit", rc: 0 }).ok;
+  return !g.feed(exitOk).ok;
 })());
 check("worker error is immediate FAIL",
-  version().feed({ type: "error", message: "boom" }).marker ===
-    "BROWSER_FAIL");
+  version().feed({ type: "error", message: "boom", persisted: 0,
+    flushError: null }).marker === "BROWSER_FAIL");
 check("timeout before exit is FAIL naming missing stages", (() => {
   const v = version().timeout();
   return !v.ok && v.reasons.join().includes("opfs-ok");
 })());
 check("timeout after stages names only the wait", (() => {
-  const g = version();
-  g.feed({ type: "opfs-ok" }); g.feed({ type: "instantiated" });
-  const v = g.timeout();
+  const v = stages(version()).timeout();
   return !v.ok && !v.reasons.join().includes("missing stage");
 })());
 check("verdict is final: late exit cannot flip a FAIL", (() => {
   const g = version();
   g.feed({ type: "error", message: "boom" });
-  return g.feed({ type: "exit", rc: 0 }) === null && !g.state.verdict.ok;
+  return g.feed(exitOk) === null && !g.state.verdict.ok;
 })());
 check("no-expect gate still requires stages and rc0", (() => {
-  const g = makeGate();
-  g.feed({ type: "opfs-ok" }); g.feed({ type: "instantiated" });
-  return g.feed({ type: "exit", rc: 0 }).ok;
+  const g = stages(makeGate());
+  return g.feed(exitOk).ok;
 })());
-check("unknown messages ignored, no verdict", (() => {
+
+// Worker -> main message validation: nothing is silently ignored or
+// coerced into the evidence any more.
+check("unknown message type fails loud, not ignored", (() => {
+  const v = version().feed({ type: "progress" });
+  return !v.ok && v.reasons.join().includes("unknown worker message");
+})());
+check("malformed message fails loud",
+  !version().feed(null).ok && !version().feed({}).ok &&
+  !version().feed("exit").ok);
+check("opfs-ok with wrong probe string fails",
+  !version().feed({ ...opfsOk, probe: "ok" }).ok);
+check("opfs-ok with junk winsize fails",
+  !version().feed({ ...opfsOk, winsize: { cols: 0, rows: 24 } }).ok);
+check("opfs-ok with negative fsFiles fails",
+  !version().feed({ ...opfsOk, fsFiles: -1 }).ok);
+check("duplicate opfs-ok fails", (() => {
   const g = version();
-  return g.feed({ type: "progress" }) === null && g.state.verdict === null;
+  g.feed(opfsOk);
+  return !g.feed(opfsOk).ok;
+})());
+check("instantiated before opfs-ok fails out of order",
+  !version().feed(instantiated).ok);
+check("instantiated without linearMiB fails", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  return !g.feed({ type: "instantiated" }).ok;
+})());
+check("instantiated with NaN linearMiB fails", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  return !g.feed({ type: "instantiated", linearMiB: NaN }).ok;
+})());
+check("duplicate instantiated fails", (() => {
+  const g = stages(version());
+  return !g.feed(instantiated).ok;
+})());
+check("stdout number payload refused, not coerced",
+  !stages(version()).feed({ type: "stdout", s: 42 }).ok);
+check("stdout object payload refused, not coerced",
+  !stages(version()).feed({ type: "stdout",
+    s: { toString: () => "opencode v9" } }).ok);
+check("stderr missing payload refused",
+  !stages(version()).feed({ type: "stderr" }).ok);
+check("output over the cap fails", (() => {
+  const g = stages(version({ maxOutputChars: 10 }));
+  return !g.feed({ type: "stdout", s: "x".repeat(11) }).ok;
+})());
+check("output at the cap still passes", (() => {
+  const g = stages(makeGate({ maxOutputChars: 5 }));
+  g.feed({ type: "stdout", s: "12345" });
+  return g.feed(exitOk).ok;
+})());
+check("error flushError surfaces in the verdict", (() => {
+  const v = version().feed({ type: "error", message: "boom",
+    persisted: 1, flushError: "OPFS quota" });
+  return !v.ok && v.reasons.join().includes("OPFS quota");
+})());
+check("error with empty message still fails naming malformed",
+  version().feed({ type: "error", message: "" }).reasons.join()
+    .includes("malformed"));
+check("exit without linearMiB fails (memory account required)", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const { linearMiB, ...rest } = exitOk;
+  return !g.feed(rest).ok;
+})());
+check("exit with shrinking memory fails", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !g.feed({ ...exitOk, linearMiB: 10 }).ok;
+})());
+check("exit linearBeforeMiB not reconciling with instantiated fails",
+  (() => {
+    const g = stages(version());
+    g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+    return !g.feed({ ...exitOk, linearBeforeMiB: 1 }).ok;
+  })());
+check("exit with fractional rc fails", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !g.feed({ ...exitOk, rc: 0.5 }).ok;
+})());
+check("exit with string rc fails", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !g.feed({ ...exitOk, rc: "0" }).ok;
+})());
+check("exit without persisted fails", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const { persisted, ...rest } = exitOk;
+  return !g.feed(rest).ok;
+})());
+check("state carries the reconciled readings", (() => {
+  const g = version();
+  full(g);
+  return g.state.linearMiB === 56.5 && g.state.persisted === 2 &&
+    g.state.opfs.fsFiles === 3;
+})());
+check("global-flag expect does not drift between gates", (() => {
+  const expect = /opencode v[0-9]/g;
+  const a = stages(makeGate({ expect }));
+  a.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const b = stages(makeGate({ expect }));
+  b.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return a.feed(exitOk).ok && b.feed(exitOk).ok;
+})());
+check("junk expect option throws SA_BROWSER_GATE", (() => {
+  try { makeGate({ expect: "opencode" }); return false; }
+  catch (e) { return e.code === "SA_BROWSER_GATE"; }
+})());
+check("junk maxOutputChars throws SA_BROWSER_GATE", (() => {
+  try { makeGate({ maxOutputChars: 0 }); return false; }
+  catch (e) { return e.code === "SA_BROWSER_GATE"; }
 })());
 
 console.log(`gate.test ${n - bad}/${n}`);

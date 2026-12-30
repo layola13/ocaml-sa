@@ -7,11 +7,48 @@
 // rc 0, and stdout matching the caller's expectation (e.g. the
 // version banner for --version). An error message or a timeout is
 // a loud BROWSER_FAIL naming what is missing, never silence.
-export function makeGate({ expect = null } = {}) {
+//
+// Worker -> main messages are validated too (browser-gate-messages-
+// static): protocol.mjs guards main -> worker, query.mjs the URL and
+// contract.mjs glue/host, but the gate used to trust whatever the
+// worker posted. An unknown message type was silently ignored,
+// stdout/stderr payloads were string-coerced into the banner check
+// (a number or object payload pollutes the evidence), opfs-ok and
+// instantiated lit their stages with no fields checked, and an exit
+// with no linearMiB/persisted, a non-integer rc, or memory readings
+// that shrink (wasm memory only grows) still read BROWSER_OK. Every
+// message shape is now checked against what worker.mjs actually
+// posts; anything else is BROWSER_FAIL naming the field. Output is
+// capped so a spewing guest cannot grow the page without bound.
+import { validateWinsize } from "./protocol.mjs";
+
+const DEFAULT_MAX_OUTPUT_CHARS = 1000000;
+
+function badOptions(message) {
+  throw Object.assign(new Error("browser gate: " + message),
+    { code: "SA_BROWSER_GATE" });
+}
+
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const show = (v) => {
+  const s = JSON.stringify(v);
+  return s === undefined ? String(v) : s.slice(0, 80);
+};
+
+export function makeGate({ expect = null,
+  maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = {}) {
+  if (expect !== null && !(expect instanceof RegExp))
+    badOptions("expect must be a RegExp or null, got " + show(expect));
+  if (!Number.isInteger(maxOutputChars) || maxOutputChars < 1)
+    badOptions("maxOutputChars must be a positive integer, got " +
+      show(maxOutputChars));
   const state = {
     opfsOk: false, instantiated: false, stdout: "", stderr: "",
-    verdict: null,
+    opfs: null, linearBeforeMiB: null, linearMiB: null,
+    persisted: null, verdict: null,
   };
+  let outputChars = 0;
   const fail = (reasons) => {
     state.verdict = { ok: false, marker: "BROWSER_FAIL", reasons };
     return state.verdict;
@@ -25,25 +62,110 @@ export function makeGate({ expect = null } = {}) {
   return {
     state,
     feed(msg) {
-      if (state.verdict || !msg || typeof msg.type !== "string") return null;
+      if (state.verdict) return null;
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string")
+        return fail(["malformed worker message: " + show(msg)]);
       switch (msg.type) {
-        case "opfs-ok": state.opfsOk = true; return null;
-        case "instantiated": state.instantiated = true; return null;
-        case "stdout": state.stdout += msg.s || ""; return null;
-        case "stderr": state.stderr += msg.s || ""; return null;
-        case "error":
-          return fail(["worker error: " + (msg.message || "unknown")]);
+        case "opfs-ok": {
+          if (state.opfsOk)
+            return fail(["duplicate opfs-ok; one guest per worker"]);
+          if (msg.probe !== "opfs-ok")
+            return fail(["opfs-ok.probe must be the roundtrip string, got " +
+              show(msg.probe)]);
+          let winsize;
+          try { winsize = validateWinsize(msg.winsize, "opfs-ok.winsize"); }
+          catch (e) { return fail([e.message]); }
+          for (const k of ["fsFiles", "fsDirs"])
+            if (!isCount(msg[k]))
+              return fail(["opfs-ok." + k +
+                " must be a non-negative integer, got " + show(msg[k])]);
+          state.opfsOk = true;
+          state.opfs = { winsize, fsFiles: msg.fsFiles, fsDirs: msg.fsDirs };
+          return null;
+        }
+        case "instantiated": {
+          if (state.instantiated)
+            return fail(["duplicate instantiated; one guest per worker"]);
+          if (!state.opfsOk)
+            return fail(["instantiated before opfs-ok; stages out of order"]);
+          if (!isMiB(msg.linearMiB))
+            return fail(["instantiated.linearMiB must be a finite " +
+              "non-negative number, got " + show(msg.linearMiB)]);
+          state.instantiated = true;
+          state.linearBeforeMiB = msg.linearMiB;
+          return null;
+        }
+        case "stdout":
+        case "stderr": {
+          if (typeof msg.s !== "string")
+            return fail([msg.type + ".s must be a string, got " +
+              show(msg.s) + "; refusing to coerce it into the evidence"]);
+          outputChars += msg.s.length;
+          if (outputChars > maxOutputChars)
+            return fail(["guest output exceeded " + maxOutputChars +
+              " chars on " + msg.type + "; probe output is bounded"]);
+          state[msg.type] += msg.s;
+          return null;
+        }
+        case "error": {
+          const reasons = [];
+          if (typeof msg.message !== "string" || msg.message.length === 0)
+            reasons.push("worker error with malformed message: " +
+              show(msg.message));
+          else reasons.push("worker error: " + msg.message);
+          if (msg.persisted !== undefined && !isCount(msg.persisted))
+            reasons.push("error.persisted must be a non-negative " +
+              "integer, got " + show(msg.persisted));
+          else if (msg.persisted !== undefined)
+            state.persisted = msg.persisted;
+          // The worker flushes OPFS on the error path and posts a
+          // flush failure here; it used to vanish from the verdict.
+          if (msg.flushError !== undefined && msg.flushError !== null) {
+            if (typeof msg.flushError !== "string" ||
+                msg.flushError.length === 0)
+              reasons.push("error.flushError malformed: " +
+                show(msg.flushError));
+            else reasons.push("OPFS flush also failed: " + msg.flushError);
+          }
+          return fail(reasons);
+        }
         case "exit": {
           const reasons = missing().map((s) => "missing stage: " + s);
-          if (msg.rc !== 0) reasons.push("exit rc=" + msg.rc);
-          if (expect && !expect.test(state.stdout))
-            reasons.push("stdout did not match " + expect +
-              " (got " + JSON.stringify(state.stdout.slice(0, 120)) + ")");
+          if (!Number.isInteger(msg.rc))
+            reasons.push("exit.rc must be an integer, got " + show(msg.rc));
+          else if (msg.rc !== 0) reasons.push("exit rc=" + msg.rc);
+          for (const k of ["linearMiB", "linearBeforeMiB"])
+            if (!isMiB(msg[k]))
+              reasons.push("exit." + k + " must be a finite " +
+                "non-negative number, got " + show(msg[k]));
+          if (isMiB(msg.linearMiB) && isMiB(msg.linearBeforeMiB) &&
+              msg.linearMiB < msg.linearBeforeMiB)
+            reasons.push("exit.linearMiB " + msg.linearMiB +
+              " < linearBeforeMiB " + msg.linearBeforeMiB +
+              "; wasm memory only grows, readings are bogus");
+          if (state.instantiated && isMiB(msg.linearBeforeMiB) &&
+              msg.linearBeforeMiB !== state.linearBeforeMiB)
+            reasons.push("exit.linearBeforeMiB " + msg.linearBeforeMiB +
+              " != instantiated.linearMiB " + state.linearBeforeMiB +
+              "; memory account does not reconcile");
+          if (!isCount(msg.persisted))
+            reasons.push("exit.persisted must be a non-negative " +
+              "integer, got " + show(msg.persisted));
+          if (expect) {
+            expect.lastIndex = 0; // a /g expectation must not drift
+            if (!expect.test(state.stdout))
+              reasons.push("stdout did not match " + expect +
+                " (got " + JSON.stringify(state.stdout.slice(0, 120)) + ")");
+          }
           if (reasons.length) return fail(reasons);
+          state.linearMiB = msg.linearMiB;
+          state.persisted = msg.persisted;
           state.verdict = { ok: true, marker: "BROWSER_OK", reasons: [] };
           return state.verdict;
         }
-        default: return null;
+        default:
+          return fail(["unknown worker message type " + show(msg.type) +
+            "; refusing to ignore it"]);
       }
     },
     timeout() {
