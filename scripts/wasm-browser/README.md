@@ -42,5 +42,14 @@ host.mjs takes opts.makeFs for this override; the server/CI path
 passes none and is unchanged. Self-test with a fake OPFS tree:
 node scripts/wasm-browser/opfs-fs.test.mjs (63 checks).
 
+Sleep (2026-12-30, Cluster117 shape): guest poll-class sleeps are a
+fixed 10ms and go through the glue syncDelay (cap 50ms, sleep.mjs);
+whole second-class sleeps (Thread.delay, no-signal sleep/select)
+throw SA_SYNC_DELAY_CAP before waiting — loud unsupported, never
+silently truncated or chunked busy-wait. The shared host takes
+opts.sleepMs for this; its server default now waits the full
+request (the old silent 10s cap is removed). Self-test:
+node scripts/wasm-browser/sleep.test.mjs (10 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

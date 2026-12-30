@@ -116,7 +116,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_signal_ignore: () => 0n, sa_signal_default: () => 0n,
     sa_std_process_id: () => 1n, sa_std_process_parent_id: () => 0n,
     sa_std_process_group_id: () => 1n, sa_std_process_user_id: () => 1000n,
-    sa_time_sleep_ns: (ns) => { const ms = Math.min(Number(ns) / 1e6, 10000); if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return 0n; },
+    // opts.sleepMs overrides the wait (browser: capped syncDelay
+    // split, no SharedArrayBuffer). Default server wait is the
+    // full request; the old silent 10s truncation is gone.
+    sa_time_sleep_ns: (ns) => { const ms = Number(ns) / 1e6; if (ms > 0) { if (opts.sleepMs) opts.sleepMs(ms); else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } return 0n; },
     sa_std_fd_is_terminal: () => 0n,
     sa_term_winsize: () => -1n, sa_pty_winsize: () => -1n,
   });

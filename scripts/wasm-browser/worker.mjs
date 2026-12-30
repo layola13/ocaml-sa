@@ -4,6 +4,7 @@
 // Glue entry shape pinned with xiaohuoche cluster115 (646edb76):
 // instantiateSaWasm(bytes|WebAssembly.Module, host).
 import { BrowserFs } from "./opfs-fs.mjs";
+import { makeBrowserSleep } from "./sleep.mjs";
 
 let stdinBuf = new Uint8Array(0);
 let winsize = { cols: 80, rows: 24 };
@@ -81,6 +82,9 @@ self.onmessage = async (ev) => {
       winsize: () => winsize,
       terminal: !!msg.terminal,
       makeFs: (ctx) => fs.externs(ctx),
+      // 10ms poll sleeps via glue syncDelay (cap 50ms); whole
+      // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
+      sleepMs: makeBrowserSleep(glue),
     });
     api = await glue.instantiateSaWasm(module, host);
     const linearMiB = api.instance.exports.memory.buffer.byteLength / 1048576;
