@@ -80,6 +80,34 @@ IO = os.path.join(HERE, "test", "io")
 WORK = os.path.join(HERE, "test", "_work_io")
 CASE_FIELDS = {"name", "argv", "env", "stdin", "stdout", "fixtures",
                "ignore", "timeout", "known_fail"}
+# Roster pin (2026-12-31): load_cases enumerates test/io
+# dynamically, so deleting a program, a variant or the lone
+# known_fail marker would shrink the gate silently and it
+# would still exit 0 on what remains (red probe: a 2-program
+# subset loaded 6 cases with no complaint).  Adding a case
+# means updating these pins in the same commit.
+EXPECTED_PROGRAMS = (
+    '01_stdin_lines', '02_stdin_empty', '03_stdin_bytes',
+    '04_stdin_large_file', '05_stdin_large_pipe', '06_read_line_int',
+    '07_int_of_string', '08_print_family', '09_output_buffering',
+    '10_input_buffering', '11_seek_pos_length', '12_seek_quirks',
+    '13_open_flags', '14_close_closed_ops', '15_binary_int',
+    '16_append', '17_dev_full', '18_fifo_nonblock',
+    '19_fifo_broken_pipe', '20_flush_all_buffered', '21_largefile',
+    '22_binary_int_boundary', '23_closed_out_writes', '24_command_codes',
+    '25_command_interleave', '26_command_stdin', '27_uncaught_files',
+    '28_uncaught_io_exn', '29_at_exit_lifo', '30_at_exit_raising',
+    '31_exit_codes', '32_do_at_exit', '33_command_shell_stderr',
+    '34_at_exit_late', '35_digest_io', '36_sys_filesystem',
+    '37_sys_chdir_getcwd', '38_sys_argv_env', '39_sys_constants',
+    '40_sys_runtime_parameters', '41_nul_paths', '42_filename',
+    '43_filename_temp', '44_in_out_channel', '45_many_channels',
+    '46_sprintf_literal', '47_copy_transform', '48_sprintf_zero',
+    '49_utf8_stdin', '50_buffer_channel', '51_close_std_streams',
+    '52_exit_in_handler', '53_scanf_stdin', '54_scanf_file',
+)
+EXPECTED_CASES = 116
+EXPECTED_KNOWN_FAIL = 1
 BASE_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": os.environ.get("HOME", "/nonexistent"),
             "LANG": "C", "LC_ALL": "C"}
@@ -116,6 +144,17 @@ def load_cases():
         if fn.endswith(".json") and not os.path.exists(
                 os.path.join(IO, fn[:-5] + ".ml")):
             die(f"{fn} has no matching .ml")
+    programs = tuple(sorted({b for b, _ in cases}))
+    if programs != EXPECTED_PROGRAMS:
+        die("io roster drift: missing "
+            + " ".join(sorted(set(EXPECTED_PROGRAMS) - set(programs)))
+            + " extra "
+            + " ".join(sorted(set(programs) - set(EXPECTED_PROGRAMS))))
+    if len(cases) != EXPECTED_CASES:
+        die(f"io case total {len(cases)} != {EXPECTED_CASES}")
+    known = sum(1 for _, var in cases if "known_fail" in var)
+    if known != EXPECTED_KNOWN_FAIL:
+        die(f"io known_fail total {known} != {EXPECTED_KNOWN_FAIL}")
     return cases
 
 

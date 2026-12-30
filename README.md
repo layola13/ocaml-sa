@@ -767,6 +767,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/shape_projection_surface_audit.py test/shape_projection 投影门
 - scripts/reload_pass_surface_audit.py test/reload_pass reload 门
 - scripts/prefix_scope_surface_audit.py test/prefix_scope .cmi 作用域门
+- scripts/run_io_surface_audit.py test/run_io IO/Sys 差分门
 - scripts/aes_gcm_surface_audit.py test/aes_gcm 加密接缝门
 - scripts/printf_matrix_surface_audit.py test/printf_matrix Printf 格式矩阵门
 - scripts/scanf_matrix_surface_audit.py test/scanf_matrix Scanf 格式矩阵门
