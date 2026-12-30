@@ -37,6 +37,9 @@ Pinned, 2026-12-31:
 - unrelated edit leaves base/mid/store/lone .cmi, moves
   side.cmi, output unchanged;
 - summary and exit shape exact;
+- EXPECTED_TOTAL=40 case-total gate and build_it's per-label
+  build check exact (red probe: deleting that one check site,
+  12 runtime checks, left this audit green before the pin);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/cmi_repro_surface_audit.py
@@ -167,6 +170,11 @@ check("unrelated edit output exact",
       code.count('run([out]).stdout == "7 1 8 4 2,3\\n")')
       == 1
       and 'check("unrelated edit output",' in code)
+check("case total gate exact",
+      "EXPECTED_TOTAL = 40" in code
+      and 'check(label + " build", r.returncode == 0,' in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code)
 check("summary and exit shape exact",
       'print("cmi-repro: %d passed, %d failed%s"' in code
       and "return 1 if failed else 0" in code

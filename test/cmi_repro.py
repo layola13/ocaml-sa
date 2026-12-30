@@ -37,6 +37,16 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_cmi_repro")
+# Success-path check total, pinned: base/output/cmi-count/stock
+# (4) + seven jobs/cache variants at build + .cmi + SA each (21)
+# + warm (2) + fragments-deleted (3) + cmi-deleted (3) +
+# unrelated-edit build, four neighbours, side moves, output (7).
+# The summary otherwise only reports derived passed/failed, and
+# the surface audit does not name build_it's per-label build
+# check, so deleting it (12 runtime checks) shrank the gate
+# silently; a dropped check must fail instead of passing with
+# fewer claims about .cmi byte reproducibility.
+EXPECTED_TOTAL = 40
 passed, failed = 0, []
 
 
@@ -311,6 +321,11 @@ def main():
         check("unrelated edit output",
               run([out]).stdout == "7 1 8 4 2,3\n")
 
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
+        print("FAIL case total %d != %d"
+              % (passed + len(failed) - 1, EXPECTED_TOTAL))
     print("cmi-repro: %d passed, %d failed%s"
           % (passed, len(failed), (" " + ",".join(failed)) if failed else ""))
     return 1 if failed else 0
