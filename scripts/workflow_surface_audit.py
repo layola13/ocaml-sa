@@ -209,6 +209,25 @@ heredoc is pinned in the shell shape above), with no
 process substitution, no &>, no
 fd>=3 redirect, no <<< and no <> anywhere.
 
+Pipe/logic shape added 2026-12-31 (next round): the pins
+above cover where output lands, but not how commands chain
+-- a pipeline stage swapped (head -1 to head -2 on the xz
+version line, a sort|tail peak reading becoming sort|head),
+an && loosened to || (chmod running even when the xz
+decompress failed, so a truncated binary could ship
+executable), or an || fallback flipped to && (the fn-size
+warnings default overwriting real warnings) would all run
+while every redirect pin stayed green; only the || true
+lines and the probe exit inventory were pinned.  Red probe:
+those three mutations in the release workflow, audit stayed
+133/133 green.  Now pinned exactly per workflow: the
+space-pipe-space pipeline lines in order (markdown table
+rows and run: | block scalars excluded by shape, the jq
+filter pipe included) with the total bar-character count so
+a spaceless pipe or a grep-alternation edit also goes red,
+the non-true || lines in order with the || count, and the
+&& lines in order with the && count; no |& anywhere.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -939,6 +958,110 @@ for label, code, outs, errs, ins in (
           and "<>" not in code
           and not re.search(r"[3-9]>", code),
           repr(input_redirects(code)))
+
+# Pipe/logic shape (2026-12-31): see docstring.
+REL_PIPES = [
+    'echo "RUNNER_DISK_FREE_GIB=$(df -BG --output=avail .'
+    ' | tail -1 | tr -dc \'0-9\')"',
+    "xz --version | head -1",
+    'echo "src .ml 数：$(ls "$B/src"/*.ml | wc -l)"',
+    'echo "SRC_ML_COUNT=$(ls "$B/src"/*.ml | wc -l)"'
+    ' >> "$B/readings.env"',
+    'echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt"'
+    ' | tail -1)"',
+    'echo "STRIPPED_SHA256=$(sha256sum opencode'
+    ' | cut -d\' \' -f1)" >> readings.env',
+    'test "$(xz -dc "$ASSET" | sha256sum | cut -d\' \' -f1)"'
+    ' = "$(grep ^STRIPPED_SHA256= readings.env | cut -d= -f2)"',
+    "--jq '{url, isPrerelease, assets: [.assets[]"
+    " | {name, size, digest}]}'",
+]
+PROBE_PIPES = [
+    'echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)"'
+    ' >> "$B/readings.env"',
+    'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm"'
+    ' | wc -c)"',
+    "name=$(echo \"$args\" | tr -d '-')",
+    'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero"'
+    ' "$B/run-$name.log" | head -20 || true',
+    'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes"'
+    ' "$B/run-liftoff.log" | head -20 || true',
+    'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming'
+    '|after release bytes" "$B/run-module.log" | head -20 || true',
+    'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming'
+    '|after release bytes" "$B/run-module-liftoff.log"'
+    ' | head -20 || true',
+]
+REL_ORS = [
+    'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ]'
+    ' || cp "${mli[@]}" "$B/src/"',
+    'compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部：";'
+    ' tail -n 40 "$B/compile-4900.log"; exit 1; }',
+    '[ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"',
+    "TAG: ${{ inputs.release_tag || github.ref_name }}",
+    'cat "$B/readings.env" 2>/dev/null'
+    ' || echo "(readings.env 缺失)"',
+]
+PROBE_ORS = [
+    "[ $rc -eq 0 ] || exit $rc",
+    'test -s "$B/ococ.sa" || exit 1',
+    "[ $rc -eq 0 ] || exit $rc",
+    'test -s "$B/ococ.wasm" || exit 1',
+    'test -s "$B/ococ.wasm.glue.mjs" || exit 1',
+    '[ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log";'
+    " exit $rc; }",
+    'grep -q "opencode v2.6.6" "$B/run-version.log"'
+    ' || { tail -n 30 "$B/run-version.log"; exit 1; }',
+    '[ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log";'
+    " exit $rc; }",
+    'grep -q "opencode v2.6.6" "$B/run-liftoff.log"'
+    ' || { tail -n 30 "$B/run-liftoff.log"; exit 1; }',
+    '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log";'
+    " exit $rc; }",
+    'grep -q "opencode v2.6.6" "$B/run-module.log"'
+    ' || { tail -n 30 "$B/run-module.log"; exit 1; }',
+    '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log";'
+    " exit $rc; }",
+    'grep -q "opencode v2.6.6" "$B/run-module-liftoff.log"'
+    ' || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }',
+    '> "$B/account.txt" 2>&1 || account_rc=$?',
+    'cat "$B/readings.env" 2>/dev/null'
+    ' || echo "(readings.env 缺失)"',
+]
+for label, code, pipes, bars, ors, or_count, ands in (
+        ("ci", ci_code, [], 3, [], 0, []),
+        ("ococ-release", rel_code, REL_PIPES, 91, REL_ORS, 14,
+         ['FINAL=compile-default; [ "$FN_NOTE" = 4900 ]'
+          " && FINAL=compile-4900",
+          "xz -d ${ASSET} -c > opencode && chmod +x opencode"]),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_PIPES, 96,
+         PROBE_ORS, 32,
+         ['(cd "$B/src194" && patch -p1'
+          ' < "$GITHUB_WORKSPACE/patches/komodo194-v75.patch")',
+          "if [ $account_rc -ne 0 ] && grep -qE"
+          ' "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1"'
+          ' "$B/readings.env" 2>/dev/null; then'])):
+    stripped = [line.strip() for line in code.splitlines()]
+    check("%s pipeline lines exactly, bar count %d, no |&"
+          % (label, bars),
+          [s for s in stripped
+           if " | " in s and not s.startswith("|")] == pipes
+          and code.count("|") == bars
+          and "|&" not in code,
+          repr([s for s in stripped
+                if " | " in s and not s.startswith("|")]))
+    check("%s non-true || lines exactly, || count %d"
+          % (label, or_count),
+          [s for s in stripped
+           if "||" in s and "|| true" not in s] == ors
+          and code.count("||") == or_count,
+          repr([s for s in stripped
+                if "||" in s and "|| true" not in s]))
+    check("%s && lines exactly, && count %d"
+          % (label, len(ands)),
+          [s for s in stripped if "&&" in s] == ands
+          and code.count("&&") == len(ands),
+          repr([s for s in stripped if "&&" in s]))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
