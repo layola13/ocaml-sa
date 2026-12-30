@@ -196,7 +196,9 @@ jobs:
             objcopy --strip-all "$B/ococ.unstripped" "$B/ococ" 2>> "$B/strip.log"; echo "OBJCOPY_RC=$?" >> "$B/readings.env"
           fi
           set -e
-          cat "$B/strip.log"; ls -l "$B/ococ"
+          cat "$B/strip.log"; ls -l "$B/ococ" "$B/ococ.unstripped"
+          echo "OCOC_UNSTRIPPED_BYTES=$(stat -c %s "$B/ococ.unstripped")" >> "$B/readings.env"
+          if [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then cp "$B/ococ.unstripped" "$B/ococ"; fi
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
           ls -l "$B/ococ" "$B/ococ.unstripped"
