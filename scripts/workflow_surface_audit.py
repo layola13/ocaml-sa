@@ -322,6 +322,20 @@ included, env-prefix lines included whole) plus lines whose
 so an assigned value cannot drift without going red here
 first.
 
+Echo shape added 2026-12-31 (next round): the pins above
+cover assignments, but the echo/printf output lines carrying
+the readings and the summary wording were only incidentally
+covered -- the probe summary's v1 comparison baseline numbers
+(linear 204.69MiB and friends, the numbers a v2 round is
+judged against), its summary heading, and release's FN_LIMIT
+wording could all change while every earlier pin stayed
+green.  Red probe: those three edits together, audit stayed
+166/166 green.  Now pinned exactly per workflow: every line
+carrying an echo or printf command, in order (ci 0, release
+33, probe 47, the awk printf inside the RUNNER_MEM_MIB line
+included whole), so an output wording or baseline number
+cannot drift without going red here first.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1411,6 +1425,20 @@ for label, code, want in (("ci", ci_code, CI_ASSIGN),
            or re.search(r"(\|\||&&)\s*[A-Za-z_][A-Za-z0-9_]*\+?=",
                         line.strip())]
     check("%s assignment lines exactly (%d)" % (label, len(want)),
+          got == want, repr(got))
+
+# Echo shape (2026-12-31): see docstring.
+CI_ECHO = []
+REL_ECHO = ['echo "nproc=$(nproc)"', 'echo "RUNNER_NPROC=$(nproc)"', 'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"', 'echo "RUNNER_DISK_FREE_GIB=$(df -BG --output=avail . | tail -1 | tr -dc \'0-9\')"', 'echo "src .ml 数：$(ls "$B/src"/*.ml | wc -l)"', 'echo "SRC_ML_COUNT=$(ls "$B/src"/*.ml | wc -l)" >> "$B/readings.env"', 'awk \'/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\\n",(t-a)/1024}\' /proc/meminfo', 'echo "$log: rc=$rc wall=$((end-start))s"', 'echo "$((end-start))" > "$B/$log.wall"', 'echo "默认 FN_LIMIT（2000）编过了，拆分已经落地。"', 'echo "默认上限撞上已知的巨型初始化块拒绝，原文："', 'echo "用 OCAML_SA_FN_LIMIT=4900 重编（警告线外、5000 报错线内）。"', 'compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部："; tail -n 40 "$B/compile-4900.log"; exit 1; }', 'echo "默认编译失败且不是已知的拆分拒绝，不重试。日志尾部："', 'echo "FN_LIMIT_USED=$FN_NOTE"', 'echo "COMPILE_DEFAULT_WALL_S=$(cat "$B/compile-default.wall")"', 'echo "COMPILE_FINAL_WALL_S=$(cat "$B/$FINAL.wall")"', 'echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt" | tail -1)"', 'echo "MEM_BASELINE_USED_MIB=$(head -1 "$B/mem-samples.txt")"', 'echo "TIME_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/$FINAL.time")"', 'echo "SA_BYTES=$(stat -c %s "$B/opencode.sa")"', 'echo "BINARY_BYTES=$(stat -c %s "$B/opencode")"', 'echo "STRIPPED_BYTES=$(stat -c %s opencode)" >> readings.env', 'echo "STRIPPED_SHA256=$(sha256sum opencode | cut -d\' \' -f1)" >> readings.env', 'echo "XZ_WALL_S=$(( $(date +%s) - start ))" >> readings.env', 'echo "XZ_BYTES=$(stat -c %s "$ASSET")" >> readings.env', 'echo "XZ_SHA256=$(cut -d\' \' -f1 "$ASSET.sha256")" >> readings.env', '*[!A-Za-z0-9._-]*|"") echo "标签不合法：$TAG" >&2; exit 2 ;;', 'echo "release $TAG 已存在，覆盖 asset 并更新说明。"', 'echo "## ococ 0.1.24 SA 实验包读数"', "echo '```'", 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', "echo '```'"]
+PROBE_ECHO = ['echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a', 'echo "RUNNER_NPROC=$(nproc)"', 'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"', 'echo "FRONTEND_SHA=$(git rev-parse HEAD)"', 'echo "BACKEND_SHA=$BACKEND_SHA"', 'echo "OCOC_SHA=$OCOC_SHA"', 'echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"', 'echo "TEST_WASM_RC=$?" >> "$B/readings.env"', 'echo "TEST_WASM_RC=no-exe" >> "$B/readings.env"', 'echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"', 'echo "frontend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "FRONTEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/frontend.time")"', 'echo "SA_BYTES=$(stat -c %s "$B/ococ.sa")"', 'echo "backend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "BACKEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/backend.time")"', 'echo "WASM_BYTES=$(stat -c %s "$B/ococ.wasm")"', 'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"', 'echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"', 'name=$(echo "$args" | tr -d \'-\')', 'echo "=== guest $args ==="', 'echo "run $args rc=$rc"', 'echo "RUN_${name}_RC=$rc" >> "$B/readings.env"', 'echo "=== guest --version (liftoff-only) ==="', 'echo "run liftoff-only rc=$rc"', 'echo "LIFTOFF_ONLY=1"', 'echo "RUN_liftoff_RC=$rc"', 'echo "=== guest --version (module probe) ==="', 'echo "run module-probe rc=$rc"', 'echo "MODULE_PROBE=1"', 'echo "RUN_module_RC=$rc"', 'echo "=== guest --version (module+liftoff) ==="', 'echo "run module+liftoff rc=$rc"', 'echo "MODULE_LIFTOFF=1"', 'echo "RUN_module_liftoff_RC=$rc"', 'echo "(readings.env 缺失，无对账)" > "$B/account.txt"', 'echo "ACCOUNT_RC=$account_rc" >> "$B/account.txt"', 'echo "## ococ WASM v2 CI 探针读数"', "echo '```'", 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', "echo '```'", 'echo "### 对账（readings-account.py）"', "echo '```'", "echo '```'", 'echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"', 'echo "readings 形状完整但对账失败，响亮红"']
+for label, code, want in (("ci", ci_code, CI_ECHO),
+                          ("ococ-release", rel_code, REL_ECHO),
+                          ("ococ-wasm-v2-probe", probe_code,
+                           PROBE_ECHO)):
+    got = [line.strip() for line in code.splitlines()
+           if re.search(r"(^|\s|;|\|\||&&|\(|\{)"
+                        r"(echo|printf)( |$)", line.strip())]
+    check("%s echo/printf lines exactly (%d)" % (label, len(want)),
           got == want, repr(got))
 
 check("README scripts index lists this audit",
