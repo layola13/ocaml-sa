@@ -162,7 +162,7 @@ jobs:
           for args in "--version" "--help"; do
             name=$(echo "$args" | tr -d '-')
             echo "=== guest $args ==="
-            timeout 300 node --stack-size=16384 --expose-gc \
+            STREAM_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \
               scripts/wasm-ci/run-mem.mjs "$B" $args \
               > "$B/run-$name.log" 2>&1
             rc=$?
@@ -170,6 +170,8 @@ jobs:
             grep -E "^\[guest\]|^\[result\]|^\[mem\] linear|nonzero" "$B/run-$name.log" | head -20 || true
             echo "RUN_${name}_RC=$rc" >> "$B/readings.env"
             grep "^\[result\]" "$B/run-$name.log" >> "$B/readings.env" || true
+            grep "stream compile" "$B/run-$name.log" >> "$B/readings.env" || true
+            grep "after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true
             [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }
           done
           grep -q "opencode v2.6.6" "$B/run-version.log"
