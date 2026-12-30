@@ -199,5 +199,148 @@ eq(errno, 38, "symlink errno ENOSYS");
 eq(h.sa_env_set_current_dir(...put("/home/ococ/sub")), 0n, "chdir");
 eq(h.sa_env_set_current_dir(...put("/missing")), 2n, "chdir missing errno value");
 
+// --- preload/flushAsync hardening (browser-opfs-fs-preload-flush) ---
+const rejects = async (fn, name, needle) => {
+  let err = null;
+  try { await fn(); } catch (e) { err = e; }
+  ok(err && err.code === "SA_BROWSER_OPFS" &&
+    (!needle || err.message.includes(needle)),
+    name + (err ? " err=" + err.message : " no throw"));
+  return err;
+};
+// Tracked file: counts closes, can lie about size / short-read.
+function trackedFile(bytes, tweak = {}) {
+  const f = fakeFile(bytes);
+  f.closes = 0;
+  const orig = f.createSyncAccessHandle.bind(f);
+  f.createSyncAccessHandle = async () => {
+    const ah = await orig();
+    const close = ah.close.bind(ah);
+    ah.close = () => { f.closes++; close(); };
+    if (tweak.size !== undefined) ah.getSize = () => tweak.size;
+    if (tweak.shortRead) { const r = ah.read.bind(ah);
+      ah.read = (buf, o) => { r(buf, o); return buf.length - 1; }; }
+    if (tweak.shortWrite) ah.write = () => 0;
+    if (tweak.writeThrows) ah.write = () => { throw new Error("disk on fire"); };
+    return ah;
+  };
+  return f;
+}
+// Oversized file refused before allocation, handle closed, no commit.
+{
+  const big = trackedFile(enc.encode("12345678"));
+  const fs2 = new BrowserFs();
+  await rejects(() => fs2.preloadOpfs(
+    fakeDir({ home: fakeDir({ ococ: fakeDir({ "big.bin": big }) }) }),
+    { maxFileBytes: 4 }), "preload oversized refused", "big.bin");
+  eq(big.closes, 1, "preload oversized handle closed");
+  ok(!fs2.files.has("/home/ococ/big.bin"), "preload oversized not committed");
+  ok(!fs2.opfsRoot, "preload failure leaves no opfsRoot");
+}
+// Lying getSize (negative / fractional) refused, not allocated by.
+for (const bad of [-1, 1.5, NaN]) {
+  const f = trackedFile(enc.encode("x"), { size: bad });
+  const fs2 = new BrowserFs();
+  await rejects(() => fs2.preloadOpfs(fakeDir({ "a.txt": f })),
+    "preload getSize " + bad + " refused", "getSize");
+  eq(f.closes, 1, "preload getSize " + bad + " handle closed");
+}
+// Short read refused; earlier good file's handle also closed and
+// nothing committed (transactional, no half-loaded HOME).
+{
+  const good = trackedFile(enc.encode("good"));
+  const bad = trackedFile(enc.encode("bad!"), { shortRead: true });
+  const fs2 = new BrowserFs();
+  await rejects(() => fs2.preloadOpfs(fakeDir({
+    home: fakeDir({ ococ: fakeDir({ "good.txt": good, "bad.txt": bad }) }) })),
+    "preload short read refused", "short read");
+  eq(good.closes, 1, "preload rollback closes earlier handle");
+  eq(bad.closes, 1, "preload rollback closes failing handle");
+  ok(!fs2.files.has("/home/ococ/good.txt"), "preload rollback commits nothing");
+}
+// Escaping / unknown-kind entries refused by name.
+{
+  const fs2 = new BrowserFs();
+  const evil = fakeDir({}); evil.map.set("..", fakeFile(enc.encode("x")));
+  evil.map.get("..").name = "..";
+  await rejects(() => fs2.preloadOpfs(evil),
+    "preload dotdot name refused", "invalid entry name");
+  const weird = fakeDir({}); const w = { kind: "symlink", name: "ln" };
+  weird.map.set("ln", w);
+  await rejects(() => fs2.preloadOpfs(weird),
+    "preload unknown kind refused", "unknown entry kind");
+  await rejects(() => fs2.preloadOpfs({}),
+    "preload root without values refused", "values()");
+}
+// Total cap across files.
+{
+  const fs2 = new BrowserFs();
+  await rejects(() => fs2.preloadOpfs(fakeDir({
+    "a.bin": trackedFile(enc.encode("1234")),
+    "b.bin": trackedFile(enc.encode("5678")) }),
+    { maxFileBytes: 100, maxTotalBytes: 6 }),
+    "preload total cap refused", "total");
+}
+// flushAsync: failure keeps failed+remaining ops queued, write
+// handle closed even when write throws; retry after fix drains.
+{
+  const fs3 = new BrowserFs();
+  const target = trackedFile(new Uint8Array(0), { writeThrows: true });
+  const root3 = fakeDir({ home: fakeDir({ ococ: fakeDir({ "x.txt": target }) }) });
+  fs3.opfsRoot = root3;
+  fs3.persistQueue.push(
+    { kind: "write", path: "/home/ococ/x.txt", data: enc.encode("data") },
+    { kind: "mkdir", path: "/home/ococ/after" });
+  await rejects(() => fs3.flushAsync(),
+    "flush write failure named", "/home/ococ/x.txt");
+  eq(target.closes, 1, "flush failing write handle closed");
+  eq(fs3.persistQueue.length, 2, "flush failure keeps ops queued");
+  // Fix the target: swap in a healthy file handle, retry drains both.
+  root3.map.get("home").map.get("ococ").map.set("x.txt",
+    fakeFile(new Uint8Array(0)));
+  root3.map.get("home").map.get("ococ").map.get("x.txt").name = "x.txt";
+  eq(await fs3.flushAsync(), 2, "flush retry drains queue");
+  eq(dec.decode(root3.map.get("home").map.get("ococ")
+    .map.get("x.txt").cell.data), "data", "flush retry persisted bytes");
+  ok(root3.map.get("home").map.get("ococ").map.has("after"),
+    "flush retry persisted later mkdir");
+}
+// flushAsync short write refused and queued.
+{
+  const fs4 = new BrowserFs();
+  const target = trackedFile(new Uint8Array(0), { shortWrite: true });
+  fs4.opfsRoot = fakeDir({ "y.txt": target });
+  fs4.persistQueue.push({ kind: "write", path: "/y.txt",
+    data: enc.encode("data") });
+  await rejects(() => fs4.flushAsync(), "flush short write refused",
+    "short write");
+  eq(target.closes, 1, "flush short write handle closed");
+  eq(fs4.persistQueue.length, 1, "flush short write stays queued");
+}
+// remove: NotFoundError tolerated, other errors loud + queued.
+{
+  const fs5 = new BrowserFs();
+  const root5 = fakeDir({});
+  root5.removeEntry = async () => {
+    const e = new Error("gone"); e.name = "NotFoundError"; throw e; };
+  fs5.opfsRoot = root5;
+  fs5.persistQueue.push({ kind: "remove", path: "/gone.txt" });
+  eq(await fs5.flushAsync(), 1, "flush remove already-gone ok");
+  root5.removeEntry = async () => { throw new Error("locked"); };
+  fs5.persistQueue.push({ kind: "remove", path: "/stuck.txt" });
+  await rejects(() => fs5.flushAsync(), "flush remove locked refused",
+    "locked");
+  eq(fs5.persistQueue.length, 1, "flush remove failure stays queued");
+}
+// No root + queued ops refuses instead of reporting persisted;
+// no root + empty queue is a clean 0.
+{
+  const fs6 = new BrowserFs();
+  eq(await fs6.flushAsync(), 0, "flush no root empty queue 0");
+  fs6.persistQueue.push({ kind: "mkdir", path: "/x" });
+  await rejects(() => fs6.flushAsync(), "flush no root queued refused",
+    "no OPFS root");
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);

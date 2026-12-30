@@ -19,6 +19,49 @@ const E = { ENOENT: 2, EIO: 5, EBADF: 9, EEXIST: 17, ENOTDIR: 20,
 const CUSTOM = { O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024,
   O_NONBLOCK: 2048, O_DIRECTORY: 65536, O_PATH: 2097152 };
 
+// Preload loads every OPFS file into worker memory, so an unchecked
+// getSize() (stale huge file, lying handle) is an arbitrary
+// allocation, and a pathological tree is unbounded work. Caps are
+// checked before allocating; exceeding one refuses loudly naming
+// the path, never truncates silently.
+export const MAX_PRELOAD_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_PRELOAD_TOTAL_BYTES = 128 * 1024 * 1024;
+export const MAX_PRELOAD_ENTRIES = 10000;
+export const MAX_PRELOAD_DEPTH = 32;
+
+function refuse(message, cause) {
+  const e = new Error("browser opfs-fs: " + message);
+  e.code = "SA_BROWSER_OPFS";
+  if (cause !== undefined) e.cause = cause;
+  throw e;
+}
+const errText = (e) => String(e && e.message || e);
+
+function needSyncHandle(ah, stage) {
+  if (!ah || typeof ah !== "object")
+    refuse(stage + ": createSyncAccessHandle returned no handle");
+  for (const m of ["truncate", "write", "read", "flush",
+      "getSize", "close"])
+    if (typeof ah[m] !== "function")
+      refuse(stage + ": sync access handle has no " + m + "()");
+  return ah;
+}
+// A guest path segment from OPFS (or a queued persist op) must be a
+// single name: a slash, "." or ".." would escape the guest tree the
+// path claims to be inside.
+function needSegment(name, stage) {
+  if (typeof name !== "string" || name === "" || name === "." ||
+      name === ".." || name.includes("/") || name.includes("\0"))
+    refuse(stage + ": invalid entry name " + JSON.stringify(name));
+  return name;
+}
+function needSizeValue(size, stage) {
+  if (!Number.isSafeInteger(size) || size < 0)
+    refuse(stage + ": getSize() returned " + JSON.stringify(size) +
+      ", not a non-negative integer; refusing to allocate by it");
+  return size;
+}
+
 export function normalizePath(p, cwd = "/") {
   if (!p.startsWith("/")) p = cwd.replace(/\/$/, "") + "/" + p;
   const parts = [];
@@ -60,50 +103,210 @@ export class BrowserFs {
   }
   // Async OPFS preload: guest path = "/" + OPFS relative path, so
   // OPFS home/ococ/... is guest HOME. Existing files get sync
-  // handles for synchronous write-through.
-  async preloadOpfs(root) {
-    const walk = async (dir, prefix) => {
+  // handles for synchronous write-through. Transactional: the walk
+  // collects into pending maps and commits only on full success; a
+  // failure closes every handle opened this round (a leaked sync
+  // handle keeps the file's exclusive lock) and leaves dirs/files/
+  // opfsRoot exactly as before, never a half-loaded HOME.
+  async preloadOpfs(root, opts = {}) {
+    if (!root || typeof root !== "object" ||
+        typeof root.values !== "function")
+      refuse("preload root has no values(); OPFS directory shape " +
+        "not as expected");
+    const maxFile = opts.maxFileBytes ?? MAX_PRELOAD_FILE_BYTES;
+    const maxTotal = opts.maxTotalBytes ?? MAX_PRELOAD_TOTAL_BYTES;
+    const maxEntries = opts.maxEntries ?? MAX_PRELOAD_ENTRIES;
+    const maxDepth = opts.maxDepth ?? MAX_PRELOAD_DEPTH;
+    const pendingDirs = new Set(), pendingFiles = new Map();
+    let entries = 0, total = 0;
+    const walk = async (dir, prefix, depth) => {
+      if (depth > maxDepth)
+        refuse("preload " + (prefix || "/") + ": depth exceeds " +
+          maxDepth + "; refusing unbounded tree walk");
       for await (const entry of dir.values()) {
-        const p = prefix + "/" + entry.name;
+        if (++entries > maxEntries)
+          refuse("preload: more than " + maxEntries +
+            " entries; refusing unbounded tree walk");
+        if (!entry || typeof entry !== "object")
+          refuse("preload " + (prefix || "/") +
+            ": entry is not a handle object");
+        const name = needSegment(entry.name,
+          "preload " + (prefix || "/"));
+        const p = prefix + "/" + name;
+        if (pendingDirs.has(p) || pendingFiles.has(p) ||
+            this.files.has(p) && entry.kind === "directory" ||
+            this.dirs.has(p) && entry.kind === "file" && p !== "/")
+          refuse("preload " + p + ": duplicate or colliding entry");
         if (entry.kind === "directory") {
-          this.dirs.add(p); await walk(entry, p);
+          if (typeof entry.values !== "function")
+            refuse("preload " + p + ": directory handle has no values()");
+          pendingDirs.add(p); await walk(entry, p, depth + 1);
+        } else if (entry.kind === "file") {
+          if (typeof entry.createSyncAccessHandle !== "function")
+            refuse("preload " + p +
+              ": file handle has no createSyncAccessHandle()");
+          let handle;
+          try { handle = await entry.createSyncAccessHandle(); }
+          catch (e) {
+            refuse("preload " + p + ": createSyncAccessHandle " +
+              "failed: " + errText(e), e);
+          }
+          needSyncHandle(handle, "preload " + p);
+          // Register before reading so the failure path closes it.
+          pendingFiles.set(p, this.#file(new Uint8Array(0), handle));
+          const size = needSizeValue(handle.getSize(),
+            "preload " + p);
+          if (size > maxFile)
+            refuse("preload " + p + ": file is " + size +
+              " bytes, over the " + maxFile +
+              "-byte preload cap; refusing to load it into memory");
+          total += size;
+          if (total > maxTotal)
+            refuse("preload " + p + ": total preloaded bytes " +
+              "exceed the " + maxTotal + "-byte cap");
+          const data = new Uint8Array(size);
+          let read;
+          try { read = handle.read(data, { at: 0 }); }
+          catch (e) {
+            refuse("preload " + p + ": read failed: " +
+              errText(e), e);
+          }
+          if (read !== undefined && read !== size)
+            refuse("preload " + p + ": short read, " + read +
+              " of " + size + " bytes");
+          pendingFiles.get(p).data = data;
         } else {
-          const handle = await entry.createSyncAccessHandle();
-          const data = new Uint8Array(handle.getSize());
-          handle.read(data, { at: 0 });
-          this.files.set(p, this.#file(data, handle));
+          refuse("preload " + p + ": unknown entry kind " +
+            JSON.stringify(entry.kind) +
+            "; refusing to guess file or directory");
         }
       }
     };
-    await walk(root, "");
+    try { await walk(root, "", 0); }
+    catch (e) {
+      for (const f of pendingFiles.values())
+        try { f.handle.close(); } catch { /* original error wins */ }
+      if (e && e.code === "SA_BROWSER_OPFS") throw e;
+      refuse("preload walk failed: " + errText(e), e);
+    }
+    for (const d of pendingDirs) this.dirs.add(d);
+    for (const [p, f] of pendingFiles) {
+      const old = this.files.get(p);
+      if (old && old.handle && old.handle !== f.handle)
+        try { old.handle.close(); } catch { /* replaced below */ }
+      this.files.set(p, f);
+    }
     this.opfsRoot = root;
   }
   #queuePersist(op) { this.persistQueue.push(op); }
+  // Drain queued persist ops. An op leaves the queue only after it
+  // succeeds: a failure names the op and path, keeps the failed and
+  // remaining ops queued for retry, and throws -- the old shape
+  // spliced the whole queue first, so one failure silently dropped
+  // every later persist. Returns the count persisted this call.
   async flushAsync() {
-    if (!this.opfsRoot) return 0;
-    let done = 0;
-    for (const op of this.persistQueue.splice(0)) {
-      const segs = op.path.split("/").filter(Boolean);
-      let dir = this.opfsRoot;
-      for (const s of segs.slice(0, -1))
-        dir = await dir.getDirectoryHandle(s, { create: true });
-      const name = segs[segs.length - 1];
-      if (op.kind === "mkdir") await dir.getDirectoryHandle(name, { create: true });
-      else if (op.kind === "write") {
-        const fh = await dir.getFileHandle(name, { create: true });
-        const ah = await fh.createSyncAccessHandle();
-        ah.truncate(0); ah.write(op.data, { at: 0 }); ah.flush(); ah.close();
-      } else if (op.kind === "remove") {
-        try { await dir.removeEntry(name, { recursive: !!op.recursive }); }
-        catch { /* already gone: persist is best-effort after exit */ }
-      }
-      done++;
+    if (!this.opfsRoot) {
+      if (this.persistQueue.length === 0) return 0;
+      refuse("flushAsync: " + this.persistQueue.length +
+        " persist op(s) queued but no OPFS root was preloaded; " +
+        "refusing to report them persisted");
     }
+    if (this.flushing)
+      refuse("flushAsync: already in progress; concurrent drains " +
+        "would double-apply persist ops");
+    this.flushing = true;
+    let done = 0;
+    try {
+      while (this.persistQueue.length > 0) {
+        const op = this.persistQueue[0];
+        await this.#flushOne(op);
+        this.persistQueue.shift();
+        done++;
+      }
+    } finally { this.flushing = false; }
     return done;
+  }
+  async #flushOne(op) {
+    const stage = "flushAsync " + op.kind + " " + op.path;
+    if (!["mkdir", "write", "remove"].includes(op.kind))
+      refuse(stage + ": unknown persist op kind");
+    const segs = String(op.path).split("/").filter(Boolean)
+      .map((s) => needSegment(s, stage));
+    if (segs.length === 0) refuse(stage + ": empty path");
+    let dir = this.opfsRoot;
+    try {
+      for (const s of segs.slice(0, -1)) {
+        if (typeof dir.getDirectoryHandle !== "function")
+          refuse(stage + ": directory handle has no getDirectoryHandle()");
+        dir = await dir.getDirectoryHandle(s, { create: true });
+      }
+    } catch (e) {
+      if (e && e.code === "SA_BROWSER_OPFS") throw e;
+      refuse(stage + ": resolving parent directory failed: " +
+        errText(e), e);
+    }
+    const name = segs[segs.length - 1];
+    if (op.kind === "mkdir") {
+      try { await dir.getDirectoryHandle(name, { create: true }); }
+      catch (e) { refuse(stage + " failed: " + errText(e), e); }
+    } else if (op.kind === "write") {
+      if (!(op.data instanceof Uint8Array))
+        refuse(stage + ": queued data is not a Uint8Array");
+      let fh;
+      try { fh = await dir.getFileHandle(name, { create: true }); }
+      catch (e) { refuse(stage + " failed: " + errText(e), e); }
+      if (!fh || typeof fh.createSyncAccessHandle !== "function")
+        refuse(stage + ": getFileHandle returned no file handle " +
+          "with createSyncAccessHandle()");
+      let ah;
+      try { ah = await fh.createSyncAccessHandle(); }
+      catch (e) {
+        refuse(stage + ": createSyncAccessHandle failed: " +
+          errText(e), e);
+      }
+      needSyncHandle(ah, stage);
+      let failure = null;
+      try {
+        ah.truncate(0);
+        if (needSizeValue(ah.getSize(), stage) !== 0)
+          refuse(stage + ": truncate(0) did not take, size is " +
+            ah.getSize());
+        const written = ah.write(op.data, { at: 0 });
+        if (written !== undefined && written !== op.data.length)
+          refuse(stage + ": short write, " + written + " of " +
+            op.data.length + " bytes");
+        ah.flush();
+        const size = needSizeValue(ah.getSize(), stage);
+        if (size !== op.data.length)
+          refuse(stage + ": persisted size is " + size +
+            ", expected " + op.data.length);
+      } catch (e) { failure = e; }
+      try { ah.close(); }
+      catch (e) { if (!failure) failure = e; }
+      if (failure) {
+        if (failure.code === "SA_BROWSER_OPFS") throw failure;
+        refuse(stage + " failed: " + errText(failure), failure);
+      }
+    } else { // remove
+      if (typeof dir.removeEntry !== "function")
+        refuse(stage + ": directory handle has no removeEntry()");
+      try {
+        await dir.removeEntry(name, { recursive: !!op.recursive });
+      } catch (e) {
+        // Already gone is the desired end state; anything else
+        // (lock, quota, permission) must not pass as persisted.
+        if (e && e.name === "NotFoundError") return;
+        refuse(stage + " failed: " + errText(e), e);
+      }
+    }
   }
   #writeThrough(f, path) {
     if (f.handle) {
-      f.handle.truncate(0); f.handle.write(f.data, { at: 0 });
+      f.handle.truncate(0);
+      const written = f.handle.write(f.data, { at: 0 });
+      if (written !== undefined && written !== f.data.length)
+        refuse("write-through " + path + ": short write, " +
+          written + " of " + f.data.length + " bytes");
       f.handle.flush();
     } else this.#queuePersist({ kind: "write", path, data: f.data.slice() });
     f.mtime = Date.now();

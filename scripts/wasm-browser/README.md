@@ -151,5 +151,22 @@ Short write/read counts and roundtrip mismatch name the actual
 values. Self-test:
 node scripts/wasm-browser/opfs-probe.test.mjs (31 checks).
 
+OPFS preload/flush (browser-opfs-fs-preload-flush-static,
+2026-12-30): preloadOpfs is transactional — entry names/kinds and
+handle shapes are checked (a slash or .. name cannot escape the
+guest tree, unknown kinds refuse), getSize() must be a
+non-negative integer within per-file (64MiB) and total (128MiB)
+caps before anything is allocated by it, entry count and depth
+are capped, and a failure closes every sync handle opened this
+round and commits nothing (no half-loaded HOME, no leaked locks).
+flushAsync dequeues an op only after it succeeds: a failure names
+op and path (SA_BROWSER_OPFS, cause kept) and keeps the failed
+and remaining ops queued for retry instead of the old splice-first
+silent drop; write handles close in finally, short writes and
+persisted-size mismatch refuse, remove tolerates only
+NotFoundError, and queued ops with no preloaded root refuse
+instead of reporting persisted. Self-test:
+node scripts/wasm-browser/opfs-fs.test.mjs (95 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
