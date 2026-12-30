@@ -739,6 +739,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/fn_size_surface_audit.py test/fn_size 单函数门
   （LIMIT 2000、@const/@extern 关函数、注释空行不计数、
   over 判定与退出码逐行钉）
+- scripts/dce_modes_surface_audit.py test/dce_modes DCE 档位
+  （default 字节全等 full、行数 full<std<no、三档 compile.sh
+  运行、bogus 模式 exit 2 响亮逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关

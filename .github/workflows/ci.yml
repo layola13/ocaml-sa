@@ -61,6 +61,7 @@ jobs:
           python3 scripts/credential_shape_surface_audit.py
           python3 scripts/crypto_random_contract_audit.py
           python3 scripts/dce_env_claim_audit.py
+          python3 scripts/dce_modes_surface_audit.py
           python3 scripts/debt_marker_surface_audit.py
           python3 scripts/debug_surface_audit.py
           python3 scripts/decl_order_contract_audit.py
