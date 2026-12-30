@@ -195,7 +195,7 @@ jobs:
           try:
               B = sys.argv[1]
               unstripped = os.path.join(B, "ococ.unstripped")
-              ococ = os.path.join(B, "ococ")
+              ococ = os.path.join(B, "ococ-bin")
               readings = open(os.path.join(B, "readings.env"), "a")
               def note(k, v):
                   readings.write(f"{k}={v}\n"); readings.flush()
@@ -204,7 +204,12 @@ jobs:
               # (function-section headers); ship unstripped, measured.
               if os.path.exists(ococ):
                   os.remove(ococ)
-              shutil.copyfile(unstripped, ococ)
+              r = subprocess.run(["strip", "-o", ococ, unstripped], capture_output=True, text=True)
+              note("STRIP_RC", r.returncode)
+              if r.returncode != 0 or not os.path.exists(ococ) or os.path.getsize(ococ) < 1000000:
+                  if os.path.exists(ococ):
+                      os.remove(ococ)
+                  shutil.copyfile(unstripped, ococ)
               os.chmod(ococ, 0o755)
               note("OCOC_STRIP_BYTES", os.path.getsize(ococ))
               note("OCOC_SHA256", hashlib.sha256(open(ococ, "rb").read()).hexdigest())
@@ -212,7 +217,7 @@ jobs:
               open(os.path.join(sys.argv[1],'readings.env'),'a').write('PYERR='+traceback.format_exc().replace(chr(10),' | ')+'\n')
               raise
           PYEOF2
-          ls -l "$B/ococ"
+          ls -l "$B/ococ-bin"
 
       - name: 编 sqrequest（sq-src 取 v0.1.87 包，同档）
         run: |
@@ -248,7 +253,7 @@ jobs:
           set -euo pipefail
           B="$RUNNER_TEMP/v88"
           mkdir -p "$B/home" "$B/pkg"
-          cp "$B/ococ" "$B/sqrequest" "$B/pkg/"
+          cp "$B/ococ-bin" "$B/pkg/ococ"; cp "$B/sqrequest" "$B/pkg/"
           HOME="$B/home" "$B/pkg/ococ" --version | tee "$B/version.out"
           grep -q "opencode v2.6.6" "$B/version.out"
           start=$(date +%s%N)
