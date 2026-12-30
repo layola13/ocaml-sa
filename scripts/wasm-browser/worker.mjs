@@ -9,6 +9,7 @@ import { makeWorkerProtocol } from "./protocol.mjs";
 import { glueEntry, hostEntry, capabilitiesOf, linearMiB, runMain,
   exitCodeFromError } from "./contract.mjs";
 import { fetchWasmModule, importModule } from "./fetch.mjs";
+import { createHost, instantiateGuest } from "./host-glue.mjs";
 import { opfsRoot, opfsProbe } from "./opfs-probe.mjs";
 
 // All main-thread messages go through the protocol boundary
@@ -56,7 +57,12 @@ self.onmessage = async (ev) => {
     const makeOcamlSaHost = hostEntry(
       await importModule("host", start.hostUrl), start.hostUrl);
     let api = null;
-    const host = makeOcamlSaHost(() => api, {
+    // Injection boundary (host-glue.mjs): injected opts checked,
+    // makeFs externs validated before the host assigns them, and
+    // the returned host must carry the core externs as functions --
+    // a junk host refuses here naming the missing externs instead
+    // of failing inside glue instantiation.
+    const host = createHost(makeOcamlSaHost, () => api, {
       argv: start.argv,
       env: { HOME: "/home/ococ" },
       writeOut: (s) => self.postMessage({ type: "stdout", s }),
@@ -69,10 +75,13 @@ self.onmessage = async (ev) => {
       // 10ms poll sleeps via glue syncDelay (cap 50ms); whole
       // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
       sleepMs: makeBrowserSleep(glue),
-    });
+    }, start.hostUrl);
     // Capabilities third argument mirrors the server path; omitting
     // it left the browser guest with whatever the glue defaults to.
-    api = await instantiate(module, host, capabilitiesOf(glue, start.glueUrl));
+    // instantiateGuest names the stage on failure and refuses a
+    // junk api return here, not at the linear-memory read below.
+    api = await instantiateGuest(instantiate, module, host,
+      capabilitiesOf(glue, start.glueUrl), start.glueUrl);
     const linear = () => linearMiB(api);
     const linearBeforeMiB = linear();
     self.postMessage({ type: "instantiated", linearMiB: linearBeforeMiB });

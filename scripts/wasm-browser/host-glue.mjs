@@ -1,0 +1,173 @@
+// Host/glue injection boundary, pure and node-testable.
+//
+// contract.mjs validates that the glue/host modules export the entry
+// functions; this module validates what crosses the boundary when
+// those entries are actually called. Before this, worker.mjs passed
+// makeOcamlSaHost(...) straight into instantiateSaWasm unchecked: a
+// host factory returning null, an empty object, or a table with
+// non-function externs surfaced deep inside glue instantiation (or
+// at the first guest extern call) as a bare TypeError naming neither
+// the host module nor the missing extern. The makeFs callback had
+// the same shape in reverse: host.mjs Object.assigns whatever
+// fs.externs(ctx) returns, so a junk return silently installed no
+// FS externs at all and the guest ran against the in-memory stubs.
+// And an instantiateSaWasm throw or junk api return was reported
+// without naming the instantiate stage.
+//
+// Rules, all refusing with SA_BROWSER_HOST naming the stage and the
+// offending piece, original error kept as cause:
+// - opts callbacks the worker injects must be functions when present,
+//   argv an array of strings, env an object of strings: a malformed
+//   injection fails here, not inside the host at first use.
+// - makeFs is wrapped so its externs return is validated (non-empty
+//   object, every value a function) before host.mjs assigns it.
+// - the created host must be a non-empty object whose values are
+//   extern functions (the one data field, _errno, must be numeric
+//   when present) and must carry the core externs the guest cannot
+//   start without; missing ones are named, all of them at once.
+// - instantiate is awaited under its stage name and its api return
+//   must be an object exposing instance.exports or a main function,
+//   so a junk return refuses here instead of as a memory-read error.
+export const CORE_HOST_EXTERNS = [
+  "sys_exit", "sa_io_write_all", "sa_env_get", "sys_argc", "sys_argv",
+  "mmap", "sa_last_errno", "sa_fd_write", "sa_time_sleep_ns",
+];
+
+function refuse(message, cause) {
+  const e = new Error("browser host/glue: " + message);
+  e.code = "SA_BROWSER_HOST";
+  if (cause !== undefined) e.cause = cause;
+  throw e;
+}
+
+const errText = (e) => String(e && e.message || e);
+const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+const OPT_CALLBACKS = ["writeOut", "writeErr", "readStdin",
+  "unreadStdin", "winsize", "sleepMs", "makeFs"];
+
+function checkOpts(opts, where) {
+  if (!isObject(opts))
+    refuse(where + " opts must be an object, got " +
+      (opts === null ? "null" : typeof opts));
+  for (const k of OPT_CALLBACKS)
+    if (opts[k] !== undefined && typeof opts[k] !== "function")
+      refuse(where + " opts." + k + " must be a function, got " +
+        typeof opts[k]);
+  if (opts.argv !== undefined &&
+      (!Array.isArray(opts.argv) ||
+       opts.argv.some((a) => typeof a !== "string")))
+    refuse(where + " opts.argv must be an array of strings, got " +
+      JSON.stringify(opts.argv));
+  if (opts.env !== undefined &&
+      (!isObject(opts.env) ||
+       Object.values(opts.env).some((v) => typeof v !== "string")))
+    refuse(where + " opts.env must be an object of strings, got " +
+      JSON.stringify(opts.env));
+}
+
+// The externs table makeFs hands back for Object.assign into the
+// host: non-empty, every value callable. A junk table would
+// otherwise install nothing and leave the guest on stub externs.
+export function checkExterns(table, where = "makeFs") {
+  if (!isObject(table))
+    refuse(where + " externs must be an object, got " +
+      (table === null ? "null" : typeof table));
+  const keys = Object.keys(table);
+  if (keys.length === 0)
+    refuse(where + " externs is empty; refusing to run the guest " +
+      "against stub externs");
+  const bad = keys.filter((k) => typeof table[k] !== "function");
+  if (bad.length)
+    refuse(where + " externs not functions: " + bad.join(", "));
+  return table;
+}
+
+export function checkHost(host, where = "host") {
+  if (!isObject(host))
+    refuse(where + " makeOcamlSaHost must return a host object, got " +
+      (host === null ? "null" : typeof host));
+  const keys = Object.keys(host);
+  if (keys.length === 0)
+    refuse(where + " makeOcamlSaHost returned an empty host; " +
+      "refusing to instantiate against no externs");
+  const bad = keys.filter((k) => k !== "_errno" &&
+    typeof host[k] !== "function");
+  if (bad.length)
+    refuse(where + " host entries not extern functions: " +
+      bad.join(", "));
+  if (host._errno !== undefined &&
+      (typeof host._errno !== "number" ||
+       !Number.isFinite(host._errno)))
+    refuse(where + " host._errno must be a finite number, got " +
+      JSON.stringify(host._errno));
+  const missing = CORE_HOST_EXTERNS.filter(
+    (k) => typeof host[k] !== "function");
+  if (missing.length)
+    refuse(where + " host missing core externs: " +
+      missing.join(", "));
+  return host;
+}
+
+// Call the host factory under its stage name, with the worker's
+// injected opts checked first and makeFs wrapped so the FS externs
+// it returns are validated before the host assigns them.
+export function createHost(makeHost, getApi, opts, where = "host") {
+  if (typeof makeHost !== "function")
+    refuse(where + " makeOcamlSaHost is not a function, got " +
+      typeof makeHost);
+  if (typeof getApi !== "function")
+    refuse(where + " getApi must be a function, got " + typeof getApi);
+  checkOpts(opts, where);
+  const wrapped = { ...opts };
+  if (opts.makeFs !== undefined) {
+    const makeFs = opts.makeFs;
+    wrapped.makeFs = (ctx) => {
+      let table;
+      try { table = makeFs(ctx); }
+      catch (e) {
+        refuse(where + " makeFs externs failed: " + errText(e), e);
+      }
+      return checkExterns(table, where + " makeFs");
+    };
+  }
+  let host;
+  try { host = makeHost(getApi, wrapped); }
+  catch (e) {
+    if (e && e.code === "SA_BROWSER_HOST") throw e;
+    refuse(where + " makeOcamlSaHost failed: " + errText(e), e);
+  }
+  return checkHost(host, where);
+}
+
+// Await glue instantiation under its stage name; the api return
+// must expose instance.exports (server-proven shape) or a main
+// function, checked here so a junk return names instantiate rather
+// than surfacing later as a linear-memory read failure.
+export async function instantiateGuest(instantiate, module, host,
+    capabilities, where = "glue") {
+  if (typeof instantiate !== "function")
+    refuse(where + " instantiateSaWasm is not a function, got " +
+      typeof instantiate);
+  if (!isObject(module) && typeof module !== "function")
+    refuse(where + " wasm module must be an object, got " +
+      (module === null ? "null" : typeof module));
+  checkHost(host, where + " instantiate host");
+  if (!Array.isArray(capabilities) || capabilities.length === 0 ||
+      capabilities.some((c) => typeof c !== "string" || !c))
+    refuse(where + " capabilities must be a non-empty array of " +
+      "strings, got " + JSON.stringify(capabilities));
+  let api;
+  try { api = await instantiate(module, host, capabilities); }
+  catch (e) {
+    refuse(where + " instantiateSaWasm failed: " + errText(e), e);
+  }
+  const exports = api && api.instance && api.instance.exports;
+  if (!isObject(api) ||
+      (!isObject(exports) && typeof api.main !== "function"))
+    refuse(where + " instantiateSaWasm returned no usable api: " +
+      "instance.exports is " +
+      (exports ? typeof exports : "unreachable") +
+      " and api.main is " + (api ? typeof api.main : typeof api));
+  return api;
+}

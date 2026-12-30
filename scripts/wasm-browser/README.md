@@ -168,5 +168,25 @@ NotFoundError, and queued ops with no preloaded root refuse
 instead of reporting persisted. Self-test:
 node scripts/wasm-browser/opfs-fs.test.mjs (95 checks).
 
+Host/glue injection (browser-host-glue-static, 2026-12-30):
+host-glue.mjs validates what crosses the boundary when the entry
+functions contract.mjs checked are actually called. The opts the
+worker injects (callbacks, argv, env) are shape-checked before the
+host factory runs; makeFs is wrapped so the FS externs table is
+validated (non-empty, every value a function) before host.mjs
+Object.assigns it — a junk table previously installed nothing and
+left the guest on stub externs silently. The created host must be
+a non-empty object of extern functions (only _errno may be data,
+and it must be numeric) carrying the core externs (sys_exit,
+sa_io_write_all, sa_env_get, sys_argc/sys_argv, mmap,
+sa_last_errno, sa_fd_write, sa_time_sleep_ns), with missing ones
+named together. instantiateSaWasm is awaited under its stage name
+and a junk api return (no instance.exports, no main) refuses
+there instead of surfacing as a linear-memory read error. All
+refusals are SA_BROWSER_HOST with the original error as cause.
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (31
+checks); the real scripts/wasm-ci/host.mjs passes createHost
+(130 externs).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

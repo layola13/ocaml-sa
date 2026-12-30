@@ -1,0 +1,173 @@
+// node scripts/wasm-browser/host-glue.test.mjs
+import { createHost, checkHost, checkExterns, instantiateGuest,
+  CORE_HOST_EXTERNS } from "./host-glue.mjs";
+
+let n = 0, bad = 0;
+const check = (name, cond) => {
+  n++;
+  if (!cond) { bad++; console.log("FAIL", name); }
+};
+const throws = (name, fn) => {
+  try { fn(); check(name, false); }
+  catch (e) { check(name, e && e.code === "SA_BROWSER_HOST"); }
+};
+const rejects = async (name, promise) => {
+  try { await promise; check(name, false); }
+  catch (e) { check(name, e && e.code === "SA_BROWSER_HOST"); }
+};
+const coreHost = (extra = {}) => Object.assign(
+  Object.fromEntries(CORE_HOST_EXTERNS.map((k) => [k, () => 0])),
+  extra);
+const goodOpts = () => ({
+  argv: ["ococ", "--version"], env: { HOME: "/home/ococ" },
+  writeOut: () => {}, writeErr: () => {}, readStdin: () => null,
+  unreadStdin: () => {}, winsize: () => [80, 24],
+  terminal: false, sleepMs: () => {},
+});
+
+// Happy path: factory receives getApi and opts, host passes through.
+{
+  let seen = null;
+  const host = createHost((getApi, opts) => {
+    seen = { getApi, opts };
+    return coreHost({ sa_md5: () => 0n, _errno: 0 });
+  }, () => null, goodOpts());
+  check("createHost returns validated host",
+    typeof host.sys_exit === "function" && host._errno === 0);
+  check("factory got getApi and argv",
+    typeof seen.getApi === "function" &&
+    seen.opts.argv[1] === "--version");
+}
+
+// Injected opts are checked before the factory runs.
+throws("non-function writeOut refuses before factory",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), writeOut: "x" }));
+throws("junk argv refuses",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), argv: ["ococ", 7] }));
+throws("junk env value refuses",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), env: { HOME: 42 } }));
+throws("null opts refuses",
+  () => createHost(() => coreHost(), () => null, null));
+throws("non-function getApi refuses",
+  () => createHost(() => coreHost(), null, goodOpts()));
+throws("non-function factory refuses",
+  () => createHost(null, () => null, goodOpts()));
+
+// Factory failures name the stage and keep the cause.
+{
+  const boom = new Error("host boom");
+  try {
+    createHost(() => { throw boom; }, () => null, goodOpts(), "h.mjs");
+    check("factory throw refuses", false);
+  } catch (e) {
+    check("factory throw refuses naming stage, cause kept",
+      e.code === "SA_BROWSER_HOST" && e.cause === boom &&
+      e.message.includes("h.mjs"));
+  }
+}
+
+// Host return shape: null/empty/junk/missing-core all refuse, and
+// missing core externs are named together.
+throws("null host refuses",
+  () => createHost(() => null, () => null, goodOpts()));
+throws("empty host refuses",
+  () => createHost(() => ({}), () => null, goodOpts()));
+throws("array host refuses", () => checkHost([]));
+throws("non-function extern refuses",
+  () => checkHost(coreHost({ sa_md5: 42 })));
+throws("junk _errno refuses",
+  () => checkHost(coreHost({ _errno: "ENOENT" })));
+{
+  const partial = coreHost();
+  delete partial.sys_exit;
+  delete partial.mmap;
+  try {
+    checkHost(partial, "h.mjs");
+    check("missing core externs refuse", false);
+  } catch (e) {
+    check("missing core externs named together",
+      e.code === "SA_BROWSER_HOST" &&
+      e.message.includes("sys_exit") && e.message.includes("mmap"));
+  }
+}
+check("core-only host passes",
+  checkHost(coreHost()).sys_argc() === 0);
+
+// makeFs externs are validated before the host assigns them: the
+// wrapper runs inside the factory, so a junk table fails creation
+// instead of silently leaving stub FS externs in place.
+{
+  const host = createHost((getApi, opts) => {
+    const h = coreHost();
+    Object.assign(h, opts.makeFs({}));
+    return h;
+  }, () => null, { ...goodOpts(),
+    makeFs: () => ({ sa_stat: () => 0, sa_md5: () => 0n }) });
+  check("valid makeFs externs installed",
+    typeof host.sa_stat === "function");
+}
+throws("empty makeFs externs refuse creation",
+  () => createHost((getApi, opts) => {
+    const h = coreHost();
+    Object.assign(h, opts.makeFs({}));
+    return h;
+  }, () => null, { ...goodOpts(), makeFs: () => ({}) }));
+throws("junk makeFs extern refuses creation",
+  () => checkExterns({ sa_stat: "stat" }));
+throws("null makeFs externs refuse", () => checkExterns(null));
+{
+  const boom = new Error("fs boom");
+  try {
+    createHost((getApi, opts) => {
+      opts.makeFs({});
+      return coreHost();
+    }, () => null, { ...goodOpts(),
+      makeFs: () => { throw boom; } });
+    check("makeFs throw refuses", false);
+  } catch (e) {
+    check("makeFs throw refuses with cause, not double-wrapped",
+      e.code === "SA_BROWSER_HOST" && e.cause === boom);
+  }
+}
+
+// Instantiate: stage named, cause kept, junk api refuses here.
+{
+  const api = { instance: { exports: { main: () => 0 } } };
+  const got = await instantiateGuest(
+    async (module, host, caps) => {
+      check("instantiate got module/host/caps",
+        module.tag === "mod" && caps[0] === "cap_fs" &&
+        typeof host.sys_exit === "function");
+      return api;
+    }, { tag: "mod" }, coreHost(), ["cap_fs"]);
+  check("instantiate returns api", got === api);
+  const gotMain = await instantiateGuest(
+    async () => ({ main: () => 0 }), {}, coreHost(), ["cap_fs"]);
+  check("api.main-only shape accepted",
+    typeof gotMain.main === "function");
+}
+await rejects("instantiate throw refuses naming stage",
+  instantiateGuest(async () => { throw new Error("link boom"); },
+    {}, coreHost(), ["cap_fs"]));
+await rejects("null api refuses",
+  instantiateGuest(async () => null, {}, coreHost(), ["cap_fs"]));
+await rejects("api without exports or main refuses",
+  instantiateGuest(async () => ({}), {}, coreHost(), ["cap_fs"]));
+await rejects("junk capabilities refuse before instantiate",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    {}, coreHost(), []));
+await rejects("junk host refuses before instantiate",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    {}, { sys_exit: () => {} }, ["cap_fs"]));
+await rejects("null module refuses",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    null, coreHost(), ["cap_fs"]));
+await rejects("non-function instantiate refuses",
+  instantiateGuest(null, {}, coreHost(), ["cap_fs"]));
+
+console.log(bad ? `host-glue.test FAIL ${bad}/${n}` :
+  `host-glue.test ok ${n}/${n}`);
+process.exit(bad ? 1 : 0);
