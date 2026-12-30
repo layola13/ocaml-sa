@@ -501,6 +501,12 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // answered 755/644 forever, so chmod/access had nothing true
   // to judge. Defaults stay 755 dirs / 644 files.
   const dirModes = new Map(), fileModes = new Map();
+  // mtimes are real state too (opfs-fs stores them the same
+  // way): stat used to answer Date.now() for every path, so
+  // utimes had nothing to set and every file always looked
+  // just-modified. Absent entry = seeded/never-touched, stat
+  // falls back to now for those.
+  const dirMtimes = new Map(), fileMtimes = new Map();
   const permOf = (p) => dirs.has(p) ? (dirModes.get(p) ?? 0o755)
     : files.has(p) ? (fileModes.get(p) ?? 0o644) : 0o666;
   let dirSnapshot = []; // last read_dir_entries snapshot
@@ -509,7 +515,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // same contract); shapes stay as before: status ops answer 1n on
   // failure with errno set, fd ops -1n, stat -errno.
   const E = { ENOENT: 2, EACCES: 13, EBADF: 9, EFAULT: 14, EEXIST: 17,
-    ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ESPIPE: 29, ENOTEMPTY: 39 };
+    ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EFBIG: 27, ESPIPE: 29,
+    ENOSYS: 38, ENOTEMPTY: 39 };
   const parentOf = (path) => {
     const i = path.lastIndexOf("/");
     return i <= 0 ? "/" : path.slice(0, i);
@@ -562,6 +569,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(pe){setErr(pe);writeErr("[fs] mkdir "+p+" parent errno="+pe+"\n");return 1n;}
       dirs.add(p);
       dirModes.set(p, Number(mode) ? Number(mode) & 0o7777 : 0o755);
+      dirMtimes.set(p, Date.now());
       writeErr("[fs] mkdir "+p+"\n"); return 0n;
     },
     sa_fs_remove_dir: (ptr, len) => {
@@ -577,7 +585,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(cwd===p||cwd.startsWith(p+"/")){setErr(E.EINVAL);return 1n;}
       for(const d of dirs) if(d!==p&&parentOf(d)===p){setErr(E.ENOTEMPTY);return 1n;}
       for(const f of files.keys()) if(parentOf(f)===p){setErr(E.ENOTEMPTY);return 1n;}
-      dirs.delete(p); dirModes.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
+      dirs.delete(p); dirModes.delete(p); dirMtimes.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
     },
     sa_std_fs_remove: (ptr, len) => {
       const p=pathOf(ptr,len);
@@ -587,7 +595,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       // file (opfs-fs remove, same shape).
       if(p==="/dev/urandom"){setErr(E.EINVAL);return 1n;}
       if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
-      fileModes.delete(p);
+      fileModes.delete(p); fileMtimes.delete(p);
       writeErr("[fs] remove "+p+"\n"); return 0n;
     },
     sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
@@ -666,6 +674,110 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       }
       setErr(E.EBADF); return -E.EBADF;
     },
+    // Rename/set-times/truncate/sync were ENOSYS stubs on this
+    // face (answering -1n, the wrong shape for this status
+    // family) while opfs-fs served them for real, so
+    // Unix.rename/ftruncate/fsync/utimes could never work on
+    // the CI/server host. Shapes mirror opfs-fs: status 0n/1n
+    // with errno set. Open descriptions here hold a path (not
+    // a file object), so a rename must re-point every fd at or
+    // under the source, or the next write recreates the old
+    // path and the renamed file keeps stale bytes.
+    sa_fs_rename: (fp, fl, tp, tl) => {
+      const from=pathOf(fp,fl), to=pathOf(tp,tl);
+      const fail=(e)=>{ setErr(e); return 1n; };
+      const srcFile=files.has(from), srcDir=dirs.has(from);
+      if(!srcFile&&!srcDir)
+        return fail(from==="/dev/urandom" ? E.EINVAL : E.ENOENT);
+      if(from===to) return 0n; // self-rename no-op success
+      // Renaming the root would strand every child path;
+      // renaming a dir into its own subtree likewise.
+      if(srcDir&&from==="/") return fail(E.EINVAL);
+      if(srcDir&&to.startsWith(from+"/")) return fail(E.EINVAL);
+      const pe=parentErr(to); if(pe) return fail(pe);
+      const dstFile=files.has(to), dstDir=dirs.has(to);
+      if(srcFile&&(dstDir||to==="/dev/urandom")) return fail(E.EISDIR);
+      if(srcDir&&(dstFile||to==="/dev/urandom")) return fail(E.ENOTDIR);
+      if(srcDir&&dstDir){
+        for(const d of dirs)
+          if(d!==to&&parentOf(d)===to) return fail(E.ENOTEMPTY);
+        for(const f of files.keys())
+          if(parentOf(f)===to) return fail(E.ENOTEMPTY);
+        dirs.delete(to); dirModes.delete(to); dirMtimes.delete(to);
+      }
+      const moveMeta=(a,b)=>{
+        for(const m of [dirModes,fileModes,dirMtimes,fileMtimes])
+          if(m.has(a)){ m.set(b,m.get(a)); m.delete(a); }
+      };
+      if(srcFile){
+        files.set(to,files.get(from)); files.delete(from);
+        moveMeta(from,to);
+      } else {
+        for(const d of [...dirs])
+          if(d===from||d.startsWith(from+"/")){
+            const np=to+d.slice(from.length);
+            dirs.delete(d); dirs.add(np); moveMeta(d,np);
+          }
+        for(const f of [...files.keys()])
+          if(f.startsWith(from+"/")){
+            const np=to+f.slice(from.length);
+            files.set(np,files.get(f)); files.delete(f);
+            moveMeta(f,np);
+          }
+        if(cwd===from||cwd.startsWith(from+"/"))
+          cwd=to+cwd.slice(from.length);
+      }
+      for(const f of fds.values())
+        if(f.path===from||f.path.startsWith(from+"/"))
+          f.path=to+f.path.slice(from.length);
+      writeErr("[fs] rename "+from+" -> "+to+"\n");
+      return 0n;
+    },
+    sa_fs_set_times_ms: (ptr, len, _ams, mms) => {
+      const p=pathOf(ptr,len), ms=Number(mms);
+      // An unchecked mtime (NaN/Infinity/huge) later makes stat
+      // throw converting it to BigInt; refuse it at the door
+      // (opfs-fs bound: 9999-12-31 in ms).
+      if(!Number.isSafeInteger(ms)||ms<0||ms>253402300799999){
+        setErr(E.EINVAL); return 1n;
+      }
+      if(files.has(p)){ fileMtimes.set(p,ms); return 0n; }
+      if(dirs.has(p)){ dirMtimes.set(p,ms); return 0n; }
+      setErr(p==="/dev/urandom" ? E.EINVAL : E.ENOENT);
+      return 1n;
+    },
+    // No symlinks/hard links on this face: loud ENOSYS in the
+    // status shape, never fake success (opfs-fs same).
+    sa_fs_symlink: () => { setErr(E.ENOSYS); return 1n; },
+    sa_fs_hard_link: () => { setErr(E.ENOSYS); return 1n; },
+    sa_fs_file_truncate: (fd, newSize) => {
+      const f=fds.get(Number(fd));
+      if(!f||f.pathOnly||f.dir||f.path==="/dev/urandom"||!f.writable){
+        setErr(E.EBADF); return 1n;
+      }
+      if(!files.has(f.path)){ setErr(E.EBADF); return 1n; }
+      const size=Number(newSize);
+      if(!Number.isSafeInteger(size)||size<0){
+        setErr(E.EINVAL); return 1n;
+      }
+      // Same 256MiB cap as opfs-fs: an unchecked size is an
+      // arbitrary allocation in the host; refuse loudly.
+      if(size>256*1024*1024){ setErr(E.EFBIG); return 1n; }
+      const old=files.get(f.path), nf=new Uint8Array(size);
+      nf.set(old.subarray(0,nf.length));
+      files.set(f.path,nf); fileMtimes.set(f.path,Date.now());
+      return 0n;
+    },
+    sa_fs_file_sync: (fd) => {
+      const f=fds.get(Number(fd));
+      // Stdio/unknown/path-only descriptions refuse EBADF;
+      // urandom EINVAL; a real file or dir is already durable
+      // in memory, so sync is a true no-op success (opfs-fs
+      // flushes its sync handle the same way).
+      if(!f||f.pathOnly){ setErr(E.EBADF); return 1n; }
+      if(f.path==="/dev/urandom"){ setErr(E.EINVAL); return 1n; }
+      return 0n;
+    },
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
       const p=pathOf(ptr,len); const fl=Number(flags), cu=Number(custom);
       writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
@@ -725,6 +837,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         const pe=parentErr(p);
         if(pe) return fail(pe);
         files.set(p,new Uint8Array(0));
+        fileMtimes.set(p, Date.now());
         if(Number(createMode))
           fileModes.set(p, Number(createMode) & 0o7777);
       } else if(wantCreate&&(cu&CUSTOM.O_EXCL)) {
@@ -871,7 +984,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     dv.setInt32(o+28, procId.uid, true); dv.setInt32(o+32, procId.gid, true);
     dv.setBigInt64(o+48, BigInt(isFile?files.get(p).length:4096), true); // size
     dv.setBigInt64(o+56, 4096n, true); // blksize
-    const t=BigInt(Math.floor(Date.now()/1000));
+    const mt=isDir?(dirMtimes.get(p)??Date.now())
+      :isFile?(fileMtimes.get(p)??Date.now()):Date.now();
+    const t=BigInt(Math.floor(mt/1000));
     dv.setBigInt64(o+72,t,true); dv.setBigInt64(o+88,t,true); dv.setBigInt64(o+104,t,true);
     return 0;
   }
@@ -901,6 +1016,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     if(f.append) f.pos=old.length; // append seeks to end per write
     const need=f.pos+data.length; const nf=new Uint8Array(Math.max(old.length,need));
     nf.set(old); nf.set(data,f.pos); files.set(f.path,nf); f.pos=need;
+    fileMtimes.set(f.path, Date.now());
     writeErr("[fs] write fd="+fd+" "+f.path+" "+data.length+"B\n");
     return BigInt(len);
   };

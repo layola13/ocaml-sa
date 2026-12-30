@@ -209,8 +209,8 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_last_errno(), 38n, "stub errno ENOSYS not stale");
   eq(h.sa_unix_fork(), -1, "stub fork -1");
   eq(h.sa_last_errno(), 38n, "stub fork ENOSYS");
-  eq(h.sa_fs_rename(...put(api, "/a", 2048), ...put(api, "/b", 3072)), -1n, "stub rename -1n");
-  eq(h.sa_last_errno(), 38n, "stub rename ENOSYS");
+  eq(h.sa_fs_rename(...put(api, "/a", 2048), ...put(api, "/b", 3072)), 1n, "rename missing status");
+  eq(h.sa_last_errno(), 2n, "rename missing ENOENT not stale");
   eq(h.sa_term_winsize(), -1n, "winsize -1");
   eq(h.sa_last_errno(), 25n, "winsize ENOTTY");
   eq(h.sa_pty_winsize(), -1n, "pty winsize -1");
@@ -755,6 +755,125 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_fstat(2n, 16384n), -9, "fstat closed stdio");
   h.sa_fd_close(fd);
   eq(h.sa_fstat(fd, 16384n), -9, "fstat closed fd");
+}
+
+// Rename/set-times/truncate/sync: real on this face now (was
+// ENOSYS stubs answering -1n while opfs-fs served them).
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const openFd = (path, flags = 7n, mode = 0o644n) => {
+    eq(h.sa_std_fs_open_options(...put(api, path), flags, mode, 0n, 8192n),
+      0n, "open " + path);
+    return dv().getBigInt64(8192, true) - 1000000n;
+  };
+  const readAll = (path) => {
+    const fd = openFd(path, 1n);
+    const got = h.sa_fd_read(fd, 24576n, 4096n);
+    h.sa_fd_close(fd);
+    return dec.decode(new Uint8Array(
+      api().instance.exports.memory.buffer).subarray(24576, 24576 + Number(got)));
+  };
+  const mtimeOf = (path) => {
+    eq(h.sa_stat(...put(api, path), 16384n), 0, "stat " + path);
+    return dv().getBigInt64(16384 + 88, true);
+  };
+  const fd = openFd("/tmp/a.txt", 7n, 0o600n);
+  eq(h.sa_fd_write(fd, ...put(api, "hello", 2048)), 5n, "write a.txt");
+  // Rename moves bytes+mode; the still-open fd follows the new
+  // path instead of recreating the old one on next write.
+  eq(h.sa_fs_rename(...put(api, "/tmp/a.txt"), ...put(api, "/tmp/b.txt", 2048)),
+    0n, "rename file");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/a.txt")), 1n, "old path gone");
+  eq(readAll("/tmp/b.txt"), "hello", "renamed bytes");
+  eq(h.sa_stat(...put(api, "/tmp/b.txt"), 16384n), 0, "stat renamed");
+  eq(dv().getInt32(16384 + 24, true), 0o100600, "renamed mode kept");
+  eq(h.sa_fd_write(fd, ...put(api, "!", 2048)), 1n, "write via renamed fd");
+  eq(readAll("/tmp/b.txt"), "hello!", "fd write landed at new path");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/a.txt")), 1n, "old path not recreated");
+  eq(h.sa_fs_rename(...put(api, "/tmp/b.txt"), ...put(api, "/tmp/b.txt", 2048)),
+    0n, "self rename no-op");
+  eq(readAll("/tmp/b.txt"), "hello!", "self rename kept bytes");
+  eq(h.sa_fs_rename(...put(api, "/missing"), ...put(api, "/tmp/x", 2048)),
+    1n, "rename missing refused");
+  eq(h.sa_last_errno(), 2n, "rename missing ENOENT");
+  eq(h.sa_fs_rename(...put(api, "/dev/urandom"), ...put(api, "/tmp/x", 2048)),
+    1n, "rename urandom refused");
+  eq(h.sa_last_errno(), 22n, "rename urandom EINVAL");
+  eq(h.sa_fs_rename(...put(api, "/tmp/b.txt"), ...put(api, "/tmp", 2048)),
+    1n, "rename file onto dir refused");
+  eq(h.sa_last_errno(), 21n, "rename file onto dir EISDIR");
+  eq(h.sa_fs_rename(...put(api, "/tmp/b.txt"), ...put(api, "/nope/x", 2048)),
+    1n, "rename into missing parent refused");
+  eq(h.sa_last_errno(), 2n, "rename missing parent ENOENT");
+  eq(h.sa_fs_rename(...put(api, "/tmp/b.txt"), ...put(api, "", 2048)),
+    1n, "rename to empty refused");
+  eq(h.sa_std_fs_exists(...put(api, "")), 1n, "empty entry not planted");
+  // Directory rename moves the subtree and the cwd inside it.
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/d"), 0o755n), 0n, "mkdir d");
+  const inner = openFd("/tmp/d/inner.txt");
+  h.sa_fd_write(inner, ...put(api, "in", 2048)); h.sa_fd_close(inner);
+  eq(h.sa_env_set_current_dir(...put(api, "/tmp/d")), 0n, "chdir d");
+  eq(h.sa_fs_rename(...put(api, "/tmp/d"), ...put(api, "/tmp/e", 2048)),
+    0n, "rename dir");
+  eq(readAll("/tmp/e/inner.txt"), "in", "subtree moved");
+  eq(desc(api, h.sa_env_current_dir()), "/tmp/e", "cwd followed rename");
+  eq(h.sa_fs_rename(...put(api, "/tmp/e"), ...put(api, "/tmp/e/sub", 2048)),
+    1n, "rename into own subtree refused");
+  eq(h.sa_last_errno(), 22n, "rename subtree EINVAL");
+  eq(h.sa_fs_rename(...put(api, "/"), ...put(api, "/tmp/root", 2048)),
+    1n, "rename root refused");
+  eq(h.sa_env_set_current_dir(...put(api, "/")), 0n, "chdir back");
+  // Truncate shrinks and zero-extends; sync is a true no-op on
+  // real files, EBADF/EINVAL elsewhere.
+  eq(h.sa_fs_file_truncate(fd, 5n), 0n, "truncate shrink");
+  eq(readAll("/tmp/b.txt"), "hello", "truncated bytes");
+  eq(h.sa_fs_file_truncate(fd, 7n), 0n, "truncate extend");
+  eq(readAll("/tmp/b.txt"), "hello\0\0", "truncate zero-extends");
+  eq(h.sa_fs_file_truncate(fd, -1n), 1n, "truncate negative refused");
+  eq(h.sa_last_errno(), 22n, "truncate negative EINVAL");
+  eq(h.sa_fs_file_truncate(fd, 268435457n), 1n, "truncate over cap refused");
+  eq(h.sa_last_errno(), 27n, "truncate over cap EFBIG");
+  eq(h.sa_fs_file_truncate(99n, 0n), 1n, "truncate unknown fd refused");
+  eq(h.sa_last_errno(), 9n, "truncate unknown fd EBADF");
+  const ro = openFd("/tmp/b.txt", 1n);
+  eq(h.sa_fs_file_truncate(ro, 0n), 1n, "truncate read-only refused");
+  eq(h.sa_last_errno(), 9n, "truncate read-only EBADF");
+  h.sa_fd_close(ro);
+  eq(h.sa_fs_file_sync(fd), 0n, "sync file");
+  eq(h.sa_fs_file_sync(1n), 1n, "sync stdio refused");
+  eq(h.sa_last_errno(), 9n, "sync stdio EBADF");
+  eq(h.sa_fs_file_sync(99n), 1n, "sync unknown fd refused");
+  const urn = openFd("/dev/urandom", 1n);
+  eq(h.sa_fs_file_sync(urn), 1n, "sync urandom refused");
+  eq(h.sa_last_errno(), 22n, "sync urandom EINVAL");
+  eq(h.sa_fs_file_truncate(urn, 0n), 1n, "truncate urandom refused");
+  h.sa_fd_close(urn); h.sa_fd_close(fd);
+  // set_times lands in stat; junk times and missing paths refuse.
+  eq(h.sa_fs_set_times_ms(...put(api, "/tmp/b.txt"), 0n, 1234567000n),
+    0n, "set_times file");
+  eq(mtimeOf("/tmp/b.txt"), 1234567n, "stat mtime set");
+  eq(h.sa_fs_set_times_ms(...put(api, "/tmp/e"), 0n, 2000000n),
+    0n, "set_times dir");
+  eq(mtimeOf("/tmp/e"), 2000n, "stat dir mtime set");
+  eq(h.sa_fs_set_times_ms(...put(api, "/tmp/b.txt"), 0n, -1n),
+    1n, "set_times negative refused");
+  eq(h.sa_last_errno(), 22n, "set_times negative EINVAL");
+  eq(h.sa_fs_set_times_ms(...put(api, "/missing"), 0n, 1000n),
+    1n, "set_times missing refused");
+  eq(h.sa_last_errno(), 2n, "set_times missing ENOENT");
+  eq(h.sa_fs_set_times_ms(...put(api, "/dev/urandom"), 0n, 1000n),
+    1n, "set_times urandom refused");
+  eq(h.sa_last_errno(), 22n, "set_times urandom EINVAL");
+  // No links on this face: loud ENOSYS in status shape.
+  eq(h.sa_fs_symlink(...put(api, "/tmp/b.txt"), ...put(api, "/tmp/l", 2048)),
+    1n, "symlink refused");
+  eq(h.sa_last_errno(), 38n, "symlink ENOSYS");
+  eq(h.sa_fs_hard_link(...put(api, "/tmp/b.txt"), ...put(api, "/tmp/hl", 2048)),
+    1n, "hard_link refused");
+  eq(h.sa_last_errno(), 38n, "hard_link ENOSYS");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/l")), 1n, "no link planted");
 }
 
 console.log("host " + n + "/" + n + " ok");
