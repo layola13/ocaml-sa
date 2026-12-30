@@ -1,0 +1,71 @@
+// Memory-instrumented runner for ococ.wasm (CI probe).
+// Usage: node --stack-size=16384 run-mem.mjs <dir-with-ococ.wasm> --version
+// Guest env: profile defaults (v2 heap cap 16MiB) unless GC_MAX_KB /
+// GC_HEAP_KB set. Reports linear span, non-zero 64KiB pages, Node
+// peak RSS (maxrss) separately. sys_exit(0) throw = success.
+import fs from "fs";
+import path from "path";
+import { pathToFileURL } from "url";
+const dir = process.argv[2];
+const guestArgs = process.argv.slice(3);
+if (!dir || guestArgs.length === 0) { console.error("usage: run-mem.mjs DIR --version"); process.exit(2); }
+const glue = await import(pathToFileURL(path.join(dir, "ococ.wasm.glue.mjs")).href);
+const { makeOcamlSaHost } = await import(new URL("./host.mjs", import.meta.url).href);
+const out = (s) => process.stdout.write(s + "\n");
+console.log = () => {}; // host chatter off
+const snap = (label) => {
+  const m = process.memoryUsage();
+  const ru = process.resourceUsage();
+  out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${(ru.maxRSS/1024).toFixed(1)}MiB`);
+};
+const origGrow = WebAssembly.Memory.prototype.grow;
+let grows = 0;
+WebAssembly.Memory.prototype.grow = function (pages) {
+  const before = this.buffer.byteLength;
+  const r = origGrow.call(this, pages);
+  grows++;
+  out(`[grow] #${grows} +${(pages*65536/1048576).toFixed(2)}MiB ${(before/1048576).toFixed(2)} -> ${(this.buffer.byteLength/1048576).toFixed(2)}MiB`);
+  return r;
+};
+snap("start");
+let bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
+out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
+snap("after readFile");
+let api = null;
+const env = { HOME: "/", TERM: "xterm" };
+if (process.env.GC_MAX_KB) env.OCAML_SA_GC_MAX_KB = process.env.GC_MAX_KB;
+if (process.env.GC_HEAP_KB) env.OCAML_SA_GC_HEAP_KB = process.env.GC_HEAP_KB;
+out(`[mem] guest env GC_MAX_KB=${env.OCAML_SA_GC_MAX_KB ?? "(profile default)"} GC_HEAP_KB=${env.OCAML_SA_GC_HEAP_KB ?? "(default)"}`);
+const host = makeOcamlSaHost(() => api, {
+  argv: ["ococ", ...guestArgs], env,
+  writeOut: (s) => process.stdout.write("[guest] " + s),
+  writeErr: (s) => process.stderr.write("[guest-err] " + s),
+});
+const t0 = Date.now();
+api = await glue.instantiateSaWasm(bytes, host, glue.requiredCapabilities || ["cap_fs","cap_net","cap_host"]);
+out(`[mem] instantiate ${Date.now()-t0}ms linear=${(api.instance.exports.memory.buffer.byteLength/1048576).toFixed(2)}MiB`);
+snap("after instantiate");
+let exitCode = null, threw = null;
+try {
+  const rc = api.instance.exports.main();
+  exitCode = Number(rc);
+  out(`[mem] main rc=${rc} ms=${Date.now()-t0}`);
+} catch (e) {
+  threw = e;
+  exitCode = e.exitCode ?? null;
+  out(`[mem] main threw ${e.message} exitCode=${e.exitCode} ms=${Date.now()-t0}`);
+}
+const buf = new Uint8Array(api.instance.exports.memory.buffer);
+out(`[mem] linear after=${(buf.length/1048576).toFixed(2)}MiB grows=${grows}`);
+snap("after main");
+let nzPages = 0;
+for (let p = 0; p < buf.length / 65536; p++) {
+  const off = p * 65536;
+  for (let i = 0; i < 65536; i += 8) {
+    if (buf[off+i] || buf[off+i+1] || buf[off+i+2] || buf[off+i+3] ||
+        buf[off+i+4] || buf[off+i+5] || buf[off+i+6] || buf[off+i+7]) { nzPages++; break; }
+  }
+}
+out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
+out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} wallMs=${Date.now()-t0}`);
+if (exitCode !== 0) process.exit(1);

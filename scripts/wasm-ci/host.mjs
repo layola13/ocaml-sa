@@ -1,0 +1,279 @@
+// Host shim for ocaml-sa runtime externs on sa-wasm glue.
+// Browser-safe core (no node imports): stdout/stderr via callback,
+// env/argv from supplied values, mmap = bump reserve in linear memory.
+export function makeOcamlSaHost(getApi, opts = {}) {
+  const argv = opts.argv || ["ococ"];
+  const env = opts.env || {};
+  const writeOut = opts.writeOut || ((s) => console.log(s));
+  const writeErr = opts.writeErr || ((s) => console.error(s));
+  const modstate = new Map();
+  const dec = new TextDecoder("utf-8");
+  const enc = new TextEncoder();
+  const mem = () => new Uint8Array(getApi().instance.exports.memory.buffer);
+  const readBytes = (ptr, len) => mem().slice(Number(ptr), Number(ptr) + Number(len));
+  const readStr = (ptr, len) => dec.decode(readBytes(ptr, len));
+  // Bump-reserve n bytes (align 4096 for GC mmap), zero-filled by
+  // fresh/grown memory; explicitly zero reused ranges.
+  const reserve = (n, align = 8) => {
+    const heap = getApi().instance.exports.sa_heap_ptr;
+    let ptr = Math.ceil(heap.value / align) * align;
+    const end = ptr + n;
+    const have = getApi().instance.exports.memory.buffer.byteLength;
+    if (end > have) {
+      const pages = Math.ceil((end - have) / 65536);
+      if (getApi().instance.exports.memory.grow(pages) === -1) return 0;
+    }
+    heap.value = (end + 7) & ~7;
+    // No fill: bump region is never reused, grown memory is zero.
+    // (GC reservations are hundreds of MiB of PROT_NONE space.)
+    return ptr;
+  };
+  const allocDesc = (str) => { // {len@0, bytes@16}
+    const b = enc.encode(str);
+    const ptr = reserve(16 + b.length);
+    if (!ptr) return 0n;
+    new DataView(getApi().instance.exports.memory.buffer)
+      .setBigInt64(ptr, BigInt(b.length), true);
+    mem().set(b, ptr + 16);
+    return BigInt(ptr);
+  };
+  const allocCStr = (str) => {
+    const b = enc.encode(str);
+    const ptr = reserve(b.length + 1);
+    mem().set(b, ptr);
+    return BigInt(ptr);
+  };
+  const argvPtrs = [];
+  const host = {
+    sa_io_write_all: (h, ptr, len) => {
+      const s = readStr(ptr, len);
+      if (Number(h) === 3) writeErr(s); else writeOut(s);
+      return 0;
+    },
+    sys_exit: (code) => { throw Object.assign(new Error("exit " + code), { exitCode: Number(code) }); },
+    sa_env_get: (name, nlen) => {
+      const k = readStr(name, nlen);
+      return k in env ? allocDesc(String(env[k])) : 0n;
+    },
+    sa_env_current_exe: () => allocDesc(argv[0] || "ococ"),
+    sys_argc: () => BigInt(argv.length),
+    sys_argv: (i) => {
+      const idx = Number(i);
+      if (!argvPtrs[idx]) argvPtrs[idx] = allocCStr(argv[idx] || "");
+      return argvPtrs[idx];
+    },
+    // POSIX 6-arg mmap used by the GC heap: anonymous reserve.
+    mmap: (addr, len, prot, flags, fd, off) => {
+      if (Number(addr) !== 0) {
+        // MAP_FIXED-style return of free pages: keep address,
+        // zero the range (fresh anonymous pages semantics).
+        mem().fill(0, Number(addr), Number(addr) + Number(len));
+        return addr;
+      }
+      const ptr = reserve(Number(len), 4096);
+      return ptr ? BigInt(ptr) : -1n;
+    },
+    mprotect: () => 0n,
+    sa_modstate_get_u64: (k) => modstate.get(k) ?? 0n,
+    sa_modstate_set_u64: (k, v) => { modstate.set(k, v); return 0; },
+    memset: (d, c, n) => { mem().fill(Number(c) & 0xff, Number(d), Number(d) + Number(n)); return d; },
+    memmove: (d, s, n) => { mem().copyWithin(Number(d), Number(s), Number(s) + Number(n)); return d; },
+    memcmp: (a, b, n) => {
+      const x = readBytes(a, n), y = readBytes(b, n);
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return BigInt(x[i] - y[i]);
+      return 0n;
+    },
+    sa_time_instant_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+    sa_time_cpu_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+    sa_time_unix_ns: () => BigInt(Date.now()) * 1000000n,
+    sa_sigprocmask: () => 0,
+    sa_signal_pending: () => 0n,
+    sa_last_errno: () => BigInt(host._errno || 0),
+    sa_fd_write: (fd, buf, len) => {
+      const s = readStr(buf, len);
+      if (Number(fd) === 2) writeErr(s); else writeOut(s);
+      return BigInt(len);
+    },
+    sa_std_fs_file_seek: () => -1n,
+  };
+
+  // Real math + misc browser faces.
+  Object.assign(host, {
+    sa_math_atan2: Math.atan2, sa_math_ceil: Math.ceil,
+    sa_math_cos: Math.cos, sa_math_exp: Math.exp,
+    sa_math_floor: Math.floor, sa_math_hypot: Math.hypot,
+    sa_math_log: Math.log, sa_math_sin: Math.sin,
+    sa_math_sqrt: Math.sqrt,
+    sa_crypto_random_bytes: (buf, len) => {
+      const b = new Uint8Array(Number(len));
+      globalThis.crypto.getRandomValues(b);
+      mem().set(b, Number(buf)); return 0n;
+    },
+    sa_env_current_dir: () => allocDesc("/"),
+    sa_env_set_var: () => 0n, sa_env_remove_var: () => 0n,
+    sa_env_set_current_dir: () => 0n,
+    sa_alarm: () => 0n, sa_signal_watch: () => 0n,
+    sa_signal_ignore: () => 0n, sa_signal_default: () => 0n,
+    sa_std_process_id: () => 1n, sa_std_process_parent_id: () => 0n,
+    sa_std_process_group_id: () => 1n, sa_std_process_user_id: () => 1000n,
+    sa_time_sleep_ns: (ns) => { const ms = Math.min(Number(ns) / 1e6, 10000); if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return 0n; },
+    sa_std_fd_is_terminal: () => 0n,
+    sa_term_winsize: () => -1n, sa_pty_winsize: () => -1n,
+  });
+
+  // --- trace v2: in-memory FS + real MD5 (semantics per frontend
+  // wrappers in ocaml-sa bin/main.ml: open status 0 + handle
+  // fd+1000000, errno via sa_last_errno; stat 144B kernel struct,
+  // 0 or -errno; md5 writes raw 16 bytes; exists 1/0) ---
+  const dirs = new Set(["/", "/tmp", "/proc", "/etc", "/dev"]);
+  const files = new Map([
+    ["/proc/self/environ", new Uint8Array(0)],
+    ["/proc/sys/kernel/ostype", enc.encode("Linux\n")],
+    ["/proc/sys/kernel/osrelease", enc.encode("6.0.0-wasm\n")],
+    ["/etc/localtime", new Uint8Array(0)],
+    ["/proc/meminfo", enc.encode("MemTotal:       1048576 kB\nMemAvailable:    524288 kB\n")],
+  ]);
+  const fds = new Map(); let nextFd = 10;
+  const setErr = (e) => { host._errno = e; };
+  const MD5 = (bytes) => {
+    const S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    const K=[]; for(let i=0;i<64;i++) K[i]=Math.floor(Math.abs(Math.sin(i+1))*4294967296);
+    const msg=Array.from(bytes); const bitLen=bytes.length*8;
+    msg.push(0x80); while(msg.length%64!==56) msg.push(0);
+    for(let i=0;i<8;i++) msg.push(Math.floor(bitLen/Math.pow(2,8*i))%256);
+    let a0=0x67452301,b0=0xefcdab89,c0=0x98badcfe,d0=0x10325476;
+    const rot=(x,c)=>(x<<c)|(x>>>(32-c));
+    for(let off=0;off<msg.length;off+=64){
+      const M=[]; for(let i=0;i<16;i++) M[i]=msg[off+4*i]|(msg[off+4*i+1]<<8)|(msg[off+4*i+2]<<16)|(msg[off+4*i+3]<<24);
+      let A=a0,B=b0,C=c0,D=d0;
+      for(let i=0;i<64;i++){
+        let F,g;
+        if(i<16){F=(B&C)|(~B&D);g=i;} else if(i<32){F=(D&B)|(~D&C);g=(5*i+1)%16;}
+        else if(i<48){F=B^C^D;g=(3*i+5)%16;} else {F=C^(B|~D);g=(7*i)%16;}
+        F=(F+A+K[i]+M[g])|0; A=D;D=C;C=B; B=(B+rot(F,S[i]))|0;
+      }
+      a0=(a0+A)|0;b0=(b0+B)|0;c0=(c0+C)|0;d0=(d0+D)|0;
+    }
+    const out=new Uint8Array(16);
+    [a0,b0,c0,d0].forEach((v,i)=>{for(let j=0;j<4;j++)out[4*i+j]=(v>>(8*j))&255;});
+    return out;
+  };
+  Object.assign(host, {
+    sa_md5: (data, len, out) => { mem().set(MD5(readBytes(data, len)), Number(out)); return 0n; },
+    sa_std_fs_exists: (ptr, len) => { const p=readStr(ptr,len); const r=(dirs.has(p)||files.has(p))?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
+    sa_fs_create_dir_mode: (ptr, len, mode) => { const p=readStr(ptr,len); if(dirs.has(p)){setErr(17);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;} dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n; },
+    sa_fs_remove_dir: (ptr, len) => { const p=readStr(ptr,len); if(!dirs.has(p)){setErr(2);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;} dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n; },
+    sa_std_fs_remove: (ptr, len) => { const p=readStr(ptr,len); if(!files.delete(p)){setErr(2);return 1n;} writeErr("[fs] remove "+p+"\n"); return 0n; },
+    sa_stat: (ptr, len, out) => statInto(readStr(ptr,len), out),
+    sa_lstat: (ptr, len, out) => statInto(readStr(ptr,len), out),
+    sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
+      const p=readStr(ptr,len); const fl=Number(flags);
+      writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
+      const isDir=dirs.has(p);
+      if(!files.has(p) && !isDir && p!=="/dev/urandom"){
+        // flags bit guess: create when createMode!=0 or write-ish flags
+        if(Number(createMode)!==0){ files.set(p,new Uint8Array(0)); }
+        else { setErr(2); return 1n; }
+      }
+      const fd=nextFd++; fds.set(fd,{path:p,pos:0,dir:isDir});
+      new DataView(getApi().instance.exports.memory.buffer).setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
+      return 0n;
+    },
+    sa_fd_read: (fd, buf, cap) => {
+      const f=fds.get(Number(fd)); if(!f){setErr(9);return -1n;}
+      let data;
+      if(f.path==="/dev/urandom"){ data=new Uint8Array(Number(cap)); globalThis.crypto.getRandomValues(data); mem().set(data,Number(buf)); return BigInt(cap); }
+      data=files.get(f.path)||new Uint8Array(0);
+      const n=Math.min(Number(cap), data.length-f.pos);
+      if(n>0) mem().set(data.subarray(f.pos,f.pos+n), Number(buf));
+      f.pos+=Math.max(n,0); writeErr("[fs] read fd="+fd+" "+f.path+" -> "+Math.max(n,0)+"\n");
+      return BigInt(Math.max(n,0));
+    },
+    sa_fd_close: (fd) => { fds.delete(Number(fd)); return 0n; },
+  });
+  function statInto(p, out){
+    const isDir=dirs.has(p), isFile=files.has(p);
+    writeErr("[fs] stat "+p+" dir="+isDir+" file="+isFile+"\n");
+    if(!isDir && !isFile) return -2;
+    const dv=new DataView(getApi().instance.exports.memory.buffer); const o=Number(out);
+    for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
+    dv.setBigInt64(o+8, 1n, true); // ino
+    dv.setBigInt64(o+16, 1n, true); // nlink
+    dv.setInt32(o+24, (isDir?0o040755:0o100644), true); // mode
+    dv.setInt32(o+28, 1000, true); dv.setInt32(o+32, 1000, true);
+    dv.setBigInt64(o+48, BigInt(isFile?files.get(p).length:4096), true); // size
+    dv.setBigInt64(o+56, 4096n, true); // blksize
+    const t=BigInt(Math.floor(Date.now()/1000));
+    dv.setBigInt64(o+72,t,true); dv.setBigInt64(o+88,t,true); dv.setBigInt64(o+104,t,true);
+    return 0;
+  }
+  // fd_write to real files (fd>2), else stdio
+  const origWrite = host.sa_fd_write;
+  host.sa_fd_write = (fd, buf, len) => {
+    const f=fds.get(Number(fd));
+    if(!f) return origWrite(fd,buf,len);
+    const data=readBytes(buf,len); const old=files.get(f.path)||new Uint8Array(0);
+    const need=f.pos+data.length; const nf=new Uint8Array(Math.max(old.length,need));
+    nf.set(old); nf.set(data,f.pos); files.set(f.path,nf); f.pos=need;
+    writeErr("[fs] write fd="+fd+" "+f.path+" "+data.length+"B\n");
+    return BigInt(len);
+  };
+
+
+  for (const n of ["sa_time_instant_ns","sa_time_cpu_ns","sa_time_unix_ns","sa_time_sleep_ns","sa_crypto_random_bytes","sa_env_get","sa_signal_pending","sa_modstate_get_u64","sa_modstate_set_u64","mmap","mprotect","memset","memmove","memcmp"]) {
+    const orig = host[n]; let c=0;
+    if (orig) host[n]=(...a)=>{ c++; if(c<=5||c%100000===0) writeErr("[cnt] "+n+" #"+c+" "+a.map(String).join(",")+"\n"); return orig(...a); };
+  }
+  // Loud stubs for fs/net/pty/process/epoll/unix: return -1 and
+  // log first call per name. These are the web-port work list,
+  // not silent success.
+  const stubNames = ("sa_access sa_chmod sa_dup2 sa_fchmod sa_fcntl " +
+    "sa_fd_close sa_fd_read sa_fs_create_dir_mode sa_fs_dir_entries_entry " +
+    "sa_fs_dir_entries_len sa_fs_file_sync sa_fs_file_truncate " +
+    "sa_fs_hard_link sa_fs_remove_dir sa_fs_rename sa_fs_set_times_ms " +
+    "sa_fs_symlink sa_fstat sa_ioctl sa_lstat sa_md5 " +
+    "sa_net_tcp_stream_shutdown sa_pipe sa_pty_close sa_pty_kill " +
+    "sa_pty_master_fd sa_pty_pid sa_pty_poll sa_pty_resize " +
+    "sa_pty_spawn_cwd sa_pty_try_wait sa_stat sa_std_fd_dup_raw " +
+    "sa_std_fs_canonicalize sa_std_fs_exists sa_std_fs_open_options " +
+    "sa_std_fs_read_dir_entries sa_std_fs_read_link sa_std_fs_remove " +
+    "sa_std_net_addr_format sa_std_net_addr_list_next " +
+    "sa_std_net_socket_getsockopt_int sa_std_net_socket_setsockopt " +
+    "sa_std_net_socket_setsockopt_int sa_std_net_tcp_accept_addr " +
+    "sa_std_net_tcp_connect sa_std_net_tcp_listen " +
+    "sa_std_net_tcp_stream_peek sa_std_net_tcp_stream_set_nonblocking " +
+    "sa_std_net_to_socket_addr_list sa_std_net_unix_accept " +
+    "sa_std_net_unix_connect sa_std_net_unix_listen sa_std_net_unix_pair " +
+    "sa_std_process_spawn sa_std_process_wait_raw sa_term_epoll_close " +
+    "sa_term_epoll_create sa_term_epoll_ctl sa_term_epoll_wait " +
+    "sa_term_raw_enter sa_term_raw_leave sa_term_restore_install " +
+    "sa_term_restore_set_active sa_thr_cond_broadcast sa_thr_cond_wait " +
+    "sa_thr_create sa_thr_detach sa_thr_join sa_thr_mutex_lock " +
+    "sa_thr_mutex_unlock sa_thr_tls_get sa_thr_tls_set sa_unix_execve " +
+    "sa_unix_fork sa_unix_getpgid sa_unix_getsid sa_unix_kill " +
+    "sa_unix_lockf sa_unix_setpgid sa_unix_setsid sa_unix_waitpid").split(" ");
+  const i32Names = new Set(("sa_access sa_chmod sa_dup2 sa_fchmod " +
+    "sa_fcntl sa_fstat sa_lstat sa_pipe sa_pty_spawn_cwd sa_stat " +
+    "sa_term_restore_install sa_term_restore_set_active " +
+    "sa_thr_cond_broadcast sa_thr_cond_wait sa_thr_create sa_thr_detach " +
+    "sa_thr_join sa_thr_mutex_lock sa_thr_mutex_unlock sa_thr_tls_set " +
+    "sa_unix_execve sa_unix_fork sa_unix_getpgid sa_unix_getsid " +
+    "sa_unix_kill sa_unix_lockf sa_unix_setpgid sa_unix_setsid " +
+    "sa_unix_waitpid").split(" "));
+  const seen = new Set();
+  for (const n of stubNames) {
+    if (host[n]) continue;
+    let cnt = 0;
+    host[n] = (...args) => {
+      cnt++;
+      { let extra=""; try { const a0=Number(args[0]), a1=Number(args[1]);
+          if (a0>0 && a1>0 && a1<4096) extra=" path="+JSON.stringify(readStr(a0,a1));
+        } catch(e) {}
+        writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n"); }
+      if (cnt % 100000 === 0 && cnt>0) writeErr("[stub x" + cnt + "] " + n + "\n");
+      return i32Names.has(n) ? -1 : -1n;
+    };
+  }
+  host.sa_thr_exit = () => { throw new Error("sa_thr_exit"); };
+  return host;
+}

@@ -1,0 +1,200 @@
+# WASM v2 实证探针（2026-12-30 用户定走 CI）：本机内存整天
+# 0.6-1.7GB 开不了约 3GB 构建门，照 ococ-release.yml 骨架在
+# Actions 全量编。钉死三头，不追头：
+#   前端 本分支 feat/wasm-mem-v2-20261228（标签所指提交）
+#   后端 layola13/ocaml-sci 小火车整合头 3ff6aaa7（冻结审查头）
+#   ococ layola13/ococ 194 054bc18c（与 v0.1.87 同基线）
+# 触发：fine-grained token 无 Actions 写权限，SSH 推专用标签
+# ococ-wasm-v2-probe-*；失败删标签重推。产物只传 artifact，
+# 不发 release、不动版本号。读数分 linear 跨度/非零页/Node
+# 峰值 RSS，与原生 --version 峰值 RSS 27.8MiB 对照。
+name: ococ-wasm-v2-probe
+
+on:
+  push:
+    tags: ["ococ-wasm-v2-probe-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ococ-wasm-v2-probe
+  cancel-in-progress: false
+
+env:
+  BACKEND_SHA: 3ff6aaa7076440d6d8ba4a3d5b75df995062b91b
+  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器读数（不猜 runner 规格）
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a
+          mkdir -p "$RUNNER_TEMP/wasm-build"
+          {
+            echo "RUNNER_NPROC=$(nproc)"
+            echo "RUNNER_MEM_MIB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)"
+            echo "FRONTEND_SHA=$(git rev-parse HEAD)"
+          } > "$RUNNER_TEMP/wasm-build/readings.env"
+          cat "$RUNNER_TEMP/wasm-build/readings.env"
+
+      - name: 装 OCaml 4.14.1、dune、Node 24
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 time
+          ocamlc -version; dune --version
+          test "$(ocamlc -version)" = "4.14.1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --version
+
+      - name: 编后端整合头并亲跑 test_wasm
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          cd "$B/ocaml-sci"
+          git checkout "$BACKEND_SHA"
+          test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+          start=$(date +%s)
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          # 整合头 448/448 此前是我方未亲验，CI 亲跑补这一环；
+          # 红了不挡后面的 ococ 编译读数，但如实记账。
+          dune build -j 2 test/test_wasm.exe || true
+          if [ -x _build/default/test/test_wasm.exe ]; then
+            set +e
+            timeout 1800 ./_build/default/test/test_wasm.exe > "$B/test-wasm.log" 2>&1
+            echo "TEST_WASM_RC=$?" >> "$B/readings.env"
+            set -e
+            tail -n 5 "$B/test-wasm.log"
+          else
+            echo "TEST_WASM_RC=no-exe" >> "$B/readings.env"
+          fi
+
+      - name: 编 ocaml-sa 前端
+        run: |
+          set -euo pipefail
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          git rev-parse HEAD
+
+      - name: 拉 ococ 194 平铺+补丁+catalog
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"
+          git -C "$B/ococ" checkout "$OCOC_SHA"
+          test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"
+          ./patches/flatten-ococ194.sh "$B/ococ" "$B/src194"
+          (cd "$B/src194" && patch -p1 < "$GITHUB_WORKSPACE/patches/komodo194-v75.patch")
+          python3 patches/catalog-raw-194.py "$B/src194"
+          echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"
+          cat "$B/readings.env"
+
+      - name: 前端出整份 SA（wasm profile v2）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          start=$(date +%s)
+          OCAML_SA_WASM_PROFILE=1 OCAML_SA_KEEP_SA=1 SA_CLEAR_OUTLINE=1 \
+          OCAML_SA_JOBS=2 OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe" \
+            /usr/bin/time -v -o "$B/frontend.time" \
+            ./compile.sh --chunks-only --project "$B/src194" -o "$B/ococ" \
+            > "$B/frontend.log" 2>&1
+          rc=$?
+          echo "frontend rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -n 10 "$B/frontend.log"
+          grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true
+          [ $rc -eq 0 ] || exit $rc
+          test -s "$B/ococ.sa"
+          {
+            echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"
+            echo "FRONTEND_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/frontend.time")"
+            echo "SA_BYTES=$(stat -c %s "$B/ococ.sa")"
+          } >> "$B/readings.env"
+          cat "$B/readings.env"
+
+      - name: 后端 build-wasm（整合头默认形，strip-names）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          start=$(date +%s)
+          # v1 配方是 stage1+NO_*；整合头 structured/coalesce
+          # 已打通，默认 stage4 全形 + strip-names 是下一轮口径。
+          # 默认形若失败响亮红，不静默退 stage1 冒充。
+          SA_MAX_SOURCE_BYTES=536870912 SA_WASM_GC_RESERVE_MIB=128 \
+            /usr/bin/time -v -o "$B/backend.time" \
+            "$B/ocaml-sci/_build/default/bin/main.exe" build-wasm \
+            "$B/ococ.sa" -o "$B/ococ.wasm" --strip-names \
+            > "$B/backend.log" 2>&1
+          rc=$?
+          echo "backend rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -n 20 "$B/backend.log"
+          grep -E "Maximum resident|Elapsed" "$B/backend.time" || true
+          [ $rc -eq 0 ] || exit $rc
+          test -s "$B/ococ.wasm"; test -s "$B/ococ.wasm.glue.mjs"
+          {
+            echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"
+            echo "BACKEND_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/backend.time")"
+            echo "WASM_BYTES=$(stat -c %s "$B/ococ.wasm")"
+            echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"
+            echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"
+          } >> "$B/readings.env"
+          ls -l "$B"/ococ.wasm* "$B"/sa-authfs.mjs 2>/dev/null || true
+          cat "$B/readings.env"
+
+      - name: Node 跑 --version 与 --help（内存三读数）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          for args in "--version" "--help"; do
+            name=$(echo "$args" | tr -d '-')
+            echo "=== guest $args ==="
+            timeout 300 node --stack-size=16384 \
+              scripts/wasm-ci/run-mem.mjs "$B" $args \
+              > "$B/run-$name.log" 2>&1
+            rc=$?
+            echo "run $args rc=$rc"
+            grep -E "^\[guest\]|^\[result\]|^\[mem\] linear|nonzero" "$B/run-$name.log" | head -20
+            echo "RUN_${name}_RC=$rc" >> "$B/readings.env"
+            grep "^\[result\]" "$B/run-$name.log" >> "$B/readings.env" || true
+            [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }
+          done
+          grep -q "opencode v2.6.6" "$B/run-version.log"
+          cat "$B/readings.env"
+
+      - name: 读数进 step summary 并传 artifact
+        if: always()
+        run: |
+          B="$RUNNER_TEMP/wasm-build"
+          {
+            echo "## ococ WASM v2 CI 探针读数"
+            echo '```'
+            cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"
+            echo '```'
+            echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ococ-wasm-v2-probe
+          path: |
+            ${{ runner.temp }}/wasm-build/readings.env
+            ${{ runner.temp }}/wasm-build/*.log
+            ${{ runner.temp }}/wasm-build/ococ.wasm
+            ${{ runner.temp }}/wasm-build/ococ.wasm.glue.mjs
+            ${{ runner.temp }}/wasm-build/sa-authfs.mjs
+          if-no-files-found: warn
+          retention-days: 14
