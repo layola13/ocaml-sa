@@ -147,12 +147,13 @@ jobs:
           chmod +x "$B/ld-wrap.sh"
           export OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_SEPARATE_STATS=1
-          # backend 2f15a92 emit-obj encoder rejects .pushsection
-          # (function sections) 372/372 fallback then batch fails;
-          # object text + as is the documented fallback path.
-          export OCAML_SA_DIRECT_O=0
+          # backend 2f15a92: emit-obj rejects .pushsection
+          # (function sections) 372/372, and object-text mode
+          # hits duplicate sa_k_ symbols in runtime.s.  Drop
+          # SA_FUNCTION_SECTIONS for this backend, keep direct-o;
+          # size delta vs v0.1.87 is measured, not assumed.
           export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
-                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+                 SA_XMM15_ZERO=1 SA_CLEAR_OUTLINE=1
           export OCAML_SA_LD="$B/ld-wrap.sh"
           unset OCAML_SA_NO_FLOAT_UNBOX OCAML_SA_NO_CLOSURE_EXACT OCAML_SA_NO_GEN_COND
           start=$(date +%s)
