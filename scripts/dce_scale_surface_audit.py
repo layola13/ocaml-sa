@@ -30,6 +30,12 @@ Pinned, 2026-12-31:
 - stock differential comparison exact;
 - main roster exact: five shapes, vanish/stay assignment,
   defaults 3000/8000, any non-True exits 1;
+- shape count gate exact: EXPECTED_SHAPES = 5 pinned with
+  roster comment, len(results) mismatch prints FAIL and
+  exits 1 before the any-non-True gate (red probe
+  2026-12-31: deleting the concat-unused shape left four
+  measures, py_compile green, and the runtime any() gate
+  would exit 0 on four True results);
 - README scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/dce_scale_surface_audit.py
@@ -118,7 +124,16 @@ check("main roster exact",
       and 'd = int(os.environ.get("DCE_SCALE_DATA", "8000"))' in slines
       and "if any(r is not True for r in results):" in slines
       and "sys.exit(1)" in slines)
-check("line count exact", len(lines) == 159)
+check("shape count gate exact",
+      "EXPECTED_SHAPES = 5" in slines
+      and "# Five shapes: dead chain vanish, live chain stay, data list"
+          in text
+      and "if len(results) != EXPECTED_SHAPES:" in slines
+      and 'print(f"dce-scale: FAIL {len(results)} shapes, "' in slines
+      and 'f"expected {EXPECTED_SHAPES}")' in slines
+      and slines.index("if len(results) != EXPECTED_SHAPES:")
+          < slines.index("if any(r is not True for r in results):"))
+check("line count exact", len(lines) == 168)
 check("README scripts index lists this audit",
       "scripts/dce_scale_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",

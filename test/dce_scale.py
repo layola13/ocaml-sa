@@ -56,6 +56,11 @@ STATS_RE = re.compile(r"dce\[[a-z]+\]: (\d+) -> (\d+) lines,")
 # vanish shape must land under it however small the input was.
 VANISH_CEILING = 12000
 
+# Five shapes: dead chain vanish, live chain stay, data list
+# vanish, concat used stay, concat unused stay.  Pinned so a
+# dropped shape fails instead of shrinking the readings.
+EXPECTED_SHAPES = 5
+
 
 def shrink_ok(expect, before, after):
     if expect == "vanish":
@@ -151,6 +156,10 @@ def main():
         measure(f"data_concat_unused_{d}", catalog(d, "unused"),
                 expect="stay"),
     ]
+    if len(results) != EXPECTED_SHAPES:
+        print(f"dce-scale: FAIL {len(results)} shapes, "
+              f"expected {EXPECTED_SHAPES}")
+        sys.exit(1)
     if any(r is not True for r in results):
         sys.exit(1)
 
