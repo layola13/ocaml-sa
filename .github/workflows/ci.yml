@@ -303,6 +303,7 @@ jobs:
           python3 scripts/readings_account_wiring_audit.py
           python3 scripts/readme_feature_pointer_claim_audit.py
           python3 scripts/release_recipe_audit.py
+          python3 scripts/release_tools_surface_audit.py
           python3 scripts/result_ledger_claim_audit.py
           python3 scripts/return_shape_contract_audit.py
           python3 scripts/return_type_contract_audit.py

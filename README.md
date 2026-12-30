@@ -3194,6 +3194,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/readme_feature_pointer_claim_audit.py 功能段指针
   与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
+- scripts/release_tools_surface_audit.py 发包两工具承重面
+  （拒移 tag、draft/prerelease 皆 False、remote 须为 parent、
+  blob/tree/commit 哈希断言与 force False 逐行钉死）
 - scripts/result_ledger_claim_audit.py RESULT 历史总账口径与功能段一致
 - scripts/return_shape_contract_audit.py 返回值形状普查
   （150 条 extern 声明返回恰四类：i64 87、i32 41、f64 20、
