@@ -3185,6 +3185,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   poll 放 GIL 其余五出口握 GIL 必须便宜、close 双半
   handle 半 status 被忽略宿主不真挂断子进程永不见 EOF）
 - scripts/pty_stub_claim_audit.py pty 路径可用声称与门禁一致
+- scripts/push_inc_surface_audit.py push_inc 交付守卫面
+  （远端头须为父提交、blob/tree/commit 哈希逐一复现四 assert、
+  ref 更新 force 为 False、删除条目 sha 为 None、无凭证形状串）
 - scripts/python_call_surface_audit.py 跟踪 Python 危险调用面
   （动态求值/导入与 os shell-out 全零、compile 与 shell=True
   各恰一处、网络 import 只在发包脚本、exec_module 恰五件）
