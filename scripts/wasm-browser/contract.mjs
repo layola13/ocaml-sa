@@ -1,0 +1,132 @@
+// Glue/host/api contract boundary, pure and node-testable.
+//
+// Before this, worker.mjs trusted every shape it was handed: glue
+// missing instantiateSaWasm or host missing makeOcamlSaHost surfaced
+// as a bare TypeError naming neither module nor export, and the
+// entry point was api.main with a silent rc=0 when absent -- while
+// the proven server path (scripts/wasm-ci/run-mem.mjs, CI rounds
+// two to five) runs api.instance.exports.main(). If the glue only
+// exports the instance shape, the browser guest never ran at all
+// and still reported exit rc=0. The worker also omitted the third
+// instantiateSaWasm argument (capabilities) the server passes, and
+// a sys_exit throw wrapped by the glue loses its exitCode property
+// (server-proven), so a clean guest exit read as a worker error.
+//
+// This module pins the contract: validated glue/host entries,
+// capabilities mirroring the server default, main resolved from
+// instance.exports.main (api.main accepted only as a validated
+// function), memory read fresh each time (grow detaches the old
+// buffer), and exit codes that must be integers -- from the return
+// value, the exitCode property, or the glue-wrapped message tail.
+// Any violation throws SA_BROWSER_CONTRACT naming the missing piece;
+// nothing defaults to success.
+export const DEFAULT_CAPABILITIES = ["cap_fs", "cap_net", "cap_host"];
+
+function refuse(message) {
+  throw Object.assign(new Error("browser glue contract: " + message),
+    { code: "SA_BROWSER_CONTRACT" });
+}
+
+function entry(mod, name, where) {
+  if (!mod || (typeof mod !== "object" && typeof mod !== "function"))
+    refuse(where + " module did not load as an object, got " +
+      (mod === null ? "null" : typeof mod));
+  if (typeof mod[name] !== "function")
+    refuse(where + " module has no " + name + " function export, got " +
+      typeof mod[name]);
+  return mod[name];
+}
+
+// Returns the instantiate function. syncDelayMs is optional (frozen
+// glue has none, sleep.mjs falls back), but present-and-not-a-function
+// is a broken glue, not a fallback case.
+export function glueEntry(mod, where = "glue") {
+  const instantiate = entry(mod, "instantiateSaWasm", where);
+  if (mod.syncDelayMs !== undefined &&
+      typeof mod.syncDelayMs !== "function")
+    refuse(where + ".syncDelayMs is present but not a function, got " +
+      typeof mod.syncDelayMs);
+  return instantiate;
+}
+
+export function hostEntry(mod, where = "host") {
+  return entry(mod, "makeOcamlSaHost", where);
+}
+
+// Third instantiateSaWasm argument, mirroring run-mem.mjs: the
+// glue's own requiredCapabilities when declared, else the server
+// default trio. A declared-but-malformed list refuses instead of
+// silently widening or narrowing what the guest may use.
+export function capabilitiesOf(glue, where = "glue") {
+  const caps = glue && glue.requiredCapabilities;
+  if (caps === undefined) return [...DEFAULT_CAPABILITIES];
+  if (!Array.isArray(caps) || caps.length === 0 ||
+      caps.some((c) => typeof c !== "string" || c.length === 0))
+    refuse(where + ".requiredCapabilities must be a non-empty array " +
+      "of non-empty strings, got " + JSON.stringify(caps));
+  return [...caps];
+}
+
+function exportsOf(api) {
+  const ex = api && api.instance && api.instance.exports;
+  return ex && typeof ex === "object" ? ex : null;
+}
+
+// The guest entry point. instance.exports.main is the shape the
+// server path proves; api.main is accepted only if it is actually a
+// function. Neither present refuses -- never a fabricated rc=0.
+export function mainOf(api) {
+  if (!api || typeof api !== "object")
+    refuse("instantiateSaWasm returned no api object, got " +
+      (api === null ? "null" : typeof api));
+  const ex = exportsOf(api);
+  if (ex && typeof ex.main === "function") return ex.main;
+  if (typeof api.main === "function") return api.main;
+  refuse("api has no entry point: instance.exports.main is " +
+    (ex ? typeof ex.main : "unreachable (no instance.exports)") +
+    " and api.main is " + typeof api.main);
+}
+
+// Linear memory size, read fresh on every call: memory.grow
+// detaches the previous buffer, so a cached byteLength would
+// under-report the post-main account.
+export function linearMiB(api) {
+  const ex = exportsOf(api);
+  const mem = ex && ex.memory;
+  const buf = mem && mem.buffer;
+  if (!buf || typeof buf.byteLength !== "number" ||
+      !Number.isFinite(buf.byteLength) || buf.byteLength <= 0)
+    refuse("api.instance.exports.memory.buffer is not a readable " +
+      "non-empty buffer, got " +
+      (buf ? String(buf.byteLength) : typeof buf));
+  return buf.byteLength / 1048576;
+}
+
+function exitInt(v, where) {
+  const n = typeof v === "bigint" ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isInteger(n) ||
+      n < -2147483648 || n > 2147483647)
+    refuse(where + " must be an integer exit code, got " +
+      (typeof v === "bigint" ? v.toString() + "n" : JSON.stringify(v)));
+  return n;
+}
+
+// Run the guest main and return its integer exit code. A main that
+// returns undefined/NaN/a float/a string has not reported an exit
+// code; that refuses instead of becoming rc=undefined downstream.
+export function runMain(api) {
+  return exitInt(mainOf(api)(), "main() return value");
+}
+
+// Exit code carried by a thrown sys_exit, or null when the throw is
+// a genuine error the caller must rethrow. The glue wraps host
+// throws and drops the exitCode property, leaving the message tail
+// "... exit N" (server-proven in run-mem.mjs); both shapes parse,
+// but a present-and-junk exitCode refuses rather than guessing.
+export function exitCodeFromError(e) {
+  if (e && e.exitCode !== undefined)
+    return exitInt(e.exitCode, "thrown exitCode");
+  const m = e && typeof e.message === "string" &&
+    /(?:^|\s)exit (-?\d+)\s*$/.exec(e.message);
+  return m ? exitInt(Number(m[1]), "wrapped exit code") : null;
+}

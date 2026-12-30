@@ -87,5 +87,21 @@ duplicate parameters refuse instead of being ignored. Violations
 throw SA_BROWSER_QUERY and the page prints BROWSER_FAIL. Self-test:
 node scripts/wasm-browser/query.test.mjs (28 checks).
 
+Glue contract (browser-glue-contract-static, 2026-12-30):
+contract.mjs pins the glue/host/api shapes the worker was trusting
+blindly. The entry point is instance.exports.main, the shape the
+server path proves; the old api.main-or-rc0 silently skipped the
+guest entirely when only the instance shape existed and still
+reported exit rc=0. Glue missing instantiateSaWasm or host missing
+makeOcamlSaHost now refuses SA_BROWSER_CONTRACT naming the module
+and export instead of a bare TypeError, a junk syncDelayMs refuses
+instead of falling back, capabilities pass as the third
+instantiateSaWasm argument mirroring the server default trio, linear
+memory is re-read fresh (grow detaches the old buffer), and exit
+codes must be integers whether they arrive as the main return
+value, a thrown exitCode property, or the glue-wrapped message
+tail (the wrap drops the property, server-proven). Self-test:
+node scripts/wasm-browser/contract.test.mjs (39 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

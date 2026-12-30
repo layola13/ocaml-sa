@@ -6,6 +6,8 @@
 import { BrowserFs } from "./opfs-fs.mjs";
 import { makeBrowserSleep } from "./sleep.mjs";
 import { makeWorkerProtocol } from "./protocol.mjs";
+import { glueEntry, hostEntry, capabilitiesOf, linearMiB, runMain,
+  exitCodeFromError } from "./contract.mjs";
 
 // All main-thread messages go through the protocol boundary
 // (protocol.mjs): validated, one start per worker, violations throw
@@ -63,8 +65,12 @@ self.onmessage = async (ev) => {
     if (!resp.ok) throw new Error("wasm fetch failed: HTTP " +
       resp.status + " for " + start.wasmUrl);
     const module = await WebAssembly.compileStreaming(resp);
+    // Glue/host shapes validated at the boundary (contract.mjs): a
+    // missing export names the module instead of a bare TypeError.
     const glue = await import(start.glueUrl);
-    const { makeOcamlSaHost } = await import(start.hostUrl);
+    const instantiate = glueEntry(glue, start.glueUrl);
+    const makeOcamlSaHost = hostEntry(await import(start.hostUrl),
+      start.hostUrl);
     let api = null;
     const host = makeOcamlSaHost(() => api, {
       argv: start.argv,
@@ -80,14 +86,23 @@ self.onmessage = async (ev) => {
       // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
       sleepMs: makeBrowserSleep(glue),
     });
-    api = await glue.instantiateSaWasm(module, host);
-    const linear = () =>
-      api.instance.exports.memory.buffer.byteLength / 1048576;
+    // Capabilities third argument mirrors the server path; omitting
+    // it left the browser guest with whatever the glue defaults to.
+    api = await instantiate(module, host, capabilitiesOf(glue, start.glueUrl));
+    const linear = () => linearMiB(api);
     const linearBeforeMiB = linear();
     self.postMessage({ type: "instantiated", linearMiB: linearBeforeMiB });
-    let rc = 0;
-    try { rc = api.main ? api.main() : 0; }
-    catch (e) { if (e && e.exitCode !== undefined) rc = e.exitCode; else throw e; }
+    // Entry point is instance.exports.main (server-proven shape);
+    // the old api.main-or-0 silently skipped the guest and still
+    // reported rc=0. A sys_exit throw may arrive glue-wrapped with
+    // only the message tail left; contract.mjs parses both shapes.
+    let rc;
+    try { rc = runMain(api); }
+    catch (e) {
+      const code = exitCodeFromError(e);
+      if (code === null) throw e;
+      rc = code;
+    }
     const persisted = await fs.flushAsync();
     proto.markDone(); // later stdin/winsize/start refuse loudly
     // linearMiB is read after main: memory grown during the run is

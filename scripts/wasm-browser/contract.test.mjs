@@ -1,0 +1,107 @@
+// node scripts/wasm-browser/contract.test.mjs
+import { glueEntry, hostEntry, capabilitiesOf, mainOf, linearMiB,
+  runMain, exitCodeFromError, DEFAULT_CAPABILITIES } from "./contract.mjs";
+
+let n = 0, bad = 0;
+const check = (name, cond) => {
+  n++;
+  if (!cond) { bad++; console.log("FAIL", name); }
+};
+const throws = (name, fn) => {
+  try { fn(); check(name, false); }
+  catch (e) { check(name, e && e.code === "SA_BROWSER_CONTRACT"); }
+};
+const mem = (bytes) => ({ buffer: new ArrayBuffer(bytes) });
+const apiWith = (main, bytes = 1048576) =>
+  ({ instance: { exports: { main, memory: mem(bytes) } } });
+
+// Glue/host entries: missing export used to be a bare TypeError.
+check("glue entry returned", typeof glueEntry(
+  { instantiateSaWasm: () => {} }) === "function");
+check("glue without syncDelayMs ok (frozen glue)",
+  typeof glueEntry({ instantiateSaWasm: () => {} }) === "function");
+check("glue with syncDelayMs ok", typeof glueEntry(
+  { instantiateSaWasm: () => {}, syncDelayMs: () => {} }) === "function");
+throws("glue missing instantiateSaWasm refuses",
+  () => glueEntry({}));
+throws("glue instantiateSaWasm not a function refuses",
+  () => glueEntry({ instantiateSaWasm: 42 }));
+throws("glue junk syncDelayMs refuses, no silent fallback",
+  () => glueEntry({ instantiateSaWasm: () => {}, syncDelayMs: "x" }));
+throws("glue null module refuses", () => glueEntry(null));
+check("host entry returned", typeof hostEntry(
+  { makeOcamlSaHost: () => {} }) === "function");
+throws("host missing makeOcamlSaHost refuses", () => hostEntry({}));
+throws("host makeOcamlSaHost not a function refuses",
+  () => hostEntry({ makeOcamlSaHost: null }));
+
+// Capabilities: server default trio, declared list honoured, junk refuses.
+check("default capabilities mirror server",
+  JSON.stringify(capabilitiesOf({})) ===
+    JSON.stringify(DEFAULT_CAPABILITIES));
+check("declared capabilities honoured",
+  JSON.stringify(capabilitiesOf({ requiredCapabilities: ["cap_fs"] })) ===
+    JSON.stringify(["cap_fs"]));
+throws("empty capabilities refuse",
+  () => capabilitiesOf({ requiredCapabilities: [] }));
+throws("junk capability entry refuses",
+  () => capabilitiesOf({ requiredCapabilities: ["cap_fs", 7] }));
+throws("non-array capabilities refuse",
+  () => capabilitiesOf({ requiredCapabilities: "cap_fs" }));
+
+// Main resolution: instance.exports.main is the proven shape; the old
+// api.main-or-rc0 silently skipped the guest when only exports exist.
+check("exports.main resolved",
+  runMain(apiWith(() => 0)) === 0);
+check("exports.main preferred over api.main",
+  runMain({ main: () => 9,
+    instance: { exports: { main: () => 3, memory: mem(8) } } }) === 3);
+check("api.main accepted when validated function",
+  runMain({ main: () => 5 }) === 5);
+throws("no entry point refuses, never rc=0",
+  () => runMain({ instance: { exports: { memory: mem(8) } } }));
+throws("api.main junk refuses", () => runMain({ main: "main" }));
+throws("null api refuses", () => runMain(null));
+throws("exports.main junk with no api.main refuses",
+  () => mainOf(apiWith(42)));
+
+// Return value must be an integer exit code.
+check("nonzero rc passes through", runMain(apiWith(() => 2)) === 2);
+check("bigint rc converts", runMain(apiWith(() => 0n)) === 0);
+throws("undefined return refuses", () => runMain(apiWith(() => {})));
+throws("NaN return refuses", () => runMain(apiWith(() => NaN)));
+throws("float return refuses", () => runMain(apiWith(() => 0.5)));
+throws("string return refuses", () => runMain(apiWith(() => "0")));
+
+// Linear memory read fresh; missing/empty buffer refuses.
+check("linearMiB reads buffer", linearMiB(apiWith(() => 0, 2097152)) === 2);
+{
+  const api = apiWith(() => 0, 1048576);
+  const before = linearMiB(api);
+  api.instance.exports.memory = mem(3145728); // grow swaps the buffer
+  check("linearMiB re-reads after grow", before === 1 && linearMiB(api) === 3);
+}
+throws("missing memory refuses",
+  () => linearMiB({ instance: { exports: { main: () => 0 } } }));
+throws("empty buffer refuses", () => linearMiB(apiWith(() => 0, 0)));
+throws("no instance refuses", () => linearMiB({ main: () => 0 }));
+
+// sys_exit throws: property shape, glue-wrapped message shape, junk.
+check("exitCode property parsed",
+  exitCodeFromError(Object.assign(new Error("exit 0"), { exitCode: 0 })) === 0);
+check("wrapped message tail parsed (glue drops the property)",
+  exitCodeFromError(new Error("sa extern sys_exit threw: exit 3")) === 3);
+check("genuine error returns null for rethrow",
+  exitCodeFromError(new Error("boom")) === null);
+check("exit word mid-message is not an exit",
+  exitCodeFromError(new Error("exit early please")) === null);
+throws("junk exitCode property refuses instead of rc=NaN",
+  () => exitCodeFromError(
+    Object.assign(new Error("exit x"), { exitCode: NaN })));
+throws("float exitCode property refuses",
+  () => exitCodeFromError(
+    Object.assign(new Error("exit"), { exitCode: 1.5 })));
+
+console.log(bad ? `contract.test FAIL ${bad}/${n}` :
+  `contract.test ok ${n}/${n}`);
+process.exit(bad ? 1 : 0);
