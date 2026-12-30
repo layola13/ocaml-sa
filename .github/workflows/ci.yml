@@ -54,6 +54,7 @@ jobs:
           python3 scripts/gc_gate_surface_audit.py
           python3 scripts/gc_pressure_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py
+          python3 scripts/run_tests_surface_audit.py
           python3 scripts/catalog_raw_surface_audit.py
           python3 scripts/cli_harness_surface_audit.py
           python3 scripts/cmi_knob_claim_audit.py

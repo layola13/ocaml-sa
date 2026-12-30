@@ -769,6 +769,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   spawn 变换禁用态门（35 例命中/拒绝理由精确、plan flags/guards、
   census 开关 SA 字节相同、无 sa_unix_spawn extern、与 stock
   stdout/stderr/退出码差分逐行钉）
+- scripts/run_tests_surface_audit.py test/run_tests.sh 主门
+  （corpus/neg/uncaught/projects/examples 与 stock 字节对比、
+  WANT 22 条诊断、snapshot 字节相同、32 个 python harness 名册、
+  末尾 fail 门逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
