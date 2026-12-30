@@ -40,7 +40,7 @@ after main returns. Symlinks/hard links refuse loudly (ENOSYS, OPFS
 has none), NONBLOCK open refuses EINVAL, O_PATH gives a metadata fd.
 host.mjs takes opts.makeFs for this override; the server/CI path
 passes none and is unchanged. Self-test with a fake OPFS tree:
-node scripts/wasm-browser/opfs-fs.test.mjs (63 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (193 checks).
 
 Sleep (2026-12-30, Cluster117 shape): guest poll-class sleeps are a
 fixed 10ms and go through the glue syncDelay (cap 50ms, sleep.mjs);
@@ -59,7 +59,7 @@ messages through it (120s default timeout, timeoutMs query override).
 The worker flushes OPFS persist queue on the error path too, and the
 exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
-node scripts/wasm-browser/gate.test.mjs (14 checks).
+node scripts/wasm-browser/gate.test.mjs (43 checks).
 
 Worker protocol (browser-worker-protocol-static, 2026-12-30):
 protocol.mjs is the main-thread message boundary — every message
@@ -118,7 +118,7 @@ count — duplicates and out-of-order stages refuse, guest output is
 capped (1M chars), an OPFS flushError on the error path surfaces in
 the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
-node scripts/wasm-browser/gate.test.mjs (40 checks).
+node scripts/wasm-browser/gate.test.mjs (43 checks).
 
 Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
 wasm acquisition boundary. The worker used to check resp.ok only,
@@ -166,7 +166,7 @@ silent drop; write handles close in finally, short writes and
 persisted-size mismatch refuse, remove tolerates only
 NotFoundError, and queued ops with no preloaded root refuse
 instead of reporting persisted. Self-test:
-node scripts/wasm-browser/opfs-fs.test.mjs (95 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (193 checks).
 
 OPFS extern boundary (browser-opfs-fs-extern-static, 2026-12-30):
 the extern surface itself is validated the same way. Dup/dup2/
@@ -257,6 +257,22 @@ and stage post failures refuse naming their stage
 (SA_BROWSER_WORKER). Self-test:
 node scripts/wasm-browser/worker-run.test.mjs (31 checks); gate
 43/43 with the protocolViolations verdict checks.
+
+Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):
+index.html and worker.mjs were the only untested glue -- a renamed
+export or a dropped installWorker dep would surface only in
+Chrome, with BROWSER_OK still pending. entry.test.mjs pins the
+wiring statically: every named import in both entry files exists
+on the real target module, no default/namespace imports, no
+SharedArrayBuffer, the deps keys worker.mjs hands installWorker
+exactly match worker-run's DEP_FNS minus the scope-bound
+postMessage plus proto, index.html supplies startProbe exactly
+search/log/WorkerCtor with a visible BROWSER_FAIL fallback, and
+every self-test count claimed above equals the count that test
+actually runs (four had drifted: opfs-fs 63, gate 14/40, preload
+95 against a real 193/43/193). Self-test:
+node scripts/wasm-browser/entry.test.mjs (checks counted in its
+own ok line; it runs the other suites to read their counts).
 
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
