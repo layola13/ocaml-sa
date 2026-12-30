@@ -5,18 +5,20 @@
 <pre id="log"></pre>
 <script type="module">
 import { makeGate } from "./gate.mjs";
+import { parseProbeQuery } from "./query.mjs";
 const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
 try {
-  const q = new URLSearchParams(location.search);
-  const arg = q.get("arg") || "--version";
+  // All query parameters validated in query.mjs: junk timeoutMs,
+  // unknown arg/parameter or empty URL refuse SA_BROWSER_QUERY and
+  // land in the catch below as BROWSER_FAIL, never silent defaults.
   // BROWSER_OK needs opfs-ok + instantiated + exit rc0 + stdout that
   // actually looks like the answer; rc0 alone used to read green.
-  const expect = arg === "--help" ? /usage|opencode/i : /opencode v[0-9]/i;
-  const gate = makeGate({ expect });
+  const probe = parseProbeQuery(location.search);
+  const gate = makeGate({ expect: probe.expect });
   const show = (v) => { if (v) log(v.marker +
     (v.reasons.length ? " " + v.reasons.join("; ") : "")); };
   const timer = setTimeout(
-    () => show(gate.timeout()), Number(q.get("timeoutMs")) || 120000);
+    () => show(gate.timeout()), probe.timeoutMs);
   const worker = new Worker("./worker.mjs", { type: "module" });
   worker.onmessage = (ev) => {
     log(JSON.stringify(ev.data));
@@ -28,15 +30,7 @@ try {
     clearTimeout(timer);
     show(gate.feed({ type: "error", message: e.message }));
   };
-  worker.postMessage({
-    type: "start",
-    wasmUrl: q.get("wasm") || "./ococ.wasm",
-    glueUrl: q.get("glue") || "./glue.mjs",
-    hostUrl: q.get("host") || "../wasm-ci/host.mjs",
-    argv: ["ococ", arg],
-    winsize: { cols: 80, rows: 24 },
-    stdin: q.get("stdin") || "",
-  });
+  worker.postMessage(probe.start);
 } catch (e) {
   log("BROWSER_FAIL refused: " + e.message);
 }

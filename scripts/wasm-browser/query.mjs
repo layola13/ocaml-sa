@@ -1,0 +1,105 @@
+// Probe-page query parsing, pure and node-testable.
+//
+// Before this, index.html parsed location.search inline and silently:
+// timeoutMs went through Number(q) || 120000, so a negative value
+// armed an immediate false timeout, a huge value overflowed the
+// browser timer back to ~1ms, and junk quietly became the default;
+// any arg value still got judged against the --version banner, so a
+// typo read as a guest failure; empty wasm/glue/host values silently
+// fell back to defaults; an unknown parameter (a typo'd timeoutMs)
+// was ignored outright. This module is the main-thread boundary,
+// mirroring protocol.mjs on the worker side: every parameter is
+// validated, violations throw SA_BROWSER_QUERY, and the page reports
+// BROWSER_FAIL naming the bad parameter instead of running a probe
+// the caller did not ask for.
+import { validateWinsize, DEFAULT_WINSIZE } from "./protocol.mjs";
+
+export const DEFAULT_TIMEOUT_MS = 120000;
+const MIN_TIMEOUT_MS = 1000;
+const MAX_TIMEOUT_MS = 600000; // setTimeout overflows past 2^31-1
+const MAX_STDIN_CHARS = 65536;
+const KNOWN = new Set(["arg", "timeoutMs", "wasm", "glue", "host",
+  "cols", "rows", "stdin"]);
+// The probe page exists to prove --version/--help in Chrome; the
+// gate expectation is derived from the arg here so the two can never
+// drift apart. Anything else refuses loudly instead of being judged
+// against the wrong banner.
+const ARGS = new Map([
+  ["--version", /opencode v[0-9]/i],
+  ["--help", /usage|opencode/i],
+]);
+
+function refuse(message) {
+  throw Object.assign(new Error("browser probe query: " + message),
+    { code: "SA_BROWSER_QUERY" });
+}
+
+function intField(q, k, fallback, min, max) {
+  const v = q.get(k);
+  if (v === null) return fallback;
+  if (!/^[0-9]+$/.test(v))
+    refuse(k + " must be a decimal integer, got " + JSON.stringify(v));
+  const n = Number(v);
+  if (n < min || n > max)
+    refuse(k + " must be in " + min + ".." + max + ", got " + v);
+  return n;
+}
+
+function urlField(q, k, fallback) {
+  const v = q.get(k);
+  if (v === null) return fallback;
+  if (v.length === 0)
+    refuse(k + " must be a non-empty URL, got empty string");
+  if (/[\s\x00-\x1f\x7f]/.test(v))
+    refuse(k + " must not contain whitespace or control characters, got " +
+      JSON.stringify(v));
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(v);
+  if (scheme && !/^https?$/i.test(scheme[1]))
+    refuse(k + " scheme " + JSON.stringify(scheme[1]) +
+      " refused; relative, http or https only");
+  return v;
+}
+
+// search: a query string (with or without "?") or URLSearchParams.
+// Returns everything index.html needs, including the start message
+// for the worker, so the page itself holds no parsing logic.
+export function parseProbeQuery(search = "") {
+  const q = search instanceof URLSearchParams
+    ? search : new URLSearchParams(search);
+  for (const k of q.keys()) {
+    if (!KNOWN.has(k))
+      refuse("unknown parameter " + JSON.stringify(k) +
+        "; known: " + [...KNOWN].join(", "));
+    if (q.getAll(k).length > 1)
+      refuse("duplicate parameter " + JSON.stringify(k) +
+        "; first-wins would hide the second value");
+  }
+  const arg = q.get("arg") ?? "--version";
+  if (!ARGS.has(arg))
+    refuse("arg must be one of " + [...ARGS.keys()].join(", ") +
+      ", got " + JSON.stringify(arg));
+  const stdin = q.get("stdin") ?? "";
+  if (stdin.length > MAX_STDIN_CHARS)
+    refuse("stdin is " + stdin.length + " chars, cap is " +
+      MAX_STDIN_CHARS + "; pre-queued input is for batch probes");
+  const winsize = validateWinsize({
+    cols: intField(q, "cols", DEFAULT_WINSIZE.cols, 1, 10000),
+    rows: intField(q, "rows", DEFAULT_WINSIZE.rows, 1, 10000),
+  }, "query winsize");
+  const out = {
+    arg,
+    expect: ARGS.get(arg),
+    timeoutMs: intField(q, "timeoutMs", DEFAULT_TIMEOUT_MS,
+      MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+    wasmUrl: urlField(q, "wasm", "./ococ.wasm"),
+    glueUrl: urlField(q, "glue", "./glue.mjs"),
+    hostUrl: urlField(q, "host", "../wasm-ci/host.mjs"),
+    argv: ["ococ", arg],
+    winsize,
+    stdin,
+  };
+  out.start = { type: "start", wasmUrl: out.wasmUrl,
+    glueUrl: out.glueUrl, hostUrl: out.hostUrl, argv: out.argv,
+    winsize: out.winsize, stdin: out.stdin };
+  return out;
+}

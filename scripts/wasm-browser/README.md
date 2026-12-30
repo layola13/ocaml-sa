@@ -75,5 +75,17 @@ checks the wasm fetch response ok before compileStreaming, so a
 404 names URL and status instead of a bare MIME error. Self-test:
 node scripts/wasm-browser/protocol.test.mjs (45 checks).
 
+Probe query (browser-query-static, 2026-12-30): query.mjs is the
+main-thread boundary mirroring protocol.mjs — index.html no longer
+parses location.search inline. arg is allowlisted (--version/--help)
+with the gate expectation derived from it, timeoutMs must be an
+integer in 1000..600000 (negative armed an immediate false timeout,
+huge values overflow the browser timer, junk silently defaulted),
+wasm/glue/host must be non-empty relative/http(s) URLs, cols/rows go
+through the protocol winsize rule, stdin is capped, and unknown or
+duplicate parameters refuse instead of being ignored. Violations
+throw SA_BROWSER_QUERY and the page prints BROWSER_FAIL. Self-test:
+node scripts/wasm-browser/query.test.mjs (28 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
