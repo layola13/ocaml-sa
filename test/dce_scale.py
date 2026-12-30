@@ -27,6 +27,7 @@ the generator's scale behaviour changes, and put the numbers in
 RESULT.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -45,7 +46,26 @@ def run(cmd, env=None, timeout=600):
     return p, time.time() - t0
 
 
-def measure(name, source, build=False):
+STATS_RE = re.compile(r"dce\[[a-z]+\]: (\d+) -> (\d+) lines,")
+
+# Calibrated on the RESULT readings at the default sizes: the dead
+# chain went 160,607 -> 5,037 lines and the pure list 336,512 ->
+# 4,639, while the live chain and the used concat kept over 70%.
+# The ceiling keeps a small DCE_SCALE_N/DCE_SCALE_DATA run honest:
+# what remains after elimination is mostly the stdlib floor, so a
+# vanish shape must land under it however small the input was.
+VANISH_CEILING = 12000
+
+
+def shrink_ok(expect, before, after):
+    if expect == "vanish":
+        return after * 10 < before or (after < before and after < VANISH_CEILING)
+    if expect == "stay":
+        return after * 2 > before
+    return False
+
+
+def measure(name, source, build=False, expect=None):
     path = os.path.join(WORK, name + ".ml")
     with open(path, "w") as fh:
         fh.write(source)
@@ -61,6 +81,15 @@ def measure(name, source, build=False):
         return None
     stats = got.stderr.decode().strip()
     line = (f"{name}: frontend {t_full:.2f}s, with dce {t_dce:.2f}s; {stats}")
+    verdict = True
+    if expect is not None:
+        m = STATS_RE.search(stats)
+        if m is None:
+            line += f"; NO STATS LINE for expect={expect}"
+            verdict = False
+        elif not shrink_ok(expect, int(m.group(1)), int(m.group(2))):
+            line += f"; SHAPE DID NOT {expect.upper()}"
+            verdict = False
     if build:
         p, t_build = run([os.path.join(HERE, "compile.sh"), path, "-o",
                           os.path.join(WORK, name)])
@@ -74,9 +103,9 @@ def measure(name, source, build=False):
                  f"{'matches stock' if ok else 'WRONG ANSWER'} "
                  f"{out.stdout[:80]!r}")
         print(line)
-        return ok
+        return ok and verdict
     print(line)
-    return True
+    return verdict
 
 
 def chain(n, live):
@@ -111,11 +140,16 @@ def main():
     n = int(os.environ.get("DCE_SCALE_N", "3000"))
     d = int(os.environ.get("DCE_SCALE_DATA", "8000"))
     results = [
-        measure(f"chain_dead_{n}", chain(n, live=False), build=True),
-        measure(f"chain_live_{n}", chain(n, live=True), build=True),
-        measure(f"data_list_{d}", catalog(d, "list"), build=True),
-        measure(f"data_concat_used_{d}", catalog(d, "used"), build=True),
-        measure(f"data_concat_unused_{d}", catalog(d, "unused")),
+        measure(f"chain_dead_{n}", chain(n, live=False), build=True,
+                expect="vanish"),
+        measure(f"chain_live_{n}", chain(n, live=True), build=True,
+                expect="stay"),
+        measure(f"data_list_{d}", catalog(d, "list"), build=True,
+                expect="vanish"),
+        measure(f"data_concat_used_{d}", catalog(d, "used"), build=True,
+                expect="stay"),
+        measure(f"data_concat_unused_{d}", catalog(d, "unused"),
+                expect="stay"),
     ]
     if any(r is not True for r in results):
         sys.exit(1)

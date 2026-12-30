@@ -773,6 +773,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （corpus/neg/uncaught/projects/examples 与 stock 字节对比、
   WANT 22 条诊断、snapshot 字节相同、32 个 python harness 名册、
   末尾 fail 门逐行钉）
+- scripts/dce_scale_surface_audit.py test/dce_scale DCE 规模
+  读数脚本（vanish/stay 收缩断言、stats 解析、与 stock 差分、
+  五形状名册逐行钉）
 - scripts/wasm_browser_node_tests_audit.py wasm-browser node
   测试接线（十二测试名册与 n/n 汇总、ci.yml setup-node 24
   一次、十二测试在静态步各跑一次逐行钉）
