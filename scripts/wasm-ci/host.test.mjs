@@ -426,4 +426,56 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   ok(cpuDelta < 75, "cpu does not bill sleep, delta ms=" + cpuDelta);
 }
 
+// argv identity + process ids + mem family.
+{
+  throws(() => makeOcamlSaHost(fakeApi(), { argv: [] }), "argv empty refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { argv: [""] }), "argv0 empty refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { argv: ["oc\0oc"] }), "argv NUL refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { argv: ["ococ", "a\0b"] }), "argv arg NUL refused");
+
+  const api = fakeApi();
+  const callerArgv = ["ococ", "--help"];
+  const h = makeOcamlSaHost(api, { argv: callerArgv, writeOut: () => {}, writeErr: () => {} });
+  const cstr = (ptr) => {
+    const b = new Uint8Array(api().instance.exports.memory.buffer);
+    let e = Number(ptr); while (b[e]) e++;
+    return dec.decode(b.subarray(Number(ptr), e));
+  };
+  eq(cstr(h.sys_argv(0n)), "ococ", "argv0 cstr");
+  eq(desc(api, h.sa_env_current_exe()), "ococ", "exe equals argv0");
+  callerArgv[0] = "mutated"; callerArgv.push("--extra");
+  eq(h.sys_argc(), 2n, "caller argv mutation does not change argc");
+  eq(cstr(h.sys_argv(0n)), "ococ", "caller argv mutation does not change argv0");
+  eq(desc(api, h.sa_env_current_exe()), "ococ", "caller argv mutation does not change exe");
+  eq(cstr(h.sys_argv(1n)), "--help", "argv1 cstr");
+
+  // Node face: real identity, and stat ownership agrees.
+  eq(h.sa_std_process_id(), BigInt(process.pid), "pid is real");
+  eq(h.sa_std_process_parent_id(), BigInt(process.ppid), "ppid is real");
+  eq(h.sa_std_process_user_id(), BigInt(process.getuid()), "uid is real");
+  eq(h.sa_std_process_group_id(), BigInt(process.getgid()), "gid is real");
+  eq(h.sa_stat(...put(api, "/tmp"), 8192n), 0, "stat /tmp for owner");
+  const dv = new DataView(api().instance.exports.memory.buffer);
+  eq(dv.getInt32(8192 + 28, true), process.getuid(), "stat uid matches getuid");
+  eq(dv.getInt32(8192 + 32, true), process.getgid(), "stat gid matches getgid");
+
+  // mem family: overlap both directions, c masked to a byte,
+  // bad ranges refuse loud and write nothing.
+  const m = new Uint8Array(api().instance.exports.memory.buffer);
+  eq(h.memset(1024n, 0x141n, 4n), 1024n, "memset returns dst");
+  eq([...m.subarray(1024, 1028)].join(","), "65,65,65,65", "memset c masked");
+  m.set([1, 2, 3, 4, 5, 6, 7, 8], 2048);
+  eq(h.memmove(2050n, 2048n, 6n), 2050n, "memmove returns dst");
+  eq([...m.subarray(2048, 2056)].join(","), "1,2,1,2,3,4,5,6", "memmove overlap forward");
+  m.set([1, 2, 3, 4, 5, 6, 7, 8], 2048);
+  h.memmove(2048n, 2050n, 6n);
+  eq([...m.subarray(2048, 2056)].join(","), "3,4,5,6,7,8,7,8", "memmove overlap backward");
+  throws(() => h.memset(1024n, 65n, -1n), "memset negative len throws");
+  throws(() => h.memmove(1024n, 2048n, -5n), "memmove negative len throws");
+  throws(() => h.memcmp(1024n, 2048n, -1n), "memcmp negative len throws");
+  eq(h.memset(4194304n, 65n, 0n), 4194304n, "memset zero len at end ok");
+  ok(h.memcmp(2048n, 2050n, 2n) !== 0n, "memcmp differs nonzero");
+  eq(h.memcmp(2048n, 2048n, 8n), 0n, "memcmp equal zero");
+}
+
 console.log("host " + n + "/" + n + " ok");

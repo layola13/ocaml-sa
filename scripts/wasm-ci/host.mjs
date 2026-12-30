@@ -4,8 +4,22 @@
 export function makeOcamlSaHost(getApi, opts = {}) {
   if (typeof getApi !== "function") throw new TypeError("makeOcamlSaHost: getApi must be a function");
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("makeOcamlSaHost: opts must be an object");
+  // Copy argv like env: the caller's array staying live made a
+  // later mutation change argc/exe while the cached argv0 C
+  // string kept the old value, so Sys.argv[0] and
+  // Sys.executable_name disagreed. Empty argv, empty argv[0]
+  // and NUL-bearing entries refuse at construction (the browser
+  // protocol face already requires the first two): an OS argv
+  // never contains NUL, and sys_argv's C string would silently
+  // truncate at it while the exe descriptor kept the whole
+  // string. Inventing "ococ" for an empty argv[0] was the same
+  // disagreement in the other direction.
   const argv = opts.argv === undefined ? ["ococ"] : opts.argv;
-  if (!Array.isArray(argv) || argv.some((a) => typeof a !== "string")) throw new TypeError("makeOcamlSaHost: opts.argv must be an array of strings");
+  if (!Array.isArray(argv) || argv.length === 0
+      || argv.some((a) => typeof a !== "string" || a.includes("\0"))
+      || argv[0].length === 0)
+    throw new TypeError("makeOcamlSaHost: opts.argv must be a non-empty array of NUL-free strings with a non-empty argv[0]");
+  const argvCopy = argv.slice();
   if (opts.env !== undefined && (!opts.env || typeof opts.env !== "object" || Array.isArray(opts.env))) throw new TypeError("makeOcamlSaHost: opts.env must be an object");
   // Copy env: set/remove mutate this host copy, never the caller's
   // object, and lookups below are own-property only (a guest asking
@@ -138,6 +152,17 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     return BigInt(ptr);
   };
   const argvPtrs = [];
+  const procId = (() => {
+    const p = globalThis.process;
+    const num = (v, dflt) =>
+      Number.isSafeInteger(v) && v >= 0 ? v : dflt;
+    if (!p) return { pid: 1, ppid: 0, uid: 1000, gid: 1000 };
+    return {
+      pid: num(p.pid, 1), ppid: num(p.ppid, 0),
+      uid: num(typeof p.getuid === "function" ? p.getuid() : undefined, 1000),
+      gid: num(typeof p.getgid === "function" ? p.getgid() : undefined, 1000),
+    };
+  })();
   const host = {
     // io handles: 1 stdout, 3 stderr (the only handle the
     // frontend emits, 83 call sites). Any other handle used to
@@ -160,12 +185,12 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       const k = readStr(name, nlen);
       return Object.hasOwn(env, k) ? allocDesc(env[k]) : 0n;
     },
-    sa_env_current_exe: () => allocDesc(argv[0] || "ococ"),
-    sys_argc: () => BigInt(argv.length),
+    sa_env_current_exe: () => allocDesc(argvCopy[0]),
+    sys_argc: () => BigInt(argvCopy.length),
     sys_argv: (i) => {
       const idx = Number(i);
-      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= argv.length) return 0n;
-      if (!argvPtrs[idx]) argvPtrs[idx] = allocCStr(argv[idx]);
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= argvCopy.length) return 0n;
+      if (!argvPtrs[idx]) argvPtrs[idx] = allocCStr(argvCopy[idx]);
       return argvPtrs[idx];
     },
     // POSIX 6-arg mmap used by the GC heap: anonymous reserve.
@@ -395,8 +420,17 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       alarmDeadline = n === 0 ? 0 : Date.now() + n;
       return 0n;
     },
-    sa_std_process_id: () => 1n, sa_std_process_parent_id: () => 0n,
-    sa_std_process_group_id: () => 1n, sa_std_process_user_id: () => 1000n,
+    // Process identity: on the Node/server face these are the
+    // real pid/ppid/uid/gid (a constant pid 1 made every
+    // instance seed temp names and lock files identically, and
+    // group 1 was neither the gid nor coherent with stat). The
+    // browser face has no process: synthetic 1/0/1000/1000,
+    // matching the opfs-fs owner bits. stat below answers the
+    // same uid/gid so getuid and file ownership agree.
+    sa_std_process_id: () => BigInt(procId.pid),
+    sa_std_process_parent_id: () => BigInt(procId.ppid),
+    sa_std_process_group_id: () => BigInt(procId.gid),
+    sa_std_process_user_id: () => BigInt(procId.uid),
     // opts.sleepMs overrides the wait (browser: capped syncDelay
     // split, no SharedArrayBuffer). Default server wait is the
     // full request; the old silent 10s truncation is gone.
@@ -599,7 +633,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     dv.setBigInt64(o+8, 1n, true); // ino
     dv.setBigInt64(o+16, 1n, true); // nlink
     dv.setInt32(o+24, (isDir?0o040755:p==="/dev/urandom"?0o020666:0o100644), true); // mode
-    dv.setInt32(o+28, 1000, true); dv.setInt32(o+32, 1000, true);
+    dv.setInt32(o+28, procId.uid, true); dv.setInt32(o+32, procId.gid, true);
     dv.setBigInt64(o+48, BigInt(isFile?files.get(p).length:4096), true); // size
     dv.setBigInt64(o+56, 4096n, true); // blksize
     const t=BigInt(Math.floor(Date.now()/1000));
