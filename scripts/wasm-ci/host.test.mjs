@@ -209,7 +209,7 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_last_errno(), 38n, "stub fork ENOSYS");
   eq(h.sa_fs_rename(...put(api, "/a", 2048), ...put(api, "/b", 3072)), 1n, "rename missing status");
   eq(h.sa_last_errno(), 2n, "rename missing ENOENT not stale");
-  eq(h.sa_term_winsize(), -1n, "winsize -1");
+  eq(h.sa_term_winsize(1000001n, 2048n), 8n, "winsize pipe status 8");
   eq(h.sa_last_errno(), 25n, "winsize ENOTTY");
   eq(h.sa_pty_winsize(), -1n, "pty winsize -1");
   eq(h.sa_last_errno(), 25n, "pty winsize ENOTTY");
@@ -979,6 +979,83 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_fs_rename(...put(api, "/tmp/dup.txt"), ...put(api, "/tmp/dup2.txt", 2048)), 0n, "rename with pipe open");
   eq(h.sa_fd_write(BigInt(wfd), ...put(api, "z", 2048)), 1n, "pipe still works after rename");
   eq(readStr(rfd, 1), "z", "pipe read after rename");
+}
+
+// Terminal/session/kill: out slots really written, winsize
+// status shape (8 pipe / 2 bad fd), ioctl negated errno,
+// session state machine, kill self into the pending mask.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {},
+    terminal: true, winsize: () => ({ cols: 123, rows: 41 }) });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  dv().setBigInt64(2048, 99n, true);
+  eq(h.sa_std_fd_is_terminal(1000001n, 2048n), 0n, "isatty stdout status");
+  eq(dv().getBigInt64(2048, true), 1n, "isatty stdout flag written");
+  dv().setBigInt64(2048, 99n, true);
+  eq(h.sa_std_fd_is_terminal(1000099n, 2048n), 0n, "isatty bad fd status");
+  eq(dv().getBigInt64(2048, true), 0n, "isatty bad fd flag 0 not stale");
+  eq(h.sa_std_fd_is_terminal(1000001n, 4194300n), 1n, "isatty bad out refused");
+  eq(h.sa_last_errno(), 14n, "isatty bad out EFAULT");
+  eq(h.sa_term_winsize(1000001n, 2048n), 0n, "winsize stdout status");
+  eq(dv().getUint16(2048, true), 41, "winsize rows");
+  eq(dv().getUint16(2050, true), 123, "winsize cols");
+  eq(h.sa_term_winsize(1000099n, 2048n), 2n, "winsize bad fd status 2");
+  eq(h.sa_last_errno(), 9n, "winsize bad fd EBADF");
+  // A file descriptor is not a terminal even when stdio is.
+  eq(h.sa_std_fs_open_options(...put(api, "/tmp/t.txt"), 7n, 0o644n, 0n, 8192n), 0n, "open file for term checks");
+  const ffd = Number(dv().getBigInt64(8192, true) - 1000000n);
+  dv().setBigInt64(2048, 99n, true);
+  eq(h.sa_std_fd_is_terminal(BigInt(ffd + 1000000), 2048n), 0n, "isatty file status");
+  eq(dv().getBigInt64(2048, true), 0n, "isatty file flag 0");
+  eq(h.sa_term_winsize(BigInt(ffd + 1000000), 2048n), 8n, "winsize file status 8");
+  eq(h.sa_last_errno(), 25n, "winsize file ENOTTY");
+  eq(h.sa_ioctl(1n, 21523n, 2048n), 0n, "ioctl TIOCGWINSZ stdout");
+  eq(dv().getUint16(2048, true), 41, "ioctl winsize rows");
+  eq(dv().getUint16(2050, true), 123, "ioctl winsize cols");
+  eq(h.sa_ioctl(BigInt(ffd), 21523n, 2048n), -25n, "ioctl file -ENOTTY");
+  eq(h.sa_ioctl(99n, 21523n, 2048n), -9n, "ioctl bad fd -EBADF");
+  eq(h.sa_ioctl(1n, 9999n, 2048n), -22n, "ioctl unknown req on terminal -EINVAL");
+  eq(h.sa_ioctl(1n, 21523n, 4194300n), -14n, "ioctl winsize bad arg -EFAULT");
+  // No terminal declared: stdio answers pipe shape.
+  const h2 = makeOcamlSaHost(fakeApi(), { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {} });
+  eq(h2.sa_term_winsize(1000001n, 2048n), 8n, "winsize no-terminal status 8");
+  eq(h2.sa_ioctl(1n, 21523n, 2048n), -25n, "ioctl no-terminal -ENOTTY");
+  throws(() => makeOcamlSaHost(fakeApi(), { winsize: 80 }), "winsize not function");
+  const hBad = makeOcamlSaHost(fakeApi(), { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {},
+    terminal: true, winsize: () => ({ cols: 70000, rows: 24 }) });
+  throws(() => hBad.sa_term_winsize(1000001n, 2048n), "winsize oversize refuses");
+  // Session family.
+  const pid = Number(h.sa_std_process_id());
+  const pg0 = h.sa_unix_getpgid(0);
+  ok(pg0 > 0, "getpgid self positive");
+  eq(h.sa_unix_getpgid(pid), pg0, "getpgid own pid");
+  eq(h.sa_unix_getpgid(999999), -3, "getpgid other -ESRCH");
+  eq(h.sa_last_errno(), 3n, "getpgid other errno ESRCH");
+  eq(h.sa_unix_getsid(999999), -3, "getsid other -ESRCH");
+  eq(h.sa_unix_setpgid(999999, 0), -3, "setpgid other -ESRCH");
+  eq(h.sa_unix_setpgid(0, 424242), -1, "setpgid foreign group -EPERM");
+  eq(h.sa_unix_setsid(), pid, "setsid answers own pid");
+  eq(h.sa_unix_getpgid(0), pid, "getpgid after setsid");
+  eq(h.sa_unix_getsid(0), pid, "getsid after setsid");
+  eq(h.sa_unix_setsid(), -1, "second setsid -EPERM leader");
+  eq(h.sa_last_errno(), 1n, "second setsid errno EPERM");
+  // Kill: existence, bad sig/pid, self into pending, ignored drop.
+  eq(h.sa_unix_kill(pid, 0), 0, "kill self sig0");
+  eq(h.sa_unix_kill(0, 0), 0, "kill own group sig0");
+  eq(h.sa_unix_kill(999999, 0), -3, "kill other -ESRCH");
+  eq(h.sa_unix_kill(pid, 65), -22, "kill bad sig -EINVAL");
+  eq(h.sa_unix_kill(pid, -1), -22, "kill negative sig -EINVAL");
+  eq(h.sa_signal_watch(10n), 0n, "watch SIGUSR1");
+  eq(h.sa_unix_kill(pid, 10), 0, "kill self SIGUSR1");
+  eq(h.sa_signal_pending(), 1n << 9n, "SIGUSR1 pending bit delivered");
+  eq(h.sa_signal_ignore(12n), 0n, "ignore SIGUSR2");
+  eq(h.sa_unix_kill(pid, 12), 0, "kill self ignored SIGUSR2");
+  eq(h.sa_signal_pending(), 0n, "ignored signal dropped");
+  throws(() => h.sa_unix_kill(pid, 9), "kill self SIGKILL loud");
 }
 
 console.log("host " + n + "/" + n + " ok");

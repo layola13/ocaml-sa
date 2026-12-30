@@ -41,6 +41,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
   if (opts.readStdin !== undefined && typeof opts.readStdin !== "function") throw new TypeError("makeOcamlSaHost: opts.readStdin must be a function");
   if (opts.unreadStdin !== undefined && typeof opts.unreadStdin !== "function") throw new TypeError("makeOcamlSaHost: opts.unreadStdin must be a function");
+  if (opts.winsize !== undefined && typeof opts.winsize !== "function") throw new TypeError("makeOcamlSaHost: opts.winsize must be a function");
   let cwd = "/";
   const modstate = new Map();
   const stdioClosed = new Set();
@@ -465,9 +466,13 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // split, no SharedArrayBuffer). Default server wait is the
     // full request; the old silent 10s truncation is gone.
     sa_time_sleep_ns: (ns) => { const ms = Number(ns) / 1e6; if (!Number.isFinite(ms) || ms < 0) { host._errno = 22; return 22n; } if (ms > 0) { if (opts.sleepMs) opts.sleepMs(ms); else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } return 0n; },
-    sa_std_fd_is_terminal: () => 0n,
-    // No terminal on this face: -1 with ENOTTY, not stale errno.
-    sa_term_winsize: () => { host._errno = 25; return -1n; },
+    // sa_std_fd_is_terminal/sa_term_winsize/sa_ioctl live with
+    // the FS face below: they must resolve the descriptor
+    // (stdio vs file vs closed) and honour opts.terminal/
+    // opts.winsize, which this early face cannot see. The old
+    // shapes here never wrote the out flag (a dirty slot read
+    // back as the answer) and answered winsize -1 where the
+    // frontend contract is a status code (8 pipe, 2 bad fd).
     sa_pty_winsize: () => { host._errno = 25; return -1n; },
   });
 
@@ -580,7 +585,133 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     [a0,b0,c0,d0].forEach((v,i)=>{for(let j=0;j<4;j++)out[4*i+j]=(v>>(8*j))&255;});
     return out;
   };
+  // Terminal/session/kill state. The guest process namespace
+  // contains only itself: pgid/sid start inherited from the
+  // parent (Node exposes no real pgid; starting as own leader
+  // would make setsid EPERM forever and setpgid a no-op),
+  // setsid/setpgid mutate that state kernel-style, and kill
+  // can only reach itself -- other pids answer ESRCH rather
+  // than signalling real host processes the guest never forked.
+  let pgid = procId.ppid > 0 ? procId.ppid : procId.pid;
+  let sid = pgid;
+  const winsizeOf = () => {
+    const ws = opts.winsize ? opts.winsize() : { cols: 80, rows: 24 };
+    if (!ws || !Number.isSafeInteger(ws.cols)
+        || !Number.isSafeInteger(ws.rows)
+        || ws.cols < 1 || ws.cols > 65535
+        || ws.rows < 1 || ws.rows > 65535)
+      throw new Error("host: winsize() returned " + JSON.stringify(ws)
+        + "; refusing to wrap it into u16 fields");
+    return ws;
+  };
+  const isTermDesc = (f) => !!opts.terminal && !!f && f.stdio !== undefined;
   Object.assign(host, {
+    // Status + out flag, mirroring opfs-fs: the flag is always
+    // written (the old face returned 0 and left whatever the
+    // guest had in the slot), terminal only for stdio descs
+    // when the caller declared a terminal.
+    sa_std_fd_is_terminal: (handle, outFlag) => {
+      if (!bufOk(outFlag, 8)) { setErr(E.EFAULT); return 1n; }
+      const f = descFor(Number(handle) - 1000000);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outFlag), isTermDesc(f) ? 1n : 0n, true);
+      return 0n;
+    },
+    // Status shape the frontend probed on the backend: 0 with
+    // u16 rows/cols written, 8 for a non-terminal descriptor,
+    // 2 for a bad one -- not -1 with a stale errno.
+    sa_term_winsize: (handle, out) => {
+      const f = descFor(Number(handle) - 1000000);
+      if (!f) { setErr(E.EBADF); return 2n; }
+      if (!isTermDesc(f)) { setErr(25); return 8n; } // ENOTTY
+      if (!bufOk(out, 4)) { setErr(E.EFAULT); return 1n; }
+      const ws = winsizeOf();
+      const view = new DataView(getApi().instance.exports.memory.buffer);
+      view.setUint16(Number(out), ws.rows, true);
+      view.setUint16(Number(out) + 2, ws.cols, true);
+      return 0n;
+    },
+    // Raw ioctl shape: result or negated errno. TIOCGWINSZ is
+    // answered for a declared terminal; everything else is
+    // -ENOTTY on a non-terminal (opfs-fs same) and -EINVAL for
+    // an unknown request on a terminal -- termios state does
+    // not exist here and is not fabricated.
+    sa_ioctl: (fd, request, arg) => {
+      const f = descFor(Number(fd));
+      if (!f) { setErr(E.EBADF); return -9n; }
+      const req = Number(request);
+      if (req === 0x5413) { // TIOCGWINSZ
+        if (!isTermDesc(f)) { setErr(25); return -25n; }
+        if (!bufOk(arg, 8)) { setErr(E.EFAULT); return -14n; }
+        const ws = winsizeOf();
+        const view = new DataView(getApi().instance.exports.memory.buffer);
+        view.setUint16(Number(arg), ws.rows, true);
+        view.setUint16(Number(arg) + 2, ws.cols, true);
+        view.setUint16(Number(arg) + 4, 0, true);
+        view.setUint16(Number(arg) + 6, 0, true);
+        return 0n;
+      }
+      if (!isTermDesc(f)) { setErr(25); return -25n; }
+      setErr(E.EINVAL); return -22n;
+    },
+    // Session family, negated-errno i32 (unix.ml fail(-r);
+    // setsid answers the new sid). Only the guest itself
+    // exists to query or move.
+    sa_unix_getpgid: (pid) => {
+      const p = Number(pid);
+      if (p === 0 || p === procId.pid) return pgid;
+      setErr(3); return -3; // ESRCH
+    },
+    sa_unix_getsid: (pid) => {
+      const p = Number(pid);
+      if (p === 0 || p === procId.pid) return sid;
+      setErr(3); return -3;
+    },
+    sa_unix_setsid: () => {
+      // A process group leader cannot setsid (kernel EPERM);
+      // the guest starts as leader of its own group here.
+      if (pgid === procId.pid && sid === procId.pid) {
+        setErr(1); return -1; // EPERM
+      }
+      sid = procId.pid; pgid = procId.pid;
+      return sid;
+    },
+    sa_unix_setpgid: (pid, group) => {
+      const p = Number(pid), g = Number(group);
+      if (p !== 0 && p !== procId.pid) { setErr(3); return -3; }
+      const target = g === 0 ? procId.pid : g;
+      // Joining a group that does not exist in this namespace
+      // is EPERM, as is moving across sessions; the only real
+      // groups are its own pid and its current group.
+      if (target !== procId.pid && target !== pgid) {
+        setErr(1); return -1;
+      }
+      pgid = target;
+      return 0;
+    },
+    // kill reaches only the guest itself (pid 0 = own group,
+    // -1 = broadcast within the namespace, -pgid = own
+    // group). sig 0 is the existence check; a real signal
+    // lands in the same pending mask alarm/watch feed, so a
+    // watched handler sees it at the next poll and an ignored
+    // one is dropped. SIGKILL/SIGSTOP cannot be represented
+    // as pending bits: loud throw, like the default-disposition
+    // alarm, instead of fake success.
+    sa_unix_kill: (pid, sig) => {
+      const p = Number(pid), s = Number(sig);
+      if (!Number.isSafeInteger(s) || s < 0 || s > 64) {
+        setErr(E.EINVAL); return -22;
+      }
+      const self = p === procId.pid || p === 0 || p === -1 || p === -pgid;
+      if (!self) { setErr(3); return -3; } // ESRCH
+      if (s === 0) return 0;
+      if (s === 9 || s === 19)
+        throw new Error("host: kill self with SIG"
+          + (s === 9 ? "KILL" : "STOP")
+          + " (native would terminate/stop the process)");
+      raiseSignal(s);
+      return 0;
+    },
     sa_md5: (data, len, out) => { const digest = MD5(readBytes(data, len)); const [o] = checkRange(out, 16, "md5 out"); mem().set(digest, o); return 0n; },
     sa_std_fs_exists: (ptr, len) => { const p=pathOf(ptr,len); const r=(dirs.has(p)||files.has(p)||p==="/dev/urandom")?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
     sa_fs_create_dir_mode: (ptr, len, mode) => {
