@@ -26,6 +26,16 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_seplink")
 passed, failed = 0, []
+# Success-path check total, pinned so a check cannot silently
+# vanish: separate project 6 (compare, manifest, runtime,
+# one-heap, cache reuse, cached runs) + fine chunks 2 + no-DCE 1
+# + uncaught 1 + the 9 test/projects 9 + segmented pair 4
+# (compare + segments-in-runtime each) + asm guards 4 + object
+# and prelude guards 6 (3 object labels, string data, 2 prelude)
+# + ELF guards 8 (good, 6 labels, not-ELF) + direct-.o 7.
+# Deleting one_heap_one_start once left the file compiling with
+# no audit referencing it; the total gate now fails loud.
+EXPECTED_TOTAL = 48
 
 
 def check(name, ok, detail=""):
@@ -507,6 +517,9 @@ sa_heap_cursor: .quad 0
     else:
         check("direct_o_project", False, "(build)")
 
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
     print("\n%d passed, %d failed%s" % (passed, len(failed),
           (" (" + " ".join(failed) + ")") if failed else ""))
     return 1 if failed else 0
