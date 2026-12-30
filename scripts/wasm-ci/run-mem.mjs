@@ -35,12 +35,11 @@ snap("start");
 if (process.env.STREAM_PROBE) {
   // Peak-cut evidence for the glue interface ask: compile the same
   // file via compileStreaming (no whole-file Buffer resident).
-  // The glue currently does WebAssembly.instantiate(bytes, imports)
-  // and destructures {instance}, so a precompiled Module cannot be
-  // passed in probe-side; instantiate(module, imports) resolves
-  // to the Instance itself. Until the glue branches on Module,
-  // this measures the streaming compile peak only. It runs in a
-  // child process: doing it in-process then discarding stacks two
+  // This measures the streaming compile peak only, isolated from
+  // the instantiate path below; MODULE_PROBE measures the full
+  // streaming instantiate once the glue Module branch lands.
+  // It runs in a child process: doing it in-process then
+  // discarding stacks two
   // compilations into this process's maxrss and contaminates the
   // Buffer-path peak it is meant to be compared against.
   const child = fileURLToPath(new URL("./stream-probe.mjs", import.meta.url));
@@ -55,9 +54,29 @@ if (process.env.STREAM_PROBE) {
   }
   snap("after stream probe (child)");
 }
-let bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
-out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
-snap("after readFile");
+// MODULE_PROBE (default off): compileStreaming to a Module and pass
+// it straight into instantiateSaWasm, never reading the whole file
+// into a Buffer, so maxrss covers the full streaming instantiate
+// peak. Glue shape agreed with xiaohuoche 2026-12-30 (relay
+// 107776): first argument accepts bytes | WebAssembly.Module, no
+// options.module. Default stays off until that glue branch lands
+// (it is on xiaohuoche's local integrated line, not in CI glue
+// yet); enabling it against bytes-only glue fails loud in
+// instantiate, which is the intended signal, not a silent fallback
+// to the Buffer path.
+const moduleProbe = !!process.env.MODULE_PROBE;
+let bytes = null, wasmModule = null;
+if (moduleProbe) {
+  const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
+  const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+  wasmModule = await WebAssembly.compileStreaming(resp);
+  out(`[mem] wasm module compiled streaming (no whole-file Buffer)`);
+  snap("after compileStreaming");
+} else {
+  bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
+  out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
+  snap("after readFile");
+}
 let api = null;
 const env = { HOME: "/", TERM: "xterm" };
 if (process.env.GC_MAX_KB) env.OCAML_SA_GC_MAX_KB = process.env.GC_MAX_KB;
@@ -69,7 +88,7 @@ const host = makeOcamlSaHost(() => api, {
   writeErr: (s) => process.stderr.write("[guest-err] " + s),
 });
 const t0 = Date.now();
-api = await glue.instantiateSaWasm(bytes, host, glue.requiredCapabilities || ["cap_fs","cap_net","cap_host"]);
+api = await glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, glue.requiredCapabilities || ["cap_fs","cap_net","cap_host"]);
 out(`[mem] instantiate ${Date.now()-t0}ms linear=${(api.instance.exports.memory.buffer.byteLength/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
 // The wasm file Buffer (~100MiB) is dead weight once instantiated:
@@ -78,6 +97,7 @@ snap("after instantiate");
 // This cuts resident RSS after startup, not the compile peak;
 // peak needs streaming compile in the glue (backend interface).
 bytes = null;
+wasmModule = null; // instance keeps the compiled code alive
 if (global.gc) { global.gc(); global.gc(); }
 snap("after release bytes");
 const rssAfterReleaseMiB = process.memoryUsage().rss / 1048576;
@@ -107,5 +127,5 @@ for (let p = 0; p < buf.length / 65536; p++) {
 }
 out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
 const mEnd = process.memoryUsage();
-out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} rssAfterMainMiB=${(mEnd.rss/1048576).toFixed(1)} heapUsedMiB=${(mEnd.heapUsed/1048576).toFixed(1)} externalMiB=${(mEnd.external/1048576).toFixed(1)} arrayBuffersMiB=${(mEnd.arrayBuffers/1048576).toFixed(1)} wallMs=${Date.now()-t0}`);
+out(`[result] guest=${guestArgs.join(" ")} inputMode=${moduleProbe ? "module" : "bytes"} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} rssAfterMainMiB=${(mEnd.rss/1048576).toFixed(1)} heapUsedMiB=${(mEnd.heapUsed/1048576).toFixed(1)} externalMiB=${(mEnd.external/1048576).toFixed(1)} arrayBuffersMiB=${(mEnd.arrayBuffers/1048576).toFixed(1)} wallMs=${Date.now()-t0}`);
 if (exitCode !== 0) process.exit(1);
