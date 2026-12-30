@@ -78,8 +78,8 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   throws(() => h.memset(4100000n, 65n, 100000n), "memset OOB");
   throws(() => h.memmove(1024n, 4100000n, 100000n), "memmove src OOB");
   throws(() => h.sa_md5(...put(api, "abc"), 4194300n), "md5 out OOB");
-  eq(h.mmap(0n, -1n, 0n, 0n, -1n, 0n), -1n, "mmap negative len");
-  throws(() => h.mmap(4100000n, 100000n, 0n, 0n, -1n, 0n), "mmap fixed OOB");
+  eq(h.mmap(0n, -1n, 0n, 16418n, -1n, 0n), -22n, "mmap negative len -EINVAL");
+  eq(h.mmap(4194304n, 4096n, 0n, 16434n, -1n, 0n), -12n, "mmap fixed OOB -ENOMEM no throw");
 
   // Crypto chunking past the 65536 getRandomValues cap.
   eq(h.sa_crypto_random_bytes(200000n, 200000n), 0n, "crypto 200k chunked");
@@ -213,7 +213,7 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_last_errno(), 25n, "winsize ENOTTY");
   eq(h.sa_pty_winsize(), -1n, "pty winsize -1");
   eq(h.sa_last_errno(), 25n, "pty winsize ENOTTY");
-  eq(h.mmap(0n, -1n, 0n, 0n, -1n, 0n), -1n, "mmap bad len -1");
+  eq(h.mmap(0n, -1n, 0n, 16418n, -1n, 0n), -22n, "mmap bad len -EINVAL");
   eq(h.sa_last_errno(), 22n, "mmap bad len EINVAL not stale");
   // io handles: 1 stdout, 3 stderr, everything else EBADF + no write.
   eq(h.sa_io_write_all(1n, ...put(api, "out1")), 0, "io handle1 stdout");
@@ -227,6 +227,35 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_io_write_all(0n, ...put(api, "nope0", 3072)), -1, "io handle0 refused");
   eq(out.join(""), outBefore, "unknown handle nothing on stdout");
   eq(err.join(""), errBefore, "unknown handle nothing on stderr");
+}
+
+// mmap/mprotect: bare-syscall negative-errno shape (frontend reads
+// e=-p), anonymous only, MAP_FIXED discipline, hint never zeroes
+// live data, mprotect refuses what cannot have committed.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const mem = () => new Uint8Array(api().instance.exports.memory.buffer);
+  eq(h.mmap(0n, 0n, 3n, 16418n, -1n, 0n), -22n, "mmap len0 -EINVAL");
+  eq(h.sa_last_errno(), 22n, "mmap len0 errno mirror");
+  eq(h.mmap(0n, 4096n, 3n, 2n, 5n, 0n), -38n, "mmap file fd -ENOSYS not zero pages");
+  eq(h.mmap(0n, 4096n, 99n, 16418n, -1n, 0n), -22n, "mmap bad prot -EINVAL");
+  const p = h.mmap(0n, 4096n, 3n, 16418n, -1n, 0n);
+  ok(p > 0n && Number(p) % 4096 === 0, "mmap anon page aligned");
+  mem().fill(0xab, Number(p), Number(p) + 4096);
+  eq(h.mmap(p, 4096n, 0n, 16434n, -1n, 0n), p, "mmap fixed remap same addr");
+  eq(mem()[Number(p)], 0, "mmap fixed remap zeroed");
+  eq(h.mmap(p + 1n, 4096n, 0n, 16434n, -1n, 0n), -22n, "mmap fixed unaligned -EINVAL");
+  mem().fill(0xcd, 8192, 12288);
+  const hint = h.mmap(8192n, 4096n, 3n, 16418n, -1n, 0n);
+  ok(hint > 0n && hint !== 8192n, "mmap hint reserves elsewhere");
+  eq(mem()[8192], 0xcd, "mmap hint did not zero live data");
+  eq(h.mprotect(p, 4096n, 3n), 0n, "mprotect commit ok");
+  eq(h.mprotect(4194304n, 4096n, 3n), -12n, "mprotect OOB -ENOMEM");
+  eq(h.sa_last_errno(), 12n, "mprotect OOB errno mirror");
+  eq(h.mprotect(p + 1n, 4096n, 3n), -22n, "mprotect unaligned -EINVAL");
+  eq(h.mprotect(p, -1n, 3n), -22n, "mprotect negative len -EINVAL");
+  eq(h.mprotect(p, 4096n, 99n), -22n, "mprotect bad prot -EINVAL");
 }
 
 console.log("host " + n + "/" + n + " ok");

@@ -94,20 +94,49 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return argvPtrs[idx];
     },
     // POSIX 6-arg mmap used by the GC heap: anonymous reserve.
+    // Failure shape is the bare syscall's negative errno in the
+    // register (frontend: p<0, e=-p, fatal with e), never -1: a
+    // -1 answer made the guest report errno 1 for every failure.
+    // host._errno mirrors it for sa_last_errno readers.
     mmap: (addr, len, prot, flags, fd, off) => {
-      if (!Number.isSafeInteger(Number(len)) || Number(len) < 0) { host._errno = 22; return -1n; }
-      if (Number(addr) !== 0) {
-        // MAP_FIXED-style return of free pages: keep address,
-        // zero the range (fresh anonymous pages semantics).
-        const [a, n] = checkRange(addr, len, "mmap fixed");
+      const fail = (e) => { host._errno = e; return BigInt(-e); };
+      const n = Number(len), pr = Number(prot), fl = Number(flags);
+      if (!Number.isSafeInteger(n) || n <= 0) return fail(22); // EINVAL: len 0 included
+      if (!Number.isSafeInteger(pr) || pr < 0 || (pr & ~7) !== 0) return fail(22);
+      if (!Number.isSafeInteger(fl) || fl < 0) return fail(22);
+      // No file-backed mapping on this face: answering anonymous
+      // zero pages for a file fd fakes success with wrong bytes.
+      if ((fl & 0x20) === 0) return fail(38); // ENOSYS, not MAP_ANONYMOUS
+      const a = Number(addr);
+      if (!Number.isSafeInteger(a) || a < 0) return fail(22);
+      if (a !== 0 && (fl & 0x10) !== 0) {
+        // MAP_FIXED return of free pages: keep address, zero the
+        // range (fresh anonymous pages semantics). Unaligned is
+        // EINVAL, outside linear memory ENOMEM; neither may
+        // throw bare into the guest past its errno fatal path.
+        if ((a & 4095) !== 0) return fail(22);
+        if (a > mem().length || n > mem().length - a) return fail(12);
         mem().fill(0, a, a + n);
         return addr;
       }
-      const ptr = reserve(Number(len), 4096);
-      if (!ptr) { host._errno = 12; return -1n; } // ENOMEM, not stale errno
+      // addr without MAP_FIXED is a hint the kernel may ignore;
+      // zeroing that range in place would corrupt live guest data.
+      const ptr = reserve(n, 4096);
+      if (!ptr) return fail(12); // ENOMEM
       return BigInt(ptr);
     },
-    mprotect: () => 0n,
+    // Same negative-errno shape. Protection itself is a no-op in
+    // linear memory, but an unaligned/OOB/bad-prot call answering
+    // 0 tells the GC a commit landed that never could have.
+    mprotect: (addr, len, prot) => {
+      const fail = (e) => { host._errno = e; return BigInt(-e); };
+      const a = Number(addr), n = Number(len), pr = Number(prot);
+      if (!Number.isSafeInteger(pr) || pr < 0 || (pr & ~7) !== 0) return fail(22);
+      if (!Number.isSafeInteger(a) || a < 0 || (a & 4095) !== 0) return fail(22);
+      if (!Number.isSafeInteger(n) || n < 0) return fail(22);
+      if (a > mem().length || n > mem().length - a) return fail(12); // ENOMEM unmapped
+      return 0n;
+    },
     sa_modstate_get_u64: (k) => modstate.get(k) ?? 0n,
     sa_modstate_set_u64: (k, v) => { modstate.set(k, v); return 0; },
     memset: (d, c, n) => { const [p, len] = checkRange(d, n, "memset"); mem().fill(Number(c) & 0xff, p, p + len); return d; },
