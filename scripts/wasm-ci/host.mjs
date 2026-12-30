@@ -340,13 +340,26 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_std_fs_file_seek: () => -1n,
   };
 
-  // Real math + misc browser faces.
+  // Real math + misc browser faces. All twenty sa_math_* exits
+  // the frontend declares (scripts/math_contract_audit.py: no
+  // capability gate, every host supplies all twenty
+  // unconditionally) -- this host used to carry only nine, so a
+  // guest calling Float.tan/acos/log2/... imported a name the
+  // host never provided and instantiation failed outright.
+  // JS Math.* matches the libm shape the contract pins: domain
+  // errors answer NaN/-inf, signed zero survives (ceil(-0.5)
+  // is -0, atan2(-0, -1) is -pi), hypot(inf, nan) is inf.
   Object.assign(host, {
-    sa_math_atan2: Math.atan2, sa_math_ceil: Math.ceil,
-    sa_math_cos: Math.cos, sa_math_exp: Math.exp,
-    sa_math_floor: Math.floor, sa_math_hypot: Math.hypot,
-    sa_math_log: Math.log, sa_math_sin: Math.sin,
-    sa_math_sqrt: Math.sqrt,
+    sa_math_acos: Math.acos, sa_math_asin: Math.asin,
+    sa_math_atan: Math.atan, sa_math_atan2: Math.atan2,
+    sa_math_ceil: Math.ceil, sa_math_cos: Math.cos,
+    sa_math_cosh: Math.cosh, sa_math_exp: Math.exp,
+    sa_math_expm1: Math.expm1, sa_math_floor: Math.floor,
+    sa_math_hypot: Math.hypot, sa_math_log: Math.log,
+    sa_math_log10: Math.log10, sa_math_log1p: Math.log1p,
+    sa_math_log2: Math.log2, sa_math_sin: Math.sin,
+    sa_math_sinh: Math.sinh, sa_math_sqrt: Math.sqrt,
+    sa_math_tan: Math.tan, sa_math_tanh: Math.tanh,
     sa_crypto_random_bytes: (buf, len) => {
       const [p, n] = checkRange(buf, len, "crypto random");
       // getRandomValues refuses views over 65536 bytes; chunk it

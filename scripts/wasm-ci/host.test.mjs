@@ -478,4 +478,56 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.memcmp(2048n, 2048n, 8n), 0n, "memcmp equal zero");
 }
 
+// Math family: all twenty declared exits present (the host
+// used to carry nine; Float.tan/acos/log2/... then imported a
+// name nobody provided), libm domain/signed-zero shapes exact.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  for (const name of "sqrt exp log log10 log2 expm1 log1p cos sin tan acos asin atan cosh sinh tanh ceil floor atan2 hypot".split(" "))
+    eq(typeof h["sa_math_" + name], "function", "sa_math_" + name + " present");
+  eq(h.sa_math_tan(0), 0, "tan 0");
+  eq(h.sa_math_log2(8), 3, "log2 8");
+  eq(h.sa_math_log10(1000), 3, "log10 1000");
+  eq(h.sa_math_atan(1), Math.PI / 4, "atan 1");
+  eq(h.sa_math_acos(1), 0, "acos 1");
+  eq(h.sa_math_asin(0), 0, "asin 0");
+  ok(Number.isNaN(h.sa_math_acos(2)), "acos 2 NaN not trap");
+  ok(Number.isNaN(h.sa_math_sqrt(-1)), "sqrt -1 NaN");
+  ok(Number.isNaN(h.sa_math_log(-1)), "log -1 NaN");
+  eq(h.sa_math_log(0), -Infinity, "log 0 -inf");
+  eq(h.sa_math_exp(1000), Infinity, "exp overflow +inf");
+  eq(h.sa_math_expm1(0), 0, "expm1 0");
+  eq(h.sa_math_log1p(0), 0, "log1p 0");
+  eq(h.sa_math_sinh(0), 0, "sinh 0");
+  eq(h.sa_math_cosh(0), 1, "cosh 0");
+  eq(h.sa_math_tanh(Infinity), 1, "tanh inf");
+  ok(Object.is(h.sa_math_ceil(-0.5), -0), "ceil -0.5 is -0");
+  ok(Object.is(h.sa_math_floor(0.5), 0), "floor 0.5 is +0");
+  eq(h.sa_math_atan2(-0, -1), -Math.PI, "atan2 -0 -1 is -pi");
+  eq(h.sa_math_hypot(Infinity, NaN), Infinity, "hypot inf nan is inf");
+  eq(h.sa_math_hypot(3, 4), 5, "hypot 3 4");
+
+  // MD5 padding boundaries (55/56/64/119/120) and empty input,
+  // vectors from a reference implementation.
+  const m = new Uint8Array(api().instance.exports.memory.buffer);
+  const vectors = [[0, "d41d8cd98f00b204e9800998ecf8427e"],
+    [55, "ef1772b6dff9a122358552954ad0df65"],
+    [56, "3b0c8ac703f828b04c6c197006d17218"],
+    [64, "014842d480b571495a4a0363793f7367"],
+    [119, "8a7bd0732ed6a28ce75f6dabc90e1613"],
+    [120, "5f61c0ccad4cac44c75ff505e1f1e537"],
+    [1000, "cabe45dcc9ae5b66ba86600cca6b8ba8"]];
+  for (const [len, want] of vectors) {
+    m.fill(97, 1024, 1024 + len);
+    eq(h.sa_md5(1024n, BigInt(len), 8192n), 0n, "md5 len " + len + " status");
+    const hex = [...m.subarray(8192, 8208)]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    eq(hex, want, "md5 a*" + len + " vector");
+  }
+  throws(() => h.sa_md5(1024n, -1n, 8192n), "md5 negative len throws");
+  throws(() => h.sa_crypto_random_bytes(1024n, -1n), "crypto negative len throws");
+  eq(h.sa_crypto_random_bytes(1024n, 0n), 0n, "crypto zero len ok");
+}
+
 console.log("host " + n + "/" + n + " ok");
