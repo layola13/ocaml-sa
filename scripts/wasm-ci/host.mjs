@@ -496,12 +496,19 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   syncEnviron();
   const fds = new Map(); let nextFd = 10;
+  // Permission bits are real state (opfs-fs stores them the same
+  // way): mkdir/open createMode used to be dropped and stat
+  // answered 755/644 forever, so chmod/access had nothing true
+  // to judge. Defaults stay 755 dirs / 644 files.
+  const dirModes = new Map(), fileModes = new Map();
+  const permOf = (p) => dirs.has(p) ? (dirModes.get(p) ?? 0o755)
+    : files.has(p) ? (fileModes.get(p) ?? 0o644) : 0o666;
   let dirSnapshot = []; // last read_dir_entries snapshot
   const setErr = (e) => { host._errno = e; };
   // Errno values match the opfs-fs table (the browser face of the
   // same contract); shapes stay as before: status ops answer 1n on
   // failure with errno set, fd ops -1n, stat -errno.
-  const E = { ENOENT: 2, EBADF: 9, EFAULT: 14, EEXIST: 17,
+  const E = { ENOENT: 2, EACCES: 13, EBADF: 9, EFAULT: 14, EEXIST: 17,
     ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ESPIPE: 29, ENOTEMPTY: 39 };
   const parentOf = (path) => {
     const i = path.lastIndexOf("/");
@@ -553,7 +560,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(dirs.has(p)||files.has(p)||p==="/dev/urandom"){setErr(E.EEXIST);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;}
       const pe=parentErr(p);
       if(pe){setErr(pe);writeErr("[fs] mkdir "+p+" parent errno="+pe+"\n");return 1n;}
-      dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n;
+      dirs.add(p);
+      dirModes.set(p, Number(mode) ? Number(mode) & 0o7777 : 0o755);
+      writeErr("[fs] mkdir "+p+"\n"); return 0n;
     },
     sa_fs_remove_dir: (ptr, len) => {
       const p=pathOf(ptr,len);
@@ -568,7 +577,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(cwd===p||cwd.startsWith(p+"/")){setErr(E.EINVAL);return 1n;}
       for(const d of dirs) if(d!==p&&parentOf(d)===p){setErr(E.ENOTEMPTY);return 1n;}
       for(const f of files.keys()) if(parentOf(f)===p){setErr(E.ENOTEMPTY);return 1n;}
-      dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
+      dirs.delete(p); dirModes.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
     },
     sa_std_fs_remove: (ptr, len) => {
       const p=pathOf(ptr,len);
@@ -578,10 +587,85 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       // file (opfs-fs remove, same shape).
       if(p==="/dev/urandom"){setErr(E.EINVAL);return 1n;}
       if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
+      fileModes.delete(p);
       writeErr("[fs] remove "+p+"\n"); return 0n;
     },
     sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
     sa_lstat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
+    // Canonicalize/access/chmod/fstat were ENOSYS stubs on this
+    // face while opfs-fs served them for real, so realpath and
+    // Unix.access/chmod/fstat could never work on the CI/server
+    // host. Shapes mirror opfs-fs: canonicalize/read_link are
+    // status+errno, access/chmod/fchmod/fstat negated-errno i32
+    // (errno mirrored too). No symlinks exist here: read_link on
+    // a real path is EINVAL, never a fabricated target.
+    sa_std_fs_canonicalize: (ptr, len, outHandle) => {
+      const p=pathOf(ptr,len);
+      if(!dirs.has(p)&&!files.has(p)&&p!=="/dev/urandom"){
+        setErr(E.ENOENT); return 1n;
+      }
+      if(!bufOk(outHandle,8)){ setErr(E.EFAULT); return 1n; }
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outHandle), allocDesc(p), true);
+      return 0n;
+    },
+    sa_std_fs_read_link: (ptr, len) => {
+      const p=pathOf(ptr,len);
+      const e=(dirs.has(p)||files.has(p)||p==="/dev/urandom")
+        ? E.EINVAL : E.ENOENT;
+      setErr(e); return 1n;
+    },
+    sa_access: (ptr, len, mode) => {
+      const p=pathOf(ptr,len), m=Number(mode ?? 0);
+      if(!Number.isSafeInteger(m)||m<0||m>7){ setErr(E.EINVAL); return -E.EINVAL; }
+      if(!dirs.has(p)&&!files.has(p)&&p!=="/dev/urandom"){
+        setErr(E.ENOENT); return -E.ENOENT;
+      }
+      const perm=permOf(p);
+      if(((m&4)&&!(perm&0o400))||((m&2)&&!(perm&0o200))
+          ||((m&1)&&!(perm&0o100))){ setErr(E.EACCES); return -E.EACCES; }
+      return 0;
+    },
+    sa_chmod: (ptr, len, mode) => {
+      const p=pathOf(ptr,len);
+      if(p==="/dev/urandom"){ setErr(E.EINVAL); return -E.EINVAL; }
+      if(!dirs.has(p)&&!files.has(p)){ setErr(E.ENOENT); return -E.ENOENT; }
+      const m=Number(mode);
+      if(!Number.isSafeInteger(m)||m<0){ setErr(E.EINVAL); return -E.EINVAL; }
+      if(dirs.has(p)) dirModes.set(p, m & 0o7777);
+      else fileModes.set(p, m & 0o7777);
+      return 0;
+    },
+    sa_fchmod: (fd, mode) => {
+      const f=fds.get(Number(fd));
+      if(!f||f.pathOnly){ setErr(E.EBADF); return -E.EBADF; }
+      if(f.path==="/dev/urandom"){ setErr(E.EINVAL); return -E.EINVAL; }
+      const m=Number(mode);
+      if(!Number.isSafeInteger(m)||m<0){ setErr(E.EINVAL); return -E.EINVAL; }
+      if(f.dir) dirModes.set(f.path, m & 0o7777);
+      else if(files.has(f.path)) fileModes.set(f.path, m & 0o7777);
+      else { setErr(E.EBADF); return -E.EBADF; }
+      return 0;
+    },
+    sa_fstat: (fd, out) => {
+      const n=Number(fd), f=fds.get(n);
+      if(f) return statInto(f.path, out);
+      // Stdio is a char device; a closed stdio fd is EBADF, as
+      // is any other unknown/negative fd (opfs-fs descFor).
+      if((n===0||n===1||n===2)&&!stdioClosed.has(n)){
+        if(!bufOk(out,144)) return -E.EFAULT;
+        const dv=new DataView(getApi().instance.exports.memory.buffer);
+        const o=Number(out);
+        for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
+        dv.setBigInt64(o+8, BigInt(3+n), true); // ino
+        dv.setBigInt64(o+16, 1n, true); // nlink
+        dv.setInt32(o+24, 0o020666, true); // char device
+        dv.setInt32(o+28, procId.uid, true);
+        dv.setInt32(o+32, procId.gid, true);
+        return 0;
+      }
+      setErr(E.EBADF); return -E.EBADF;
+    },
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
       const p=pathOf(ptr,len); const fl=Number(flags), cu=Number(custom);
       writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
@@ -641,6 +725,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         const pe=parentErr(p);
         if(pe) return fail(pe);
         files.set(p,new Uint8Array(0));
+        if(Number(createMode))
+          fileModes.set(p, Number(createMode) & 0o7777);
       } else if(wantCreate&&(cu&CUSTOM.O_EXCL)) {
         return fail(E.EEXIST);
       }
@@ -781,7 +867,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
     dv.setBigInt64(o+8, 1n, true); // ino
     dv.setBigInt64(o+16, 1n, true); // nlink
-    dv.setInt32(o+24, (isDir?0o040755:p==="/dev/urandom"?0o020666:0o100644), true); // mode
+    dv.setInt32(o+24, (isDir?0o040000|(dirModes.get(p)??0o755):p==="/dev/urandom"?0o020666:0o100000|(fileModes.get(p)??0o644)), true); // mode
     dv.setInt32(o+28, procId.uid, true); dv.setInt32(o+32, procId.gid, true);
     dv.setBigInt64(o+48, BigInt(isFile?files.get(p).length:4096), true); // size
     dv.setBigInt64(o+56, 4096n, true); // blksize

@@ -205,7 +205,7 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   const h = makeOcamlSaHost(api, { writeOut: (s) => out.push(s), writeErr: (s) => err.push(s) });
   eq(h.sa_fd_close(99n), -1n, "poison errno EBADF");
   eq(h.sa_last_errno(), 9n, "errno poisoned to 9");
-  eq(h.sa_access(...put(api, "/tmp"), 0n), -1, "stub sa_access -1 i32");
+  eq(h.sa_dup2(1n, 9n), -1, "stub sa_dup2 -1 i32");
   eq(h.sa_last_errno(), 38n, "stub errno ENOSYS not stale");
   eq(h.sa_unix_fork(), -1, "stub fork -1");
   eq(h.sa_last_errno(), 38n, "stub fork ENOSYS");
@@ -698,6 +698,63 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_fs_dir_entries_len(1n), 1n, "/dev one entry");
   eq(h.sa_fs_dir_entries_entry(1n, 0n, 8192n, 8200n, 8208n), 0n, "/dev entry");
   eq(dv().getBigInt64(8208, true), 2n, "urandom kind2");
+}
+
+// Canonicalize/access/chmod/fstat: real on this face now (was
+// ENOSYS stubs while opfs-fs served them), modes stored.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const modeOf = (path) => {
+    eq(h.sa_stat(...put(api, path), 16384n), 0, "stat " + path);
+    return dv().getInt32(16384 + 24, true);
+  };
+  eq(h.sa_std_fs_canonicalize(...put(api, "/tmp/../tmp"), 8192n), 0n,
+    "canonicalize collapses");
+  eq(desc(api, dv().getBigInt64(8192, true)), "/tmp", "canonicalize desc");
+  eq(h.sa_std_fs_canonicalize(...put(api, "/missing"), 8192n), 1n,
+    "canonicalize missing refused");
+  eq(h.sa_last_errno(), 2n, "canonicalize missing ENOENT");
+  eq(h.sa_std_fs_canonicalize(...put(api, ""), 8192n), 1n,
+    "canonicalize empty refused");
+  eq(h.sa_std_fs_canonicalize(...put(api, "/tmp"), 4194300n), 1n,
+    "canonicalize bad out refused");
+  eq(h.sa_last_errno(), 14n, "canonicalize bad out EFAULT");
+  eq(h.sa_std_fs_read_link(...put(api, "/tmp")), 1n, "read_link no symlinks");
+  eq(h.sa_last_errno(), 22n, "read_link EINVAL");
+  eq(h.sa_std_fs_read_link(...put(api, "/missing")), 1n, "read_link missing");
+  eq(h.sa_last_errno(), 2n, "read_link missing ENOENT");
+  // mkdir/open modes land in stat; chmod/fchmod move them;
+  // access judges the stored owner bits.
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/priv"), 0o700n), 0n, "mkdir 700");
+  eq(modeOf("/tmp/priv"), 0o040700, "stat mkdir mode");
+  eq(h.sa_chmod(...put(api, "/tmp/priv"), 0o500n), 0, "chmod dir 500");
+  eq(modeOf("/tmp/priv"), 0o040500, "stat chmodded dir");
+  eq(h.sa_access(...put(api, "/tmp/priv"), 2n), -13, "access W on 500");
+  eq(h.sa_access(...put(api, "/tmp/priv"), 4n), 0, "access R on 500");
+  eq(h.sa_access(...put(api, "/tmp/priv"), 99n), -22, "access junk mode");
+  eq(h.sa_access(...put(api, "/missing"), 0n), -2, "access missing");
+  eq(h.sa_chmod(...put(api, "/missing"), 0o644n), -2, "chmod missing");
+  eq(h.sa_chmod(...put(api, "/dev/urandom"), 0o644n), -22, "chmod urandom");
+  eq(h.sa_std_fs_open_options(...put(api, "/tmp/secret"), 7n, 0o600n, 0n, 8192n),
+    0n, "open create 600");
+  const fd = dv().getBigInt64(8192, true) - 1000000n;
+  eq(modeOf("/tmp/secret"), 0o100600, "stat create mode");
+  eq(h.sa_fstat(fd, 16384n), 0, "fstat file fd");
+  eq(dv().getInt32(16384 + 24, true), 0o100600, "fstat mode");
+  eq(h.sa_fchmod(fd, 0o400n), 0, "fchmod 400");
+  eq(modeOf("/tmp/secret"), 0o100400, "stat after fchmod");
+  eq(h.sa_access(...put(api, "/tmp/secret"), 2n), -13, "access W on 400");
+  eq(h.sa_fstat(1n, 16384n), 0, "fstat stdout");
+  eq(dv().getInt32(16384 + 24, true), 0o020666, "fstat stdout char dev");
+  eq(h.sa_fstat(-1n, 16384n), -9, "fstat negative fd");
+  eq(h.sa_fstat(99n, 16384n), -9, "fstat unknown fd");
+  eq(h.sa_fchmod(99n, 0o644n), -9, "fchmod unknown fd");
+  h.sa_fd_close(2n);
+  eq(h.sa_fstat(2n, 16384n), -9, "fstat closed stdio");
+  h.sa_fd_close(fd);
+  eq(h.sa_fstat(fd, 16384n), -9, "fstat closed fd");
 }
 
 console.log("host " + n + "/" + n + " ok");
