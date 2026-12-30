@@ -167,7 +167,7 @@ jobs:
               > "$B/run-$name.log" 2>&1
             rc=$?
             echo "run $args rc=$rc"
-            grep -E "^\[guest\]|^\[result\]|^\[mem\] linear|nonzero" "$B/run-$name.log" | head -20
+            grep -E "^\[guest\]|^\[result\]|^\[mem\] linear|nonzero" "$B/run-$name.log" | head -20 || true
             echo "RUN_${name}_RC=$rc" >> "$B/readings.env"
             grep "^\[result\]" "$B/run-$name.log" >> "$B/readings.env" || true
             [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }

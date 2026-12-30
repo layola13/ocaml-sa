@@ -52,7 +52,10 @@ try {
   out(`[mem] main rc=${rc} ms=${Date.now()-t0}`);
 } catch (e) {
   threw = e;
-  exitCode = e.exitCode ?? null;
+  // glue wraps host throw: "sa extern sys_exit threw: exit 0",
+  // exitCode property lost in wrapping; parse it back.
+  exitCode = e.exitCode ?? (/(?:^|\s)exit (-?\d+)\s*$/.exec(e.message)?.[1] !== undefined
+    ? Number(/(?:^|\s)exit (-?\d+)\s*$/.exec(e.message)[1]) : null);
   out(`[mem] main threw ${e.message} exitCode=${e.exitCode} ms=${Date.now()-t0}`);
 }
 const buf = new Uint8Array(api.instance.exports.memory.buffer);
