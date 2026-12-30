@@ -40,7 +40,7 @@ after main returns. Symlinks/hard links refuse loudly (ENOSYS, OPFS
 has none), NONBLOCK open refuses EINVAL, O_PATH gives a metadata fd.
 host.mjs takes opts.makeFs for this override; the server/CI path
 passes none and is unchanged. Self-test with a fake OPFS tree:
-node scripts/wasm-browser/opfs-fs.test.mjs (258 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (653 checks).
 
 Sleep (2026-12-30, Cluster117 shape): guest poll-class sleeps are a
 fixed 10ms and go through the glue syncDelay (cap 50ms, sleep.mjs);
@@ -166,7 +166,7 @@ silent drop; write handles close in finally, short writes and
 persisted-size mismatch refuse, remove tolerates only
 NotFoundError, and queued ops with no preloaded root refuse
 instead of reporting persisted. Self-test:
-node scripts/wasm-browser/opfs-fs.test.mjs (258 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (653 checks).
 
 OPFS extern boundary (browser-opfs-fs-extern-static, 2026-12-30):
 the extern surface itself is validated the same way. Dup/dup2/
@@ -193,7 +193,7 @@ to the path the queued remove deletes, and the cwd follows a
 renamed ancestor (removing the cwd refuses). /dev/urandom is
 actually openable (its read branch was unreachable) and fills in
 65536-byte getRandomValues chunks. Self-test:
-node scripts/wasm-browser/opfs-fs.test.mjs (258 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (653 checks).
 
 Host/glue injection (browser-host-glue-static, 2026-12-30):
 host-glue.mjs validates what crosses the boundary when the entry

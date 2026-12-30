@@ -1,6 +1,8 @@
 // Self-test for opfs-fs.mjs with a fake OPFS tree. Run:
 //   node scripts/wasm-browser/opfs-fs.test.mjs
+import { readFileSync } from "node:fs";
 import { BrowserFs, normalizePath } from "./opfs-fs.mjs";
+import { makeOcamlSaHost } from "../wasm-ci/host.mjs";
 
 let checks = 0, fails = 0;
 const ok = (cond, name) => { checks++; if (!cond) { fails++; console.log("FAIL", name); } };
@@ -644,6 +646,48 @@ for (const bad of [-1, 1.5, NaN]) {
   eq(dv().getInt32(ev, true), 16, "opfs pipe mask HUP");
   eq(e.sa_term_epoll_close(ep), 0n, "opfs epoll close");
   eq(e.sa_term_epoll_close(ep), 2n, "opfs epoll reclose 2");
+}
+
+// Declaration-coverage audit for the browser combination (CI host
+// plus this FS overlay, the exact table worker-run instantiates):
+// every @extern declared in bin/main.ml must be present -- a
+// missing import fails instantiation with LinkError before any
+// loud ENOSYS stub can run, which is how thirteen declared exits
+// stayed absent until the stub-shape audit. The overlay must not
+// carry dead names the frontend never declares, and each overlay
+// exit must answer in its declared return family (i32 number,
+// i64/u64 bigint) even on a zero-arg refusal path, or the guest
+// traps on a type mismatch instead of reading an errno.
+{
+  const src = readFileSync(new URL("../../bin/main.ml",
+    import.meta.url), "utf8");
+  const decls = new Map();
+  for (const m of src.matchAll(
+      /^@extern\s+([A-Za-z_]\w*)\([^)]*\)\s*->\s*(\w+)/gm))
+    decls.set(m[1], m[2]);
+  ok(decls.size > 100, "decl audit parsed main.ml externs " +
+    decls.size);
+  const memory = new WebAssembly.Memory({ initial: 64 });
+  const api = () => ({ instance: { exports: { memory,
+    sa_heap_ptr: { value: 65536 } } } });
+  let overlay = null;
+  const host = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {},
+    makeFs: (ctx) => { overlay = new BrowserFs().externs(ctx);
+      return overlay; } });
+  for (const name of decls.keys())
+    eq(typeof host[name], "function",
+      "browser host covers declared " + name);
+  for (const name of Object.keys(host))
+    ok(name === "_errno" || decls.has(name),
+      "browser host no undeclared " + name);
+  for (const name of Object.keys(overlay)) {
+    ok(decls.has(name), "opfs overlay no dead name " + name);
+    const ret = decls.get(name);
+    const r = overlay[name](0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n);
+    eq(typeof r, ret === "i32" ? "number" : "bigint",
+      "opfs overlay return family " + name + " " + ret);
+  }
 }
 
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
