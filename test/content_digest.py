@@ -26,6 +26,11 @@ EXPECTED = ["shape", "hex", "deterministic", "empty-vs-nul",
             "substring-empty", "order", "span-purity", "span-at-end",
             "span-trailing-nul", "span-sensitivity"]
 passed, failed = 0, []
+# Success-path check total, pinned so a check cannot silently
+# vanish: harness builds 1 + harness exits clean 1 + the 17
+# EXPECTED cases 17 + case set exact 1.  Deleting the per-case
+# check call once left 3 passed, 0 failed, exit 0.
+EXPECTED_TOTAL = 20
 
 
 def check(name, ok, detail=""):
@@ -126,6 +131,9 @@ def main():
                 check(parts[1], parts[0] == "ok")
         check("case set exact", seen == EXPECTED,
               "" if seen == EXPECTED else "seen=%r" % (seen,))
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
     print("content-digest: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 

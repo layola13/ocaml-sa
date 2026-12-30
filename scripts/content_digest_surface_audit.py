@@ -25,6 +25,10 @@ Pinned, 2026-12-31:
 - main: fresh work dir, bin/dce.ml copied in, ocamlc build with
   unix.cma, build check, harness run, exit-clean check, exact
   case-set check (the empty-gate guard);
+- EXPECTED_TOTAL=20 pinned with the case-total gate before
+  the summary (red probe: deleting the per-case check call
+  dropped 20 to 3 passed and left this audit green; the
+  total gate now fails loud instead);
 - summary shape and exit code;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -106,6 +110,12 @@ check("empty-gate guard exact",
       in code
       and "seen.append(parts[1])" in code
       and 'check("case set exact", seen == EXPECTED,' in code)
+check("expected total and case-total gate exact",
+      "EXPECTED_TOTAL = 20" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code
+      and "% (passed + len(failed), EXPECTED_TOTAL))" in code
+      and 'check(parts[1], parts[0] == "ok")' in code)
 check("summary and exit exact",
       'print("content-digest: %d passed, %d failed" % (passed, '
       'len(failed)))' in code
