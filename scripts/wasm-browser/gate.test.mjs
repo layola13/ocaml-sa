@@ -13,7 +13,7 @@ const opfsOk = { type: "opfs-ok", probe: "opfs-ok",
   winsize: { cols: 80, rows: 24 }, fsFiles: 3, fsDirs: 2 };
 const instantiated = { type: "instantiated", linearMiB: 54.75 };
 const exitOk = { type: "exit", rc: 0, linearMiB: 56.5,
-  linearBeforeMiB: 54.75, persisted: 2 };
+  linearBeforeMiB: 54.75, persisted: 2, protocolViolations: 0 };
 const stages = (g) => { g.feed(opfsOk); g.feed(instantiated); return g; };
 const full = (g, out = "opencode v2.6.6\n") => {
   stages(g);
@@ -190,6 +190,24 @@ check("junk expect option throws SA_BROWSER_GATE", (() => {
 check("junk maxOutputChars throws SA_BROWSER_GATE", (() => {
   try { makeGate({ maxOutputChars: 0 }); return false; }
   catch (e) { return e.code === "SA_BROWSER_GATE"; }
+})());
+
+check("exit after protocol violations fails the verdict", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const v = g.feed({ ...exitOk, protocolViolations: 2 });
+  return !v.ok && v.reasons.join().includes("protocol violation");
+})());
+check("exit with junk protocolViolations fails", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !g.feed({ ...exitOk, protocolViolations: "0" }).ok;
+})());
+check("exit without protocolViolations still passes (old shape)", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const { protocolViolations, ...rest } = exitOk;
+  return g.feed(rest).ok;
 })());
 
 console.log(`gate.test ${n - bad}/${n}`);

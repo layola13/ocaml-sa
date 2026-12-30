@@ -207,5 +207,29 @@ real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
 node scripts/wasm-browser/main.test.mjs (33 checks).
 
+Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
+is the guest lifecycle boundary, extracted from worker.mjs (now
+thin wiring supplying the real deps). Injected deps and the proto
+shape are checked before anything runs; exactly one terminal
+message (exit or error) is ever posted, and a terminal error
+before start aborts the worker so a later start cannot run a guest
+behind the error verdict. Protocol violations while the guest is
+running (duplicate start, junk winsize) or after done no longer
+post a terminal error that makes the main thread terminate a
+healthy guest mid-run: they are counted, warned on stderr, carried
+on the exit message as protocolViolations, and the gate fails the
+verdict on a nonzero count once the evidence is complete.
+onmessageerror is installed (idle: terminal; running: counted).
+writeOut/writeErr must be strings within one bounded chunk
+(1,000,000 chars) instead of posting junk or an unbounded clone to
+the gate. flushAsync runs exactly once on every path; a flush
+failure after a clean exit names the guest rc instead of draining
+a second time and losing it, and a post-main linear-memory failure
+or shrink keeps the rc in the message. The probe string, fs shape
+and stage post failures refuse naming their stage
+(SA_BROWSER_WORKER). Self-test:
+node scripts/wasm-browser/worker-run.test.mjs (31 checks); gate
+43/43 with the protocolViolations verdict checks.
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

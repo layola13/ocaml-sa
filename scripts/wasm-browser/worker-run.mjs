@@ -1,0 +1,354 @@
+// Worker run lifecycle, pure and node-testable.
+//
+// Every boundary around the worker was extracted and validated
+// (protocol, query, contract, gate, fetch, opfs-probe, preload/flush,
+// host-glue, main), but worker.mjs itself still ran the whole guest
+// lifecycle inline in self.onmessage, trusting its own wiring:
+// - a protocol violation while the guest was running (duplicate
+//   start, junk winsize) was posted as a terminal error, so the main
+//   thread gate reached BROWSER_FAIL and terminated the worker,
+//   killing a healthy guest mid-run for a bad runtime input;
+// - there was no onmessageerror, so a main-thread message that
+//   failed to deserialize was silence;
+// - writeOut/writeErr posted whatever the host handed them, so a
+//   non-string payload reached the gate as malformed evidence and a
+//   single huge chunk was cloned across the port unbounded;
+// - a flushAsync failure after a clean guest exit fell into the
+//   catch, which flushed a second time and then reported a bare
+//   error with the guest rc lost; a linear-memory read failure
+//   after main lost the rc the same way;
+// - the opfs-ok/instantiated posts and the fs shape were trusted, so
+//   junk there surfaced as a gate malformed-message FAIL naming
+//   neither the stage nor the piece;
+// - nothing stopped a second terminal message: an idle protocol
+//   error left the protocol idle, so a later start could still run
+//   the guest and post exit behind the error verdict.
+//
+// Rules, all refusing with SA_BROWSER_WORKER naming the stage, cause
+// kept: injected deps are shape-checked before anything runs;
+// exactly one terminal message (exit or error) is ever posted, and
+// a terminal error before start aborts the worker (reload for a new
+// run); protocol violations while running or after done never kill
+// or resurrect the guest -- they are counted, posted as a stderr
+// warning, carried on the exit message as protocolViolations, and
+// the gate fails the verdict on a nonzero count once the guest has
+// finished cleanly; flushAsync runs exactly once on every path and
+// a flush failure after exit names the guest rc; guest output must
+// be a string within one bounded chunk. A terminal postMessage
+// failure itself propagates (the worker error event is the loud
+// channel left) but is never retried into a second terminal.
+export const MAX_OUTPUT_CHUNK_CHARS = 1000000;
+
+function refuse(message, cause) {
+  const e = new Error("browser worker: " + message);
+  e.code = "SA_BROWSER_WORKER";
+  if (cause !== undefined) e.cause = cause;
+  throw e;
+}
+
+// Error text that never reads "undefined".
+export function errText(e) {
+  if (e && typeof e.stack === "string" && e.stack) return e.stack;
+  if (e && typeof e.message === "string" && e.message) return e.message;
+  if (typeof e === "string" && e) return e;
+  if (e === null || e === undefined) return String(e);
+  try { return JSON.stringify(e) ?? String(e); }
+  catch { return String(e); }
+}
+
+const DEP_FNS = ["postMessage", "opfsRoot", "opfsProbe", "makeFs",
+  "fetchWasmModule", "importModule", "glueEntry", "hostEntry",
+  "capabilitiesOf", "createHost", "instantiateGuest", "linearMiB",
+  "runMain", "exitCodeFromError", "makeBrowserSleep"];
+const PROTO_FNS = ["handle", "markDone", "winsize", "readStdin",
+  "unreadStdin"];
+
+function checkDeps(deps) {
+  if (!deps || typeof deps !== "object")
+    refuse("deps must be an object, got " +
+      (deps === null ? "null" : typeof deps));
+  for (const k of DEP_FNS)
+    if (typeof deps[k] !== "function")
+      refuse("deps." + k + " must be a function, got " + typeof deps[k]);
+  const proto = deps.proto;
+  if (!proto || typeof proto !== "object")
+    refuse("deps.proto must be a protocol object, got " +
+      (proto === null ? "null" : typeof proto));
+  for (const k of PROTO_FNS)
+    if (typeof proto[k] !== "function")
+      refuse("deps.proto." + k + " must be a function, got " +
+        typeof proto[k]);
+  if (!["idle", "running", "done"].includes(proto.phase))
+    refuse("deps.proto.phase must be idle/running/done, got " +
+      JSON.stringify(proto.phase));
+}
+
+function checkFs(fs) {
+  if (!fs || typeof fs !== "object")
+    refuse("makeFs() must return an fs object, got " +
+      (fs === null ? "null" : typeof fs));
+  for (const k of ["preloadOpfs", "flushAsync", "externs"])
+    if (typeof fs[k] !== "function")
+      refuse("fs." + k + " must be a function, got " + typeof fs[k]);
+  for (const k of ["files", "dirs"])
+    if (!fs[k] || typeof fs[k] !== "object" ||
+        !Number.isInteger(fs[k].size) || fs[k].size < 0)
+      refuse("fs." + k + ".size must be a non-negative integer");
+  if (!Array.isArray(fs.persistQueue))
+    refuse("fs.persistQueue must be an array, got " +
+      typeof fs.persistQueue);
+}
+
+function checkStart(start) {
+  if (!start || typeof start !== "object")
+    refuse("start must be an object, got " +
+      (start === null ? "null" : typeof start));
+  for (const k of ["wasmUrl", "glueUrl", "hostUrl"])
+    if (typeof start[k] !== "string" || start[k].length === 0)
+      refuse("start." + k + " must be a non-empty string, got " +
+        JSON.stringify(start[k]));
+  if (!Array.isArray(start.argv) || start.argv.length === 0 ||
+      start.argv.some((a) => typeof a !== "string"))
+    refuse("start.argv must be a non-empty array of strings");
+  if (typeof start.terminal !== "boolean")
+    refuse("start.terminal must be a boolean, got " +
+      JSON.stringify(start.terminal));
+}
+
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+function checkMiB(v, where) {
+  if (!isMiB(v))
+    refuse(where + " linearMiB must be a finite non-negative " +
+      "number, got " + JSON.stringify(v));
+  return v;
+}
+
+export function makeWorkerRunner(deps = {}) {
+  checkDeps(deps);
+  const proto = deps.proto;
+  let violations = 0;
+  let terminalPosted = false;
+  let aborted = false; // terminal error before start: no guest, ever
+
+  const post = (msg, stage) => {
+    try { deps.postMessage(msg); }
+    catch (e) { refuse(stage + " postMessage failed: " + errText(e), e); }
+  };
+  // Exactly one terminal message; a failure to post it propagates
+  // (worker error event) and is never retried.
+  const postTerminal = (msg) => {
+    if (terminalPosted) return false;
+    terminalPosted = true;
+    try { deps.postMessage(msg); }
+    catch (e) {
+      refuse("terminal " + msg.type + " postMessage failed: " +
+        errText(e), e);
+    }
+    return true;
+  };
+  // A violation that must not kill a running guest (or resurrect a
+  // finished one): count it, warn on stderr, let the exit account
+  // carry the count to the gate. Never throws -- a broken port here
+  // must not become an unhandled rejection that kills the guest.
+  const noteViolation = (what, e) => {
+    violations++;
+    try {
+      deps.postMessage({ type: "stderr",
+        s: "[worker] protocol violation ignored (" + what + "): " +
+          errText(e) + "\n" });
+    } catch { /* count stands; exit carries it */ }
+  };
+  const output = (kind, label) => (s) => {
+    if (typeof s !== "string")
+      refuse(label + " must be called with a string, got " +
+        (s === null ? "null" : typeof s) +
+        "; refusing to post junk as guest output evidence");
+    if (s.length > MAX_OUTPUT_CHUNK_CHARS)
+      refuse(label + " chunk of " + s.length + " chars exceeds " +
+        MAX_OUTPUT_CHUNK_CHARS + "; probe output is bounded");
+    post({ type: kind, s }, kind);
+  };
+
+  async function run(start) {
+    let fs = null, rc = null, primary = null;
+    let linearBeforeMiB = null, linearMiB = null;
+    try {
+      checkStart(start);
+      const root = await deps.opfsRoot();
+      const probe = await deps.opfsProbe(root);
+      if (probe !== "opfs-ok")
+        refuse("opfsProbe must return the roundtrip string " +
+          "\"opfs-ok\", got " + JSON.stringify(probe));
+      const candidate = deps.makeFs();
+      checkFs(candidate);
+      fs = candidate;
+      // FS 23 layer: preload OPFS tree (async) so guest externs can
+      // be synchronous; new files persist via flushAsync after main.
+      await fs.preloadOpfs(root);
+      checkFs(fs);
+      fs.persistQueue.push({ kind: "mkdir", path: "/home" },
+        { kind: "mkdir", path: "/home/ococ" });
+      const winsize = proto.winsize();
+      if (!winsize || !Number.isInteger(winsize.cols) ||
+          !Number.isInteger(winsize.rows))
+        refuse("proto.winsize() must return integer cols/rows, got " +
+          JSON.stringify(winsize));
+      post({ type: "opfs-ok", probe, winsize,
+        fsFiles: fs.files.size, fsDirs: fs.dirs.size }, "opfs-ok");
+      // Streaming compile (fetch.mjs): no whole-file residency.
+      const module = await deps.fetchWasmModule(start.wasmUrl);
+      const glue = await deps.importModule("glue", start.glueUrl);
+      const instantiate = deps.glueEntry(glue, start.glueUrl);
+      if (typeof instantiate !== "function")
+        refuse("glueEntry must return the instantiate function, got " +
+          typeof instantiate);
+      const makeHost = deps.hostEntry(
+        await deps.importModule("host", start.hostUrl), start.hostUrl);
+      if (typeof makeHost !== "function")
+        refuse("hostEntry must return the host factory, got " +
+          typeof makeHost);
+      let api = null;
+      const host = deps.createHost(makeHost, () => api, {
+        argv: start.argv,
+        env: { HOME: "/home/ococ" },
+        writeOut: output("stdout", "writeOut"),
+        writeErr: output("stderr", "writeErr"),
+        readStdin: () => proto.readStdin(),
+        unreadStdin: (b) => proto.unreadStdin(b),
+        winsize: () => proto.winsize(),
+        terminal: start.terminal,
+        makeFs: (ctx) => fs.externs(ctx),
+        // 10ms poll sleeps via glue syncDelay (cap 50ms); whole
+        // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
+        sleepMs: deps.makeBrowserSleep(glue),
+      }, start.hostUrl);
+      // Capabilities third argument mirrors the server path.
+      api = await deps.instantiateGuest(instantiate, module, host,
+        deps.capabilitiesOf(glue, start.glueUrl), start.glueUrl);
+      linearBeforeMiB = checkMiB(deps.linearMiB(api), "instantiated");
+      post({ type: "instantiated", linearMiB: linearBeforeMiB },
+        "instantiated");
+      // Entry point is instance.exports.main (contract.mjs); a
+      // sys_exit throw may arrive glue-wrapped, exitCodeFromError
+      // parses both shapes.
+      try { rc = deps.runMain(api); }
+      catch (e) {
+        const code = deps.exitCodeFromError(e);
+        if (code === null) throw e;
+        rc = code;
+      }
+      if (!Number.isInteger(rc))
+        refuse("guest exit code must be an integer, got " +
+          JSON.stringify(rc));
+      // linearMiB is read after main: memory grown during the run
+      // is part of the account, and it only ever grows.
+      linearMiB = checkMiB(deps.linearMiB(api), "exit");
+      if (linearMiB < linearBeforeMiB)
+        refuse("linearMiB shrank from " + linearBeforeMiB + " to " +
+          linearMiB + "; wasm memory only grows, readings are bogus");
+    } catch (e) {
+      primary = e;
+    }
+    // Flush exactly once on every path: files created before a
+    // failure still persist, and a flush failure is reported with
+    // the guest rc instead of triggering a second drain.
+    let persisted = 0, flushError = null;
+    if (fs) {
+      try {
+        persisted = await fs.flushAsync();
+        if (!Number.isInteger(persisted) || persisted < 0)
+          refuse("flushAsync must return a non-negative integer " +
+            "count, got " + JSON.stringify(persisted));
+      } catch (fe) {
+        flushError = errText(fe);
+        persisted = 0;
+      }
+    }
+    let doneError = null;
+    try {
+      if (proto.phase === "running") proto.markDone();
+    } catch (e) { doneError = e; }
+    if (!primary && !flushError && !doneError) {
+      postTerminal({ type: "exit", rc, linearMiB, linearBeforeMiB,
+        persisted, protocolViolations: violations });
+      return;
+    }
+    const parts = [];
+    if (primary)
+      parts.push(errText(primary) +
+        (rc !== null ? " (guest rc=" + rc + ")" : ""));
+    else if (flushError)
+      parts.push("guest exited rc=" + rc +
+        " but OPFS flush failed");
+    if (doneError)
+      parts.push("markDone failed: " + errText(doneError));
+    postTerminal({ type: "error", message: parts.join("; "),
+      persisted, flushError, protocolViolations: violations });
+  }
+
+  const violationBeforeStart = (what, e) => {
+    if (aborted || terminalPosted || proto.phase !== "idle") {
+      noteViolation(what, e);
+      return;
+    }
+    aborted = true;
+    postTerminal({ type: "error",
+      message: what + ": " + errText(e), persisted: 0,
+      flushError: null, protocolViolations: violations });
+  };
+
+  return {
+    get violations() { return violations; },
+    get terminalPosted() { return terminalPosted; },
+    async onmessage(ev) {
+      let data;
+      try { data = ev && ev.data; }
+      catch (e) { violationBeforeStart("message event", e); return; }
+      if (aborted) { violations++; return; }
+      let action;
+      try { action = proto.handle(data); }
+      catch (e) { violationBeforeStart("protocol", e); return; }
+      if (!action || typeof action !== "object" ||
+          !["start", "stdin", "winsize"].includes(action.kind)) {
+        violationBeforeStart("protocol",
+          new Error("proto.handle returned junk action " +
+            JSON.stringify(action && action.kind)));
+        return;
+      }
+      if (action.kind !== "start") return; // stdin/winsize buffered
+      await run(action.start);
+    },
+    // A message that fails to deserialize never reaches onmessage;
+    // without this it was silence. Before start it is terminal,
+    // during the run it is a counted violation like any other.
+    onmessageerror(ev) {
+      const e = new Error("worker message could not be deserialized" +
+        (ev && ev.data !== undefined ? ": " + String(ev.data) : ""));
+      violationBeforeStart("messageerror", e);
+    },
+  };
+}
+
+// Install on a worker scope: postMessage bound to the scope,
+// handlers assigned and verified, so a junk scope refuses here
+// instead of leaving a worker that never answers.
+export function installWorker(scope, deps = {}) {
+  if (!scope || typeof scope !== "object" ||
+      typeof scope.postMessage !== "function")
+    refuse("worker scope must be an object with postMessage, got " +
+      (scope === null ? "null" : typeof scope));
+  const runner = makeWorkerRunner({
+    ...deps,
+    postMessage: (msg) => scope.postMessage(msg),
+  });
+  try {
+    scope.onmessage = (ev) => runner.onmessage(ev);
+    scope.onmessageerror = (ev) => runner.onmessageerror(ev);
+  } catch (e) {
+    refuse("installing worker handlers failed: " + errText(e), e);
+  }
+  if (typeof scope.onmessage !== "function" ||
+      typeof scope.onmessageerror !== "function")
+    refuse("worker scope did not retain onmessage/onmessageerror");
+  return runner;
+}

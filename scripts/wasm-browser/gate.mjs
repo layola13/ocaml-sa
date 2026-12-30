@@ -151,6 +151,19 @@ export function makeGate({ expect = null,
           if (!isCount(msg.persisted))
             reasons.push("exit.persisted must be a non-negative " +
               "integer, got " + show(msg.persisted));
+          // Protocol violations during the run no longer kill the
+          // guest mid-flight (worker-run.mjs counts and warns);
+          // they land here instead, so a clean exit behind a
+          // duplicate start or junk winsize still fails the
+          // verdict once the evidence is complete.
+          if (msg.protocolViolations !== undefined &&
+              !isCount(msg.protocolViolations))
+            reasons.push("exit.protocolViolations must be a " +
+              "non-negative integer, got " +
+              show(msg.protocolViolations));
+          else if (msg.protocolViolations > 0)
+            reasons.push("exit after " + msg.protocolViolations +
+              " protocol violation(s) during the run");
           if (expect) {
             expect.lastIndex = 0; // a /g expectation must not drift
             if (!expect.test(state.stdout))
