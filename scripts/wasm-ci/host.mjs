@@ -2,22 +2,45 @@
 // Browser-safe core (no node imports): stdout/stderr via callback,
 // env/argv from supplied values, mmap = bump reserve in linear memory.
 export function makeOcamlSaHost(getApi, opts = {}) {
-  const argv = opts.argv || ["ococ"];
-  const env = opts.env || {};
+  if (typeof getApi !== "function") throw new TypeError("makeOcamlSaHost: getApi must be a function");
+  if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("makeOcamlSaHost: opts must be an object");
+  const argv = opts.argv === undefined ? ["ococ"] : opts.argv;
+  if (!Array.isArray(argv) || argv.some((a) => typeof a !== "string")) throw new TypeError("makeOcamlSaHost: opts.argv must be an array of strings");
+  if (opts.env !== undefined && (!opts.env || typeof opts.env !== "object" || Array.isArray(opts.env))) throw new TypeError("makeOcamlSaHost: opts.env must be an object");
+  // Copy env: set/remove mutate this host copy, never the caller's
+  // object, and lookups below are own-property only (a guest asking
+  // for "toString" must not find Object.prototype).
+  const env = Object.assign(Object.create(null), opts.env || {});
+  for (const k of Object.keys(env)) env[k] = String(env[k]);
   const writeOut = opts.writeOut || ((s) => console.log(s));
   const writeErr = opts.writeErr || ((s) => console.error(s));
+  if (typeof writeOut !== "function" || typeof writeErr !== "function") throw new TypeError("makeOcamlSaHost: writeOut/writeErr must be functions");
+  if (opts.sleepMs !== undefined && typeof opts.sleepMs !== "function") throw new TypeError("makeOcamlSaHost: opts.sleepMs must be a function");
+  if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
+  let cwd = "/";
   const modstate = new Map();
   const dec = new TextDecoder("utf-8");
   const enc = new TextEncoder();
   const mem = () => new Uint8Array(getApi().instance.exports.memory.buffer);
-  const readBytes = (ptr, len) => mem().slice(Number(ptr), Number(ptr) + Number(len));
+  // Guest pointers are untrusted: an out-of-range read must refuse
+  // loudly, not silently truncate into a shorter string/buffer.
+  const checkRange = (ptr, len, what) => {
+    const p = Number(ptr), n = Number(len), size = mem().length;
+    if (!Number.isSafeInteger(p) || !Number.isSafeInteger(n) || p < 0 || n < 0 || p > size || n > size - p)
+      throw new RangeError("host " + what + ": range ptr=" + String(ptr) + " len=" + String(len) + " outside linear memory " + size);
+    return [p, n];
+  };
+  const readBytes = (ptr, len) => { const [p, n] = checkRange(ptr, len, "read"); return mem().slice(p, p + n); };
   const readStr = (ptr, len) => dec.decode(readBytes(ptr, len));
   // Bump-reserve n bytes (align 4096 for GC mmap), zero-filled by
   // fresh/grown memory; explicitly zero reused ranges.
   const reserve = (n, align = 8) => {
+    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("host reserve: bad size " + String(n));
+    if (!Number.isSafeInteger(align) || align < 1 || (align & (align - 1)) !== 0) throw new RangeError("host reserve: bad align " + String(align));
     const heap = getApi().instance.exports.sa_heap_ptr;
     let ptr = Math.ceil(heap.value / align) * align;
     const end = ptr + n;
+    if (!Number.isSafeInteger(end) || end > 0xffffffff) return 0;
     const have = getApi().instance.exports.memory.buffer.byteLength;
     if (end > have) {
       const pages = Math.ceil((end - have) / 65536);
@@ -40,6 +63,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   const allocCStr = (str) => {
     const b = enc.encode(str);
     const ptr = reserve(b.length + 1);
+    if (!ptr) return 0n; // never write the string at address 0
     mem().set(b, ptr);
     return BigInt(ptr);
   };
@@ -53,21 +77,24 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sys_exit: (code) => { throw Object.assign(new Error("exit " + code), { exitCode: Number(code) }); },
     sa_env_get: (name, nlen) => {
       const k = readStr(name, nlen);
-      return k in env ? allocDesc(String(env[k])) : 0n;
+      return Object.hasOwn(env, k) ? allocDesc(env[k]) : 0n;
     },
     sa_env_current_exe: () => allocDesc(argv[0] || "ococ"),
     sys_argc: () => BigInt(argv.length),
     sys_argv: (i) => {
       const idx = Number(i);
-      if (!argvPtrs[idx]) argvPtrs[idx] = allocCStr(argv[idx] || "");
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= argv.length) return 0n;
+      if (!argvPtrs[idx]) argvPtrs[idx] = allocCStr(argv[idx]);
       return argvPtrs[idx];
     },
     // POSIX 6-arg mmap used by the GC heap: anonymous reserve.
     mmap: (addr, len, prot, flags, fd, off) => {
+      if (!Number.isSafeInteger(Number(len)) || Number(len) < 0) return -1n;
       if (Number(addr) !== 0) {
         // MAP_FIXED-style return of free pages: keep address,
         // zero the range (fresh anonymous pages semantics).
-        mem().fill(0, Number(addr), Number(addr) + Number(len));
+        const [a, n] = checkRange(addr, len, "mmap fixed");
+        mem().fill(0, a, a + n);
         return addr;
       }
       const ptr = reserve(Number(len), 4096);
@@ -76,8 +103,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     mprotect: () => 0n,
     sa_modstate_get_u64: (k) => modstate.get(k) ?? 0n,
     sa_modstate_set_u64: (k, v) => { modstate.set(k, v); return 0; },
-    memset: (d, c, n) => { mem().fill(Number(c) & 0xff, Number(d), Number(d) + Number(n)); return d; },
-    memmove: (d, s, n) => { mem().copyWithin(Number(d), Number(s), Number(s) + Number(n)); return d; },
+    memset: (d, c, n) => { const [p, len] = checkRange(d, n, "memset"); mem().fill(Number(c) & 0xff, p, p + len); return d; },
+    memmove: (d, s, n) => { const [dp, len] = checkRange(d, n, "memmove dst"); const [sp] = checkRange(s, n, "memmove src"); mem().copyWithin(dp, sp, sp + len); return d; },
     memcmp: (a, b, n) => {
       const x = readBytes(a, n), y = readBytes(b, n);
       for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return BigInt(x[i] - y[i]);
@@ -105,13 +132,35 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_math_log: Math.log, sa_math_sin: Math.sin,
     sa_math_sqrt: Math.sqrt,
     sa_crypto_random_bytes: (buf, len) => {
-      const b = new Uint8Array(Number(len));
-      globalThis.crypto.getRandomValues(b);
-      mem().set(b, Number(buf)); return 0n;
+      const [p, n] = checkRange(buf, len, "crypto random");
+      // getRandomValues refuses views over 65536 bytes; chunk it
+      // instead of throwing into the guest on a large request.
+      for (let off = 0; off < n; off += 65536)
+        globalThis.crypto.getRandomValues(mem().subarray(p + off, p + Math.min(n, off + 65536)));
+      return 0n;
     },
-    sa_env_current_dir: () => allocDesc("/"),
-    sa_env_set_var: () => 0n, sa_env_remove_var: () => 0n,
-    sa_env_set_current_dir: () => 0n,
+    sa_env_current_dir: () => allocDesc(cwd),
+    // Real env mutation on the host copy. Invalid names (empty,
+    // containing "=" or NUL) refuse with EINVAL status + errno,
+    // never silent success.
+    sa_env_set_var: (name, nlen, val, vlen) => {
+      const k = readStr(name, nlen);
+      if (!k || k.includes("=") || k.includes("\0")) { host._errno = 22; return 22n; }
+      env[k] = readStr(val, vlen); return 0n;
+    },
+    sa_env_remove_var: (name, nlen) => {
+      const k = readStr(name, nlen);
+      if (!k || k.includes("=") || k.includes("\0")) { host._errno = 22; return 22n; }
+      delete env[k]; return 0n;
+    },
+    // Real cwd against the in-memory dir set (dirs is declared
+    // below; this runs after construction). Missing dir answers
+    // the errno value, same shape as opfs-fs chdir.
+    sa_env_set_current_dir: (ptr, len) => {
+      const p = readStr(ptr, len);
+      if (!dirs.has(p)) { host._errno = 2; return 2n; }
+      cwd = p; return 0n;
+    },
     sa_alarm: () => 0n, sa_signal_watch: () => 0n,
     sa_signal_ignore: () => 0n, sa_signal_default: () => 0n,
     sa_std_process_id: () => 1n, sa_std_process_parent_id: () => 0n,
@@ -119,7 +168,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // opts.sleepMs overrides the wait (browser: capped syncDelay
     // split, no SharedArrayBuffer). Default server wait is the
     // full request; the old silent 10s truncation is gone.
-    sa_time_sleep_ns: (ns) => { const ms = Number(ns) / 1e6; if (ms > 0) { if (opts.sleepMs) opts.sleepMs(ms); else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } return 0n; },
+    sa_time_sleep_ns: (ns) => { const ms = Number(ns) / 1e6; if (!Number.isFinite(ms) || ms < 0) { host._errno = 22; return 22n; } if (ms > 0) { if (opts.sleepMs) opts.sleepMs(ms); else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } return 0n; },
     sa_std_fd_is_terminal: () => 0n,
     sa_term_winsize: () => -1n, sa_pty_winsize: () => -1n,
   });
@@ -127,7 +176,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // --- trace v2: in-memory FS + real MD5 (semantics per frontend
   // wrappers in ocaml-sa bin/main.ml: open status 0 + handle
   // fd+1000000, errno via sa_last_errno; stat 144B kernel struct,
-  // 0 or -errno; md5 writes raw 16 bytes; exists 1/0) ---
+  // 0 or -errno; md5 writes raw 16 bytes; exists 0=yes nonzero=no) ---
   const dirs = new Set(["/", "/tmp", "/proc", "/etc", "/dev"]);
   const files = new Map([
     ["/proc/self/environ", new Uint8Array(0)],
@@ -162,7 +211,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     return out;
   };
   Object.assign(host, {
-    sa_md5: (data, len, out) => { mem().set(MD5(readBytes(data, len)), Number(out)); return 0n; },
+    sa_md5: (data, len, out) => { const digest = MD5(readBytes(data, len)); const [o] = checkRange(out, 16, "md5 out"); mem().set(digest, o); return 0n; },
     sa_std_fs_exists: (ptr, len) => { const p=readStr(ptr,len); const r=(dirs.has(p)||files.has(p))?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
     sa_fs_create_dir_mode: (ptr, len, mode) => { const p=readStr(ptr,len); if(dirs.has(p)){setErr(17);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;} dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n; },
     sa_fs_remove_dir: (ptr, len) => { const p=readStr(ptr,len); if(!dirs.has(p)){setErr(2);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;} dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n; },
@@ -192,7 +241,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       f.pos+=Math.max(n,0); writeErr("[fs] read fd="+fd+" "+f.path+" -> "+Math.max(n,0)+"\n");
       return BigInt(Math.max(n,0));
     },
-    sa_fd_close: (fd) => { fds.delete(Number(fd)); return 0n; },
+    sa_fd_close: (fd) => { if (Number(fd) <= 2) return 0n; if (!fds.delete(Number(fd))) { setErr(9); return -1n; } return 0n; },
   });
   function statInto(p, out){
     const isDir=dirs.has(p), isFile=files.has(p);
@@ -214,7 +263,12 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   const origWrite = host.sa_fd_write;
   host.sa_fd_write = (fd, buf, len) => {
     const f=fds.get(Number(fd));
-    if(!f) return origWrite(fd,buf,len);
+    if(!f) {
+      // stdio only: an unknown fd must not fake success on stdout
+      // (opfs-fs answers EBADF the same way).
+      if (Number(fd) === 1 || Number(fd) === 2) return origWrite(fd,buf,len);
+      setErr(9); return -1n;
+    }
     const data=readBytes(buf,len); const old=files.get(f.path)||new Uint8Array(0);
     const need=f.pos+data.length; const nf=new Uint8Array(Math.max(old.length,need));
     nf.set(old); nf.set(data,f.pos); files.set(f.path,nf); f.pos=need;
