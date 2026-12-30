@@ -17,6 +17,14 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_content_digest")
+# The harness must report exactly these cases, in this order:
+# a harness that prints nothing (or drops a case) must fail the
+# gate, not pass it with only "harness builds" counted.
+EXPECTED = ["shape", "hex", "deterministic", "empty-vs-nul",
+            "trailing-nul", "length-at-word", "first-byte",
+            "middle-byte", "last-byte", "tail-byte", "substring",
+            "substring-empty", "order", "span-purity", "span-at-end",
+            "span-trailing-nul", "span-sensitivity"]
 passed, failed = 0, []
 
 
@@ -106,12 +114,18 @@ def main():
         capture_output=True, text=True)
     check("harness builds", r.returncode == 0, r.stderr[-300:])
     if r.returncode == 0:
-        out = subprocess.run([os.path.join(WORK, "harness")],
-                             capture_output=True, text=True).stdout
-        for line in out.splitlines():
+        run = subprocess.run([os.path.join(WORK, "harness")],
+                             capture_output=True, text=True)
+        check("harness exits clean", run.returncode == 0,
+              run.stderr[-300:])
+        seen = []
+        for line in run.stdout.splitlines():
             parts = line.split(None, 1)
             if len(parts) == 2:
+                seen.append(parts[1])
                 check(parts[1], parts[0] == "ok")
+        check("case set exact", seen == EXPECTED,
+              "" if seen == EXPECTED else "seen=%r" % (seen,))
     print("content-digest: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
