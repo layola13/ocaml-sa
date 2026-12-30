@@ -754,6 +754,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/compile_mode_claim_audit.py 三种编译模式各处口径一致
 - scripts/compile_perf_notty_ledger_claim_audit.py 编译/notty
   账本历史口径与门禁一致
+- scripts/compile_sh_surface_audit.py compile.sh 用户面
+  （usage 头、set/ulimit/HERE/SA 行、exit 与调用清单）钉死
 - scripts/conflict_marker_surface_audit.py 合并冲突标记面
   （七连标记行首与四连尖括号全树零出现）
 - scripts/corpus_numbering_audit.py 编号语料套件一号一例、无缺号
