@@ -1042,6 +1042,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   i64、ptr 皆永不同行，20 条 f64 全独行；存在模式
   单 ptr 73、无 41、单 f64 20、i64 加 ptr 8、单
   i64 8；众数格 0/0/0 占 41；十组三路联合至此全钉）
+- scripts/five_lane_joint_contract_audit.py
+  extern 五路全联合普查（i32/i64/u64/f64/ptr 五路同表，
+  1680 格只有 39 格有人；存在模式只有 14 种，众数
+  u64 加 ptr 54、单 f64 20、单 u64 17、无 14；f64 与
+  任何其他路皆永不同行，单条最多三路；众数格
+  0/0/1/0/1 占 20；参数类型序列 56 种、带返回 69 种）
 - scripts/lane_count_return_joint_contract_audit.py
   extern 路数乘返回类型联合普查（4 个路数档乘 4 种
   返回共 16 格只有 9 格有人，3 路整行空；众数格
