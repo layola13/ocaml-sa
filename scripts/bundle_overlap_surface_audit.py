@@ -38,6 +38,10 @@ Pinned, 2026-12-31:
   stderr, retry bytes match the serial build;
 - gated type error: leaf00 rewritten ill-typed, build fails
   with leaf00 named, timeout 120 so a hang cannot pass;
+- EXPECTED_TOTAL=12 pinned with the case-total gate before
+  the summary (red probe: skipping the jobs4 variant at
+  runtime, 12 to 11, left this audit green; the total gate
+  now fails loud instead);
 - final line and exit shape exact;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -184,6 +188,12 @@ check("gated type error fails loudly exact",
           '{"OCAML_SA_JOBS": "2"}, timeout=120)' in code
       and 'check("gated type error fails loudly",' in code
       and 'got is None and "leaf00" in err, err[-300:])' in code)
+check("expected total and case-total gate exact",
+      "EXPECTED_TOTAL = 12" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code
+      and "% (passed + len(failed), EXPECTED_TOTAL))" in code
+      and text.count('check("') == 8)
 check("final line and exit shape exact",
       code[-2] == 'print("bundle-overlap: %d passed, %d failed" '
                   '% (passed, len(failed)))'

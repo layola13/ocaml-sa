@@ -30,6 +30,12 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND = os.path.join(HERE, "_build", "default", "bin", "main.exe")
 WORK = os.path.join(HERE, "test", "_work_bundle_overlap")
 passed, failed = 0, []
+# Success-path check total, pinned so a check cannot silently
+# vanish: overlap build 1 + typed-before-landing 1 + variant
+# byte-equality 4 (serial/jobs1/jobs4/pool-off) + bundle entry
+# 1 + bundle-miss bytes 1 + hits taken 1 + narrow retry 1 +
+# narrow bytes 1 + gated type error 1.
+EXPECTED_TOTAL = 12
 
 
 def check(name, ok, detail=""):
@@ -184,5 +190,8 @@ got, err = build_it("type-error", {"OCAML_SA_JOBS": "2"}, timeout=120)
 check("gated type error fails loudly",
       got is None and "leaf00" in err, err[-300:])
 
+if passed + len(failed) != EXPECTED_TOTAL:
+    failed.append("case total %d != %d"
+                  % (passed + len(failed), EXPECTED_TOTAL))
 print("bundle-overlap: %d passed, %d failed" % (passed, len(failed)))
 sys.exit(1 if failed else 0)
