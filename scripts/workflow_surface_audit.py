@@ -124,6 +124,24 @@ its artifact path list was unpinned, and the release
 probe: ASSET short sha and node-version mutated in the working
 tree, audit stayed 50/50 green.  Now pinned exactly.
 
+Job/step structural shape added 2026-12-31 (next round): the
+pins above cover triggers, env and named steps, but the
+execution shape around them was unpinned -- a top-level
+defaults block, a second job, a job-level strategy/matrix/
+container/services/needs/if/env, a step working-directory,
+an extra unnamed step, a dispatch input gaining a type or
+options, or the release publish step gaining a step-env key
+would all change what actually runs while every named-step
+pin stayed green.  Red probe: working-directory added to a
+ci step, a job-level env added to the probe, and a type:
+added to the release dispatch input, audit stayed 60/60
+green.  Now pinned: top-level keys exactly, the single job
+id and its key list exactly, unnamed steps exactly, step-key
+inventory exactly, no working-directory anywhere, the
+release dispatch input block and publish step-env keys
+exactly, the probe dispatch bare with no inputs, and the
+probe with: blocks' keys in order.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -551,6 +569,79 @@ check("probe artifact name and path list exactly the six",
           "${{ runner.temp }}/wasm-build/ococ.wasm.glue.mjs",
           "${{ runner.temp }}/wasm-build/sa-authfs.mjs"],
       repr(probe_paths))
+
+# Job/step structural shape (2026-12-31): see docstring.
+for label, text, top, job in (
+        ("ci", ci, ["name", "on", "env", "jobs"], "gate"),
+        ("ococ-release", rel,
+         ["name", "on", "permissions", "concurrency", "env",
+          "jobs"], "build-and-release"),
+        ("ococ-wasm-v2-probe", probe,
+         ["name", "on", "permissions", "concurrency", "env",
+          "jobs"], "build-and-run")):
+    check("%s top-level keys exactly %s" % (label, top),
+          re.findall(r"^([a-z-]+):", text, re.M) == top,
+          str(re.findall(r"^([a-z-]+):", text, re.M)))
+    jobs_at = text.index("\njobs:\n")
+    check("%s single job %s, job keys exactly runs-on/"
+          "timeout/steps" % (label, job),
+          re.findall(r"^  ([a-z][a-z0-9-]*):$", text[jobs_at:],
+                     re.M) == [job]
+          and re.findall(r"^    ([a-z-]+):", text[jobs_at:],
+                         re.M)
+          == ["runs-on", "timeout-minutes", "steps"],
+          repr(re.findall(r"^    ([a-z-]+):", text[jobs_at:],
+                          re.M)))
+    check("%s no working-directory anywhere" % label,
+          not re.search(r"^\s+working-directory:", text, re.M))
+check("ci unnamed steps exactly checkout",
+      re.findall(r"^      - ((?:uses|run|if): .+)$", ci, re.M)
+      == ["uses: actions/checkout@v4"])
+check("release unnamed steps exactly checkout",
+      re.findall(r"^      - ((?:uses|run|if): .+)$", rel, re.M)
+      == ["uses: actions/checkout@v4"])
+check("probe unnamed steps exactly checkout/setup-node/"
+      "node-version/upload",
+      re.findall(r"^      - ((?:uses|run|if): .+)$", probe,
+                 re.M)
+      == ["uses: actions/checkout@v4",
+          "uses: actions/setup-node@v4",
+          "run: node --version", "if: always()"],
+      repr(re.findall(r"^      - ((?:uses|run|if): .+)$",
+                      probe, re.M)))
+check("ci step keys exactly five run",
+      re.findall(r"^        ([a-z-]+):", ci, re.M)
+      == ["run"] * 5)
+check("release step keys exactly eleven run, one env, one if",
+      re.findall(r"^        ([a-z-]+):", rel, re.M)
+      == ["description", "required", "default"]
+      + ["run"] * 9 + ["env", "run", "if", "run"],
+      repr(re.findall(r"^        ([a-z-]+):", rel, re.M)))
+check("probe step keys exactly nine run, two with, one if, "
+      "one uses",
+      re.findall(r"^        ([a-z-]+):", probe, re.M)
+      == ["run", "run", "with", "run", "run", "run", "run",
+          "run", "run", "if", "run", "uses", "with"],
+      repr(re.findall(r"^        ([a-z-]+):", probe, re.M)))
+check("release dispatch input exactly release_tag "
+      "description/required/default, no type/options",
+      re.findall(r"^      ([a-z_]+):$", rel, re.M)
+      == ["release_tag"]
+      and "        required: true\n" in rel
+      and not re.search(r"^        (type|options):", rel, re.M))
+check("probe dispatch bare, no inputs; ci no dispatch",
+      "  workflow_dispatch:\n\npermissions:" in probe
+      and "workflow_dispatch" not in ci)
+check("release publish step env keys exactly GH_TOKEN + TAG",
+      re.findall(r"^          ([A-Z_]+):", rel, re.M)
+      == ["GH_TOKEN", "TAG"],
+      repr(re.findall(r"^          ([A-Z_]+):", rel, re.M)))
+check("probe with keys exactly node-version, then artifact "
+      "name/path/if-no-files/retention in order",
+      re.findall(r"^          ([a-z-]+):", probe, re.M)
+      == ["node-version", "name", "path", "if-no-files-found",
+          "retention-days"],
+      repr(re.findall(r"^          ([a-z-]+):", probe, re.M)))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
