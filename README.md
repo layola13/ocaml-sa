@@ -3172,6 +3172,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   钉死，out/old 槽、stat 144B 三处、crypto 定长、sigset/
   itimer、mutex/cond 五处、entry 函数指针，新 ptr 无长度
   未登记即红）
+- scripts/project_cmi_surface_audit.py 工程 .cmi 面
+  （缓存键含依赖 .cmi 摘要早截止、ocamldep_order 扫掠反转、
+  -stop-after typing 与 -no-keep-locs、命中验盘上摘要逐行钉死）
 - scripts/pty_contract_audit.py pty 契约
   （十一出口声明永不剥离宿主必须全供、只有 master_fd 有
   pty_fd 能力门且默认开关时 spawn 按名拒不假造描述符、
