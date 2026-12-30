@@ -202,19 +202,43 @@ jobs:
         if: always()
         run: |
           B="$RUNNER_TEMP/wasm-build"
+          # 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：
+          # version/help/liftoff 三条 result 行靠 LIFTOFF_ONLY 标记分类，
+          # 手工对账易串行。readings 形状完整（有 liftoff 标记）却对账
+          # 失败是真问题，响亮红；形状不完整多半是上游步先红，只记
+          # ACCOUNT_RC 进 summary，不掩盖上游失败、不断 artifact 上传。
+          account_rc=0
+          if [ -s "$B/readings.env" ]; then
+            python3 scripts/wasm-ci/readings-account.py "$B/readings.env" \
+              > "$B/account.txt" 2>&1 || account_rc=$?
+          else
+            echo "(readings.env 缺失，无对账)" > "$B/account.txt"
+            account_rc=1
+          fi
+          echo "ACCOUNT_RC=$account_rc" >> "$B/account.txt"
+          cat "$B/account.txt"
           {
             echo "## ococ WASM v2 CI 探针读数"
             echo '```'
             cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"
             echo '```'
+            echo "### 对账（readings-account.py）"
+            echo '```'
+            cat "$B/account.txt"
+            echo '```'
             echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ $account_rc -ne 0 ] && grep -q "^LIFTOFF_ONLY=1" "$B/readings.env" 2>/dev/null; then
+            echo "readings 形状完整但对账失败，响亮红"
+            exit $account_rc
+          fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ococ-wasm-v2-probe
           path: |
             ${{ runner.temp }}/wasm-build/readings.env
+            ${{ runner.temp }}/wasm-build/account.txt
             ${{ runner.temp }}/wasm-build/*.log
             ${{ runner.temp }}/wasm-build/ococ.wasm
             ${{ runner.temp }}/wasm-build/ococ.wasm.glue.mjs
