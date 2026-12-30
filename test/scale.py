@@ -23,9 +23,18 @@ WORK = os.path.join(HERE, "test", "_work", "scale")
 shutil.rmtree(WORK, ignore_errors=True)
 os.makedirs(WORK)
 failures = []
+checks = [0]
+# Success-path total: 5 run_cases (big/chunks/many/submodule/
+# submodule_exn) each check stdout+rc and largest function <= 2000
+# (10), plus big snapshot const (1), dead table eliminated (1),
+# chunks and many segment presence + main < 600 (4), submodule
+# chunk count (1).  Pinning it means a dropped check fails loudly
+# instead of shrinking the scale claims while staying green.
+EXPECTED_TOTAL = 17
 
 
 def check(name, ok, detail=""):
+    checks[0] += 1
     if not ok:
         failures.append(f"{name}: {detail}")
 
@@ -275,6 +284,8 @@ for i in range(1, 400):
 boom += ["end", 'let () = Printf.printf "unreachable %d\\n" M.x399']
 got = run_case("submodule_exn", "\n".join(boom) + "\n")
 
+if checks[0] != EXPECTED_TOTAL:
+    failures.append(f"case total {checks[0]} != {EXPECTED_TOTAL}")
 if failures:
     print("\n".join(failures))
     sys.exit(1)
