@@ -190,7 +190,13 @@ jobs:
           # (rc1, truncated to 4096B, run 52738683865); ship the
           # plain-ld single binary, strip 34,142,272B already
           # beats v0.1.87 34,940,888B.
-          strip -o "$B/ococ" "$B/ococ.unstripped"
+          set +e
+          strip -o "$B/ococ" "$B/ococ.unstripped" 2> "$B/strip.log"; echo "STRIP_RC=$?" >> "$B/readings.env"
+          if [ ! -s "$B/ococ" ] || [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then
+            objcopy --strip-all "$B/ococ.unstripped" "$B/ococ" 2>> "$B/strip.log"; echo "OBJCOPY_RC=$?" >> "$B/readings.env"
+          fi
+          set -e
+          cat "$B/strip.log"; ls -l "$B/ococ"
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
           ls -l "$B/ococ" "$B/ococ.unstripped"
