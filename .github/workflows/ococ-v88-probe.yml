@@ -157,7 +157,7 @@ jobs:
           # the v0.1.87 regalloc env incl. function sections.
           # Size/time vs v0.1.87 measured, not assumed.
           export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
-                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+                 SA_XMM15_ZERO=1 SA_CLEAR_OUTLINE=1
           unset OCAML_SA_NO_FLOAT_UNBOX OCAML_SA_NO_CLOSURE_EXACT OCAML_SA_NO_GEN_COND
           start=$(date +%s)
           set +e
@@ -201,9 +201,9 @@ jobs:
             llvm-strip "$B/ococ" 2>> "$B/strip.log"; echo "LLVM_STRIP_RC=$?" >> "$B/readings.env"
           fi
           set -e
-          cat "$B/strip.log"; ls -l "$B/ococ" "$B/ococ.unstripped"
+          cat "$B/strip.log"; ls -l "$B"/ococ* || true
           echo "OCOC_UNSTRIPPED_BYTES=$(stat -c %s "$B/ococ.unstripped")" >> "$B/readings.env"
-          if [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then rm -f "$B/ococ"; cp "$B/ococ.unstripped" "$B/ococ"; fi
+          if [ ! -f "$B/ococ" ] || [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then rm -f "$B/ococ"; cp "$B/ococ.unstripped" "$B/ococ"; fi
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
           ls -l "$B/ococ" "$B/ococ.unstripped"
