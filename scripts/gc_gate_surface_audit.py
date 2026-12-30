@@ -19,6 +19,10 @@ nothing would say so.
 Pinned, 2026-12-31:
 - shebang, docstring opening and import surface exactly;
 - runtime extraction from bin/main.ml and function regex;
+- empty-extraction guard: under 100 functions or a missing
+  core name (ocaml_alloc/ocaml_gc_collect/ocaml_apply) fails
+  loudly instead of passing vacuously (red probe 2026-12-31:
+  zero-function runtime exited 0);
 - EXEMPT and USER_CODE sets exactly;
 - transitive allocation counting, gc calls skipped;
 - frame rule: two allocations, loop allocation, or user
@@ -206,6 +210,14 @@ check("block successors exact",
       in code
       and 'm = re.match(r"jmp (L_\\w+)$", line)' in code
       and "return order[i + 1:i + 2]" in code)
+check("empty-extraction guard exact",
+      "if len(funcs) < 100 or not {\"ocaml_alloc\", "
+      "\"ocaml_gc_collect\"," in code
+      and '"ocaml_apply"} <= set(funcs):' in code
+      and 'print("gc root gate FAILED: only %d runtime '
+          'functions extracted "' in code
+      and '"(core present: %s); the gate checked nothing"'
+          in code)
 check("failure and summary shape exact",
       'print("gc root gate FAILED:")' in code
       and "sys.exit(1)" in code

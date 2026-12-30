@@ -34,6 +34,21 @@ for m in re.finditer(r"^@(\w+)\([^)]*\) -> [^:]+:\n(.*?)(?=^@\w+\(|^@const |\Z)"
     funcs[m.group(1)] = "\n".join(l for l in m.group(2).splitlines()
                                    if not l.strip().startswith("//"))
 
+# An empty or gutted extraction must fail loudly, not pass: with
+# zero functions every rule below holds vacuously and the gate
+# printed success over nothing (red probe 2026-12-31).  The floor
+# sits far under the real runtime (342 functions) and the core
+# names pin that the extraction found the runtime it claims to
+# check, so a drifted marker or regex says so instead of going
+# green.
+if len(funcs) < 100 or not {"ocaml_alloc", "ocaml_gc_collect",
+                            "ocaml_apply"} <= set(funcs):
+    print("gc root gate FAILED: only %d runtime functions extracted "
+          "(core present: %s); the gate checked nothing"
+          % (len(funcs), sorted({"ocaml_alloc", "ocaml_gc_collect",
+                                  "ocaml_apply"} & set(funcs))))
+    sys.exit(1)
+
 # raw_desc/open/seek and their callers hold two allocations in
 # mutually exclusive branches, one per path, with scalar arguments.
 # ocaml_thr_entry holds no unrooted value across its apply: the thunk
