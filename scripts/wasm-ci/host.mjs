@@ -55,6 +55,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // materializes lazily at poll/sigpending because the guest runs
   // synchronously and a timer callback could not fire mid-run.
   let sigMask = 0n, sigPending = 0n, alarmDeadline = 0;
+  let alarmIntervalNs = 0n; // ITIMER_REAL reload, 0 = one-shot
   const sigWatched = new Set(), sigIgnored = new Set();
   const SIG_UNCATCHABLE = new Set([9, 19, 32, 33]); // KILL/STOP + glibc 32/33
   const SIG_NAMES = { 1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL",
@@ -87,10 +88,22 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sigListeners.set(sig, fn);
     return true;
   };
+  // One timer, two exits: sa_alarm (ms, one-shot) and
+  // sa_setitimer ITIMER_REAL (ns, optional reload) are the same
+  // kernel timer, so they share this deadline/interval pair --
+  // arming either replaces the other, cancelling either disarms
+  // both. A periodic expiry coalesces missed periods into one
+  // SIGALRM and reloads from the previous expiry, kernel-style.
   const alarmMaterialize = () => {
-    if (alarmDeadline && Date.now() >= alarmDeadline) {
+    if (!alarmDeadline || Date.now() < alarmDeadline) return;
+    raiseSignal(14); // SIGALRM
+    const stepMs = Number(alarmIntervalNs) / 1e6;
+    if (stepMs > 0) {
+      const missed = Math.floor((Date.now() - alarmDeadline) / stepMs) + 1;
+      alarmDeadline += missed * stepMs;
+    } else {
       alarmDeadline = 0;
-      raiseSignal(14); // SIGALRM
+      alarmIntervalNs = 0n;
     }
   };
   const sigValid = (sig) => Number.isSafeInteger(sig) && sig >= 1 && sig <= 64
@@ -449,6 +462,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         host._errno = 22; return -22n;
       }
       alarmDeadline = n === 0 ? 0 : Date.now() + n;
+      alarmIntervalNs = 0n; // alarm is the one-shot shape
       return 0n;
     },
     // Process identity: on the Node/server face these are the
@@ -594,6 +608,27 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // than signalling real host processes the guest never forked.
   let pgid = procId.ppid > 0 ? procId.ppid : procId.pid;
   let sid = pgid;
+  // File-creation mask. sa_umask was missing from this host
+  // entirely (not even a stub), so a guest calling Unix.umask
+  // imported a name nobody supplied and instantiation failed;
+  // mkdir/open create modes were stored unmasked besides. The
+  // initial mask is the host process's own on the Node face
+  // (inherited, like a forked child), 022 in the browser.
+  let fileUmask = (() => {
+    const proc = globalThis.process;
+    const m = proc && typeof proc.umask === "function"
+      ? proc.umask() : 0o022;
+    return Number.isSafeInteger(m) ? m & 0o777 : 0o022;
+  })();
+  // Previous/current ITIMER_REAL as [intervalNs, remainingNs],
+  // materializing an expiry first so a fired one-shot reads
+  // 0/0 and a periodic timer reads time to its next period.
+  const itimerSnapshot = () => {
+    alarmMaterialize();
+    if (!alarmDeadline) return [0n, 0n];
+    const leftMs = Math.max(0, alarmDeadline - Date.now());
+    return [alarmIntervalNs, BigInt(Math.round(leftMs * 1e6))];
+  };
   // Raw-mode sessions, terminal-restore state and POSIX record
   // locks were ENOSYS stubs on this face: raw_enter failed even
   // on a declared terminal (session slot left 0, which unix.ml
@@ -741,6 +776,72 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       fileLocks.set(f.path, write ? "write" : "read");
       return 0;
     },
+    // umask answers the previous mask (i32 value, not a status)
+    // and stores the new one masked to the permission bits,
+    // kernel-style; mkdir/open-create below consume it, chmod
+    // does not. Setuid/setgid bits in a creation mode survive:
+    // the mask only ever clears 0777 bits.
+    sa_umask: (mask) => {
+      const old = fileUmask;
+      fileUmask = Number(mask) & 0o777;
+      return old;
+    },
+    // Interval timers, negated-errno i64 (unix.ml fail(-r)),
+    // nanoseconds in and out, previous pair through the out
+    // slots. These exits were missing entirely: with the itimer
+    // capability compiled in, instantiation failed on the import
+    // instead of Unix.setitimer working. ITIMER_REAL is the
+    // shared alarm timer above. VIRTUAL/PROF have no CPU-timer
+    // source on this face: they stay permanently disarmed, so
+    // get/disarm truthfully answer 0/0 and arming refuses
+    // -ENOSYS loudly rather than faking a timer that never
+    // fires. A bad out slot is -EFAULT and changes nothing; a
+    // negative time is -EINVAL likewise.
+    sa_setitimer: (which, intervalNs, valueNs, oldInterval, oldValue) => {
+      const w = Number(which);
+      if (w !== 0 && w !== 1 && w !== 2) {
+        setErr(E.EINVAL); return -22n;
+      }
+      let iv, v;
+      try { iv = BigInt(intervalNs); v = BigInt(valueNs); }
+      catch { setErr(E.EINVAL); return -22n; }
+      if (iv < 0n || v < 0n) { setErr(E.EINVAL); return -22n; }
+      if (!bufOk(oldInterval, 8) || !bufOk(oldValue, 8)) {
+        setErr(E.EFAULT); return -14n;
+      }
+      const view = new DataView(getApi().instance.exports.memory.buffer);
+      if (w !== 0) {
+        view.setBigInt64(Number(oldInterval), 0n, true);
+        view.setBigInt64(Number(oldValue), 0n, true);
+        if (v === 0n) return 0n; // disarming a disarmed timer
+        setErr(E.ENOSYS); return -38n;
+      }
+      const [oldIv, oldV] = itimerSnapshot();
+      view.setBigInt64(Number(oldInterval), oldIv, true);
+      view.setBigInt64(Number(oldValue), oldV, true);
+      if (v === 0n) {
+        alarmDeadline = 0;
+        alarmIntervalNs = 0n;
+      } else {
+        alarmIntervalNs = iv;
+        alarmDeadline = Date.now() + Number(v) / 1e6;
+      }
+      return 0n;
+    },
+    sa_getitimer: (which, intervalOut, valueOut) => {
+      const w = Number(which);
+      if (w !== 0 && w !== 1 && w !== 2) {
+        setErr(E.EINVAL); return -22n;
+      }
+      if (!bufOk(intervalOut, 8) || !bufOk(valueOut, 8)) {
+        setErr(E.EFAULT); return -14n;
+      }
+      const [iv, v] = w === 0 ? itimerSnapshot() : [0n, 0n];
+      const view = new DataView(getApi().instance.exports.memory.buffer);
+      view.setBigInt64(Number(intervalOut), iv, true);
+      view.setBigInt64(Number(valueOut), v, true);
+      return 0n;
+    },
     // Session family, negated-errno i32 (unix.ml fail(-r);
     // setsid answers the new sid). Only the guest itself
     // exists to query or move.
@@ -811,7 +912,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       const pe=parentErr(p);
       if(pe){setErr(pe);writeErr("[fs] mkdir "+p+" parent errno="+pe+"\n");return 1n;}
       dirs.add(p);
-      dirModes.set(p, Number(mode) ? Number(mode) & 0o7777 : 0o755);
+      dirModes.set(p,
+        (Number(mode) ? Number(mode) & 0o7777 : 0o777) & ~fileUmask);
       dirMtimes.set(p, Date.now());
       writeErr("[fs] mkdir "+p+"\n"); return 0n;
     },
@@ -1096,8 +1198,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         if(pe) return fail(pe);
         files.set(p,new Uint8Array(0));
         fileMtimes.set(p, Date.now());
-        if(Number(createMode))
-          fileModes.set(p, Number(createMode) & 0o7777);
+        fileModes.set(p,
+          (Number(createMode) ? Number(createMode) & 0o7777 : 0o666)
+            & ~fileUmask);
       } else if(wantCreate&&(cu&CUSTOM.O_EXCL)) {
         return fail(E.EEXIST);
       }
@@ -1405,6 +1508,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       writeOut, writeErr,
       readStdin: opts.readStdin, unreadStdin: opts.unreadStdin,
       winsize: opts.winsize, terminal: !!opts.terminal,
+      umask: () => fileUmask,
     }));
   }
 

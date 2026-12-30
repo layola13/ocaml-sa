@@ -559,5 +559,29 @@ for (const bad of [-1, 1.5, NaN]) {
   ok(fsz.dirs.has("/") && !fsz.dirs.has("/tmp/root"), "root intact");
 }
 
+// umask shapes creations on this face too: the mask arrives via
+// ctx.umask (host.mjs owns sa_umask), mkdir/open-create consume
+// it exactly like the in-memory face.
+{
+  let mask = 0o077;
+  const fsu = new BrowserFs();
+  const u = fsu.externs({ ...ctx, umask: () => mask });
+  const modeOf = (path) => {
+    const st = bump; bump += 200;
+    eq(u.sa_stat(...put(path), st), 0, "stat " + path);
+    return new DataView(memBuf).getInt32(st + 24, true) & 0o7777;
+  };
+  eq(u.sa_fs_create_dir_mode(...put("/tmp/masked-dir"), 0o777), 0n,
+    "opfs mkdir under umask 077");
+  eq(modeOf("/tmp/masked-dir"), 0o700, "opfs mkdir masked to 700");
+  eq(u.sa_std_fs_open_options(...put("/tmp/masked.txt"), 2 | 4, 0o666, 0,
+    slot()), 0n, "opfs create under umask 077");
+  eq(modeOf("/tmp/masked.txt"), 0o600, "opfs create masked to 600");
+  mask = 0;
+  eq(u.sa_fs_create_dir_mode(...put("/tmp/open-dir"), 0o777), 0n,
+    "opfs mkdir under umask 0");
+  eq(modeOf("/tmp/open-dir"), 0o777, "opfs mkdir unmasked at umask 0");
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);

@@ -1134,4 +1134,111 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
     "raw_enter no terminal declared 8");
 }
 
+// umask/itimer: the three exits were missing entirely (guest
+// import = instantiation failure). umask answers the old mask
+// and shapes mkdir/open-create modes; chmod ignores it.
+// ITIMER_REAL shares the sa_alarm timer, periodic reloads,
+// VIRTUAL/PROF refuse arming loudly.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const modeOf = (path) => {
+    eq(h.sa_stat(...put(api, path), 16384n), 0, "stat " + path);
+    return dv().getInt32(16384 + 24, true) & 0o7777;
+  };
+  const create = (path, mode) =>
+    h.sa_std_fs_open_options(...put(api, path), 7n, BigInt(mode), 0n, 8192n);
+
+  h.sa_umask(0o077);
+  eq(h.sa_umask(0o077), 0o077, "umask answers previous mask");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/masked-dir"), 0o777n), 0n,
+    "mkdir under umask 077");
+  eq(modeOf("/tmp/masked-dir"), 0o700, "mkdir mode masked to 700");
+  eq(create("/tmp/masked.txt", 0o666), 0n, "create under umask 077");
+  eq(modeOf("/tmp/masked.txt"), 0o600, "create mode masked to 600");
+  eq(create("/tmp/suid.txt", 0o4666), 0n, "create setuid under umask");
+  eq(modeOf("/tmp/suid.txt"), 0o4600, "setuid bit survives umask");
+  eq(h.sa_chmod(...put(api, "/tmp/masked.txt"), 0o666n), 0,
+    "chmod under umask 077");
+  eq(modeOf("/tmp/masked.txt"), 0o666, "chmod not masked");
+  eq(h.sa_umask(0), 0o077, "umask back to 0 answers 077");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/open-dir"), 0o777n), 0n,
+    "mkdir under umask 0");
+  eq(modeOf("/tmp/open-dir"), 0o777, "mkdir mode unmasked at umask 0");
+  eq(h.sa_umask(0o7777), 0, "umask wide mask answers old");
+  eq(h.sa_umask(0o022), 0o777, "umask stored masked to 0777 bits");
+
+  // itimer: dirty slots are overwritten, old pair is truthful.
+  const iv = () => dv().getBigInt64(8192, true);
+  const val = () => dv().getBigInt64(8200, true);
+  const sleep = (ms) =>
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  eq(h.sa_signal_watch(14n), 0n, "watch SIGALRM for itimer");
+  dv().setBigInt64(8192, 99n, true); dv().setBigInt64(8200, 99n, true);
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "getitimer disarmed");
+  eq(iv(), 0n, "getitimer interval 0 disarmed");
+  eq(val(), 0n, "getitimer value 0 disarmed");
+  eq(h.sa_setitimer(0n, 0n, 5000000000n, 8192n, 8200n), 0n,
+    "setitimer arm 5s");
+  eq(iv(), 0n, "setitimer old interval 0");
+  eq(val(), 0n, "setitimer old value 0");
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "getitimer armed");
+  ok(val() > 4000000000n && val() <= 5000000000n,
+    "getitimer remaining in (4s,5s]");
+  // sa_alarm is the same timer: cancelling it disarms the itimer.
+  eq(h.sa_alarm(0n), 0n, "alarm cancel");
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "getitimer after alarm cancel");
+  eq(val(), 0n, "alarm cancel disarmed itimer");
+  eq(h.sa_alarm(5000n), 0n, "alarm arm 5s");
+  eq(h.sa_setitimer(0n, 0n, 0n, 8192n, 8200n), 0n,
+    "setitimer disarm over alarm");
+  ok(val() > 4000000000n && val() <= 5000000000n,
+    "setitimer old value sees alarm remaining");
+  // Refusals change nothing.
+  eq(h.sa_setitimer(0n, 0n, 5000000000n, 8192n, 8200n), 0n, "re-arm 5s");
+  eq(h.sa_setitimer(0n, 0n, -1n, 8192n, 8200n), -22n,
+    "setitimer negative -EINVAL");
+  eq(h.sa_last_errno(), 22n, "setitimer negative errno");
+  eq(h.sa_setitimer(3n, 0n, 1000n, 8192n, 8200n), -22n,
+    "setitimer bad which -EINVAL");
+  eq(h.sa_getitimer(3n, 8192n, 8200n), -22n, "getitimer bad which");
+  eq(h.sa_setitimer(0n, 0n, 1000n, 4194300n, 8200n), -14n,
+    "setitimer old OOB -EFAULT");
+  eq(h.sa_last_errno(), 14n, "setitimer OOB errno");
+  eq(h.sa_getitimer(0n, 8192n, 4194300n), -14n, "getitimer OOB -EFAULT");
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "timer survives refusals");
+  ok(val() > 4000000000n, "refusals did not move the timer");
+  eq(h.sa_setitimer(0n, 0n, 0n, 8192n, 8200n), 0n, "disarm before expiry");
+  // VIRTUAL/PROF: arming loud ENOSYS, get/disarm truthful zero.
+  eq(h.sa_setitimer(1n, 0n, 1000000n, 8192n, 8200n), -38n,
+    "setitimer VIRTUAL arm -ENOSYS");
+  eq(h.sa_last_errno(), 38n, "VIRTUAL errno ENOSYS");
+  eq(h.sa_setitimer(2n, 0n, 1000000n, 8192n, 8200n), -38n,
+    "setitimer PROF arm -ENOSYS");
+  eq(h.sa_getitimer(1n, 8192n, 8200n), 0n, "getitimer VIRTUAL");
+  eq(iv(), 0n, "VIRTUAL interval 0");
+  eq(val(), 0n, "VIRTUAL value 0");
+  eq(h.sa_setitimer(1n, 0n, 0n, 8192n, 8200n), 0n,
+    "setitimer VIRTUAL disarm ok");
+  // One-shot expiry lands in pending, then reads disarmed.
+  eq(h.sa_setitimer(0n, 0n, 20000000n, 8192n, 8200n), 0n,
+    "setitimer one-shot 20ms");
+  sleep(80);
+  eq(h.sa_signal_pending(), 1n << 13n, "itimer expiry in pending");
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "getitimer after expiry");
+  eq(val(), 0n, "one-shot disarmed after expiry");
+  // Periodic: coalesced pending, reloads, interval echoes.
+  eq(h.sa_setitimer(0n, 30000000n, 30000000n, 8192n, 8200n), 0n,
+    "setitimer periodic 30ms");
+  sleep(110);
+  eq(h.sa_signal_pending(), 1n << 13n, "periodic expiry coalesced");
+  eq(h.sa_getitimer(0n, 8192n, 8200n), 0n, "getitimer periodic");
+  eq(iv(), 30000000n, "periodic interval echoes");
+  ok(val() > 0n && val() <= 30000000n, "periodic remaining within period");
+  eq(h.sa_setitimer(0n, 0n, 0n, 8192n, 8200n), 0n, "periodic disarm");
+  sleep(80);
+  eq(h.sa_signal_pending(), 0n, "disarmed periodic never fires");
+}
+
 console.log("host " + n + "/" + n + " ok");

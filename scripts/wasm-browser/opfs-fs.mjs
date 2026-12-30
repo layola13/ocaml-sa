@@ -342,7 +342,11 @@ export class BrowserFs {
   }
 
   // ctx: {mem, readStr, readBytes, allocDesc, setErrno, writeOut,
-  // writeErr, readStdin, winsize, terminal} supplied by host.mjs.
+  // writeErr, readStdin, winsize, terminal, umask} supplied by
+  // host.mjs. umask is a getter for the guest's current mask
+  // (sa_umask lives in host.mjs); creations here consume it the
+  // same way the in-memory face does, or the browser guest's
+  // umask would answer but shape nothing.
   externs(ctx) {
     const { readStr, readBytes, allocDesc, setErrno } = ctx;
     const fail = (e) => { setErrno(e); return 1n; };       // status
@@ -359,6 +363,8 @@ export class BrowserFs {
         return "";
       return normalizePath(s, this.cwd);
     };
+    const umaskOf = () => typeof ctx.umask === "function"
+      ? ctx.umask() & 0o777 : 0o022;
     const isUrandom = (p) => p === "/dev/urandom";
     const existsPath = (p) => this.dirs.has(p) || this.files.has(p) ||
       isUrandom(p);
@@ -433,7 +439,8 @@ export class BrowserFs {
         // The mode argument is real: store it so stat/chmod/access
         // agree instead of every directory reporting 0755.
         this.dirModes.set(p,
-          Number(mode) ? Number(mode) & 0o7777 : 0o755);
+          (Number(mode) ? Number(mode) & 0o7777 : 0o777)
+            & ~umaskOf());
         this.dirMtimes.set(p, Date.now());
         this.#queuePersist({ kind: "mkdir", path: p });
         return 0n;
@@ -710,8 +717,9 @@ export class BrowserFs {
           if (!wantCreate) return fail(E.ENOENT);
           const pe = parentErr(p); if (pe) return fail(pe);
           f = this.#file(new Uint8Array(0));
-          if (Number(createMode))
-            f.mode = 0o100000 | (Number(createMode) & 0o7777);
+          f.mode = 0o100000 |
+            ((Number(createMode) ? Number(createMode) & 0o7777 : 0o666)
+              & ~umaskOf());
           this.files.set(p, f);
           this.#queuePersist({ kind: "write", path: p, data: new Uint8Array(0) });
         } else if (wantCreate && (cu & CUSTOM.O_EXCL)) {
