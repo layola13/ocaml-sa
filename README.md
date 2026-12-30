@@ -742,6 +742,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/dce_modes_surface_audit.py test/dce_modes DCE 档位
   （default 字节全等 full、行数 full<std<no、三档 compile.sh
   运行、bogus 模式 exit 2 响亮逐行钉）
+- scripts/unit_cache_surface_audit.py test/unit_cache 单元缓存
+  （body edit 只重编一单元、table/bounce 到达 consulters、
+  cached 与 cacheless 字节全等、torn 重算、worker 类型错逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关

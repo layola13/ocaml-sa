@@ -412,6 +412,7 @@ jobs:
           python3 scripts/threads_signals_ledger_claim_audit.py
           python3 scripts/txt_surface_audit.py
           python3 scripts/unicode_surface_audit.py
+          python3 scripts/unit_cache_surface_audit.py
           python3 scripts/unix_ledger_claim_audit.py
           python3 scripts/unsafe_surface_audit.py
           python3 scripts/url_surface_audit.py
