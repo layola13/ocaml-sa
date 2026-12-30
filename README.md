@@ -3354,6 +3354,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   字面 host 恰十九个、明文链只在 vendored/上游/工具链镜像、
   异 scheme 零出现）
 - scripts/version_pin_audit.py 版本与 pin 数字各处拼写一致
+- scripts/version_stamp_surface_audit.py 版本戳面（note 段
+  namesz/类型/alloc 标志、pin 正则与 heap 默认 256 逐行钉死）
 - scripts/vendored_dir_claim_audit.py 目录定位覆盖开关
   声称与前端一致
 - scripts/vendored_deps_audit.py vendored 依赖表覆盖源文件引用
