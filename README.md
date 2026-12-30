@@ -747,6 +747,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （字段集与两 runner 一致、variants 不重名、stdin/fixtures 不逃逸）
 - scripts/catalog_raw_surface_audit.py catalog raw 变换承重面
   （md5 钉/subs 逐一替换/stub 形状/TOTAL 公式逐行钉，漂移红探针）
+- scripts/cli_harness_surface_audit.py test/cli_harness 差分形状
+  （FIXTURE/RUNS 逐字钉、四元组对比、恒零退出红探针）
 - scripts/changelog_audit.py CHANGELOG 版本账与 VERSION 对齐、无跳号
 - scripts/ci_audit_wiring_audit.py 每个静态审计都接进了 CI
 - scripts/cli_flag_audit.py 命令行表面（compile.sh 与前端 flag）
