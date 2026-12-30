@@ -74,6 +74,30 @@ differential gate's stock reference.  Now pinned:
   optional readings cats) -- a new || true anywhere else goes
   red until a human reviews what failure it swallows.
 
+Probe body invariants added 2026-12-30 (same audit, probe
+round): the probe's three rc-capturing steps run set -uo
+without -e, so their bare test -s and grep -q assertions were
+dead checks -- a missing ococ.sa/wasm/glue or a guest that
+never printed its version string could not fail the step,
+whose exit code came from the trailing cat.  They now carry
+their own exit, and the summary step opens with an explicit
+set -euo pipefail instead of relying on the runner default.
+The artifact upload used if-no-files-found: warn, so the
+readings evidence could vanish entirely on a green job; it is
+now error.  Pinned: the nine step names, no
+continue-on-error/shell/secrets, six -euo plus three -uo set
+lines and the single test_wasm set +e/-e pair, if: always()
+exactly twice (summary and upload), the 4.14.1 assertion once,
+TEST_WASM_RC recorded on both branches (the suite is
+accounted, never gating; readings-account warns on nonzero),
+no dead test/grep assertion in the -uo steps, upload
+if-no-files-found: error with 14-day retention, the exit-code
+inventory, and the seventeen || true lines exactly (test_wasm
+build, time greps, file listing, result/stream/release greps
+into readings.env -- a missing result line is caught by
+readings-account in the summary step, which exits red when
+the readings shape is complete).
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -276,6 +300,88 @@ check("release || true lines exactly the nine informational",
           'cat "$B/separate-line.txt" 2>/dev/null || true',
           'cat "$B/fn-warnings.txt" 2>/dev/null || true'],
       repr([line.strip() for line in rel_code.splitlines()
+            if "|| true" in line]))
+
+probe_steps = re.findall(r"^\s+- name: (.+)$", probe, re.M)
+check("probe steps exactly the nine claimed",
+      probe_steps == ["机器读数（不猜 runner 规格）",
+                      "装 OCaml 4.14.1、dune、Node 24",
+                      "编后端整合头并亲跑 test_wasm",
+                      "编 ocaml-sa 前端",
+                      "拉 ococ 194 平铺+补丁+catalog",
+                      "前端出整份 SA（wasm profile v2）",
+                      "后端 build-wasm（整合头默认形，strip-names）",
+                      "Node 跑 --version 与 --help（内存三读数）",
+                      "读数进 step summary 并传 artifact"],
+      repr(probe_steps))
+check("probe body cannot swallow a step failure",
+      "continue-on-error" not in probe_code
+      and not re.search(r"^\s+shell:", probe_code, re.M)
+      and "secrets." not in probe_code)
+check("probe set lines: six -euo, three rc-capturing -uo, one +e/-e pair",
+      len(re.findall(r"^\s+set -euo pipefail$", probe, re.M)) == 6
+      and len(re.findall(r"^\s+set -uo pipefail$", probe, re.M)) == 3
+      and len(re.findall(r"^\s+set \+e$", probe, re.M)) == 1
+      and len(re.findall(r"^\s+set -e$", probe, re.M)) == 1)
+check("probe only if: is always() twice (summary + upload)",
+      re.findall(r"^\s+(?:- )?if: (.+)$", probe, re.M)
+      == ["always()", "always()"])
+check("probe asserts stock OCaml is exactly 4.14.1 once",
+      probe_code.count('test "$(ocamlc -version)" = "4.14.1"') == 1)
+check("probe test_wasm outcome always recorded, never gating",
+      probe_code.count('echo "TEST_WASM_RC=$?" >> "$B/readings.env"') == 1
+      and probe_code.count(
+          'echo "TEST_WASM_RC=no-exe" >> "$B/readings.env"') == 1)
+# The three -uo steps capture rc themselves, so every other
+# assertion inside them must carry its own exit or it is a dead
+# check: a bare test -s / grep -q there cannot fail the step
+# (the trailing cat decides the exit code).  Pin the live form.
+check("probe -uo steps carry no dead test/grep assertions",
+      'test -s "$B/ococ.sa" || exit 1' in probe_code
+      and 'test -s "$B/ococ.wasm" || exit 1' in probe_code
+      and 'test -s "$B/ococ.wasm.glue.mjs" || exit 1' in probe_code
+      and not re.search(r'^\s+test -s [^|]+$', probe_code, re.M)
+      and len(re.findall(
+          r'grep -q "opencode v2\.6\.6" "\$B/run-[a-z-]+\.log"'
+          r' \|\| \{ tail -n 30 "\$B/run-[a-z-]+\.log"; exit 1; \}',
+          probe_code)) == 4
+      and not re.search(r'^\s+grep -q "opencode[^|]+$',
+                        probe_code, re.M))
+check("probe artifact upload errors when no files found",
+      re.findall(r"if-no-files-found: (\S+)", probe) == ["error"]
+      and re.findall(r"retention-days: (\S+)", probe) == ["14"])
+check("probe exit codes exactly the inventoried set",
+      sorted(re.findall(r"\bexit ([0-9]+|\$rc|\$account_rc)\b",
+                        probe_code))
+      == ["$account_rc", "$rc", "$rc", "$rc", "$rc", "$rc", "$rc",
+          "1", "1", "1", "1", "1", "1", "1"],
+      str(re.findall(r"\bexit ([0-9]+|\$rc|\$account_rc)\b",
+                     probe_code)))
+check("probe || true lines exactly the seventeen informational",
+      [line.strip() for line in probe_code.splitlines()
+       if "|| true" in line]
+      == ['dune build -j 2 test/test_wasm.exe || true',
+          'grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true',
+          'grep -E "Maximum resident|Elapsed" "$B/backend.time" || true',
+          'ls -l "$B"/ococ.wasm* "$B"/sa-authfs.mjs 2>/dev/null || true',
+          'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero"'
+          ' "$B/run-$name.log" | head -20 || true',
+          'grep "^\\[result\\]" "$B/run-$name.log" >> "$B/readings.env" || true',
+          'grep "stream compile" "$B/run-$name.log" >> "$B/readings.env" || true',
+          'grep "after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true',
+          'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes"'
+          ' "$B/run-liftoff.log" | head -20 || true',
+          'grep "^\\[result\\]" "$B/run-liftoff.log" >> "$B/readings.env" || true',
+          'grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true',
+          'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes"'
+          ' "$B/run-module.log" | head -20 || true',
+          'grep "^\\[result\\]" "$B/run-module.log" >> "$B/readings.env" || true',
+          'grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true',
+          'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes"'
+          ' "$B/run-module-liftoff.log" | head -20 || true',
+          'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true',
+          'grep "after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true'],
+      repr([line.strip() for line in probe_code.splitlines()
             if "|| true" in line]))
 
 check("README scripts index lists this audit",

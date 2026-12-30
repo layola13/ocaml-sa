@@ -119,7 +119,7 @@ jobs:
           tail -n 10 "$B/frontend.log"
           grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true
           [ $rc -eq 0 ] || exit $rc
-          test -s "$B/ococ.sa"
+          test -s "$B/ococ.sa" || exit 1
           {
             echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"
             echo "FRONTEND_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/frontend.time")"
@@ -145,7 +145,8 @@ jobs:
           tail -n 20 "$B/backend.log"
           grep -E "Maximum resident|Elapsed" "$B/backend.time" || true
           [ $rc -eq 0 ] || exit $rc
-          test -s "$B/ococ.wasm"; test -s "$B/ococ.wasm.glue.mjs"
+          test -s "$B/ococ.wasm" || exit 1
+          test -s "$B/ococ.wasm.glue.mjs" || exit 1
           {
             echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"
             echo "BACKEND_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/backend.time")"
@@ -175,7 +176,7 @@ jobs:
             grep "after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true
             [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }
           done
-          grep -q "opencode v2.6.6" "$B/run-version.log"
+          grep -q "opencode v2.6.6" "$B/run-version.log" || { tail -n 30 "$B/run-version.log"; exit 1; }
           # liftoff-only 对照（2026-12-30 第三轮对账后加）：第三轮
           # 释放 Buffer 后常驻 179.3MiB、峰值 347.5MiB 发生在 main
           # 阶段、after main 常驻 259.3MiB。这段 main 期增长大概率
@@ -196,7 +197,7 @@ jobs:
           grep "^\[result\]" "$B/run-liftoff.log" >> "$B/readings.env" || true
           grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }
-          grep -q "opencode v2.6.6" "$B/run-liftoff.log"
+          grep -q "opencode v2.6.6" "$B/run-liftoff.log" || { tail -n 30 "$B/run-liftoff.log"; exit 1; }
           # MODULE_PROBE 全程流式实例化（2026-12-30 第四轮对账后
           # 预接）：compileStreaming 出 Module 直喂 glue，第一参
           # bytes|Module 形状已与小火车对齐（107776），量全程峰值
@@ -219,7 +220,7 @@ jobs:
           grep "^\[result\]" "$B/run-module.log" >> "$B/readings.env" || true
           grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }
-          grep -q "opencode v2.6.6" "$B/run-module.log"
+          grep -q "opencode v2.6.6" "$B/run-module.log" || { tail -n 30 "$B/run-module.log"; exit 1; }
           # 组合跑 module+liftoff（2026-12-30 预接）：服务器版配方
           # 要的是两刀叠加的最低峰值路，单切两条量不出叠加是否
           # 成立、wall 代价多少。第五轮一次量齐，免再等一整轮 CI。
@@ -240,12 +241,13 @@ jobs:
           grep "^\[result\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
           grep "after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }
-          grep -q "opencode v2.6.6" "$B/run-module-liftoff.log"
+          grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }
           cat "$B/readings.env"
 
       - name: 读数进 step summary 并传 artifact
         if: always()
         run: |
+          set -euo pipefail
           B="$RUNNER_TEMP/wasm-build"
           # 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：
           # version/help/liftoff/module/module+liftoff 五条
@@ -290,5 +292,5 @@ jobs:
             ${{ runner.temp }}/wasm-build/ococ.wasm
             ${{ runner.temp }}/wasm-build/ococ.wasm.glue.mjs
             ${{ runner.temp }}/wasm-build/sa-authfs.mjs
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
