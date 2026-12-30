@@ -354,6 +354,19 @@ scripts/ paths), in order -- ci 6 non-python3 lines plus the
 370 python3 audit lines counted (their identity is pinned by
 ci_audit_wiring_audit), release 49, probe 35.
 
+Notes-body shape added 2026-12-31 (next round): the pins
+above cover invocation lines, but the release notes heredoc
+body -- the text a downloader actually reads, including the
+known-issues list, the cold-start exit-2 warning and the
+readings table rows -- was only incidentally covered, so the
+notes could claim a known gap fixed, drop the warning
+sentence, or shrink a size figure while every earlier pin
+stayed green.  Red probe: those three edits together, audit
+stayed 172/172 green.  Now pinned exactly per workflow: every
+heredoc body line in order, blank lines included (ci 0,
+release 61, probe 0), so shipped-notes wording cannot drift
+without going red here first.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1479,6 +1492,31 @@ for label, code, want, py_count in (
            or not s.startswith("python3 ")] == want
           and sum(1 for s in got
                   if s.startswith("python3 ")) == py_count,
+          repr(got))
+
+
+# Notes-body shape (2026-12-31): see docstring.
+CI_NOTES = []
+REL_NOTES = ['## 实验包：ococ 0.1.24 经 ocaml-sa 编译的 x86-64 二进制', '', '这是实验产物，不是 ococ 的正式发布，也不是 ocaml-sa 的版本发布。lion 的 ococ 0.1.24（\\`ff080bf\\`，标签 \\`v2.5.1-0.1.24\\`，${SRC_ML_COUNT} 个 .ml：lib 全量加 bin/main.ml 去掉两处 dune 命名空间前缀）在 GitHub Actions 里经 ocaml-sa（提交 \\`${GITHUB_SHA}\\`）和钉死的 bear 后端（\\`${BACKEND_SHA}\\`）全量编译，strip 后 xz -9。源码一字没改，lib 文件与 ococ 仓库字节相同。', '', '已知问题在下面写全了，包括冷启动会退出码 2 那条。拿它当日常工具之前先读完。', '', '### 这次构建的读数', '', '| 项 | 读数 |', '|---|---|', '| runner | ubuntu-24.04，${RUNNER_NPROC} 核，内存 ${RUNNER_MEM_MIB} MiB，磁盘可用 ${RUNNER_DISK_FREE_GIB} GiB |', '| 编译（成功那轮，含 .cmi、前端、后端分离汇编、链接） | ${COMPILE_FINAL_WALL_S}s |', '| 默认上限那轮 | ${COMPILE_DEFAULT_WALL_S}s |', '| 编译期间系统已用内存峰值（2 秒采样，基线 ${MEM_BASELINE_USED_MIB} MiB） | ${MEM_PEAK_USED_MIB} MiB |', '| 最大单个子进程 RSS（GNU time） | ${TIME_MAX_RSS_KB} KB |', '| 生成的 .sa | ${SA_BYTES} 字节 |', '| 二进制 / strip 后 / xz -9 后 | ${BINARY_BYTES} / ${STRIPPED_BYTES} / ${XZ_BYTES} 字节 |', '| xz 耗时 | ${XZ_WALL_S}s |', '| asset SHA256 | \\`${XZ_SHA256}\\` |', '| 解压后二进制 SHA256 | \\`${STRIPPED_SHA256}\\` |', '| \\`--version\\` | ${VERSION} |', '', '分离链接一行：\\`${SEPARATE}\\`', '', 'fn-size 警告：', '', '\\`\\`\\`', '${WARNINGS}', '\\`\\`\\`', '', '函数上限：${FN_TEXT}', '', '### 验过什么，没验什么', '', 'CI 里只跑了 \\`--help\\`（含 opencode-fast 0.1.24 字样）和 \\`--version\\`，都正常。serve 没在 CI 里验：它首跑要联网拉模型目录，runner 上的网络和缓存状态不可控，冒烟红了也分不清是谁的。', '', '本地（komodo-evidence/ococ-0.1.24-ff080bf，同一个 ococ 提交、同一套编译形状）验到的：\\`--help\\`、\\`--version\\` 正常；暖启动的 serve 3.91 秒到首页 200，回真实前端 HTML 10,152 字节，sqlite 库建了，RSS 约 99 MB。0.1.24 的深度测试还没跑，API 路由逐条、真实会话、TUI 终端驱动、sqrequest 的 TLS 指纹、长跑 RSS 和 idle CPU 都没验过。', '', '### 冷启动退出码 2（已归因，没修）', '', '全新 HOME 首跑 serve 时，本地那次进程没起来监听：依赖检查后，拉模型目录的 curl 响应（13,649,449 字节，含响应头）整份漏进服务器自己的 stdout，约 65 秒后 \\`Sys_error("Broken pipe")\\` 以退出码 2 退出，全程没监听，根路径请求是 000。目录的 Marshal 缓存和 sqlite 库在死前已落盘，所以同一个 HOME 第二次跑（暖启动）3.91 秒就 200。根因已经用最小复现差分归因了，不靠猜：6 线程并发做 Http_engine 形状的 create_process 管道捕获，原版 90/90 全对，ocaml-sa 的运行时每线程拿到别人子进程的输出、一份漏真 stdout、最后挂住——\\`with_stdio\\` 在父进程换 0/1/2、dup 靠循环，都是 Threads 之前的单线程假设。这是 ocaml-sa 的洞，不是 ococ 的；串行化 spawn 窗口的修法排在深测轮，这个包还没修它。整程序没拿原版构建的同版 ococ 对照，归因靠最小复现，这点也写明。', '', '### 已知缺口和 known-fail', '', '- 只有主二进制，没有 sqrequest。ococ 的压缩响应解压（decode_dl，dlopen brotli/zstd）在 sqrequest 里，SA 侧没做，压缩响应路径是明确缺口；sqrequest 还得和主程序同目录才找得到。', '- 零桩：全程序只有 pty.ml 两个 external（spawn_native/resize_native），都映射在原语表的真 forkpty 上，没替掉任何模块。但 pty 终端和 TUI 都没真机验过，不算通过。', '- 后端的 pipe 是 socketpair，保持双向：往读端写会成功，原版回 EBADF（test/unix 的 known-fail）。工具 fork 和管道语义可能踩。', '- 后端启动时忽略 SIGPIPE，写死管道回 EPIPE 而不是死于信号（io 的 known-fail）；ococ 自己也在 main 里忽略 SIGPIPE，这条对它影响小。Threads 里 worker 线程调 exit 会丢退出码，等后端的 exit_group 批接上；10 万层非尾递归会撞 8MiB 机器栈段错误（threads 的 known-fail）。', '- setitimer/getitimer 家族后端出口还没接，ococ 的定时路径没验。', '- 体积就这么大：strip 后约 62 MB，text 占绝大部分，288 MB 的 bss 是堆预留。xz 后约 7.8 MB，本地量过 61,695,192 到 7,810,380。', '- 运行时依赖照 ococ 自己的检查走，sqlite3 是必需的，curl、git、rg 等是可选的。二进制本身是 ld 直链的，不依赖 libc。', '', '### 用法', '', '\\`\\`\\`', 'sha256sum -c ${ASSET}.sha256', 'xz -d ${ASSET} -c > opencode && chmod +x opencode', './opencode --help', '\\`\\`\\`', '', '构建过程全在 \\`.github/workflows/ococ-release.yml\\`，workflow_dispatch 手动触发，或 SSH 推 ococ-*-sa-experimental* 标签触发，钉死的提交都在文件头里。']
+PROBE_NOTES = []
+for label, code, want in (("ci", ci, CI_NOTES),
+                          ("ococ-release", rel, REL_NOTES),
+                          ("ococ-wasm-v2-probe", probe,
+                           PROBE_NOTES)):
+    got = []
+    inside = False
+    for line in code.splitlines():
+        stripped = line.strip()
+        if not inside and stripped.endswith("<<EOF"):
+            inside = True
+            continue
+        if inside and stripped == "EOF":
+            inside = False
+            continue
+        if inside:
+            got.append(stripped)
+    check("%s heredoc body lines exactly (%d)"
+          % (label, len(want)), got == want and not inside,
           repr(got))
 
 check("README scripts index lists this audit",
