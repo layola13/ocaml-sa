@@ -3,12 +3,12 @@
 
 The tracked tree's audit-suffix surface was unpinned (found
 2026-12-28): 712 tracked files hold 84 scripts/*_audit.py, the
-static gate's whole body, while scripts holds exactly eight
+static gate's whole body, while scripts holds exactly nine
 non-audit .py tools, and the word audit appears in no other
 tracked path.  ci_audit_wiring only globs scripts/*_audit.py
 when requiring ci.yml coverage, and scripts_catalog only pins
 the README index, so an _audit.py landing outside scripts would
-escape the wiring requirement entirely, and a ninth non-audit
+escape the wiring requirement entirely, and a tenth non-audit
 tool in scripts (or an audit-named file not in suffix form)
 would blur which scripts the gate must run -- surfacing only
 at review, behind the memory gate later still.
@@ -21,7 +21,8 @@ Pinned, 2026-12-28 (counts include this audit itself):
   audit appears in tracked paths only in that suffix form;
 - audit families keep their floors: _claim_audit 30,
   _surface_audit 33, tracked_ audits 15;
-- scripts non-audit .py tools are exactly the known eight;
+- scripts non-audit .py tools are exactly the known nine
+  (readings-account.py under wasm-ci joined 2026-12-31);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/audit_suffix_surface_audit.py
@@ -36,7 +37,8 @@ CHECKS = [0]
 TOOLS = ["scripts/frontend_cache.py", "scripts/github_release.py",
          "scripts/project_cmi.py", "scripts/push_inc.py",
          "scripts/spawn_census.py", "scripts/spawn_census_typed.py",
-         "scripts/split_units.py", "scripts/version_stamp.py"]
+         "scripts/split_units.py", "scripts/version_stamp.py",
+         "scripts/wasm-ci/readings-account.py"]
 
 
 def check(name, ok, detail=""):
@@ -79,7 +81,7 @@ check("_surface_audit family at least 33",
 check("tracked_ audits at least 15",
       sum(p.startswith("scripts/tracked_") for p in audits) >= 15,
       "%d" % sum(p.startswith("scripts/tracked_") for p in audits))
-check("scripts non-audit .py tools are exactly the known eight",
+check("scripts non-audit .py tools are exactly the known nine",
       sorted(tools) == TOOLS, str(sorted(tools)))
 check("this audit itself is tracked",
       "scripts/audit_suffix_surface_audit.py" in tracked)
