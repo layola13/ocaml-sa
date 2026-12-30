@@ -23,17 +23,28 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   if (opts.env !== undefined && (!opts.env || typeof opts.env !== "object" || Array.isArray(opts.env))) throw new TypeError("makeOcamlSaHost: opts.env must be an object");
   // Copy env: set/remove mutate this host copy, never the caller's
   // object, and lookups below are own-property only (a guest asking
-  // for "toString" must not find Object.prototype).
+  // for "toString" must not find Object.prototype). Names and
+  // values validate like sa_env_set_var does at runtime: the old
+  // String() coercion fabricated "undefined"/"null"/"[object
+  // Object]" values the caller never supplied, and a name with
+  // "=" (or empty) was readable here while set/remove refused it.
   const env = Object.assign(Object.create(null), opts.env || {});
-  for (const k of Object.keys(env)) env[k] = String(env[k]);
+  for (const k of Object.keys(env)) {
+    if (!k || k.includes("=") || k.includes("\0")
+        || typeof env[k] !== "string" || env[k].includes("\0"))
+      throw new TypeError("makeOcamlSaHost: opts.env must map non-empty NUL/=-free names to NUL-free strings");
+  }
   const writeOut = opts.writeOut || ((s) => console.log(s));
   const writeErr = opts.writeErr || ((s) => console.error(s));
   if (typeof writeOut !== "function" || typeof writeErr !== "function") throw new TypeError("makeOcamlSaHost: writeOut/writeErr must be functions");
   if (opts.sleepMs !== undefined && typeof opts.sleepMs !== "function") throw new TypeError("makeOcamlSaHost: opts.sleepMs must be a function");
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
+  if (opts.readStdin !== undefined && typeof opts.readStdin !== "function") throw new TypeError("makeOcamlSaHost: opts.readStdin must be a function");
+  if (opts.unreadStdin !== undefined && typeof opts.unreadStdin !== "function") throw new TypeError("makeOcamlSaHost: opts.unreadStdin must be a function");
   let cwd = "/";
   const modstate = new Map();
   const stdioClosed = new Set();
+  let stdinBuf = new Uint8Array(0); // pre-fed stdin remainder
   // Signal state (frontend defaults signals+sigmask exits on, so
   // the guest believes these): blocked mask, pending mask (bit
   // signum-1, the kernel sigset first word), watched/ignored
@@ -139,8 +150,11 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const b = enc.encode(str);
     const ptr = reserve(16 + b.length);
     if (!ptr) return 0n;
-    new DataView(getApi().instance.exports.memory.buffer)
-      .setBigInt64(ptr, BigInt(b.length), true);
+    const dv = new DataView(getApi().instance.exports.memory.buffer);
+    dv.setBigInt64(ptr, BigInt(b.length), true);
+    // Header gap +8..16 is part of the descriptor shape: zero it
+    // explicitly instead of trusting bump memory to be fresh.
+    dv.setBigInt64(ptr + 8, 0n, true);
     mem().set(b, ptr + 16);
     return BigInt(ptr);
   };
@@ -149,6 +163,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const ptr = reserve(b.length + 1);
     if (!ptr) return 0n; // never write the string at address 0
     mem().set(b, ptr);
+    mem()[ptr + b.length] = 0; // terminator, not fresh-memory luck
     return BigInt(ptr);
   };
   const argvPtrs = [];
@@ -375,12 +390,14 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_env_set_var: (name, nlen, val, vlen) => {
       const k = readStr(name, nlen);
       if (!k || k.includes("=") || k.includes("\0")) { host._errno = 22; return 22n; }
-      env[k] = readStr(val, vlen); return 0n;
+      const v = readStr(val, vlen);
+      if (v.includes("\0")) { host._errno = 22; return 22n; }
+      env[k] = v; syncEnviron(); return 0n;
     },
     sa_env_remove_var: (name, nlen) => {
       const k = readStr(name, nlen);
       if (!k || k.includes("=") || k.includes("\0")) { host._errno = 22; return 22n; }
-      delete env[k]; return 0n;
+      delete env[k]; syncEnviron(); return 0n;
     },
     // Real cwd against the in-memory dir set (dirs is declared
     // below; this runs after construction). Missing dir answers
@@ -470,6 +487,14 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     ["/etc/localtime", new Uint8Array(0)],
     ["/proc/meminfo", enc.encode("MemTotal:       1048576 kB\nMemAvailable:    524288 kB\n")],
   ]);
+  // /proc/self/environ mirrors the env copy (KEY=VAL\0...): it
+  // used to be seeded empty forever, so a guest reading environ
+  // and a guest calling sa_env_get saw two different processes.
+  const syncEnviron = () => {
+    files.set("/proc/self/environ", enc.encode(
+      Object.keys(env).map((k) => k + "=" + env[k] + "\0").join("")));
+  };
+  syncEnviron();
   const fds = new Map(); let nextFd = 10;
   const setErr = (e) => { host._errno = e; };
   // Errno values match the opfs-fs table (the browser face of the
@@ -578,6 +603,29 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0n;
     },
     sa_fd_read: (fd, buf, cap) => {
+      // Stdin on this face: pre-fed bytes via opts.readStdin,
+      // EOF (0) when the queue is empty or no feeder was given --
+      // the opfs-fs shape. It used to fall into the file table,
+      // miss, and answer EBADF for every stdin read, and
+      // opts.readStdin was silently ignored unless makeFs was
+      // supplied. A chunk larger than cap keeps its remainder
+      // here instead of being dropped. Closed stdin is EBADF.
+      if (Number(fd) === 0) {
+        if (stdioClosed.has(0)) { setErr(E.EBADF); return -1n; }
+        const capN = Number(cap);
+        if (!Number.isSafeInteger(capN) || capN < 0) { setErr(E.EINVAL); return -1n; }
+        if (!bufOk(buf, capN)) { setErr(E.EFAULT); return -1n; }
+        if (stdinBuf.length === 0 && opts.readStdin) {
+          const chunk = opts.readStdin();
+          if (!(chunk instanceof Uint8Array))
+            throw new TypeError("host readStdin must return a Uint8Array");
+          stdinBuf = chunk.slice();
+        }
+        const n = Math.min(capN, stdinBuf.length);
+        if (n > 0) mem().set(stdinBuf.subarray(0, n), Number(buf));
+        stdinBuf = stdinBuf.subarray(n);
+        return BigInt(n);
+      }
       const f=fds.get(Number(fd));
       // A directory fd is not an empty file: reading it used to
       // answer 0 (fake EOF). opfs-fs answers EBADF.

@@ -530,4 +530,84 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_crypto_random_bytes(1024n, 0n), 0n, "crypto zero len ok");
 }
 
+// Env descriptor + stdin faces: constructor refuses fabricated
+// env values and names set/remove refuse, /proc/self/environ
+// mirrors the env copy, descriptor header gap and argv C-string
+// terminator are written not assumed, and stdin reads pre-fed
+// bytes (remainder kept) then EOF instead of EBADF.
+{
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { A: undefined } }), "env undefined value refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { A: null } }), "env null value refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { A: {} } }), "env object value refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { A: 42 } }), "env number value refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { "A=B": "x" } }), "env name with = refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { "": "x" } }), "env empty name refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { env: { A: "a\0b" } }), "env NUL value refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { readStdin: 42 }), "readStdin not function refused");
+  throws(() => makeOcamlSaHost(fakeApi(), { unreadStdin: 42 }), "unreadStdin not function refused");
+
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { env: { HOME: "/home/ococ", EMPTY: "" }, writeOut: () => {}, writeErr: () => {} });
+  eq(desc(api, h.sa_env_get(...put(api, "EMPTY"))), "", "env empty value is present, not missing");
+  eq(h.sa_env_get(...put(api, "MISSING")), 0n, "env missing still 0");
+  // environ mirrors env, including set/remove mutations.
+  const readEnviron = () => {
+    const st = h.sa_std_fs_open_options(...put(api, "/proc/self/environ"), 0n, 0n, 0n, 8192n);
+    eq(st, 0n, "environ open");
+    const fd = new DataView(api().instance.exports.memory.buffer).getBigInt64(8192, true) - 1000000n;
+    const got = h.sa_fd_read(fd, 4096n, 1024n);
+    h.sa_fd_close(fd);
+    return dec.decode(new Uint8Array(api().instance.exports.memory.buffer).subarray(4096, 4096 + Number(got)));
+  };
+  eq(readEnviron(), "HOME=/home/ococ\0EMPTY=\0", "environ mirrors initial env");
+  eq(h.sa_env_set_var(...put(api, "FOO", 2048), ...put(api, "bar", 3072)), 0n, "env set for environ");
+  ok(readEnviron().includes("FOO=bar\0"), "environ sees set");
+  eq(h.sa_env_remove_var(...put(api, "FOO")), 0n, "env remove for environ");
+  ok(!readEnviron().includes("FOO"), "environ sees remove");
+  eq(h.sa_env_set_var(...put(api, "BAD", 2048), ...put(api, "a\0b", 3072)), 22n, "env set NUL value EINVAL");
+  eq(h.sa_env_get(...put(api, "BAD")), 0n, "env NUL value not stored");
+
+  // Descriptor shape on dirty bump memory: header gap zero,
+  // argv terminator zero, alignment 8.
+  const api2 = fakeApi();
+  new Uint8Array(api2().instance.exports.memory.buffer).fill(0xff, 65536, 131072);
+  const h2 = makeOcamlSaHost(api2, { env: { X: "v" }, writeOut: () => {}, writeErr: () => {} });
+  const dp = h2.sa_env_get(...put(api2, "X"));
+  eq(Number(dp) % 8, 0, "descriptor 8-aligned");
+  const m2 = new Uint8Array(api2().instance.exports.memory.buffer);
+  eq([...m2.subarray(Number(dp) + 8, Number(dp) + 16)].join(","), "0,0,0,0,0,0,0,0", "descriptor header gap zeroed");
+  const ap = h2.sys_argv(0n);
+  eq(m2[Number(ap) + 4], 0, "argv0 terminator written on dirty memory");
+
+  // Stdin: chunk larger than cap keeps remainder; drained queue
+  // is EOF; no feeder is EOF; closed stdin EBADF; bad cap/buf
+  // refuse without consuming.
+  const api3 = fakeApi();
+  let queue = [enc.encode("hello stdin")];
+  const h3 = makeOcamlSaHost(api3, {
+    writeOut: () => {}, writeErr: () => {},
+    readStdin: () => queue.shift() ?? new Uint8Array(0),
+  });
+  const readIn = (cap) => {
+    const got = h3.sa_fd_read(0n, 4096n, BigInt(cap));
+    return got < 0n ? got : dec.decode(new Uint8Array(api3().instance.exports.memory.buffer).subarray(4096, 4096 + Number(got)));
+  };
+  eq(h3.sa_fd_read(0n, 4096n, -1n), -1n, "stdin negative cap");
+  eq(h3.sa_last_errno(), 22n, "stdin negative cap EINVAL");
+  eq(h3.sa_fd_read(0n, 4194300n, 100n), -1n, "stdin bad buf");
+  eq(h3.sa_last_errno(), 14n, "stdin bad buf EFAULT");
+  eq(readIn(5), "hello", "stdin first chunk part");
+  eq(readIn(64), " stdin", "stdin remainder kept, not dropped");
+  eq(readIn(64), "", "stdin drained EOF");
+  eq(h3.sa_fd_close(0n), 0n, "close stdin");
+  eq(h3.sa_fd_read(0n, 4096n, 64n), -1n, "read closed stdin EBADF");
+  eq(h3.sa_last_errno(), 9n, "closed stdin errno");
+  const api4 = fakeApi();
+  const h4 = makeOcamlSaHost(api4, { writeOut: () => {}, writeErr: () => {} });
+  eq(h4.sa_fd_read(0n, 4096n, 64n), 0n, "stdin no feeder EOF not EBADF");
+  eq(h4.sa_fd_read(1n, 4096n, 64n), -1n, "read stdout EBADF");
+  const h5 = makeOcamlSaHost(fakeApi(), { writeOut: () => {}, writeErr: () => {}, readStdin: () => "text" });
+  throws(() => h5.sa_fd_read(0n, 4096n, 64n), "readStdin non-bytes loud");
+}
+
 console.log("host " + n + "/" + n + " ok");
