@@ -162,7 +162,7 @@ jobs:
           for args in "--version" "--help"; do
             name=$(echo "$args" | tr -d '-')
             echo "=== guest $args ==="
-            timeout 300 node --stack-size=16384 \
+            timeout 300 node --stack-size=16384 --expose-gc \
               scripts/wasm-ci/run-mem.mjs "$B" $args \
               > "$B/run-$name.log" 2>&1
             rc=$?

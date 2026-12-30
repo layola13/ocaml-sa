@@ -45,6 +45,15 @@ const t0 = Date.now();
 api = await glue.instantiateSaWasm(bytes, host, glue.requiredCapabilities || ["cap_fs","cap_net","cap_host"]);
 out(`[mem] instantiate ${Date.now()-t0}ms linear=${(api.instance.exports.memory.buffer.byteLength/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
+// The wasm file Buffer (~100MiB) is dead weight once instantiated:
+// null alone does not drop RSS, an explicit gc returns it (measured
+// locally 2026-12-30: held 162.0 -> nulled 162.0 -> gc 62.7MiB).
+// This cuts resident RSS after startup, not the compile peak;
+// peak needs streaming compile in the glue (backend interface).
+bytes = null;
+if (global.gc) { global.gc(); global.gc(); }
+snap("after release bytes");
+const rssAfterReleaseMiB = process.memoryUsage().rss / 1048576;
 let exitCode = null, threw = null;
 try {
   const rc = api.instance.exports.main();
@@ -70,5 +79,5 @@ for (let p = 0; p < buf.length / 65536; p++) {
   }
 }
 out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
-out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} wallMs=${Date.now()-t0}`);
+out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} wallMs=${Date.now()-t0}`);
 if (exitCode !== 0) process.exit(1);
