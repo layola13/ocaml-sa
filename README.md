@@ -3260,6 +3260,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   记住物化时重放且 status 忽略、set_nonblocking 名为
   tcp_stream 实为通用 O_NONBLOCK 开关管道普通文件也走它
   任何非零 status 塌成 EBADF 9）
+- scripts/spawn_census_surface_audit.py spawn 普查面
+  （v1 分类优先级与 r1/handler 形状、_build 跳过、v2 去重键
+  含 col 与全理由分布、R10 增量符号逐行钉死）
 - scripts/split_units_surface_audit.py 分单元切割面
   （chunk 身份版本、object 守卫 section/heap 符号清单、
   后端身份四字段与 SA_ 环境集、jobs 上限与 stamp 尾逐行钉死）
