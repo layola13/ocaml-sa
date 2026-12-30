@@ -496,6 +496,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   syncEnviron();
   const fds = new Map(); let nextFd = 10;
+  let dirSnapshot = []; // last read_dir_entries snapshot
   const setErr = (e) => { host._errno = e; };
   // Errno values match the opfs-fs table (the browser face of the
   // same contract); shapes stay as before: status ops answer 1n on
@@ -582,24 +583,109 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
     sa_lstat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
-      const p=pathOf(ptr,len); const fl=Number(flags);
+      const p=pathOf(ptr,len); const fl=Number(flags), cu=Number(custom);
       writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
-      const isDir=dirs.has(p);
+      // Flag discipline mirrors opfs-fs (same contract, browser
+      // face): sa_std bits 1 read, 2 write, 4 create, 8 truncate,
+      // 16 append; custom_flags are Linux bits. This face used to
+      // ignore flags/custom entirely and guess create from
+      // createMode!=0 -- create with mode 0 answered ENOENT, a
+      // plain read-open with a mode planted the file, trunc and
+      // append did nothing, EXCL/NONBLOCK/unknown bits faked
+      // success, and every fd was readable+writable whatever it
+      // was opened as. Unknown bits, NONBLOCK and SYNC/DSYNC
+      // refuse loudly: semantics this synchronous in-memory face
+      // cannot honor must not be silently dropped.
+      const CUSTOM={O_CREAT:64,O_EXCL:128,O_NOCTTY:256,O_TRUNC:512,
+        O_APPEND:1024,O_NONBLOCK:2048,O_DSYNC:4096,O_DIRECTORY:65536,
+        O_CLOEXEC:524288,O_SYNC:1052672,O_PATH:2097152};
+      const CUSTOM_KNOWN=Object.values(CUSTOM).reduce((a,b)=>a|b,0);
+      const fail=(e)=>{ setErr(e); return 1n; };
+      if(!Number.isSafeInteger(fl)||fl<0||(fl&~31)||
+         !Number.isSafeInteger(cu)||cu<0||(cu&~CUSTOM_KNOWN))
+        return fail(E.EINVAL);
+      if(cu&CUSTOM.O_NONBLOCK) return fail(E.EINVAL);
+      if(cu&(CUSTOM.O_SYNC|CUSTOM.O_DSYNC)) return fail(E.EINVAL);
       // Validate the out slot before creating anything or burning
       // an fd: a bad outHandle used to throw a bare DataView
       // RangeError after the file already existed.
-      if(!bufOk(outHandle, 8)){ setErr(E.EFAULT); return 1n; }
-      if(!files.has(p) && !isDir && p!=="/dev/urandom"){
-        // flags bit guess: create when createMode!=0 or write-ish flags
-        if(Number(createMode)!==0){
-          const pe=parentErr(p);
-          if(pe){ setErr(pe); return 1n; }
-          files.set(p,new Uint8Array(0));
-        }
-        else { setErr(E.ENOENT); return 1n; }
+      if(!bufOk(outHandle, 8)) return fail(E.EFAULT);
+      const wantCreate=(fl&4)||(cu&CUSTOM.O_CREAT);
+      const isDir=dirs.has(p);
+      const finish=(desc)=>{
+        const fd=nextFd++; fds.set(fd,desc);
+        new DataView(getApi().instance.exports.memory.buffer)
+          .setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
+        return 0n;
+      };
+      const readable=!(fl&2)||!!(fl&1), writable=!!(fl&2);
+      if(cu&CUSTOM.O_PATH){
+        if(!isDir&&!files.has(p)&&p!=="/dev/urandom") return fail(E.ENOENT);
+        if((cu&CUSTOM.O_DIRECTORY)&&!isDir) return fail(E.ENOTDIR);
+        return finish({path:p,pos:0,dir:isDir,pathOnly:true,
+          readable:false,writable:false});
       }
-      const fd=nextFd++; fds.set(fd,{path:p,pos:0,dir:isDir});
-      new DataView(getApi().instance.exports.memory.buffer).setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
+      if(p==="/dev/urandom"){
+        if(cu&CUSTOM.O_DIRECTORY) return fail(E.ENOTDIR);
+        if(wantCreate&&(cu&CUSTOM.O_EXCL)) return fail(E.EEXIST);
+        return finish({path:p,pos:0,dir:false,readable,writable});
+      }
+      if(isDir){
+        if(wantCreate&&(cu&CUSTOM.O_EXCL)) return fail(E.EEXIST);
+        if((fl&2)||(fl&8)||(cu&CUSTOM.O_TRUNC)) return fail(E.EISDIR);
+        return finish({path:p,pos:0,dir:true,readable:true,writable:false});
+      }
+      if((cu&CUSTOM.O_DIRECTORY)&&files.has(p)) return fail(E.ENOTDIR);
+      if(!files.has(p)){
+        if(!wantCreate) return fail(E.ENOENT);
+        const pe=parentErr(p);
+        if(pe) return fail(pe);
+        files.set(p,new Uint8Array(0));
+      } else if(wantCreate&&(cu&CUSTOM.O_EXCL)) {
+        return fail(E.EEXIST);
+      }
+      if((fl&8)||(cu&CUSTOM.O_TRUNC)) files.set(p,new Uint8Array(0));
+      const append=!!((fl&16)||(cu&CUSTOM.O_APPEND));
+      return finish({path:p,dir:false,append,readable,writable,
+        pos:append?files.get(p).length:0});
+    },
+    // Directory listing was a loud ENOSYS stub on this face while
+    // opfs-fs served a real snapshot, so readdir could never work
+    // on the CI/server host. Same snapshot shape as opfs-fs:
+    // read_dir_entries fills the snapshot and answers handle 1,
+    // len/entry read it back (name bytes at desc+16, kind 4 dir /
+    // 8 file / 2 char device for urandom under /dev).
+    sa_std_fs_read_dir_entries: (ptr, len, maxEntries, outHandle) => {
+      const p=pathOf(ptr,len), max=Number(maxEntries);
+      if(!Number.isSafeInteger(max)||max<0){ setErr(E.EINVAL); return 1n; }
+      if(!bufOk(outHandle,8)){ setErr(E.EFAULT); return 1n; }
+      if(files.has(p)||p==="/dev/urandom"){ setErr(E.ENOTDIR); return 1n; }
+      if(!dirs.has(p)){ setErr(E.ENOENT); return 1n; }
+      const baseOf=(q)=>q.slice(q.lastIndexOf("/")+1);
+      const names=[];
+      for(const d of dirs)
+        if(d!==p&&parentOf(d)===p) names.push({name:baseOf(d),kind:4});
+      for(const f of files.keys())
+        if(parentOf(f)===p) names.push({name:baseOf(f),kind:8});
+      if(p==="/dev") names.push({name:"urandom",kind:2});
+      dirSnapshot=names.slice(0,max);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outHandle),1n,true);
+      return 0n;
+    },
+    sa_fs_dir_entries_len: () => BigInt(dirSnapshot.length),
+    sa_fs_dir_entries_entry: (_h, index, outPtr, outLen, outKind) => {
+      const e=dirSnapshot[Number(index)];
+      if(!e){ setErr(E.EINVAL); return 1n; }
+      if(!bufOk(outPtr,8)||!bufOk(outLen,8)||!bufOk(outKind,8)){
+        setErr(E.EFAULT); return 1n;
+      }
+      const desc=allocDesc(e.name);
+      const view=new DataView(getApi().instance.exports.memory.buffer);
+      view.setBigInt64(Number(outPtr), desc+16n, true);
+      view.setBigInt64(Number(outLen),
+        BigInt(enc.encode(e.name).length), true);
+      view.setBigInt64(Number(outKind), BigInt(e.kind), true);
       return 0n;
     },
     sa_fd_read: (fd, buf, cap) => {
@@ -628,8 +714,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       }
       const f=fds.get(Number(fd));
       // A directory fd is not an empty file: reading it used to
-      // answer 0 (fake EOF). opfs-fs answers EBADF.
-      if(!f||f.dir){setErr(E.EBADF);return -1n;}
+      // answer 0 (fake EOF). opfs-fs answers EBADF. Access mode
+      // is real too: a write-only (or O_PATH) description does
+      // not read.
+      if(!f||f.dir||f.pathOnly||!f.readable){setErr(E.EBADF);return -1n;}
       const capN=Number(cap);
       if(!Number.isSafeInteger(capN)||capN<0){setErr(E.EINVAL);return -1n;}
       if(!bufOk(buf,capN)){setErr(E.EFAULT);return -1n;}
@@ -654,7 +742,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // failure with errno set.
     sa_std_fs_file_seek: (fd, whence, off, outPos) => {
       const f=fds.get(Number(fd));
-      if(!f||f.dir){setErr(E.EBADF);return 1n;}
+      if(!f||f.dir||f.pathOnly){setErr(E.EBADF);return 1n;}
       if(f.path==="/dev/urandom"){setErr(E.ESPIPE);return 1n;}
       const w=Number(whence), o=Number(off);
       if(w!==0&&w!==1&&w!==2){setErr(E.EINVAL);return 1n;}
@@ -706,8 +794,11 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   host.sa_fd_write = (fd, buf, len) => {
     const f=fds.get(Number(fd));
     // Writing a directory fd used to create a same-named file in
-    // the map; /dev/urandom is not writable storage either.
-    if(f&&(f.dir||f.path==="/dev/urandom")){ setErr(E.EBADF); return -1n; }
+    // the map. Access mode is real: a read-only (or O_PATH)
+    // description does not write. /dev/urandom opened writable
+    // discards like the native device (opfs-fs same); opened
+    // read-only it is EBADF by the access check.
+    if(f&&(f.dir||f.pathOnly||!f.writable)){ setErr(E.EBADF); return -1n; }
     const lenN=Number(len);
     if(f&&(!Number.isSafeInteger(lenN)||lenN<0)){ setErr(E.EINVAL); return -1n; }
     if(f&&!bufOk(buf,lenN)){ setErr(E.EFAULT); return -1n; }
@@ -719,7 +810,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if ((n === 1 || n === 2) && !stdioClosed.has(n)) return origWrite(fd,buf,len);
       setErr(9); return -1n;
     }
+    if(f.path==="/dev/urandom") return BigInt(lenN); // discarded
     const data=readBytes(buf,len); const old=files.get(f.path)||new Uint8Array(0);
+    if(f.append) f.pos=old.length; // append seeks to end per write
     const need=f.pos+data.length; const nf=new Uint8Array(Math.max(old.length,need));
     nf.set(old); nf.set(data,f.pos); files.set(f.path,nf); f.pos=need;
     writeErr("[fs] write fd="+fd+" "+f.path+" "+data.length+"B\n");

@@ -110,7 +110,9 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
   const dv = () => new DataView(api().instance.exports.memory.buffer);
   const open = (path, createMode = 0n) => {
-    const st = h.sa_std_fs_open_options(...put(api, path), 0n, createMode, 0n, 8192n);
+    // flags: read+write+create when a mode is given, else read.
+    const st = h.sa_std_fs_open_options(...put(api, path),
+      createMode ? 7n : 1n, createMode, 0n, 8192n);
     return st === 0n ? dv().getBigInt64(8192, true) - 1000000n : null;
   };
 
@@ -608,6 +610,94 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h4.sa_fd_read(1n, 4096n, 64n), -1n, "read stdout EBADF");
   const h5 = makeOcamlSaHost(fakeApi(), { writeOut: () => {}, writeErr: () => {}, readStdin: () => "text" });
   throws(() => h5.sa_fd_read(0n, 4096n, 64n), "readStdin non-bytes loud");
+}
+
+// Open-options flags/custom + dir entries: create is the flag
+// bit (not createMode), trunc/append/access-mode are real, EXCL
+// and unknown/NONBLOCK bits refuse, and readdir serves a real
+// snapshot instead of the ENOSYS stub (opfs-fs shape).
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const open = (path, fl = 1n, mode = 0n, cu = 0n) => {
+    const st = h.sa_std_fs_open_options(...put(api, path), fl, mode, cu, 8192n);
+    return st === 0n ? dv().getBigInt64(8192, true) - 1000000n : null;
+  };
+  const readAll = (fd) => {
+    const got = h.sa_fd_read(fd, 16384n, 64n);
+    return got < 0n ? got
+      : dec.decode(new Uint8Array(api().instance.exports.memory.buffer)
+          .subarray(16384, 16384 + Number(got)));
+  };
+  ok(open("/tmp/a.txt", 6n, 0n) !== null, "create flag mode 0 creates");
+  eq(open("/tmp/b.txt", 2n, 0o644n), null, "no create flag mode does not create");
+  eq(h.sa_last_errno(), 2n, "no-create missing ENOENT");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/b.txt")), 1n, "b.txt not planted");
+  let fd = open("/tmp/c.txt", 7n, 0o644n);
+  eq(h.sa_fd_write(fd, ...put(api, "hello", 2048)), 5n, "write c");
+  h.sa_fd_close(fd);
+  fd = open("/tmp/c.txt", 10n); h.sa_fd_close(fd); // write|trunc
+  fd = open("/tmp/c.txt", 1n);
+  eq(readAll(fd), "", "trunc emptied file");
+  eq(h.sa_fd_write(fd, ...put(api, "Q", 2048)), -1n, "read-only fd write EBADF");
+  eq(h.sa_last_errno(), 9n, "read-only write errno");
+  h.sa_fd_close(fd);
+  fd = open("/tmp/c.txt", 18n); // write|append on empty
+  h.sa_fd_write(fd, ...put(api, "XYZ", 2048)); h.sa_fd_close(fd);
+  fd = open("/tmp/c.txt", 18n);
+  h.sa_fd_write(fd, ...put(api, "!", 2048)); h.sa_fd_close(fd);
+  fd = open("/tmp/c.txt", 1n);
+  eq(readAll(fd), "XYZ!", "append writes at end");
+  h.sa_fd_close(fd);
+  fd = open("/tmp/c.txt", 2n);
+  eq(h.sa_fd_read(fd, 16384n, 64n), -1n, "write-only fd read EBADF");
+  h.sa_fd_close(fd);
+  eq(open("/tmp/c.txt", 6n, 0o644n, 128n), null, "EXCL existing refused");
+  eq(h.sa_last_errno(), 17n, "EXCL EEXIST");
+  eq(open("/tmp/c.txt", 32n), null, "unknown flag bit refused");
+  eq(h.sa_last_errno(), 22n, "unknown flag EINVAL");
+  eq(open("/tmp/c.txt", 1n, 0n, 2048n), null, "NONBLOCK refused");
+  eq(h.sa_last_errno(), 22n, "NONBLOCK EINVAL");
+  eq(open("/tmp", 2n), null, "dir write-open refused");
+  eq(h.sa_last_errno(), 21n, "dir write EISDIR");
+  eq(open("/tmp/c.txt", 1n, 0n, 65536n), null, "O_DIRECTORY on file");
+  eq(h.sa_last_errno(), 20n, "O_DIRECTORY ENOTDIR");
+  fd = open("/tmp/c.txt", 0n, 0n, 2097152n); // O_PATH
+  ok(fd !== null, "O_PATH opens");
+  eq(h.sa_fd_read(fd, 16384n, 64n), -1n, "O_PATH read EBADF");
+  eq(h.sa_fd_write(fd, ...put(api, "Q", 2048)), -1n, "O_PATH write EBADF");
+  h.sa_fd_close(fd);
+  // Dir entries snapshot.
+  eq(h.sa_std_fs_read_dir_entries(...put(api, "/tmp"), 100n, 8192n), 0n,
+    "read_dir /tmp");
+  const names = [];
+  for (let i = 0; i < Number(h.sa_fs_dir_entries_len(1n)); i++) {
+    eq(h.sa_fs_dir_entries_entry(1n, BigInt(i), 8192n, 8200n, 8208n), 0n,
+      "dir entry " + i);
+    const p = Number(dv().getBigInt64(8192, true));
+    const l = Number(dv().getBigInt64(8200, true));
+    names.push(dec.decode(new Uint8Array(api().instance.exports.memory.buffer)
+      .subarray(p, p + l)) + ":" + dv().getBigInt64(8208, true));
+  }
+  ok(names.includes("a.txt:8") && names.includes("c.txt:8"),
+    "dir entries list files kind8: " + names.join(","));
+  eq(h.sa_fs_dir_entries_entry(1n, 99n, 8192n, 8200n, 8208n), 1n,
+    "dir entry OOB refused");
+  eq(h.sa_std_fs_read_dir_entries(...put(api, "/tmp/c.txt"), 100n, 8192n), 1n,
+    "read_dir file refused");
+  eq(h.sa_last_errno(), 20n, "read_dir file ENOTDIR");
+  eq(h.sa_std_fs_read_dir_entries(...put(api, "/missing"), 100n, 8192n), 1n,
+    "read_dir missing refused");
+  eq(h.sa_last_errno(), 2n, "read_dir missing ENOENT");
+  eq(h.sa_std_fs_read_dir_entries(...put(api, "/tmp"), -1n, 8192n), 1n,
+    "read_dir negative cap refused");
+  eq(h.sa_last_errno(), 22n, "read_dir negative cap EINVAL");
+  eq(h.sa_std_fs_read_dir_entries(...put(api, "/dev"), 100n, 8192n), 0n,
+    "read_dir /dev");
+  eq(h.sa_fs_dir_entries_len(1n), 1n, "/dev one entry");
+  eq(h.sa_fs_dir_entries_entry(1n, 0n, 8192n, 8200n, 8208n), 0n, "/dev entry");
+  eq(dv().getBigInt64(8208, true), 2n, "urandom kind2");
 }
 
 console.log("host " + n + "/" + n + " ok");
