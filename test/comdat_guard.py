@@ -22,6 +22,10 @@ spec = importlib.util.spec_from_file_location(
 su = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(su)
 
+# 1 accepted shape plus 4 refusals: the total is pinned so a
+# dropped case fails the gate instead of passing it with fewer
+# constraints on the backend object shape.
+EXPECTED_TOTAL = 5
 passed, failed = 0, []
 
 
@@ -109,5 +113,10 @@ with tempfile.TemporaryDirectory() as td:
             got = False
         check(name, got == accept)
 
+if passed + len(failed) != EXPECTED_TOTAL:
+    failed.append("case total %d != %d"
+                  % (passed + len(failed), EXPECTED_TOTAL))
+    print("FAIL case total %d != %d"
+          % (passed + len(failed) - 1, EXPECTED_TOTAL))
 print("%d passed, %d failed" % (passed, len(failed)))
 sys.exit(1 if failed else 0)
