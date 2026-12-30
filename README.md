@@ -3257,6 +3257,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   记住物化时重放且 status 忽略、set_nonblocking 名为
   tcp_stream 实为通用 O_NONBLOCK 开关管道普通文件也走它
   任何非零 status 塌成 EBADF 9）
+- scripts/split_units_surface_audit.py 分单元切割面
+  （chunk 身份版本、object 守卫 section/heap 符号清单、
+  后端身份四字段与 SA_ 环境集、jobs 上限与 stamp 尾逐行钉死）
 - scripts/strerror_table_audit.py strerror 分表普查
   （运行时表 33 项与 Unix.error_message 附加表 36 项不重叠、
   并集恰覆盖 67 个命名 errno 加运行时独有 26/122、
