@@ -381,6 +381,24 @@ exactly per workflow: every comment line in order (ci 20,
 release 59, probe 43), so a comment claim cannot drift without
 going red here first.
 
+
+Yaml-structure shape added 2026-12-31 (next round): the pins
+above cover every shell, notes and comment line, but the YAML
+skeleton itself -- name/on/jobs/steps lines, step name/uses
+lines, and the run: | block-scalar indicators -- was only
+incidentally covered, as were blank lines, trailing
+whitespace and the final newline.  Red probe: run: | to
+run: |- in release and probe, a blank line added to ci,
+trailing space on a ci run line, and ci's final newline
+dropped each left the audit 178/178 green (run: > is caught
+only incidentally, as a shell redirect).  A chomping or
+folding drift changes what shell text GitHub actually runs
+while every shell-line pin still reads the same file.  Now
+pinned exactly per workflow: every non-comment line indented
+at most 8 outside heredoc bodies, in order (ci 23, release
+50, probe 44), plus the blank-line count, no trailing
+whitespace, no tab or CR, and exactly one final newline.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1547,6 +1565,43 @@ for label, code, want in (("ci", ci, CI_COMMENTS),
     check("%s comment lines exactly (%d)" % (label, len(want)),
           got == want, repr(got))
 
+
+
+# Yaml-structure shape (2026-12-31): see docstring.
+CI_STRUCTURE = ['name: ci', 'on:', '  push:', '    branches: [main]', '  pull_request:', 'env:', '  BACKEND_SHA: 81e801cf6f809bbcef576e6a47ba3d8b153c31bc', 'jobs:', '  gate:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 60', '    steps:', '      - uses: actions/checkout@v4', '      - name: Static audits', '        run: |', '      - name: Install OCaml 4.14.1 and dune', '        run: |', '      - name: Build the pinned bear backend', '        run: |', '      - name: Build ocaml-sa', '        run: dune build -j 2', '      - name: Full differential gate', '        run: ./test/run_tests.sh']
+REL_STRUCTURE = ['name: ococ-release', 'on:', '  push:', '    tags: ["ococ-*-sa-experimental*"]', '  workflow_dispatch:', '    inputs:', '      release_tag:', '        description: "Release tag（实验包，标 prerelease；已存在则覆盖 asset）"', '        required: true', '        default: "ococ-0.1.24-sa-experimental"', 'permissions:', '  contents: write', 'concurrency:', '  group: ococ-release', '  cancel-in-progress: false', 'env:', '  BACKEND_SHA: 81e801cf6f809bbcef576e6a47ba3d8b153c31bc', '  OCOC_SHA: ff080bfcf794142ae9da713e0fa14945eb7a9479', '  OCOC_TAG: v2.5.1-0.1.24', '  ASSET: opencode-ococ-0.1.24-ff080bf-ocaml-sa-linux-x86_64.xz', 'jobs:', '  build-and-release:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 120', '    steps:', '      - uses: actions/checkout@v4', '      - name: 机器读数（不猜 runner 规格）', '        run: |', '      - name: 装 OCaml 4.14.1、dune 和打包工具', '        run: |', '      - name: 编钉死的 bear 后端', '        run: |', '      - name: 编 ocaml-sa', '        run: |', '      - name: 拉 ococ 0.1.24（ff080bf 钉死）并摆成项目目录', '        run: |', '      - name: 全量编译（默认 FN_LIMIT 先试，确切撞拆分拒绝才用 4900 重编）', '        run: |', '      - name: 冒烟（help 和 version；serve 不在 CI 里验，理由见 release 说明）', '        run: |', '      - name: strip、xz -9、SHA256', '        run: |', '      - name: 写 release 说明（读数现填，已知问题写实）', '        run: |', '      - name: 用 GITHUB_TOKEN 发 release asset', '        env:', '        run: |', '      - name: 读数进 step summary', '        if: always()', '        run: |']
+PROBE_STRUCTURE = ['name: ococ-wasm-v2-probe', 'on:', '  push:', '    tags: ["ococ-wasm-v2-probe-*"]', '  workflow_dispatch:', 'permissions:', '  contents: read', 'concurrency:', '  group: ococ-wasm-v2-probe', '  cancel-in-progress: false', 'env:', '  BACKEND_SHA: 646edb7678f0a3da3a12e10515827229a2834380', '  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9', 'jobs:', '  build-and-run:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 120', '    steps:', '      - uses: actions/checkout@v4', '      - name: 机器读数（不猜 runner 规格）', '        run: |', '      - name: 装 OCaml 4.14.1、dune、Node 24', '        run: |', '      - uses: actions/setup-node@v4', '        with:', '      - run: node --version', '      - name: 编后端整合头并亲跑 test_wasm', '        run: |', '      - name: 编 ocaml-sa 前端', '        run: |', '      - name: 拉 ococ 194 平铺+补丁+catalog', '        run: |', '      - name: 前端出整份 SA（wasm profile v2）', '        run: |', '      - name: 后端 build-wasm（整合头默认形，strip-names）', '        run: |', '      - name: Node 跑 --version 与 --help（内存三读数）', '        run: |', '      - name: 读数进 step summary 并传 artifact', '        if: always()', '        run: |', '      - if: always()', '        uses: actions/upload-artifact@v4', '        with:']
+for label, code, want, blanks in (("ci", ci, CI_STRUCTURE, 8),
+                                  ("ococ-release", rel,
+                                   REL_STRUCTURE, 36),
+                                  ("ococ-wasm-v2-probe", probe,
+                                   PROBE_STRUCTURE, 14)):
+    got = []
+    inside = False
+    for line in code.splitlines():
+        stripped = line.strip()
+        if not inside and stripped.endswith("<<EOF"):
+            inside = True
+            continue
+        if inside:
+            if stripped == "EOF":
+                inside = False
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        if len(line) - len(line.lstrip(" ")) <= 8:
+            got.append(line)
+    check("%s yaml structure lines exactly (%d), blank %d, "
+          "no trailing ws/tab/CR, one final newline"
+          % (label, len(want), blanks),
+          got == want and not inside
+          and sum(1 for l in code.splitlines()
+                  if not l.strip()) == blanks
+          and all(l == l.rstrip() for l in code.splitlines())
+          and "\t" not in code and "\r" not in code
+          and code.endswith("\n")
+          and not code.endswith("\n\n"),
+          repr(got))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
