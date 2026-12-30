@@ -62,6 +62,7 @@ jobs:
           python3 scripts/shape_projection_surface_audit.py
           python3 scripts/reload_pass_surface_audit.py
           python3 scripts/prefix_scope_surface_audit.py
+          python3 scripts/aes_gcm_surface_audit.py
           python3 scripts/gc_gate_surface_audit.py
           python3 scripts/gc_pressure_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py

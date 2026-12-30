@@ -165,8 +165,16 @@ WANT = [
     "decode-bogus sqrequest: unknown dl decoder kind",
 ]
 
+# Pinned total: the probe prints and WANT shrinking together
+# must fail loudly, not pass with fewer checks ok.
+EXPECTED_TOTAL = 21
+
 
 def main():
+    if len(WANT) != EXPECTED_TOTAL:
+        print("FAIL aes-gcm case total %d != %d"
+              % (len(WANT), EXPECTED_TOTAL))
+        return 1
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     src = os.path.join(WORK, "aes_gcm_probe.ml")
