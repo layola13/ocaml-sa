@@ -32,6 +32,12 @@ Pinned, 2026-12-31:
   1 (red probe 2026-12-31: 0 functions in 0 files exited 0,
   so a cleaned or drifted _work turned the gate into a no-op
   while the suite stayed green);
+- coverage floors MIN_FILES = 100 and MIN_FUNCTIONS = 50000:
+  the zero-only check still passed on a single leftover .sa
+  (red probe 2026-12-31: 746 functions in 1 file exited 0,
+  against full runs of 161-164 files and 137872-151467
+  functions), so below-floor coverage prints the
+  checked-too-little FAIL with both counts and exits 1;
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/fn_size_surface_audit.py
@@ -125,11 +131,18 @@ check("summary line shape exact",
       and 'f"largest {worst[1]} at {worst[0]} lines '
           '({worst[2]}), "' in code
       and 'f"limit {LIMIT}")' in code)
-check("empty gate fails loudly exact",
-      "if not paths or not total:" in code
-      and 'print("fn-size: FAIL no generated .sa functions found "'
+check("coverage floors exact",
+      "MIN_FILES = 100" in code
+      and "MIN_FUNCTIONS = 50000" in code
+      and "137872-151467" in text)
+check("below-floor gate fails loudly exact",
+      "if len(paths) < MIN_FILES or total < MIN_FUNCTIONS:"
           in code
-      and '"under test/_work; the gate checked nothing")' in code
+      and 'print(f"fn-size: FAIL only {total} functions in "'
+          in code
+      and 'f"coverage floors {MIN_FUNCTIONS} functions / "'
+          in code
+      and 'f"to mean anything")' in code
       and code.count("return 1") == 1)
 check("exit shape exact",
       "return 1 if over else 0" in code

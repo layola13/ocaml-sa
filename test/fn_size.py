@@ -16,6 +16,17 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIMIT = 2000
+# Coverage floors: this gate runs at the end of run_tests.sh over
+# every .sa the run generated (122 corpus cases plus subdir
+# probes; full runs measured 161-164 files, 137872-151467
+# functions).  The old vacuity check only refused zero files or
+# zero functions, so a cleaned or drifted _work with a single
+# leftover .sa (746 functions, measured 2026-12-31) still exited
+# 0 while checking almost nothing.  Floors sit well under a full
+# run so corpus churn does not trip them, and far above a
+# leftover so shrinkage fails loudly instead of passing quietly.
+MIN_FILES = 100
+MIN_FUNCTIONS = 50000
 
 
 def functions(path):
@@ -56,9 +67,12 @@ def main():
     print(f"fn-size: {total} functions in {len(paths)} files, "
           f"largest {worst[1]} at {worst[0]} lines ({worst[2]}), "
           f"limit {LIMIT}")
-    if not paths or not total:
-        print("fn-size: FAIL no generated .sa functions found "
-              "under test/_work; the gate checked nothing")
+    if len(paths) < MIN_FILES or total < MIN_FUNCTIONS:
+        print(f"fn-size: FAIL only {total} functions in "
+              f"{len(paths)} files under test/_work, below the "
+              f"coverage floors {MIN_FUNCTIONS} functions / "
+              f"{MIN_FILES} files; the gate checked too little "
+              f"to mean anything")
         return 1
     return 1 if over else 0
 
