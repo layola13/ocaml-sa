@@ -152,13 +152,15 @@ jobs:
           export OCAML_SA_LD="$B/ld-wrap.sh"
           unset OCAML_SA_NO_FLOAT_UNBOX OCAML_SA_NO_CLOSURE_EXACT OCAML_SA_NO_GEN_COND
           start=$(date +%s)
+          set +e
           /usr/bin/time -v -o "$B/ococ.time" \
             ./compile.sh --separate --project "$B/src194" -o "$B/ococ.unstripped" \
             > "$B/build-ococ.log" 2>&1
           rc=$?
+          set -e
           echo "ococ rc=$rc wall=$(( $(date +%s) - start ))s"
           grep -E "separate:" "$B/build-ococ.log" || true
-          tail -5 "$B/build-ococ.log"
+          tail -50 "$B/build-ococ.log"
           grep -E "Maximum resident|Elapsed" "$B/ococ.time" || true
           [ $rc = 0 ] || exit $rc
           {
@@ -185,11 +187,13 @@ jobs:
                  SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
           export OCAML_SA_LD="$B/ld-wrap.sh"
           start=$(date +%s)
+          set +e
           ./compile.sh --project "$SQ" -o "$B/sqrequest.unstripped" \
             > "$B/build-sq.log" 2>&1
           rc=$?
+          set -e
           echo "sq rc=$rc wall=$(( $(date +%s) - start ))s"
-          tail -5 "$B/build-sq.log"
+          tail -50 "$B/build-sq.log"
           [ $rc = 0 ] || exit $rc
           cp "$B/sqrequest.unstripped" "$B/sqrequest"; strip "$B/sqrequest"
           echo "SQ_STRIP_BYTES=$(stat -c %s "$B/sqrequest")" >> "$B/readings.env"
@@ -239,6 +243,18 @@ jobs:
           tar -cJf "$B/ococ-v88-candidate.tar.xz" -C "$B/artifact" .
           ls -l "$B/ococ-v88-candidate.tar.xz"
           cat "$B/readings.env"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ococ-v88-logs
+          path: |
+            ${{ runner.temp }}/v88/readings.env
+            ${{ runner.temp }}/v88/build-ococ.log
+            ${{ runner.temp }}/v88/build-sq.log
+            ${{ runner.temp }}/v88/float_dot.out
+          retention-days: 7
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
