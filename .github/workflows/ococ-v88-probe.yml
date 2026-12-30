@@ -172,7 +172,7 @@ jobs:
           [ $rc = 0 ] || exit $rc
           ls -l "$B/ococ.single" "$B/ococ.single.sa"
           echo "OCOC_SA_BYTES=$(stat -c %s "$B/ococ.single.sa")" >> "$B/readings.env"
-          echo "OCOC_SINGLE_STRIP_BYTES=$(strip -o "$B/ococ.single.stripped" "$B/ococ.single" && stat -c %s "$B/ococ.single.stripped")" >> "$B/readings.env"
+          cp "$B/ococ.single" "$B/ococ.unstripped"
           # --c-float=on on the whole .sa fails in the backend
           # ("error: index out of bounds", run 52734755482) even
           # though ococ has zero dot sites; record it, do not
@@ -190,8 +190,7 @@ jobs:
           # (rc1, truncated to 4096B, run 52738683865); ship the
           # plain-ld single binary, strip 34,142,272B already
           # beats v0.1.87 34,940,888B.
-          cp "$B/ococ.single" "$B/ococ.unstripped"
-          cp "$B/ococ.single.stripped" "$B/ococ"
+          strip -o "$B/ococ" "$B/ococ.unstripped"
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
           ls -l "$B/ococ" "$B/ococ.unstripped"
