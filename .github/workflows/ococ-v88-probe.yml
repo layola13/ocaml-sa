@@ -191,22 +191,26 @@ jobs:
           # plain-ld single binary, strip 34,142,272B already
           # beats v0.1.87 34,940,888B.
           python3 - "$B" <<'PYEOF2'
-          import os, shutil, subprocess, sys, hashlib
-          B = sys.argv[1]
-          unstripped = os.path.join(B, "ococ.unstripped")
-          ococ = os.path.join(B, "ococ")
-          readings = open(os.path.join(B, "readings.env"), "a")
-          def note(k, v):
-              readings.write(f"{k}={v}\n"); readings.flush()
-          note("OCOC_UNSTRIPPED_BYTES", os.path.getsize(unstripped))
-          # GNU strip/objcopy/llvm-strip all rc1 on this binary
-          # (function-section headers); ship unstripped, measured.
-          if os.path.exists(ococ):
-              os.remove(ococ)
-          shutil.copyfile(unstripped, ococ)
-          os.chmod(ococ, 0o755)
-          note("OCOC_STRIP_BYTES", os.path.getsize(ococ))
-          note("OCOC_SHA256", hashlib.sha256(open(ococ, "rb").read()).hexdigest())
+          import os, shutil, subprocess, sys, hashlib, traceback
+          try:
+              B = sys.argv[1]
+              unstripped = os.path.join(B, "ococ.unstripped")
+              ococ = os.path.join(B, "ococ")
+              readings = open(os.path.join(B, "readings.env"), "a")
+              def note(k, v):
+                  readings.write(f"{k}={v}\n"); readings.flush()
+              note("OCOC_UNSTRIPPED_BYTES", os.path.getsize(unstripped))
+              # GNU strip/objcopy/llvm-strip all rc1 on this binary
+              # (function-section headers); ship unstripped, measured.
+              if os.path.exists(ococ):
+                  os.remove(ococ)
+              shutil.copyfile(unstripped, ococ)
+              os.chmod(ococ, 0o755)
+              note("OCOC_STRIP_BYTES", os.path.getsize(ococ))
+              note("OCOC_SHA256", hashlib.sha256(open(ococ, "rb").read()).hexdigest())
+          except Exception:
+              open(os.path.join(sys.argv[1],'readings.env'),'a').write('PYERR='+traceback.format_exc().replace(chr(10),' | ')+'\n')
+              raise
           PYEOF2
           ls -l "$B/ococ"
 
