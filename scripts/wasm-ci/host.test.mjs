@@ -205,8 +205,6 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   const h = makeOcamlSaHost(api, { writeOut: (s) => out.push(s), writeErr: (s) => err.push(s) });
   eq(h.sa_fd_close(99n), -1n, "poison errno EBADF");
   eq(h.sa_last_errno(), 9n, "errno poisoned to 9");
-  eq(h.sa_dup2(1n, 9n), -1, "stub sa_dup2 -1 i32");
-  eq(h.sa_last_errno(), 38n, "stub errno ENOSYS not stale");
   eq(h.sa_unix_fork(), -1, "stub fork -1");
   eq(h.sa_last_errno(), 38n, "stub fork ENOSYS");
   eq(h.sa_fs_rename(...put(api, "/a", 2048), ...put(api, "/b", 3072)), 1n, "rename missing status");
@@ -874,6 +872,113 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
     1n, "hard_link refused");
   eq(h.sa_last_errno(), 38n, "hard_link ENOSYS");
   eq(h.sa_std_fs_exists(...put(api, "/tmp/l")), 1n, "no link planted");
+}
+
+// dup2/fcntl/pipe/dup_raw: real descriptions on this face too
+// (were ENOSYS stubs while opfs-fs served them), negated-errno
+// i32 shapes, cloexec per-fd, offset shared by every alias.
+{
+  const api = fakeApi();
+  const out = [];
+  let feed = enc.encode("in!");
+  const h = makeOcamlSaHost(api, { writeOut: (s) => out.push(s),
+    writeErr: () => {},
+    readStdin: () => { const c = feed; feed = new Uint8Array(0); return c; } });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const open = (path, flags, custom = 0n) => {
+    const st = h.sa_std_fs_open_options(...put(api, path), flags, 0o644n, custom, 8192n);
+    return st === 0n ? Number(dv().getBigInt64(8192, true) - 1000000n) : null;
+  };
+  const readStr = (fd, cap) => {
+    const n = h.sa_fd_read(BigInt(fd), 4096n, BigInt(cap));
+    return n < 0n ? null : dec.decode(new Uint8Array(
+      api().instance.exports.memory.buffer).subarray(4096, 4096 + Number(n)));
+  };
+  const fd = open("/tmp/dup.txt", 7n);
+  eq(h.sa_fd_write(BigInt(fd), ...put(api, "hello")), 5n, "dup seed write");
+  eq(h.sa_std_fs_file_seek(BigInt(fd), 0n, 0n, 8200n), 0n, "dup seek0");
+  eq(h.sa_std_fd_dup_raw(BigInt(fd), 8192n), 0n, "dup_raw status");
+  const dup = Number(dv().getBigInt64(8192, true) - 1000000n);
+  ok(dup !== fd, "dup_raw new fd");
+  eq(readStr(fd, 2), "he", "read orig 2");
+  eq(readStr(dup, 3), "llo", "dup shares offset");
+  eq(h.sa_fd_close(BigInt(fd)), 0n, "close orig");
+  eq(h.sa_std_fs_file_seek(BigInt(dup), 0n, 0n, 8200n), 0n, "dup seek after close");
+  eq(readStr(dup, 5), "hello", "dup survives orig close");
+  eq(h.sa_std_fd_dup_raw(9999n, 8192n), 1n, "dup_raw bad fd status");
+  eq(h.sa_last_errno(), 9n, "dup_raw bad fd EBADF");
+  eq(h.sa_std_fd_dup_raw(BigInt(dup), 4194300n), 1n, "dup_raw bad out status");
+  eq(h.sa_last_errno(), 14n, "dup_raw bad out EFAULT");
+  // dup2 shapes + cloexec discipline.
+  eq(h.sa_dup2(-1, 40, 0), -9, "dup2 negative src -EBADF");
+  eq(h.sa_dup2(1, -1, 0), -9, "dup2 negative dst -EBADF");
+  eq(h.sa_dup2(1, 41, 999), -22, "dup2 junk flags -EINVAL");
+  eq(h.sa_dup2(9999, 9999, 0), 9999, "dup2 self flagless bad fd ok");
+  eq(h.sa_dup2(9999, 9999, 524288), -9, "dup2 self cloexec bad fd -EBADF");
+  eq(h.sa_dup2(dup, 42, 0), 42, "dup2 flagless");
+  eq(h.sa_fcntl(42, 1, 0n), 0, "dup2 flagless cloexec clear");
+  eq(h.sa_dup2(42, 42, 524288), 42, "dup2 self cloexec");
+  eq(h.sa_fcntl(42, 1, 0n), 1, "dup2 self cloexec set in place");
+  eq(h.sa_fcntl(-1, 2, 0n), -9, "fcntl negative fd -EBADF");
+  eq(h.sa_fcntl(42, 2, 7n), -22, "F_SETFD junk arg -EINVAL");
+  eq(h.sa_fcntl(42, 999, 0n), -22, "fcntl unknown cmd -EINVAL loud");
+  eq(h.sa_fcntl(42, 2, 0n), 0, "F_SETFD clear");
+  eq(h.sa_fcntl(42, 1, 0n), 0, "F_GETFD reads back clear");
+  const cfd = h.sa_fcntl(42, 1030, 50n);
+  ok(cfd >= 50, "F_DUPFD_CLOEXEC at/after arg");
+  eq(h.sa_fcntl(cfd, 1, 0n), 1, "F_DUPFD_CLOEXEC flag set");
+  eq(h.sa_fcntl(42, 1030, -1n), -22, "F_DUPFD_CLOEXEC negative arg -EINVAL");
+  // O_CLOEXEC at open is stored, plain open is clear.
+  const cx = open("/tmp/dup.txt", 1n, 524288n);
+  eq(h.sa_fcntl(cx, 1, 0n), 1, "open O_CLOEXEC stored");
+  const pl = open("/tmp/dup.txt", 1n);
+  eq(h.sa_fcntl(pl, 1, 0n), 0, "open plain cloexec clear");
+  // dup2 file onto stdout: writes land in the file, not stdout.
+  eq(h.sa_dup2(dup, 1, 0), 1, "dup2 file onto stdout");
+  eq(h.sa_std_fs_file_seek(1n, 0n, 5n, 8200n), 0n, "seek dup2 stdout");
+  eq(h.sa_fd_write(1n, ...put(api, "!", 2048)), 1n, "write fd1 after dup2");
+  eq(out.join(""), "", "dup2 stdout nothing on real stdout");
+  eq(h.sa_fd_close(1n), 0n, "close dup2 stdout");
+  eq(readStr(pl, 6), "hello!", "dup2 write landed in file");
+  // Stdio aliases: dup(1) writes out, dup(0) reads the feeder.
+  eq(h.sa_std_fd_dup_raw(1n, 8192n), 0n, "dup stdout status");
+  const outDup = Number(dv().getBigInt64(8192, true) - 1000000n);
+  eq(h.sa_fd_write(BigInt(outDup), ...put(api, "via-dup", 2048)), 7n, "write dup stdout");
+  eq(out.join(""), "via-dup", "dup stdout reached writeOut");
+  eq(h.sa_std_fd_dup_raw(0n, 8192n), 0n, "dup stdin status");
+  const inDup = Number(dv().getBigInt64(8192, true) - 1000000n);
+  eq(readStr(inDup, 3), "in!", "dup stdin reads feeder");
+  eq(h.sa_fstat(BigInt(outDup), 16384n), 0, "fstat dup stdout");
+  eq(dv().getInt32(16384 + 24, true), 0o020666, "fstat dup stdout char dev");
+  eq(h.sa_fchmod(BigInt(outDup), 0o600n), -22, "fchmod stdio -EINVAL");
+  // Pipe: direction, EOF shape, flag discipline, fstat/seek/sync.
+  eq(h.sa_pipe(8192n, 2048n), -22, "pipe NONBLOCK -EINVAL");
+  eq(h.sa_pipe(8192n, 999n), -22, "pipe junk flags -EINVAL");
+  eq(h.sa_pipe(4194300n, 0n), -14, "pipe bad out -EFAULT");
+  eq(h.sa_pipe(8192n, 524288n), 0, "pipe cloexec");
+  const rfd = dv().getInt32(8192, true), wfd = dv().getInt32(8196, true);
+  ok(rfd !== wfd, "pipe ends distinct");
+  eq(h.sa_fcntl(rfd, 1, 0n), 1, "pipe read cloexec");
+  eq(h.sa_fcntl(wfd, 1, 0n), 1, "pipe write cloexec");
+  eq(h.sa_fd_write(BigInt(wfd), ...put(api, "abc", 2048)), 3n, "pipe write");
+  eq(h.sa_fstat(BigInt(rfd), 16384n), 0, "fstat pipe");
+  eq(dv().getInt32(16384 + 24, true), 0o010644, "fstat pipe fifo mode");
+  eq(dv().getBigInt64(16384 + 48, true), 3n, "fstat pipe buffered size");
+  eq(readStr(rfd, 2), "ab", "pipe read 2");
+  eq(readStr(rfd, 2), "c", "pipe read rest");
+  eq(h.sa_fd_read(BigInt(rfd), 4096n, 2n), 0n, "pipe drained EOF 0");
+  eq(h.sa_fd_write(BigInt(rfd), ...put(api, "x", 2048)), -1n, "write pipe read end EBADF");
+  eq(h.sa_last_errno(), 9n, "write pipe read end errno");
+  eq(h.sa_fd_read(BigInt(wfd), 4096n, 2n), -1n, "read pipe write end EBADF");
+  eq(h.sa_std_fs_file_seek(BigInt(rfd), 0n, 0n, 8200n), 1n, "seek pipe refused");
+  eq(h.sa_last_errno(), 29n, "seek pipe ESPIPE");
+  eq(h.sa_fs_file_sync(BigInt(wfd)), 1n, "sync pipe refused");
+  eq(h.sa_last_errno(), 22n, "sync pipe EINVAL");
+  eq(h.sa_fchmod(BigInt(wfd), 0o600n), -22, "fchmod pipe -EINVAL");
+  // Rename with a pipe fd open must not trip on pathless descs.
+  eq(h.sa_fs_rename(...put(api, "/tmp/dup.txt"), ...put(api, "/tmp/dup2.txt", 2048)), 0n, "rename with pipe open");
+  eq(h.sa_fd_write(BigInt(wfd), ...put(api, "z", 2048)), 1n, "pipe still works after rename");
+  eq(readStr(rfd, 1), "z", "pipe read after rename");
 }
 
 console.log("host " + n + "/" + n + " ok");

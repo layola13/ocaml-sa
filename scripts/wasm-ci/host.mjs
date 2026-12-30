@@ -496,6 +496,29 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   syncEnviron();
   const fds = new Map(); let nextFd = 10;
+  // Per-descriptor close-on-exec and shared stdio descriptions
+  // (opfs-fs same contract): dup aliases the same open
+  // description -- offset included -- while cloexec is per-fd.
+  // Stdio descriptions are shared objects too, so dup(1) really
+  // aliases stdout instead of naming a file at path undefined.
+  const cloexec = new Set();
+  const stdioDesc = [0, 1, 2].map((n) => ({ stdio: n, pos: 0,
+    readable: n === 0, writable: n !== 0 }));
+  const MAX_FD = 1048576;
+  let pipeSeq = 0;
+  const allocFd = (entry) => {
+    const fd = nextFd++; fds.set(fd, entry);
+    cloexec.delete(fd); return fd;
+  };
+  // A dup2 target planted in the map wins over the stdio
+  // default for that number; closed stdio resolves to nothing.
+  const descFor = (fd) => {
+    if (!Number.isSafeInteger(fd) || fd < 0 || fd > MAX_FD)
+      return null;
+    if (fds.has(fd)) return fds.get(fd);
+    if (fd <= 2 && !stdioClosed.has(fd)) return stdioDesc[fd];
+    return null;
+  };
   // Permission bits are real state (opfs-fs stores them the same
   // way): mkdir/open createMode used to be dropped and stat
   // answered 755/644 forever, so chmod/access had nothing true
@@ -645,8 +668,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0;
     },
     sa_fchmod: (fd, mode) => {
-      const f=fds.get(Number(fd));
+      const f=descFor(Number(fd));
       if(!f||f.pathOnly){ setErr(E.EBADF); return -E.EBADF; }
+      if(f.stdio!==undefined||f.pipe){ setErr(E.EINVAL); return -E.EINVAL; }
       if(f.path==="/dev/urandom"){ setErr(E.EINVAL); return -E.EINVAL; }
       const m=Number(mode);
       if(!Number.isSafeInteger(m)||m<0){ setErr(E.EINVAL); return -E.EINVAL; }
@@ -656,23 +680,28 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0;
     },
     sa_fstat: (fd, out) => {
-      const n=Number(fd), f=fds.get(n);
-      if(f) return statInto(f.path, out);
-      // Stdio is a char device; a closed stdio fd is EBADF, as
-      // is any other unknown/negative fd (opfs-fs descFor).
-      if((n===0||n===1||n===2)&&!stdioClosed.has(n)){
-        if(!bufOk(out,144)) return -E.EFAULT;
-        const dv=new DataView(getApi().instance.exports.memory.buffer);
-        const o=Number(out);
-        for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
-        dv.setBigInt64(o+8, BigInt(3+n), true); // ino
-        dv.setBigInt64(o+16, 1n, true); // nlink
+      const f=descFor(Number(fd));
+      if(!f){ setErr(E.EBADF); return -E.EBADF; }
+      if(f.path) return statInto(f.path, out);
+      // Stdio is a char device, a pipe is a fifo whose size is
+      // the buffered byte count (opfs-fs shapes); a closed
+      // stdio fd already resolved to nothing above.
+      if(!bufOk(out,144)) return -E.EFAULT;
+      const dv=new DataView(getApi().instance.exports.memory.buffer);
+      const o=Number(out);
+      for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
+      dv.setBigInt64(o+16, 1n, true); // nlink
+      dv.setInt32(o+28, procId.uid, true);
+      dv.setInt32(o+32, procId.gid, true);
+      if(f.pipe){
+        dv.setBigInt64(o+8, BigInt(1000+f.pipe.id), true); // ino
+        dv.setInt32(o+24, 0o010644, true); // fifo
+        dv.setBigInt64(o+48, BigInt(f.pipe.buf.length), true);
+      } else {
+        dv.setBigInt64(o+8, BigInt(3+f.stdio), true); // ino
         dv.setInt32(o+24, 0o020666, true); // char device
-        dv.setInt32(o+28, procId.uid, true);
-        dv.setInt32(o+32, procId.gid, true);
-        return 0;
       }
-      setErr(E.EBADF); return -E.EBADF;
+      return 0;
     },
     // Rename/set-times/truncate/sync were ENOSYS stubs on this
     // face (answering -1n, the wrong shape for this status
@@ -728,7 +757,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
           cwd=to+cwd.slice(from.length);
       }
       for(const f of fds.values())
-        if(f.path===from||f.path.startsWith(from+"/"))
+        if(f.path&&(f.path===from||f.path.startsWith(from+"/")))
           f.path=to+f.path.slice(from.length);
       writeErr("[fs] rename "+from+" -> "+to+"\n");
       return 0n;
@@ -751,8 +780,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_fs_symlink: () => { setErr(E.ENOSYS); return 1n; },
     sa_fs_hard_link: () => { setErr(E.ENOSYS); return 1n; },
     sa_fs_file_truncate: (fd, newSize) => {
-      const f=fds.get(Number(fd));
-      if(!f||f.pathOnly||f.dir||f.path==="/dev/urandom"||!f.writable){
+      const f=descFor(Number(fd));
+      if(!f||f.pathOnly||f.dir||f.pipe||f.stdio!==undefined
+          ||f.path==="/dev/urandom"||!f.writable){
         setErr(E.EBADF); return 1n;
       }
       if(!files.has(f.path)){ setErr(E.EBADF); return 1n; }
@@ -769,13 +799,17 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0n;
     },
     sa_fs_file_sync: (fd) => {
-      const f=fds.get(Number(fd));
+      const f=descFor(Number(fd));
       // Stdio/unknown/path-only descriptions refuse EBADF;
-      // urandom EINVAL; a real file or dir is already durable
-      // in memory, so sync is a true no-op success (opfs-fs
-      // flushes its sync handle the same way).
-      if(!f||f.pathOnly){ setErr(E.EBADF); return 1n; }
-      if(f.path==="/dev/urandom"){ setErr(E.EINVAL); return 1n; }
+      // pipe/urandom EINVAL; a real file or dir is already
+      // durable in memory, so sync is a true no-op success
+      // (opfs-fs flushes its sync handle the same way).
+      if(!f||f.pathOnly||f.stdio!==undefined){
+        setErr(E.EBADF); return 1n;
+      }
+      if(f.pipe||f.path==="/dev/urandom"){
+        setErr(E.EINVAL); return 1n;
+      }
       return 0n;
     },
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
@@ -810,6 +844,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       const isDir=dirs.has(p);
       const finish=(desc)=>{
         const fd=nextFd++; fds.set(fd,desc);
+        // O_CLOEXEC was accepted and dropped; store it so
+        // fcntl F_GETFD answers the truth (opfs-fs same).
+        if(cu&CUSTOM.O_CLOEXEC) cloexec.add(fd);
+        else cloexec.delete(fd);
         new DataView(getApi().instance.exports.memory.buffer)
           .setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
         return 0n;
@@ -888,15 +926,14 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0n;
     },
     sa_fd_read: (fd, buf, cap) => {
+      const f=descFor(Number(fd));
       // Stdin on this face: pre-fed bytes via opts.readStdin,
       // EOF (0) when the queue is empty or no feeder was given --
-      // the opfs-fs shape. It used to fall into the file table,
-      // miss, and answer EBADF for every stdin read, and
-      // opts.readStdin was silently ignored unless makeFs was
-      // supplied. A chunk larger than cap keeps its remainder
-      // here instead of being dropped. Closed stdin is EBADF.
-      if (Number(fd) === 0) {
-        if (stdioClosed.has(0)) { setErr(E.EBADF); return -1n; }
+      // the opfs-fs shape. A chunk larger than cap keeps its
+      // remainder here instead of being dropped. A description
+      // dup2-planted onto fd 0 wins over the stdin default, and
+      // a dup of stdin reads the same queue.
+      if (f && f.stdio === 0) {
         const capN = Number(cap);
         if (!Number.isSafeInteger(capN) || capN < 0) { setErr(E.EINVAL); return -1n; }
         if (!bufOk(buf, capN)) { setErr(E.EFAULT); return -1n; }
@@ -911,7 +948,16 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         stdinBuf = stdinBuf.subarray(n);
         return BigInt(n);
       }
-      const f=fds.get(Number(fd));
+      if (f && f.pipe) {
+        if (f.pipeEnd !== "read") { setErr(E.EBADF); return -1n; }
+        const capN = Number(cap);
+        if (!Number.isSafeInteger(capN) || capN < 0) { setErr(E.EINVAL); return -1n; }
+        if (!bufOk(buf, capN)) { setErr(E.EFAULT); return -1n; }
+        const n = Math.min(capN, f.pipe.buf.length);
+        if (n > 0) mem().set(f.pipe.buf.subarray(0, n), Number(buf));
+        f.pipe.buf = f.pipe.buf.slice(n);
+        return BigInt(n); // 0 when drained (EOF shape, opfs-fs)
+      }
       // A directory fd is not an empty file: reading it used to
       // answer 0 (fake EOF). opfs-fs answers EBADF. Access mode
       // is real too: a write-only (or O_PATH) description does
@@ -940,9 +986,11 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // matches opfs-fs: 0 success with position in outPos, 1n
     // failure with errno set.
     sa_std_fs_file_seek: (fd, whence, off, outPos) => {
-      const f=fds.get(Number(fd));
+      const f=descFor(Number(fd));
       if(!f||f.dir||f.pathOnly){setErr(E.EBADF);return 1n;}
-      if(f.path==="/dev/urandom"){setErr(E.ESPIPE);return 1n;}
+      if(f.pipe||f.stdio!==undefined||f.path==="/dev/urandom"){
+        setErr(E.ESPIPE);return 1n;
+      }
       const w=Number(whence), o=Number(off);
       if(w!==0&&w!==1&&w!==2){setErr(E.EINVAL);return 1n;}
       if(!Number.isSafeInteger(o)){setErr(E.EINVAL);return 1n;}
@@ -957,16 +1005,101 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     },
     sa_fd_close: (fd) => {
       const n=Number(fd);
-      // Only real stdio closes clean, and only once: the old
-      // <=2 test accepted every negative fd, and a second close
-      // (or a write after close) faked success on a dead fd.
-      // opfs-fs tracks closed stdio the same way.
-      if (n===0||n===1||n===2) {
-        if (stdioClosed.has(n)) { setErr(E.EBADF); return -1n; }
-        stdioClosed.add(n); return 0n;
+      // A description planted on a stdio number by dup2 closes
+      // from the map, not by marking stdio closed and leaking
+      // the entry. Only real stdio closes clean, and only
+      // once: the old <=2 test accepted every negative fd, and
+      // a second close faked success on a dead fd.
+      if (fds.delete(n)) { cloexec.delete(n); return 0n; }
+      if ((n===0||n===1||n===2) && !stdioClosed.has(n)) {
+        stdioClosed.add(n); cloexec.delete(n); return 0n;
       }
-      if (!fds.delete(n)) { setErr(E.EBADF); return -1n; }
+      setErr(E.EBADF); return -1n;
+    },
+    // dup2/fcntl/pipe/dup_raw were ENOSYS stubs on this face
+    // while opfs-fs served them for real, so Unix.dup/dup2/
+    // pipe and cloexec handling could never work on the
+    // CI/server host. Shapes mirror opfs-fs: dup_raw is
+    // status+errno with the handle (fd+1000000) through out,
+    // dup2/fcntl/pipe are negated-errno i32 (errno mirrored).
+    // Dup aliases the same open description, offset included.
+    sa_std_fd_dup_raw: (fd, outHandle) => {
+      const src=descFor(Number(fd));
+      if(!src){ setErr(E.EBADF); return 1n; }
+      if(!bufOk(outHandle,8)){ setErr(E.EFAULT); return 1n; }
+      const nfd=allocFd(src);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outHandle), BigInt(nfd+1000000), true);
       return 0n;
+    },
+    sa_dup2: (oldfd, newfd, flags) => {
+      oldfd=Number(oldfd); newfd=Number(newfd);
+      const fl=Number(flags ?? 0);
+      const nfail=(e)=>{ setErr(e); return -e; };
+      if(fl!==0&&fl!==524288) return nfail(E.EINVAL); // O_CLOEXEC
+      if(!Number.isSafeInteger(newfd)||newfd<0||newfd>MAX_FD)
+        return nfail(E.EBADF);
+      if(oldfd===newfd){
+        // Flagless self-dup succeeds even for a bad descriptor
+        // (stock edge, opfs-fs same); naming cloexec judges
+        // the descriptor and sets the flag in place.
+        if(fl===0) return newfd;
+        if(!descFor(oldfd)) return nfail(E.EBADF);
+        cloexec.add(newfd);
+        return newfd;
+      }
+      const src=descFor(oldfd);
+      if(!src) return nfail(E.EBADF);
+      fds.set(newfd,src);
+      stdioClosed.delete(newfd);
+      if(fl===524288) cloexec.add(newfd); else cloexec.delete(newfd);
+      if(newfd>=nextFd) nextFd=newfd+1;
+      return newfd;
+    },
+    sa_fcntl: (fd, cmd, arg) => {
+      fd=Number(fd);
+      const src=descFor(fd);
+      const nfail=(e)=>{ setErr(e); return -e; };
+      if(!src) return nfail(E.EBADF);
+      const c=Number(cmd), a=Number(arg);
+      if(c===2){ // F_SETFD
+        if(a!==0&&a!==1) return nfail(E.EINVAL);
+        if(a) cloexec.add(fd); else cloexec.delete(fd);
+        return 0;
+      }
+      if(c===1) return cloexec.has(fd)?1:0; // F_GETFD
+      if(c===1030){ // F_DUPFD_CLOEXEC
+        if(!Number.isSafeInteger(a)||a<0||a>MAX_FD)
+          return nfail(E.EINVAL);
+        let nfd=a;
+        while(fds.has(nfd)||(nfd<=2&&!stdioClosed.has(nfd))) nfd++;
+        if(nfd>MAX_FD) return nfail(E.EINVAL);
+        fds.set(nfd,src);
+        stdioClosed.delete(nfd);
+        cloexec.add(nfd);
+        if(nfd>=nextFd) nextFd=nfd+1;
+        return nfd;
+      }
+      return nfail(E.EINVAL); // loud, not fake success
+    },
+    sa_pipe: (out, flags) => {
+      const fl=Number(flags ?? 0);
+      const nfail=(e)=>{ setErr(e); return -e; };
+      // NONBLOCK pipe reads cannot be honored synchronously;
+      // unknown bits likewise refuse instead of being dropped.
+      if(fl&2048) return nfail(E.EINVAL); // O_NONBLOCK
+      if(fl&~524288) return nfail(E.EINVAL); // only O_CLOEXEC
+      if(!bufOk(out,8)) return nfail(E.EFAULT);
+      const pipe={buf:new Uint8Array(0),id:pipeSeq++};
+      const r=allocFd({pipe,pipeEnd:"read",
+        readable:true,writable:false});
+      const w=allocFd({pipe,pipeEnd:"write",
+        readable:false,writable:true});
+      if(fl&524288){ cloexec.add(r); cloexec.add(w); }
+      const view=new DataView(getApi().instance.exports.memory.buffer);
+      view.setInt32(Number(out),r,true);
+      view.setInt32(Number(out)+4,w,true);
+      return 0;
     },
   });
   function statInto(p, out){
@@ -1003,6 +1136,19 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const lenN=Number(len);
     if(f&&(!Number.isSafeInteger(lenN)||lenN<0)){ setErr(E.EINVAL); return -1n; }
     if(f&&!bufOk(buf,lenN)){ setErr(E.EFAULT); return -1n; }
+    if(f&&f.stdio!==undefined) return origWrite(f.stdio,buf,len);
+    if(f&&f.pipe){
+      if(f.pipeEnd!=="write"){ setErr(E.EBADF); return -1n; }
+      // Same 256MiB growth cap as truncate: repeated writes
+      // must not be an unbounded host allocation.
+      if(f.pipe.buf.length+lenN>256*1024*1024){
+        setErr(E.EFBIG); return -1n;
+      }
+      const data=readBytes(buf,lenN);
+      const nb=new Uint8Array(f.pipe.buf.length+data.length);
+      nb.set(f.pipe.buf); nb.set(data,f.pipe.buf.length);
+      f.pipe.buf=nb; return BigInt(lenN);
+    }
     if(!f) {
       // stdio only: an unknown fd must not fake success on stdout
       // (opfs-fs answers EBADF the same way), and neither may a
