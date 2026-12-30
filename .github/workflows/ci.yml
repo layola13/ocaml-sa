@@ -309,6 +309,7 @@ jobs:
           python3 scripts/python_call_surface_audit.py
           python3 scripts/python_source_surface_audit.py
           python3 scripts/readable_names_claim_audit.py
+          python3 scripts/readable_names_surface_audit.py
           python3 scripts/readings_account_surface_audit.py
           python3 scripts/readings_account_wiring_audit.py
           python3 scripts/readme_feature_pointer_claim_audit.py

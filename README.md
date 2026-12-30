@@ -3212,6 +3212,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （.py 普查与三树分布、蛇形命名、连字符例外两件、无包标记与字节码）
 - scripts/readable_names_claim_audit.py readable-names 开关
   声称与前端一致
+- scripts/readable_names_surface_audit.py test/readable_names
+  开关验收面（默认无长拼写、readable 无短拼写、字面量不展开、
+  无 split index、separate 构建运行逐行钉）
 - scripts/readings_account_surface_audit.py readings 对账面
   （容差/标量清单/拒绝形状逐行钉，self-test 盲区红探针）
 - scripts/readings_account_wiring_audit.py readings 对账自测接线
