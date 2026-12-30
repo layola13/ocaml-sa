@@ -773,6 +773,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （corpus/neg/uncaught/projects/examples 与 stock 字节对比、
   WANT 22 条诊断、snapshot 字节相同、32 个 python harness 名册、
   末尾 fail 门逐行钉）
+- scripts/wasm_ci_node_tests_audit.py wasm-ci node 测试接线
+  （host/entry/run-mem-lib 三测试名册与 n/n 汇总、ci.yml
+  setup-node 24 一次、三测试在静态步各跑一次逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
