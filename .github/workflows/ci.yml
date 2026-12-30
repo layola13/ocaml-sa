@@ -85,6 +85,7 @@ jobs:
           python3 scripts/fork_spawn_pipe_close_contract_audit.py
           python3 scripts/fs_path_contract_audit.py
           python3 scripts/frontend_cache_audit.py
+          python3 scripts/frontend_cache_surface_audit.py
           python3 scripts/gate_coverage_audit.py
           python3 scripts/gc_claim_audit.py
           python3 scripts/gc_runtime_knob_claim_audit.py

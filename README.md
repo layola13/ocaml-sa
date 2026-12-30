@@ -1170,6 +1170,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   144 字节内核布局、read_link 512 截断与 canonicalize 坏链
   原样回两静默角明示）
 - scripts/frontend_cache_audit.py 前端缓存键看见前端读的一切
+- scripts/frontend_cache_surface_audit.py 前端缓存承重面
+  （key 构成/stamp tail/退出形状逐行钉，漂移红探针）
 - scripts/gate_coverage_audit.py 每个测试在门禁里或明示手工
 - scripts/gc_claim_audit.py GC 形状与 Gc.get/set 声称与实现一致
 - scripts/gc_runtime_knob_claim_audit.py 十三个 GC 运行时
