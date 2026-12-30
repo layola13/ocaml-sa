@@ -31,6 +31,10 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_spawn")
 passed, failed = 0, []
+# 2 census + 35 CASES + 9 plan + cfg-size + sa-identical +
+# no-spawn-extern + runtime build/match: a dropped check must
+# fail the total, not silently shrink the disabled claim.
+EXPECTED_TOTAL = 51
 
 
 def check(name, ok, detail=""):
@@ -524,6 +528,8 @@ def main():
               and got.returncode == ref.returncode,
               "stock=%r ours=%r stderr=%r/%r" % (ref.stdout, got.stdout,
                                                   ref.stderr, got.stderr))
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("check-total-%d" % (passed + len(failed)))
     print("spawn-disabled: %d passed, %d failed%s"
           % (passed, len(failed), ("; " + ",".join(failed)) if failed else ""))
     return 1 if failed else 0

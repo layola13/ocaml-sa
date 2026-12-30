@@ -35,6 +35,9 @@ Pinned, 2026-12-31:
 - runtime differential vs stock ocaml unix.cma: stdout,
   stderr and exit code all equal, silent 127 included in
   the runtime program shape;
+- EXPECTED_TOTAL = 51 count gate (2 census + 35 CASES +
+  9 plan + cfg-size/sa-identical/no-spawn/runtime pair)
+  so a dropped check fails the total at runtime;
 - summary shape and failure exit exact;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -195,6 +198,11 @@ check("runtime stock differential exact",
       and 'got.stdout == ref.stdout and got.stderr == '
           'ref.stderr' in code
       and 'and got.returncode == ref.returncode,' in code)
+check("count gate total exact",
+      "EXPECTED_TOTAL = 51" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("check-total-%d" % '
+          '(passed + len(failed)))' in code)
 check("summary and exit exact",
       'print("spawn-disabled: %d passed, %d failed%s"' in code
       and "return 1 if failed else 0" in code
