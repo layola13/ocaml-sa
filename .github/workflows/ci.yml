@@ -411,6 +411,11 @@ jobs:
             libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3
           ocamlc -version
           dune --version
+          # The gate's stock reference is 4.14.1 by claim; assert
+          # it like the release/probe workflows do, so a runner
+          # image OCaml bump goes red instead of silently
+          # re-basing every differential reading.
+          test "$(ocamlc -version)" = "4.14.1"
 
       - name: Build the pinned bear backend
         run: |

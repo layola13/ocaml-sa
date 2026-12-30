@@ -46,6 +46,34 @@ Pinned, 2026-12-28, probe added 2026-12-30:
   heads, never a branch name or short sha;
 - README's scripts index lists this audit; ci.yml runs it.
 
+Body invariants added 2026-12-30 (ci/release silent-success
+audit): the surface pins above say when a workflow runs and
+with what permission, but nothing pinned whether a failing
+step can be swallowed inside the body.  ci had no
+continue-on-error, no shell: override (so GitHub's default
+bash -eo pipefail is what makes a red audit or gate step fail
+the job), no || true, no if:, and no secrets reference, yet
+none of that was pinned; and ci only printed ocamlc -version
+without asserting 4.14.1, unlike release and the probe, so a
+runner-image OCaml bump would have silently re-based the
+differential gate's stock reference.  Now pinned:
+- neither ci nor release carries continue-on-error, a shell:
+  override, or set +e;
+- ci's step names are exactly the five claimed, ending in the
+  full differential gate running ./test/run_tests.sh, with no
+  || true, no if:, no secrets, and exactly one
+  test "$(ocamlc -version)" = "4.14.1" assertion;
+- release's step names are exactly the eleven claimed, nine
+  steps open with set -euo pipefail and the compile step with
+  set -uo pipefail (it captures rc itself), the only if: is
+  always() on the final summary step, the only secret is
+  GITHUB_TOKEN, exit codes are exactly 1, 1, 2, the 4.14.1
+  assertion appears once, and the nine || true lines are
+  exactly the informational ones inventoried below (diff
+  display, time/separate/fn-warning greps, file display,
+  optional readings cats) -- a new || true anywhere else goes
+  red until a human reviews what failure it swallows.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -179,6 +207,76 @@ for var in ("BACKEND_SHA", "OCOC_SHA"):
           len(vals) == 1
           and re.fullmatch(r"[0-9a-f]{40}", vals[0]) is not None,
           str(vals))
+
+rel_code = "\n".join(line for line in rel.splitlines()
+                     if not line.strip().startswith("#"))
+for label, code in (("ci", ci_code), ("ococ-release", rel_code)):
+    check("%s body cannot swallow a step failure" % label,
+          "continue-on-error" not in code
+          and not re.search(r"^\s+shell:", code, re.M)
+          and "set +e" not in code)
+
+ci_steps = re.findall(r"^\s+- name: (.+)$", ci, re.M)
+check("ci steps exactly the five claimed, gate last",
+      ci_steps == ["Static audits",
+                   "Install OCaml 4.14.1 and dune",
+                   "Build the pinned bear backend",
+                   "Build ocaml-sa",
+                   "Full differential gate"]
+      and "run: ./test/run_tests.sh" in ci,
+      repr(ci_steps))
+check("ci body has no || true, no if:, no secrets",
+      "|| true" not in ci_code
+      and not re.search(r"^\s+if:", ci_code, re.M)
+      and "secrets." not in ci_code)
+check("ci asserts stock OCaml is exactly 4.14.1 once",
+      ci_code.count('test "$(ocamlc -version)" = "4.14.1"') == 1)
+
+rel_steps = re.findall(r"^\s+- name: (.+)$", rel, re.M)
+check("release steps exactly the eleven claimed",
+      rel_steps == ["机器读数（不猜 runner 规格）",
+                    "装 OCaml 4.14.1、dune 和打包工具",
+                    "编钉死的 bear 后端",
+                    "编 ocaml-sa",
+                    "拉 ococ 0.1.24（ff080bf 钉死）并摆成项目目录",
+                    "全量编译（默认 FN_LIMIT 先试，确切撞拆分拒绝才用 4900 重编）",
+                    "冒烟（help 和 version；serve 不在 CI 里验，理由见 release 说明）",
+                    "strip、xz -9、SHA256",
+                    "写 release 说明（读数现填，已知问题写实）",
+                    "用 GITHUB_TOKEN 发 release asset",
+                    "读数进 step summary"],
+      repr(rel_steps))
+check("release set lines: nine -euo, compile step -uo",
+      len(re.findall(r"^\s+set -euo pipefail$", rel, re.M)) == 9
+      and len(re.findall(r"^\s+set -uo pipefail$", rel, re.M)) == 1)
+check("release only if: is always() on the summary step",
+      re.findall(r"^\s+if: (.+)$", rel, re.M) == ["always()"]
+      and rel_steps[-1] == "读数进 step summary")
+check("release only secret is GITHUB_TOKEN, once",
+      re.findall(r"secrets\.([A-Z_]+)", rel_code)
+      == ["GITHUB_TOKEN"])
+check("release exit codes exactly 1, 1, 2",
+      sorted(re.findall(r"\bexit ([0-9]+)\b", rel_code))
+      == ["1", "1", "2"],
+      str(re.findall(r"\bexit ([0-9]+)\b", rel_code)))
+check("release asserts stock OCaml is exactly 4.14.1 once",
+      rel_code.count('test "$(ocamlc -version)" = "4.14.1"') == 1)
+check("release || true lines exactly the nine informational",
+      [line.strip() for line in rel_code.splitlines()
+       if "|| true" in line]
+      == ['diff bin/main.ml "$B/src/main.ml" || true',
+          'grep -E "Maximum resident|Elapsed" "$B/$log.time" || true',
+          'grep "ocaml-sa: separate:" "$B/$FINAL.log"'
+          ' > "$B/separate-line.txt" || true',
+          'grep "fn-size-guard" "$B/$FINAL.log"'
+          ' > "$B/fn-warnings.txt" || true',
+          'file "$B/opencode" || true',
+          'WARNINGS=$(cat "$B/fn-warnings.txt" 2>/dev/null || true)',
+          'SEPARATE=$(cat "$B/separate-line.txt" 2>/dev/null || true)',
+          'cat "$B/separate-line.txt" 2>/dev/null || true',
+          'cat "$B/fn-warnings.txt" 2>/dev/null || true'],
+      repr([line.strip() for line in rel_code.splitlines()
+            if "|| true" in line]))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
