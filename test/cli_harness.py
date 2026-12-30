@@ -44,6 +44,12 @@ RUNS = {
     "top_words": [["a.txt"], ["-n", "3", "notes.txt"], ["--version"], ["-help"]],
 }
 
+# Roster totals, pinned so a deleted program or run cannot shrink
+# the gate silently: 6 programs, 14 runs (wc 2 + log_filter 3 +
+# csv_sum 1 + tree 1 + replace 3 + top_words 4).
+EXPECTED_PROGRAMS = 6
+EXPECTED_RUNS = 14
+
 
 def sandbox(path):
     shutil.rmtree(path, ignore_errors=True)
@@ -63,6 +69,11 @@ def tree(path):
 
 
 def main():
+    total_runs = sum(len(v) for v in RUNS.values())
+    if len(RUNS) != EXPECTED_PROGRAMS or total_runs != EXPECTED_RUNS:
+        print(f"cli: FAIL roster {len(RUNS)} programs/{total_runs} runs, "
+              f"expected {EXPECTED_PROGRAMS}/{EXPECTED_RUNS}")
+        return 1
     os.makedirs(WORK, exist_ok=True)
     programs = sorted(RUNS)
     runs = failed = 0

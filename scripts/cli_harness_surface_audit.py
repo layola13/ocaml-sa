@@ -28,6 +28,12 @@ Pinned, 2026-12-31:
   both streams, and the compared tuple is exactly (stdout,
   stderr, returncode, tree);
 - a mismatch counts failed and diffs the four labelled parts;
+- roster count gate: EXPECTED_PROGRAMS=6 and EXPECTED_RUNS=14
+  (wc 2 + log_filter 3 + csv_sum 1 + tree 1 + replace 3 +
+  top_words 4), checked in main() before any build so a deleted
+  program or run fails at runtime, not only in this audit (red
+  probe 2026-12-31: deleting the top_words --version run left
+  13 runs, py_compile clean, and no runtime total to trip);
 - summary line and return 1 if failed else 0; __main__ guard;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -148,6 +154,14 @@ check("compared tuple is stdout/stderr/exit/tree, PROG-normalised",
 check("mismatch diffs four labelled parts exact",
       'for what, a, b in zip(("stdout", "stderr", "exit", "tree"),' in code
       and 'print(f"  {name} {args}: differs")' in code)
+check("roster count gate exact",
+      assigns.get("EXPECTED_PROGRAMS") == 6
+      and assigns.get("EXPECTED_RUNS") == 14
+      and "total_runs = sum(len(v) for v in RUNS.values())" in code
+      and "if len(RUNS) != EXPECTED_PROGRAMS or "
+          "total_runs != EXPECTED_RUNS:" in code
+      and 'print(f"cli: FAIL roster {len(RUNS)} programs/'
+          '{total_runs} runs, "' in code)
 check("summary and exit shape exact",
       'print(f"cli: {len(programs)} programs, {runs} runs against '
       'stock, "' in code
