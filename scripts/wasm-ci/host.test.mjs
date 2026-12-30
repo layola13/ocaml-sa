@@ -296,4 +296,88 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_fs_remove_dir(...put(api, "tmp/sub")), 0n, "rmdir relative nested");
 }
 
+// Signal face: real mask/pending/dispositions. sigprocmask
+// writes the old mask and moves the real one, uncatchable and
+// out-of-range signums refuse -EINVAL, alarm expiry lands in
+// pending (held while blocked, released on unblock), and
+// sigpending exists at all.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const oldMask = () => dv().getBigUint64(8192, true);
+  const SIGTERM_BIT = 1n << 14n, SIGALRM_BIT = 1n << 13n; // bit signum-1
+  dv().setBigUint64(8192, 12345n, true);
+  eq(h.sa_sigprocmask(0, SIGTERM_BIT, 8192n), 0, "sigprocmask block status");
+  eq(oldMask(), 0n, "sigprocmask old mask written (was empty)");
+  eq(h.sa_sigprocmask(0, SIGALRM_BIT, 8192n), 0, "sigprocmask block second");
+  eq(oldMask(), SIGTERM_BIT, "sigprocmask old mask is previous blocked set");
+  eq(h.sa_sigprocmask(1, SIGTERM_BIT, 8192n), 0, "sigprocmask unblock");
+  eq(oldMask(), SIGTERM_BIT | SIGALRM_BIT, "old mask before unblock");
+  eq(h.sa_sigprocmask(2, 0n, 8192n), 0, "sigprocmask setmask empty");
+  eq(oldMask(), SIGALRM_BIT, "old mask before setmask");
+  eq(h.sa_sigprocmask(99, 0n, 8192n), -22, "sigprocmask bad how -EINVAL");
+  eq(h.sa_last_errno(), 22n, "sigprocmask bad how errno mirror");
+  eq(h.sa_sigprocmask(0, SIGTERM_BIT, 4194300n), -14, "sigprocmask old OOB -EFAULT");
+  eq(h.sa_sigprocmask(2, 0n, 8192n), 0, "mask unchanged after EFAULT probe");
+  eq(oldMask(), 0n, "EFAULT call did not move the mask");
+  // SIGKILL/SIGSTOP bits drop silently, kernel-style.
+  eq(h.sa_sigprocmask(0, (1n << 8n) | (1n << 18n) | SIGTERM_BIT, 8192n), 0, "block kill/stop/term");
+  eq(h.sa_sigprocmask(2, 0n, 8192n), 0, "read back mask");
+  eq(oldMask(), SIGTERM_BIT, "kill/stop bits dropped, term kept");
+
+  // Dispositions: uncatchable and bogus signums refuse.
+  eq(h.sa_signal_watch(9n), -22n, "watch SIGKILL -EINVAL");
+  eq(h.sa_signal_watch(19n), -22n, "watch SIGSTOP -EINVAL");
+  eq(h.sa_signal_watch(32n), -22n, "watch glibc 32 -EINVAL");
+  eq(h.sa_signal_watch(999n), -22n, "watch 999 -EINVAL");
+  eq(h.sa_signal_ignore(0n), -22n, "ignore 0 -EINVAL");
+  eq(h.sa_signal_default(-1n), -22n, "default -1 -EINVAL");
+  eq(h.sa_last_errno(), 22n, "disposition errno mirror");
+  eq(h.sa_signal_watch(14n), 0n, "watch SIGALRM ok");
+  eq(h.sa_alarm(-5n), -22n, "alarm negative -EINVAL");
+  eq(h.sa_alarm(86400001n), -22n, "alarm past one-day cap -EINVAL");
+  eq(h.sa_alarm(30n), 0n, "alarm arm 30ms");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);
+  eq(h.sa_signal_pending(), SIGALRM_BIT, "alarm expiry in pending");
+  eq(h.sa_signal_pending(), 0n, "pending take-and-clear");
+  // Blocked alarm waits in sigpending, releases after unblock.
+  eq(h.sa_sigprocmask(0, SIGALRM_BIT, 8192n), 0, "block SIGALRM");
+  eq(h.sa_alarm(20n), 0n, "alarm re-arm while blocked");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+  eq(h.sa_signal_pending(), 0n, "blocked alarm not delivered");
+  eq(h.sa_sigpending(8192n), 0, "sigpending status");
+  eq(oldMask(), SIGALRM_BIT, "sigpending shows blocked pending");
+  eq(h.sa_sigpending(4194300n), -14, "sigpending out OOB -EFAULT");
+  eq(h.sa_sigprocmask(1, SIGALRM_BIT, 8192n), 0, "unblock SIGALRM");
+  eq(h.sa_signal_pending(), SIGALRM_BIT, "released after unblock");
+  // Ignored alarm is discarded; cancel disarms.
+  eq(h.sa_signal_ignore(14n), 0n, "ignore SIGALRM");
+  eq(h.sa_alarm(20n), 0n, "alarm while ignored");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+  eq(h.sa_signal_pending(), 0n, "ignored alarm discarded");
+  eq(h.sa_signal_watch(14n), 0n, "watch SIGALRM again");
+  eq(h.sa_alarm(20n), 0n, "alarm arm then cancel");
+  eq(h.sa_alarm(0n), 0n, "alarm cancel");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+  eq(h.sa_signal_pending(), 0n, "cancelled alarm never fires");
+  // Default disposition: fired alarm throws loud at poll, never
+  // silently dropped.
+  eq(h.sa_signal_default(14n), 0n, "default SIGALRM");
+  eq(h.sa_alarm(20n), 0n, "alarm under default");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+  throws(() => h.sa_signal_pending(), "default SIGALRM loud at poll");
+  // OS forwarding on the Node face: a real SIGUSR1 lands in
+  // pending while watched, and default restores the host.
+  if (globalThis.process && process.kill) {
+    eq(h.sa_signal_watch(10n), 0n, "watch SIGUSR1");
+    process.kill(process.pid, "SIGUSR1");
+    // Node delivers to listeners on an event-loop turn, not
+    // synchronously inside kill().
+    await new Promise((r) => setImmediate(r));
+    eq(h.sa_signal_pending(), 1n << 9n, "OS SIGUSR1 forwarded to pending");
+    eq(h.sa_signal_default(10n), 0n, "default SIGUSR1 restores host");
+  }
+}
+
 console.log("host " + n + "/" + n + " ok");

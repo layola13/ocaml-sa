@@ -19,6 +19,55 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
   let cwd = "/";
   const modstate = new Map();
+  // Signal state (frontend defaults signals+sigmask exits on, so
+  // the guest believes these): blocked mask, pending mask (bit
+  // signum-1, the kernel sigset first word), watched/ignored
+  // dispositions, and the alarm deadline. The old face answered 0
+  // to everything -- sigprocmask never wrote the old mask, watch
+  // on SIGKILL faked success, alarm armed nothing. Alarm expiry
+  // materializes lazily at poll/sigpending because the guest runs
+  // synchronously and a timer callback could not fire mid-run.
+  let sigMask = 0n, sigPending = 0n, alarmDeadline = 0;
+  const sigWatched = new Set(), sigIgnored = new Set();
+  const SIG_UNCATCHABLE = new Set([9, 19, 32, 33]); // KILL/STOP + glibc 32/33
+  const SIG_NAMES = { 1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL",
+    5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 10: "SIGUSR1",
+    11: "SIGSEGV", 12: "SIGUSR2", 13: "SIGPIPE", 14: "SIGALRM",
+    15: "SIGTERM", 16: "SIGSTKFLT", 17: "SIGCHLD", 18: "SIGCONT",
+    20: "SIGTSTP", 21: "SIGTTIN", 22: "SIGTTOU", 23: "SIGURG",
+    24: "SIGXCPU", 25: "SIGXFSZ", 26: "SIGVTALRM", 27: "SIGPROF",
+    28: "SIGWINCH", 29: "SIGIO", 30: "SIGPWR", 31: "SIGSYS" };
+  const sigListeners = new Map();
+  const sigBit = (sig) => 1n << BigInt(sig - 1);
+  const raiseSignal = (sig) => {
+    if (!sigIgnored.has(sig)) sigPending |= sigBit(sig);
+  };
+  // On the Node/server face a watched or ignored signal is really
+  // delivered by the OS: forward it into the pending mask (watch)
+  // or drop it (ignore, which also keeps the host alive, as a
+  // real SIG_IGN does). In the browser there is no process and no
+  // OS signal source; the disposition is recorded and simply
+  // never fires, like a native process nobody signals.
+  const sigForward = (sig, mode) => {
+    const proc = globalThis.process;
+    const name = SIG_NAMES[sig];
+    const old = sigListeners.get(sig);
+    if (old && proc && name) proc.removeListener(name, old);
+    sigListeners.delete(sig);
+    if (mode === "default" || !proc || !name) return true;
+    const fn = mode === "watch" ? () => raiseSignal(sig) : () => {};
+    try { proc.on(name, fn); } catch { return false; }
+    sigListeners.set(sig, fn);
+    return true;
+  };
+  const alarmMaterialize = () => {
+    if (alarmDeadline && Date.now() >= alarmDeadline) {
+      alarmDeadline = 0;
+      raiseSignal(14); // SIGALRM
+    }
+  };
+  const sigValid = (sig) => Number.isSafeInteger(sig) && sig >= 1 && sig <= 64
+    && !SIG_UNCATCHABLE.has(sig);
   const dec = new TextDecoder("utf-8");
   const enc = new TextEncoder();
   const mem = () => new Uint8Array(getApi().instance.exports.memory.buffer);
@@ -169,8 +218,54 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_time_instant_ns: () => BigInt(Math.round(performance.now() * 1e6)),
     sa_time_cpu_ns: () => BigInt(Math.round(performance.now() * 1e6)),
     sa_time_unix_ns: () => BigInt(Date.now()) * 1000000n,
-    sa_sigprocmask: () => 0,
-    sa_signal_pending: () => 0n,
+    // how: 0 block, 1 unblock, 2 setmask (kernel order, unix.ml).
+    // Old mask is written through &old; failure is the negated
+    // errno (frontend r<0 -> fail(-r); the stripped wasm shape is
+    // r=-38, same convention). SIGKILL/SIGSTOP bits drop silently,
+    // as the kernel drops them. Blocked pending bits stay pending:
+    // sa_signal_pending below only releases unblocked ones.
+    sa_sigprocmask: (how, set, oldPtr) => {
+      const h = Number(how);
+      if (h !== 0 && h !== 1 && h !== 2) { host._errno = 22; return -22; }
+      let p;
+      try { [p] = checkRange(oldPtr, 8, "sigprocmask old"); }
+      catch { host._errno = 14; return -14; } // EFAULT, mask untouched
+      const m = BigInt.asUintN(64, BigInt(set))
+        & ~sigBit(9) & ~sigBit(19);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigUint64(p, sigMask, true);
+      if (h === 0) sigMask |= m;
+      else if (h === 1) sigMask &= ~m;
+      else sigMask = m;
+      return 0;
+    },
+    // Blocked-and-pending mask through &out, not cleared (kernel
+    // sigpending). This exit was missing from the host entirely:
+    // a guest importing it failed instantiation instead of
+    // getting an answer.
+    sa_sigpending: (outPtr) => {
+      let p;
+      try { [p] = checkRange(outPtr, 8, "sigpending out"); }
+      catch { host._errno = 14; return -14; }
+      alarmMaterialize();
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigUint64(p, sigPending & sigMask, true);
+      return 0;
+    },
+    // Take-and-clear the deliverable (unblocked) pending mask,
+    // one xchg in the backend. A fired alarm under the default
+    // disposition is process death natively; here it throws loud
+    // at the poll safe point instead of being silently dropped
+    // by the frontend's no-handler path.
+    sa_signal_pending: () => {
+      alarmMaterialize();
+      const deliverable = sigPending & ~sigMask;
+      sigPending &= sigMask;
+      if ((deliverable & sigBit(14)) !== 0n
+          && !sigWatched.has(14) && !sigIgnored.has(14))
+        throw new Error("host: SIGALRM fired under default disposition (native would terminate)");
+      return deliverable;
+    },
     sa_last_errno: () => BigInt(host._errno || 0),
     sa_fd_write: (fd, buf, len) => {
       const s = readStr(buf, len);
@@ -220,8 +315,46 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if (!dirs.has(p)) { host._errno = 2; return 2n; }
       cwd = p; return 0n;
     },
-    sa_alarm: () => 0n, sa_signal_watch: () => 0n,
-    sa_signal_ignore: () => 0n, sa_signal_default: () => 0n,
+    // Dispositions answer 0 or the negated errno: SIGKILL,
+    // SIGSTOP and glibc's 32/33 are the kernel's -EINVAL, and so
+    // is any signum outside 1..64. A failed OS forwarding on the
+    // Node face also refuses instead of recording a watch that
+    // could never fire.
+    sa_signal_watch: (signum) => {
+      const sig = Number(signum);
+      if (!sigValid(sig)) { host._errno = 22; return -22n; }
+      if (!sigForward(sig, "watch")) { host._errno = 22; return -22n; }
+      sigIgnored.delete(sig); sigWatched.add(sig);
+      return 0n;
+    },
+    sa_signal_ignore: (signum) => {
+      const sig = Number(signum);
+      if (!sigValid(sig)) { host._errno = 22; return -22n; }
+      if (!sigForward(sig, "ignore")) { host._errno = 22; return -22n; }
+      sigWatched.delete(sig); sigIgnored.add(sig);
+      sigPending &= ~sigBit(sig); // ignoring discards pending, kernel-style
+      return 0n;
+    },
+    sa_signal_default: (signum) => {
+      const sig = Number(signum);
+      if (!sigValid(sig)) { host._errno = 22; return -22n; }
+      sigForward(sig, "default");
+      sigWatched.delete(sig); sigIgnored.delete(sig);
+      return 0n;
+    },
+    // Milliseconds, one-day cap, 0 cancels (bear's sa_alarm shape;
+    // unix.ml tracks the previous timer itself). Past the cap or
+    // negative refuses -EINVAL rather than arming a shorter timer
+    // than asked. Expiry sets the SIGALRM pending bit at the next
+    // poll (alarmMaterialize); blocked, it waits in sigpending.
+    sa_alarm: (ms) => {
+      const n = Number(ms);
+      if (!Number.isSafeInteger(n) || n < 0 || n > 86400000) {
+        host._errno = 22; return -22n;
+      }
+      alarmDeadline = n === 0 ? 0 : Date.now() + n;
+      return 0n;
+    },
     sa_std_process_id: () => 1n, sa_std_process_parent_id: () => 0n,
     sa_std_process_group_id: () => 1n, sa_std_process_user_id: () => 1000n,
     // opts.sleepMs overrides the wait (browser: capped syncDelay
