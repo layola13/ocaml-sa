@@ -21,6 +21,7 @@ HERE = Path(__file__).parent.parent
 WORK = HERE / "test/_work/gc_policy"
 WORK.mkdir(parents=True, exist_ok=True)
 fails, notes = [], []
+EXPECTED_PROBES = 10
 
 def build(name, src):
     p = WORK / f"{name}.ml"; p.write_text(src)
@@ -342,6 +343,8 @@ let () =
   if String.length s > 8 then print_endline "FAIL alarm per slice"
 ''', env={"OCAML_SA_GC_SLICE_WORDS": "1024", "OCAML_SA_GC_NURSERY_KB": "64"})
 
+if len(notes) != EXPECTED_PROBES:
+    fails.append(f"probe total {len(notes)} != {EXPECTED_PROBES}")
 for n in notes: print("ok  ", n)
 for f in fails: print("FAIL", f)
 print(f"gc policy: {len(notes)} probes noted, {len(fails)} failures")
