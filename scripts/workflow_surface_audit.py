@@ -305,6 +305,23 @@ or grep command, in order (ci 2, release 17, probe 36), so an
 assertion pattern, path or comparison cannot drift without
 going red here first.
 
+Assignment shape added 2026-12-31 (next round): the pins
+above cover assertions, but the plain assignments deciding
+what later steps act on were only incidentally covered --
+release's SAMPLER pid (the trap kills whatever it holds),
+its FN_TEXT wording shipped in the release notes, and the
+probe's account_rc fallback (a readings-account failure
+recorded as success would green the summary) could all
+change while every earlier pin stayed green.  Red probe:
+SAMPLER=$! to SAMPLER=$?, the FN_TEXT default-branch wording
+edited, and probe account_rc=1 to account_rc=0 together,
+audit stayed 163/163 green.  Now pinned exactly per
+workflow: every line starting with an assignment (local
+included, env-prefix lines included whole) plus lines whose
+||/&& tail assigns, in order (ci 0, release 27, probe 25),
+so an assigned value cannot drift without going red here
+first.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1378,6 +1395,22 @@ for label, code, want in (("ci", ci_code, CI_ASSERT),
            if re.search(r"(^|\s|;|\|\||&&)(test |\[ |grep )",
                         line.strip())]
     check("%s assertion lines exactly (%d)" % (label, len(want)),
+          got == want, repr(got))
+
+# Assignment shape (2026-12-31): see docstring.
+CI_ASSIGN = []
+REL_ASSIGN = ['B="$RUNNER_TEMP/ococ-build"', 'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ] || cp "${mli[@]}" "$B/src/"', 'B="$RUNNER_TEMP/ococ-build"', 'SAMPLER=$!', 'local log="$1" limit="$2" start end', 'start=$(date +%s)', 'OCAML_SA_SEPARATE_STATS=1 /usr/bin/time -v -o "$B/$log.time" \\', 'local rc=$?', 'end=$(date +%s)', 'FN_NOTE=default', 'FN_NOTE=4900', 'FINAL=compile-default; [ "$FN_NOTE" = 4900 ] && FINAL=compile-4900', 'B="$RUNNER_TEMP/ococ-build"', 'HOME="$B/smoke-home" timeout 60 "$B/opencode" --help > "$B/help.out" 2> "$B/help.err"', 'HOME="$B/smoke-home" timeout 60 "$B/opencode" --version > "$B/version.out" 2> "$B/version.err"', 'B="$RUNNER_TEMP/ococ-build"', 'start=$(date +%s)', 'B="$RUNNER_TEMP/ococ-build"', 'FN_TEXT="前端拆分器还切不开 ococ 的两个巨型子模块（Pty.Persistent、Machine_link，一个结构项两千多条指令），默认上限 2000 下这次编译被响亮拒绝，workflow 才用 \\`OCAML_SA_FN_LIMIT=4900\\` 重编。sci 的 2000 警告、5000 报错是故意约束，这个包在报错线内、警告线外，警告原文在构建日志里。拆分落地后重跑这个 workflow，说明会自动改口径。"', 'FN_TEXT="这次编译在默认函数上限（2000）下直接通过，没用 \\`OCAML_SA_FN_LIMIT\\` 放宽。"', 'WARNINGS=$(cat "$B/fn-warnings.txt" 2>/dev/null || true)', '[ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"', 'VERSION=$(cat "$B/version.out")', 'SEPARATE=$(cat "$B/separate-line.txt" 2>/dev/null || true)', 'B="$RUNNER_TEMP/ococ-build"', 'TITLE="ococ 0.1.24 via ocaml-sa (experimental, ff080bf)"', 'B="$RUNNER_TEMP/ococ-build"']
+PROBE_ASSIGN = ['B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'B="$RUNNER_TEMP/wasm-build"', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'OCAML_SA_WASM_PROFILE=1 OCAML_SA_KEEP_SA=1 SA_CLEAR_OUTLINE=1 \\', 'OCAML_SA_JOBS=2 OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe" \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'SA_MAX_SOURCE_BYTES=536870912 SA_WASM_GC_RESERVE_MIB=128 \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'name=$(echo "$args" | tr -d \'-\')', 'STREAM_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'account_rc=0', '> "$B/account.txt" 2>&1 || account_rc=$?', 'account_rc=1']
+for label, code, want in (("ci", ci_code, CI_ASSIGN),
+                          ("ococ-release", rel_code, REL_ASSIGN),
+                          ("ococ-wasm-v2-probe", probe_code,
+                           PROBE_ASSIGN)):
+    got = [line.strip() for line in code.splitlines()
+           if re.match(r"^(local )?[A-Za-z_][A-Za-z0-9_]*"
+                       r"(\+?=|=\()", line.strip())
+           or re.search(r"(\|\||&&)\s*[A-Za-z_][A-Za-z0-9_]*\+?=",
+                        line.strip())]
+    check("%s assignment lines exactly (%d)" % (label, len(want)),
           got == want, repr(got))
 
 check("README scripts index lists this audit",
