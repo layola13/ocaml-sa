@@ -594,6 +594,21 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // than signalling real host processes the guest never forked.
   let pgid = procId.ppid > 0 ? procId.ppid : procId.pid;
   let sid = pgid;
+  // Raw-mode sessions, terminal-restore state and POSIX record
+  // locks were ENOSYS stubs on this face: raw_enter failed even
+  // on a declared terminal (session slot left 0, which unix.ml
+  // reads as no session), restore install/set_active stored
+  // nothing, and lockf answered -1/ENOSYS so the credential-file
+  // lock ococ holds around OAuth refresh could never be taken
+  // on the server face. Sessions are nonzero ids in a live set;
+  // restore keeps the copied sequence (255-byte backend cap)
+  // and the active flag; locks are per-path held by the one
+  // guest process, released by closing any fd for the file
+  // (kernel POSIX rule), migrated by rename.
+  const rawSessions = new Set();
+  let nextRawSession = 1;
+  let restoreSeq = null, restoreActive = false;
+  const fileLocks = new Map(); // path -> "read" | "write"
   const winsizeOf = () => {
     const ws = opts.winsize ? opts.winsize() : { cols: 80, rows: 24 };
     if (!ws || !Number.isSafeInteger(ws.cols)
@@ -654,6 +669,78 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if (!isTermDesc(f)) { setErr(25); return -25n; }
       setErr(E.EINVAL); return -22n;
     },
+    // Raw mode is a session: status 0 with a NONZERO session in
+    // the out slot (unix.ml treats session 0 as no session and
+    // would never call raw_leave). Only a declared terminal's
+    // stdio desc can enter; anything else is nonzero status
+    // (8 non-terminal / 2 bad handle, the winsize contract) and
+    // the slot is left alone. Leave forgets a live session;
+    // an unknown session is nonzero status, not fake success.
+    sa_term_raw_enter: (handle, outSession) => {
+      const f = descFor(Number(handle) - 1000000);
+      if (!f) { setErr(E.EBADF); return 2n; }
+      if (!isTermDesc(f)) { setErr(25); return 8n; } // ENOTTY
+      if (!bufOk(outSession, 8)) { setErr(E.EFAULT); return 1n; }
+      const session = nextRawSession++;
+      rawSessions.add(session);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outSession), BigInt(session), true);
+      return 0n;
+    },
+    sa_term_raw_leave: (session) => {
+      const n = Number(session);
+      if (!rawSessions.delete(n)) { setErr(E.EINVAL); return 1n; }
+      return 0n;
+    },
+    // Terminal restore: install copies the sequence by length
+    // (255-byte cap, truncated like the backend), set_active
+    // flips the flag. Statuses are ignored all the way up, but
+    // the state is real: a bad range stores nothing and answers
+    // -EFAULT, a non-0/1 active answers -EINVAL and changes
+    // nothing. There is no fatal-signal handler to fire it from
+    // here; kill-self SIGKILL writes it out first (below).
+    sa_term_restore_install: (seq, seqLen) => {
+      const len = Number(seqLen);
+      if (!Number.isSafeInteger(len) || len < 0) {
+        setErr(E.EINVAL); return -E.EINVAL;
+      }
+      if (!bufOk(seq, len)) { setErr(E.EFAULT); return -E.EFAULT; }
+      restoreSeq = readBytes(seq, Math.min(len, 255));
+      return 0;
+    },
+    sa_term_restore_set_active: (active) => {
+      const a = Number(active);
+      if (a !== 0 && a !== 1) { setErr(E.EINVAL); return -E.EINVAL; }
+      restoreActive = a === 1;
+      return 0;
+    },
+    // POSIX record locks, negated-errno i32, cmd in unix.ml's
+    // lock_command order (0 ULOCK, 1 LOCK, 2 TLOCK, 3 TEST,
+    // 4 RLOCK, 5 TRLOCK). The guest is the only process on this
+    // filesystem, so its own locks never conflict with itself:
+    // F_TEST always answers unlocked once the fd is judged, and
+    // blocking F_LOCK never waits. Access mode is judged like
+    // the kernel: write locks need a writable description, read
+    // locks a readable one (EBADF otherwise). Only regular
+    // files lock; stdio/pipe/dir/urandom answer EINVAL.
+    sa_unix_lockf: (fd, cmd, len) => {
+      const f = descFor(Number(fd));
+      const fail = (e) => { setErr(e); return -e; };
+      if (!f || f.pathOnly) return fail(E.EBADF);
+      const c = Number(cmd), n = Number(len);
+      if (!Number.isSafeInteger(c) || c < 0 || c > 5
+          || !Number.isSafeInteger(n)) return fail(E.EINVAL);
+      if (f.stdio !== undefined || f.pipe || f.dir
+          || f.path === "/dev/urandom" || !files.has(f.path))
+        return fail(E.EINVAL);
+      if (c === 0) { fileLocks.delete(f.path); return 0; }
+      if (c === 3) return 0; // F_TEST: no other holder exists
+      const write = c === 1 || c === 2;
+      if (write && !f.writable) return fail(E.EBADF);
+      if (!write && !f.readable) return fail(E.EBADF);
+      fileLocks.set(f.path, write ? "write" : "read");
+      return 0;
+    },
     // Session family, negated-errno i32 (unix.ml fail(-r);
     // setsid answers the new sid). Only the guest itself
     // exists to query or move.
@@ -705,6 +792,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       const self = p === procId.pid || p === 0 || p === -1 || p === -pgid;
       if (!self) { setErr(3); return -3; } // ESRCH
       if (s === 0) return 0;
+      if (s === 9 && restoreActive && restoreSeq)
+        writeOut(dec.decode(restoreSeq));
       if (s === 9 || s === 19)
         throw new Error("host: kill self with SIG"
           + (s === 9 ? "KILL" : "STOP")
@@ -749,7 +838,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       // file (opfs-fs remove, same shape).
       if(p==="/dev/urandom"){setErr(E.EINVAL);return 1n;}
       if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
-      fileModes.delete(p); fileMtimes.delete(p);
+      fileModes.delete(p); fileMtimes.delete(p); fileLocks.delete(p);
       writeErr("[fs] remove "+p+"\n"); return 0n;
     },
     sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
@@ -866,7 +955,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         dirs.delete(to); dirModes.delete(to); dirMtimes.delete(to);
       }
       const moveMeta=(a,b)=>{
-        for(const m of [dirModes,fileModes,dirMtimes,fileMtimes])
+        for(const m of [dirModes,fileModes,dirMtimes,fileMtimes,fileLocks])
           if(m.has(a)){ m.set(b,m.get(a)); m.delete(a); }
       };
       if(srcFile){
@@ -1141,7 +1230,14 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       // the entry. Only real stdio closes clean, and only
       // once: the old <=2 test accepted every negative fd, and
       // a second close faked success on a dead fd.
-      if (fds.delete(n)) { cloexec.delete(n); return 0n; }
+      const closing = fds.get(n);
+      if (fds.delete(n)) {
+        cloexec.delete(n);
+        // POSIX: closing ANY descriptor for a file releases the
+        // process's record locks on it, dup or not.
+        if (closing && closing.path) fileLocks.delete(closing.path);
+        return 0n;
+      }
       if ((n===0||n===1||n===2) && !stdioClosed.has(n)) {
         stdioClosed.add(n); cloexec.delete(n); return 0n;
       }

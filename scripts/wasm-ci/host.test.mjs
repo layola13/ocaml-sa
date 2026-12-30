@@ -1058,4 +1058,80 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   throws(() => h.sa_unix_kill(pid, 9), "kill self SIGKILL loud");
 }
 
+
+// lockf / raw sessions / terminal restore: were ENOSYS stubs
+// (lockf -1/38, raw_enter failed on a declared terminal with
+// the session slot left 0, restore stored nothing).
+{
+  const api = fakeApi();
+  const out = [];
+  const h = makeOcamlSaHost(api, { terminal: true,
+    writeOut: (s) => out.push(s), writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const open = (path, flags) => {
+    const st = h.sa_std_fs_open_options(...put(api, path),
+      BigInt(flags), 0o644n, 0n, 8192n);
+    return st === 0n ? dv().getBigInt64(8192, true) - 1000000n : null;
+  };
+  const rw = open("/tmp/cred.json", 7); // read+write+create
+  ok(rw !== null && rw > 2n, "lockf fixture open rw");
+  eq(h.sa_unix_lockf(rw, 1, 0n), 0, "F_LOCK rw");
+  eq(h.sa_unix_lockf(rw, 3, 0n), 0, "F_TEST own lock no conflict");
+  eq(h.sa_unix_lockf(rw, 2, 0n), 0, "F_TLOCK relock self");
+  eq(h.sa_unix_lockf(rw, 0, 0n), 0, "F_ULOCK");
+  eq(h.sa_unix_lockf(rw, 4, 0n), 0, "F_RLOCK rw");
+  eq(h.sa_unix_lockf(rw, 6, 0n), -22, "lockf bad cmd -EINVAL");
+  eq(h.sa_last_errno(), 22n, "lockf bad cmd errno");
+  eq(h.sa_unix_lockf(99n, 1, 0n), -9, "lockf bad fd -EBADF");
+  eq(h.sa_unix_lockf(1n, 1, 0n), -22, "lockf stdio -EINVAL");
+  const ro = open("/tmp/cred.json", 1);
+  eq(h.sa_unix_lockf(ro, 1, 0n), -9, "F_LOCK read-only -EBADF");
+  eq(h.sa_unix_lockf(ro, 5, 0n), 0, "F_TRLOCK read-only ok");
+  // POSIX: closing any fd for the file releases its locks; the
+  // observable here is F_ULOCK/lock still judged on live fds and
+  // a fresh lock after close succeeding (no stale holder).
+  eq(h.sa_fd_close(ro), 0n, "close ro releases locks");
+  eq(h.sa_unix_lockf(rw, 1, 0n), 0, "F_LOCK after close-release");
+  eq(h.sa_fs_rename(...put(api, "/tmp/cred.json", 1024),
+    ...put(api, "/tmp/cred2.json", 2048)), 0n, "rename locked file");
+  eq(h.sa_unix_lockf(rw, 0, 0n), 0, "F_ULOCK after rename");
+  eq(h.sa_fd_close(rw), 0n, "close rw");
+
+  // Raw sessions: nonzero session, leave forgets, unknown loud.
+  dv().setBigInt64(4096, 0n, true);
+  eq(h.sa_term_raw_enter(1000000n, 4096n), 0n, "raw_enter terminal");
+  const sess = dv().getBigInt64(4096, true);
+  ok(sess !== 0n, "raw session nonzero");
+  eq(h.sa_term_raw_enter(1000099n, 4096n), 2n, "raw_enter bad handle 2");
+  const f2 = open("/tmp/plain.txt", 7);
+  eq(h.sa_term_raw_enter(f2 + 1000000n, 4096n), 8n,
+    "raw_enter file 8 non-terminal");
+  eq(h.sa_term_raw_enter(1000000n, 4194300n), 1n, "raw_enter bad out");
+  eq(h.sa_last_errno(), 14n, "raw_enter bad out EFAULT");
+  eq(h.sa_term_raw_leave(sess), 0n, "raw_leave live session");
+  eq(h.sa_term_raw_leave(sess), 1n, "raw_leave twice loud");
+  eq(h.sa_term_raw_leave(0n), 1n, "raw_leave session 0 loud");
+  eq(h.sa_fd_close(f2), 0n, "close plain");
+
+  // Restore: copied by length, active flag real, bad input loud
+  // and changes nothing; SIGKILL-self writes it only while active.
+  eq(h.sa_term_restore_install(...put(api, "RESTORE!")), 0,
+    "restore install");
+  eq(h.sa_term_restore_set_active(2n), -22, "restore active 2 -EINVAL");
+  throws(() => h.sa_unix_kill(0, 9), "SIGKILL inactive loud");
+  eq(out.join(""), "", "inactive restore not written");
+  eq(h.sa_term_restore_set_active(1n), 0, "restore set active");
+  throws(() => h.sa_unix_kill(0, 9), "SIGKILL active loud");
+  eq(out.join(""), "RESTORE!", "active restore written on SIGKILL");
+  eq(h.sa_term_restore_install(4194300n, 100n), -14,
+    "restore install bad range -EFAULT");
+  eq(h.sa_term_restore_install(1024n, -1n), -22,
+    "restore install negative len -EINVAL");
+  // No terminal declared: raw_enter refuses 8, never invents one.
+  const h2 = makeOcamlSaHost(fakeApi(),
+    { writeOut: () => {}, writeErr: () => {} });
+  eq(h2.sa_term_raw_enter(1000000n, 4096n), 8n,
+    "raw_enter no terminal declared 8");
+}
+
 console.log("host " + n + "/" + n + " ok");
