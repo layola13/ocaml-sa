@@ -643,6 +643,9 @@ let call_kinds =
       "ocaml_u_sleep_ns"; "ocaml_u_sockopt_time";
       "ocaml_u_term_restore_install"; "ocaml_u_term_restore_set_active";
       "ocaml_u_umask"; "sa_time_cpu_ns";
+      (* BEAR's C float kernel answers float bits, boxed at the
+         primitive site. *)
+      "sa_c_f64_dot";
       (* Void calls ride in Raw: nobody reads a result, but the name
          still has to be one somebody audited. *)
       "ocaml_array_set_word"; "ocaml_bytes_set_ne"; "ocaml_copy_bytes";
@@ -9522,6 +9525,50 @@ and external_prims : (string * prim_entry) list =
          let r = fresh f in
          emit_raw f "%s = fptosi %s" r (unbox_float f x);
          tag_int f (trunc63 f r)));
+    (* BEAR's C float kernel (bear-ocaml-asm 2f15a92, --c-float=on,
+       user 2026-12-30): a whole f64 dot loop offloaded to a C
+       object the backend links in, sequential f64 accumulation
+       bit-identical to the SA loop, no fast-math, no FMA
+       contraction.  The OCaml face is an external primitive
+         external dot : float array -> float array -> int -> int
+                        -> float = "sa_c_f64_dot"
+       (n elements, reps repetitions accumulating into one sum
+       from 0.0 -- reps=20000 answers 20000 times the dot).  A float
+       array is tag 254 with the doubles unboxed at the block
+       pointer, so the arrays pass as bare pointers and the result
+       bits box once here.  Bounds are checked before the call --
+       the kernel itself trusts n -- and a bad n or reps raises
+       Invalid_argument instead of reading past either array.
+       The kernel only exists when the backend links it
+       (--c-float=on, single-file builds today; separate/batch
+       mode refuses the flag loudly), so a program that declares
+       this external and builds without it fails at link or stub
+       time, never silently computes something else. *)
+    ("sa_c_f64_dot",
+     { prim_arity = 4;
+       prim_gen = (fun f _ _ rs ->
+         match rs with
+         | [ a; b; n; reps ] ->
+             let n = untag f n and reps = untag f reps in
+             let len x =
+               let hdr = fresh f in
+               emit_raw f "%s = load %s-8" hdr x;
+               let l = fresh f in
+               emit_raw f "%s = lshr %s, 10" l hdr;
+               l
+             in
+             let bad cmp x y =
+               let c = fresh f in
+               emit_raw f "%s = %s %s, %s" c cmp x y;
+               raise_if f (test_eq f c 1L)
+                 (fun () -> raise_invalid f "sa_c_f64_dot: index out of bounds")
+             in
+             bad "slt" n "0";
+             bad "slt" reps "0";
+             bad "sgt" n (len a);
+             bad "sgt" n (len b);
+             box_float f (call f "sa_c_f64_dot" [ a; b; n; reps ])
+         | _ -> assert false) });
     ("caml_create_bytes", one (fun f _ _ n ->
          checked_oom f "Bytes.create"
            (call f "ocaml_bytes_alloc_checked" [ untag f n ])));
@@ -13577,6 +13624,7 @@ let runtime = {|
 @extern memcmp(&a: ptr, &b: ptr, n: u64) -> i64
 @extern sa_env_get(&name: ptr, nlen: u64) -> i64
 @extern sa_md5(&data: ptr, len: u64, &out: ptr) -> i64
+@extern sa_c_f64_dot(a: ptr, b: ptr, n: i64, reps: i64) -> f64
 @extern sa_aes_gcm_encrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &pt: ptr, pt_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
 @extern sa_aes_gcm_decrypt(&key: ptr, key_len: u64, &nonce: ptr, &aad: ptr, aad_len: u64, &ct: ptr, ct_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
 @extern sa_ecdsa_p256_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32
