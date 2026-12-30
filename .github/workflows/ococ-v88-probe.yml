@@ -139,42 +139,59 @@ jobs:
           echo "DOT_PATTERN_SITES=$(grep -rE '\.\([^)]*\) *\*\.' "$B/src194" --include='*.ml' | wc -l)" >> "$B/readings.env"
           echo "SA_C_F64_DOT_REFS=$(grep -rl 'sa_c_f64_dot' "$B/src194" --include='*.ml' | wc -l)" >> "$B/readings.env"
 
-      - name: 整栈编 ococ（v0.1.87 配方，后端 2f15a92）
+      - name: 整栈编 ococ（单文件，后端 2f15a92 --c-float=on）
         run: |
           set -uo pipefail
           B="$RUNNER_TEMP/v88"
           printf '#!/bin/bash\nexec ld.lld --icf=all --gc-sections "$@"\n' > "$B/ld-wrap.sh"
           chmod +x "$B/ld-wrap.sh"
           export OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"
-          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_SEPARATE_STATS=1
-          # backend 2f15a92: emit-obj rejects .pushsection
-          # (function sections) 372/372, and object-text mode
-          # hits duplicate sa_k_ symbols in runtime.s.  Drop
-          # SA_FUNCTION_SECTIONS for this backend, keep direct-o;
-          # size delta vs v0.1.87 is measured, not assumed.
+          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1
+          # Separate mode is broken on backend 2f15a92 both ways
+          # (emit-obj rejects .pushsection COMDAT helpers 339/372;
+          # object-text hits duplicate sa_k_ in runtime.s), so
+          # this round builds single-file: frontend whole .sa,
+          # backend build-asm --c-float=on links the C kernel in
+          # (ococ census dot sites 0, kernel linked unused), with
+          # the v0.1.87 regalloc env incl. function sections.
+          # Size/time vs v0.1.87 measured, not assumed.
           export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
-                 SA_XMM15_ZERO=1 SA_CLEAR_OUTLINE=1
-          export OCAML_SA_LD="$B/ld-wrap.sh"
+                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
           unset OCAML_SA_NO_FLOAT_UNBOX OCAML_SA_NO_CLOSURE_EXACT OCAML_SA_NO_GEN_COND
           start=$(date +%s)
           set +e
           /usr/bin/time -v -o "$B/ococ.time" \
-            ./compile.sh --separate --project "$B/src194" -o "$B/ococ.unstripped" \
+            ./compile.sh --project "$B/src194" -o "$B/ococ.single" \
             > "$B/build-ococ.log" 2>&1
           rc=$?
           set -e
-          echo "ococ rc=$rc wall=$(( $(date +%s) - start ))s"
-          grep -E "separate:" "$B/build-ococ.log" || true
-          tail -50 "$B/build-ococ.log"
+          echo "ococ single rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -20 "$B/build-ococ.log"
           grep -E "Maximum resident|Elapsed" "$B/ococ.time" || true
           [ $rc = 0 ] || exit $rc
+          ls -l "$B/ococ.single" "$B/ococ.single.sa"
+          echo "OCOC_SA_BYTES=$(stat -c %s "$B/ococ.single.sa")" >> "$B/readings.env"
+          echo "OCOC_SINGLE_STRIP_BYTES=$(strip -o "$B/ococ.single.stripped" "$B/ococ.single" && stat -c %s "$B/ococ.single.stripped")" >> "$B/readings.env"
+          # Same .sa through --c-float=on: kernel linked by backend.
+          start=$(date +%s)
+          set +e
+          /usr/bin/time -v -o "$B/ococ-cfloat.time" \
+            "$OCAML_SCI" build-asm --c-float=on "$B/ococ.single.sa" -o "$B/ococ.unstripped" \
+            > "$B/build-ococ-cfloat.log" 2>&1
+          rc=$?
+          set -e
+          echo "ococ c-float rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -20 "$B/build-ococ-cfloat.log"
+          grep -E "Maximum resident|Elapsed" "$B/ococ-cfloat.time" || true
+          [ $rc = 0 ] || exit $rc
           {
-            echo "OCOC_BUILD_WALL_S=$(( $(date +%s) - start ))"
-            echo "OCOC_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/ococ.time")"
+            echo "OCOC_CFLOAT_WALL_S=$(( $(date +%s) - start ))"
+            echo "OCOC_CFLOAT_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/ococ-cfloat.time")"
           } >> "$B/readings.env"
           cp "$B/ococ.unstripped" "$B/ococ"; strip "$B/ococ"
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
+          nm "$B/ococ.unstripped" 2>/dev/null | grep -i "sa_c_f64_dot" >> "$B/readings.env" || echo "KERNEL_SYMBOL=absent" >> "$B/readings.env"
 
       - name: 编 sqrequest（sq-src 取 v0.1.87 包，同档）
         run: |
@@ -256,6 +273,7 @@ jobs:
           path: |
             ${{ runner.temp }}/v88/readings.env
             ${{ runner.temp }}/v88/build-ococ.log
+            ${{ runner.temp }}/v88/build-ococ-cfloat.log
             ${{ runner.temp }}/v88/build-sq.log
             ${{ runner.temp }}/v88/float_dot.out
           retention-days: 7
