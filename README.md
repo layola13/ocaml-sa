@@ -765,6 +765,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/gc_pressure_surface_audit.py test/gc_pressure GC 压力门
   （六模式毒化全开、校准收集下限与 slice 门槛、与 stock 4.14.1
   stdout/退出码/stderr 差分全等、无可跑模式响亮失败逐行钉）
+- scripts/spawn_disabled_surface_audit.py test/spawn_disabled
+  spawn 变换禁用态门（35 例命中/拒绝理由精确、plan flags/guards、
+  census 开关 SA 字节相同、无 sa_unix_spawn extern、与 stock
+  stdout/stderr/退出码差分逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
