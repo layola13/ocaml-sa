@@ -292,6 +292,19 @@ order (letter flags with attached values like -version,
 flags and hyphenated names excluded by shape), plus the
 numeric argument of every -n.
 
+Assertion shape added 2026-12-31 (next round): the pins above
+cover flags, but the assertions deciding whether evidence is
+real were only incidentally covered -- a test -x aimed at a
+different binary path, or the standalone grep printing the
+fn-size lines loosened to a wider pattern, would run while
+every earlier pin stayed green (the version grep -q lines were
+caught only because they sit on || lines).  Red probe: release
+test -x "$B/opencode" path swapped, audit stayed green.  Now
+pinned exactly per workflow: every line carrying a test, [ ]
+or grep command, in order (ci 2, release 17, probe 36), so an
+assertion pattern, path or comparison cannot drift without
+going red here first.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1352,6 +1365,20 @@ for label, code, flags, nvals in (
           repr((re.findall(
               r"(?<= )-[a-zA-Z][a-zA-Z0-9]*|(?<= )-\d+", code),
               re.findall(r" -n (\d+)", code))))
+
+# Assertion shape (2026-12-31): see docstring.
+CI_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test -x _build/default/bin/main.exe']
+REL_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test -x _build/default/bin/main.exe', 'test -x _build/default/bin/main.exe', 'test "$(git rev-list -n 1 "$OCOC_TAG")" = "$OCOC_SHA"', 'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ] || cp "${mli[@]}" "$B/src/"', 'if [ -n "$limit" ]; then export OCAML_SA_FN_LIMIT="$limit"; else unset OCAML_SA_FN_LIMIT; fi', 'grep -E "Maximum resident|Elapsed" "$B/$log.time" || true', 'elif grep -q "still has .* lines after splitting" "$B/compile-default.log"; then', 'grep "still has .* lines after splitting" "$B/compile-default.log"', 'test -x "$B/opencode"', 'FINAL=compile-default; [ "$FN_NOTE" = 4900 ] && FINAL=compile-4900', 'grep "ocaml-sa: separate:" "$B/$FINAL.log" > "$B/separate-line.txt" || true', 'grep "fn-size-guard" "$B/$FINAL.log" > "$B/fn-warnings.txt" || true', 'grep -q "opencode-fast 0.1.24" "$B/help.out"', 'test "$(xz -dc "$ASSET" | sha256sum | cut -d\' \' -f1)" = "$(grep ^STRIPPED_SHA256= readings.env | cut -d= -f2)"', 'if [ "$FN_LIMIT_USED" = 4900 ]; then', '[ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"']
+PROBE_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test "$(git rev-parse HEAD)" = "$BACKEND_SHA"', 'test -x _build/default/bin/main.exe', 'if [ -x _build/default/test/test_wasm.exe ]; then', 'test -x _build/default/bin/main.exe', 'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"', 'grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.sa" || exit 1', 'grep -E "Maximum resident|Elapsed" "$B/backend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.wasm" || exit 1', 'test -s "$B/ococ.wasm.glue.mjs" || exit 1', 'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero" "$B/run-$name.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] stream compile" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-version.log" || { tail -n 30 "$B/run-version.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes" "$B/run-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-liftoff.log" || { tail -n 30 "$B/run-liftoff.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module.log" || { tail -n 30 "$B/run-module.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }', 'if [ -s "$B/readings.env" ]; then', 'if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1" "$B/readings.env" 2>/dev/null; then']
+for label, code, want in (("ci", ci_code, CI_ASSERT),
+                          ("ococ-release", rel_code, REL_ASSERT),
+                          ("ococ-wasm-v2-probe", probe_code,
+                           PROBE_ASSERT)):
+    got = [line.strip() for line in code.splitlines()
+           if re.search(r"(^|\s|;|\|\||&&)(test |\[ |grep )",
+                        line.strip())]
+    check("%s assertion lines exactly (%d)" % (label, len(want)),
+          got == want, repr(got))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
