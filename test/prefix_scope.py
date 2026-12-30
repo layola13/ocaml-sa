@@ -29,6 +29,10 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND = os.path.join(HERE, "_build", "default", "bin", "main.exe")
 WORK = os.path.join(HERE, "test", "_work_prefix_scope")
+# The 13 scope checks: the total is pinned so a dropped
+# section fails the gate instead of passing it with fewer
+# constraints on the .cmi scope.
+EXPECTED_TOTAL = 13
 passed, failed = 0, []
 
 
@@ -147,6 +151,11 @@ r = build(src_m, os.path.join(WORK, "m.sa"), tmpdir)
 check("sibling-mli-loud", r.returncode != 0,
       "rc=%d %s" % (r.returncode, r.stderr[-200:]))
 
+if passed + len(failed) != EXPECTED_TOTAL:
+    failed.append("case total %d != %d"
+                  % (passed + len(failed), EXPECTED_TOTAL))
+    print("FAIL case total %d != %d"
+          % (passed + len(failed) - 1, EXPECTED_TOTAL))
 print("%d passed; %d failed%s" % (passed, len(failed),
                                   ("; failed: " + " ".join(failed)) if failed else ""))
 sys.exit(1 if failed else 0)
