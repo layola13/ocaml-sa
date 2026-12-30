@@ -220,6 +220,27 @@ jobs:
           grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }
           grep -q "opencode v2.6.6" "$B/run-module.log"
+          # 组合跑 module+liftoff（2026-12-30 预接）：服务器版配方
+          # 要的是两刀叠加的最低峰值路，单切两条量不出叠加是否
+          # 成立、wall 代价多少。第五轮一次量齐，免再等一整轮 CI。
+          # 同 module 步的 BACKEND_SHA 前提：glue 未落地前这一步
+          # 同样响亮红，是预期信号。标记 MODULE_LIFTOFF=1 写在
+          # result 行之前，readings-account.py 靠它分类组合行。
+          echo "=== guest --version (module+liftoff) ==="
+          MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \
+            scripts/wasm-ci/run-mem.mjs "$B" --version \
+            > "$B/run-module-liftoff.log" 2>&1
+          rc=$?
+          echo "run module+liftoff rc=$rc"
+          grep -E "^\[guest\]|^\[result\]|after compileStreaming|after release bytes" "$B/run-module-liftoff.log" | head -20 || true
+          {
+            echo "MODULE_LIFTOFF=1"
+            echo "RUN_module_liftoff_RC=$rc"
+          } >> "$B/readings.env"
+          grep "^\[result\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
+          grep "after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
+          [ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }
+          grep -q "opencode v2.6.6" "$B/run-module-liftoff.log"
           cat "$B/readings.env"
 
       - name: 读数进 step summary 并传 artifact
@@ -227,8 +248,9 @@ jobs:
         run: |
           B="$RUNNER_TEMP/wasm-build"
           # 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：
-          # version/help/liftoff/module 四条 result 行靠
-          # LIFTOFF_ONLY/MODULE_PROBE 标记分类，
+          # version/help/liftoff/module/module+liftoff 五条
+          # result 行靠 LIFTOFF_ONLY/MODULE_PROBE/MODULE_LIFTOFF
+          # 标记分类，
           # 手工对账易串行。readings 形状完整（有 liftoff 标记）却对账
           # 失败是真问题，响亮红；形状不完整多半是上游步先红，只记
           # ACCOUNT_RC 进 summary，不掩盖上游失败、不断 artifact 上传。
@@ -253,7 +275,7 @@ jobs:
             echo '```'
             echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE)=1" "$B/readings.env" 2>/dev/null; then
+          if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1" "$B/readings.env" 2>/dev/null; then
             echo "readings 形状完整但对账失败，响亮红"
             exit $account_rc
           fi
