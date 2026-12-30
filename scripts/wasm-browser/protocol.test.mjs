@@ -1,0 +1,138 @@
+// node scripts/wasm-browser/protocol.test.mjs
+import { makeWorkerProtocol, validateStart, validateWinsize,
+  stdinBytes } from "./protocol.mjs";
+
+let n = 0, bad = 0;
+const check = (name, cond) => {
+  n++;
+  if (!cond) { bad++; console.log("FAIL", name); }
+};
+const throws = (name, fn, code = "SA_BROWSER_PROTOCOL") => {
+  try { fn(); check(name, false); }
+  catch (e) { check(name, e && e.code === code); }
+};
+const start = (extra = {}) => ({ type: "start", wasmUrl: "./ococ.wasm",
+  glueUrl: "./glue.mjs", hostUrl: "../wasm-ci/host.mjs", ...extra });
+const text = (b) => new TextDecoder().decode(b);
+
+// Happy path + defaults.
+{
+  const p = makeWorkerProtocol();
+  check("starts idle, default winsize",
+    p.phase === "idle" && p.winsize().cols === 80 && p.winsize().rows === 24);
+  const a = p.handle(start());
+  check("start accepted once, argv defaults to --version",
+    a.kind === "start" && a.start.argv.join(" ") === "ococ --version" &&
+    a.start.terminal === false && p.phase === "running");
+  p.markDone();
+  check("markDone lands done", p.phase === "done");
+}
+// Duplicate start refuses in both running and done (old code re-ran
+// the whole guest).
+{
+  const p = makeWorkerProtocol();
+  p.handle(start());
+  throws("second start while running refuses", () => p.handle(start()));
+  p.markDone();
+  throws("second start after done refuses", () => p.handle(start()));
+  throws("stdin after done refuses, not vanish",
+    () => p.handle({ type: "stdin", data: "x" }));
+  throws("winsize after done refuses",
+    () => p.handle({ type: "winsize", winsize: { cols: 1, rows: 1 } }));
+}
+// Unknown / malformed messages refuse (old code silently ignored).
+{
+  const p = makeWorkerProtocol();
+  throws("unknown type refuses", () => p.handle({ type: "bogus" }));
+  throws("null message refuses", () => p.handle(null));
+  throws("typeless message refuses", () => p.handle({}));
+  check("refusals leave phase idle", p.phase === "idle");
+}
+// A refused start leaves idle: corrected start still runs.
+{
+  const p = makeWorkerProtocol();
+  throws("start without glueUrl refuses",
+    () => p.handle(start({ glueUrl: undefined })));
+  throws("start with empty wasmUrl refuses",
+    () => p.handle(start({ wasmUrl: "" })));
+  throws("start with non-string hostUrl refuses",
+    () => p.handle(start({ hostUrl: 42 })));
+  check("still idle after refused starts", p.phase === "idle");
+  check("corrected start runs", p.handle(start()).kind === "start");
+}
+// argv / terminal validation.
+throws("argv empty refuses", () => validateStart(start({ argv: [] })));
+throws("argv non-string member refuses",
+  () => validateStart(start({ argv: ["ococ", 7] })));
+throws("argv empty argv0 refuses",
+  () => validateStart(start({ argv: ["", "--help"] })));
+throws("terminal non-boolean refuses",
+  () => validateStart(start({ terminal: "yes" })));
+{
+  const argv = ["ococ", "--help"];
+  const s = validateStart(start({ argv, terminal: true }));
+  argv.push("mutated");
+  check("argv copied, terminal kept",
+    s.argv.join(" ") === "ococ --help" && s.terminal === true);
+}
+// winsize validation table.
+for (const [name, w] of [["zero cols", { cols: 0, rows: 24 }],
+    ["negative rows", { cols: 80, rows: -1 }],
+    ["float cols", { cols: 80.5, rows: 24 }],
+    ["string cols", { cols: "80", rows: 24 }],
+    ["missing rows", { cols: 80 }],
+    ["huge cols", { cols: 10001, rows: 24 }],
+    ["null winsize", null]])
+  throws("winsize " + name + " refuses", () => validateWinsize(w));
+check("winsize exact shape kept, extras dropped",
+  JSON.stringify(validateWinsize({ cols: 120, rows: 40, x: 1 })) ===
+  JSON.stringify({ cols: 120, rows: 40 }));
+// stdin queue semantics: order, drain=EOF, unread prepends.
+{
+  const p = makeWorkerProtocol();
+  p.handle({ type: "stdin", data: "ab" });
+  p.handle(start({ stdin: "cd" })); // start stdin queues after earlier
+  p.handle({ type: "stdin", data: new TextEncoder().encode("ef") });
+  check("queue drains in post order", text(p.readStdin()) === "abcdef");
+  check("drained queue reads EOF (empty)", p.readStdin().length === 0);
+  p.handle({ type: "stdin", data: "gh" });
+  p.unreadStdin(new TextEncoder().encode("AB"));
+  check("unread prepends before queued", text(p.readStdin()) === "ABgh");
+}
+// stdin byte shapes: view offset respected, copies isolated, junk loud.
+{
+  const buf = new Uint8Array([0, 104, 105, 0]); // "hi" at offset 1
+  const view = new Uint8Array(buf.buffer, 1, 2);
+  const got = stdinBytes(view);
+  buf[1] = 88;
+  check("view offset respected and copied", text(got) === "hi");
+  check("ArrayBuffer accepted",
+    text(stdinBytes(new TextEncoder().encode("ok").buffer)) === "ok");
+  check("empty string is empty stdin, not an error",
+    stdinBytes("").length === 0);
+  for (const [name, data] of [["number", 5], ["object", {}],
+      ["null", null], ["undefined", undefined], ["boolean", true]])
+    throws("stdin " + name + " refuses (was silent zero bytes)",
+      () => stdinBytes(data));
+  const p = makeWorkerProtocol();
+  throws("start.stdin junk refuses",
+    () => p.handle(start({ stdin: 5 })));
+  check("junk start.stdin leaves idle", p.phase === "idle");
+}
+// winsize updates before/during run; winsize() hands out a copy.
+{
+  const p = makeWorkerProtocol();
+  p.handle({ type: "winsize", winsize: { cols: 100, rows: 30 } });
+  p.handle(start({ winsize: { cols: 90, rows: 25 } }));
+  check("start winsize wins over earlier post",
+    p.winsize().cols === 90 && p.winsize().rows === 25);
+  p.handle({ type: "winsize", winsize: { cols: 110, rows: 35 } });
+  const w = p.winsize(); w.cols = 1;
+  check("mid-run winsize applies, copy isolated",
+    p.winsize().cols === 110 && p.winsize().rows === 35);
+}
+// markDone misuse is loud, not a silent phase jump.
+throws("markDone while idle refuses", () => makeWorkerProtocol().markDone());
+
+console.log(n - bad + "/" + n + " protocol checks passed");
+if (bad) process.exit(1);

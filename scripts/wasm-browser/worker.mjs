@@ -5,28 +5,13 @@
 // instantiateSaWasm(bytes|WebAssembly.Module, host).
 import { BrowserFs } from "./opfs-fs.mjs";
 import { makeBrowserSleep } from "./sleep.mjs";
+import { makeWorkerProtocol } from "./protocol.mjs";
 
-let stdinBuf = new Uint8Array(0);
-let winsize = { cols: 80, rows: 24 };
-
-function pushStdin(data) {
-  const bytes = typeof data === "string"
-    ? new TextEncoder().encode(data) : new Uint8Array(data);
-  const next = new Uint8Array(stdinBuf.length + bytes.length);
-  next.set(stdinBuf); next.set(bytes, stdinBuf.length);
-  stdinBuf = next;
-}
-
-function readStdin() {
-  const out = stdinBuf;
-  stdinBuf = new Uint8Array(0);
-  return out; // empty = EOF, exact for batch runs; see README limitation
-}
-function unreadStdin(bytes) { // guest read less than queued: put back
-  const next = new Uint8Array(bytes.length + stdinBuf.length);
-  next.set(bytes); next.set(stdinBuf, bytes.length);
-  stdinBuf = next;
-}
+// All main-thread messages go through the protocol boundary
+// (protocol.mjs): validated, one start per worker, violations throw
+// SA_BROWSER_PROTOCOL and are posted as error, never silently
+// ignored. It also owns the stdin queue and current winsize.
+const proto = makeWorkerProtocol();
 
 async function opfsRoot() {
   if (!navigator.storage || !navigator.storage.getDirectory) {
@@ -50,13 +35,15 @@ async function opfsProbe(root) {
 }
 
 self.onmessage = async (ev) => {
-  const msg = ev.data || {};
-  if (msg.type === "stdin") { pushStdin(msg.data); return; }
-  if (msg.type === "winsize") { winsize = msg.winsize; return; }
-  if (msg.type !== "start") return;
-  const { wasmUrl, argv } = msg;
-  if (msg.winsize) winsize = msg.winsize;
-  if (msg.stdin) pushStdin(msg.stdin);
+  let action;
+  try { action = proto.handle(ev.data); }
+  catch (e) {
+    self.postMessage({ type: "error",
+      message: String(e && e.stack || e), persisted: 0, flushError: null });
+    return;
+  }
+  if (action.kind !== "start") return; // stdin/winsize buffered
+  const start = action.start;
   let fs = null;
   try {
     const root = await opfsRoot();
@@ -67,21 +54,27 @@ self.onmessage = async (ev) => {
     await fs.preloadOpfs(root);
     fs.persistQueue.push({ kind: "mkdir", path: "/home" },
       { kind: "mkdir", path: "/home/ococ" });
-    self.postMessage({ type: "opfs-ok", probe, winsize,
+    self.postMessage({ type: "opfs-ok", probe, winsize: proto.winsize(),
       fsFiles: fs.files.size, fsDirs: fs.dirs.size });
-    // Streaming compile: no whole-file Buffer residency (server peak lesson).
-    const module = await WebAssembly.compileStreaming(fetch(wasmUrl));
-    const glue = await import(msg.glueUrl);
-    const { makeOcamlSaHost } = await import(msg.hostUrl);
+    // Streaming compile: no whole-file Buffer residency (server peak
+    // lesson). A 404 page fed to compileStreaming fails as a MIME
+    // error that names neither URL nor status: check ok first.
+    const resp = await fetch(start.wasmUrl);
+    if (!resp.ok) throw new Error("wasm fetch failed: HTTP " +
+      resp.status + " for " + start.wasmUrl);
+    const module = await WebAssembly.compileStreaming(resp);
+    const glue = await import(start.glueUrl);
+    const { makeOcamlSaHost } = await import(start.hostUrl);
     let api = null;
     const host = makeOcamlSaHost(() => api, {
-      argv: argv || ["ococ", "--version"],
+      argv: start.argv,
       env: { HOME: "/home/ococ" },
       writeOut: (s) => self.postMessage({ type: "stdout", s }),
       writeErr: (s) => self.postMessage({ type: "stderr", s }),
-      readStdin, unreadStdin,
-      winsize: () => winsize,
-      terminal: !!msg.terminal,
+      readStdin: () => proto.readStdin(),
+      unreadStdin: (b) => proto.unreadStdin(b),
+      winsize: () => proto.winsize(),
+      terminal: start.terminal,
       makeFs: (ctx) => fs.externs(ctx),
       // 10ms poll sleeps via glue syncDelay (cap 50ms); whole
       // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
@@ -96,6 +89,7 @@ self.onmessage = async (ev) => {
     try { rc = api.main ? api.main() : 0; }
     catch (e) { if (e && e.exitCode !== undefined) rc = e.exitCode; else throw e; }
     const persisted = await fs.flushAsync();
+    proto.markDone(); // later stdin/winsize/start refuse loudly
     // linearMiB is read after main: memory grown during the run is
     // part of the account, not the pre-main snapshot.
     self.postMessage({ type: "exit", rc, linearMiB: linear(),
@@ -108,6 +102,7 @@ self.onmessage = async (ev) => {
       try { persisted = await fs.flushAsync(); }
       catch (fe) { flushError = String(fe && fe.stack || fe); }
     }
+    proto.markDone();
     self.postMessage({ type: "error",
       message: String(e && e.stack || e), persisted, flushError });
   }

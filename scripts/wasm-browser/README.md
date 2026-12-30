@@ -61,5 +61,19 @@ exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
 node scripts/wasm-browser/gate.test.mjs (14 checks).
 
+Worker protocol (browser-worker-protocol-static, 2026-12-30):
+protocol.mjs is the main-thread message boundary — every message
+validated, idle/running/done state machine, one start per worker.
+Unknown types, duplicate start, stdin/winsize after exit, junk
+stdin (number/object, previously swallowed into zero bytes),
+non-positive or non-integer winsize, and missing/empty
+wasmUrl/glueUrl/hostUrl or malformed argv all throw
+SA_BROWSER_PROTOCOL, which the worker posts as error (gate:
+BROWSER_FAIL) instead of silently ignoring. A refused start leaves
+the worker idle so a corrected start can run. The worker also
+checks the wasm fetch response ok before compileStreaming, so a
+404 names URL and status instead of a bare MIME error. Self-test:
+node scripts/wasm-browser/protocol.test.mjs (45 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
