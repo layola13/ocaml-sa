@@ -228,6 +228,21 @@ a spaceless pipe or a grep-alternation edit also goes red,
 the non-true || lines in order with the || count, and the
 && lines in order with the && count; no |& anywhere.
 
+
+Substitution shape added 2026-12-31 (next round): the pins
+above cover how commands chain, but not what values the
+readings actually capture -- every readings.env number and
+several identity assertions come out of a $(...) or $((...)),
+so a stat aimed at the glue file instead of the wasm, an awk
+field shifted off the RSS column, or a rev-parse of HEAD~1
+would mislabel the evidence while every pipe pin stayed
+green.  Red probe: those three mutations, audit stayed
+142/142 green.  Now pinned exactly per workflow: the lines
+carrying a substitution in order, the $( and $(( counts
+(nested $(date) inside $(( included), the backtick count
+(markdown in notes/summary only, never a shell substitution
+shape change), and no [[ or bare (( arithmetic command.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1062,6 +1077,84 @@ for label, code, pipes, bars, ors, or_count, ands in (
           [s for s in stripped if "&&" in s] == ands
           and code.count("&&") == len(ands),
           repr([s for s in stripped if "&&" in s]))
+
+
+# Substitution shape (2026-12-31): see docstring.
+CI_SUBST = [
+    'test "$(ocamlc -version)" = "4.14.1"',
+]
+REL_SUBST = [
+    'echo "nproc=$(nproc)"',
+    'echo "RUNNER_NPROC=$(nproc)"',
+    'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"',
+    'echo "RUNNER_DISK_FREE_GIB=$(df -BG --output=avail . | tail -1 | tr -dc \'0-9\')"',
+    'test "$(ocamlc -version)" = "4.14.1"',
+    'test "$(git rev-list -n 1 "$OCOC_TAG")" = "$OCOC_SHA"',
+    'echo "src .ml 数：$(ls "$B/src"/*.ml | wc -l)"',
+    'echo "SRC_ML_COUNT=$(ls "$B/src"/*.ml | wc -l)" >> "$B/readings.env"',
+    'start=$(date +%s)',
+    'end=$(date +%s)',
+    'echo "$log: rc=$rc wall=$((end-start))s"',
+    'echo "$((end-start))" > "$B/$log.wall"',
+    'echo "COMPILE_DEFAULT_WALL_S=$(cat "$B/compile-default.wall")"',
+    'echo "COMPILE_FINAL_WALL_S=$(cat "$B/$FINAL.wall")"',
+    'echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt" | tail -1)"',
+    'echo "MEM_BASELINE_USED_MIB=$(head -1 "$B/mem-samples.txt")"',
+    'echo "TIME_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/$FINAL.time")"',
+    'echo "SA_BYTES=$(stat -c %s "$B/opencode.sa")"',
+    'echo "BINARY_BYTES=$(stat -c %s "$B/opencode")"',
+    'echo "STRIPPED_BYTES=$(stat -c %s opencode)" >> readings.env',
+    'echo "STRIPPED_SHA256=$(sha256sum opencode | cut -d\' \' -f1)" >> readings.env',
+    'start=$(date +%s)',
+    'echo "XZ_WALL_S=$(( $(date +%s) - start ))" >> readings.env',
+    'echo "XZ_BYTES=$(stat -c %s "$ASSET")" >> readings.env',
+    'echo "XZ_SHA256=$(cut -d\' \' -f1 "$ASSET.sha256")" >> readings.env',
+    'test "$(xz -dc "$ASSET" | sha256sum | cut -d\' \' -f1)" = "$(grep ^STRIPPED_SHA256= readings.env | cut -d= -f2)"',
+    'WARNINGS=$(cat "$B/fn-warnings.txt" 2>/dev/null || true)',
+    'VERSION=$(cat "$B/version.out")',
+    'SEPARATE=$(cat "$B/separate-line.txt" 2>/dev/null || true)',
+]
+PROBE_SUBST = [
+    'echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a',
+    'echo "RUNNER_NPROC=$(nproc)"',
+    'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"',
+    'echo "FRONTEND_SHA=$(git rev-parse HEAD)"',
+    'test "$(ocamlc -version)" = "4.14.1"',
+    'test "$(git rev-parse HEAD)" = "$BACKEND_SHA"',
+    'start=$(date +%s)',
+    'echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"',
+    'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"',
+    'echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"',
+    'start=$(date +%s)',
+    'echo "frontend rc=$rc wall=$(( $(date +%s) - start ))s"',
+    'echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"',
+    'echo "FRONTEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/frontend.time")"',
+    'echo "SA_BYTES=$(stat -c %s "$B/ococ.sa")"',
+    'start=$(date +%s)',
+    'echo "backend rc=$rc wall=$(( $(date +%s) - start ))s"',
+    'echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"',
+    'echo "BACKEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/backend.time")"',
+    'echo "WASM_BYTES=$(stat -c %s "$B/ococ.wasm")"',
+    'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"',
+    'echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"',
+    'name=$(echo "$args" | tr -d \'-\')',
+]
+for label, code, lines, subst, arith, backticks in (
+        ("ci", ci_code, CI_SUBST, 1, 0, 0),
+        ("ococ-release", rel_code, REL_SUBST, 31, 3, 52),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_SUBST, 28, 5, 12)):
+    check("%s substitution lines exactly, $( %d, $(( %d, "
+          "backticks %d, no [[ or bare (("
+          % (label, subst, arith, backticks),
+          [line.strip() for line in code.splitlines()
+           if "$(" in line] == lines
+          and code.count("$(") == subst
+          and code.count("$((") == arith
+          and code.count("`") == backticks
+          and "[[" not in code
+          and code.count("((") == arith,
+          repr([line.strip() for line in code.splitlines()
+                if "$(" in line]))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
