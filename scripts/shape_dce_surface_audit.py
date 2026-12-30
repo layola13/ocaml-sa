@@ -34,6 +34,10 @@ Pinned, 2026-12-31:
 - truncated state (half) and foreign header (X) miss
   loudly, re-saved state splices again, outputs exact;
 - shape edit (Lib.other) misses loudly, output 232 v82;
+- EXPECTED_TOTAL=28 pinned with the case-total gate before
+  the summary (red probe: deleting the literal-edit-build
+  and shape-edit-build checks, 28 to 26, left this audit
+  green; the total gate now fails loud instead);
 - summary and exit shape exact;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -158,6 +162,12 @@ check("shape edit loud miss exact",
       and '"dce shape: miss" in r.stderr, '
           'r.stderr[-400:])' in code
       and 'check("shape edit output", run([out]).stdout == "232 v82\\n",' in code)
+check("expected total and case-total gate exact",
+      "EXPECTED_TOTAL = 28" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code
+      and "% (passed + len(failed), EXPECTED_TOTAL))" in code
+      and text.count('check("') == 28)
 check("summary and exit shape exact",
       'print("shape-dce: %d passed, %d failed" % '
       '(passed, len(failed)))' in code

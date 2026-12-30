@@ -16,6 +16,11 @@ import subprocess
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_shape_dce")
 passed, failed = 0, []
+# Success-path check total, pinned so a check cannot silently
+# vanish: cold 3 + literal edit 5 + length/next 4 + eager
+# blobs 3 + materialised index 2 + name-lookup 2 +
+# truncated/re-saved 4 + foreign header 2 + shape edit 3.
+EXPECTED_TOTAL = 28
 
 
 def check(name, ok, detail=""):
@@ -223,6 +228,9 @@ def main():
     check("shape edit output", run([out]).stdout == "232 v82\n",
           repr(run([out]).stdout))
 
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
     print("shape-dce: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
