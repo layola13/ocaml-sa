@@ -192,6 +192,23 @@ workflow: line-start inline env-prefix assignment groups
 export/unset lines, and local/declare/readonly/typeset
 lines.
 
+Redirect shape added 2026-12-31 (next round): the pins above
+cover env knobs handed to children, but not where their
+output lands -- a build log redirected to /dev/null, a smoke
+stderr discarded instead of kept in help.err, readings
+appended to a different file, or the ci gate's output thrown
+away would all run while every env pin stayed green, and the
+evidence a readings line claims would silently not exist.
+Red probe: probe backend log to /dev/null, release help
+stderr to /dev/null, ci gate output to /dev/null, audit
+stayed 124/124 green.  Now pinned exactly per workflow:
+stdout truncate/append targets in order, stderr destinations
+(2> file, 2>/dev/null, 2>&1, >&2) in order, and input
+redirections (only the probe patch feed; the release notes
+heredoc is pinned in the shell shape above), with no
+process substitution, no &>, no
+fd>=3 redirect, no <<< and no <> anywhere.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -851,6 +868,77 @@ for label, code, prefixes, exports, locals_ in (
           repr([line.strip() for line in code.splitlines()
                 if re.search(r"^\s*(?:local|declare|readonly|"
                              r"typeset)\b", line)]))
+
+# Redirect shape (2026-12-31): see docstring.
+def stdout_redirects(code):
+    return [op + " " + target for op, target in re.findall(
+        r'(?<!\d)(>>?)\s*("[^"]+"|[^\s;|&\']+)', code)
+        if not target.startswith("&")]
+
+
+def stderr_redirects(code):
+    return [re.sub(r"\s+", " ", m) for m in re.findall(
+        r'(?:2>\s*(?:"[^"]+"|[^\s;|&\']+)|2>&1|>&2)', code)]
+
+
+def input_redirects(code):
+    return re.findall(r'(?<!<)<\s*("[^"]+"|[^\s;|&\'<>]+)', code)
+
+
+REL_OUT = ['> "$RUNNER_TEMP/ococ-build/readings.env"',
+           '> "$B/src/main.ml"', '>> "$B/readings.env"',
+           '> "$B/mem-samples.txt"', '> "$B/$log.log"',
+           '> "$B/$log.wall"', '>> "$B/readings.env"',
+           '> "$B/separate-line.txt"', '> "$B/fn-warnings.txt"',
+           '> "$B/help.out"', '> "$B/version.out"',
+           '>> readings.env', '>> readings.env', '> "$ASSET"',
+           '>> readings.env', '> "$ASSET.sha256"',
+           '>> readings.env', '>> readings.env',
+           '> "$B/notes.md"', '> opencode', '> /dev/null',
+           '>> "$GITHUB_STEP_SUMMARY"']
+PROBE_OUT = (['> "$RUNNER_TEMP/wasm-build/readings.env"',
+              '>> "$B/readings.env"', '> "$B/test-wasm.log"']
+             + ['>> "$B/readings.env"'] * 3
+             + ['> "$B/frontend.log"', '>> "$B/readings.env"',
+                '> "$B/backend.log"', '>> "$B/readings.env"']
+             + ['> "$B/run-$name.log"']
+             + ['>> "$B/readings.env"'] * 4
+             + ['> "$B/run-liftoff.log"']
+             + ['>> "$B/readings.env"'] * 3
+             + ['> "$B/run-module.log"']
+             + ['>> "$B/readings.env"'] * 3
+             + ['> "$B/run-module-liftoff.log"']
+             + ['>> "$B/readings.env"'] * 3
+             + ['> "$B/account.txt"', '> "$B/account.txt"',
+                '>> "$B/account.txt"',
+                '>> "$GITHUB_STEP_SUMMARY"'])
+for label, code, outs, errs, ins in (
+        ("ci", ci_code, [], [], []),
+        ("ococ-release", rel_code, REL_OUT,
+         ["2>/dev/null", "2>&1", "2>/dev/null",
+          '2> "$B/help.err"', '2> "$B/version.err"',
+          "2>/dev/null", "2>/dev/null", ">&2", "2>&1",
+          "2>/dev/null", "2>/dev/null", "2>/dev/null"],
+         []),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_OUT,
+         ["2>&1", "2>&1", "2>&1", "2>/dev/null", "2>&1",
+          "2>&1", "2>&1", "2>&1", "2>&1", "2>/dev/null",
+          "2>/dev/null"],
+         ['"$GITHUB_WORKSPACE/patches/komodo194-v75.patch"'])):
+    check("%s stdout redirect targets exactly" % label,
+          stdout_redirects(code) == outs,
+          repr(stdout_redirects(code)))
+    check("%s stderr redirects exactly" % label,
+          stderr_redirects(code) == errs,
+          repr(stderr_redirects(code)))
+    check("%s input redirects exactly, no proc-sub/&>/fd>=3"
+          % label,
+          input_redirects(code) == ins
+          and "<(" not in code and ">(" not in code
+          and "&>" not in code and "<<<" not in code
+          and "<>" not in code
+          and not re.search(r"[3-9]>", code),
+          repr(input_redirects(code)))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
