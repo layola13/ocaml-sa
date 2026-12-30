@@ -8,7 +8,7 @@
 // until the glue grows a Module branch for full streaming
 // instantiate. Usage: node --expose-gc stream-probe.mjs FILE.wasm
 import fs from "fs";
-import { parseStreamProbeArgs, assertRegularFile } from "./run-mem-lib.mjs";
+import { parseStreamProbeArgs, assertRegularFile, runStage, maxRssMiB } from "./run-mem-lib.mjs";
 let file;
 try {
   ({ file } = parseStreamProbeArgs(process.argv.slice(2)));
@@ -20,9 +20,15 @@ try {
 const t0 = Date.now();
 const stream = fs.createReadStream(file);
 const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
-let mod = await WebAssembly.compileStreaming(resp);
+// Compile failure names its stage and exits 2 (harness), so the
+// parent can tell a broken probe from a measured one.
+let mod = await runStage("compile-streaming",
+  () => WebAssembly.compileStreaming(resp)).catch((e) => {
+    console.error(e.message);
+    process.exit(2);
+  });
 const rss = () => (process.memoryUsage().rss / 1048576).toFixed(1);
-console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${(process.resourceUsage().maxRSS / 1024).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
+console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
 mod = null;
 if (global.gc) { global.gc(); global.gc(); }
-console.log(`[mem] stream release rss=${rss()}MiB maxrss=${(process.resourceUsage().maxRSS / 1024).toFixed(1)}MiB (child, isolated)`);
+console.log(`[mem] stream release rss=${rss()}MiB maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB (child, isolated)`);

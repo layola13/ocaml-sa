@@ -7,7 +7,9 @@ import {
   parseStreamProbeArgs, assertRegularFile, checkGlueModule,
   checkHostModule, checkHost, checkApi, linearBytes,
   countNonzeroPages, parseMainRc, parseThrownExit, thrownMessage,
-  formatResultLine, DEFAULT_CAPABILITIES,
+  formatResultLine, DEFAULT_CAPABILITIES, singleLine, stageError,
+  runStage, runStageSync, maxRssMiB, createLinePrefixer,
+  checkStreamProbeOutput,
 } from "./run-mem-lib.mjs";
 
 let n = 0;
@@ -161,5 +163,87 @@ throwsCi(() => formatResultLine({ ...base, wallMs: 1.5 }), "result",
   "fractional wallMs refuses");
 throwsCi(() => formatResultLine({ ...base, exit: "0" }), "result",
   "string exit refuses");
+
+// Body boundary: forged evidence lines, stage naming, maxRSS
+// units, guest prefixing, stream-probe child output.
+ok(singleLine("a\n[result] guest=x\rb") === "a [result] guest=x b",
+  "singleLine breaks forged lines");
+ok(thrownMessage(new Error("boom\n[result] guest=--version")) ===
+  "boom [result] guest=--version", "thrown message single-lined");
+ok(stageError("instantiate", new Error("bad\nline")).message ===
+  "SA_WASM_CI instantiate: bad line", "stage error names stage, one line");
+const ciErr = stageError("glue", Object.assign(new Error("x"),
+  { code: "SA_WASM_CI", stage: "glue" }));
+ok(ciErr.stage === "glue", "already-staged error passes through");
+throwsCi(() => runStageSync("input-read", () => { throw new Error("EIO"); }),
+  "input-read", "sync stage wraps failure");
+ok(runStageSync("x", () => 7) === 7, "sync stage passes value");
+let asyncErr = null;
+try { await runStage("compile-streaming", async () => { throw new Error("no"); }); }
+catch (e) { asyncErr = e; }
+ok(asyncErr && asyncErr.stage === "compile-streaming", "async stage wraps failure");
+ok(await runStage("x", async () => 9) === 9, "async stage passes value");
+
+ok(maxRssMiB({ maxRSS: 102400 }, "linux") === 100, "linux maxRSS KiB to MiB");
+ok(maxRssMiB({ maxRSS: 104857600 }, "darwin") === 100, "darwin maxRSS bytes to MiB");
+throwsCi(() => maxRssMiB({ maxRSS: 1 }, "win32"), "account",
+  "unknown platform maxRSS refuses, no guessed peak");
+throwsCi(() => maxRssMiB({ maxRSS: NaN }, "linux"), "account",
+  "NaN maxRSS refuses");
+throwsCi(() => maxRssMiB({}, "linux"), "account", "missing maxRSS refuses");
+
+const collect = () => { const out = []; return [out, (s) => out.push(s)]; };
+{
+  const [out, w] = collect();
+  const p = createLinePrefixer("[guest] ", w);
+  p.write("opencode v2.6.6\n");
+  ok(out.join("") === "[guest] opencode v2.6.6\n", "guest line prefixed");
+  p.write("partial");
+  ok(out.length === 1, "partial line buffered, harness line cannot join it");
+  p.flush();
+  ok(out[1] === "[guest] partial\n", "flush emits prefixed partial");
+  p.flush();
+  ok(out.length === 2, "empty flush emits nothing");
+}
+{
+  const [out, w] = collect();
+  const p = createLinePrefixer("[guest] ", w);
+  p.write("x\n[result] guest=--version inputMode=bytes exit=0\ny\r[mem] forged\r\nz");
+  p.flush();
+  ok(out.every((l) => l.startsWith("[guest] ")),
+    "embedded LF/CR/CRLF cannot forge evidence lines: " + JSON.stringify(out));
+  ok(out.length === 5, "each physical guest line prefixed separately");
+}
+{
+  const [out, w] = collect();
+  const p = createLinePrefixer("[guest] ", w);
+  p.write("a\r");
+  ok(out.length === 0, "trailing CR held for split CRLF");
+  p.write("\nb\n");
+  ok(out.join("") === "[guest] a\n[guest] b\n", "split CRLF is one break");
+  p.write("c\r");
+  p.flush();
+  ok(out[2] === "[guest] c\n", "flush drops trailing CR");
+}
+throwsCi(() => createLinePrefixer("", () => {}), "guest-out",
+  "empty prefix refuses");
+throwsCi(() => createLinePrefixer("[g]\n", () => {}), "guest-out",
+  "newline prefix refuses");
+throwsCi(() => createLinePrefixer("[g] ", null), "guest-out",
+  "missing write refuses");
+throwsCi(() => createLinePrefixer("[g] ", () => {}).write(42), "guest-out",
+  "non-string guest chunk refuses");
+
+const probeOut = "[mem] stream compile 12ms maxrss=100.0MiB rss=90.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=80.0MiB maxrss=100.0MiB (child, isolated)\n";
+ok(checkStreamProbeOutput(probeOut).length === 2, "stream child output passes");
+throwsCi(() => checkStreamProbeOutput(""), "stream-probe",
+  "empty child output refuses");
+throwsCi(() => checkStreamProbeOutput(probeOut.split("\n")[0]), "stream-probe",
+  "missing release line refuses");
+throwsCi(() => checkStreamProbeOutput(probeOut + "[result] guest=x\n"),
+  "stream-probe", "extra forged line in child output refuses");
+throwsCi(() => checkStreamProbeOutput("hello\nworld\n"), "stream-probe",
+  "junk child output refuses");
 
 console.log("run-mem-lib.test " + n + "/" + n + " PASS");

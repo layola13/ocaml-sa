@@ -11,7 +11,8 @@ import {
   parseRunMemArgs, parseFlagEnv, parseKbEnv, assertRegularFile,
   checkGlueModule, checkHostModule, checkHost, checkApi, linearBytes,
   countNonzeroPages, parseMainRc, parseThrownExit, thrownMessage,
-  formatResultLine,
+  formatResultLine, singleLine, runStage, runStageSync, maxRssMiB,
+  createLinePrefixer, checkStreamProbeOutput,
 } from "./run-mem-lib.mjs";
 // argv/env/input shapes are validated before anything is measured:
 // a wrong mode switch or knob must refuse, not silently produce a
@@ -29,10 +30,20 @@ try {
   console.error(e.message);
   process.exit(2);
 }
-const glue = await import(pathToFileURL(path.join(dir, "ococ.wasm.glue.mjs")).href);
-const capabilities = checkGlueModule(glue);
-const makeOcamlSaHost = checkHostModule(
-  await import(new URL("./host.mjs", import.meta.url).href));
+// Harness failures (imports, compile, instantiate) exit 2 naming
+// the stage, distinct from the guest exiting nonzero (exit 1).
+const harnessFail = (e) => { console.error(e.message); process.exit(2); };
+const stageSync = (stage, fn) => {
+  try { return runStageSync(stage, fn); } catch (e) { harnessFail(e); }
+};
+const glue = await runStage("glue-import",
+  () => import(pathToFileURL(path.join(dir, "ococ.wasm.glue.mjs")).href))
+  .catch(harnessFail);
+const capabilities = stageSync("glue", () => checkGlueModule(glue));
+const hostModule = await runStage("host-import",
+  () => import(new URL("./host.mjs", import.meta.url).href))
+  .catch(harnessFail);
+const makeOcamlSaHost = stageSync("host", () => checkHostModule(hostModule));
 const out = (s) => process.stdout.write(s + "\n");
 console.log = () => {}; // host chatter off
 const snap = (label) => {
@@ -41,7 +52,7 @@ const snap = (label) => {
   // Breakdown so resident RSS can be split into JS heap vs
   // external/arrayBuffers (linear memory + wasm Buffer live in
   // arrayBuffers) instead of one opaque rss number.
-  out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${(ru.maxRSS/1024).toFixed(1)}MiB heapUsed=${(m.heapUsed/1048576).toFixed(1)}MiB external=${(m.external/1048576).toFixed(1)}MiB arrayBuffers=${(m.arrayBuffers/1048576).toFixed(1)}MiB`);
+  out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${maxRssMiB(ru, process.platform).toFixed(1)}MiB heapUsed=${(m.heapUsed/1048576).toFixed(1)}MiB external=${(m.external/1048576).toFixed(1)}MiB arrayBuffers=${(m.arrayBuffers/1048576).toFixed(1)}MiB`);
 };
 const origGrow = WebAssembly.Memory.prototype.grow;
 let grows = 0;
@@ -49,10 +60,15 @@ WebAssembly.Memory.prototype.grow = function (pages) {
   const before = this.buffer.byteLength;
   const r = origGrow.call(this, pages);
   grows++;
-  out(`[grow] #${grows} +${(pages*65536/1048576).toFixed(2)}MiB ${(before/1048576).toFixed(2)} -> ${(this.buffer.byteLength/1048576).toFixed(2)}MiB`);
+  // Reporting must never turn a successful grow into a guest
+  // exception (formatting, EPIPE): the grow already happened.
+  try {
+    out(`[grow] #${grows} +${(pages*65536/1048576).toFixed(2)}MiB ${(before/1048576).toFixed(2)} -> ${(this.buffer.byteLength/1048576).toFixed(2)}MiB`);
+  } catch { /* evidence line lost, guest state intact */ }
   return r;
 };
 snap("start");
+let streamProbeFailed = false;
 if (streamProbe) {
   // Peak-cut evidence for the glue interface ask: compile the same
   // file via compileStreaming (no whole-file Buffer resident).
@@ -68,10 +84,14 @@ if (streamProbe) {
     const text = execFileSync(process.execPath,
       ["--expose-gc", child, path.join(dir, "ococ.wasm")],
       { encoding: "utf8", timeout: 600000, stdio: ["ignore", "pipe", "pipe"] });
-    for (const line of text.trim().split("\n")) out(line);
+    for (const line of checkStreamProbeOutput(text)) out(line);
   } catch (e) {
-    const tail = String(e.stderr || e.message).trim().split("\n").slice(-1)[0];
-    out(`[mem] stream compile FAILED rc=${e.status} ${tail}`);
+    // A requested measurement that did not happen is a failed run,
+    // not a footnote: keep measuring the main path, but the final
+    // exit below is nonzero even if the guest exits 0.
+    streamProbeFailed = true;
+    const tail = singleLine(String(e.stderr || e.message)).slice(-200);
+    out(`[mem] stream compile FAILED rc=${e.status ?? "none"} ${tail}`);
   }
   snap("after stream probe (child)");
 }
@@ -89,11 +109,13 @@ let bytes = null, wasmModule = null;
 if (moduleProbe) {
   const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
   const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
-  wasmModule = await WebAssembly.compileStreaming(resp);
+  wasmModule = await runStage("compile-streaming",
+    () => WebAssembly.compileStreaming(resp)).catch(harnessFail);
   out(`[mem] wasm module compiled streaming (no whole-file Buffer)`);
   snap("after compileStreaming");
 } else {
-  bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
+  bytes = stageSync("input-read",
+    () => fs.readFileSync(path.join(dir, "ococ.wasm")));
   out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
   snap("after readFile");
 }
@@ -102,14 +124,25 @@ const env = { HOME: "/", TERM: "xterm" };
 if (gcMaxKb !== null) env.OCAML_SA_GC_MAX_KB = gcMaxKb;
 if (gcHeapKb !== null) env.OCAML_SA_GC_HEAP_KB = gcHeapKb;
 out(`[mem] guest env GC_MAX_KB=${env.OCAML_SA_GC_MAX_KB ?? "(profile default)"} GC_HEAP_KB=${env.OCAML_SA_GC_HEAP_KB ?? "(default)"}`);
-const host = checkHost(makeOcamlSaHost(() => api, {
-  argv: ["ococ", ...guestArgs], env,
-  writeOut: (s) => process.stdout.write("[guest] " + s),
-  writeErr: (s) => process.stderr.write("[guest-err] " + s),
-}));
+// Every guest line is prefixed, partial lines buffered: guest
+// text must never begin a log line and forge [result]/[mem].
+const guestOut = createLinePrefixer("[guest] ",
+  (s) => process.stdout.write(s));
+const guestErr = createLinePrefixer("[guest-err] ",
+  (s) => process.stderr.write(s));
+let host;
+try {
+  host = checkHost(makeOcamlSaHost(() => api, {
+    argv: ["ococ", ...guestArgs], env,
+    writeOut: (s) => guestOut.write(s),
+    writeErr: (s) => guestErr.write(s),
+  }));
+} catch (e) { harnessFail(e); }
 const t0 = Date.now();
-api = await glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities);
-checkApi(api);
+api = await runStage("instantiate",
+  () => glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities))
+  .catch(harnessFail);
+try { checkApi(api); } catch (e) { harnessFail(e); }
 out(`[mem] instantiate ${Date.now()-t0}ms linear=${(linearBytes(api).length/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
 // The wasm file Buffer (~100MiB) is dead weight once instantiated:
@@ -133,6 +166,8 @@ try {
   exitCode = parseThrownExit(e);
   out(`[mem] main threw ${thrownMessage(e)} exitCode=${exitCode} ms=${Date.now()-t0}`);
 }
+guestOut.flush();
+guestErr.flush();
 if (mainReturned) {
   exitCode = parseMainRc(mainRc);
   out(`[mem] main rc=${mainRc} ms=${Date.now()-t0}`);
@@ -146,9 +181,13 @@ const mEnd = process.memoryUsage();
 out(formatResultLine({
   guestArgs, inputMode: moduleProbe ? "module" : "bytes", exit: exitCode,
   linearMiB: buf.length / 1048576, nonzeroMiB: nzPages * 65536 / 1048576,
-  nodeMaxRssMiB: process.resourceUsage().maxRSS / 1024,
+  nodeMaxRssMiB: maxRssMiB(process.resourceUsage(), process.platform),
   rssAfterReleaseMiB, rssAfterMainMiB: mEnd.rss / 1048576,
   heapUsedMiB: mEnd.heapUsed / 1048576, externalMiB: mEnd.external / 1048576,
   arrayBuffersMiB: mEnd.arrayBuffers / 1048576, wallMs: Date.now() - t0,
 }));
 if (exitCode !== 0) process.exit(1);
+if (streamProbeFailed) {
+  out("[mem] stream probe FAILED above; requested measurement missing");
+  process.exit(1);
+}

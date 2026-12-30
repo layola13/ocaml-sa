@@ -216,9 +216,11 @@ export function parseThrownExit(e) {
 }
 
 export function thrownMessage(e) {
-  if (isObj(e) && typeof e.message === "string" && e.message.length > 0)
-    return e.message;
-  const s = String(e);
+  // Single line: callers embed this in a [mem] line, and a message
+  // with an embedded newline/CR could forge an evidence line.
+  const raw = isObj(e) && typeof e.message === "string" && e.message.length > 0
+    ? e.message : String(e);
+  const s = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
   return s.length > 0 ? s : "(empty throw)";
 }
 
@@ -250,4 +252,95 @@ export function formatResultLine(f) {
     throw ciFail("result", "wallMs=" + String(f.wallMs) + " is not a non-negative integer");
   parts.push("wallMs=" + f.wallMs);
   return parts.join(" ");
+}
+
+// One physical line, always: a message carrying newlines (or a
+// bare CR, which Python's universal-newline reading also splits
+// on) could forge a [result]/[mem] evidence line in the log the
+// accountant parses. Control characters become spaces.
+export function singleLine(s) {
+  return String(s).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+}
+
+// Stage wrapper for the harness's own steps (imports, compile,
+// instantiate): failures refuse naming the stage, so the caller
+// can exit 2 (harness broke) instead of a bare stack whose exit
+// code is indistinguishable from the guest exiting nonzero.
+export function stageError(stage, e) {
+  if (isObj(e) && e.code === "SA_WASM_CI") return e;
+  return ciFail(stage, singleLine(thrownMessage(e)) || "(no message)", e);
+}
+export async function runStage(stage, fn) {
+  try { return await fn(); }
+  catch (e) { throw stageError(stage, e); }
+}
+export function runStageSync(stage, fn) {
+  try { return fn(); }
+  catch (e) { throw stageError(stage, e); }
+}
+
+// process.resourceUsage().maxRSS units are platform-defined:
+// KiB on Linux, bytes on macOS. Dividing by 1024 everywhere
+// reports a 1024x-too-large peak on macOS; an unknown platform
+// refuses rather than publishing a guessed reading.
+export function maxRssMiB(resourceUsage, platform) {
+  const v = isObj(resourceUsage) ? resourceUsage.maxRSS : undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+    throw ciFail("account", "maxRSS=" + String(v) + " is not a finite reading");
+  if (platform === "linux") return v / 1024;
+  if (platform === "darwin") return v / 1048576;
+  throw ciFail("account", "maxRSS units unknown on platform " +
+    String(platform) + "; refusing to guess the peak reading");
+}
+
+// Guest output line prefixer. Prefixing only the chunk start (the
+// old writeOut) lets guest text after an embedded newline or CR
+// begin a fresh log line and forge [result]/[mem] evidence.
+// Every physical line gets the prefix; a trailing partial line is
+// buffered until its newline or flush(), so harness lines never
+// concatenate onto guest text. CR and CRLF both end a line.
+export function createLinePrefixer(prefix, write) {
+  if (typeof prefix !== "string" || prefix.length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(prefix))
+    throw ciFail("guest-out", "line prefix must be a plain string");
+  if (typeof write !== "function")
+    throw ciFail("guest-out", "line prefixer needs a write function");
+  let pending = "";
+  const emit = (line) => write(prefix + line + "\n");
+  return {
+    write(chunk) {
+      if (typeof chunk !== "string")
+        throw ciFail("guest-out", "guest output chunk is not a string");
+      pending += chunk.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+      for (;;) {
+        const m = /\r\n|\r|\n/.exec(pending);
+        if (!m) break;
+        // A trailing CR may be half of a CRLF split across chunks.
+        if (m[0] === "\r" && m.index === pending.length - 1) break;
+        emit(pending.slice(0, m.index));
+        pending = pending.slice(m.index + m[0].length);
+      }
+    },
+    flush() {
+      if (pending.length === 0) return;
+      emit(pending.replace(/\r$/, ""));
+      pending = "";
+    },
+  };
+}
+
+// The stream-probe child's stdout is evidence too: it must carry
+// exactly its two [mem] lines. Empty output, a missing release
+// line, or any other line (above all a forged [result]) means
+// the requested streaming measurement did not happen.
+export function checkStreamProbeOutput(text) {
+  if (typeof text !== "string" || text.trim().length === 0)
+    throw ciFail("stream-probe", "child produced no output");
+  const lines = text.trim().split(/\r\n|\r|\n/);
+  const compile = /^\[mem\] stream compile \d+ms maxrss=[\d.]+MiB rss=[\d.]+MiB \(child, isolated\)$/;
+  const release = /^\[mem\] stream release rss=[\d.]+MiB maxrss=[\d.]+MiB \(child, isolated\)$/;
+  if (lines.length !== 2 || !compile.test(lines[0]) || !release.test(lines[1]))
+    throw ciFail("stream-probe",
+      "child output is not its two [mem] lines: " + singleLine(text).slice(0, 200));
+  return lines;
 }
