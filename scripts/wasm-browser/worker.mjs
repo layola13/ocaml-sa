@@ -57,12 +57,13 @@ self.onmessage = async (ev) => {
   const { wasmUrl, argv } = msg;
   if (msg.winsize) winsize = msg.winsize;
   if (msg.stdin) pushStdin(msg.stdin);
+  let fs = null;
   try {
     const root = await opfsRoot();
     const probe = await opfsProbe(root);
     // FS 23 layer: preload OPFS tree (async) so guest externs can be
     // synchronous; new files persist via flushAsync after main.
-    const fs = new BrowserFs();
+    fs = new BrowserFs();
     await fs.preloadOpfs(root);
     fs.persistQueue.push({ kind: "mkdir", path: "/home" },
       { kind: "mkdir", path: "/home/ococ" });
@@ -87,14 +88,27 @@ self.onmessage = async (ev) => {
       sleepMs: makeBrowserSleep(glue),
     });
     api = await glue.instantiateSaWasm(module, host);
-    const linearMiB = api.instance.exports.memory.buffer.byteLength / 1048576;
-    self.postMessage({ type: "instantiated", linearMiB });
+    const linear = () =>
+      api.instance.exports.memory.buffer.byteLength / 1048576;
+    const linearBeforeMiB = linear();
+    self.postMessage({ type: "instantiated", linearMiB: linearBeforeMiB });
     let rc = 0;
     try { rc = api.main ? api.main() : 0; }
     catch (e) { if (e && e.exitCode !== undefined) rc = e.exitCode; else throw e; }
     const persisted = await fs.flushAsync();
-    self.postMessage({ type: "exit", rc, linearMiB, persisted });
+    // linearMiB is read after main: memory grown during the run is
+    // part of the account, not the pre-main snapshot.
+    self.postMessage({ type: "exit", rc, linearMiB: linear(),
+      linearBeforeMiB, persisted });
   } catch (e) {
-    self.postMessage({ type: "error", message: String(e && e.stack || e) });
+    // Files created before the failure still persist: flush first,
+    // then report. A flush failure is reported, never swallowed.
+    let persisted = 0, flushError = null;
+    if (fs) {
+      try { persisted = await fs.flushAsync(); }
+      catch (fe) { flushError = String(fe && fe.stack || fe); }
+    }
+    self.postMessage({ type: "error",
+      message: String(e && e.stack || e), persisted, flushError });
   }
 };

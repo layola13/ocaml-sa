@@ -51,5 +51,15 @@ opts.sleepMs for this; its server default now waits the full
 request (the old silent 10s cap is removed). Self-test:
 node scripts/wasm-browser/sleep.test.mjs (10 checks).
 
+Gate harness (browser-gate-harness-static, 2026-12-30): gate.mjs is
+the pure BROWSER_OK verdict — opfs-ok, instantiated, exit rc0 and stdout
+matching the expected banner must all hold; error or timeout prints
+BROWSER_FAIL with the missing stages named. index.html feeds worker
+messages through it (120s default timeout, timeoutMs query override).
+The worker flushes OPFS persist queue on the error path too, and the
+exit message's linearMiB is read after main (linearBeforeMiB keeps
+the pre-main snapshot). Self-test:
+node scripts/wasm-browser/gate.test.mjs (14 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

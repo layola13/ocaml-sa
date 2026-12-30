@@ -4,25 +4,40 @@
 <!-- No SAB: plain static serving is enough, no COOP/COEP headers. -->
 <pre id="log"></pre>
 <script type="module">
+import { makeGate } from "./gate.mjs";
 const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
 try {
+  const q = new URLSearchParams(location.search);
+  const arg = q.get("arg") || "--version";
+  // BROWSER_OK needs opfs-ok + instantiated + exit rc0 + stdout that
+  // actually looks like the answer; rc0 alone used to read green.
+  const expect = arg === "--help" ? /usage|opencode/i : /opencode v[0-9]/i;
+  const gate = makeGate({ expect });
+  const show = (v) => { if (v) log(v.marker +
+    (v.reasons.length ? " " + v.reasons.join("; ") : "")); };
+  const timer = setTimeout(
+    () => show(gate.timeout()), Number(q.get("timeoutMs")) || 120000);
   const worker = new Worker("./worker.mjs", { type: "module" });
   worker.onmessage = (ev) => {
     log(JSON.stringify(ev.data));
-    if (ev.data.type === "exit" && ev.data.rc === 0) log("BROWSER_OK");
+    const v = gate.feed(ev.data);
+    if (v) { clearTimeout(timer); show(v); }
   };
-  worker.onerror = (e) => log("worker error: " + e.message);
-  const q = new URLSearchParams(location.search);
+  worker.onerror = (e) => {
+    log("worker error: " + e.message);
+    clearTimeout(timer);
+    show(gate.feed({ type: "error", message: e.message }));
+  };
   worker.postMessage({
     type: "start",
     wasmUrl: q.get("wasm") || "./ococ.wasm",
     glueUrl: q.get("glue") || "./glue.mjs",
     hostUrl: q.get("host") || "../wasm-ci/host.mjs",
-    argv: ["ococ", q.get("arg") || "--version"],
+    argv: ["ococ", arg],
     winsize: { cols: 80, rows: 24 },
     stdin: q.get("stdin") || "",
   });
 } catch (e) {
-  log("REFUSED: " + e.message);
+  log("BROWSER_FAIL refused: " + e.message);
 }
 </script>
