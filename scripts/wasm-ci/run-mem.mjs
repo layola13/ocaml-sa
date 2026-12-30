@@ -28,6 +28,25 @@ WebAssembly.Memory.prototype.grow = function (pages) {
   return r;
 };
 snap("start");
+if (process.env.STREAM_PROBE) {
+  // Peak-cut evidence for the glue interface ask: compile the same
+  // file via compileStreaming (no whole-file Buffer resident) and
+  // record maxrss before the normal Buffer path runs. The glue
+  // currently does WebAssembly.instantiate(bytes, imports) and
+  // destructures {instance}, so a precompiled Module cannot be
+  // passed in probe-side; instantiate(module, imports) resolves
+  // to the Instance itself. Until the glue branches on Module,
+  // this measures the streaming compile peak only, then discards.
+  const tS = Date.now();
+  const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
+  const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+  let mod = await WebAssembly.compileStreaming(resp);
+  out(`[mem] stream compile ${Date.now()-tS}ms maxrss=${(process.resourceUsage().maxRSS/1024).toFixed(1)}MiB`);
+  snap("after stream compile");
+  mod = null;
+  if (global.gc) { global.gc(); global.gc(); }
+  snap("after stream release");
+}
 let bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
 out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
 snap("after readFile");
