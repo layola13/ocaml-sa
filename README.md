@@ -758,6 +758,10 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （删引用杀子树、恢复复活、cached 与 uncached 字节全等、split index
   与 text 同 chunk、stale index 拒用、packed widths、torn summaries、
   warmer/cmi stamp/meta index 矩阵逐行钉）
+- scripts/gc_gate_surface_audit.py test/gc_gate 运行时根纪律门
+  （两次分配/循环分配/跑用户代码须带 shadow frame 并恢复、阻塞 IO
+  锁外指针离堆、收集点后 value 寄存器不得 stale 用、VALUES 审计表
+  齐全逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
