@@ -147,6 +147,7 @@ jobs:
           chmod +x "$B/ld-wrap.sh"
           export OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1
+          export SA_MAX_SOURCE_BYTES=536870912
           # Separate mode is broken on backend 2f15a92 both ways
           # (emit-obj rejects .pushsection COMDAT helpers 339/372;
           # object-text hits duplicate sa_k_ in runtime.s), so
