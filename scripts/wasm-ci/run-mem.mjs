@@ -7,11 +7,32 @@ import fs from "fs";
 import path from "path";
 import { execFileSync } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
-const dir = process.argv[2];
-const guestArgs = process.argv.slice(3);
-if (!dir || guestArgs.length === 0) { console.error("usage: run-mem.mjs DIR --version"); process.exit(2); }
+import {
+  parseRunMemArgs, parseFlagEnv, parseKbEnv, assertRegularFile,
+  checkGlueModule, checkHostModule, checkHost, checkApi, linearBytes,
+  countNonzeroPages, parseMainRc, parseThrownExit, thrownMessage,
+  formatResultLine,
+} from "./run-mem-lib.mjs";
+// argv/env/input shapes are validated before anything is measured:
+// a wrong mode switch or knob must refuse, not silently produce a
+// reading under a different label (run-mem-lib.mjs).
+let dir, guestArgs, streamProbe, moduleProbe, gcMaxKb, gcHeapKb;
+try {
+  ({ dir, guestArgs } = parseRunMemArgs(process.argv.slice(2)));
+  streamProbe = parseFlagEnv(process.env, "STREAM_PROBE");
+  moduleProbe = parseFlagEnv(process.env, "MODULE_PROBE");
+  gcMaxKb = parseKbEnv(process.env, "GC_MAX_KB");
+  gcHeapKb = parseKbEnv(process.env, "GC_HEAP_KB");
+  assertRegularFile(fs.statSync, path.join(dir, "ococ.wasm"), "ococ.wasm");
+  assertRegularFile(fs.statSync, path.join(dir, "ococ.wasm.glue.mjs"), "glue");
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
 const glue = await import(pathToFileURL(path.join(dir, "ococ.wasm.glue.mjs")).href);
-const { makeOcamlSaHost } = await import(new URL("./host.mjs", import.meta.url).href);
+const capabilities = checkGlueModule(glue);
+const makeOcamlSaHost = checkHostModule(
+  await import(new URL("./host.mjs", import.meta.url).href));
 const out = (s) => process.stdout.write(s + "\n");
 console.log = () => {}; // host chatter off
 const snap = (label) => {
@@ -32,7 +53,7 @@ WebAssembly.Memory.prototype.grow = function (pages) {
   return r;
 };
 snap("start");
-if (process.env.STREAM_PROBE) {
+if (streamProbe) {
   // Peak-cut evidence for the glue interface ask: compile the same
   // file via compileStreaming (no whole-file Buffer resident).
   // This measures the streaming compile peak only, isolated from
@@ -64,7 +85,6 @@ if (process.env.STREAM_PROBE) {
 // yet); enabling it against bytes-only glue fails loud in
 // instantiate, which is the intended signal, not a silent fallback
 // to the Buffer path.
-const moduleProbe = !!process.env.MODULE_PROBE;
 let bytes = null, wasmModule = null;
 if (moduleProbe) {
   const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
@@ -79,17 +99,18 @@ if (moduleProbe) {
 }
 let api = null;
 const env = { HOME: "/", TERM: "xterm" };
-if (process.env.GC_MAX_KB) env.OCAML_SA_GC_MAX_KB = process.env.GC_MAX_KB;
-if (process.env.GC_HEAP_KB) env.OCAML_SA_GC_HEAP_KB = process.env.GC_HEAP_KB;
+if (gcMaxKb !== null) env.OCAML_SA_GC_MAX_KB = gcMaxKb;
+if (gcHeapKb !== null) env.OCAML_SA_GC_HEAP_KB = gcHeapKb;
 out(`[mem] guest env GC_MAX_KB=${env.OCAML_SA_GC_MAX_KB ?? "(profile default)"} GC_HEAP_KB=${env.OCAML_SA_GC_HEAP_KB ?? "(default)"}`);
-const host = makeOcamlSaHost(() => api, {
+const host = checkHost(makeOcamlSaHost(() => api, {
   argv: ["ococ", ...guestArgs], env,
   writeOut: (s) => process.stdout.write("[guest] " + s),
   writeErr: (s) => process.stderr.write("[guest-err] " + s),
-});
+}));
 const t0 = Date.now();
-api = await glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, glue.requiredCapabilities || ["cap_fs","cap_net","cap_host"]);
-out(`[mem] instantiate ${Date.now()-t0}ms linear=${(api.instance.exports.memory.buffer.byteLength/1048576).toFixed(2)}MiB`);
+api = await glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities);
+checkApi(api);
+out(`[mem] instantiate ${Date.now()-t0}ms linear=${(linearBytes(api).length/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
 // The wasm file Buffer (~100MiB) is dead weight once instantiated:
 // null alone does not drop RSS, an explicit gc returns it (measured
@@ -101,31 +122,33 @@ wasmModule = null; // instance keeps the compiled code alive
 if (global.gc) { global.gc(); global.gc(); }
 snap("after release bytes");
 const rssAfterReleaseMiB = process.memoryUsage().rss / 1048576;
-let exitCode = null, threw = null;
+let exitCode = null, mainRc, mainReturned = false;
 try {
-  const rc = api.instance.exports.main();
-  exitCode = Number(rc);
-  out(`[mem] main rc=${rc} ms=${Date.now()-t0}`);
+  mainRc = api.instance.exports.main();
+  mainReturned = true;
 } catch (e) {
-  threw = e;
   // glue wraps host throw: "sa extern sys_exit threw: exit 0",
-  // exitCode property lost in wrapping; parse it back.
-  exitCode = e.exitCode ?? (/(?:^|\s)exit (-?\d+)\s*$/.exec(e.message)?.[1] !== undefined
-    ? Number(/(?:^|\s)exit (-?\d+)\s*$/.exec(e.message)[1]) : null);
-  out(`[mem] main threw ${e.message} exitCode=${e.exitCode} ms=${Date.now()-t0}`);
+  // exitCode property lost in wrapping; parse it back. A throw
+  // with no exit code stays null and fails the run below.
+  exitCode = parseThrownExit(e);
+  out(`[mem] main threw ${thrownMessage(e)} exitCode=${exitCode} ms=${Date.now()-t0}`);
 }
-const buf = new Uint8Array(api.instance.exports.memory.buffer);
+if (mainReturned) {
+  exitCode = parseMainRc(mainRc);
+  out(`[mem] main rc=${mainRc} ms=${Date.now()-t0}`);
+}
+const buf = linearBytes(api, "after-main");
 out(`[mem] linear after=${(buf.length/1048576).toFixed(2)}MiB grows=${grows}`);
 snap("after main");
-let nzPages = 0;
-for (let p = 0; p < buf.length / 65536; p++) {
-  const off = p * 65536;
-  for (let i = 0; i < 65536; i += 8) {
-    if (buf[off+i] || buf[off+i+1] || buf[off+i+2] || buf[off+i+3] ||
-        buf[off+i+4] || buf[off+i+5] || buf[off+i+6] || buf[off+i+7]) { nzPages++; break; }
-  }
-}
+const nzPages = countNonzeroPages(buf);
 out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
 const mEnd = process.memoryUsage();
-out(`[result] guest=${guestArgs.join(" ")} inputMode=${moduleProbe ? "module" : "bytes"} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} rssAfterMainMiB=${(mEnd.rss/1048576).toFixed(1)} heapUsedMiB=${(mEnd.heapUsed/1048576).toFixed(1)} externalMiB=${(mEnd.external/1048576).toFixed(1)} arrayBuffersMiB=${(mEnd.arrayBuffers/1048576).toFixed(1)} wallMs=${Date.now()-t0}`);
+out(formatResultLine({
+  guestArgs, inputMode: moduleProbe ? "module" : "bytes", exit: exitCode,
+  linearMiB: buf.length / 1048576, nonzeroMiB: nzPages * 65536 / 1048576,
+  nodeMaxRssMiB: process.resourceUsage().maxRSS / 1024,
+  rssAfterReleaseMiB, rssAfterMainMiB: mEnd.rss / 1048576,
+  heapUsedMiB: mEnd.heapUsed / 1048576, externalMiB: mEnd.external / 1048576,
+  arrayBuffersMiB: mEnd.arrayBuffers / 1048576, wallMs: Date.now() - t0,
+}));
 if (exitCode !== 0) process.exit(1);

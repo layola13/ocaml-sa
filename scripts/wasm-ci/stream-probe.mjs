@@ -8,8 +8,15 @@
 // until the glue grows a Module branch for full streaming
 // instantiate. Usage: node --expose-gc stream-probe.mjs FILE.wasm
 import fs from "fs";
-const file = process.argv[2];
-if (!file) { console.error("usage: stream-probe.mjs FILE.wasm"); process.exit(2); }
+import { parseStreamProbeArgs, assertRegularFile } from "./run-mem-lib.mjs";
+let file;
+try {
+  ({ file } = parseStreamProbeArgs(process.argv.slice(2)));
+  assertRegularFile(fs.statSync, file, "wasm file");
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
 const t0 = Date.now();
 const stream = fs.createReadStream(file);
 const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });

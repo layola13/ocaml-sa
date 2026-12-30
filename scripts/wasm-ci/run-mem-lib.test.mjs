@@ -1,0 +1,165 @@
+// run-mem-lib boundary: mode switches, guest GC knobs, argv,
+// glue/host/api shapes, exit parsing, page accounting and the
+// [result] evidence line all refuse loudly instead of silently
+// measuring the wrong thing. Run: node run-mem-lib.test.mjs
+import {
+  parseFlagEnv, parseKbEnv, MAX_GC_KB, parseRunMemArgs,
+  parseStreamProbeArgs, assertRegularFile, checkGlueModule,
+  checkHostModule, checkHost, checkApi, linearBytes,
+  countNonzeroPages, parseMainRc, parseThrownExit, thrownMessage,
+  formatResultLine, DEFAULT_CAPABILITIES,
+} from "./run-mem-lib.mjs";
+
+let n = 0;
+const ok = (cond, name) => { n++; if (!cond) throw new Error("FAIL " + name); };
+const throwsCi = (fn, stage, name) => {
+  let err = null;
+  try { fn(); } catch (e) { err = e; }
+  ok(err && err.code === "SA_WASM_CI" && err.stage === stage,
+    name + " (got " + (err && err.message) + ")");
+};
+
+// Mode switches: =0 is off (the old truthiness bug), junk refuses.
+ok(parseFlagEnv({}, "STREAM_PROBE") === false, "unset flag off");
+ok(parseFlagEnv({ STREAM_PROBE: "0" }, "STREAM_PROBE") === false, "=0 off, not truthy");
+ok(parseFlagEnv({ STREAM_PROBE: "1" }, "STREAM_PROBE") === true, "=1 on");
+for (const v of ["true", "yes", "", " 1", "2", "-1"])
+  throwsCi(() => parseFlagEnv({ MODULE_PROBE: v }, "MODULE_PROBE"), "env",
+    "flag " + JSON.stringify(v) + " refuses");
+throwsCi(() => parseFlagEnv(null, "X"), "env", "null env refuses");
+
+// GC knobs: decimal KiB only, bounded, normalized.
+ok(parseKbEnv({}, "GC_MAX_KB") === null, "unset knob null");
+ok(parseKbEnv({ GC_MAX_KB: "16384" }, "GC_MAX_KB") === "16384", "knob passes");
+ok(parseKbEnv({ GC_MAX_KB: "016384" }, "GC_MAX_KB") === "16384", "knob normalized");
+ok(parseKbEnv({ GC_MAX_KB: String(MAX_GC_KB) }, "GC_MAX_KB") === String(MAX_GC_KB),
+  "knob at cap passes");
+for (const v of ["0", "-1", "1.5", " 16384", "16384 ", "16k", "1e6", "", "0x4000",
+                 String(MAX_GC_KB + 1), "99999999999999999999"])
+  throwsCi(() => parseKbEnv({ GC_HEAP_KB: v }, "GC_HEAP_KB"), "env",
+    "knob " + JSON.stringify(v) + " refuses");
+
+// argv shapes.
+const a = parseRunMemArgs(["/tmp/b", "--version"]);
+ok(a.dir === "/tmp/b" && a.guestArgs.length === 1, "run-mem args parse");
+ok(parseRunMemArgs(["b", "serve", "--port", "0"]).guestArgs.length === 3,
+  "multi guest args parse");
+throwsCi(() => parseRunMemArgs([]), "args", "no args refuses");
+throwsCi(() => parseRunMemArgs(["/tmp/b"]), "args", "no guest arg refuses");
+throwsCi(() => parseRunMemArgs(["", "--version"]), "args", "empty dir refuses");
+throwsCi(() => parseRunMemArgs(["b", ""]), "args", "empty guest arg refuses");
+throwsCi(() => parseRunMemArgs(["b", "--ver\nsion"]), "args", "newline guest arg refuses");
+throwsCi(() => parseRunMemArgs(["b", "x inputMode=module"]), "args",
+  "result-separator guest arg refuses");
+ok(parseStreamProbeArgs(["x.wasm"]).file === "x.wasm", "stream-probe arg parses");
+throwsCi(() => parseStreamProbeArgs([]), "args", "stream-probe no file refuses");
+throwsCi(() => parseStreamProbeArgs(["a.wasm", "b.wasm"]), "args",
+  "stream-probe extra arg refuses instead of ignored");
+
+// Input files via injected stat.
+const statOk = () => ({ isFile: () => true, size: 42 });
+ok(assertRegularFile(statOk, "ococ.wasm", "wasm") === 42, "regular file size");
+throwsCi(() => assertRegularFile(() => { throw new Error("ENOENT"); }, "x", "wasm"),
+  "input", "missing file refuses naming label");
+throwsCi(() => assertRegularFile(() => ({ isFile: () => false, size: 1 }), "x", "glue"),
+  "input", "directory refuses");
+throwsCi(() => assertRegularFile(() => ({ isFile: () => true, size: 0 }), "x", "glue"),
+  "input", "empty file refuses");
+
+// Glue/host shapes.
+const caps = checkGlueModule({ instantiateSaWasm: () => {} });
+ok(JSON.stringify(caps) === JSON.stringify(DEFAULT_CAPABILITIES),
+  "absent caps use defaults");
+ok(checkGlueModule({ instantiateSaWasm: () => {}, requiredCapabilities: ["cap_fs"] })
+  .length === 1, "declared caps pass");
+throwsCi(() => checkGlueModule({}), "glue", "glue without instantiate refuses");
+throwsCi(() => checkGlueModule(null), "glue", "null glue refuses");
+throwsCi(() => checkGlueModule({ instantiateSaWasm: () => {}, requiredCapabilities: [] }),
+  "glue", "empty caps refuse, no silent defaults");
+throwsCi(() => checkGlueModule({ instantiateSaWasm: () => {}, requiredCapabilities: "cap_fs" }),
+  "glue", "string caps refuse");
+throwsCi(() => checkGlueModule({ instantiateSaWasm: () => {},
+  requiredCapabilities: ["cap_fs", "cap_fs"] }), "glue", "duplicate caps refuse");
+ok(typeof checkHostModule({ makeOcamlSaHost: () => ({}) }) === "function",
+  "host module passes");
+throwsCi(() => checkHostModule({}), "host", "host module without factory refuses");
+ok(checkHost({ sys_exit: () => {} }).sys_exit !== undefined, "host table passes");
+throwsCi(() => checkHost({}), "host", "empty host table refuses");
+throwsCi(() => checkHost(null), "host", "null host refuses");
+
+// api / linear memory.
+const mem = new WebAssembly.Memory({ initial: 2 });
+const api = { instance: { exports: { memory: mem, main: () => 0 } } };
+ok(checkApi(api).main() === 0, "api passes");
+ok(linearBytes(api).length === 131072, "linear bytes length");
+throwsCi(() => checkApi({}), "api", "api without instance refuses");
+throwsCi(() => checkApi({ instance: { exports: { main: () => 0 } } }), "api",
+  "api without memory refuses");
+throwsCi(() => checkApi({ instance: { exports: { memory: mem } } }), "api",
+  "api without main refuses");
+throwsCi(() => linearBytes({ instance: { exports: {
+  memory: { buffer: new ArrayBuffer(1000) }, main: () => 0 } } }), "api",
+  "non-page-multiple linear refuses");
+
+// Nonzero pages: exact count, tail byte counts, junk refuses.
+const buf = new Uint8Array(3 * 65536);
+ok(countNonzeroPages(buf) === 0, "zero buffer 0 pages");
+buf[0] = 1; buf[65536 + 65535] = 1; buf[2 * 65536 + 8] = 1;
+ok(countNonzeroPages(buf) === 3, "three touched pages counted");
+buf.fill(0); buf[65536] = 1;
+ok(countNonzeroPages(buf) === 1, "one touched page counted");
+throwsCi(() => countNonzeroPages(new Uint8Array(100)), "account",
+  "short buffer refuses");
+throwsCi(() => countNonzeroPages([0, 1]), "account", "plain array refuses");
+
+// Exit parsing.
+ok(parseMainRc(0) === 0 && parseMainRc(3n) === 3 && parseMainRc(-1) === -1,
+  "main rc parses");
+throwsCi(() => parseMainRc("0"), "main", "string rc refuses, no NaN line");
+throwsCi(() => parseMainRc(undefined), "main", "undefined rc refuses");
+throwsCi(() => parseMainRc(1.5), "main", "fractional rc refuses");
+throwsCi(() => parseMainRc(2n ** 40n), "main", "huge BigInt rc refuses");
+ok(parseThrownExit(Object.assign(new Error("x"), { exitCode: 0 })) === 0,
+  "exitCode property parses");
+ok(parseThrownExit(new Error("sa extern sys_exit threw: exit 0")) === 0,
+  "wrapped exit message parses");
+ok(parseThrownExit(new Error("exit -2")) === -2, "negative wrapped exit parses");
+ok(parseThrownExit(new Error("boom")) === null, "no exit code is null, not 0");
+ok(parseThrownExit("string throw") === null, "string throw is null");
+throwsCi(() => parseThrownExit(Object.assign(new Error("x"), { exitCode: "0" })),
+  "main", "string exitCode refuses");
+ok(thrownMessage(new Error("boom")) === "boom", "error message kept");
+ok(thrownMessage(undefined) === "undefined", "undefined throw named");
+
+// [result] line: exact shape readings-account.py parses.
+const line = formatResultLine({
+  guestArgs: ["--version"], inputMode: "module", exit: 0,
+  linearMiB: 54.75, nonzeroMiB: 14.13, nodeMaxRssMiB: 416.2,
+  rssAfterReleaseMiB: 320.2, rssAfterMainMiB: 330.0, heapUsedMiB: 20.0,
+  externalMiB: 60.0, arrayBuffersMiB: 55.0, wallMs: 1608,
+});
+ok(line === "[result] guest=--version inputMode=module exit=0 linearMiB=54.75 " +
+  "nonzeroMiB=14.13 nodeMaxRssMiB=416.2 rssAfterReleaseMiB=320.2 " +
+  "rssAfterMainMiB=330.0 heapUsedMiB=20.0 externalMiB=60.0 " +
+  "arrayBuffersMiB=55.0 wallMs=1608", "result line exact: " + line);
+const RESULT_RE = /^\[result\] guest=(.+?) inputMode=(\S+) exit=(\S+) linearMiB=([\d.]+) nonzeroMiB=([\d.]+) nodeMaxRssMiB=([\d.]+) rssAfterReleaseMiB=([\d.]+) rssAfterMainMiB=([\d.]+) heapUsedMiB=([\d.]+) externalMiB=([\d.]+) arrayBuffersMiB=([\d.]+) wallMs=(\d+)$/;
+ok(RESULT_RE.test(line), "result line matches accountant regex");
+const base = { guestArgs: ["--help"], inputMode: "bytes", exit: null,
+  linearMiB: 1, nonzeroMiB: 1, nodeMaxRssMiB: 1, rssAfterReleaseMiB: 1,
+  rssAfterMainMiB: 1, heapUsedMiB: 1, externalMiB: 1, arrayBuffersMiB: 1,
+  wallMs: 1 };
+ok(formatResultLine(base).includes("exit=null"), "null exit renders null");
+throwsCi(() => formatResultLine({ ...base, linearMiB: NaN }), "result",
+  "NaN reading refuses");
+throwsCi(() => formatResultLine({ ...base, nodeMaxRssMiB: Infinity }), "result",
+  "Infinity reading refuses");
+throwsCi(() => formatResultLine({ ...base, heapUsedMiB: -1 }), "result",
+  "negative reading refuses");
+throwsCi(() => formatResultLine({ ...base, inputMode: "stream" }), "result",
+  "unknown inputMode refuses");
+throwsCi(() => formatResultLine({ ...base, wallMs: 1.5 }), "result",
+  "fractional wallMs refuses");
+throwsCi(() => formatResultLine({ ...base, exit: "0" }), "result",
+  "string exit refuses");
+
+console.log("run-mem-lib.test " + n + "/" + n + " PASS");
