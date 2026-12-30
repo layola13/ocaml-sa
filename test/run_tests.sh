@@ -5,6 +5,34 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$HERE/test/_work"; mkdir -p "$WORK"
+# Roster counts, pinned: the five loops below glob their
+# directories, so deleting a corpus, negative, uncaught,
+# project or example case would otherwise shrink the gate
+# silently and still pass.  Drift fails here, before the
+# build, naming both counts; adding a case means updating
+# its pin in the same change.
+EXPECTED_CORPUS=122; EXPECTED_NEG=22; EXPECTED_UNCAUGHT=32
+EXPECTED_PROJECTS=9; EXPECTED_EXAMPLES=30
+shopt -s nullglob
+roster_corpus=("$HERE"/test/corpus/*.ml)
+roster_neg=("$HERE"/test/neg/*.ml)
+roster_uncaught=("$HERE"/test/uncaught/*.ml)
+roster_projects=("$HERE"/test/projects/*/)
+roster_examples=("$HERE"/examples/*.ml)
+shopt -u nullglob
+roster_fail=0
+check_roster() {
+  if [ "$2" != "$3" ]; then
+    echo "FAIL roster $1: $3 cases, expected $2"
+    roster_fail=1
+  fi
+}
+check_roster corpus "$EXPECTED_CORPUS" "${#roster_corpus[@]}"
+check_roster neg "$EXPECTED_NEG" "${#roster_neg[@]}"
+check_roster uncaught "$EXPECTED_UNCAUGHT" "${#roster_uncaught[@]}"
+check_roster projects "$EXPECTED_PROJECTS" "${#roster_projects[@]}"
+check_roster examples "$EXPECTED_EXAMPLES" "${#roster_examples[@]}"
+[ "$roster_fail" = 0 ] || exit 1
 (cd "$HERE" && dune build -j 2) || exit 1
 pass=0; fail=0; failed=""
 for src in "$HERE"/test/corpus/*.ml; do
@@ -53,6 +81,21 @@ declare -A WANT=(
   [n26_lazy]="Unbound value Lazy.from_exception"
   [n22_external_lib]="Unix.map_file (the Unix unit is in this compilation, but this value is not"
 )
+# The WANT table and the neg directory must name the same
+# cases: an orphan entry is a stale audit nobody runs, and
+# a neg case without an entry would grep for the empty
+# string, which matches every diagnostic.
+for n in "${!WANT[@]}"; do
+  if [ ! -f "$HERE/test/neg/$n.ml" ]; then
+    echo "FAIL roster want-orphan $n (no test/neg/$n.ml)"; exit 1
+  fi
+done
+for src in "$HERE"/test/neg/*.ml; do
+  n="$(basename "$src" .ml)"
+  if [ -z "${WANT[$n]:-}" ]; then
+    echo "FAIL roster want-missing $n (no WANT diagnostic)"; exit 1
+  fi
+done
 for src in "$HERE"/test/neg/*.ml; do
   n="$(basename "$src" .ml)"
   if "$HERE/_build/default/bin/main.exe" "$src" -o "$WORK/$n.sa" 2> "$WORK/$n.diag"; then

@@ -19,6 +19,13 @@ would say so.
 Pinned, 2026-12-31:
 - shebang, stock-referee header claim, set -uo pipefail,
   dune build gate and work dir exact;
+- roster counts pinned at runtime before the build
+  (corpus 122, neg 22, uncaught 32, projects 9,
+  examples 30), live directory counts equal to the pins,
+  and the WANT table naming exactly the neg cases, so a
+  deleted case, an orphan WANT entry or a neg case with
+  no diagnostic (empty grep matches everything) fails
+  loudly instead of shrinking the gate (2026-12-31);
 - corpus loop: stock referee (unix.cma when Unix appears),
   compile.sh build failure is a FAIL, timeout 10 run,
   cmp stdout plus exit code equality exact;
@@ -146,7 +153,34 @@ check("summary and exit exact",
       lines[-2] == 'echo "$pass passed; $fail failed'
                    '${failed:+; failed:$failed}"'
       and lines[-1] == '[ "$fail" = 0 ]')
-check("line count exact", len(lines) == 540)
+check("roster count gate exact",
+      "EXPECTED_CORPUS=122; EXPECTED_NEG=22; "
+      "EXPECTED_UNCAUGHT=32" in slines
+      and "EXPECTED_PROJECTS=9; EXPECTED_EXAMPLES=30" in slines
+      and 'echo "FAIL roster $1: $3 cases, expected $2"' in text
+      and '[ "$roster_fail" = 0 ] || exit 1' in slines
+      and text.index("EXPECTED_CORPUS=122")
+          < text.index("(cd \"$HERE\" && dune build -j 2)"))
+check("live roster counts equal pins",
+      len([f for f in os.listdir(os.path.join(
+          ROOT, "test/corpus")) if f.endswith(".ml")]) == 122
+      and len([f for f in os.listdir(os.path.join(
+          ROOT, "test/neg")) if f.endswith(".ml")]) == 22
+      and len([f for f in os.listdir(os.path.join(
+          ROOT, "test/uncaught")) if f.endswith(".ml")]) == 32
+      and len([d for d in os.listdir(os.path.join(
+          ROOT, "test/projects"))
+          if os.path.isdir(os.path.join(
+              ROOT, "test/projects", d))]) == 9
+      and len([f for f in os.listdir(os.path.join(
+          ROOT, "examples")) if f.endswith(".ml")]) == 30)
+check("want roster matches neg directory exact",
+      sorted(re.findall(r"\[([a-z0-9_]+)\]=", text)) == sorted(
+          f[:-3] for f in os.listdir(os.path.join(ROOT, "test/neg"))
+          if f.endswith(".ml"))
+      and 'echo "FAIL roster want-orphan $n' in text
+      and 'echo "FAIL roster want-missing $n' in text)
+check("line count exact", len(lines) == 583)
 check("README scripts index lists this audit",
       "scripts/run_tests_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",
