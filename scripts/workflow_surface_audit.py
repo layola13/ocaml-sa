@@ -160,6 +160,21 @@ opam/gem/yarn/pnpm command at line start, GITHUB_STEP_SUMMARY
 write counts with no GITHUB_ENV/OUTPUT/PATH anywhere, and
 the B build-dir assignment form and count.
 
+Shell shape added 2026-12-31 (next round): the pins above
+cover where code comes from, but not what the run blocks do
+to the runner -- a cd into another tree, a timeout stretched
+until a hung guest eats the job, a trap or background job
+killing something else, an eval/source of an unreviewed
+file, an rm/mv/tee landing outside the build dir, or a
+heredoc feeding a different file would all run while every
+fetch pin stayed green.  Red probe: ci cd target swapped,
+one probe guest timeout 300 to 9999, release trap kill
+gained -9, audit stayed 97/97 green.  Now pinned exactly
+per workflow: cd targets, timeout values, trap/kill/
+background lines, heredoc markers, chmod lines, cp lines,
+dot-source lines, and no eval/rm/mv/tee/nohup/setsid/
+disown/wait anywhere.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -721,6 +736,45 @@ for label, code, exprs, clones, checkouts, apt_tail, summary, b in (
     check("%s B build-dir assignments exactly" % label,
           re.findall(r'B="[^"]+"', code) == b,
           repr(re.findall(r'B="[^"]+"', code)))
+
+# Shell shape (2026-12-31): see docstring.
+for label, code, cds, timeouts, traps, heredocs, chmods, cps, dots in (
+        ("ci", ci_code, ["../ocaml-sci-81e801c"], [], [], [], [], [], []),
+        ("ococ-release", rel_code,
+         ["../ocaml-sci-81e801c", '"$B/ococ"', '"$B"'], ["60", "60"],
+         ["trap 'kill $SAMPLER 2>/dev/null' EXIT",
+          "kill $SAMPLER 2>/dev/null; trap - EXIT"],
+         ["<<EOF"], ["chmod +x opencode"],
+         ['cp lib/*.ml "$B/src/"', 'cp "${mli[@]}" "$B/src/"'],
+         ['. "$B/readings.env"']),
+        ("ococ-wasm-v2-probe", probe_code, ['"$B/ocaml-sci"'],
+         ["1800", "300", "300", "300", "300"], [], [], [], [], [])):
+    check("%s cd targets exactly %s" % (label, cds),
+          re.findall(r"^\s+cd (\S+)\s*$", code, re.M) == cds,
+          repr(re.findall(r"^\s+cd (\S+)\s*$", code, re.M)))
+    check("%s timeout values exactly %s" % (label, timeouts),
+          re.findall(r"\btimeout (\d+)\b", code) == timeouts,
+          repr(re.findall(r"\btimeout (\d+)\b", code)))
+    check("%s trap/kill lines exactly, background count pinned" % label,
+          [line.strip() for line in code.splitlines()
+           if re.search(r"\b(?:trap|kill)\b", line)] == traps
+          and len(re.findall(r"\) &\s*$", code, re.M))
+          == (1 if label == "ococ-release" else 0),
+          repr([line.strip() for line in code.splitlines()
+                if re.search(r"\b(?:trap|kill)\b", line)]))
+    check("%s heredoc markers exactly %s" % (label, heredocs),
+          re.findall(r"<<-?[A-Za-z_]+", code) == heredocs,
+          repr(re.findall(r"<<-?[A-Za-z_]+", code)))
+    check("%s chmod/cp/dot-source lines exactly" % label,
+          re.findall(r"chmod [^&;\n]+", code) == chmods
+          and [m.strip() for m in re.findall(r"\bcp [^;\n]+", code)] == cps
+          and re.findall(r'(?:^|; )(\. "[^"]+")', code, re.M) == dots,
+          repr((re.findall(r"chmod [^&;\n]+", code),
+                re.findall(r"\bcp [^;\n]+", code),
+                re.findall(r'(?:^|; )(\. "[^"]+")', code, re.M))))
+    check("%s no eval/rm/mv/tee/nohup/setsid/disown/wait" % label,
+          not re.search(r"\b(?:eval|rm|mv|tee|nohup|setsid|disown|"
+                        r"wait)\b", code))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
