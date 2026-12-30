@@ -770,6 +770,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/gc_policy_surface_audit.py test/gc_policy GC 数值契约门
 - scripts/chunk_identity_surface_audit.py test/chunk_identity chunk 身份门
 - scripts/scale_surface_audit.py test/scale 规模形状门
+- scripts/compile_perf_surface_audit.py test/compile_perf 编译缓存诚实门
 - scripts/gc_gate_surface_audit.py test/gc_gate 运行时根纪律门
   （两次分配/循环分配/跑用户代码须带 shadow frame 并恢复、阻塞 IO
   锁外指针离堆、收集点后 value 寄存器不得 stale 用、VALUES 审计表

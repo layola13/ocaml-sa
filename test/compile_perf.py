@@ -28,10 +28,22 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_compile_perf")
 passed, failed = 0, []
+checks = [0]
+# Success-path total: cold 3 + stock .cmi 1 + warm 5 + comment 4
+# + keep-sa/streamed 3 + linker switch 2 + edit/restore 4 + .mli
+# comment/interface 2 (=24), locs project 18 (cold/backend batch
+# 3, equal-length 2, length-changing 2, reverted 2, deleted units
+# 2, cold backend cache 3, new exported value 2, breaking change
+# plus recovery 2), sharded graph 3, label guard 2 (each guard
+# has two call sites but runs one).  Pinning it means a dropped
+# check fails loudly instead of shrinking the cache-honesty
+# claims while staying green.
+EXPECTED_TOTAL = 47
 
 
 def check(name, ok, detail=""):
     global passed
+    checks[0] += 1
     if ok:
         passed += 1
         print("ok   %s %s" % (name, detail))
@@ -406,6 +418,8 @@ def main():
     except SystemExit:
         check("label guard ignores string data", False)
 
+    if checks[0] != EXPECTED_TOTAL:
+        failed.append("case total %d != %d" % (checks[0], EXPECTED_TOTAL))
     print("compile_perf: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 

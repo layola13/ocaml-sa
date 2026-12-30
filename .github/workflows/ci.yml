@@ -68,6 +68,7 @@ jobs:
           python3 scripts/gc_policy_surface_audit.py
           python3 scripts/chunk_identity_surface_audit.py
           python3 scripts/scale_surface_audit.py
+          python3 scripts/compile_perf_surface_audit.py
           python3 scripts/gc_gate_surface_audit.py
           python3 scripts/gc_pressure_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py
