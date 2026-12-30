@@ -991,6 +991,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   i32、i64 皆永不同行，唯一同行对是 i32 加 i64 共 4 条
   （fd_read/fd_write/lockf/fcntl）；存在模式无 92、单 i32
   22、单 f64 20、单 i64 12；众数格 0/0/0 占 92）
+- scripts/i32_i64_ptr_three_lane_joint_contract_audit.py
+  extern i32 乘 i64 乘 ptr 三路联合普查（4 乘 4 乘 7
+  共 112 格只有 21 格有人；八种存在模式全有但三路同行
+  只有 fd_read/fd_write 各 1/1/1，i32 加 i64 无缓冲是
+  lockf/fcntl；存在模式单 ptr 61、无 51、i32 加 ptr 12、
+  单 i32 10、i64 加 ptr 与单 i64 各 6；众数格 0/0/0 占 51）
 - scripts/lane_count_return_joint_contract_audit.py
   extern 路数乘返回类型联合普查（4 个路数档乘 4 种
   返回共 16 格只有 9 格有人，3 路整行空；众数格

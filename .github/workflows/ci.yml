@@ -346,6 +346,7 @@ jobs:
           python3 scripts/f64_count_u64_count_joint_contract_audit.py
           python3 scripts/f64_u64_ptr_three_lane_joint_contract_audit.py
           python3 scripts/i32_i64_f64_three_lane_joint_contract_audit.py
+          python3 scripts/i32_i64_ptr_three_lane_joint_contract_audit.py
           python3 scripts/lane_count_return_joint_contract_audit.py
           python3 scripts/arity_lane_count_joint_contract_audit.py
           python3 scripts/family_lane_count_joint_contract_audit.py
