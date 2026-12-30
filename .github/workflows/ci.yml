@@ -57,6 +57,7 @@ jobs:
           python3 scripts/cmi_repro_surface_audit.py
           python3 scripts/content_digest_surface_audit.py
           python3 scripts/dce_cache_surface_audit.py
+          python3 scripts/dep_order_surface_audit.py
           python3 scripts/gc_gate_surface_audit.py
           python3 scripts/gc_pressure_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py

@@ -24,6 +24,10 @@ spec = importlib.util.spec_from_file_location(
 pc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pc)
 WORK = tempfile.mkdtemp(prefix="dep-order-")
+# 4 named cases plus 120 random graphs: the total is pinned so a
+# dropped case or a shrunken random sweep fails the gate instead
+# of passing it with fewer comparisons against stock.
+EXPECTED_TOTAL = 124
 passed, failed = 0, []
 
 
@@ -100,5 +104,10 @@ for trial in range(120):
           files, rel)
 
 shutil.rmtree(WORK, ignore_errors=True)
+if passed + len(failed) != EXPECTED_TOTAL:
+    failed.append("case total %d != %d"
+                  % (passed + len(failed), EXPECTED_TOTAL))
+    print("FAIL case total %d != %d"
+          % (passed + len(failed) - 1, EXPECTED_TOTAL))
 print("dep_order: %d passed, %d failed" % (passed, len(failed)))
 sys.exit(1 if failed else 0)
