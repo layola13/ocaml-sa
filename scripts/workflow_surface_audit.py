@@ -175,6 +175,23 @@ background lines, heredoc markers, chmod lines, cp lines,
 dot-source lines, and no eval/rm/mv/tee/nohup/setsid/
 disown/wait anywhere.
 
+Env-knob shape added 2026-12-31 (next round): the pins above
+cover what the run blocks do, but not which environment
+knobs they hand to child processes -- the probe's
+SA_WASM_GC_RESERVE_MIB and SA_MAX_SOURCE_BYTES size the
+guest, OCAML_SA_JOBS/OCAML_SCI steer the frontend build,
+STREAM_PROBE/MODULE_PROBE select which guest shape a
+readings line claims, release's HOME prefix is what keeps
+the smoke run out of the runner's real home, and its
+export/unset of OCAML_SA_FN_LIMIT is the only sanctioned
+function-limit widening.  Red probe: GC reserve 128 to 256,
+smoke HOME swapped to the real HOME, and an export added
+to ci, audit stayed 115/115 green.  Now pinned exactly per
+workflow: line-start inline env-prefix assignment groups
+(plain assignments with nothing after them do not count),
+export/unset lines, and local/declare/readonly/typeset
+lines.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -775,6 +792,65 @@ for label, code, cds, timeouts, traps, heredocs, chmods, cps, dots in (
     check("%s no eval/rm/mv/tee/nohup/setsid/disown/wait" % label,
           not re.search(r"\b(?:eval|rm|mv|tee|nohup|setsid|disown|"
                         r"wait)\b", code))
+
+# Env-knob shape (2026-12-31): see docstring.
+def env_prefix_groups(code):
+    """Line-start NAME=value groups followed by a command.
+
+    A plain assignment (nothing, or only a ;, after the value)
+    is not an env prefix; a value holding a command
+    substitution is a plain assignment too.  A trailing
+    backslash counts: the command is on the next line.
+    """
+    groups = []
+    for line in code.splitlines():
+        rest = line.strip()
+        group = []
+        while True:
+            m = re.match(r'([A-Z][A-Z0-9_]*='
+                         r'(?:"[^"]*"[^\s;"]*|[^\s;"]+))\s+', rest)
+            if not m or "$(" in m.group(1):
+                break
+            group.append(m.group(1))
+            rest = rest[m.end():]
+        if group and rest and not rest.startswith((";", "&&", "||")):
+            groups.append(" ".join(group))
+    return groups
+
+
+for label, code, prefixes, exports, locals_ in (
+        ("ci", ci_code, [], [], []),
+        ("ococ-release", rel_code,
+         ["OCAML_SA_SEPARATE_STATS=1",
+          'HOME="$B/smoke-home"', 'HOME="$B/smoke-home"'],
+         ['if [ -n "$limit" ]; then export'
+          ' OCAML_SA_FN_LIMIT="$limit"; else unset'
+          ' OCAML_SA_FN_LIMIT; fi'],
+         ['local log="$1" limit="$2" start end', "local rc=$?"]),
+        ("ococ-wasm-v2-probe", probe_code,
+         ["OCAML_SA_WASM_PROFILE=1 OCAML_SA_KEEP_SA=1"
+          " SA_CLEAR_OUTLINE=1",
+          'OCAML_SA_JOBS=2'
+          ' OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"',
+          "SA_MAX_SOURCE_BYTES=536870912"
+          " SA_WASM_GC_RESERVE_MIB=128",
+          "STREAM_PROBE=1", "MODULE_PROBE=1", "MODULE_PROBE=1"],
+         [], [])):
+    check("%s env-prefix groups exactly %s" % (label, prefixes),
+          env_prefix_groups(code) == prefixes,
+          repr(env_prefix_groups(code)))
+    check("%s export/unset lines exactly" % label,
+          [line.strip() for line in code.splitlines()
+           if re.search(r"\b(?:export|unset)\b", line)] == exports,
+          repr([line.strip() for line in code.splitlines()
+                if re.search(r"\b(?:export|unset)\b", line)]))
+    check("%s local/declare/readonly/typeset lines exactly" % label,
+          [line.strip() for line in code.splitlines()
+           if re.search(r"^\s*(?:local|declare|readonly|typeset)\b",
+                        line)] == locals_,
+          repr([line.strip() for line in code.splitlines()
+                if re.search(r"^\s*(?:local|declare|readonly|"
+                             r"typeset)\b", line)]))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
