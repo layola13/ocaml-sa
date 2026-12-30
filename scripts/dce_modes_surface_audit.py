@@ -27,8 +27,16 @@ Pinned, 2026-12-31:
 - each tier compiles via compile.sh with OCAML_SA_DCE=<mode>
   and the binary runs printing exactly hi;
 - --dce=bogus exits exactly 2 with unknown DCE mode;
+- EXPECTED_TOTAL 12 pinned (3 tier builds + default + tier
+  order + 3 compiles + 3 runs + bogus), six checks+=1 sites,
+  case-total mismatch recorded as a failure before the
+  summary, so a dropped or unexecuted check fails instead
+  of shrinking the tier claims (red probe 2026-12-31: the
+  file had no counter at all; deleting the tier-order
+  check left a compiling file whose success summary shape
+  was unchanged);
 - failure shape: dce-modes FAILED list and exit 1, success
-  summary line with the line counts;
+  summary line with the check count and the line counts;
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/dce_modes_surface_audit.py
@@ -85,8 +93,14 @@ check("run clears inherited DCE env exact",
       and "if env: e.update(env)" in code
       and "return subprocess.run(args,capture_output=True,"
           "env=e,timeout=180)" in code)
-check("fails and outs state exact",
-      "fails=[]; outs={}" in code)
+check("fails outs checks and EXPECTED_TOTAL exact",
+      "fails=[]; outs={}; checks=0" in code
+      and "EXPECTED_TOTAL=12 # 3 tier builds + default + "
+          "tier order + 3 compiles + 3 runs + bogus" in code
+      and code.count("checks+=1") == 6
+      and "if checks!=EXPECTED_TOTAL:" in code
+      and 'fails.append(f"case total {checks} != '
+          '{EXPECTED_TOTAL}")' in code)
 check("three tiers run with stats exact",
       'for mode in ("full","std","no"):' in code
       and code.count('for mode in ("full","std","no"):') == 2
@@ -136,8 +150,8 @@ check("failure shape exit 1 exact",
       and 'print("dce-modes FAILED:"); [print(" "+f) for f '
           'in fails]; sys.exit(1)' in code)
 check("success summary exact",
-      code[-1] == 'print(f"dce-modes: default=full, std/no '
-                  'run, lines {lines}")')
+      code[-1] == 'print(f"dce-modes: {checks} checks, '
+                  'default=full, std/no run, lines {lines}")')
 check("README scripts index lists this audit",
       "scripts/dce_modes_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",
