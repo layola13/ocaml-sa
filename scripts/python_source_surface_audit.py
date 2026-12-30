@@ -4,8 +4,9 @@
 115 tracked .py files (found 2026-12-28) spread over three
 top-level trees -- scripts 74, test 40, patches 1 -- at most three
 path segments deep, no __init__.py and no .pyc/.pyo/.pyi, every
-file name lowercase snake_case except the one hyphenated patch
-helper patches/catalog-raw-194.py, and the only repeated stem is
+file name lowercase snake_case except the two hyphenated CLI
+helpers patches/catalog-raw-194.py and
+scripts/wasm-ci/readings-account.py, and the only repeated stem is
 run, three times in separate test subdirectories.
 script_surface pins shebangs, executable bits and compilability,
 but the Python source surface itself was unpinned: a .py landing
@@ -20,11 +21,15 @@ Pinned, 2026-12-28:
   test at least their current census, patches exactly the one
   catalog helper;
 - no __init__.py, no .pyc/.pyo/.pyi anywhere in the tracked set;
-- every stem is lowercase snake_case except exactly
-  patches/catalog-raw-194.py;
+- every stem is lowercase snake_case except exactly the two
+  hyphenated CLI helpers;
 - depth at most three segments, and the only repeated stem is
   run in its three known test subdirectories;
 - README's scripts index lists this audit; ci.yml runs it.
+
+The readings-account exemption landed 2026-12-31: the audit
+was found red at HEAD because the probe judge's hyphenated
+name had never been registered here.
 
 Run: python3 scripts/python_source_surface_audit.py
 """
@@ -38,7 +43,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
 TREES = {"scripts": 74, "test": 40, "patches": 1}
-HYPHEN = {"patches/catalog-raw-194.py"}
+HYPHEN = {"patches/catalog-raw-194.py",
+          "scripts/wasm-ci/readings-account.py"}
+PATCH_HELPER = {"patches/catalog-raw-194.py"}
 RUNS = ["test/printexc_notty/run.py", "test/signals/run.py",
         "test/threads/run.py"]
 STEM = re.compile(r"^[a-z0-9]+(_[a-z0-9]+)*$")
@@ -72,7 +79,7 @@ for tree, floor in sorted(TREES.items()):
           len(trees.get(tree, [])) >= floor,
           str(len(trees.get(tree, []))))
 check("patches holds exactly the catalog helper",
-      sorted(trees.get("patches", [])) == sorted(HYPHEN),
+      sorted(trees.get("patches", [])) == sorted(PATCH_HELPER),
       str(sorted(trees.get("patches", []))))
 
 check("no __init__.py in the tracked set",
@@ -87,9 +94,9 @@ for rel in py:
     stem = os.path.splitext(os.path.basename(rel))[0]
     if not STEM.match(stem) and rel not in HYPHEN:
         bad.append(rel)
-check("every stem is lowercase snake_case outside the hyphen helper",
+check("every stem is lowercase snake_case outside the hyphen helpers",
       not bad, str(bad))
-check("the hyphen helper is still tracked",
+check("the hyphen helpers are still tracked",
       HYPHEN <= set(tracked), str(sorted(HYPHEN - set(tracked))))
 
 check("depth at most three segments",

@@ -299,6 +299,7 @@ jobs:
           python3 scripts/python_call_surface_audit.py
           python3 scripts/python_source_surface_audit.py
           python3 scripts/readable_names_claim_audit.py
+          python3 scripts/readings_account_wiring_audit.py
           python3 scripts/readme_feature_pointer_claim_audit.py
           python3 scripts/release_recipe_audit.py
           python3 scripts/result_ledger_claim_audit.py
@@ -403,6 +404,7 @@ jobs:
           python3 scripts/vendored_dir_claim_audit.py
           python3 scripts/vendored_deps_audit.py
           python3 scripts/vendored_provenance_audit.py
+          python3 scripts/wasm-ci/readings-account.py --self-test
           python3 scripts/wasm_mem_v2_audit.py
           python3 scripts/workflow_surface_audit.py
 

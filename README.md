@@ -3184,9 +3184,11 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （动态求值/导入与 os shell-out 全零、compile 与 shell=True
   各恰一处、网络 import 只在发包脚本、exec_module 恰五件）
 - scripts/python_source_surface_audit.py 跟踪 Python 源码面
-  （.py 普查与三树分布、蛇形命名、连字符例外一件、无包标记与字节码）
+  （.py 普查与三树分布、蛇形命名、连字符例外两件、无包标记与字节码）
 - scripts/readable_names_claim_audit.py readable-names 开关
   声称与前端一致
+- scripts/readings_account_wiring_audit.py readings 对账自测接线
+  （ci 静态步跑 readings-account 61 项自测、probe 同脚本对账）
 - scripts/readme_feature_pointer_claim_audit.py 功能段指针
   与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致
