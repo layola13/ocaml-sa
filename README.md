@@ -7,7 +7,7 @@ x86-64 ASM。取向类似 OxCaml，不背叛 OCaml 语义地追求性能和可�
 当前读数见 docs/RESULT.md 和 docs/COMPILE-PERF.md。
 
 当前版本 0.1.58（VERSION 文件为准，前端版本号；ococ SA 安装包
-另走 v0.1.x release 标签，当前 v0.1.87）。已经能把 lion 的 ococ
+另走 v0.1.x release 标签，当前 v0.1.88）。已经能把 lion 的 ococ
 （0.1.194，约 45 万行 OCaml）全量编译成 x86-64 原生二进制并跑起来：
 TUI、serve、API、sqlite 持久化都和原版 OCaml 构建对拍过。下面这条
 「快速开始」就是从一台干净机器到编出 ococ 的全流程，照着走应当能通；
@@ -206,7 +206,20 @@ fallback（load 约 3-4，不进趋势），loopback TLS 5 轮中位
 0.147s/复测 0.159s 对同场 v0.1.86 的 0.130s/0.156s
 （load 约 3，中性），干净 HOME 首帧 0.266s 对同场
 v0.1.86 的 0.388s；整栈档冷编慢、非默认，配方见
-release notes）
+release notes；v0.1.88 单文件整 SA 档：后端 bear-ocaml-asm
+2f15a92（--c-float/--rattle-float 已合主线、默认 off），
+SA_MAX_SOURCE_BYTES=536870912，regalloc env 同上（不带
+FUNCTION_SECTIONS），strip 34,142,272 B（对 v0.1.87
+-798,616 B），sqrequest strip 1,531,568 B，loopback TLS
+5 轮中位 0.099s，--version/--help/serve 冒烟过；
+前端接入 sa_c_f64_dot primitive（external dot: float array
+-> float array -> int -> int -> float，未装箱 f64 数组整循环
+卸载，examples/float_dot.ml，单文件 --c-float=on 实证
+81.92M dot kernel 约 57-71ms 对 SA 循环约 548-574ms；
+ococ 194 本体 dot 站点普查 0，不冒称 ococ 吃到加速；
+后端 separate regalloc 两模式在 2f15a92 均坏（emit-obj
+拒 .pushsection、object-text sa_k 重复），--c-float=on
+整 SA 亦报 index out of bounds，均已派 BEAR）
 （alloc helper blk1-12、modify helper、dead shadow-spill、shadow
 零写交 helper、blk tag 专用变体默认开，DCE 默认 full，
 2026-12-26 实测 84,755,088 B（backward br+label 后），
@@ -231,7 +244,7 @@ v0.1.82 用此整编，loopback TLS 中位 0.137s 对 v0.1.81 的
 sqrequest 是 ococ 的请求宿主（fetch/TLS/压缩响应解压），
 不在 ococ 仓库里，是单独的 9 文件工程。源码随 release
 tar.xz 发（sq-src/ 目录），从
-https://github.com/layola13/ocaml-sa/releases 下 v0.1.87
+https://github.com/layola13/ocaml-sa/releases 下 v0.1.88
 的包取。编法和主程序不同：不加 --separate，关缓存冷编：
 
     cd ~/sa-build
