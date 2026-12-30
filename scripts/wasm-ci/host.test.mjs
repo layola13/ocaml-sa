@@ -380,4 +380,50 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   }
 }
 
+// Stdio/modstate/time faces: bad ranges answer -1 with errno
+// (never a bare RangeError), closed stdio stays closed, u64
+// modstate slots canonicalize, CPU time is not wall time.
+{
+  const api = fakeApi();
+  const out = [], err = [];
+  const h = makeOcamlSaHost(api, { writeOut: (s) => out.push(s), writeErr: (s) => err.push(s) });
+  eq(h.sa_fd_write(1n, 4194300n, 100n), -1n, "stdio write bad buf -1");
+  eq(h.sa_last_errno(), 14n, "stdio write bad buf EFAULT");
+  eq(h.sa_fd_write(1n, 1024n, -5n), -1n, "stdio write neg len -1");
+  eq(h.sa_last_errno(), 22n, "stdio write neg len EINVAL");
+  eq(h.sa_fd_write(2n, 4194300n, 100n), -1n, "stderr write bad buf -1");
+  eq(h.sa_io_write_all(3n, 4194300n, 100n), -1, "io_write_all bad buf -1");
+  eq(h.sa_last_errno(), 14n, "io_write_all bad buf EFAULT");
+  eq(h.sa_io_write_all(3n, 1024n, -1n), -1, "io_write_all neg len -1");
+  eq(h.sa_last_errno(), 22n, "io_write_all neg len EINVAL");
+  eq(out.join("") + err.join(""), "", "bad stdio writes wrote nothing");
+  eq(h.sa_fd_close(1n), 0n, "close stdout");
+  eq(h.sa_fd_close(1n), -1n, "second close stdout EBADF");
+  eq(h.sa_last_errno(), 9n, "second close errno");
+  eq(h.sa_fd_write(1n, ...put(api, "hi")), -1n, "write closed stdout EBADF");
+  eq(out.join(""), "", "closed stdout got nothing");
+  eq(h.sa_fd_write(2n, ...put(api, "yo")), 2n, "stderr still open");
+
+  eq(h.sa_modstate_get_u64(3405737795n), 0n, "modstate unset 0");
+  eq(h.sa_modstate_set_u64(3405737795n, 12345n), 0, "modstate set status");
+  eq(h.sa_modstate_get_u64(3405737795n), 12345n, "modstate read back");
+  h.sa_modstate_set_u64(-1n, 777n);
+  eq(h.sa_modstate_get_u64(18446744073709551615n), 777n, "modstate u64 key canonical");
+  h.sa_modstate_set_u64(42n, 99);
+  eq(typeof h.sa_modstate_get_u64(42n), "bigint", "modstate value always bigint");
+  h.sa_modstate_set_u64(43n, -2n);
+  eq(h.sa_modstate_get_u64(43n), -2n, "modstate value bits preserved");
+
+  const i1 = h.sa_time_instant_ns(), u1 = h.sa_time_unix_ns();
+  ok(i1 > 0n && h.sa_time_instant_ns() >= i1, "instant monotonic");
+  ok(u1 > 0n && h.sa_time_unix_ns() >= u1, "unix non-decreasing");
+  ok(Math.abs(Number(u1 / 1000000n) - Date.now()) < 5000, "unix near Date.now");
+  // A sleep bills wall time, not CPU: cpu must advance far less
+  // than the slept interval (the old face billed all of it).
+  const c1 = h.sa_time_cpu_ns();
+  h.sa_time_sleep_ns(150_000_000n);
+  const cpuDelta = Number(h.sa_time_cpu_ns() - c1) / 1e6;
+  ok(cpuDelta < 75, "cpu does not bill sleep, delta ms=" + cpuDelta);
+}
+
 console.log("host " + n + "/" + n + " ok");

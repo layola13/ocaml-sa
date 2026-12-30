@@ -19,6 +19,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
   let cwd = "/";
   const modstate = new Map();
+  const stdioClosed = new Set();
   // Signal state (frontend defaults signals+sigmask exits on, so
   // the guest believes these): blocked mask, pending mask (bit
   // signum-1, the kernel sigset first word), watched/ignored
@@ -145,6 +146,11 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     sa_io_write_all: (h, ptr, len) => {
       const handle = Number(h);
       if (handle !== 1 && handle !== 3) { host._errno = 9; return -1; }
+      // Same discipline as fd_write: a bad guest range answers
+      // -1 with errno, never a bare RangeError past the guest.
+      const lenN = Number(len);
+      if (!Number.isSafeInteger(lenN) || lenN < 0) { host._errno = 22; return -1; }
+      if (!bufOk(ptr, lenN)) { host._errno = 14; return -1; }
       const s = readStr(ptr, len);
       if (handle === 3) writeErr(s); else writeOut(s);
       return 0;
@@ -206,8 +212,18 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if (a > mem().length || n > mem().length - a) return fail(12); // ENOMEM unmapped
       return 0n;
     },
-    sa_modstate_get_u64: (k) => modstate.get(k) ?? 0n,
-    sa_modstate_set_u64: (k, v) => { modstate.set(k, v); return 0; },
+    // Keys and values are u64: canonicalize to unsigned bits so
+    // the signed i64 form the wasm boundary delivers (-1) and
+    // the unsigned form (2^64-1) name the same slot, and always
+    // answer a BigInt (a stored Number would fail the i64
+    // return conversion at the boundary).
+    sa_modstate_get_u64: (k) =>
+      BigInt.asIntN(64, modstate.get(BigInt.asUintN(64, BigInt(k))) ?? 0n),
+    sa_modstate_set_u64: (k, v) => {
+      modstate.set(BigInt.asUintN(64, BigInt(k)),
+        BigInt.asUintN(64, BigInt(v)));
+      return 0;
+    },
     memset: (d, c, n) => { const [p, len] = checkRange(d, n, "memset"); mem().fill(Number(c) & 0xff, p, p + len); return d; },
     memmove: (d, s, n) => { const [dp, len] = checkRange(d, n, "memmove dst"); const [sp] = checkRange(s, n, "memmove src"); mem().copyWithin(dp, sp, sp + len); return d; },
     memcmp: (a, b, n) => {
@@ -216,8 +232,26 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0n;
     },
     sa_time_instant_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-    sa_time_cpu_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-    sa_time_unix_ns: () => BigInt(Date.now()) * 1000000n,
+    // CPU time is not wall time: answering performance.now()
+    // made a 200ms sleep bill 200ms of CPU to the guest's
+    // Sys.time accounting. Node exposes real user+system CPU;
+    // the browser face has no such counter and falls back to
+    // the monotonic clock, which is at least not fabricated
+    // per-call.
+    sa_time_cpu_ns: () => {
+      const cpu = globalThis.process?.cpuUsage;
+      if (typeof cpu === "function") {
+        const u = cpu.call(globalThis.process);
+        return BigInt(u.user + u.system) * 1000n;
+      }
+      return BigInt(Math.round(performance.now() * 1e6));
+    },
+    // Epoch ns with sub-ms resolution: Date.now() alone pinned
+    // every reading to a whole millisecond, so gettimeofday
+    // differences under 1ms read as zero. timeOrigin+now is
+    // the same epoch with microsecond digits.
+    sa_time_unix_ns: () =>
+      BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)),
     // how: 0 block, 1 unblock, 2 setmask (kernel order, unix.ml).
     // Old mask is written through &old; failure is the negated
     // errno (frontend r<0 -> fail(-r); the stripped wasm shape is
@@ -268,9 +302,15 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     },
     sa_last_errno: () => BigInt(host._errno || 0),
     sa_fd_write: (fd, buf, len) => {
+      // Stdio face of the same discipline the file face already
+      // had: bad len/buf answers -1 with errno (opfs-fs shape),
+      // not a bare RangeError into the guest.
+      const lenN = Number(len);
+      if (!Number.isSafeInteger(lenN) || lenN < 0) { host._errno = 22; return -1n; }
+      if (!bufOk(buf, lenN)) { host._errno = 14; return -1n; }
       const s = readStr(buf, len);
       if (Number(fd) === 2) writeErr(s); else writeOut(s);
-      return BigInt(len);
+      return BigInt(lenN);
     },
     sa_std_fs_file_seek: () => -1n,
   };
@@ -535,9 +575,14 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     },
     sa_fd_close: (fd) => {
       const n=Number(fd);
-      // Only real stdio closes clean; the old <=2 test also
-      // accepted every negative fd as success.
-      if (n===0||n===1||n===2) return 0n;
+      // Only real stdio closes clean, and only once: the old
+      // <=2 test accepted every negative fd, and a second close
+      // (or a write after close) faked success on a dead fd.
+      // opfs-fs tracks closed stdio the same way.
+      if (n===0||n===1||n===2) {
+        if (stdioClosed.has(n)) { setErr(E.EBADF); return -1n; }
+        stdioClosed.add(n); return 0n;
+      }
       if (!fds.delete(n)) { setErr(E.EBADF); return -1n; }
       return 0n;
     },
@@ -573,8 +618,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     if(f&&!bufOk(buf,lenN)){ setErr(E.EFAULT); return -1n; }
     if(!f) {
       // stdio only: an unknown fd must not fake success on stdout
-      // (opfs-fs answers EBADF the same way).
-      if (Number(fd) === 1 || Number(fd) === 2) return origWrite(fd,buf,len);
+      // (opfs-fs answers EBADF the same way), and neither may a
+      // stdio fd that was already closed.
+      const n = Number(fd);
+      if ((n === 1 || n === 2) && !stdioClosed.has(n)) return origWrite(fd,buf,len);
       setErr(9); return -1n;
     }
     const data=readBytes(buf,len); const old=files.get(f.path)||new Uint8Array(0);
