@@ -1350,4 +1350,36 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_signal_pending(), 1n << 13n, "folded SIGALRM still pending");
 }
 
+// Stub-shape audit: every @extern declared in bin/main.ml must
+// exist on the host (a missing import fails instantiation before
+// any loud ENOSYS can run) with the declared return family --
+// i32 exits answer -1 (number), i64 status exits -1n (bigint),
+// both with errno ENOSYS, never fake success. These thirteen
+// were absent entirely: crypto (WebCrypto is async-only),
+// chown/chroot/mkfifo (no OPFS/in-memory meaning), pty read/write
+// and process child/spawn-ext (handles never exist on this face).
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {} });
+  const i32Stubs = ["sa_aes_gcm_encrypt", "sa_aes_gcm_decrypt",
+    "sa_ecdsa_p256_verify", "sa_ecdsa_p384_verify", "sa_x25519",
+    "sa_fs_mkfifo"];
+  const i64Stubs = ["sa_fs_chown", "sa_fs_chroot", "sa_fs_fchown",
+    "sa_pty_read", "sa_pty_write", "sa_std_process_child_id",
+    "sa_std_process_spawn_command_ext"];
+  for (const name of i32Stubs) {
+    eq(typeof h[name], "function", name + " present");
+    eq(h[name](0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n), -1,
+      name + " i32 -1");
+    eq(h.sa_last_errno(), 38n, name + " ENOSYS");
+  }
+  for (const name of i64Stubs) {
+    eq(typeof h[name], "function", name + " present");
+    eq(h[name](0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n), -1n,
+      name + " i64 -1n");
+    eq(h.sa_last_errno(), 38n, name + " ENOSYS");
+  }
+}
+
 console.log("host " + n + "/" + n + " ok");

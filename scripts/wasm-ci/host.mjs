@@ -1667,7 +1667,17 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     "sa_thr_create sa_thr_detach sa_thr_join sa_thr_mutex_lock " +
     "sa_thr_mutex_unlock sa_thr_tls_get sa_thr_tls_set sa_unix_execve " +
     "sa_unix_fork sa_unix_getpgid sa_unix_getsid sa_unix_kill " +
-    "sa_unix_lockf sa_unix_setpgid sa_unix_setsid sa_unix_waitpid").split(" ");
+    "sa_unix_lockf sa_unix_setpgid sa_unix_setsid sa_unix_waitpid " +
+    // Declared in bin/main.ml but absent here until the stub-shape
+    // audit: a guest importing one of these failed instantiation
+    // outright instead of reaching a loud ENOSYS. Crypto exits are
+    // async-only in WebCrypto, chown/chroot/mkfifo have no OPFS or
+    // in-memory-FS meaning, pty/process handles never exist on this
+    // face -- all loud stubs, never fake success.
+    "sa_aes_gcm_decrypt sa_aes_gcm_encrypt sa_ecdsa_p256_verify " +
+    "sa_ecdsa_p384_verify sa_fs_chown sa_fs_chroot sa_fs_fchown " +
+    "sa_fs_mkfifo sa_pty_read sa_pty_write sa_std_process_child_id " +
+    "sa_std_process_spawn_command_ext sa_x25519").split(" ");
   const i32Names = new Set(("sa_access sa_chmod sa_dup2 sa_fchmod " +
     "sa_fcntl sa_fstat sa_lstat sa_pipe sa_pty_spawn_cwd sa_stat " +
     "sa_term_restore_install sa_term_restore_set_active " +
@@ -1675,7 +1685,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     "sa_thr_join sa_thr_mutex_lock sa_thr_mutex_unlock sa_thr_tls_set " +
     "sa_unix_execve sa_unix_fork sa_unix_getpgid sa_unix_getsid " +
     "sa_unix_kill sa_unix_lockf sa_unix_setpgid sa_unix_setsid " +
-    "sa_unix_waitpid").split(" "));
+    "sa_unix_waitpid sa_aes_gcm_decrypt sa_aes_gcm_encrypt " +
+    "sa_ecdsa_p256_verify sa_ecdsa_p384_verify sa_fs_mkfifo " +
+    "sa_x25519").split(" "));
   const seen = new Set();
   for (const n of stubNames) {
     if (host[n]) continue;
