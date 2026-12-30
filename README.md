@@ -762,6 +762,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/dep_order_surface_audit.py test/dep_order 链接顺序门
 - scripts/comdat_guard_surface_audit.py test/comdat_guard ELF 守卫门
 - scripts/shape_projection_surface_audit.py test/shape_projection 投影门
+- scripts/reload_pass_surface_audit.py test/reload_pass reload 门
 - scripts/gc_gate_surface_audit.py test/gc_gate 运行时根纪律门
   （两次分配/循环分配/跑用户代码须带 shadow frame 并恢复、阻塞 IO
   锁外指针离堆、收集点后 value 寄存器不得 stale 用、VALUES 审计表

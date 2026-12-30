@@ -21,16 +21,29 @@ and says so, rather than quietly testing a copy that drifted.
 import os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The case total is pinned, not read off the golden: cases and
+# golden shrinking together used to stay green with fewer cold
+# paths covered (1 of 31 exited 0).  Adding a case updates this
+# in the same commit as the regenerated golden.
+EXPECTED_CASES = 31
 src = open(os.path.join(HERE, "bin", "main.ml")).read()
 a = src.index("let reload_stats")
 b = src.index("\nlet insert_reloads f text", a)
 pass_code = src[a:b]
 
 harness = r"""
+(* The extracted region now also holds copy_prop and
+   backward_copy, whose env switches read through env_flag
+   (defined above reload_stats in bin/main.ml); stub it with
+   the same spelling so the extraction stays verbatim. *)
+let env_flag name =
+  match Sys.getenv_opt name with Some ("" | "0") | None -> false | Some _ -> true
 type reg_kind = Value | Raw
-type func = { shadow_slots : (string, int) Hashtbl.t;
+type func = { bounce : string;
+              shadow_slots : (string, int) Hashtbl.t;
               reg_kind : (string, reg_kind) Hashtbl.t;
               carry_fields : (string, string * int) Hashtbl.t;
+              const_regs : (int64, string) Hashtbl.t;
               mutable reload_n : int }
 let starts_at s i p =
   let n = String.length p in
@@ -44,7 +57,8 @@ let mk regs slots carry =
   List.iter (fun (r, n) -> Hashtbl.add shadow_slots r n) slots;
   let carry_fields = Hashtbl.create 8 in
   List.iter (fun (r, v) -> Hashtbl.add carry_fields r v) carry;
-  { shadow_slots; reg_kind; carry_fields; reload_n = 0 }
+  { bounce = "v_bounce"; shadow_slots; reg_kind; carry_fields;
+    const_regs = Hashtbl.create 8; reload_n = 0 }
 
 let v r = (r, Value)
 let raw r = (r, Raw)
@@ -204,6 +218,9 @@ def main():
         print(got.stderr)
         return 1
     n = golden.count("=== ")
+    if n != EXPECTED_CASES:
+        print(f"FAIL case total {n} != {EXPECTED_CASES}")
+        return 1
     print(f"{n} synthetic bodies match the golden, fallback and refusals included")
     return 0
 
