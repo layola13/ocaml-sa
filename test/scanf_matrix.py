@@ -22,6 +22,15 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "scanf_matrix")
 
+# Pinned totals, not derived ones: stock and ours run the same
+# generated program, so a generator that shrinks (a spelling
+# list trimmed, a format family dropped) stays byte-identical
+# and green unless the totals themselves are pinned.  Any
+# intentional matrix change updates these in the same commit.
+EXPECTED_CASES = 2866
+EXPECTED_CHUNKS = 6
+EXPECTED_BITS = 1423
+
 # Spellings, not values: the same number in decimal, hex, octal,
 # binary and unsigned decimal reaches different range rules, and
 # the junk at the end is where the token scanner and the parser
@@ -218,12 +227,16 @@ let tstrs = %s
         out.append(f"let chunk{i} () =\n" + ";\n".join(c.strip() for c in chunk))
     out.append("let () = " + "; ".join(f"chunk{i} ()"
                                        for i in range(len(chunks))))
-    return "\n".join(out) + "\n", cases
+    return "\n".join(out) + "\n", cases, len(chunks)
 
 
 def main():
     os.makedirs(WORK, exist_ok=True)
-    src_text, cases = program()
+    src_text, cases, nchunks = program()
+    if (cases, nchunks) != (EXPECTED_CASES, EXPECTED_CHUNKS):
+        print("FAIL scanf-matrix case total %d/%d != %d/%d"
+              % (cases, nchunks, EXPECTED_CASES, EXPECTED_CHUNKS))
+        return 1
     src = os.path.join(WORK, "matrix.ml")
     open(src, "w").write(src_text)
     build = subprocess.run(
@@ -243,6 +256,10 @@ def main():
         print("scanf matrix: stock failed", ref.stderr[-500:])
         return 1
     nbits = int(ref.stdout.split(b"bit patterns: ")[1].split(b"\n")[0])
+    if nbits != EXPECTED_BITS:
+        print("FAIL scanf-matrix bit total %d != %d"
+              % (nbits, EXPECTED_BITS))
+        return 1
     collections = got.stderr.decode().count("collect ")
     if got.stdout == ref.stdout and got.returncode == 0:
         print(f"scanf matrix: {len(ref.stdout)} bytes identical to stock "
