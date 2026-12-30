@@ -49,6 +49,25 @@ if len(funcs) < 100 or not {"ocaml_alloc", "ocaml_gc_collect",
                                   "ocaml_apply"} & set(funcs))))
     sys.exit(1)
 
+# The floor above only refuses a gutted extraction. A drifted
+# marker or regex that still finds a third of the runtime passed
+# green over the rest (red probe 2026-12-31: 123 of 342 functions
+# extracted, gate rc0), and an orphan VALUES entry for a function
+# that no longer exists was silently ignored. So the roster is
+# pinned exactly: adding or removing a runtime function, a
+# collecting function, or a blocking window updates these counts
+# in the same change, and the drift says so instead of shrinking
+# the gate. EXPECTED_COLLECTING and EXPECTED_BLOCKING_WINDOWS are
+# checked where those counts are known, below.
+EXPECTED_FUNCTIONS = 342
+EXPECTED_COLLECTING = 108
+EXPECTED_BLOCKING_WINDOWS = 20
+if len(funcs) != EXPECTED_FUNCTIONS:
+    print("gc root gate FAILED: %d runtime functions extracted, "
+          "expected %d; the runtime roster drifted or the "
+          "extraction shrank" % (len(funcs), EXPECTED_FUNCTIONS))
+    sys.exit(1)
+
 # raw_desc/open/seek and their callers hold two allocations in
 # mutually exclusive branches, one per path, with scalar arguments.
 # ocaml_thr_entry holds no unrooted value across its apply: the thunk
@@ -196,6 +215,11 @@ for name, body in sorted(funcs.items()):
                 bounced = False
     if released:
         bad.append(f"{name}: released window never re-acquires")
+
+if io_sites != EXPECTED_BLOCKING_WINDOWS:
+    bad.append(f"{io_sites} blocking windows found, expected "
+               f"{EXPECTED_BLOCKING_WINDOWS}; the blocking roster "
+               f"drifted or the extraction shrank")
 
 # --- the stale check -------------------------------------------------
 #
@@ -349,6 +373,8 @@ VALUES = {
     # frame. b is the parent block loaded from the scratch stack --
     # fresh as a register, and the stack itself is the root region
     # the minor collector's section registers.
+    "ocaml_marshal_out": V("v0", "v", "fv", "outb"),
+    "ocaml_marshal_in": V("buf", "atoms", "errb", "hv", "at", "bb", "b", "root"),
     # Crypto seams. aes_gcm roots key/nonce/aad/data/out in its
     # frame across both allocations and re-reads them after the
     # output block lands; mode, the lengths and the status are
@@ -359,19 +385,20 @@ VALUES = {
     "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
     "ocaml_ecdsa_p384_verify_sa": V("pk", "msg", "sig", "pair"),
     "ocaml_x25519_sa": V("scalar", "u", "out", "pair"),
-    "ocaml_marshal_out": V("v0", "v", "fv", "outb"),
-    "ocaml_marshal_in": V("buf", "atoms", "errb", "hv", "at", "bb", "b", "root"),
-    # bear's crypto exits. aes_gcm roots key, nonce, aad, data and
-    # out in its shadow frame across both allocations and re-reads
-    # them after each; mode, the lengths and the status are
-    # scalars, olenp a stack buffer. ecdsa allocates only the
-    # answer pair, after the call, when pk, msg and sig are dead;
-    # st and valid are scalars, validp a stack buffer.
-    "ocaml_aes_gcm_sa": V("key", "nonce", "aad", "data", "out", "pair"),
-    "ocaml_ecdsa_p256_verify_sa": V("pk", "msg", "sig", "pair"),
-    "ocaml_ecdsa_p384_verify_sa": V("pk", "msg", "sig", "pair"),
-    "ocaml_x25519_sa": V("scalar", "u", "out", "pair"),
 }
+
+# The collecting roster is pinned like the function roster, and
+# VALUES must name exactly that roster: a missing entry is refused
+# in the loop below, and an orphan entry -- a function renamed or
+# deleted, its audit left behind -- is refused here instead of
+# silently auditing nothing (red probe 2026-12-31).
+if len(may & set(funcs)) != EXPECTED_COLLECTING:
+    bad.append(f"{len(may & set(funcs))} functions can collect, "
+               f"expected {EXPECTED_COLLECTING}; the collecting "
+               f"roster drifted or the extraction shrank")
+for name in sorted(set(VALUES) - (may & set(funcs))):
+    bad.append(f"{name}: VALUES entry in gc_gate.py but no such "
+               f"collecting runtime function; the audit is orphaned")
 
 stale_sites = 0
 for name in sorted(may & set(funcs)):

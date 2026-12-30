@@ -23,6 +23,13 @@ Pinned, 2026-12-31:
   core name (ocaml_alloc/ocaml_gc_collect/ocaml_apply) fails
   loudly instead of passing vacuously (red probe 2026-12-31:
   zero-function runtime exited 0);
+- roster counts pinned exactly: 342 runtime functions, 108
+  collecting, 20 blocking windows (red probe 2026-12-31: a
+  123-function extraction passed rc0 over the missing two
+  thirds); VALUES names exactly the collecting roster, orphan
+  entries refused, and no duplicate VALUES keys (the table
+  carried four duplicated crypto entries whose first copy
+  could be gutted silently);
 - EXEMPT and USER_CODE sets exactly;
 - transitive allocation counting, gc calls skipped;
 - frame rule: two allocations, loop allocation, or user
@@ -218,6 +225,27 @@ check("empty-extraction guard exact",
           'functions extracted "' in code
       and '"(core present: %s); the gate checked nothing"'
           in code)
+check("roster count gate exact",
+      "EXPECTED_FUNCTIONS = 342" in code
+      and "EXPECTED_COLLECTING = 108" in code
+      and "EXPECTED_BLOCKING_WINDOWS = 20" in code
+      and "if len(funcs) != EXPECTED_FUNCTIONS:" in code
+      and 'print("gc root gate FAILED: %d runtime functions '
+          'extracted, "' in code
+      and "if io_sites != EXPECTED_BLOCKING_WINDOWS:" in code
+      and "if len(may & set(funcs)) != EXPECTED_COLLECTING:" in code)
+check("VALUES orphan gate exact",
+      "for name in sorted(set(VALUES) - (may & set(funcs))):" in code
+      and 'bad.append(f"{name}: VALUES entry in gc_gate.py but '
+          'no such "' in code)
+values_keys = [part.rsplit('"', 1)[-1]
+               for part in text.split('": V(')[:-1]]
+check("no duplicate VALUES keys",
+      len(values_keys) == 108
+      and len(set(values_keys)) == 108
+      and all(k.startswith("ocaml_") for k in values_keys),
+      "%d literal entries, %d unique"
+      % (len(values_keys), len(set(values_keys))))
 check("failure and summary shape exact",
       'print("gc root gate FAILED:")' in code
       and "sys.exit(1)" in code
