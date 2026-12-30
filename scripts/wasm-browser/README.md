@@ -134,5 +134,22 @@ refuses instead of silently buffering the whole ~100MB wasm (the
 memory this line exists to save). Self-test:
 node scripts/wasm-browser/fetch.test.mjs (22 checks).
 
+OPFS probe (browser-opfs-probe-static, 2026-12-30): opfs-probe.mjs
+is the root-acquisition and roundtrip-probe boundary, extracted
+from worker.mjs. navigator.storage, the root (including the
+values() the FS preload walks), the probe file handle and both
+sync handles are shape-checked, so a browser without OPFS fails
+naming the stage (SA_BROWSER_OPFS, cause kept) instead of a bare
+TypeError or a silent in-memory HOME. Sync handles close in
+finally on every path — a leaked OPFS sync handle keeps the
+file's exclusive lock for the worker's life and the preload
+opening the same file would hit it — and the probe size must be
+exactly 7 after truncate, after flush and before the read
+allocation, so a truncate that did not take or a stale large
+probe file cannot turn the probe into an arbitrary allocation.
+Short write/read counts and roundtrip mismatch name the actual
+values. Self-test:
+node scripts/wasm-browser/opfs-probe.test.mjs (31 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

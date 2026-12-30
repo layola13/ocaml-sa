@@ -9,6 +9,7 @@ import { makeWorkerProtocol } from "./protocol.mjs";
 import { glueEntry, hostEntry, capabilitiesOf, linearMiB, runMain,
   exitCodeFromError } from "./contract.mjs";
 import { fetchWasmModule, importModule } from "./fetch.mjs";
+import { opfsRoot, opfsProbe } from "./opfs-probe.mjs";
 
 // All main-thread messages go through the protocol boundary
 // (protocol.mjs): validated, one start per worker, violations throw
@@ -16,26 +17,10 @@ import { fetchWasmModule, importModule } from "./fetch.mjs";
 // ignored. It also owns the stdin queue and current winsize.
 const proto = makeWorkerProtocol();
 
-async function opfsRoot() {
-  if (!navigator.storage || !navigator.storage.getDirectory) {
-    throw new Error("OPFS unavailable in this browser; refusing in-memory HOME");
-  }
-  return navigator.storage.getDirectory();
-}
-
-// OPFS roundtrip probe: gate 2 of README.md.
-async function opfsProbe(root) {
-  const fh = await root.getFileHandle(".ococ-opfs-probe", { create: true });
-  const ah = await fh.createSyncAccessHandle();
-  const data = new TextEncoder().encode("opfs-ok");
-  ah.truncate(0); ah.write(data, { at: 0 }); ah.flush(); ah.close();
-  const ah2 = await fh.createSyncAccessHandle();
-  const buf = new Uint8Array(ah2.getSize());
-  ah2.read(buf, { at: 0 }); ah2.close();
-  const got = new TextDecoder().decode(buf);
-  if (got !== "opfs-ok") throw new Error("OPFS roundtrip mismatch: " + got);
-  return got;
-}
+// OPFS root + roundtrip probe (gate 2 of README.md) live in
+// opfs-probe.mjs: shapes validated, sync handles closed in finally
+// (a leaked handle keeps the exclusive lock), probe size checked
+// exactly before allocating, failures name their stage.
 
 self.onmessage = async (ev) => {
   let action;

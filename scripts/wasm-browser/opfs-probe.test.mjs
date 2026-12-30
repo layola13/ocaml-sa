@@ -1,0 +1,223 @@
+// node scripts/wasm-browser/opfs-probe.test.mjs
+import { opfsRoot, opfsProbe, PROBE_NAME } from "./opfs-probe.mjs";
+
+let n = 0, bad = 0;
+const check = (name, cond) => {
+  n++;
+  if (!cond) { bad++; console.log("FAIL", name); }
+};
+const rejects = async (name, fn, part) => {
+  try { await fn(); check(name, false); }
+  catch (e) {
+    check(name, e && e.code === "SA_BROWSER_OPFS" &&
+      (!part || String(e.message).includes(part)));
+  }
+};
+
+// Fake OPFS file: sync handles over a shared cell, close counted,
+// individual operations can be made to throw or lie.
+function fakeFile(over = {}) {
+  const cell = { data: new Uint8Array(0), closes: 0, handles: 0 };
+  const fh = { kind: "file", name: PROBE_NAME, cell,
+    async createSyncAccessHandle() {
+      cell.handles++;
+      if (over.createThrows) throw over.createThrows;
+      return {
+        getSize: over.getSize || (() => cell.data.length),
+        read(buf, { at }) {
+          if (over.readThrows) throw over.readThrows;
+          buf.set(cell.data.subarray(at, at + buf.length));
+          return over.readReturns;
+        },
+        write(buf, { at }) {
+          if (over.writeThrows) throw over.writeThrows;
+          const need = at + buf.length;
+          if (need > cell.data.length) {
+            const nf = new Uint8Array(need);
+            nf.set(cell.data); cell.data = nf;
+          }
+          cell.data.set(buf, at);
+          return over.writeReturns;
+        },
+        truncate(len) {
+          if (over.truncateNoop) return;
+          const nf = new Uint8Array(len);
+          nf.set(cell.data.subarray(0, len)); cell.data = nf;
+        },
+        flush() { if (over.flushThrows) throw over.flushThrows; },
+        close() {
+          cell.closes++;
+          if (over.closeThrows) throw over.closeThrows;
+        },
+      };
+    } };
+  return fh;
+}
+const fakeRoot = (fh) => ({
+  kind: "directory",
+  async *values() { yield fh; },
+  async getFileHandle(name, opts) {
+    if (name !== PROBE_NAME || !opts || opts.create !== true)
+      throw new Error("unexpected getFileHandle " + name);
+    return fh;
+  },
+});
+
+// Happy path: roundtrip text, both handles closed, bytes on disk.
+{
+  const fh = fakeFile();
+  check("happy path returns probe text",
+    await opfsProbe(fakeRoot(fh)) === "opfs-ok");
+  check("both sync handles closed", fh.cell.closes === 2 &&
+    fh.cell.handles === 2);
+  check("probe bytes landed",
+    new TextDecoder().decode(fh.cell.data) === "opfs-ok");
+}
+// Stale larger probe file is truncated back to exactly 7.
+{
+  const fh = fakeFile();
+  fh.cell.data = new TextEncoder().encode("stale-stale-stale");
+  check("stale probe file roundtrips",
+    await opfsProbe(fakeRoot(fh)) === "opfs-ok" &&
+    fh.cell.data.length === 7);
+}
+// Handle closes on every failure path: a leaked OPFS sync handle
+// keeps the exclusive lock for the worker's life.
+for (const [label, over] of [
+  ["write throws", { writeThrows: new Error("disk full") }],
+  ["flush throws", { flushThrows: new Error("flush boom") }],
+  ["read throws", { readThrows: new Error("read boom") }],
+]) {
+  const fh = fakeFile(over);
+  await rejects(label + " refuses naming stage",
+    () => opfsProbe(fakeRoot(fh)), "probe");
+  check(label + ": handle still closed",
+    fh.cell.closes === fh.cell.handles && fh.cell.closes >= 1);
+}
+// Close failure surfaces when nothing else failed; the original
+// failure wins when both fail.
+{
+  const fh = fakeFile({ closeThrows: new Error("close boom") });
+  await rejects("close throw surfaces",
+    () => opfsProbe(fakeRoot(fh)), "close boom");
+  const both = fakeFile({ writeThrows: new Error("write boom"),
+    closeThrows: new Error("close boom") });
+  try {
+    await opfsProbe(fakeRoot(both));
+    check("write+close throw refuses", false);
+  } catch (e) {
+    check("original failure wins over close failure",
+      e.code === "SA_BROWSER_OPFS" &&
+      e.message.includes("write boom") &&
+      both.cell.closes === 1);
+  }
+}
+// Size lies refuse before allocation/trust.
+{
+  const fh = fakeFile({ truncateNoop: true });
+  fh.cell.data = new Uint8Array(1000000);
+  await rejects("truncate not taking refuses naming size",
+    () => opfsProbe(fakeRoot(fh)), "1000000");
+  check("truncate lie: handle closed", fh.cell.closes === 1);
+}
+await rejects("short write refuses",
+  () => opfsProbe(fakeRoot(fakeFile({ writeReturns: 3 }))),
+  "short write");
+await rejects("short read refuses",
+  () => opfsProbe(fakeRoot(fakeFile({ readReturns: 3 }))),
+  "short read");
+{
+  // Read-side size is checked before allocating by it: a getSize
+  // that balloons after the write must refuse, not allocate.
+  let calls = 0;
+  const fh = fakeFile({ getSize: () =>
+    (++calls <= 2 ? (calls === 1 ? 0 : 7) : 1 << 30) });
+  await rejects("ballooning read size refuses before allocation",
+    () => opfsProbe(fakeRoot(fh)), String(1 << 30));
+  check("ballooning size: handles closed", fh.cell.closes === 2);
+}
+// Content mismatch reports what came back.
+{
+  const fh = fakeFile();
+  const root = fakeRoot(fh);
+  const orig = fh.createSyncAccessHandle.bind(fh);
+  let first = true;
+  fh.createSyncAccessHandle = async () => {
+    const ah = await orig();
+    if (first) { first = false; return ah; }
+    return { ...ah, read(buf) {
+      buf.set(new TextEncoder().encode("opfs-no")); return 7; } };
+  };
+  await rejects("roundtrip mismatch names actual content",
+    () => opfsProbe(root), "opfs-no");
+}
+// Shape failures name the stage, cause kept.
+await rejects("probe root null refuses",
+  () => opfsProbe(null), "no directory handle");
+await rejects("probe root without values refuses",
+  () => opfsProbe({ getFileHandle: async () => fakeFile() }),
+  "values");
+{
+  const boom = new Error("not allowed");
+  try {
+    await opfsProbe({ async *values() {},
+      getFileHandle: async () => { throw boom; } });
+    check("getFileHandle throw refuses", false);
+  } catch (e) {
+    check("getFileHandle throw names file, keeps cause",
+      e.code === "SA_BROWSER_OPFS" && e.cause === boom &&
+      e.message.includes(PROBE_NAME));
+  }
+}
+await rejects("file handle without sync handles refuses",
+  () => opfsProbe({ async *values() {},
+    getFileHandle: async () => ({ kind: "file" }) }),
+  "createSyncAccessHandle");
+{
+  const boom = new Error("locked");
+  const fh = fakeFile({ createThrows: boom });
+  try {
+    await opfsProbe(fakeRoot(fh));
+    check("createSyncAccessHandle throw refuses", false);
+  } catch (e) {
+    check("createSyncAccessHandle throw keeps cause",
+      e.code === "SA_BROWSER_OPFS" && e.cause === boom &&
+      e.message.includes("locked"));
+  }
+}
+await rejects("sync handle missing methods refuses",
+  () => opfsProbe({ async *values() {},
+    getFileHandle: async () => ({
+      createSyncAccessHandle: async () => ({ close() {} }) }) }),
+  "no truncate");
+
+// opfsRoot: storage shape, rejection, root shape.
+{
+  const root = fakeRoot(fakeFile());
+  check("opfsRoot returns validated root",
+    await opfsRoot({ getDirectory: async () => root }) === root);
+}
+await rejects("null storage refuses, no in-memory HOME",
+  () => opfsRoot(null), "refusing in-memory HOME");
+await rejects("storage without getDirectory refuses",
+  () => opfsRoot({}), "getDirectory");
+{
+  const boom = new Error("denied");
+  try {
+    await opfsRoot({ getDirectory: async () => { throw boom; } });
+    check("getDirectory throw refuses", false);
+  } catch (e) {
+    check("getDirectory throw keeps cause",
+      e.code === "SA_BROWSER_OPFS" && e.cause === boom &&
+      e.message.includes("denied"));
+  }
+}
+await rejects("getDirectory returning nothing refuses",
+  () => opfsRoot({ getDirectory: async () => undefined }),
+  "no directory handle");
+await rejects("root without values refuses at acquisition",
+  () => opfsRoot({ getDirectory: async () => ({
+    getFileHandle: async () => fakeFile() }) }), "values");
+
+console.log("opfs-probe.test: " + (n - bad) + "/" + n + " ok");
+if (bad) process.exit(1);
