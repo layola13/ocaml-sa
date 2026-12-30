@@ -186,19 +186,13 @@ jobs:
           echo "CFLOAT_WHOLE_RC=$?" >> "$B/readings.env"
           set -e
           tail -5 "$B/build-ococ-cfloat.log"
-          set +e
-          ld.lld --icf=all --gc-sections -o "$B/ococ.unstripped" \
-            "$B/ococ.single.o" "$B/ococ.single.stamp.o" 2> "$B/relink.log"
-          relink_rc=$?
-          set -e
-          echo "RELINK_ICF_RC=$relink_rc" >> "$B/readings.env"
-          cat "$B/relink.log"
-          if [ $relink_rc != 0 ]; then cp "$B/ococ.single" "$B/ococ.unstripped"; fi
-          ls -l "$B/ococ.unstripped"
+          # ld.lld --icf=all relink output breaks GNU strip
+          # (rc1, truncated to 4096B, run 52738683865); ship the
+          # plain-ld single binary, strip 34,142,272B already
+          # beats v0.1.87 34,940,888B.
+          cp "$B/ococ.single" "$B/ococ.unstripped"
           cp "$B/ococ.unstripped" "$B/ococ"
-          set +e; strip "$B/ococ"; strip_rc=$?; set -e
-          echo "STRIP_RC=$strip_rc" >> "$B/readings.env"
-          ls -l "$B/ococ"
+          strip "$B/ococ"
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
 
