@@ -37,6 +37,10 @@ Pinned, 2026-12-31:
   one-job stay unwarmed;
 - cmi stamp warm/touched/corrupt/truncated/pruned exact;
 - meta index written/touched/corrupt/pruned/off exact;
+- EXPECTED_TOTAL=41 pinned with the case-total gate before
+  the summary (red probe: deleting the dropped-reference-build
+  and warmed-cold-build checks, 41 to 39, left this audit
+  green; the total gate now fails loud instead);
 - summary and exit shape exact;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -214,6 +218,12 @@ check("meta index matrix exact",
       and 'r = build({"OCAML_SA_NO_META_INDEX": "1"})' in code
       and code.count('and open(out + ".sa", "rb").read() '
                      '== sa_before,') == 5)
+check("expected total and case-total gate exact",
+      "EXPECTED_TOTAL = 41" in code
+      and "if passed + len(failed) != EXPECTED_TOTAL:" in code
+      and 'failed.append("case total %d != %d"' in code
+      and "% (passed + len(failed), EXPECTED_TOTAL))" in code
+      and text.count('check("') == 35)
 check("summary and exit shape exact",
       'print("dce-cache: %d passed, %d failed" % '
       '(passed, len(failed)))' in code

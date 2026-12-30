@@ -32,6 +32,12 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_dce_cache")
 passed, failed = 0, []
+# Success-path check total, pinned so a check cannot silently
+# vanish: cold 5 + dropped 5 + restored 2 + growth 2 + carry
+# chains 1 + splitter 3 + packed widths 2 + torn summaries 3 +
+# warmer 7 + cmi stamp 5 + meta index 6 (the cached-vs-uncached
+# byte identity counts once per same_without_summary_cache call).
+EXPECTED_TOTAL = 41
 
 
 def check(name, ok, detail=""):
@@ -473,6 +479,9 @@ def main():
           and open(out + ".sa", "rb").read() == sa_before,
           r.stderr[-300:] if r.returncode else "")
 
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
     print("dce-cache: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
