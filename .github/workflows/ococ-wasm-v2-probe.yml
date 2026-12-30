@@ -196,6 +196,30 @@ jobs:
           grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }
           grep -q "opencode v2.6.6" "$B/run-liftoff.log"
+          # MODULE_PROBE 全程流式实例化（2026-12-30 第四轮对账后
+          # 预接）：compileStreaming 出 Module 直喂 glue，第一参
+          # bytes|Module 形状已与小火车对齐（107776），量全程峰值
+          # 对默认整文件 Buffer 路径的差。注意：当前 BACKEND_SHA
+          # 3ff6aaa7 的 glue 还是 bytes-only，推标签前必须先把
+          # BACKEND_SHA 抬到小火车 glue cluster115 落地头并核远端，
+          # 否则这一步响亮红——那是预期信号，不许删步绕过、不许
+          # 静默退 Buffer 路径冒充。标记 MODULE_PROBE=1 必须写在
+          # result 行之前，readings-account.py 靠它分类。
+          echo "=== guest --version (module probe) ==="
+          MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \
+            scripts/wasm-ci/run-mem.mjs "$B" --version \
+            > "$B/run-module.log" 2>&1
+          rc=$?
+          echo "run module-probe rc=$rc"
+          grep -E "^\[guest\]|^\[result\]|after compileStreaming|after release bytes" "$B/run-module.log" | head -20 || true
+          {
+            echo "MODULE_PROBE=1"
+            echo "RUN_module_RC=$rc"
+          } >> "$B/readings.env"
+          grep "^\[result\]" "$B/run-module.log" >> "$B/readings.env" || true
+          grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true
+          [ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }
+          grep -q "opencode v2.6.6" "$B/run-module.log"
           cat "$B/readings.env"
 
       - name: 读数进 step summary 并传 artifact
@@ -203,7 +227,8 @@ jobs:
         run: |
           B="$RUNNER_TEMP/wasm-build"
           # 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：
-          # version/help/liftoff 三条 result 行靠 LIFTOFF_ONLY 标记分类，
+          # version/help/liftoff/module 四条 result 行靠
+          # LIFTOFF_ONLY/MODULE_PROBE 标记分类，
           # 手工对账易串行。readings 形状完整（有 liftoff 标记）却对账
           # 失败是真问题，响亮红；形状不完整多半是上游步先红，只记
           # ACCOUNT_RC 进 summary，不掩盖上游失败、不断 artifact 上传。
@@ -228,7 +253,7 @@ jobs:
             echo '```'
             echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ $account_rc -ne 0 ] && grep -q "^LIFTOFF_ONLY=1" "$B/readings.env" 2>/dev/null; then
+          if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE)=1" "$B/readings.env" 2>/dev/null; then
             echo "readings 形状完整但对账失败，响亮红"
             exit $account_rc
           fi

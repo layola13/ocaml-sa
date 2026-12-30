@@ -2,16 +2,20 @@
 """Account a CI probe readings.env without hand-copying numbers.
 
 Why this exists: readings.env carries one [result] line per Node run
-(--version, --help, and the liftoff-only --version contrast), and the
-liftoff line has the same guest=--version as the default run; only the
-preceding LIFTOFF_ONLY=1 marker tells them apart. Hand accounting
+(--version, --help, the liftoff-only --version contrast, and the
+MODULE_PROBE streaming-instantiate --version run), and the liftoff
+and module lines have the same guest=--version as the default run;
+only the preceding LIFTOFF_ONLY=1 / MODULE_PROBE=1 markers (plus
+inputMode=module on the module line) tell them apart. Hand accounting
 across rounds (2026-12-30 round 3: release 179.3MiB, peak 347.5MiB in
 main, after-main 259.3MiB) is exactly where rows get crossed. This
 parser classifies each run by marker order, refuses ambiguous or
 missing rows loudly, and prints the deltas the memory work is judged
 on: main-phase growth over the release point, peak over the release
 point, liftoff-vs-default peak/resident/wall deltas (the tier-up
-price), and stream-compile child peak vs parent peak.
+price), module-vs-default deltas (what streaming instantiate saves
+over the whole-file Buffer path), and stream-compile child peak vs
+parent peak.
 
 Usage: readings-account.py READINGS_ENV
        readings-account.py --self-test
@@ -46,6 +50,7 @@ def parse(text):
     runs = {}          # label -> dict of floats
     order = []
     liftoff_pending = False
+    module_pending = False
     last_label = None
     for raw in text.splitlines():
         line = raw.strip()
@@ -54,20 +59,44 @@ def parse(text):
         m = RESULT_RE.match(line)
         if m:
             guest = m.group("guest")
+            mode = m.group("mode")
+            if mode not in ("bytes", "module"):
+                raise AccountError(
+                    f"unknown inputMode={mode} for guest={guest}; "
+                    "run-mem.mjs only emits bytes|module")
+            if liftoff_pending and module_pending:
+                raise AccountError(
+                    "LIFTOFF_ONLY and MODULE_PROBE markers both "
+                    "pending; readings order is broken")
             if liftoff_pending:
-                if guest != "--version":
+                if guest != "--version" or mode != "bytes":
                     raise AccountError(
-                        f"LIFTOFF_ONLY marker before guest={guest}, "
-                        "expected --version; readings order is broken")
+                        f"LIFTOFF_ONLY marker before guest={guest} "
+                        f"inputMode={mode}, expected --version bytes; "
+                        "readings order is broken")
                 label = "liftoff"
                 liftoff_pending = False
+            elif module_pending:
+                if guest != "--version" or mode != "module":
+                    raise AccountError(
+                        f"MODULE_PROBE marker before guest={guest} "
+                        f"inputMode={mode}, expected --version module; "
+                        "readings order is broken")
+                label = "module"
+                module_pending = False
+            elif mode == "module":
+                raise AccountError(
+                    f"inputMode=module result for guest={guest} "
+                    "without a MODULE_PROBE marker; refusing to "
+                    "guess which run it is")
             else:
                 label = guest.lstrip("-").replace(" ", "_")
             if label in runs:
                 raise AccountError(
                     f"duplicate run label {label!r}: a second "
-                    f"guest={guest} result without a LIFTOFF_ONLY "
-                    "marker is ambiguous, refusing to guess")
+                    f"guest={guest} result without a LIFTOFF_ONLY/"
+                    "MODULE_PROBE marker is ambiguous, refusing "
+                    "to guess")
             run = {k: float(m.group(k)) for k in
                    ("linear", "nonzero", "peak", "release",
                     "after_main", "heap", "external", "array_buffers")}
@@ -120,12 +149,20 @@ def parse(text):
                     raise AccountError("two LIFTOFF_ONLY markers in a "
                                        "row; readings order is broken")
                 liftoff_pending = True
+            if key == "MODULE_PROBE" and val == "1":
+                if module_pending:
+                    raise AccountError("two MODULE_PROBE markers in a "
+                                       "row; readings order is broken")
+                module_pending = True
             scalars[key] = val
             continue
         # Other lines (guest output etc.) are not accounting input.
     if liftoff_pending:
         raise AccountError("LIFTOFF_ONLY marker with no following "
                            "result line; liftoff run missing")
+    if module_pending:
+        raise AccountError("MODULE_PROBE marker with no following "
+                           "result line; module run missing")
     if "version" not in runs:
         raise AccountError("no default --version result line; "
                            "nothing to account")
@@ -170,6 +207,17 @@ def account(text):
             f"({l['wall_ms'] / d['wall_ms']:.2f}x) "
             "-- negative peak/afterMain is the tier-up share, "
             "wall ratio is its price")
+    if "module" in runs:
+        d, mo = runs["version"], runs["module"]
+        out.append(
+            f"module vs default --version: "
+            f"peak {mo['peak'] - d['peak']:+.1f}MiB "
+            f"afterMain {mo['after_main'] - d['after_main']:+.1f}MiB "
+            f"release {mo['release'] - d['release']:+.1f}MiB "
+            f"wall {mo['wall_ms'] - d['wall_ms']:+d}ms "
+            f"({mo['wall_ms'] / d['wall_ms']:.2f}x) "
+            "-- negative peak/release is what streaming instantiate "
+            "saves over the whole-file Buffer path")
     return "\n".join(out) + "\n"
 
 
@@ -189,6 +237,10 @@ LIFTOFF_ONLY=1
 RUN_liftoff_RC=0
 [result] guest=--version inputMode=bytes exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=260.0 rssAfterReleaseMiB=150.0 rssAfterMainMiB=190.0 heapUsedMiB=20.0 externalMiB=40.0 arrayBuffersMiB=55.0 wallMs=4230
 [mem] after release bytes rss=150.1MiB maxrss=240.0MiB heapUsed=18.0MiB external=38.0MiB arrayBuffers=55.0MiB
+MODULE_PROBE=1
+RUN_module_RC=0
+[result] guest=--version inputMode=module exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=240.0 rssAfterReleaseMiB=80.0 rssAfterMainMiB=160.0 heapUsedMiB=20.0 externalMiB=60.0 arrayBuffersMiB=0.1 wallMs=2600
+[mem] after release bytes rss=80.1MiB maxrss=230.0MiB heapUsed=18.0MiB external=58.0MiB arrayBuffers=0.1MiB
 """
 
 
@@ -213,6 +265,13 @@ def self_test():
     expect("wall +2116ms (2.00x)" in text, "liftoff wall delta/ratio")
     expect("stream compile child peak=210.0MiB" in text
            and "delta=-137.5MiB" in text, "stream child vs parent")
+    expect("run module:" in text and "mode=module" in text,
+           "module classified by marker")
+    expect("module vs default --version: peak -107.5MiB" in text,
+           "module peak delta 240.0-347.5=-107.5")
+    expect("release -99.3MiB" in text,
+           "module release delta 80.0-179.3=-99.3")
+    expect("wall +486ms (1.23x)" in text, "module wall delta/ratio")
 
     def expect_error(bad, what):
         nonlocal checks
@@ -232,6 +291,16 @@ def self_test():
     expect_error(crossed, "crossed release snap")
     broken = FIXTURE.replace("nodeMaxRssMiB=347.5", "nodeMaxRssMiB=x")
     expect_error(broken, "unparseable result line")
+    expect_error(FIXTURE.replace("MODULE_PROBE=1\n", ""),
+                 "module result without marker")
+    expect_error(FIXTURE + "MODULE_PROBE=1\n",
+                 "dangling module marker")
+    expect_error(FIXTURE.replace("inputMode=module",
+                                 "inputMode=bytes"),
+                 "module marker before bytes result")
+    expect_error(FIXTURE.replace("inputMode=module",
+                                 "inputMode=stream"),
+                 "unknown inputMode")
     print(f"readings-account self-test: {checks} checks, 0 failures")
     return 0
 
