@@ -364,7 +364,12 @@ export class BrowserFs {
       isUrandom(p);
     // Parent must be a directory: a file parent is ENOTDIR, a
     // missing one ENOENT -- conflating them misleads guest retries.
+    // The empty path (empty/NUL guest path, see path() above) has
+    // no parent: parentOf("") falls back to "/", which let mkdir,
+    // open-create and rename-to plant a "" entry that exists,
+    // stat and chdir then answered for. It names nothing: ENOENT.
     const parentErr = (p) => {
+      if (p === "") return E.ENOENT;
       const par = parentOf(p);
       if (this.dirs.has(par)) return 0;
       return this.files.has(par) || isUrandom(par) ? E.ENOTDIR : E.ENOENT;
@@ -440,7 +445,8 @@ export class BrowserFs {
         // Removing the cwd (or an ancestor) would leave relative
         // paths resolving inside a directory that no longer
         // exists; refuse loudly instead of dangling the cwd.
-        if (this.cwd === p || this.cwd.startsWith(p + "/"))
+        if (p === "/" || this.cwd === p ||
+            this.cwd.startsWith(p + "/"))
           return fail(E.EINVAL);
         for (const d of this.dirs) if (d !== p && parentOf(d) === p)
           return fail(E.ENOTEMPTY);
@@ -472,6 +478,9 @@ export class BrowserFs {
         // at flush time. Renaming a directory into its own subtree
         // likewise queued a recursive remove over the result.
         if (from === to) return 0n;
+        // Renaming the root renamed "/" alone (children do not
+        // start with "//"), leaving every other path parentless.
+        if (srcDir && from === "/") return fail(E.EINVAL);
         if (srcDir && to.startsWith(from + "/")) return fail(E.EINVAL);
         const pe = parentErr(to); if (pe) return fail(pe);
         const dstFile = this.files.get(to), dstDir = this.dirs.has(to);

@@ -519,5 +519,45 @@ for (const bad of [-1, 1.5, NaN]) {
   eq(readSlot(flag), 1n, "duped stdin still terminal-shaped");
 }
 
+// Empty/NUL paths name nothing: no planting a "" entry through
+// mkdir/open-create/rename-to, and every reader answers ENOENT.
+{
+  const fsz = new BrowserFs();
+  const z = fsz.externs(ctx);
+  for (const bad of ["", "/tmp/x\0y"]) {
+    errno = 0; ok(z.sa_fs_create_dir_mode(...put(bad), 0o755) !== 0n,
+      "mkdir empty/NUL refused");
+    eq(errno, 2, "mkdir empty/NUL errno ENOENT");
+    errno = 0; ok(z.sa_std_fs_open_options(...put(bad), 2 | 4, 0o666, 0,
+      slot()) !== 0n, "open-create empty/NUL refused");
+    eq(errno, 2, "open-create empty/NUL errno ENOENT");
+  }
+  ok(!fsz.dirs.has("") && !fsz.files.has(""), "no empty entry planted");
+  eq(z.sa_std_fs_open_options(...put("/tmp/keep.txt"), 2 | 4, 0o666, 0,
+    slot()), 0n, "create keep.txt");
+  errno = 0; ok(z.sa_fs_rename(...put("/tmp/keep.txt"), ...put("")) !== 0n,
+    "rename to empty refused");
+  eq(errno, 2, "rename to empty errno ENOENT");
+  ok(fsz.files.has("/tmp/keep.txt") && !fsz.files.has(""),
+    "rename to empty kept source");
+  eq(z.sa_std_fs_exists(...put("")), 1n, "exists empty nonzero");
+  errno = 0; eq(z.sa_stat(...put(""), slot()), -2, "stat empty -ENOENT");
+  errno = 0; eq(z.sa_access(...put(""), 0), -2, "access empty -ENOENT");
+  errno = 0; ok(z.sa_env_set_current_dir(...put("")) !== 0n,
+    "chdir empty refused");
+  eq(fsz.cwd, "/home/ococ", "chdir empty left cwd");
+  errno = 0; ok(z.sa_std_fs_canonicalize(...put(""), slot()) !== 0n,
+    "canonicalize empty refused");
+  errno = 0; ok(z.sa_std_fs_read_dir_entries(...put(""), 10n, slot()) !== 0n,
+    "read_dir empty refused");
+  // Root is not removable or renamable.
+  errno = 0; ok(z.sa_fs_remove_dir(...put("/")) !== 0n, "rmdir root refused");
+  eq(errno, 22, "rmdir root errno EINVAL");
+  errno = 0; ok(z.sa_fs_rename(...put("/"), ...put("/tmp/root")) !== 0n,
+    "rename root refused");
+  eq(errno, 22, "rename root errno EINVAL");
+  ok(fsz.dirs.has("/") && !fsz.dirs.has("/tmp/root"), "root intact");
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);
