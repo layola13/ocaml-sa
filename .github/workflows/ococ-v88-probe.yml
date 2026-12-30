@@ -195,10 +195,15 @@ jobs:
           if [ ! -s "$B/ococ" ] || [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then
             objcopy --strip-all "$B/ococ.unstripped" "$B/ococ" 2>> "$B/strip.log"; echo "OBJCOPY_RC=$?" >> "$B/readings.env"
           fi
+          if [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then
+            sudo apt-get install -y -qq llvm > /dev/null 2>&1 || true
+            rm -f "$B/ococ"; cp "$B/ococ.unstripped" "$B/ococ"
+            llvm-strip "$B/ococ" 2>> "$B/strip.log"; echo "LLVM_STRIP_RC=$?" >> "$B/readings.env"
+          fi
           set -e
           cat "$B/strip.log"; ls -l "$B/ococ" "$B/ococ.unstripped"
           echo "OCOC_UNSTRIPPED_BYTES=$(stat -c %s "$B/ococ.unstripped")" >> "$B/readings.env"
-          if [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then cp "$B/ococ.unstripped" "$B/ococ"; fi
+          if [ "$(stat -c %s "$B/ococ")" -lt 1000000 ]; then rm -f "$B/ococ"; cp "$B/ococ.unstripped" "$B/ococ"; fi
           echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
           sha256sum "$B/ococ" >> "$B/readings.env"
           ls -l "$B/ococ" "$B/ococ.unstripped"
