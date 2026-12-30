@@ -985,6 +985,12 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   对是 u64 加 ptr 占满全部 64 条两路出口，20 条 f64
   全是独行 sa_math；ptr 档 5 为空、6 只有 aes-gcm 对
   兼最宽 4 u64 加 6 ptr；三路总量 22/113/141）
+- scripts/i32_i64_f64_three_lane_joint_contract_audit.py
+  extern i32 乘 i64 乘 f64 三路联合普查（4 乘 4 乘 3
+  共 48 格只有 11 格有人；无一条出口三路同行，f64 与
+  i32、i64 皆永不同行，唯一同行对是 i32 加 i64 共 4 条
+  （fd_read/fd_write/lockf/fcntl）；存在模式无 92、单 i32
+  22、单 f64 20、单 i64 12；众数格 0/0/0 占 92）
 - scripts/lane_count_return_joint_contract_audit.py
   extern 路数乘返回类型联合普查（4 个路数档乘 4 种
   返回共 16 格只有 9 格有人，3 路整行空；众数格
