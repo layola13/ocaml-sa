@@ -1,0 +1,247 @@
+# v0.1.88 候选整栈构建（2026-12-30 用户令发包，BEAR C float
+# 已合主线）：本机 load/内存开不了整栈门，照 wasm probe 骨架在
+# Actions 全量编，产物只传 artifact，本地验过（TLS/历史/首帧）
+# 再发 release。钉死三头，不追头：
+#   前端 本分支 perf/c-float-dot-v88（标签所指提交，含
+#        sa_c_f64_dot primitive 接入 + examples/float_dot.ml）
+#   后端 layola13/ocaml-sci bear-ocaml-asm
+#        2f15a9226e1c334b6fadc71a7db12a2138483758
+#        （--c-float/--rattle-float 合主线，默认 off）
+#   ococ layola13/ococ 194 054bc18c（与 v0.1.87 同基线）
+# 整栈配方同 v0.1.87 build87.sh：SA_NO_INLINE/SLOT_SHARE/
+# IMM32_MOV/REGALLOC/XMM15_ZERO/FUNCTION_SECTIONS/
+# CLEAR_OUTLINE=1 + ld.lld --icf=all --gc-sections，DCE full。
+# --c-float=on 是单文件 only（batch/cache/jobs/object 响亮
+# 拒绝），ococ separate 整栈开不了；内核接入以 float_dot
+# 探针单文件实证，ococ 内 dot 站点普查如实记账，不冒称
+# ococ 本体吃到 float 加速。
+# 触发：SSH 推专用标签 ococ-v88-probe-*。
+name: ococ-v88-probe
+
+on:
+  push:
+    tags: ["ococ-v88-probe-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ococ-v88-probe
+  cancel-in-progress: false
+
+env:
+  BACKEND_SHA: 2f15a9226e1c334b6fadc71a7db12a2138483758
+  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9
+
+jobs:
+  build-and-measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器读数
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a
+          mkdir -p "$RUNNER_TEMP/v88"
+          {
+            echo "RUNNER_NPROC=$(nproc)"
+            echo "RUNNER_MEM_MIB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)"
+            echo "FRONTEND_SHA=$(git rev-parse HEAD)"
+            echo "BACKEND_SHA=$BACKEND_SHA"
+            echo "OCOC_SHA=$OCOC_SHA"
+          } > "$RUNNER_TEMP/v88/readings.env"
+          cat "$RUNNER_TEMP/v88/readings.env"
+
+      - name: 装 OCaml 4.14.1、dune、lld、xz
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
+            time lld xz-utils
+          ocamlc -version; dune --version; ld.lld --version | head -1
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: 编后端 2f15a92
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/v88"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          cd "$B/ocaml-sci"
+          git checkout "$BACKEND_SHA"
+          test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+          start=$(date +%s)
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+
+      - name: 编前端
+        run: |
+          set -euo pipefail
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          ./_build/default/bin/main.exe --version
+
+      - name: float dot 探针（--c-float=on 单文件 + 内核/循环/stock 计时）
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/v88"
+          BE="$B/ocaml-sci/_build/default/bin/main.exe"
+          ./_build/default/bin/main.exe examples/float_dot.ml -o "$B/float_dot.sa"
+          grep -c "call @sa_c_f64_dot" "$B/float_dot.sa" >> "$B/readings.env" || true
+          "$BE" build-asm --c-float=on "$B/float_dot.sa" -o "$B/float_dot"
+          "$B/float_dot" | tee "$B/float_dot.out"
+          grep -q "bits_equal true" "$B/float_dot.out"
+          cat > "$B/bench.ml" <<'EOF'
+          external dot : float array -> float array -> int -> int -> float = "sa_c_f64_dot"
+          let () =
+            let n = 4096 in
+            let a = Array.init n (fun i -> float_of_int i /. 7.0) in
+            let b = Array.init n (fun i -> float_of_int (n - i) /. 11.0) in
+            Printf.printf "%.4f\n" (dot a b n 20000)
+          EOF
+          cat > "$B/bench_loop.ml" <<'EOF'
+          let () =
+            let n = 4096 in
+            let a = Array.init n (fun i -> float_of_int i /. 7.0) in
+            let b = Array.init n (fun i -> float_of_int (n - i) /. 11.0) in
+            let s = ref 0.0 in
+            for _ = 1 to 20000 do
+              s := 0.0;
+              for i = 0 to n - 1 do s := !s +. a.(i) *. b.(i) done
+            done;
+            Printf.printf "%.4f\n" !s
+          EOF
+          ./_build/default/bin/main.exe "$B/bench.ml" -o "$B/bench.sa"
+          "$BE" build-asm --c-float=on "$B/bench.sa" -o "$B/bench_kernel"
+          OCAML_SCI="$BE" ./compile.sh "$B/bench_loop.ml" -o "$B/bench_loop"
+          ocamlopt -o "$B/bench_stock" "$B/bench_loop.ml"
+          for x in bench_kernel bench_loop bench_stock; do
+            start=$(date +%s%N); out=$("$B/$x"); end=$(date +%s%N)
+            echo "DOT_${x}_MS=$(( (end-start)/1000000 )) out=$out" >> "$B/readings.env"
+          done
+          cat "$B/readings.env"
+
+      - name: 拉 ococ 194 平铺+补丁+catalog，普查 dot 站点
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/v88"
+          git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"
+          git -C "$B/ococ" checkout "$OCOC_SHA"
+          test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"
+          ./patches/flatten-ococ194.sh "$B/ococ" "$B/src194"
+          (cd "$B/src194" && patch -p1 < "$GITHUB_WORKSPACE/patches/komodo194-v75.patch")
+          python3 patches/catalog-raw-194.py "$B/src194" | tee "$B/catalog.log"
+          echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"
+          echo "DOT_PATTERN_SITES=$(grep -rE '\.\([^)]*\) *\*\.' "$B/src194" --include='*.ml' | wc -l)" >> "$B/readings.env"
+          echo "SA_C_F64_DOT_REFS=$(grep -rl 'sa_c_f64_dot' "$B/src194" --include='*.ml' | wc -l)" >> "$B/readings.env"
+
+      - name: 整栈编 ococ（v0.1.87 配方，后端 2f15a92）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/v88"
+          printf '#!/bin/bash\nexec ld.lld --icf=all --gc-sections "$@"\n' > "$B/ld-wrap.sh"
+          chmod +x "$B/ld-wrap.sh"
+          export OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"
+          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_SEPARATE_STATS=1
+          export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
+                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          export OCAML_SA_LD="$B/ld-wrap.sh"
+          unset OCAML_SA_NO_FLOAT_UNBOX OCAML_SA_NO_CLOSURE_EXACT OCAML_SA_NO_GEN_COND
+          start=$(date +%s)
+          /usr/bin/time -v -o "$B/ococ.time" \
+            ./compile.sh --separate --project "$B/src194" -o "$B/ococ.unstripped" \
+            > "$B/build-ococ.log" 2>&1
+          rc=$?
+          echo "ococ rc=$rc wall=$(( $(date +%s) - start ))s"
+          grep -E "separate:" "$B/build-ococ.log" || true
+          tail -5 "$B/build-ococ.log"
+          grep -E "Maximum resident|Elapsed" "$B/ococ.time" || true
+          [ $rc = 0 ] || exit $rc
+          {
+            echo "OCOC_BUILD_WALL_S=$(( $(date +%s) - start ))"
+            echo "OCOC_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/ococ.time")"
+          } >> "$B/readings.env"
+          cp "$B/ococ.unstripped" "$B/ococ"; strip "$B/ococ"
+          echo "OCOC_STRIP_BYTES=$(stat -c %s "$B/ococ")" >> "$B/readings.env"
+          sha256sum "$B/ococ" >> "$B/readings.env"
+
+      - name: 编 sqrequest（sq-src 取 v0.1.87 包，同档）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/v88"
+          curl -fsSL -o "$B/v87.tar.xz" \
+            https://github.com/layola13/ocaml-sa/releases/download/v0.1.87/ococ-0.1.194-sa-x86_64.tar.xz
+          mkdir -p "$B/v87" && tar -xJf "$B/v87.tar.xz" -C "$B/v87"
+          find "$B/v87" -maxdepth 3 -name sq-src -type d
+          SQ=$(find "$B/v87" -maxdepth 3 -name sq-src -type d | head -1)
+          test -n "$SQ"
+          export OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe"
+          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1
+          export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
+                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          export OCAML_SA_LD="$B/ld-wrap.sh"
+          start=$(date +%s)
+          ./compile.sh --project "$SQ" -o "$B/sqrequest.unstripped" \
+            > "$B/build-sq.log" 2>&1
+          rc=$?
+          echo "sq rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -5 "$B/build-sq.log"
+          [ $rc = 0 ] || exit $rc
+          cp "$B/sqrequest.unstripped" "$B/sqrequest"; strip "$B/sqrequest"
+          echo "SQ_STRIP_BYTES=$(stat -c %s "$B/sqrequest")" >> "$B/readings.env"
+          sha256sum "$B/sqrequest" >> "$B/readings.env"
+          strings "$B/sqrequest" | grep -c "sa_x25519\|sa_ecdsa_p384" || true
+
+      - name: 冒烟 + floatloop 计时
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/v88"
+          mkdir -p "$B/home" "$B/pkg"
+          cp "$B/ococ" "$B/sqrequest" "$B/pkg/"
+          HOME="$B/home" "$B/pkg/ococ" --version | tee "$B/version.out"
+          grep -q "opencode v2.6.6" "$B/version.out"
+          start=$(date +%s%N)
+          HOME="$B/home" "$B/pkg/ococ" --help > "$B/help.out"
+          end=$(date +%s%N)
+          head -5 "$B/help.out"
+          grep -q "opencode-fast 0.1.194" "$B/help.out"
+          echo "HELP_WALL_MS=$(( (end-start)/1000000 ))" >> "$B/readings.env"
+          cat > "$B/floatloop.ml" <<'EOF'
+          let () =
+            let a = Array.init 1000 (fun i -> float_of_int i /. 7.0) in
+            let s = ref 0.0 in
+            for _ = 1 to 20000 do
+              for i = 0 to 999 do s := !s +. a.(i) *. 1.0000001 done
+            done;
+            Printf.printf "%.4f\n" !s
+          EOF
+          OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe" \
+            SA_CLEAR_OUTLINE=1 ./compile.sh "$B/floatloop.ml" -o "$B/floatloop_sa"
+          ocamlopt -o "$B/floatloop_stock" "$B/floatloop.ml"
+          for x in floatloop_sa floatloop_stock; do
+            start=$(date +%s%N); out=$("$B/$x"); end=$(date +%s%N)
+            echo "FLOATLOOP_${x}_MS=$(( (end-start)/1000000 )) out=$out" >> "$B/readings.env"
+          done
+          cat "$B/readings.env"
+
+      - name: 打包 artifact
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/v88"
+          mkdir -p "$B/artifact"
+          cp "$B/pkg/ococ" "$B/pkg/sqrequest" "$B/readings.env" \
+             "$B/build-ococ.log" "$B/build-sq.log" "$B/float_dot.out" \
+             "$B/version.out" "$B/help.out" "$B/artifact/"
+          tar -cJf "$B/ococ-v88-candidate.tar.xz" -C "$B/artifact" .
+          ls -l "$B/ococ-v88-candidate.tar.xz"
+          cat "$B/readings.env"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ococ-v88-candidate
+          path: ${{ runner.temp }}/v88/ococ-v88-candidate.tar.xz
+          retention-days: 7
