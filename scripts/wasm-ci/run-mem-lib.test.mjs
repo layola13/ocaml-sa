@@ -53,6 +53,10 @@ throwsCi(() => parseRunMemArgs(["b", ""]), "args", "empty guest arg refuses");
 throwsCi(() => parseRunMemArgs(["b", "--ver\nsion"]), "args", "newline guest arg refuses");
 throwsCi(() => parseRunMemArgs(["b", "x inputMode=module"]), "args",
   "result-separator guest arg refuses");
+throwsCi(() => parseRunMemArgs(["b", "--version", "inputMode=bytes"]), "args",
+  "bare inputMode token guest arg refuses");
+throwsCi(() => parseRunMemArgs(["b", "--x", "exit=0"]), "args",
+  "bare exit token guest arg refuses");
 ok(parseStreamProbeArgs(["x.wasm"]).file === "x.wasm", "stream-probe arg parses");
 throwsCi(() => parseStreamProbeArgs([]), "args", "stream-probe no file refuses");
 throwsCi(() => parseStreamProbeArgs(["a.wasm", "b.wasm"]), "args",
@@ -163,6 +167,10 @@ throwsCi(() => formatResultLine({ ...base, wallMs: 1.5 }), "result",
   "fractional wallMs refuses");
 throwsCi(() => formatResultLine({ ...base, exit: "0" }), "result",
   "string exit refuses");
+throwsCi(() => formatResultLine({ ...base, linearMiB: 1e21 }), "result",
+  "exponent-notation-scale reading refuses");
+throwsCi(() => formatResultLine({ ...base, wallMs: 8 * 24 * 3600 * 1000 }),
+  "result", "wallMs beyond producer bound refuses");
 
 // Body boundary: forged evidence lines, stage naming, maxRSS
 // units, guest prefixing, stream-probe child output.
@@ -245,5 +253,14 @@ throwsCi(() => checkStreamProbeOutput(probeOut + "[result] guest=x\n"),
   "stream-probe", "extra forged line in child output refuses");
 throwsCi(() => checkStreamProbeOutput("hello\nworld\n"), "stream-probe",
   "junk child output refuses");
+throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=1.2.3MiB rss=.MiB (child, isolated)\n" +
+  "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
+  "stream-probe", "malformed decimal child reading refuses");
+throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=" + "9".repeat(400) +
+  "MiB rss=1.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
+  "stream-probe", "non-finite-scale child reading refuses");
 
 console.log("run-mem-lib.test " + n + "/" + n + " PASS");

@@ -23,6 +23,7 @@ stream-compile child peak vs parent peak.
 Usage: readings-account.py READINGS_ENV
        readings-account.py --self-test
 """
+import math
 import re
 import sys
 
@@ -69,6 +70,19 @@ RUN_RC_KEY = {
 }
 # toFixed(1) rounding on both sides of a comparison.
 TOL = 0.15
+# The workflow emits runs in exactly this order (version/help loop
+# with STREAM_PROBE, then liftoff, module, module+liftoff). A
+# partial readings.env from a failed step may stop early, but it
+# may not skip, reorder, or invent a run: help missing while
+# liftoff is present means rows were crossed or lost, not that
+# the help run was optional.
+RUN_ORDER = ("version", "help", "liftoff", "module",
+             "module_liftoff")
+# Producer bounds mirrored from run-mem-lib.mjs: readings beyond
+# these are not measurements this harness can emit (a 400-digit
+# decimal parses to float inf and would print inf deltas).
+MAX_READING_MIB = 16 * 1024 * 1024
+MAX_WALL_MS = 7 * 24 * 3600 * 1000
 
 
 class AccountError(Exception):
@@ -139,9 +153,39 @@ def parse(text):
                     "MODULE_PROBE/MODULE_LIFTOFF marker is "
                     "ambiguous, refusing "
                     "to guess")
+            if label not in RUN_ORDER:
+                raise AccountError(
+                    f"unknown run label {label!r} from "
+                    f"guest={guest}; the workflow only runs "
+                    "--version/--help plus the marked contrasts, "
+                    "refusing to account an invented run")
+            if order and RUN_ORDER.index(label) < \
+                    RUN_ORDER.index(order[-1]):
+                raise AccountError(
+                    f"run {label} after {order[-1]}; readings "
+                    "order is broken (workflow order is " +
+                    "/".join(RUN_ORDER) + ")")
+            if order and RUN_ORDER.index(label) > \
+                    RUN_ORDER.index(order[-1]) + 1:
+                raise AccountError(
+                    f"run {label} with no {RUN_ORDER[RUN_ORDER.index(order[-1]) + 1]} "
+                    "run before it; an earlier run row is "
+                    "missing while a later one is present, "
+                    "rows crossed or lost")
             run = {k: float(m.group(k)) for k in
                    ("linear", "nonzero", "peak", "release",
                     "after_main", "heap", "external", "array_buffers")}
+            for field, val in run.items():
+                if not math.isfinite(val) or val > MAX_READING_MIB:
+                    raise AccountError(
+                        f"run {label}: {field} reading is not "
+                        f"finite within {MAX_READING_MIB}MiB; "
+                        "not a measurement this harness emits")
+            if len(m.group("wall")) > 10 or \
+                    int(m.group("wall")) > MAX_WALL_MS:
+                raise AccountError(
+                    f"run {label}: wallMs={m.group('wall')} "
+                    "outside producer bound; broken evidence")
             run["wall_ms"] = int(m.group("wall"))
             run["mode"] = m.group("mode")
             run["exit"] = m.group("exit")
@@ -182,6 +226,11 @@ def parse(text):
             if last_label is None:
                 raise AccountError("stream compile line before any "
                                    "result line; cannot attribute it")
+            if last_label not in ("version", "help"):
+                raise AccountError(
+                    f"stream compile line attached to {last_label}; "
+                    "STREAM_PROBE only runs on the version/help "
+                    "loop, rows crossed")
             if "stream_peak" in runs[last_label]:
                 raise AccountError(
                     f"second stream compile line for {last_label}")
@@ -191,6 +240,15 @@ def parse(text):
                     "FAILED line; contradictory evidence")
             stream_peak = float(m.group("peak"))
             stream_rss = float(m.group("rss"))
+            if not (math.isfinite(stream_peak)
+                    and math.isfinite(stream_rss)) or \
+                    stream_peak > MAX_READING_MIB or \
+                    stream_rss > MAX_READING_MIB or \
+                    len(m.group("ms")) > 10 or \
+                    int(m.group("ms")) > MAX_WALL_MS:
+                raise AccountError(
+                    f"{last_label}: stream compile reading "
+                    "outside producer bounds; broken evidence")
             if stream_peak + TOL < stream_rss:
                 raise AccountError(
                     f"{last_label}: stream maxrss={stream_peak}MiB "
@@ -202,6 +260,11 @@ def parse(text):
             if last_label is None:
                 raise AccountError("stream compile FAILED before any "
                                    "result line; cannot attribute it")
+            if last_label not in ("version", "help"):
+                raise AccountError(
+                    f"stream compile FAILED attached to "
+                    f"{last_label}; STREAM_PROBE only runs on "
+                    "the version/help loop, rows crossed")
             if "stream_peak" in runs[last_label]:
                 raise AccountError(
                     f"{last_label}: stream compile FAILED after a "
@@ -224,6 +287,13 @@ def parse(text):
                     "refusing to let the later row win silently")
             snap_rss = float(m.group("rss"))
             snap_peak = float(m.group("peak"))
+            if not (math.isfinite(snap_rss)
+                    and math.isfinite(snap_peak)) or \
+                    snap_rss > MAX_READING_MIB or \
+                    snap_peak > MAX_READING_MIB:
+                raise AccountError(
+                    f"{last_label}: after-release snap reading "
+                    "outside producer bounds; broken evidence")
             # Snap is taken just before rssAfterReleaseMiB is read in
             # the same process; a wide gap means rows are crossed.
             if abs(snap_rss - runs[last_label]["release"]) > 2.0:
@@ -258,17 +328,19 @@ def parse(text):
                     f"marker {key}={val}; the workflow only emits "
                     f"{key}=1 before its run, anything else is "
                     "broken readings order")
-            if key in INT_SCALARS and not val.isdigit():
+            if key in INT_SCALARS and not (
+                    val.isdigit() and len(val) <= 15):
                 raise AccountError(
                     f"scalar {key}={val!r} is not a non-negative "
                     "integer; broken evidence, not a reading")
             if key == "TEST_WASM_RC" and not (
-                    val.isdigit() or val == "no-exe"):
+                    (val.isdigit() and len(val) <= 10 and int(val) <= 255)
+                    or val == "no-exe"):
                 raise AccountError(
                     f"TEST_WASM_RC={val!r}; expected an exit code "
                     "or no-exe")
             if key.startswith("RUN_") and key.endswith("_RC") \
-                    and not val.isdigit():
+                    and not (val.isdigit() and len(val) <= 10 and int(val) <= 255):
                 raise AccountError(
                     f"{key}={val!r} is not an exit code")
             if key == "LIFTOFF_ONLY" and val == "1":
@@ -303,9 +375,30 @@ def parse(text):
         raise AccountError("no default --version result line; "
                            "nothing to account")
     for label in order:
-        rc_key = RUN_RC_KEY.get(label)
-        if rc_key is None or rc_key not in scalars:
-            continue
+        # A present result row implies the workflow also wrote
+        # its RUN_*_RC and grepped its after-release snap (and,
+        # on the version/help loop, its stream compile line or
+        # FAILED line) from the same log. Missing companions
+        # mean the grep missed or rows were lost; accounting
+        # the result alone would silently bless partial
+        # evidence. Partial readings from a failed step stop
+        # before the result row, so they are unaffected.
+        if "release_snap_rss" not in runs[label]:
+            raise AccountError(
+                f"run {label}: result line with no after-release "
+                "snap; evidence row incomplete")
+        if label in ("version", "help") and \
+                "stream_peak" not in runs[label] and \
+                "stream_failed" not in runs[label]:
+            raise AccountError(
+                f"run {label}: no stream compile line; "
+                "STREAM_PROBE runs on the version/help loop, "
+                "evidence row incomplete")
+        rc_key = RUN_RC_KEY[label]
+        if rc_key not in scalars:
+            raise AccountError(
+                f"run {label}: result line with no {rc_key}; "
+                "evidence row incomplete")
         rc = int(scalars[rc_key])
         # run-mem exits 1 when the requested stream probe failed
         # even though the guest itself exited 0; that failure is
@@ -423,6 +516,7 @@ RUN_version_RC=0
 [mem] after release bytes rss=179.1MiB maxrss=300.0MiB heapUsed=18.0MiB external=58.0MiB arrayBuffers=55.0MiB
 RUN_help_RC=0
 [result] guest=--help inputMode=bytes exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=340.0 rssAfterReleaseMiB=178.0 rssAfterMainMiB=250.0 heapUsedMiB=19.0 externalMiB=59.0 arrayBuffersMiB=55.0 wallMs=2228
+[mem] stream compile 880ms maxrss=208.0MiB rss=198.0MiB (child, isolated)
 [mem] after release bytes rss=178.2MiB maxrss=295.0MiB heapUsed=17.0MiB external=57.0MiB arrayBuffers=55.0MiB
 LIFTOFF_ONLY=1
 RUN_liftoff_RC=0
@@ -588,6 +682,57 @@ def self_test():
         "RUN_version_RC=0", "RUN_version_RC=1")
     expect("stream compile FAILED" in account(stream_fail),
            "stream FAILED with RUN rc=1 accounts loudly")
+    # Completeness/order audit: a present later run with an
+    # earlier row missing, an invented guest, a result without
+    # its RC/snap/stream companions, a stream line on a marked
+    # contrast run, and non-finite-scale readings all refuse
+    # instead of accounting partial or crossed evidence.
+    help_rows = [l for l in FIXTURE.splitlines()
+                 if "guest=--help" not in l
+                 and "RUN_help_RC" not in l
+                 and "rss=178.2" not in l
+                 and "maxrss=208.0" not in l]
+    expect_error("\n".join(help_rows),
+                 "help row missing while liftoff present")
+    expect_error(FIXTURE.replace("guest=--help", "guest=--banana"),
+                 "unknown guest run")
+    expect_error(FIXTURE.replace("RUN_help_RC=0\n", ""),
+                 "result with no RUN_help_RC")
+    expect_error(FIXTURE.replace(
+        "[mem] after release bytes rss=178.2MiB maxrss=295.0MiB "
+        "heapUsed=17.0MiB external=57.0MiB "
+        "arrayBuffers=55.0MiB\n", ""),
+        "result with no after-release snap")
+    expect_error(FIXTURE.replace(
+        "[mem] stream compile 880ms maxrss=208.0MiB "
+        "rss=198.0MiB (child, isolated)\n", ""),
+        "help result with no stream compile line")
+    liftoff_lines = FIXTURE.splitlines()
+    liftoff_idx = [i for i, l in enumerate(liftoff_lines)
+                   if "guest=--version" in l][1]
+    liftoff_lines.insert(
+        liftoff_idx + 1,
+        "[mem] stream compile 1ms maxrss=1.0MiB rss=1.0MiB "
+        "(child, isolated)")
+    expect_error("\n".join(liftoff_lines),
+                 "stream compile attached to liftoff run")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=" + "9" * 400, 1),
+                 "non-finite-scale linear reading")
+    expect_error(FIXTURE.replace("wallMs=2114",
+                                 "wallMs=" + "9" * 40),
+                 "wallMs outside producer bound")
+    expect_error(FIXTURE.replace("RUN_help_RC=0",
+                                 "RUN_help_RC=999"),
+                 "RUN rc outside exit-code range")
+    swapped = FIXTURE.splitlines()
+    v_idx = next(i for i, l in enumerate(swapped)
+                 if "guest=--version" in l)
+    h_idx = next(i for i, l in enumerate(swapped)
+                 if "guest=--help" in l)
+    swapped[v_idx], swapped[h_idx] = swapped[h_idx], swapped[v_idx]
+    expect_error("\n".join(swapped),
+                 "help result before version result")
     print(f"readings-account self-test: {checks} checks, 0 failures")
     return 0
 

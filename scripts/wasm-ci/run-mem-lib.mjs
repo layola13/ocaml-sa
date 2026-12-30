@@ -56,9 +56,10 @@ function checkGuestArg(a) {
   // The [result] line is one line and readings-account.py splits it
   // on " inputMode="; a guest arg carrying either would forge or
   // break the evidence line.
-  if (/[\u0000-\u001f\u007f]/.test(a) || a.includes(" inputMode="))
+  if (/[\u0000-\u001f\u007f]/.test(a) ||
+      /(^| )(inputMode|exit)=/.test(a))
     throw ciFail("args", "guest argument " + JSON.stringify(a) +
-      " contains a control character or the result-line separator");
+      " contains a control character or a result-line field token");
   return a;
 }
 
@@ -233,6 +234,12 @@ const RESULT_FIELDS = [
 // The one evidence line readings-account.py parses. Every numeric
 // field must be finite and non-negative; a NaN/Infinity reading
 // refuses here instead of emitting an unparseable or forged line.
+// Readings are also bounded well under the 1e21 where toFixed
+// switches to exponent notation (1e+21), which the accountant's
+// decimal grammar cannot parse: 16 TiB in MiB is beyond any
+// linear memory or RSS this harness can legitimately report.
+export const MAX_READING_MIB = 16 * 1024 * 1024;
+export const MAX_WALL_MS = 7 * 24 * 3600 * 1000;
 export function formatResultLine(f) {
   if (!isObj(f)) throw ciFail("result", "result fields must be an object");
   if (!Array.isArray(f.guestArgs) || f.guestArgs.length === 0)
@@ -244,12 +251,15 @@ export function formatResultLine(f) {
   const parts = ["[result] guest=" + guest, "inputMode=" + f.inputMode, "exit=" + exit];
   for (const [name, digits] of RESULT_FIELDS) {
     const v = f[name];
-    if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
-      throw ciFail("result", name + "=" + String(v) + " is not a finite reading");
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0 ||
+        v > MAX_READING_MIB)
+      throw ciFail("result", name + "=" + String(v) +
+        " is not a finite reading within 0.." + MAX_READING_MIB + "MiB");
     parts.push(name + "=" + v.toFixed(digits));
   }
-  if (!Number.isInteger(f.wallMs) || f.wallMs < 0)
-    throw ciFail("result", "wallMs=" + String(f.wallMs) + " is not a non-negative integer");
+  if (!Number.isInteger(f.wallMs) || f.wallMs < 0 || f.wallMs > MAX_WALL_MS)
+    throw ciFail("result", "wallMs=" + String(f.wallMs) +
+      " is not an integer within 0.." + MAX_WALL_MS);
   parts.push("wallMs=" + f.wallMs);
   return parts.join(" ");
 }
@@ -337,9 +347,19 @@ export function checkStreamProbeOutput(text) {
   if (typeof text !== "string" || text.trim().length === 0)
     throw ciFail("stream-probe", "child produced no output");
   const lines = text.trim().split(/\r\n|\r|\n/);
-  const compile = /^\[mem\] stream compile \d+ms maxrss=[\d.]+MiB rss=[\d.]+MiB \(child, isolated\)$/;
-  const release = /^\[mem\] stream release rss=[\d.]+MiB maxrss=[\d.]+MiB \(child, isolated\)$/;
-  if (lines.length !== 2 || !compile.test(lines[0]) || !release.test(lines[1]))
+  // Same decimal grammar as readings-account.py: a loose [\d.]+
+  // also matches 1.2.3 and a bare ".", which are not readings.
+  const num = "\\d+(?:\\.\\d+)?";
+  const compile = new RegExp("^\\[mem\\] stream compile (\\d+)ms maxrss=(" +
+    num + ")MiB rss=(" + num + ")MiB \\(child, isolated\\)$");
+  const release = new RegExp("^\\[mem\\] stream release rss=(" + num +
+    ")MiB maxrss=(" + num + ")MiB \\(child, isolated\\)$");
+  const cm = lines.length === 2 ? compile.exec(lines[0]) : null;
+  const rm = lines.length === 2 ? release.exec(lines[1]) : null;
+  if (!cm || !rm ||
+      [cm[2], cm[3], rm[1], rm[2]].some(
+        (v) => !(Number(v) <= MAX_READING_MIB)) ||
+      !(Number(cm[1]) <= MAX_WALL_MS))
     throw ciFail("stream-probe",
       "child output is not its two [mem] lines: " + singleLine(text).slice(0, 200));
   return lines;
