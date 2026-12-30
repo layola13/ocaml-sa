@@ -26,22 +26,49 @@ Usage: readings-account.py READINGS_ENV
 import re
 import sys
 
+# Producer readings are toFixed decimals; a loose [\d.]+ class also
+# matches 1.2.3, which used to crash float() with a bare traceback
+# instead of a named refusal.
+NUM = r"\d+(?:\.\d+)?"
 RESULT_RE = re.compile(
     r"^\[result\] guest=(?P<guest>.+?) inputMode=(?P<mode>\S+) "
-    r"exit=(?P<exit>\S+) linearMiB=(?P<linear>[\d.]+) "
-    r"nonzeroMiB=(?P<nonzero>[\d.]+) nodeMaxRssMiB=(?P<peak>[\d.]+) "
-    r"rssAfterReleaseMiB=(?P<release>[\d.]+) "
-    r"rssAfterMainMiB=(?P<after_main>[\d.]+) "
-    r"heapUsedMiB=(?P<heap>[\d.]+) externalMiB=(?P<external>[\d.]+) "
-    r"arrayBuffersMiB=(?P<array_buffers>[\d.]+) wallMs=(?P<wall>\d+)$")
+    r"exit=(?P<exit>-?\d+|null) linearMiB=(?P<linear>" + NUM + r") "
+    r"nonzeroMiB=(?P<nonzero>" + NUM + r") "
+    r"nodeMaxRssMiB=(?P<peak>" + NUM + r") "
+    r"rssAfterReleaseMiB=(?P<release>" + NUM + r") "
+    r"rssAfterMainMiB=(?P<after_main>" + NUM + r") "
+    r"heapUsedMiB=(?P<heap>" + NUM + r") "
+    r"externalMiB=(?P<external>" + NUM + r") "
+    r"arrayBuffersMiB=(?P<array_buffers>" + NUM + r") "
+    r"wallMs=(?P<wall>\d+)$")
 STREAM_RE = re.compile(
     r"^\[mem\] stream compile (?P<ms>\d+)ms "
-    r"maxrss=(?P<peak>[\d.]+)MiB rss=(?P<rss>[\d.]+)MiB")
-STREAM_FAIL_RE = re.compile(r"^\[mem\] stream compile FAILED")
+    r"maxrss=(?P<peak>" + NUM + r")MiB rss=(?P<rss>" + NUM + r")MiB"
+    r"(?: \(child, isolated\))?$")
+STREAM_FAIL_RE = re.compile(r"^\[mem\] stream compile FAILED\b")
 RELEASE_SNAP_RE = re.compile(
-    r"^\[mem\] after release bytes rss=(?P<rss>[\d.]+)MiB "
-    r"maxrss=(?P<peak>[\d.]+)MiB")
-KV_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
+    r"^\[mem\] after release bytes rss=(?P<rss>" + NUM + r")MiB "
+    r"maxrss=(?P<peak>" + NUM + r")MiB "
+    r"heapUsed=" + NUM + r"MiB external=" + NUM + r"MiB "
+    r"arrayBuffers=" + NUM + r"MiB$")
+KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)=(.*)$")
+MARKERS = ("LIFTOFF_ONLY", "MODULE_PROBE", "MODULE_LIFTOFF")
+# Scalars the workflow emits as plain non-negative integers; anything
+# else (empty from a failed awk, a crossed row) is broken evidence,
+# not a number to print as-is.
+INT_SCALARS = {
+    "RUNNER_NPROC", "RUNNER_MEM_MIB", "SRC_ML_COUNT",
+    "FRONTEND_WALL_S", "FRONTEND_MAX_RSS_KB", "SA_BYTES",
+    "BACKEND_BUILD_WALL_S", "BACKEND_WALL_S", "BACKEND_MAX_RSS_KB",
+    "WASM_BYTES", "WASM_GZIP_BYTES", "GLUE_BYTES",
+}
+RUN_RC_KEY = {
+    "version": "RUN_version_RC", "help": "RUN_help_RC",
+    "liftoff": "RUN_liftoff_RC", "module": "RUN_module_RC",
+    "module_liftoff": "RUN_module_liftoff_RC",
+}
+# toFixed(1) rounding on both sides of a comparison.
+TOL = 0.15
 
 
 class AccountError(Exception):
@@ -118,6 +145,32 @@ def parse(text):
             run["wall_ms"] = int(m.group("wall"))
             run["mode"] = m.group("mode")
             run["exit"] = m.group("exit")
+            if run["exit"] != "0":
+                raise AccountError(
+                    f"run {label}: guest exit={run['exit']}; "
+                    "readings from a failed guest are not "
+                    "comparable memory evidence")
+            if run["linear"] <= 0:
+                raise AccountError(
+                    f"run {label}: linearMiB={run['linear']} "
+                    "is not a live linear memory")
+            if run["nonzero"] > run["linear"] + 0.01:
+                raise AccountError(
+                    f"run {label}: nonzeroMiB={run['nonzero']} "
+                    f"exceeds linearMiB={run['linear']}; rows "
+                    "crossed?")
+            for field in ("release", "after_main"):
+                if run["peak"] + TOL < run[field]:
+                    raise AccountError(
+                        f"run {label}: nodeMaxRssMiB={run['peak']} "
+                        f"below {field}={run[field]}; a peak cannot "
+                        "sit under a later rss reading, rows crossed?")
+            if run["external"] + TOL < run["array_buffers"]:
+                raise AccountError(
+                    f"run {label}: externalMiB={run['external']} "
+                    f"below arrayBuffersMiB={run['array_buffers']}; "
+                    "Node external includes array buffers, rows "
+                    "crossed?")
             runs[label] = run
             order.append(label)
             last_label = label
@@ -132,13 +185,32 @@ def parse(text):
             if "stream_peak" in runs[last_label]:
                 raise AccountError(
                     f"second stream compile line for {last_label}")
-            runs[last_label]["stream_peak"] = float(m.group("peak"))
+            if "stream_failed" in runs[last_label]:
+                raise AccountError(
+                    f"{last_label}: stream compile success after a "
+                    "FAILED line; contradictory evidence")
+            stream_peak = float(m.group("peak"))
+            stream_rss = float(m.group("rss"))
+            if stream_peak + TOL < stream_rss:
+                raise AccountError(
+                    f"{last_label}: stream maxrss={stream_peak}MiB "
+                    f"below rss={stream_rss}MiB; rows crossed?")
+            runs[last_label]["stream_peak"] = stream_peak
             runs[last_label]["stream_ms"] = int(m.group("ms"))
             continue
         if STREAM_FAIL_RE.match(line):
             if last_label is None:
                 raise AccountError("stream compile FAILED before any "
                                    "result line; cannot attribute it")
+            if "stream_peak" in runs[last_label]:
+                raise AccountError(
+                    f"{last_label}: stream compile FAILED after a "
+                    "success line; the failure must not hide behind "
+                    "the earlier peak")
+            if "stream_failed" in runs[last_label]:
+                raise AccountError(
+                    f"second stream compile FAILED line for "
+                    f"{last_label}")
             runs[last_label]["stream_failed"] = line
             continue
         m = RELEASE_SNAP_RE.match(line)
@@ -146,7 +218,12 @@ def parse(text):
             if last_label is None:
                 raise AccountError("after-release snap before any "
                                    "result line; cannot attribute it")
+            if "release_snap_rss" in runs[last_label]:
+                raise AccountError(
+                    f"second after-release snap for {last_label}; "
+                    "refusing to let the later row win silently")
             snap_rss = float(m.group("rss"))
+            snap_peak = float(m.group("peak"))
             # Snap is taken just before rssAfterReleaseMiB is read in
             # the same process; a wide gap means rows are crossed.
             if abs(snap_rss - runs[last_label]["release"]) > 2.0:
@@ -154,11 +231,46 @@ def parse(text):
                     f"{last_label}: after-release snap rss={snap_rss} "
                     f"vs result rssAfterReleaseMiB="
                     f"{runs[last_label]['release']}; rows crossed?")
+            # maxrss only grows within the process, and the result
+            # line is read after the snap.
+            if snap_peak > runs[last_label]["peak"] + TOL:
+                raise AccountError(
+                    f"{last_label}: after-release snap "
+                    f"maxrss={snap_peak}MiB above result "
+                    f"nodeMaxRssMiB={runs[last_label]['peak']}MiB; "
+                    "rows crossed?")
             runs[last_label]["release_snap_rss"] = snap_rss
             continue
+        if line.startswith(("[mem] stream compile",
+                            "[mem] after release")):
+            raise AccountError(
+                f"unparseable evidence line: {line}")
         m = KV_RE.match(line)
         if m:
             key, val = m.group(1), m.group(2)
+            if key in scalars:
+                raise AccountError(
+                    f"duplicate scalar {key}={val} (first "
+                    f"{scalars[key]}); refusing to let the later "
+                    "row win silently")
+            if key in MARKERS and val != "1":
+                raise AccountError(
+                    f"marker {key}={val}; the workflow only emits "
+                    f"{key}=1 before its run, anything else is "
+                    "broken readings order")
+            if key in INT_SCALARS and not val.isdigit():
+                raise AccountError(
+                    f"scalar {key}={val!r} is not a non-negative "
+                    "integer; broken evidence, not a reading")
+            if key == "TEST_WASM_RC" and not (
+                    val.isdigit() or val == "no-exe"):
+                raise AccountError(
+                    f"TEST_WASM_RC={val!r}; expected an exit code "
+                    "or no-exe")
+            if key.startswith("RUN_") and key.endswith("_RC") \
+                    and not val.isdigit():
+                raise AccountError(
+                    f"{key}={val!r} is not an exit code")
             if key == "LIFTOFF_ONLY" and val == "1":
                 if liftoff_pending:
                     raise AccountError("two LIFTOFF_ONLY markers in a "
@@ -190,16 +302,47 @@ def parse(text):
     if "version" not in runs:
         raise AccountError("no default --version result line; "
                            "nothing to account")
+    for label in order:
+        rc_key = RUN_RC_KEY.get(label)
+        if rc_key is None or rc_key not in scalars:
+            continue
+        rc = int(scalars[rc_key])
+        # run-mem exits 1 when the requested stream probe failed
+        # even though the guest itself exited 0; that failure is
+        # already on the record as stream_failed. Any other
+        # nonzero process rc beside exit=0 is unexplained.
+        if rc != 0 and "stream_failed" not in runs[label]:
+            raise AccountError(
+                f"run {label}: {rc_key}={rc} but guest exit=0 "
+                "with no stream compile FAILED line; the process "
+                "failure is unexplained, readings not trusted")
     return scalars, runs, order
+
+
+def wall_ratio(num_ms, den_ms):
+    # wallMs=0 is a legal producer reading (sub-ms clock); the
+    # ratio is undefined there, not a crash.
+    if den_ms == 0:
+        return "n/a"
+    return f"{num_ms / den_ms:.2f}x"
 
 
 def account(text):
     scalars, runs, order = parse(text)
     out = []
-    for key in ("WASM_BYTES", "WASM_GZIP_BYTES", "BACKEND_WALL_S",
-                "BACKEND_MAX_RSS_KB", "TEST_WASM_RC"):
-        if key in scalars:
-            out.append(f"{key}={scalars[key]}")
+    # Every scalar on the record, in file order: provenance
+    # (FRONTEND_SHA, runner shape, frontend/backend walls) used to
+    # be dropped silently, leaving deltas with no stated origin.
+    for key, val in scalars.items():
+        if key in MARKERS:
+            continue
+        out.append(f"{key}={val}")
+    test_rc = scalars.get("TEST_WASM_RC")
+    if test_rc is not None and test_rc != "0":
+        out.append(
+            f"WARNING TEST_WASM_RC={test_rc}: backend test suite "
+            "did not pass; memory deltas below are from an "
+            "unverified backend build")
     for label in order:
         r = runs[label]
         out.append(
@@ -228,7 +371,7 @@ def account(text):
             f"afterMain {l['after_main'] - d['after_main']:+.1f}MiB "
             f"release {l['release'] - d['release']:+.1f}MiB "
             f"wall {l['wall_ms'] - d['wall_ms']:+d}ms "
-            f"({l['wall_ms'] / d['wall_ms']:.2f}x) "
+            f"({wall_ratio(l['wall_ms'], d['wall_ms'])}) "
             "-- negative peak/afterMain is the tier-up share, "
             "wall ratio is its price")
     if "module" in runs:
@@ -239,7 +382,7 @@ def account(text):
             f"afterMain {mo['after_main'] - d['after_main']:+.1f}MiB "
             f"release {mo['release'] - d['release']:+.1f}MiB "
             f"wall {mo['wall_ms'] - d['wall_ms']:+d}ms "
-            f"({mo['wall_ms'] / d['wall_ms']:.2f}x) "
+            f"({wall_ratio(mo['wall_ms'], d['wall_ms'])}) "
             "-- negative peak/release is what streaming instantiate "
             "saves over the whole-file Buffer path")
     if "module_liftoff" in runs:
@@ -250,7 +393,7 @@ def account(text):
             f"afterMain {c['after_main'] - d['after_main']:+.1f}MiB "
             f"release {c['release'] - d['release']:+.1f}MiB "
             f"wall {c['wall_ms'] - d['wall_ms']:+d}ms "
-            f"({c['wall_ms'] / d['wall_ms']:.2f}x) "
+            f"({wall_ratio(c['wall_ms'], d['wall_ms'])}) "
             "-- both cuts stacked, the server-recipe candidate")
         for other, what in (("module", "tier-up share under "
                              "streaming instantiate"),
@@ -264,7 +407,7 @@ def account(text):
                     f"afterMain {c['after_main'] - o['after_main']:+.1f}MiB "
                     f"release {c['release'] - o['release']:+.1f}MiB "
                     f"wall {c['wall_ms'] - o['wall_ms']:+d}ms "
-                    f"({c['wall_ms'] / o['wall_ms']:.2f}x) "
+                    f"({wall_ratio(c['wall_ms'], o['wall_ms'])}) "
                     f"-- {what}")
     return "\n".join(out) + "\n"
 
@@ -283,8 +426,8 @@ RUN_help_RC=0
 [mem] after release bytes rss=178.2MiB maxrss=295.0MiB heapUsed=17.0MiB external=57.0MiB arrayBuffers=55.0MiB
 LIFTOFF_ONLY=1
 RUN_liftoff_RC=0
-[result] guest=--version inputMode=bytes exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=260.0 rssAfterReleaseMiB=150.0 rssAfterMainMiB=190.0 heapUsedMiB=20.0 externalMiB=40.0 arrayBuffersMiB=55.0 wallMs=4230
-[mem] after release bytes rss=150.1MiB maxrss=240.0MiB heapUsed=18.0MiB external=38.0MiB arrayBuffers=55.0MiB
+[result] guest=--version inputMode=bytes exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=260.0 rssAfterReleaseMiB=150.0 rssAfterMainMiB=190.0 heapUsedMiB=20.0 externalMiB=60.0 arrayBuffersMiB=55.0 wallMs=4230
+[mem] after release bytes rss=150.1MiB maxrss=240.0MiB heapUsed=18.0MiB external=58.0MiB arrayBuffers=55.0MiB
 MODULE_PROBE=1
 RUN_module_RC=0
 [result] guest=--version inputMode=module exit=0 linearMiB=54.75 nonzeroMiB=14.13 nodeMaxRssMiB=240.0 rssAfterReleaseMiB=80.0 rssAfterMainMiB=160.0 heapUsedMiB=20.0 externalMiB=60.0 arrayBuffersMiB=0.1 wallMs=2600
@@ -374,6 +517,77 @@ def self_test():
                                  "MODULE_LIFTOFF=1\n"
                                  "MODULE_PROBE=1\n"),
                  "two markers pending before combined result")
+    # Boundary audit: failed guests, crossed rows and broken
+    # scalars refuse by name instead of accounting silently.
+    expect_error(FIXTURE.replace(
+        "guest=--version inputMode=bytes exit=0",
+        "guest=--version inputMode=bytes exit=1", 1),
+        "guest exit=1")
+    expect_error(FIXTURE.replace("exit=0", "exit=null", 1),
+                 "guest exit=null")
+    expect_error(FIXTURE.replace("exit=0", "exit=banana", 1),
+                 "guest exit=banana")
+    expect_error(FIXTURE.replace("RUN_version_RC=0",
+                                 "RUN_version_RC=1"),
+                 "RUN_version_RC=1 beside exit=0 unexplained")
+    expect_error(FIXTURE + "WASM_BYTES=1\n",
+                 "duplicate scalar, later row must not win")
+    expect_error(FIXTURE.replace("WASM_BYTES=100479659",
+                                 "WASM_BYTES=abc"),
+                 "non-integer WASM_BYTES")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=1.2.3", 1),
+                 "malformed decimal 1.2.3")
+    expect_error(FIXTURE.replace("nonzeroMiB=14.13",
+                                 "nonzeroMiB=99.99", 1),
+                 "nonzero exceeds linear")
+    expect_error(FIXTURE.replace("nodeMaxRssMiB=347.5",
+                                 "nodeMaxRssMiB=100.0"),
+                 "peak below release/afterMain")
+    expect_error(FIXTURE.replace(
+        "rss=179.1MiB maxrss=300.0MiB",
+        "rss=179.1MiB maxrss=999.0MiB"),
+        "snap maxrss above result peak")
+    snap_line = ("[mem] after release bytes rss=179.1MiB "
+                 "maxrss=300.0MiB heapUsed=18.0MiB "
+                 "external=58.0MiB arrayBuffers=55.0MiB\n")
+    expect_error(FIXTURE.replace(snap_line, snap_line + snap_line),
+                 "duplicate after-release snap")
+    expect_error(FIXTURE.replace(
+        "[mem] after release bytes rss=179.1MiB",
+        "[mem] stream compile FAILED rc=1 x\n"
+        "[mem] after release bytes rss=179.1MiB"),
+        "stream FAILED after success must not hide")
+    expect_error(FIXTURE.replace("maxrss=210.0MiB",
+                                 "maxrss=xMiB"),
+                 "malformed stream compile line")
+    expect_error(FIXTURE.replace("rss=179.1MiB", "rss=xMiB"),
+                 "malformed after-release snap line")
+    expect_error(FIXTURE.replace("LIFTOFF_ONLY=1",
+                                 "LIFTOFF_ONLY=0"),
+                 "marker value other than 1")
+    expect_error(FIXTURE.replace("TEST_WASM_RC=0",
+                                 "TEST_WASM_RC=banana"),
+                 "TEST_WASM_RC shape")
+    warned = account(FIXTURE.replace("TEST_WASM_RC=0",
+                                     "TEST_WASM_RC=no-exe"))
+    expect("WARNING TEST_WASM_RC=no-exe" in warned,
+           "backend suite failure warned, not silent")
+    prov = account("FRONTEND_SHA=abc123\nSA_BYTES=5\n" + FIXTURE)
+    expect("FRONTEND_SHA=abc123" in prov and "SA_BYTES=5" in prov,
+           "provenance scalars printed, not dropped")
+    zero_wall = account(FIXTURE.replace("wallMs=2114", "wallMs=0"))
+    expect("(n/a)" in zero_wall, "wallMs=0 ratio is n/a, not crash")
+    # Stream probe failure legitimately makes the process rc 1
+    # beside guest exit=0; that shape must still account, with the
+    # failure on the record.
+    stream_fail = FIXTURE.replace(
+        "[mem] stream compile 900ms maxrss=210.0MiB "
+        "rss=200.0MiB (child, isolated)",
+        "[mem] stream compile FAILED rc=1 boom").replace(
+        "RUN_version_RC=0", "RUN_version_RC=1")
+    expect("stream compile FAILED" in account(stream_fail),
+           "stream FAILED with RUN rc=1 accounts loudly")
     print(f"readings-account self-test: {checks} checks, 0 failures")
     return 0
 
@@ -385,8 +599,13 @@ def main(argv):
         print("usage: readings-account.py READINGS_ENV | --self-test",
               file=sys.stderr)
         return 2
-    with open(argv[0], encoding="utf-8") as f:
-        text = f.read()
+    try:
+        with open(argv[0], encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"readings-account: cannot read {argv[0]}: {e}",
+              file=sys.stderr)
+        return 2
     try:
         sys.stdout.write(account(text))
     except AccountError as e:
