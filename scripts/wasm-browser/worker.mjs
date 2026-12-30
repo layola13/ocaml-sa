@@ -8,6 +8,7 @@ import { makeBrowserSleep } from "./sleep.mjs";
 import { makeWorkerProtocol } from "./protocol.mjs";
 import { glueEntry, hostEntry, capabilitiesOf, linearMiB, runMain,
   exitCodeFromError } from "./contract.mjs";
+import { fetchWasmModule, importModule } from "./fetch.mjs";
 
 // All main-thread messages go through the protocol boundary
 // (protocol.mjs): validated, one start per worker, violations throw
@@ -59,18 +60,16 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "opfs-ok", probe, winsize: proto.winsize(),
       fsFiles: fs.files.size, fsDirs: fs.dirs.size });
     // Streaming compile: no whole-file Buffer residency (server peak
-    // lesson). A 404 page fed to compileStreaming fails as a MIME
-    // error that names neither URL nor status: check ok first.
-    const resp = await fetch(start.wasmUrl);
-    if (!resp.ok) throw new Error("wasm fetch failed: HTTP " +
-      resp.status + " for " + start.wasmUrl);
-    const module = await WebAssembly.compileStreaming(resp);
+    // lesson). fetch.mjs checks ok and content-type first (an HTML
+    // fallback page must not reach the compiler) and names stage,
+    // role and URL on every failure; no whole-buffer fallback.
+    const module = await fetchWasmModule(start.wasmUrl);
     // Glue/host shapes validated at the boundary (contract.mjs): a
     // missing export names the module instead of a bare TypeError.
-    const glue = await import(start.glueUrl);
+    const glue = await importModule("glue", start.glueUrl);
     const instantiate = glueEntry(glue, start.glueUrl);
-    const makeOcamlSaHost = hostEntry(await import(start.hostUrl),
-      start.hostUrl);
+    const makeOcamlSaHost = hostEntry(
+      await importModule("host", start.hostUrl), start.hostUrl);
     let api = null;
     const host = makeOcamlSaHost(() => api, {
       argv: start.argv,

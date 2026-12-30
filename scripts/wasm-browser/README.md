@@ -120,5 +120,19 @@ the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
 node scripts/wasm-browser/gate.test.mjs (40 checks).
 
+Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
+wasm acquisition boundary. The worker used to check resp.ok only,
+so a 200 text/html SPA-fallback page reached compileStreaming and
+failed naming neither URL nor actual content type; glue/host bare
+dynamic imports likewise did not say which trio member or URL was
+broken. Now content-type must be application/wasm (parameters/case
+tolerated) or the fetch refuses SA_BROWSER_FETCH naming the actual
+type before the compiler sees it, HTTP/network/compile failures
+name stage and URL with the original error as cause, glue/host
+import failures name role and URL, and a missing compileStreaming
+refuses instead of silently buffering the whole ~100MB wasm (the
+memory this line exists to save). Self-test:
+node scripts/wasm-browser/fetch.test.mjs (22 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
