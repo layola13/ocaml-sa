@@ -329,6 +329,7 @@ jobs:
           python3 scripts/setup_toolchain_sh_surface_audit.py
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/shell_source_surface_audit.py
+          python3 scripts/shape_dce_surface_audit.py
           python3 scripts/sa_source_surface_audit.py
           python3 scripts/signature_shape_contract_audit.py
           python3 scripts/signature_width_contract_audit.py

@@ -748,6 +748,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/run_gc_surface_audit.py test/run_gc GC 压力门
   （小堆毒化差分、collections>0、GC 关/坏 env/OOM、每分配收集、
   fd finalise、页归还与 RSS 对照逐行钉）
+- scripts/shape_dce_surface_audit.py test/shape_dce 形状 DCE 复用门
+  （同长字面 splice hit、spliced 与 reuse-off 字节全等、变长/截断/
+  外来头响亮 miss、A/B 开关同 chunk、形状编辑响亮 miss 逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
