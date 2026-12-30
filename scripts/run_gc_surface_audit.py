@@ -23,6 +23,13 @@ Pinned, 2026-12-31:
 - HERE/WORK paths and SMALL env (1 MiB cap, poison, verbose);
 - per-program env overrides growth/recursion/pages exact;
 - OLD corpus list exact (15 cases);
+- gc roster pinned EXPECTED_GC (13 programs) and compared
+  before the differential loop, so deleting a test/gc program
+  turns the gate red instead of shrinking it (red probe
+  2026-12-31: 3/13 programs and 0/15 old cases still exited 0
+  in shape, no EXPECTED or old floor existed);
+- missing old corpus binaries fail loudly naming them, not
+  silently skipped;
 - differential loop: stock ref, compile.sh build, stdout and
   exit equality, colls > 0 counted from verbose lines;
 - GC-off churn identical with no collections;
@@ -99,6 +106,24 @@ check("OLD corpus list exact",
       '"62_lazy_compare",' in code
       and '"26_closures", "63_functor_map", "66_recmodules", '
       '"76_hashtbl"]' in code)
+check("gc roster pinned exact",
+      'EXPECTED_GC = ["churn", "closures", "cycles", '
+      '"cyclic_values",' in code
+      and '"exceptions", "finalisers", "growth", "lazy_gc",'
+      in code
+      and '"pages", "recursion", "scanf_gc", "tables",'
+      in code
+      and '"weak_cache"]' in code
+      and "if roster != EXPECTED_GC:" in code
+      and 'fails.append(f"gc roster {roster} != expected '
+          '{EXPECTED_GC}")' in code
+      and "for n in roster:" in code)
+check("missing old corpus fails loudly exact",
+      "old_missing = []" in code
+      and "old_missing.append(n)" in code
+      and "if old_missing:" in code
+      and 'fails.append(f"old corpus binaries missing, run '
+          'the main gate "' in code)
 check("differential loop exact",
       'ref = run(["ocaml", path])' in code
       and 'build = run([os.path.join(HERE, "compile.sh"), '

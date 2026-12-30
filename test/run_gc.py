@@ -11,8 +11,9 @@ heap, which forces collections throughout; growth.ml starts at
 512 KiB without a cap, because its point is that the heap grows
 instead of collecting itself to death.
 
-Key old corpus binaries also rerun in the small heap when the main
-gate has already built them: partial and over-application, tail
+Key old corpus binaries also rerun in the small heap; the main
+gate builds them before this runs, and a missing one fails loudly
+instead of silently shrinking the gate: partial and over-application, tail
 closures, the exception cases and the lazy cases, which are the
 shapes a collector breaks first. The readings count collections
 from the collector's own verbose line, so a pass that never
@@ -37,6 +38,12 @@ OLD = ["28_partial_over", "29_tail_closures", "32_exn_basic", "33_exn_control",
        "34_exn_builtin", "35_exn_patterns", "36_exn_order", "59_lazy_basic",
        "60_lazy_exceptions", "61_lazy_patterns", "62_lazy_compare",
        "26_closures", "63_functor_map", "66_recmodules", "76_hashtbl"]
+# The roster is pinned, not just enumerated: deleting a program
+# from test/gc/ must turn the gate red, not shrink it quietly.
+EXPECTED_GC = ["churn", "closures", "cycles", "cyclic_values",
+               "exceptions", "finalisers", "growth", "lazy_gc",
+               "pages", "recursion", "scanf_gc", "tables",
+               "weak_cache"]
 
 def run(cmd, env=None, timeout=120):
     e = dict(os.environ); e.update(env or {})
@@ -44,11 +51,13 @@ def run(cmd, env=None, timeout=120):
 
 fails = []
 readings = []
-for src in sorted(os.listdir(os.path.join(HERE, "test", "gc"))):
-    if not src.endswith(".ml"):
-        continue
-    n = src[:-3]
-    path = os.path.join(HERE, "test", "gc", src)
+roster = sorted(src[:-3] for src in
+                os.listdir(os.path.join(HERE, "test", "gc"))
+                if src.endswith(".ml"))
+if roster != EXPECTED_GC:
+    fails.append(f"gc roster {roster} != expected {EXPECTED_GC}")
+for n in roster:
+    path = os.path.join(HERE, "test", "gc", n + ".ml")
     ref = run(["ocaml", path])
     build = run([os.path.join(HERE, "compile.sh"), path, "-o", os.path.join(WORK, n)])
     if build.returncode != 0:
@@ -84,10 +93,12 @@ else:
     fails.append(f"oom: exit {oom.returncode}, {oom.stderr[:200]!r}")
 
 old_ok = old_colls = 0
+old_missing = []
 for n in OLD:
     binp = os.path.join(HERE, "test", "_work", n)
     refp = binp + ".ref"
     if not (os.path.exists(binp) and os.path.exists(refp)):
+        old_missing.append(n)
         continue
     # Collecting on every allocation is the sharpest version of
     # this test: a root that is missing for even one allocation
@@ -97,6 +108,9 @@ for n in OLD:
         old_ok += 1
     else:
         fails.append(f"old {n} collecting every allocation: exit {got.returncode}, {got.stderr.decode()[-200:]}")
+if old_missing:
+    fails.append(f"old corpus binaries missing, run the main gate "
+                 f"first: {old_missing}")
 readings.append(f"{old_ok} old corpus cases collecting on every allocation")
 
 # The fd debt, ours only: stock's bytecode keeps the channels (or
