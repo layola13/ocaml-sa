@@ -18,6 +18,16 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work", "printf_matrix")
 
+# Pinned totals (2026-12-31): stock and ours run the same
+# generated program, so a shrinking generator stays byte
+# identical and green with far fewer cases unless the counts
+# are pinned.  Any intentional matrix change updates these
+# in the same commit.
+EXPECTED_CASES = 6774
+EXPECTED_SWEEP_FORMATS = 27
+EXPECTED_CHUNKS = 33
+EXPECTED_BITS = 7700
+
 INT_VALS = "[0; 1; -1; 5; -5; 42; -42; 255; -255; 64; 8; 1000000; \
 -1234567; 123456789; max_int; min_int]"
 SIZED = [
@@ -171,6 +181,13 @@ let bits =
 def main():
     os.makedirs(WORK, exist_ok=True)
     src_text, cases, nfmts, nchunks = program()
+    if (cases, nfmts, nchunks) != (EXPECTED_CASES,
+                                    EXPECTED_SWEEP_FORMATS,
+                                    EXPECTED_CHUNKS):
+        print("FAIL printf-matrix case total %d/%d/%d != %d/%d/%d"
+              % (cases, nfmts, nchunks, EXPECTED_CASES,
+                 EXPECTED_SWEEP_FORMATS, EXPECTED_CHUNKS))
+        return 1
     src = os.path.join(WORK, "matrix.ml")
     open(src, "w").write(src_text)
     class R: pass
@@ -196,6 +213,10 @@ def main():
     if g.returncode != 0:
         got.returncode = g.returncode; got.stderr = g.stderr
     nbits = int(ref.stdout.split(b"bit patterns: ")[1].split(b"\n")[0])
+    if nbits != EXPECTED_BITS:
+        print("FAIL printf-matrix bit total %d != %d"
+              % (nbits, EXPECTED_BITS))
+        return 1
     if got.stdout == ref.stdout and got.returncode == 0:
         print(f"printf matrix: {len(ref.stdout)} bytes identical to stock "
               f"4.14.1 ({cases} conversion cases, plus {nbits} float bit "
