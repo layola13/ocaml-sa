@@ -102,4 +102,96 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_std_fs_exists(...put(api, "/nope")), 1n, "exists missing nonzero");
 }
 
+// In-memory FS body: parent/type/pointer discipline matches the
+// opfs-fs errno table; nothing below may fake success or throw a
+// bare DataView/typed-array error into the guest.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  const open = (path, createMode = 0n) => {
+    const st = h.sa_std_fs_open_options(...put(api, path), 0n, createMode, 0n, 8192n);
+    return st === 0n ? dv().getBigInt64(8192, true) - 1000000n : null;
+  };
+
+  // close: negative fd is not stdio.
+  eq(h.sa_fd_close(-5n), -1n, "close negative fd");
+  eq(h.sa_last_errno(), 9n, "close negative errno EBADF");
+
+  // mkdir: missing parent ENOENT, file parent ENOTDIR, existing
+  // file EEXIST (never both file and dir), real mkdir works.
+  eq(h.sa_fs_create_dir_mode(...put(api, "/no/such/dir"), 0o755n), 1n, "mkdir missing parent");
+  eq(h.sa_last_errno(), 2n, "mkdir missing parent errno");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/etc/localtime/sub"), 0o755n), 1n, "mkdir file parent");
+  eq(h.sa_last_errno(), 20n, "mkdir file parent ENOTDIR");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/etc/localtime"), 0o755n), 1n, "mkdir existing file");
+  eq(h.sa_last_errno(), 17n, "mkdir existing file EEXIST");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/work"), 0o755n), 0n, "mkdir real");
+
+  // rmdir: root refuses, file ENOTDIR, non-empty ENOTEMPTY.
+  eq(h.sa_fs_remove_dir(...put(api, "/")), 1n, "rmdir root");
+  eq(h.sa_std_fs_exists(...put(api, "/")), 0n, "root still exists");
+  eq(h.sa_fs_remove_dir(...put(api, "/etc/localtime")), 1n, "rmdir file");
+  eq(h.sa_last_errno(), 20n, "rmdir file ENOTDIR");
+  eq(h.sa_fs_create_dir_mode(...put(api, "/tmp/work/inner"), 0o755n), 0n, "mkdir inner");
+  eq(h.sa_fs_remove_dir(...put(api, "/tmp/work")), 1n, "rmdir non-empty");
+  eq(h.sa_last_errno(), 39n, "rmdir non-empty ENOTEMPTY");
+  eq(h.sa_fs_remove_dir(...put(api, "/tmp/work/inner")), 0n, "rmdir empty");
+  eq(h.sa_std_fs_remove(...put(api, "/tmp")), 1n, "remove dir");
+  eq(h.sa_last_errno(), 21n, "remove dir EISDIR");
+
+  // stat/open out pointers: -EFAULT / status+EFAULT, no bare
+  // throw, and a failed open creates nothing and burns no fd.
+  eq(h.sa_stat(...put(api, "/tmp"), 4194300n), -14, "stat out OOB -EFAULT");
+  eq(h.sa_stat(...put(api, "/dev/urandom"), 16384n), 0, "stat urandom");
+  eq(dv().getInt32(16384 + 24, true), 0o020666, "stat urandom char mode");
+  eq(h.sa_std_fs_open_options(...put(api, "/tmp/new.txt"), 0n, 0o644n, 0n, 4194300n), 1n, "open out OOB");
+  eq(h.sa_last_errno(), 14n, "open out OOB EFAULT");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/new.txt")), 1n, "failed open created nothing");
+  eq(h.sa_std_fs_open_options(...put(api, "/no/dir/f.txt"), 0n, 0o644n, 0n, 8192n), 1n, "open create missing parent");
+  eq(h.sa_last_errno(), 2n, "open create missing parent ENOENT");
+
+  // Directory fd: read/write refuse EBADF, no same-named file.
+  const dfd = open("/tmp/work");
+  ok(dfd !== null, "open dir");
+  eq(h.sa_fd_write(dfd, ...put(api, "hello", 2048)), -1n, "write dir fd");
+  eq(h.sa_last_errno(), 9n, "write dir fd EBADF");
+  eq(h.sa_fd_read(dfd, 4096n, 16n), -1n, "read dir fd not fake EOF");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/work")), 0n, "dir still dir");
+
+  // File roundtrip with real seek; bad whence/negative pos refuse
+  // without moving; unknown fd EBADF with errno set.
+  const fd = open("/tmp/work/data.txt", 0o644n);
+  ok(fd !== null, "open create file");
+  eq(h.sa_fd_write(fd, ...put(api, "abcdef", 2048)), 6n, "write file");
+  eq(h.sa_std_fs_file_seek(fd, 0n, 2n, 8192n), 0n, "seek set");
+  eq(dv().getBigInt64(8192, true), 2n, "seek position out");
+  eq(h.sa_fd_read(fd, 4096n, 2n), 2n, "read after seek");
+  eq(dec.decode(new Uint8Array(api().instance.exports.memory.buffer).subarray(4096, 4098)), "cd", "read bytes after seek");
+  eq(h.sa_std_fs_file_seek(fd, 9n, 0n, 8192n), 1n, "seek bad whence");
+  eq(h.sa_last_errno(), 22n, "seek bad whence EINVAL");
+  eq(h.sa_std_fs_file_seek(fd, 0n, -1n, 8192n), 1n, "seek negative pos");
+  eq(h.sa_std_fs_file_seek(99n, 0n, 0n, 8192n), 1n, "seek unknown fd");
+  eq(h.sa_last_errno(), 9n, "seek unknown EBADF");
+  eq(h.sa_std_fs_file_seek(fd, 2n, 0n, 4194300n), 1n, "seek out OOB");
+  eq(h.sa_last_errno(), 14n, "seek out OOB EFAULT");
+
+  // Read bounds: negative cap EINVAL, OOB buf EFAULT, urandom
+  // chunked past the 65536 getRandomValues cap, urandom seek
+  // ESPIPE and write EBADF.
+  eq(h.sa_fd_read(fd, 4096n, -1n), -1n, "read negative cap");
+  eq(h.sa_last_errno(), 22n, "read negative cap EINVAL");
+  eq(h.sa_fd_read(fd, 4194300n, 100000n), -1n, "read buf OOB");
+  eq(h.sa_last_errno(), 14n, "read buf OOB EFAULT");
+  eq(h.sa_fd_write(fd, 4194300n, 100000n), -1n, "write buf OOB");
+  eq(h.sa_last_errno(), 14n, "write buf OOB EFAULT");
+  const ufd = open("/dev/urandom");
+  ok(ufd !== null, "open urandom");
+  eq(h.sa_fd_read(ufd, 200000n, 200000n), 200000n, "urandom read 200k chunked");
+  eq(h.sa_fd_read(ufd, 4096n, -1n), -1n, "urandom negative cap");
+  eq(h.sa_std_fs_file_seek(ufd, 0n, 0n, 8192n), 1n, "urandom seek");
+  eq(h.sa_last_errno(), 29n, "urandom seek ESPIPE");
+  eq(h.sa_fd_write(ufd, ...put(api, "x", 2048)), -1n, "urandom write refused");
+}
+
 console.log("host " + n + "/" + n + " ok");

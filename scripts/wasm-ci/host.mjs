@@ -187,6 +187,25 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   ]);
   const fds = new Map(); let nextFd = 10;
   const setErr = (e) => { host._errno = e; };
+  // Errno values match the opfs-fs table (the browser face of the
+  // same contract); shapes stay as before: status ops answer 1n on
+  // failure with errno set, fd ops -1n, stat -errno.
+  const E = { ENOENT: 2, EBADF: 9, EFAULT: 14, EEXIST: 17,
+    ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ESPIPE: 29, ENOTEMPTY: 39 };
+  const parentOf = (path) => {
+    const i = path.lastIndexOf("/");
+    return i <= 0 ? "/" : path.slice(0, i);
+  };
+  // Parent must be a directory: a file parent is ENOTDIR, a
+  // missing one ENOENT (opfs-fs parentErr, same reasoning).
+  const parentErr = (path) => {
+    const par = parentOf(path);
+    if (dirs.has(par)) return 0;
+    return files.has(par) || par === "/dev/urandom" ? E.ENOTDIR : E.ENOENT;
+  };
+  const bufOk = (ptr, len) => {
+    try { checkRange(ptr, len, "buf"); return true; } catch { return false; }
+  };
   const MD5 = (bytes) => {
     const S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
     const K=[]; for(let i=0;i<64;i++) K[i]=Math.floor(Math.abs(Math.sin(i+1))*4294967296);
@@ -213,45 +232,119 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   Object.assign(host, {
     sa_md5: (data, len, out) => { const digest = MD5(readBytes(data, len)); const [o] = checkRange(out, 16, "md5 out"); mem().set(digest, o); return 0n; },
     sa_std_fs_exists: (ptr, len) => { const p=readStr(ptr,len); const r=(dirs.has(p)||files.has(p))?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
-    sa_fs_create_dir_mode: (ptr, len, mode) => { const p=readStr(ptr,len); if(dirs.has(p)){setErr(17);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;} dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n; },
-    sa_fs_remove_dir: (ptr, len) => { const p=readStr(ptr,len); if(!dirs.has(p)){setErr(2);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;} dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n; },
-    sa_std_fs_remove: (ptr, len) => { const p=readStr(ptr,len); if(!files.delete(p)){setErr(2);return 1n;} writeErr("[fs] remove "+p+"\n"); return 0n; },
+    sa_fs_create_dir_mode: (ptr, len, mode) => {
+      const p=readStr(ptr,len);
+      // An existing file is EEXIST too: adding it to dirs as well
+      // would make one path both file and directory.
+      if(dirs.has(p)||files.has(p)||p==="/dev/urandom"){setErr(E.EEXIST);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;}
+      const pe=parentErr(p);
+      if(pe){setErr(pe);writeErr("[fs] mkdir "+p+" parent errno="+pe+"\n");return 1n;}
+      dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n;
+    },
+    sa_fs_remove_dir: (ptr, len) => {
+      const p=readStr(ptr,len);
+      if(files.has(p)||p==="/dev/urandom"){setErr(E.ENOTDIR);return 1n;}
+      if(!dirs.has(p)){setErr(E.ENOENT);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;}
+      // Root and non-empty dirs refuse; deleting "/" used to
+      // succeed and strand every absolute path under it.
+      if(p==="/"){setErr(E.EINVAL);return 1n;}
+      for(const d of dirs) if(d!==p&&parentOf(d)===p){setErr(E.ENOTEMPTY);return 1n;}
+      for(const f of files.keys()) if(parentOf(f)===p){setErr(E.ENOTEMPTY);return 1n;}
+      dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
+    },
+    sa_std_fs_remove: (ptr, len) => {
+      const p=readStr(ptr,len);
+      if(dirs.has(p)){setErr(E.EISDIR);return 1n;}
+      if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
+      writeErr("[fs] remove "+p+"\n"); return 0n;
+    },
     sa_stat: (ptr, len, out) => statInto(readStr(ptr,len), out),
     sa_lstat: (ptr, len, out) => statInto(readStr(ptr,len), out),
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
       const p=readStr(ptr,len); const fl=Number(flags);
       writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
       const isDir=dirs.has(p);
+      // Validate the out slot before creating anything or burning
+      // an fd: a bad outHandle used to throw a bare DataView
+      // RangeError after the file already existed.
+      if(!bufOk(outHandle, 8)){ setErr(E.EFAULT); return 1n; }
       if(!files.has(p) && !isDir && p!=="/dev/urandom"){
         // flags bit guess: create when createMode!=0 or write-ish flags
-        if(Number(createMode)!==0){ files.set(p,new Uint8Array(0)); }
-        else { setErr(2); return 1n; }
+        if(Number(createMode)!==0){
+          const pe=parentErr(p);
+          if(pe){ setErr(pe); return 1n; }
+          files.set(p,new Uint8Array(0));
+        }
+        else { setErr(E.ENOENT); return 1n; }
       }
       const fd=nextFd++; fds.set(fd,{path:p,pos:0,dir:isDir});
       new DataView(getApi().instance.exports.memory.buffer).setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
       return 0n;
     },
     sa_fd_read: (fd, buf, cap) => {
-      const f=fds.get(Number(fd)); if(!f){setErr(9);return -1n;}
-      let data;
-      if(f.path==="/dev/urandom"){ data=new Uint8Array(Number(cap)); globalThis.crypto.getRandomValues(data); mem().set(data,Number(buf)); return BigInt(cap); }
-      data=files.get(f.path)||new Uint8Array(0);
-      const n=Math.min(Number(cap), data.length-f.pos);
+      const f=fds.get(Number(fd));
+      // A directory fd is not an empty file: reading it used to
+      // answer 0 (fake EOF). opfs-fs answers EBADF.
+      if(!f||f.dir){setErr(E.EBADF);return -1n;}
+      const capN=Number(cap);
+      if(!Number.isSafeInteger(capN)||capN<0){setErr(E.EINVAL);return -1n;}
+      if(!bufOk(buf,capN)){setErr(E.EFAULT);return -1n;}
+      if(f.path==="/dev/urandom"){
+        // Chunked like sa_crypto_random_bytes: getRandomValues
+        // refuses views over 65536 bytes.
+        const m=mem(), base=Number(buf);
+        for(let off=0;off<capN;off+=65536)
+          globalThis.crypto.getRandomValues(m.subarray(base+off,base+Math.min(capN,off+65536)));
+        return BigInt(capN);
+      }
+      const data=files.get(f.path)||new Uint8Array(0);
+      const n=Math.min(capN, Math.max(0, data.length-f.pos));
       if(n>0) mem().set(data.subarray(f.pos,f.pos+n), Number(buf));
-      f.pos+=Math.max(n,0); writeErr("[fs] read fd="+fd+" "+f.path+" -> "+Math.max(n,0)+"\n");
-      return BigInt(Math.max(n,0));
+      f.pos+=n; writeErr("[fs] read fd="+fd+" "+f.path+" -> "+n+"\n");
+      return BigInt(n);
     },
-    sa_fd_close: (fd) => { if (Number(fd) <= 2) return 0n; if (!fds.delete(Number(fd))) { setErr(9); return -1n; } return 0n; },
+    // Real seek on in-memory files (the early stub answered -1
+    // with a stale errno for every fd, so lseek never worked on
+    // the CI/server face while opfs-fs seeked fine). Status shape
+    // matches opfs-fs: 0 success with position in outPos, 1n
+    // failure with errno set.
+    sa_std_fs_file_seek: (fd, whence, off, outPos) => {
+      const f=fds.get(Number(fd));
+      if(!f||f.dir){setErr(E.EBADF);return 1n;}
+      if(f.path==="/dev/urandom"){setErr(E.ESPIPE);return 1n;}
+      const w=Number(whence), o=Number(off);
+      if(w!==0&&w!==1&&w!==2){setErr(E.EINVAL);return 1n;}
+      if(!Number.isSafeInteger(o)){setErr(E.EINVAL);return 1n;}
+      if(!bufOk(outPos,8)){setErr(E.EFAULT);return 1n;}
+      const size=(files.get(f.path)||new Uint8Array(0)).length;
+      const pos=(w===0?0:w===1?f.pos:size)+o;
+      if(!Number.isSafeInteger(pos)||pos<0){setErr(E.EINVAL);return 1n;}
+      f.pos=pos;
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outPos), BigInt(pos), true);
+      return 0n;
+    },
+    sa_fd_close: (fd) => {
+      const n=Number(fd);
+      // Only real stdio closes clean; the old <=2 test also
+      // accepted every negative fd as success.
+      if (n===0||n===1||n===2) return 0n;
+      if (!fds.delete(n)) { setErr(E.EBADF); return -1n; }
+      return 0n;
+    },
   });
   function statInto(p, out){
     const isDir=dirs.has(p), isFile=files.has(p);
     writeErr("[fs] stat "+p+" dir="+isDir+" file="+isFile+"\n");
-    if(!isDir && !isFile) return -2;
+    if(!isDir && !isFile && p!=="/dev/urandom") return -E.ENOENT;
+    // A bad out pointer answers -EFAULT in the same -errno shape
+    // instead of throwing a bare DataView RangeError.
+    if(!bufOk(out, 144)) return -E.EFAULT;
     const dv=new DataView(getApi().instance.exports.memory.buffer); const o=Number(out);
     for(let i=0;i<144;i+=8) dv.setBigInt64(o+i,0n,true);
     dv.setBigInt64(o+8, 1n, true); // ino
     dv.setBigInt64(o+16, 1n, true); // nlink
-    dv.setInt32(o+24, (isDir?0o040755:0o100644), true); // mode
+    dv.setInt32(o+24, (isDir?0o040755:p==="/dev/urandom"?0o020666:0o100644), true); // mode
     dv.setInt32(o+28, 1000, true); dv.setInt32(o+32, 1000, true);
     dv.setBigInt64(o+48, BigInt(isFile?files.get(p).length:4096), true); // size
     dv.setBigInt64(o+56, 4096n, true); // blksize
@@ -263,6 +356,12 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   const origWrite = host.sa_fd_write;
   host.sa_fd_write = (fd, buf, len) => {
     const f=fds.get(Number(fd));
+    // Writing a directory fd used to create a same-named file in
+    // the map; /dev/urandom is not writable storage either.
+    if(f&&(f.dir||f.path==="/dev/urandom")){ setErr(E.EBADF); return -1n; }
+    const lenN=Number(len);
+    if(f&&(!Number.isSafeInteger(lenN)||lenN<0)){ setErr(E.EINVAL); return -1n; }
+    if(f&&!bufOk(buf,lenN)){ setErr(E.EFAULT); return -1n; }
     if(!f) {
       // stdio only: an unknown fd must not fake success on stdout
       // (opfs-fs answers EBADF the same way).
