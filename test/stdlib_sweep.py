@@ -53,6 +53,19 @@ SIGNATURES = [
     ("Printexc", r"module Slot : sig\b", "Printexc.Slot"),
 ]
 
+# Pinned totals, 2026-12-31: the enumerated surface, the covered
+# cases and the recorded uncovered names.  Without these pins the
+# sweep stayed green while shrinking -- deleting a case only added
+# an "uncovered" line, dropping a module from MODULES shrank both
+# sides of the coverage fraction, and a CASES key outside the
+# enumerated surface silently never ran.  main() refuses to build
+# when any total drifts, an uncovered name has no recorded reason,
+# UNCOVERED is stale, or a case is orphaned; growing the surface
+# means raising these numbers in the same commit, on purpose.
+EXPECTED_SURFACE = 1363
+EXPECTED_COVERED = 1342
+EXPECTED_UNCOVERED = 21
+
 # name -> OCaml expression evaluating to a string. Helpers si/sb/sl/ss
 # are defined in the generated program.
 CASES = {
@@ -3220,6 +3233,27 @@ def main():
     names = surface()
     covered = [n for n in names if n in CASES]
     missing = [n for n in names if n not in CASES]
+    # Count gate, before anything builds: totals pinned above,
+    # every uncovered name recorded in UNCOVERED, no stale
+    # UNCOVERED entry, and no orphan CASES key outside the
+    # enumerated surface (it would silently never run).
+    orphans = [n for n in CASES if n not in names]
+    unrecorded = [n for n in missing if n not in UNCOVERED]
+    stale_early = [n for n in UNCOVERED if n not in missing]
+    if (len(names) != EXPECTED_SURFACE
+            or len(covered) != EXPECTED_COVERED
+            or len(missing) != EXPECTED_UNCOVERED
+            or orphans or unrecorded or stale_early):
+        print(f"sweep count gate FAIL: surface {len(names)}/"
+              f"{EXPECTED_SURFACE} covered {len(covered)}/"
+              f"{EXPECTED_COVERED} uncovered {len(missing)}/"
+              f"{EXPECTED_UNCOVERED}")
+        for label, bad in (("orphan case", orphans),
+                           ("unrecorded uncovered", unrecorded),
+                           ("stale UNCOVERED", stale_early)):
+            for name in bad:
+                print(f"  {label}: {name}")
+        return 1
     # The three Scanf cases that read stdin run after everything
     # else that touches it, in this order. A scanning buffer takes
     # the channel in 1024-byte chunks, so a scanf in .mli order
