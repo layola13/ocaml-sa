@@ -3212,6 +3212,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/separate_knob_claim_audit.py 分离链接调参/二分开关
   声称与 compile.sh、splitter 一致
 - scripts/separate_supply_audit.py SEPARATE-SUPPLY 契约与代码一致
+- scripts/setup_toolchain_sh_surface_audit.py 工具链安装脚本面
+  （Azure 临时源、trap、包清单、版本回显逐行钉死）
 - scripts/shadow_knob_claim_audit.py 九个 shadow 帧开关
   声称与前端一致
 - scripts/shell_source_surface_audit.py 跟踪 shell 源码面

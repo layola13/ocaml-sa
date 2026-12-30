@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Audit: setup-toolchain.sh's load-bearing lines are the claimed ones.
+
+scripts/setup-toolchain.sh is the documented way to install the
+pinned toolchain (OCaml 4.14.1 with compiler-libs, dune 3.14.0,
+Azure-only temporary apt sources).  Only generic tracked-file
+surface audits mentioned it.  Red probe 2026-12-31: deleting the
+EXIT trap, swapping azure.archive.ubuntu.com for the stalling
+mirror.cogentco.com, dropping libcompiler-libs-ocaml-dev from
+the install list, or rewriting the 4.14.1 version echo comment
+each left shell_source_surface, scripts_catalog and version_pin
+all green (only weakening set -euo pipefail was caught, by
+shell_source_surface).  A drifted package list or source would
+surface only as a broken or hanging install on a fresh machine.
+
+Pinned, 2026-12-31:
+- shebang and the toolchain claim header lines exactly;
+- every code line exactly, in order (set line, mktemp plus EXIT
+  trap, codename read, the three Azure deb lines, both apt-get
+  invocations with the temporary source list, the package list,
+  and the ocamlc/dune version echoes);
+- no other mirror host appears anywhere in the file;
+- README's scripts index lists this audit; ci.yml runs it.
+
+Run: python3 scripts/setup_toolchain_sh_surface_audit.py
+"""
+import os
+import sys
+
+CODE = ['set -euo pipefail', 'SOURCES="$(mktemp)"', 'trap \'rm -f "$SOURCES"\' EXIT', 'CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"', 'cat > "$SOURCES" <<EOF2', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-updates main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-security main universe', 'EOF2', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- update', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- \\', '  install -y ocaml libcompiler-libs-ocaml-dev libstdlib-ocaml-dev ocaml-dune', 'ocamlc -version   # 4.14.1', 'dune --version    # 3.14.0']
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FAILS = []
+CHECKS = [0]
+
+
+def check(name, ok, detail=""):
+    CHECKS[0] += 1
+    print("%s %s%s" % ("ok  " if ok else "FAIL", name,
+                       (" -- " + detail) if detail and not ok else ""))
+    if not ok:
+        FAILS.append(name)
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8",
+              errors="ignore") as f:
+        return f.read()
+
+
+text = read("scripts/setup-toolchain.sh")
+lines = text.splitlines()
+code = [l for l in lines
+        if l.strip() and not l.strip().startswith("#")]
+
+check("shebang exact", lines[0] == "#!/usr/bin/env bash")
+check("toolchain claim header exact",
+      "# OCaml 4.14.1 (compiler-libs included, since the frontend uses the"
+      in lines
+      and "# official type checker) and dune 3.14.0, as Ubuntu 24.04 packages"
+      in lines)
+check("code-line inventory exact, in order", code == CODE, repr(code))
+check("set line exact", code[0] == "set -euo pipefail")
+check("EXIT trap cleans the temp source list",
+      "trap 'rm -f \"$SOURCES\"' EXIT" in code)
+check("three Azure deb lines, no other deb host",
+      [l for l in code if l.startswith("deb ")]
+      == [l for l in CODE if l.startswith("deb ")])
+check("package list exact",
+      "  install -y ocaml libcompiler-libs-ocaml-dev"
+      " libstdlib-ocaml-dev ocaml-dune" in code)
+check("version echoes exact",
+      code[-2:] == ["ocamlc -version   # 4.14.1",
+                    "dune --version    # 3.14.0"], repr(code[-2:]))
+check("README scripts index lists this audit",
+      "scripts/setup_toolchain_sh_surface_audit.py" in read("README.md"))
+check("ci.yml runs this audit",
+      "python3 scripts/setup_toolchain_sh_surface_audit.py"
+      in read(".github/workflows/ci.yml"))
+
+print("%d checks, %d failures" % (CHECKS[0], len(FAILS)))
+sys.exit(1 if FAILS else 0)

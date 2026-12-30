@@ -311,6 +311,7 @@ jobs:
           python3 scripts/select_epoll_contract_audit.py
           python3 scripts/separate_knob_claim_audit.py
           python3 scripts/separate_supply_audit.py
+          python3 scripts/setup_toolchain_sh_surface_audit.py
           python3 scripts/shadow_knob_claim_audit.py
           python3 scripts/shell_source_surface_audit.py
           python3 scripts/sa_source_surface_audit.py
