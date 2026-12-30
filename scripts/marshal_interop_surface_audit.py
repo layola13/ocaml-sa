@@ -27,6 +27,11 @@ Pinned, 2026-12-31:
 - all four reader/writer pairs read, (returncode, stdout)
   recorded, nonzero read exit is a failure, and the four
   results must be one single value;
+- the read output is exactly EXPECTED_READ_LINES=29 lines, so
+  deleting a value from both the write and read sides of
+  prog.ml (red probe 2026-12-31: dropping Compat_32 left a
+  self-consistent 28-line stream) cannot shrink the format
+  surface silently;
 - the closure program exactly: k=40 captured, Marshal.Closures,
   read back and called with 2, unknown argv exits 2;
 - our closure round-trips to exactly 42 and stock refuses it
@@ -133,6 +138,13 @@ check("all four reader/writer pairs read exact",
 check("four reads must agree as one value exact",
       "if len(set(reads.values())) != 1:" in code
       and 'fails.append("the four reads do not agree:\\n" +' in code)
+check("read line count pinned at 29 exact",
+      "EXPECTED_READ_LINES = 29" in code
+      and 'lines = reads[("ours", "stock")][1].decode().count("\\n")'
+          in code
+      and "if lines != EXPECTED_READ_LINES:" in code
+      and 'fails.append(f"read line count {lines} != '
+          '{EXPECTED_READ_LINES}")' in code)
 check("closure program shape exact",
       'clos = os.path.join(WORK, "closure.ml")' in code
       and "let k = 40 in" in text

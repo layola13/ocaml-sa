@@ -20,6 +20,8 @@ SRC = os.path.join(HERE, "test", "marshal", "prog.ml")
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, timeout=180, **kw)
 
+EXPECTED_READ_LINES = 29
+
 fails = []
 build = run([os.path.join(HERE, "compile.sh"), SRC, "-o", os.path.join(WORK, "ours")])
 if build.returncode != 0:
@@ -51,6 +53,9 @@ for reader in ("ours", "stock"):
 if len(set(reads.values())) != 1:
     fails.append("the four reads do not agree:\n" +
                  "\n".join(f"  {k}: {v[1][:400]!r}" for k, v in reads.items()))
+lines = reads[("ours", "stock")][1].decode().count("\n")
+if lines != EXPECTED_READ_LINES:
+    fails.append(f"read line count {lines} != {EXPECTED_READ_LINES}")
 
 # The closure asymmetry, checked rather than assumed.
 clos = os.path.join(WORK, "closure.ml")
@@ -80,7 +85,6 @@ if fails:
     print("marshal interop FAILED:")
     for f in fails: print(" ", f)
     sys.exit(1)
-lines = reads[("ours", "stock")][1].decode().count("\n")
 print(f"marshal interop: {len(ours_bin)} bytes identical to stock 4.14.1, "
       f"all four reads agree ({lines} checks, sharing and cycles physical), "
       f"closure round-trips at home and stock refuses it by name")
