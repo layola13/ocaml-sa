@@ -751,6 +751,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/shape_dce_surface_audit.py test/shape_dce 形状 DCE 复用门
   （同长字面 splice hit、spliced 与 reuse-off 字节全等、变长/截断/
   外来头响亮 miss、A/B 开关同 chunk、形状编辑响亮 miss 逐行钉）
+- scripts/cmi_repro_surface_audit.py test/cmi_repro .cmi 可复现门
+  （jobs1/2/4 与 cmi-cache/no-pool/no-cache 矩阵 .cmi 与 SA 字节全等、
+  热层逐层删仍全等、stock ocamlc 读 canonical、无关编辑不动邻居逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关

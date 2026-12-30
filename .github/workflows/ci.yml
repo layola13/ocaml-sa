@@ -49,6 +49,7 @@ jobs:
           python3 scripts/cache_knob_claim_audit.py
           python3 scripts/capability_contract_audit.py
           python3 scripts/case_spec_surface_audit.py
+          python3 scripts/cmi_repro_surface_audit.py
           python3 scripts/catalog_raw_surface_audit.py
           python3 scripts/cli_harness_surface_audit.py
           python3 scripts/cmi_knob_claim_audit.py
