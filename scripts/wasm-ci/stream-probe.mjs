@@ -1,0 +1,21 @@
+// Child-process streaming-compile peak probe for run-mem.mjs.
+// Runs in its own process so the parent's maxrss stays clean:
+// compiling streaming and then discarding in the parent, followed
+// by the Buffer instantiate path, stacks two compilations into one
+// maxrss and contaminates the peak comparison. Here maxrss covers
+// Node startup + compileStreaming of the same file only (no
+// whole-file Buffer resident), which is the streaming lower bound
+// until the glue grows a Module branch for full streaming
+// instantiate. Usage: node --expose-gc stream-probe.mjs FILE.wasm
+import fs from "fs";
+const file = process.argv[2];
+if (!file) { console.error("usage: stream-probe.mjs FILE.wasm"); process.exit(2); }
+const t0 = Date.now();
+const stream = fs.createReadStream(file);
+const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+let mod = await WebAssembly.compileStreaming(resp);
+const rss = () => (process.memoryUsage().rss / 1048576).toFixed(1);
+console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${(process.resourceUsage().maxRSS / 1024).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
+mod = null;
+if (global.gc) { global.gc(); global.gc(); }
+console.log(`[mem] stream release rss=${rss()}MiB maxrss=${(process.resourceUsage().maxRSS / 1024).toFixed(1)}MiB (child, isolated)`);

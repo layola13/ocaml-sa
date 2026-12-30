@@ -5,7 +5,8 @@
 // peak RSS (maxrss) separately. sys_exit(0) throw = success.
 import fs from "fs";
 import path from "path";
-import { pathToFileURL } from "url";
+import { execFileSync } from "child_process";
+import { fileURLToPath, pathToFileURL } from "url";
 const dir = process.argv[2];
 const guestArgs = process.argv.slice(3);
 if (!dir || guestArgs.length === 0) { console.error("usage: run-mem.mjs DIR --version"); process.exit(2); }
@@ -16,7 +17,10 @@ console.log = () => {}; // host chatter off
 const snap = (label) => {
   const m = process.memoryUsage();
   const ru = process.resourceUsage();
-  out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${(ru.maxRSS/1024).toFixed(1)}MiB`);
+  // Breakdown so resident RSS can be split into JS heap vs
+  // external/arrayBuffers (linear memory + wasm Buffer live in
+  // arrayBuffers) instead of one opaque rss number.
+  out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${(ru.maxRSS/1024).toFixed(1)}MiB heapUsed=${(m.heapUsed/1048576).toFixed(1)}MiB external=${(m.external/1048576).toFixed(1)}MiB arrayBuffers=${(m.arrayBuffers/1048576).toFixed(1)}MiB`);
 };
 const origGrow = WebAssembly.Memory.prototype.grow;
 let grows = 0;
@@ -30,22 +34,26 @@ WebAssembly.Memory.prototype.grow = function (pages) {
 snap("start");
 if (process.env.STREAM_PROBE) {
   // Peak-cut evidence for the glue interface ask: compile the same
-  // file via compileStreaming (no whole-file Buffer resident) and
-  // record maxrss before the normal Buffer path runs. The glue
-  // currently does WebAssembly.instantiate(bytes, imports) and
-  // destructures {instance}, so a precompiled Module cannot be
+  // file via compileStreaming (no whole-file Buffer resident).
+  // The glue currently does WebAssembly.instantiate(bytes, imports)
+  // and destructures {instance}, so a precompiled Module cannot be
   // passed in probe-side; instantiate(module, imports) resolves
   // to the Instance itself. Until the glue branches on Module,
-  // this measures the streaming compile peak only, then discards.
-  const tS = Date.now();
-  const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
-  const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
-  let mod = await WebAssembly.compileStreaming(resp);
-  out(`[mem] stream compile ${Date.now()-tS}ms maxrss=${(process.resourceUsage().maxRSS/1024).toFixed(1)}MiB`);
-  snap("after stream compile");
-  mod = null;
-  if (global.gc) { global.gc(); global.gc(); }
-  snap("after stream release");
+  // this measures the streaming compile peak only. It runs in a
+  // child process: doing it in-process then discarding stacks two
+  // compilations into this process's maxrss and contaminates the
+  // Buffer-path peak it is meant to be compared against.
+  const child = fileURLToPath(new URL("./stream-probe.mjs", import.meta.url));
+  try {
+    const text = execFileSync(process.execPath,
+      ["--expose-gc", child, path.join(dir, "ococ.wasm")],
+      { encoding: "utf8", timeout: 600000, stdio: ["ignore", "pipe", "pipe"] });
+    for (const line of text.trim().split("\n")) out(line);
+  } catch (e) {
+    const tail = String(e.stderr || e.message).trim().split("\n").slice(-1)[0];
+    out(`[mem] stream compile FAILED rc=${e.status} ${tail}`);
+  }
+  snap("after stream probe (child)");
 }
 let bytes = fs.readFileSync(path.join(dir, "ococ.wasm"));
 out(`[mem] wasm file ${(bytes.length/1048576).toFixed(1)}MiB`);
@@ -98,5 +106,6 @@ for (let p = 0; p < buf.length / 65536; p++) {
   }
 }
 out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
-out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} wallMs=${Date.now()-t0}`);
+const mEnd = process.memoryUsage();
+out(`[result] guest=${guestArgs.join(" ")} exit=${exitCode} linearMiB=${(buf.length/1048576).toFixed(2)} nonzeroMiB=${(nzPages*65536/1048576).toFixed(2)} nodeMaxRssMiB=${(process.resourceUsage().maxRSS/1024).toFixed(1)} rssAfterReleaseMiB=${rssAfterReleaseMiB.toFixed(1)} rssAfterMainMiB=${(mEnd.rss/1048576).toFixed(1)} heapUsedMiB=${(mEnd.heapUsed/1048576).toFixed(1)} externalMiB=${(mEnd.external/1048576).toFixed(1)} arrayBuffersMiB=${(mEnd.arrayBuffers/1048576).toFixed(1)} wallMs=${Date.now()-t0}`);
 if (exitCode !== 0) process.exit(1);
