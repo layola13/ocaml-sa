@@ -66,6 +66,7 @@ jobs:
           python3 scripts/printf_matrix_surface_audit.py
           python3 scripts/scanf_matrix_surface_audit.py
           python3 scripts/gc_policy_surface_audit.py
+          python3 scripts/chunk_identity_surface_audit.py
           python3 scripts/gc_gate_surface_audit.py
           python3 scripts/gc_pressure_surface_audit.py
           python3 scripts/spawn_disabled_surface_audit.py

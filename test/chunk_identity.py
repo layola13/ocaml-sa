@@ -42,6 +42,14 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_chunk_identity")
+# 45 unconditional checks; the v2 splice-stream check runs only
+# when the frontend streams version 2 and counts itself in
+# conditional_checks.  Pinning the total means deleting an
+# identity-input check (chunk name, function order, stamp
+# inputs, ...) fails the gate instead of passing with fewer
+# claims about when a chunk may be reused.
+EXPECTED_TOTAL = 45
+conditional_checks = 0
 passed, failed = 0, []
 
 
@@ -562,6 +570,8 @@ def main():
         return rr, d
 
     if len(hparts) == 5:
+        global conditional_checks
+        conditional_checks += 1
         # The version 2 payload itself, whole: segment slices by
         # reference must cut the same chunks as the kept .sa.
         d2 = os.path.join(WORK, "v2prog.units")
@@ -676,6 +686,13 @@ def main():
                             vt, orders, view, stamp_inputs)[0]
           != identities["Lib"])
 
+    if passed + len(failed) != EXPECTED_TOTAL + conditional_checks:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed),
+                         EXPECTED_TOTAL + conditional_checks))
+        print("FAIL case total %d != %d"
+              % (passed + len(failed) - 1,
+                 EXPECTED_TOTAL + conditional_checks))
     print("chunk_identity: %d passed, %d failed" % (passed, len(failed)))
     return 1 if failed else 0
 
