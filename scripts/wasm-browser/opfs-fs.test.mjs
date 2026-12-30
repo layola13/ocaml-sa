@@ -583,5 +583,68 @@ for (const bad of [-1, 1.5, NaN]) {
   eq(modeOf("/tmp/open-dir"), 0o777, "opfs mkdir unmasked at umask 0");
 }
 
+
+// epoll on the browser face, mirroring host.mjs: compressed
+// statuses, stdin peek without consuming, pipe readiness/HUP.
+{
+  const fse = new BrowserFs();
+  let queue = enc.encode("queued");
+  const e = fse.externs({ ...ctx,
+    readStdin: () => { const o = queue; queue = new Uint8Array(0);
+      return o; },
+    unreadStdin: (b) => { const n = new Uint8Array(
+      b.length + queue.length); n.set(b); n.set(queue, b.length);
+      queue = n; },
+    sleepMs: (ms) => { const end = Date.now() + ms;
+      while (Date.now() < end) {} } });
+  const dv = () => new DataView(memBuf);
+  eq(e.sa_term_epoll_create(999, slot()), 1n, "opfs epoll bad flags");
+  const epSlot = slot();
+  eq(e.sa_term_epoll_create(524288, epSlot), 0n, "opfs epoll create");
+  const ep = readSlot(epSlot);
+  ok(ep > 1000000n, "opfs epoll handle fd+1000000");
+  eq(e.sa_term_epoll_ctl(ep, 1, 1000099, 1, 0), 2n,
+    "opfs ctl bad target 2");
+  eq(e.sa_std_fs_open_options(...put("/tmp/ep-opfs.txt"), 2 | 4,
+    0o644, 0, slot()), 0n, "opfs epoll open file");
+  // The open above consumed a slot; reopen read-only for handle.
+  const fileSlot = slot();
+  eq(e.sa_std_fs_open_options(...put("/tmp/ep-opfs.txt"), 1,
+    0o644, 0, fileSlot), 0n, "opfs epoll reopen file");
+  eq(e.sa_term_epoll_ctl(ep, 1, readSlot(fileSlot), 1, 0), 6n,
+    "opfs ctl regular file refused 6");
+  eq(e.sa_term_epoll_ctl(ep, 1, 1000000, 1, 7), 0n, "opfs ctl stdin");
+  eq(e.sa_term_epoll_ctl(ep, 1, 1000001, 4, 8), 0n, "opfs ctl stdout");
+  const ev = bump; bump += 64; const cnt = slot();
+  eq(e.sa_term_epoll_wait(ep, ev, 4, 0, cnt), 0n, "opfs wait ready");
+  eq(readSlot(cnt), 2n, "opfs wait count 2");
+  eq(dv().getInt32(ev, true), 1, "opfs stdin mask IN");
+  eq(dv().getBigInt64(ev + 8, true), 7n, "opfs stdin data");
+  eq(dv().getInt32(ev + 16, true), 4, "opfs stdout mask OUT");
+  eq(dec.decode(queue), "queued", "opfs epoll peek kept stdin queued");
+  // Pipe timeout, IN, HUP after writer close.
+  const pipeSlot = slot();
+  eq(e.sa_pipe(pipeSlot, 0), 0, "opfs epoll pipe");
+  const rfd = dv().getInt32(pipeSlot, true);
+  const wfd = dv().getInt32(pipeSlot + 4, true);
+  eq(e.sa_term_epoll_ctl(ep, 1, rfd + 1000000, 1, 9), 0n,
+    "opfs ctl pipe read");
+  eq(e.sa_term_epoll_ctl(ep, 2, 1000000, 0, 0), 0n, "opfs del stdin");
+  eq(e.sa_term_epoll_ctl(ep, 2, 1000001, 0, 0), 0n, "opfs del stdout");
+  const t0 = Date.now();
+  eq(e.sa_term_epoll_wait(ep, ev, 4, 40, cnt), 0n, "opfs wait timeout");
+  eq(readSlot(cnt), 0n, "opfs timeout count 0");
+  ok(Date.now() - t0 >= 30, "opfs wait really waited");
+  eq(e.sa_fd_write(wfd, ...put("z")), 1n, "opfs pipe write");
+  eq(e.sa_term_epoll_wait(ep, ev, 4, 0, cnt), 0n, "opfs wait pipe IN");
+  eq(dv().getInt32(ev, true), 1, "opfs pipe mask IN");
+  eq(e.sa_fd_read(rfd, ev, 1), 1n, "opfs drain pipe");
+  eq(e.sa_fd_close(wfd), 0n, "opfs close pipe writer");
+  eq(e.sa_term_epoll_wait(ep, ev, 4, 0, cnt), 0n, "opfs wait HUP");
+  eq(dv().getInt32(ev, true), 16, "opfs pipe mask HUP");
+  eq(e.sa_term_epoll_close(ep), 0n, "opfs epoll close");
+  eq(e.sa_term_epoll_close(ep), 2n, "opfs epoll reclose 2");
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);

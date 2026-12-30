@@ -342,7 +342,8 @@ export class BrowserFs {
   }
 
   // ctx: {mem, readStr, readBytes, allocDesc, setErrno, writeOut,
-  // writeErr, readStdin, winsize, terminal, umask} supplied by
+  // writeErr, readStdin, unreadStdin, sleepMs, winsize,
+  // terminal, umask} supplied by
   // host.mjs. umask is a getter for the guest's current mask
   // (sa_umask lives in host.mjs); creations here consume it the
   // same way the in-memory face does, or the browser guest's
@@ -981,6 +982,132 @@ export class BrowserFs {
         return 0n;
       },
       sa_ioctl: () => -25n, // -ENOTTY, honest for non-terminal requests
+      // epoll, mirroring host.mjs: Unix.select routes through
+      // sa_term_epoll_*, which was an ENOSYS stub on both faces.
+      // Compressed statuses: 0 ok, 2 bad descriptor, 6 refused
+      // (regular file, directory, O_PATH -- stock select counts
+      // those ready at once), 1 other invalid, errno mirrored.
+      // The instance is a real fd (handle fd+1000000); level-
+      // triggered; HUP/ERR always reported. Wait slices through
+      // ctx.sleepMs (browser syncDelay) when supplied.
+      sa_term_epoll_create: (flags, outHandle) => {
+        const fl = Number(flags);
+        if (fl !== 0 && fl !== 524288) { setErrno(E.EINVAL); return 1n; }
+        if (!bufOk(outHandle, 8)) { setErrno(E.EFAULT); return 1n; }
+        const fd = allocFd({ epoll: new Map(),
+          readable: false, writable: false });
+        if (fl === 524288) this.cloexec.add(fd);
+        dv().setBigInt64(Number(outHandle),
+          BigInt(fd + 1000000), true);
+        return 0n;
+      },
+      sa_term_epoll_ctl: (epoll, op, target, events, data) => {
+        const e = descFor(Number(epoll) - 1000000);
+        if (!e || !e.epoll) { setErrno(E.EBADF); return 2n; }
+        const o = Number(op), tfd = Number(target) - 1000000;
+        if (o !== 1 && o !== 2 && o !== 3) {
+          setErrno(E.EINVAL); return 1n;
+        }
+        if (o === 2) { // DEL: events ignored
+          if (!e.epoll.delete(tfd)) { setErrno(E.ENOENT); return 1n; }
+          return 0n;
+        }
+        const f = descFor(tfd);
+        if (!f) { setErrno(E.EBADF); return 2n; }
+        if (f.epoll) { setErrno(40); return 1n; } // ELOOP
+        if (f.dir || f.pathOnly || (f.path && !f.dev)) {
+          setErrno(1); return 6n; // EPERM refused set
+        }
+        if (o === 1 && e.epoll.has(tfd)) {
+          setErrno(E.EEXIST); return 1n;
+        }
+        if (o === 3 && !e.epoll.has(tfd)) {
+          setErrno(E.ENOENT); return 1n;
+        }
+        e.epoll.set(tfd, { events: Number(events) >>> 0,
+          data: BigInt(data) });
+        return 0n;
+      },
+      sa_term_epoll_wait: (epoll, eventsPtr, maxEvents,
+          timeoutMs, outCount) => {
+        const e = descFor(Number(epoll) - 1000000);
+        if (!e || !e.epoll) { setErrno(E.EBADF); return 2n; }
+        const mx = Number(maxEvents), tms = Number(timeoutMs);
+        if (!Number.isSafeInteger(mx) || mx < 1 || mx > 1048576) {
+          setErrno(E.EINVAL); return 1n;
+        }
+        if (!Number.isSafeInteger(tms) || tms < -1) {
+          setErrno(E.EINVAL); return 1n;
+        }
+        if (!bufOk(eventsPtr, mx * 16) || !bufOk(outCount, 8)) {
+          setErrno(E.EFAULT); return 1n;
+        }
+        const readyMask = (tfd, want) => {
+          const f = descFor(tfd);
+          if (!f) return 8; // ERR: closed under the instance
+          let m = 0;
+          if (f.pipe) {
+            let peer = false;
+            for (const d of this.fds.values())
+              if (d.pipe === f.pipe && d.pipeEnd !== f.pipeEnd)
+                peer = true;
+            if (f.pipeEnd === "read") {
+              if (f.pipe.buf.length > 0) m |= 1;
+              if (!peer) m |= 16;
+            } else {
+              if (f.pipe.buf.length < MAX_FILE_BYTES) m |= 4;
+              if (!peer) m |= 8;
+            }
+          } else if (f.stdio === 0) {
+            // Peek without consuming: pull the queue and put it
+            // straight back. Empty queue reads EOF here, and
+            // EOF is readable (IN|HUP).
+            const data = ctx.readStdin ? ctx.readStdin()
+              : new Uint8Array(0);
+            if (data.length && ctx.unreadStdin) ctx.unreadStdin(data);
+            m |= data.length > 0 ? 1 : 17;
+          } else if (f.stdio !== undefined) {
+            m |= 4;
+          } else if (f.dev === "urandom") {
+            if (f.readable) m |= 1;
+            if (f.writable) m |= 4;
+          }
+          return m & (want | 8 | 16);
+        };
+        const deadline = tms < 0 ? Infinity : Date.now() + tms;
+        for (;;) {
+          const ready = [];
+          for (const [tfd, reg] of e.epoll) {
+            const m = readyMask(tfd, reg.events);
+            if (m) ready.push([m, reg.data]);
+            if (ready.length >= mx) break;
+          }
+          if (ready.length || Date.now() >= deadline) {
+            const view = dv();
+            ready.forEach(([m, data], i) => {
+              const o = Number(eventsPtr) + i * 16;
+              view.setInt32(o, m, true);
+              view.setInt32(o + 4, 0, true);
+              view.setBigInt64(o + 8, data, true);
+            });
+            view.setBigInt64(Number(outCount),
+              BigInt(ready.length), true);
+            return 0n;
+          }
+          const slice = Math.min(10, deadline - Date.now());
+          if (ctx.sleepMs) ctx.sleepMs(slice);
+          // No sleep hook: re-check until the deadline; the
+          // guest is synchronous and nothing else can run, so
+          // only the feeder/pipe state above can change.
+        }
+      },
+      sa_term_epoll_close: (epoll) => {
+        const fd = Number(epoll) - 1000000;
+        const e = descFor(fd);
+        if (!e || !e.epoll) { setErrno(E.EBADF); return 2n; }
+        this.fds.delete(fd); this.cloexec.delete(fd);
+        return 0n;
+      },
     };
     return host;
   }

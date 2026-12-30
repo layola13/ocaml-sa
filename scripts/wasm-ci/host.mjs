@@ -1431,6 +1431,129 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       view.setInt32(Number(out)+4,w,true);
       return 0;
     },
+    // epoll was an ENOSYS stub on this face, so Unix.select --
+    // which the frontend routes through sa_term_epoll_* -- died
+    // ENOSYS on the server host while the native backend served
+    // it. Compressed statuses mirror the probed backend: 0 ok,
+    // 2 bad descriptor, 6 refused (regular file, directory,
+    // O_PATH: exactly what stock select counts ready at once),
+    // 1 other invalid (errno mirrored). The instance is a real
+    // fd in the table (handle fd+1000000, dup aliases it, plain
+    // close works); level-triggered only, EPOLLET bits are
+    // accepted and ignored like the wants the guest sends
+    // (IN 1, PRI 2, OUT 4). HUP/ERR are always reported.
+    // A deliverable signal folds the wait into zero events,
+    // which unix.ml tells from a timeout via signal_poll.
+    sa_term_epoll_create: (flags, outHandle) => {
+      const fl=Number(flags);
+      if(fl!==0&&fl!==524288){ setErr(E.EINVAL); return 1n; }
+      if(!bufOk(outHandle,8)){ setErr(E.EFAULT); return 1n; }
+      const fd=allocFd({epoll:new Map(),readable:false,writable:false});
+      if(fl===524288) cloexec.add(fd);
+      new DataView(getApi().instance.exports.memory.buffer)
+        .setBigInt64(Number(outHandle), BigInt(fd+1000000), true);
+      return 0n;
+    },
+    sa_term_epoll_ctl: (epoll, op, target, events, data) => {
+      const e=descFor(Number(epoll)-1000000);
+      if(!e||!e.epoll){ setErr(E.EBADF); return 2n; }
+      const o=Number(op), tfd=Number(target)-1000000;
+      if(o!==1&&o!==2&&o!==3){ setErr(E.EINVAL); return 1n; }
+      if(o===2){ // DEL: events ignored, target need not be open
+        if(!e.epoll.delete(tfd)){ setErr(E.ENOENT); return 1n; }
+        return 0n;
+      }
+      const f=descFor(tfd);
+      if(!f){ setErr(E.EBADF); return 2n; }
+      if(f.epoll){ setErr(40); return 1n; } // ELOOP, no nesting
+      if(f.dir||f.pathOnly||(f.path&&f.path!=="/dev/urandom")){
+        setErr(1); return 6n; // EPERM refused, select-ready set
+      }
+      if(o===1&&e.epoll.has(tfd)){ setErr(E.EEXIST); return 1n; }
+      if(o===3&&!e.epoll.has(tfd)){ setErr(E.ENOENT); return 1n; }
+      e.epoll.set(tfd,{events:Number(events)>>>0,data:BigInt(data)});
+      return 0n;
+    },
+    sa_term_epoll_wait: (epoll, eventsPtr, maxEvents, timeoutMs, outCount) => {
+      const e=descFor(Number(epoll)-1000000);
+      if(!e||!e.epoll){ setErr(E.EBADF); return 2n; }
+      const mx=Number(maxEvents), tms=Number(timeoutMs);
+      if(!Number.isSafeInteger(mx)||mx<1||mx>1048576){
+        setErr(E.EINVAL); return 1n;
+      }
+      if(!Number.isSafeInteger(tms)||tms<-1){ setErr(E.EINVAL); return 1n; }
+      if(!bufOk(eventsPtr,mx*16)||!bufOk(outCount,8)){
+        setErr(E.EFAULT); return 1n;
+      }
+      const readyMask=(tfd,want)=>{
+        const f=descFor(tfd);
+        if(!f) return 8; // ERR: closed under the instance
+        let m=0;
+        if(f.pipe){
+          let peer=false;
+          for(const d of fds.values())
+            if(d.pipe===f.pipe&&d.pipeEnd!==f.pipeEnd) peer=true;
+          if(f.pipeEnd==="read"){
+            if(f.pipe.buf.length>0) m|=1;
+            if(!peer) m|=16; // HUP: no writers left
+          }else{
+            if(f.pipe.buf.length<256*1024*1024) m|=4;
+            if(!peer) m|=8; // ERR: no readers left
+          }
+        }else if(f.stdio===0){
+          if(stdinBuf.length===0&&opts.readStdin){
+            const chunk=opts.readStdin();
+            if(!(chunk instanceof Uint8Array))
+              throw new TypeError("host readStdin must return a Uint8Array");
+            stdinBuf=chunk.slice();
+          }
+          // Empty queue reads EOF on this face, and EOF is
+          // readable: IN|HUP, never a silent not-ready.
+          m|=stdinBuf.length>0?1:17;
+        }else if(f.stdio!==undefined){
+          m|=4; // stdout/stderr always take more
+        }else if(f.path==="/dev/urandom"){
+          if(f.readable) m|=1;
+          if(f.writable) m|=4;
+        }
+        // Wanted bits, plus HUP/ERR unconditionally (kernel).
+        return m&(want|8|16);
+      };
+      const deadline=tms<0?Infinity:Date.now()+tms;
+      for(;;){
+        alarmMaterialize();
+        const ready=[];
+        for(const [tfd,reg] of e.epoll){
+          const m=readyMask(tfd,reg.events);
+          if(m) ready.push([m,reg.data]);
+          if(ready.length>=mx) break;
+        }
+        const signalled=(sigPending&~sigMask)!==0n;
+        if(ready.length||signalled||Date.now()>=deadline){
+          const view=new DataView(
+            getApi().instance.exports.memory.buffer);
+          ready.forEach(([m,data],i)=>{
+            const o=Number(eventsPtr)+i*16;
+            view.setInt32(o,m,true);
+            view.setInt32(o+4,0,true);
+            view.setBigInt64(o+8,data,true);
+          });
+          view.setBigInt64(Number(outCount),BigInt(ready.length),true);
+          return 0n;
+        }
+        const slice=Math.min(10,deadline-Date.now());
+        if(opts.sleepMs) opts.sleepMs(slice);
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),
+          0,0,slice);
+      }
+    },
+    sa_term_epoll_close: (epoll) => {
+      const fd=Number(epoll)-1000000;
+      const e=descFor(fd);
+      if(!e||!e.epoll){ setErr(E.EBADF); return 2n; }
+      fds.delete(fd); cloexec.delete(fd);
+      return 0n;
+    },
   });
   function statInto(p, out){
     const isDir=dirs.has(p), isFile=files.has(p);
@@ -1507,6 +1630,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       setErrno: (e) => { host._errno = e; },
       writeOut, writeErr,
       readStdin: opts.readStdin, unreadStdin: opts.unreadStdin,
+      sleepMs: opts.sleepMs,
       winsize: opts.winsize, terminal: !!opts.terminal,
       umask: () => fileUmask,
     }));

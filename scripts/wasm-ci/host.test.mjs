@@ -1241,4 +1241,113 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_signal_pending(), 0n, "disarmed periodic never fires");
 }
 
+
+// epoll: select's route on this face. Compressed statuses
+// (2 bad, 6 refused, 1 invalid), real fd handle, level-
+// triggered readiness for stdin/pipe/stdio, HUP on writer
+// close, timeout and signal folding.
+{
+  const api = fakeApi();
+  let feed = enc.encode("in!");
+  const h = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {},
+    readStdin: () => { const o = feed; feed = new Uint8Array(0);
+      return o; } });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  eq(h.sa_term_epoll_create(999n, 8192n), 1n, "epoll bad flags");
+  eq(h.sa_last_errno(), 22n, "epoll bad flags EINVAL");
+  eq(h.sa_term_epoll_create(524288n, 4194300n), 1n, "epoll bad out");
+  eq(h.sa_last_errno(), 14n, "epoll bad out EFAULT");
+  eq(h.sa_term_epoll_create(524288n, 8192n), 0n, "epoll create");
+  const ep = dv().getBigInt64(8192, true);
+  ok(ep > 1000000n, "epoll handle is fd+1000000");
+  eq(h.sa_fcntl(Number(ep - 1000000n), 1, 0n), 1, "epoll cloexec");
+  eq(h.sa_term_epoll_ctl(ep, 1n, 1000099n, 1n, 0n), 2n,
+    "epoll ctl bad target 2");
+  eq(h.sa_term_epoll_ctl(1000099n, 1n, 1000000n, 1n, 0n), 2n,
+    "epoll ctl bad instance 2");
+  eq(h.sa_term_epoll_ctl(ep, 9n, 1000000n, 1n, 0n), 1n,
+    "epoll ctl bad op 1");
+  // Regular file refused 6 (stock select counts it ready).
+  eq(h.sa_std_fs_open_options(...put(api, "/tmp/ep.txt"), 2n | 4n,
+    0o644n, 0n, 8200n), 0n, "epoll open file");
+  const fileH = dv().getBigInt64(8200, true);
+  eq(h.sa_term_epoll_ctl(ep, 1n, fileH, 1n, 0n), 6n,
+    "epoll ctl regular file refused 6");
+  // stdin IN + stdout OUT, data round-trips, masks exact.
+  eq(h.sa_term_epoll_ctl(ep, 1n, 1000000n, 1n, 7n), 0n, "ctl stdin");
+  eq(h.sa_term_epoll_ctl(ep, 1n, 1000000n, 1n, 7n), 1n, "ctl dup ADD");
+  eq(h.sa_last_errno(), 17n, "ctl dup EEXIST");
+  eq(h.sa_term_epoll_ctl(ep, 1n, 1000001n, 4n, 8n), 0n, "ctl stdout");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait ready");
+  eq(dv().getBigInt64(8208, true), 2n, "wait count 2");
+  eq(dv().getInt32(16384, true), 1, "stdin mask IN");
+  eq(dv().getBigInt64(16384 + 8, true), 7n, "stdin data");
+  eq(dv().getInt32(16384 + 16, true), 4, "stdout mask OUT");
+  eq(dv().getBigInt64(16384 + 24, true), 8n, "stdout data");
+  // MOD to PRI only: stdin no longer matches, stdout remains.
+  eq(h.sa_term_epoll_ctl(ep, 3n, 1000000n, 2n, 7n), 0n, "ctl MOD");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait after MOD");
+  eq(dv().getBigInt64(8208, true), 1n, "MOD count 1");
+  eq(dv().getBigInt64(16384 + 8, true), 8n, "MOD survivor stdout");
+  eq(h.sa_term_epoll_ctl(ep, 2n, 1000001n, 0n, 0n), 0n, "ctl DEL");
+  eq(h.sa_term_epoll_ctl(ep, 2n, 1000001n, 0n, 0n), 1n, "ctl DEL again");
+  // Pipe: empty read end waits out the timeout, data wakes it,
+  // writer close reports HUP even with IN wanted only.
+  eq(h.sa_pipe(8216n, 0n), 0, "epoll pipe");
+  const rfd = dv().getInt32(8216, true), wfd = dv().getInt32(8220, true);
+  eq(h.sa_term_epoll_ctl(ep, 1n, BigInt(rfd + 1000000), 1n, 9n), 0n,
+    "ctl pipe read");
+  const t0 = Date.now();
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 60n, 8208n), 0n,
+    "wait pipe timeout");
+  eq(dv().getBigInt64(8208, true), 0n, "pipe timeout count 0");
+  ok(Date.now() - t0 >= 50, "pipe wait really waited");
+  eq(h.sa_fd_write(BigInt(wfd), ...put(api, "xy", 2048)), 2n,
+    "pipe write for epoll");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait pipe IN");
+  eq(dv().getInt32(16384, true), 1, "pipe mask IN");
+  eq(dv().getBigInt64(16384 + 8, true), 9n, "pipe data");
+  eq(h.sa_fd_read(BigInt(rfd), 4096n, 2n), 2n, "drain pipe");
+  eq(h.sa_fd_close(BigInt(wfd)), 0n, "close pipe writer");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait HUP");
+  eq(dv().getInt32(16384, true), 16, "pipe mask HUP after writer close");
+  // Closed target under a live instance reports ERR.
+  eq(h.sa_fd_close(BigInt(rfd)), 0n, "close pipe reader");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait ERR");
+  eq(dv().getInt32(16384, true), 8, "closed target mask ERR");
+  // Wait validation + close discipline.
+  eq(h.sa_term_epoll_wait(ep, 16384n, 0n, 0n, 8208n), 1n, "wait max 0");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, -2n, 8208n), 1n,
+    "wait timeout -2");
+  eq(h.sa_term_epoll_wait(1000099n, 16384n, 4n, 0n, 8208n), 2n,
+    "wait bad instance 2");
+  eq(h.sa_term_epoll_close(ep), 0n, "epoll close");
+  eq(h.sa_term_epoll_close(ep), 2n, "epoll reclose 2");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 2n,
+    "wait closed instance 2");
+}
+{
+  // EOF stdin is readable (IN|HUP); a pending deliverable
+  // signal folds a wait into zero events.
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {} });
+  const dv = () => new DataView(api().instance.exports.memory.buffer);
+  eq(h.sa_term_epoll_create(0n, 8192n), 0n, "epoll create eof host");
+  const ep = dv().getBigInt64(8192, true);
+  eq(h.sa_term_epoll_ctl(ep, 1n, 1000000n, 1n, 3n), 0n, "ctl eof stdin");
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 0n, 8208n), 0n, "wait eof");
+  eq(dv().getInt32(16384, true), 17, "eof stdin mask IN|HUP");
+  eq(h.sa_term_epoll_ctl(ep, 2n, 1000000n, 0n, 0n), 0n, "del eof stdin");
+  eq(h.sa_signal_watch(14n), 0n, "watch SIGALRM");
+  eq(h.sa_alarm(30n), 0n, "arm alarm for epoll signal fold");
+  const t0 = Date.now();
+  eq(h.sa_term_epoll_wait(ep, 16384n, 4n, 5000n, 8208n), 0n,
+    "wait signal fold");
+  eq(dv().getBigInt64(8208, true), 0n, "signal fold count 0");
+  ok(Date.now() - t0 < 2000, "signal fold did not wait out timeout");
+  eq(h.sa_signal_pending(), 1n << 13n, "folded SIGALRM still pending");
+}
+
 console.log("host " + n + "/" + n + " ok");
