@@ -56,6 +56,10 @@ def main():
     print(f"fn-size: {total} functions in {len(paths)} files, "
           f"largest {worst[1]} at {worst[0]} lines ({worst[2]}), "
           f"limit {LIMIT}")
+    if not paths or not total:
+        print("fn-size: FAIL no generated .sa functions found "
+              "under test/_work; the gate checked nothing")
+        return 1
     return 1 if over else 0
 
 

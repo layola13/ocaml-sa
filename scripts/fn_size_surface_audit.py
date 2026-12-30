@@ -27,6 +27,11 @@ Pinned, 2026-12-31:
 - over list printed sorted descending with the over: shape;
 - summary line shape with total, file count, largest and
   limit; exit 1 iff over is non-empty;
+- empty gate fails loudly: zero .sa files or zero functions
+  under test/_work prints the checked-nothing FAIL and exits
+  1 (red probe 2026-12-31: 0 functions in 0 files exited 0,
+  so a cleaned or drifted _work turned the gate into a no-op
+  while the suite stayed green);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/fn_size_surface_audit.py
@@ -120,6 +125,12 @@ check("summary line shape exact",
       and 'f"largest {worst[1]} at {worst[0]} lines '
           '({worst[2]}), "' in code
       and 'f"limit {LIMIT}")' in code)
+check("empty gate fails loudly exact",
+      "if not paths or not total:" in code
+      and 'print("fn-size: FAIL no generated .sa functions found "'
+          in code
+      and '"under test/_work; the gate checked nothing")' in code
+      and code.count("return 1") == 1)
 check("exit shape exact",
       "return 1 if over else 0" in code
       and code[-2] == 'if __name__ == "__main__":'
