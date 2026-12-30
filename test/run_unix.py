@@ -90,6 +90,29 @@ IO = os.path.join(HERE, "test", "unix")
 WORK = os.path.join(HERE, "test", "_work_unix")
 CASE_FIELDS = {"name", "argv", "env", "stdin", "stdout", "fixtures",
                "ignore", "timeout", "known_fail"}
+# Roster pin (2026-12-31): load_cases enumerates test/unix
+# dynamically, so deleting a program or the sigpipe variant,
+# or adding a known_fail marker, would shrink or soften the
+# gate silently and it would still exit 0 on what remains
+# (red probe: a 2-program subset loaded 2 cases with no
+# complaint).  Adding a case means updating these pins in
+# the same commit.
+EXPECTED_PROGRAMS = (
+    '01_error_shapes', '02_stat_links', '03_fd_io',
+    '04_pipe_dup2', '05_select', '06_process_basic',
+    '07_process_env', '08_process_signals', '09_open_process',
+    '10_cloexec', '11_time_zones', '12_dirs_access',
+    '13_tcp_server', '14_unix_socket', '15_addresses_dns',
+    '16_channels', '17_sqlite_shape', '18_ids_passwd',
+    '19_labels', '20_pipe_direction', '21_exec',
+    '22_fork_wait', '23_fork_groups', '24_fork_sqlite',
+    '25_execve_env', '26_lockf', '27_descriptors',
+    '28_sigpipe', '29_sigmask', '30_spawn_stdio_edges',
+    '31_access_path', '32_socket_cloexec', '33_nonblock_write',
+    '34_select_many_waiters',
+)
+EXPECTED_CASES = 35
+EXPECTED_KNOWN_FAIL = 0
 BASE_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": os.environ.get("HOME", "/nonexistent"),
             "LANG": "C", "LC_ALL": "C"}
@@ -126,6 +149,17 @@ def load_cases():
         if fn.endswith(".json") and not os.path.exists(
                 os.path.join(IO, fn[:-5] + ".ml")):
             die(f"{fn} has no matching .ml")
+    programs = tuple(sorted({b for b, _ in cases}))
+    if programs != EXPECTED_PROGRAMS:
+        die("unix roster drift: missing "
+            + " ".join(sorted(set(EXPECTED_PROGRAMS) - set(programs)))
+            + " extra "
+            + " ".join(sorted(set(programs) - set(EXPECTED_PROGRAMS))))
+    if len(cases) != EXPECTED_CASES:
+        die(f"unix case total {len(cases)} != {EXPECTED_CASES}")
+    known = sum(1 for _, var in cases if "known_fail" in var)
+    if known != EXPECTED_KNOWN_FAIL:
+        die(f"unix known_fail total {known} != {EXPECTED_KNOWN_FAIL}")
     return cases
 
 
