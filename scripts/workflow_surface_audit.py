@@ -109,6 +109,21 @@ seventeen-line inventory above, so the pin failed on the very
 drift it exists to catch -- inventory updated to the anchored
 forms.
 
+Env/artifact shape added 2026-12-31 (same audit, next round):
+only the probe env pins were pinned, so ci/release could gain
+or lose env keys unnoticed, the release ASSET name embeds the
+ococ version and short sha with nothing checking them against
+OCOC_TAG/OCOC_SHA (a bumped pin with a stale asset name would
+ship a mislabelled binary), the dispatch default tag and the
+release TITLE carry the same version unchecked, no workflow
+pinned that checkout takes no with: override (a ref: would
+silently build a different frontend than the tag claims), the
+probe setup-node version could drift from the claimed Node 24,
+its artifact path list was unpinned, and the release
+--prerelease/--clobber/--target flags were unpinned.  Red
+probe: ASSET short sha and node-version mutated in the working
+tree, audit stayed 50/50 green.  Now pinned exactly.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -452,6 +467,90 @@ check("ci backend clone dirs use the pin short form",
       == {ci_backend.group(1)[:7]}
       and 'git checkout "$BACKEND_SHA"' in ci_code
       and "test -x _build/default/bin/main.exe" in ci_code)
+
+# Env/artifact shape (2026-12-31): see docstring.  Env blocks
+# exactly, ASSET/TITLE/dispatch-default coherence against
+# OCOC_TAG and OCOC_SHA, checkout with no with: override in any
+# workflow, probe node version and artifact path list, release
+# publish flags.
+def env_block(text):
+    return block(text, "env")
+
+
+check("ci env exactly BACKEND_SHA full 40-hex",
+      len(env_block(ci)) == 1
+      and re.fullmatch(r"BACKEND_SHA: [0-9a-f]{40}",
+                       env_block(ci)[0]) is not None,
+      repr(env_block(ci)))
+rel_env = env_block(rel)
+rel_env_map = dict(line.split(": ", 1) for line in rel_env
+                   if ": " in line)
+check("release env keys exactly the four claimed, shas 40-hex",
+      [line.split(":", 1)[0] for line in rel_env]
+      == ["BACKEND_SHA", "OCOC_SHA", "OCOC_TAG", "ASSET"]
+      and re.fullmatch(r"[0-9a-f]{40}",
+                       rel_env_map.get("BACKEND_SHA", ""))
+      is not None
+      and re.fullmatch(r"[0-9a-f]{40}",
+                       rel_env_map.get("OCOC_SHA", ""))
+      is not None,
+      repr(rel_env))
+check("probe env keys exactly BACKEND_SHA + OCOC_SHA",
+      [line.split(":", 1)[0] for line in env_block(probe)]
+      == ["BACKEND_SHA", "OCOC_SHA"],
+      repr(env_block(probe)))
+rel_ver = rel_tag.group(1) if rel_tag else ""
+rel_short = rel_env_map.get("OCOC_SHA", "")[:7]
+check("release ASSET embeds OCOC_TAG version + OCOC_SHA short",
+      rel_env_map.get("ASSET")
+      == "opencode-ococ-%s-%s-ocaml-sa-linux-x86_64.xz"
+      % (rel_ver, rel_short),
+      repr(rel_env_map.get("ASSET")))
+check("release TITLE and dispatch default carry same version",
+      'TITLE="ococ %s via ocaml-sa (experimental, %s)"'
+      % (rel_ver, rel_short) in rel_code
+      and 'default: "ococ-%s-sa-experimental"' % rel_ver in rel
+      and rel_code.count("--prerelease") == 2
+      and rel_code.count("--clobber") == 1
+      and rel_code.count('--target "$GITHUB_SHA"') == 1)
+def checkout_block(code):
+    """Lines of the checkout step, up to the next step."""
+    lines = code.splitlines()
+    for i, line in enumerate(lines):
+        if "- uses: actions/checkout@v4" in line:
+            out = []
+            for nxt in lines[i + 1:]:
+                if re.match(r"^\s+- (name|uses|run|if):", nxt):
+                    break
+                if nxt.strip():
+                    out.append(nxt.strip())
+            return out
+    return None
+
+
+for label, code in (("ci", ci_code), ("ococ-release", rel_code),
+                    ("ococ-wasm-v2-probe", probe_code)):
+    check("%s checkout takes no with: override" % label,
+          code.count("- uses: actions/checkout@v4") == 1
+          and checkout_block(code) == [],
+          repr(checkout_block(code)))
+check("probe setup-node is Node 24 exactly once",
+      re.findall(r'node-version: "(\d+)"', probe) == ["24"]
+      and "Node 24" in probe)
+probe_paths = re.findall(
+    r"^\s+(\$\{\{ runner\.temp \}\}/wasm-build/\S+)$",
+    probe, re.M)
+check("probe artifact name and path list exactly the six",
+      re.findall(r"^\s+name: (\S+)$", probe, re.M)
+      == ["ococ-wasm-v2-probe"]
+      and probe_paths == [
+          "${{ runner.temp }}/wasm-build/readings.env",
+          "${{ runner.temp }}/wasm-build/account.txt",
+          "${{ runner.temp }}/wasm-build/*.log",
+          "${{ runner.temp }}/wasm-build/ococ.wasm",
+          "${{ runner.temp }}/wasm-build/ococ.wasm.glue.mjs",
+          "${{ runner.temp }}/wasm-build/sa-authfs.mjs"],
+      repr(probe_paths))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
