@@ -265,6 +265,19 @@ added mid-line also goes red), and the function definition
 and call-site inventory, with no break/continue/until/
 function keyword anywhere.
 
+Flag shape added 2026-12-31 (next round): the pins above
+cover branches and loops, but not the flags that select
+which build and run shape the readings claim -- the probe's
+--strip-names decides the wasm name section the size reading
+describes, --stack-size=16384 and --liftoff-only decide the
+Node run shape, --chunks-only the frontend emission shape,
+and release's --separate the compile shape, yet none was
+pinned.  Red probe: --strip-names deleted, --stack-size
+halved to 8192, and --separate deleted, audit stayed
+154/154 green.  Now pinned exactly per workflow: the long
+flag sequence in order with =values, the dune build -j
+values, and the xz/gzip compression levels.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1256,6 +1269,44 @@ for label, code, lines, counts, defs, calls in (
           repr((re.findall(r"^\s+([a-z_]+)\(\)\s*\{", code, re.M),
                 [s for s in stripped
                  if any(re.search(r"\b%s\s" % d, s) for d in defs)])))
+
+# Flag shape (2026-12-31): see docstring.
+CI_FLAGS = ["--version", "--filter=blob:none"]
+REL_FLAGS = ["--output=avail", "--version", "--version",
+             "--filter=blob:none", "--filter=blob:none",
+             "--separate", "--project", "--help", "--version",
+             "--version", "--help", "--version", "--help",
+             "--version", "--help", "--repo", "--repo",
+             "--clobber", "--repo", "--title", "--notes-file",
+             "--prerelease", "--repo", "--target", "--title",
+             "--notes-file", "--prerelease", "--repo", "--json",
+             "--jq"]
+PROBE_FLAGS = ["--version", "--version", "--filter=blob:none",
+               "--filter=blob:none", "--chunks-only", "--project",
+               "--strip-names", "--version", "--help",
+               "--version", "--help", "--stack-size=16384",
+               "--expose-gc", "--version", "--stack-size=16384",
+               "--expose-gc", "--liftoff-only", "--version",
+               "--version", "--stack-size=16384", "--expose-gc",
+               "--version", "--version", "--stack-size=16384",
+               "--expose-gc", "--liftoff-only", "--version",
+               "--version"]
+for label, code, flags, jobs, levels in (
+        ("ci", ci_code, CI_FLAGS, ["2", "2"], []),
+        ("ococ-release", rel_code, REL_FLAGS, ["2", "2"], ["9"]),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_FLAGS,
+         ["2", "2", "2"], ["9"])):
+    check("%s long flags in order, dune -j and xz/gzip levels"
+          " exactly" % label,
+          re.findall(r"--[a-z][a-z0-9-]*(?:=[^\s\\\"]+)?", code)
+          == flags
+          and re.findall(r"dune build -j (\d+)", code) == jobs
+          and re.findall(r"\b(?:xz|gzip) -(\d) -c\b", code)
+          == levels,
+          repr((re.findall(r"--[a-z][a-z0-9-]*(?:=[^\s\\\"]+)?",
+                           code),
+                re.findall(r"dune build -j (\d+)", code),
+                re.findall(r"\b(?:xz|gzip) -(\d) -c\b", code))))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
