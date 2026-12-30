@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ococ wasm browser probe</title>
+<!-- Serve with: Cross-Origin-Opener-Policy: same-origin
+     Cross-Origin-Embedder-Policy: require-corp -->
+<pre id="log"></pre>
+<script type="module">
+import { assertCrossOriginIsolated, makeSab, sabServe, KIND_STDIN, KIND_WINSIZE }
+  from "./sab-bridge.mjs";
+const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
+try {
+  assertCrossOriginIsolated();
+  log("crossOriginIsolated=true");
+  const sab = makeSab();
+  sabServe(sab, (kind) => {
+    if (kind === KIND_STDIN) return new Uint8Array(0); // EOF, loud in guest
+    if (kind === KIND_WINSIZE)
+      return new TextEncoder().encode(JSON.stringify(
+        { cols: 80, rows: 24 }));
+    return new Uint8Array(0);
+  });
+  const worker = new Worker("./worker.mjs", { type: "module" });
+  worker.onmessage = (ev) => {
+    log(JSON.stringify(ev.data));
+    if (ev.data.type === "exit" && ev.data.rc === 0) log("BROWSER_OK");
+  };
+  worker.onerror = (e) => log("worker error: " + e.message);
+  const q = new URLSearchParams(location.search);
+  worker.postMessage({
+    sab,
+    wasmUrl: q.get("wasm") || "./ococ.wasm",
+    glueUrl: q.get("glue") || "./glue.mjs",
+    hostUrl: q.get("host") || "../wasm-ci/host.mjs",
+    argv: ["ococ", q.get("arg") || "--version"],
+  });
+} catch (e) {
+  log("REFUSED: " + e.message);
+}
+</script>
