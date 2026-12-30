@@ -46,14 +46,14 @@ const hostModule = await runStage("host-import",
 const makeOcamlSaHost = stageSync("host", () => checkHostModule(hostModule));
 const out = (s) => process.stdout.write(s + "\n");
 console.log = () => {}; // host chatter off
-const snap = (label) => {
+const snap = (label) => stageSync("account", () => {
   const m = process.memoryUsage();
   const ru = process.resourceUsage();
   // Breakdown so resident RSS can be split into JS heap vs
   // external/arrayBuffers (linear memory + wasm Buffer live in
   // arrayBuffers) instead of one opaque rss number.
   out(`[mem] ${label} rss=${(m.rss/1048576).toFixed(1)}MiB maxrss=${maxRssMiB(ru, process.platform).toFixed(1)}MiB heapUsed=${(m.heapUsed/1048576).toFixed(1)}MiB external=${(m.external/1048576).toFixed(1)}MiB arrayBuffers=${(m.arrayBuffers/1048576).toFixed(1)}MiB`);
-};
+});
 const origGrow = WebAssembly.Memory.prototype.grow;
 let grows = 0;
 WebAssembly.Memory.prototype.grow = function (pages) {
@@ -143,7 +143,7 @@ api = await runStage("instantiate",
   () => glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities))
   .catch(harnessFail);
 try { checkApi(api); } catch (e) { harnessFail(e); }
-out(`[mem] instantiate ${Date.now()-t0}ms linear=${(linearBytes(api).length/1048576).toFixed(2)}MiB`);
+out(`[mem] instantiate ${Date.now()-t0}ms linear=${(stageSync("api", () => linearBytes(api)).length/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
 // The wasm file Buffer (~100MiB) is dead weight once instantiated:
 // null alone does not drop RSS, an explicit gc returns it (measured
@@ -162,30 +162,37 @@ try {
 } catch (e) {
   // glue wraps host throw: "sa extern sys_exit threw: exit 0",
   // exitCode property lost in wrapping; parse it back. A throw
-  // with no exit code stays null and fails the run below.
-  exitCode = parseThrownExit(e);
+  // with no exit code stays null and fails the run below. A
+  // malformed exitCode property is a harness failure (exit 2),
+  // not a guest exit: parseThrownExit refuses it by name.
+  exitCode = stageSync("main", () => parseThrownExit(e));
   out(`[mem] main threw ${thrownMessage(e)} exitCode=${exitCode} ms=${Date.now()-t0}`);
 }
-guestOut.flush();
-guestErr.flush();
+// Post-main accounting is harness work: a malformed main return,
+// a memory shape that broke during main, or an unformattable
+// result must exit 2 naming the stage with no [result] line --
+// a bare stack here exits 1, indistinguishable from the guest
+// exiting nonzero, and the workflow greps a missing [result]
+// into readings.env as silence (entry.test.mjs pins this).
+stageSync("guest-out", () => { guestOut.flush(); guestErr.flush(); });
 if (mainReturned) {
-  exitCode = parseMainRc(mainRc);
+  exitCode = stageSync("main", () => parseMainRc(mainRc));
   out(`[mem] main rc=${mainRc} ms=${Date.now()-t0}`);
 }
-const buf = linearBytes(api, "after-main");
+const buf = stageSync("after-main", () => linearBytes(api, "after-main"));
 out(`[mem] linear after=${(buf.length/1048576).toFixed(2)}MiB grows=${grows}`);
 snap("after main");
-const nzPages = countNonzeroPages(buf);
+const nzPages = stageSync("account", () => countNonzeroPages(buf));
 out(`[mem] nonzero pages=${nzPages} (${(nzPages*65536/1048576).toFixed(2)}MiB) of ${buf.length/65536}`);
 const mEnd = process.memoryUsage();
-out(formatResultLine({
+out(stageSync("result", () => formatResultLine({
   guestArgs, inputMode: moduleProbe ? "module" : "bytes", exit: exitCode,
   linearMiB: buf.length / 1048576, nonzeroMiB: nzPages * 65536 / 1048576,
   nodeMaxRssMiB: maxRssMiB(process.resourceUsage(), process.platform),
   rssAfterReleaseMiB, rssAfterMainMiB: mEnd.rss / 1048576,
   heapUsedMiB: mEnd.heapUsed / 1048576, externalMiB: mEnd.external / 1048576,
   arrayBuffersMiB: mEnd.arrayBuffers / 1048576, wallMs: Date.now() - t0,
-}));
+})));
 if (exitCode !== 0) process.exit(1);
 if (streamProbeFailed) {
   out("[mem] stream probe FAILED above; requested measurement missing");

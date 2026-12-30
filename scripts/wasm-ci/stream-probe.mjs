@@ -8,7 +8,7 @@
 // until the glue grows a Module branch for full streaming
 // instantiate. Usage: node --expose-gc stream-probe.mjs FILE.wasm
 import fs from "fs";
-import { parseStreamProbeArgs, assertRegularFile, runStage, maxRssMiB } from "./run-mem-lib.mjs";
+import { parseStreamProbeArgs, assertRegularFile, runStage, runStageSync, maxRssMiB } from "./run-mem-lib.mjs";
 let file;
 try {
   ({ file } = parseStreamProbeArgs(process.argv.slice(2)));
@@ -28,7 +28,19 @@ let mod = await runStage("compile-streaming",
     process.exit(2);
   });
 const rss = () => (process.memoryUsage().rss / 1048576).toFixed(1);
-console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
-mod = null;
-if (global.gc) { global.gc(); global.gc(); }
-console.log(`[mem] stream release rss=${rss()}MiB maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB (child, isolated)`);
+// Accounting failures (unknown maxRSS units) are harness exit 2
+// naming the stage, never a bare stack the parent reads as a
+// measured probe.
+try {
+  runStageSync("account", () => {
+    console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
+  });
+  mod = null;
+  if (global.gc) { global.gc(); global.gc(); }
+  runStageSync("account", () => {
+    console.log(`[mem] stream release rss=${rss()}MiB maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB (child, isolated)`);
+  });
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
