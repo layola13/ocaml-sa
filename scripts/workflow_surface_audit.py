@@ -278,6 +278,20 @@ halved to 8192, and --separate deleted, audit stayed
 flag sequence in order with =values, the dune build -j
 values, and the xz/gzip compression levels.
 
+Short-flag shape added 2026-12-31 (next round): the pins
+above cover long flags, but not the short ones -- release's
+free -m unit, shopt -s nullglob, and sha256sum -c (verify,
+not generate), and the probe's mkdir -p could all flip while
+every long-flag pin stayed green, and a tail -n count could
+shrink the failure evidence a readings line claims.  Red
+probe: those five mutations together, audit stayed green
+apart from an unrelated apt-list pin.  Now pinned exactly
+per workflow: the space-prefixed short-flag sequence in
+order (letter flags with attached values like -version,
+-p1 and -f1, and numeric flags like -9, -1 and -20; long
+flags and hyphenated names excluded by shape), plus the
+numeric argument of every -n.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1307,6 +1321,37 @@ for label, code, flags, jobs, levels in (
                            code),
                 re.findall(r"dune build -j (\d+)", code),
                 re.findall(r"\b(?:xz|gzip) -(\d) -c\b", code))))
+
+# Short-flag shape (2026-12-31): see docstring.
+CI_SHORT = ["-y", "-version", "-version", "-j", "-x", "-j"]
+REL_SHORT = ["-euo", "-m", "-h", "-a", "-p", "-BG", "-1", "-dc", "-euo",
+    "-y", "-version", "-1", "-version", "-euo", "-j", "-x", "-euo",
+    "-j", "-x", "-euo", "-n", "-p", "-s", "-eq", "-l", "-l", "-uo",
+    "-n", "-v", "-o", "-o", "-n", "-E", "-q", "-n", "-n", "-x",
+    "-n", "-1", "-1", "-c", "-c", "-euo", "-p", "-n", "-q", "-9",
+    "-euo", "-c", "-d", "-f1", "-9", "-c", "-c", "-d", "-f1", "-t",
+    "-dc", "-d", "-f1", "-d", "-f2", "-l", "-euo", "-a", "-n", "-9",
+    "-9", "-c", "-d", "-c", "-euo"]
+PROBE_SHORT = ["-euo", "-m", "-h", "-a", "-p", "-euo", "-y", "-version",
+    "-version", "-euo", "-j", "-x", "-j", "-x", "-e", "-n", "-euo",
+    "-j", "-x", "-euo", "-C", "-C", "-p1", "-l", "-uo", "-v", "-o",
+    "-o", "-n", "-E", "-eq", "-s", "-c", "-uo", "-v", "-o", "-o",
+    "-n", "-E", "-eq", "-s", "-s", "-c", "-9", "-c", "-c", "-c",
+    "-l", "-uo", "-d", "-E", "-20", "-eq", "-n", "-q", "-n", "-E",
+    "-20", "-eq", "-n", "-q", "-n", "-E", "-20", "-eq", "-n", "-q",
+    "-n", "-E", "-20", "-eq", "-n", "-q", "-n", "-euo", "-s", "-ne",
+    "-qE"]
+for label, code, flags, nvals in (
+        ("ci", ci_code, CI_SHORT, []),
+        ("ococ-release", rel_code, REL_SHORT, ['1', '5', '40', '40', '5']),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_SHORT, ['5', '10', '20', '30', '30', '30', '30', '30', '30', '30', '30'])):
+    check("%s short flags in order and -n values exactly" % label,
+          re.findall(r"(?<= )-[a-zA-Z][a-zA-Z0-9]*|(?<= )-\d+",
+                     code) == flags
+          and re.findall(r" -n (\d+)", code) == nvals,
+          repr((re.findall(
+              r"(?<= )-[a-zA-Z][a-zA-Z0-9]*|(?<= )-\d+", code),
+              re.findall(r" -n (\d+)", code))))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
