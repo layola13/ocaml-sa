@@ -12,12 +12,21 @@
 // (0 ok, nonzero + sa_last_errno), negated-errno family i32,
 // fd value-or-negative i64, exists 0=yes. Handles out = fd+1000000.
 
-const E = { ENOENT: 2, EIO: 5, EBADF: 9, EEXIST: 17, ENOTDIR: 20,
-  EISDIR: 21, EINVAL: 22, ENOSYS: 38, ENOTEMPTY: 39 };
+const E = { ENOENT: 2, EIO: 5, EBADF: 9, EACCES: 13, EFAULT: 14,
+  EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EFBIG: 27,
+  ESPIPE: 29, ENOSYS: 38, ENOTEMPTY: 39 };
 // sa_std open flag bits (not Linux O_*): 1 read, 2 write, 4 create,
 // 8 truncate, 16 append. custom_flags are real Linux bits.
-const CUSTOM = { O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024,
-  O_NONBLOCK: 2048, O_DIRECTORY: 65536, O_PATH: 2097152 };
+const CUSTOM = { O_CREAT: 64, O_EXCL: 128, O_NOCTTY: 256,
+  O_TRUNC: 512, O_APPEND: 1024, O_NONBLOCK: 2048, O_DSYNC: 4096,
+  O_DIRECTORY: 65536, O_CLOEXEC: 524288, O_SYNC: 1052672,
+  O_PATH: 2097152 };
+const CUSTOM_KNOWN = Object.values(CUSTOM)
+  .reduce((a, b) => a | b, 0);
+// In-memory files: an unchecked truncate/write size is an arbitrary
+// allocation in the worker. Cap growth loudly (EFBIG), never OOM.
+export const MAX_FILE_BYTES = 256 * 1024 * 1024;
+const MAX_FD = 1048576;
 
 // Preload loads every OPFS file into worker memory, so an unchecked
 // getSize() (stale huge file, lying handle) is an arbitrary
@@ -90,6 +99,15 @@ export class BrowserFs {
     this.dirs.add("/proc/self"); this.dirs.add("/proc/sys");
     this.dirs.add("/proc/sys/kernel");
     this.fds = new Map(); this.nextFd = 10;
+    // Per-descriptor close-on-exec (dup2/fcntl contract: the flag is
+    // per-fd while the open description -- offset included -- is
+    // shared by every alias). stdio descriptions are shared objects
+    // too, so dup(1) really aliases stdout; closing a stdio fd is
+    // recorded, not silently resurrected by the next write.
+    this.cloexec = new Set(); this.stdioClosed = new Set();
+    this.stdioDesc = [0, 1, 2].map((n) => ({ stdio: n, pos: 0,
+      readable: n === 0, writable: n !== 0 }));
+    this.dirModes = new Map(); this.dirMtimes = new Map();
     this.cwd = "/home/ococ";
     this.snapshot = []; this.persistQueue = [];
     this.inoSeq = 100; this.inos = new Map();
@@ -113,10 +131,21 @@ export class BrowserFs {
         typeof root.values !== "function")
       refuse("preload root has no values(); OPFS directory shape " +
         "not as expected");
-    const maxFile = opts.maxFileBytes ?? MAX_PRELOAD_FILE_BYTES;
-    const maxTotal = opts.maxTotalBytes ?? MAX_PRELOAD_TOTAL_BYTES;
-    const maxEntries = opts.maxEntries ?? MAX_PRELOAD_ENTRIES;
-    const maxDepth = opts.maxDepth ?? MAX_PRELOAD_DEPTH;
+    if (!opts || typeof opts !== "object" || Array.isArray(opts))
+      refuse("preload opts is not an object");
+    // A NaN/negative cap compares false against every size and
+    // would silently disable the bound it names: refuse it.
+    const cap = (name, dflt) => {
+      const v = opts[name] ?? dflt;
+      if (!Number.isSafeInteger(v) || v < 0)
+        refuse("preload opts." + name + " is " + JSON.stringify(v) +
+          ", not a non-negative integer cap");
+      return v;
+    };
+    const maxFile = cap("maxFileBytes", MAX_PRELOAD_FILE_BYTES);
+    const maxTotal = cap("maxTotalBytes", MAX_PRELOAD_TOTAL_BYTES);
+    const maxEntries = cap("maxEntries", MAX_PRELOAD_ENTRIES);
+    const maxDepth = cap("maxDepth", MAX_PRELOAD_DEPTH);
     const pendingDirs = new Set(), pendingFiles = new Map();
     let entries = 0, total = 0;
     const walk = async (dir, prefix, depth) => {
@@ -319,50 +348,106 @@ export class BrowserFs {
     const fail = (e) => { setErrno(e); return 1n; };       // status
     const nfail = (e) => -e;                               // neg-errno i32
     const dv = () => new DataView(ctx.mem().buffer);
-    const path = (ptr, len) => normalizePath(readStr(ptr, len), this.cwd);
+    // Empty and NUL-bearing paths name nothing (unix.ml refuses
+    // them with ENOENT before the exit; a host that normalized ""
+    // to the cwd would answer exists/canonicalize for a path the
+    // guest never named). "" is in no map, so every extern below
+    // answers its family's ENOENT shape for it.
+    const path = (ptr, len) => {
+      const s = readStr(ptr, len);
+      if (typeof s !== "string" || s === "" || s.includes("\0"))
+        return "";
+      return normalizePath(s, this.cwd);
+    };
+    const isUrandom = (p) => p === "/dev/urandom";
+    const existsPath = (p) => this.dirs.has(p) || this.files.has(p) ||
+      isUrandom(p);
+    // Parent must be a directory: a file parent is ENOTDIR, a
+    // missing one ENOENT -- conflating them misleads guest retries.
+    const parentErr = (p) => {
+      const par = parentOf(p);
+      if (this.dirs.has(par)) return 0;
+      return this.files.has(par) || isUrandom(par) ? E.ENOTDIR : E.ENOENT;
+    };
     const statInto = (p, out) => {
       const isDir = this.dirs.has(p), f = this.files.get(p);
-      if (!isDir && !f) return nfail(E.ENOENT);
+      if (!isDir && !f && !isUrandom(p)) return nfail(E.ENOENT);
       const o = Number(out), view = dv();
       for (let i = 0; i < 144; i += 8) view.setBigInt64(o + i, 0n, true);
       view.setBigInt64(o + 0, 1n, true);                    // dev
       view.setBigInt64(o + 8, BigInt(this.ino(p)), true);   // ino stable
       view.setBigInt64(o + 16, isDir ? 2n : 1n, true);      // nlink
-      view.setInt32(o + 24, isDir ? 0o040755 : f.mode, true);
+      view.setInt32(o + 24, isDir
+        ? 0o040000 | (this.dirModes.get(p) ?? 0o755)
+        : f ? f.mode : 0o020666, true);
       view.setInt32(o + 28, 1000, true); view.setInt32(o + 32, 1000, true);
-      const size = f ? f.data.length : 4096;
+      const size = f ? f.data.length : isDir ? 4096 : 0;
       view.setBigInt64(o + 48, BigInt(size), true);
       view.setBigInt64(o + 56, 4096n, true);
       view.setBigInt64(o + 64, BigInt(Math.ceil(size / 512)), true);
-      const t = BigInt(Math.floor((f ? f.mtime : Date.now()) / 1000));
+      const mtime = f ? f.mtime
+        : this.dirMtimes.get(p) ?? Date.now();
+      const t = BigInt(Math.floor(mtime / 1000));
       view.setBigInt64(o + 72, t, true);
       view.setBigInt64(o + 88, t, true);
       view.setBigInt64(o + 104, t, true);
       return 0;
     };
     const allocFd = (entry) => {
-      const fd = this.nextFd++; this.fds.set(fd, entry); return fd;
+      const fd = this.nextFd++; this.fds.set(fd, entry);
+      this.cloexec.delete(fd); return fd;
+    };
+    // Resolve a bare fd to its open description, or null. Only
+    // exactly 0/1/2 are stdio: a negative fd previously fell into
+    // the fd<=2 branches and fstat/close/dup answered success for
+    // a descriptor that does not exist. A dup2 target in the map
+    // wins over the stdio default for that number.
+    const descFor = (fd) => {
+      if (!Number.isSafeInteger(fd) || fd < 0 || fd > MAX_FD)
+        return null;
+      if (this.fds.has(fd)) return this.fds.get(fd);
+      if (fd <= 2 && !this.stdioClosed.has(fd))
+        return this.stdioDesc[fd];
+      return null;
+    };
+    // Guest buffer range must lie inside linear memory; otherwise
+    // mem.set throws into the guest as a trap instead of EFAULT.
+    const bufOk = (buf, len) => {
+      const b = Number(buf);
+      return Number.isSafeInteger(b) && b >= 0 &&
+        b + len <= ctx.mem().length;
     };
     const host = {
-      sa_std_fs_exists: (ptr, len) => {
+      sa_std_fs_exists: (ptr, len) =>
+        existsPath(path(ptr, len)) ? 0n : 1n,
+      sa_fs_create_dir_mode: (ptr, len, mode) => {
         const p = path(ptr, len);
-        return (this.dirs.has(p) || this.files.has(p)) ? 0n : 1n;
-      },
-      sa_fs_create_dir_mode: (ptr, len) => {
-        const p = path(ptr, len);
-        if (this.dirs.has(p) || this.files.has(p)) return fail(E.EEXIST);
-        if (!this.dirs.has(parentOf(p))) return fail(E.ENOENT);
-        this.dirs.add(p); this.#queuePersist({ kind: "mkdir", path: p });
+        if (existsPath(p)) return fail(E.EEXIST);
+        const pe = parentErr(p); if (pe) return fail(pe);
+        this.dirs.add(p);
+        // The mode argument is real: store it so stat/chmod/access
+        // agree instead of every directory reporting 0755.
+        this.dirModes.set(p,
+          Number(mode) ? Number(mode) & 0o7777 : 0o755);
+        this.dirMtimes.set(p, Date.now());
+        this.#queuePersist({ kind: "mkdir", path: p });
         return 0n;
       },
       sa_fs_remove_dir: (ptr, len) => {
         const p = path(ptr, len);
+        if (this.files.has(p) || isUrandom(p)) return fail(E.ENOTDIR);
         if (!this.dirs.has(p)) return fail(E.ENOENT);
+        // Removing the cwd (or an ancestor) would leave relative
+        // paths resolving inside a directory that no longer
+        // exists; refuse loudly instead of dangling the cwd.
+        if (this.cwd === p || this.cwd.startsWith(p + "/"))
+          return fail(E.EINVAL);
         for (const d of this.dirs) if (d !== p && parentOf(d) === p)
           return fail(E.ENOTEMPTY);
         for (const f of this.files.keys()) if (parentOf(f) === p)
           return fail(E.ENOTEMPTY);
-        this.dirs.delete(p);
+        this.dirs.delete(p); this.dirModes.delete(p);
+        this.dirMtimes.delete(p); this.inos.delete(p);
         this.#queuePersist({ kind: "remove", path: p });
         return 0n;
       },
@@ -370,68 +455,124 @@ export class BrowserFs {
         const p = path(ptr, len);
         if (this.dirs.has(p)) return fail(E.EISDIR);
         const f = this.files.get(p);
-        if (!f) return fail(E.ENOENT);
+        if (!f) return fail(isUrandom(p) ? E.EINVAL : E.ENOENT);
         if (f.handle) { f.handle.close(); f.handle = null; }
-        this.files.delete(p);
+        this.files.delete(p); this.inos.delete(p);
         this.#queuePersist({ kind: "remove", path: p });
         return 0n;
       },
       sa_fs_rename: (fp, fl, tp, tl) => {
         const from = path(fp, fl), to = path(tp, tl);
-        if (!this.dirs.has(parentOf(to))) return fail(E.ENOENT);
-        if (this.files.has(from)) {
-          const f = this.files.get(from);
-          this.files.delete(from); this.files.set(to, f);
-          this.#writeThrough(f, to);
+        const srcFile = this.files.get(from);
+        const srcDir = this.dirs.has(from);
+        if (!srcFile && !srcDir)
+          return fail(isUrandom(from) ? E.EINVAL : E.ENOENT);
+        // Self-rename is a no-op success; the old shape queued a
+        // write then a remove of the same path, deleting the file
+        // at flush time. Renaming a directory into its own subtree
+        // likewise queued a recursive remove over the result.
+        if (from === to) return 0n;
+        if (srcDir && to.startsWith(from + "/")) return fail(E.EINVAL);
+        const pe = parentErr(to); if (pe) return fail(pe);
+        const dstFile = this.files.get(to), dstDir = this.dirs.has(to);
+        if (srcFile && (dstDir || isUrandom(to))) return fail(E.EISDIR);
+        if (srcDir && (dstFile || isUrandom(to))) return fail(E.ENOTDIR);
+        if (srcDir && dstDir) {
+          for (const d of this.dirs)
+            if (d !== to && parentOf(d) === to) return fail(E.ENOTEMPTY);
+          for (const f of this.files.keys())
+            if (parentOf(f) === to) return fail(E.ENOTEMPTY);
+          this.dirs.delete(to); this.dirModes.delete(to);
+          this.dirMtimes.delete(to); this.inos.delete(to);
+        }
+        if (dstFile && dstFile !== srcFile && dstFile.handle) {
+          dstFile.handle.close(); dstFile.handle = null;
+        }
+        // A sync handle is bound to the old OPFS path: writing
+        // through it after a rename persists to the path the
+        // queued remove then deletes. Close it and queue a real
+        // write at the new path; later writes queue like any
+        // created file until flushAsync.
+        const moveFile = (f, np) => {
+          if (f.handle) { f.handle.close(); f.handle = null; }
+          this.#queuePersist({ kind: "write", path: np,
+            data: f.data.slice() });
+          f.mtime = Date.now();
+        };
+        const moveMeta = (a, b) => {
+          if (this.inos.has(a)) {
+            this.inos.set(b, this.inos.get(a)); this.inos.delete(a);
+          }
+          if (this.dirModes.has(a)) {
+            this.dirModes.set(b, this.dirModes.get(a));
+            this.dirModes.delete(a);
+          }
+          if (this.dirMtimes.has(a)) {
+            this.dirMtimes.set(b, this.dirMtimes.get(a));
+            this.dirMtimes.delete(a);
+          }
+        };
+        if (srcFile) {
+          this.files.delete(from); this.files.set(to, srcFile);
+          moveMeta(from, to); moveFile(srcFile, to);
           this.#queuePersist({ kind: "remove", path: from });
           return 0n;
         }
-        if (this.dirs.has(from)) {
-          for (const d of [...this.dirs])
-            if (d === from || d.startsWith(from + "/")) {
-              this.dirs.delete(d); this.dirs.add(to + d.slice(from.length));
-            }
-          for (const [fp2, f] of [...this.files])
-            if (fp2.startsWith(from + "/")) {
-              this.files.delete(fp2);
-              const np = to + fp2.slice(from.length);
-              this.files.set(np, f); this.#writeThrough(f, np);
-            }
-          this.#queuePersist({ kind: "mkdir", path: to });
-          this.#queuePersist({ kind: "remove", path: from, recursive: true });
-          return 0n;
-        }
-        return fail(E.ENOENT);
+        for (const d of [...this.dirs])
+          if (d === from || d.startsWith(from + "/")) {
+            const np = to + d.slice(from.length);
+            this.dirs.delete(d); this.dirs.add(np); moveMeta(d, np);
+            this.#queuePersist({ kind: "mkdir", path: np });
+          }
+        for (const [fp2, f] of [...this.files])
+          if (fp2.startsWith(from + "/")) {
+            const np = to + fp2.slice(from.length);
+            this.files.delete(fp2); this.files.set(np, f);
+            moveMeta(fp2, np); moveFile(f, np);
+          }
+        if (this.cwd === from || this.cwd.startsWith(from + "/"))
+          this.cwd = to + this.cwd.slice(from.length);
+        this.#queuePersist({ kind: "remove", path: from, recursive: true });
+        return 0n;
       },
       sa_fs_set_times_ms: (ptr, len, _ams, mms) => {
-        const f = this.files.get(path(ptr, len));
-        if (!f) return fail(E.ENOENT);
-        f.mtime = Number(mms); return 0n;
+        const p = path(ptr, len), ms = Number(mms);
+        // An unchecked mtime (NaN/Infinity/huge) later makes stat
+        // throw converting it to BigInt; refuse it at the door.
+        if (!Number.isSafeInteger(ms) || ms < 0 ||
+            ms > 253402300799999)
+          return fail(E.EINVAL);
+        const f = this.files.get(p);
+        if (f) { f.mtime = ms; return 0n; }
+        if (this.dirs.has(p)) { this.dirMtimes.set(p, ms); return 0n; }
+        return fail(isUrandom(p) ? E.EINVAL : E.ENOENT);
       },
       sa_std_fs_canonicalize: (ptr, len, outHandle) => {
         const p = path(ptr, len);
-        if (!this.dirs.has(p) && !this.files.has(p)) return fail(E.ENOENT);
+        if (!existsPath(p)) return fail(E.ENOENT);
         dv().setBigInt64(Number(outHandle), allocDesc(p), true);
         return 0n;
       },
       // No symlinks in OPFS: loud ENOSYS/EINVAL, never fake success.
       sa_fs_symlink: () => fail(E.ENOSYS),
       sa_fs_hard_link: () => fail(E.ENOSYS),
-      sa_std_fs_read_link: (ptr, len) => {
-        const p = path(ptr, len);
-        return (this.dirs.has(p) || this.files.has(p))
-          ? fail(E.EINVAL) : fail(E.ENOENT);
-      },
+      sa_std_fs_read_link: (ptr, len) =>
+        existsPath(path(ptr, len)) ? fail(E.EINVAL) : fail(E.ENOENT),
       sa_std_fs_read_dir_entries: (ptr, len, maxEntries, outHandle) => {
-        const p = path(ptr, len);
-        if (this.files.has(p)) return fail(E.ENOTDIR);
+        const p = path(ptr, len), max = Number(maxEntries);
+        // slice(0, -1) silently drops entries from the end; a
+        // negative cap is a caller bug, not a shorter listing.
+        if (!Number.isSafeInteger(max) || max < 0)
+          return fail(E.EINVAL);
+        if (this.files.has(p) || isUrandom(p)) return fail(E.ENOTDIR);
         if (!this.dirs.has(p)) return fail(E.ENOENT);
         const names = [];
         for (const d of this.dirs)
           if (d !== p && parentOf(d) === p) names.push({ name: baseOf(d), kind: 4 });
         for (const f of this.files.keys())
           if (parentOf(f) === p) names.push({ name: baseOf(f), kind: 8 });
-        this.snapshot = names.slice(0, Number(maxEntries));
+        if (p === "/dev") names.push({ name: "urandom", kind: 2 });
+        this.snapshot = names.slice(0, max);
         dv().setBigInt64(Number(outHandle), 1n, true); // opaque snapshot id
         return 0n;
       },
@@ -450,17 +591,17 @@ export class BrowserFs {
       sa_stat: (ptr, len, out) => statInto(path(ptr, len), out),
       sa_lstat: (ptr, len, out) => statInto(path(ptr, len), out),
       sa_fstat: (fd, out) => {
-        const f = this.fds.get(Number(fd));
-        if (Number(fd) <= 2) return statInto("/dev/std" + fd, out) === 0
-          ? 0 : (() => { // stdio: char device shape
-              const o = Number(out), view = dv();
-              for (let i = 0; i < 144; i += 8)
-                view.setBigInt64(o + i, 0n, true);
-              view.setBigInt64(o + 8, BigInt(3 + Number(fd)), true);
-              view.setBigInt64(o + 16, 1n, true);
-              view.setInt32(o + 24, 0o020666, true);
-              return 0; })();
+        const f = descFor(Number(fd));
         if (!f) return nfail(E.EBADF);
+        if (f.stdio !== undefined) { // stdio: char device shape
+          const o = Number(out), view = dv();
+          for (let i = 0; i < 144; i += 8)
+            view.setBigInt64(o + i, 0n, true);
+          view.setBigInt64(o + 8, BigInt(3 + f.stdio), true);
+          view.setBigInt64(o + 16, 1n, true);
+          view.setInt32(o + 24, 0o020666, true);
+          return 0;
+        }
         if (f.pipe) {
           const o = Number(out), view = dv();
           for (let i = 0; i < 144; i += 8) view.setBigInt64(o + i, 0n, true);
@@ -472,48 +613,93 @@ export class BrowserFs {
         }
         return statInto(f.path, out);
       },
-      sa_access: (ptr, len) => {
-        const p = path(ptr, len);
-        return (this.dirs.has(p) || this.files.has(p)) ? 0 : nfail(E.ENOENT);
+      sa_access: (ptr, len, mode) => {
+        const p = path(ptr, len), m = Number(mode ?? 0);
+        if (!Number.isSafeInteger(m) || m < 0 || m > 7)
+          return nfail(E.EINVAL);
+        if (!existsPath(p)) return nfail(E.ENOENT);
+        // The mode argument is real: F_OK is existence, R/W/X are
+        // judged against the stored owner bits (uid 1000 owns
+        // everything here), not answered 0 for every path.
+        const perm = this.dirs.has(p)
+          ? (this.dirModes.get(p) ?? 0o755)
+          : this.files.has(p) ? this.files.get(p).mode & 0o7777 : 0o666;
+        if ((m & 4) && !(perm & 0o400)) return nfail(E.EACCES);
+        if ((m & 2) && !(perm & 0o200)) return nfail(E.EACCES);
+        if ((m & 1) && !(perm & 0o100)) return nfail(E.EACCES);
+        return 0;
       },
       sa_chmod: (ptr, len, mode) => {
         const p = path(ptr, len), f = this.files.get(p);
+        if (isUrandom(p)) return nfail(E.EINVAL);
         if (!f && !this.dirs.has(p)) return nfail(E.ENOENT);
         if (f) f.mode = 0o100000 | (Number(mode) & 0o7777);
+        else this.dirModes.set(p, Number(mode) & 0o7777);
         return 0;
       },
       sa_fchmod: (fd, mode) => {
-        const f = this.fds.get(Number(fd));
-        if (!f) return nfail(E.EBADF);
+        const f = descFor(Number(fd));
+        if (!f || f.pathOnly) return nfail(E.EBADF);
+        if (f.stdio !== undefined || f.pipe || f.dev)
+          return nfail(E.EINVAL);
+        if (f.dir) {
+          this.dirModes.set(f.path, Number(mode) & 0o7777);
+          return 0;
+        }
         const file = this.files.get(f.path);
-        if (file) file.mode = 0o100000 | (Number(mode) & 0o7777);
+        if (!file) return nfail(E.EBADF);
+        file.mode = 0o100000 | (Number(mode) & 0o7777);
         return 0;
       },
       sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
         const p = path(ptr, len), fl = Number(flags), cu = Number(custom);
-        // NONBLOCK on a regular file would change read behavior we
-        // cannot honor synchronously: refuse loudly (status+errno).
+        // Unknown flag bits are refused, not silently dropped: a
+        // bit this host does not know is a semantic it cannot
+        // honor. NONBLOCK would change read behavior we cannot
+        // honor synchronously, and SYNC/DSYNC promise durability
+        // the queued persist cannot give a created file before
+        // flushAsync -- all refuse loudly (status+errno).
+        // NOCTTY is honored by construction (no controlling
+        // terminal is ever acquired) and CLOEXEC is really stored.
+        if (!Number.isSafeInteger(fl) || fl < 0 || (fl & ~31) ||
+            !Number.isSafeInteger(cu) || cu < 0 || (cu & ~CUSTOM_KNOWN))
+          return fail(E.EINVAL);
         if (cu & CUSTOM.O_NONBLOCK) return fail(E.EINVAL);
+        if (cu & (CUSTOM.O_SYNC | CUSTOM.O_DSYNC)) return fail(E.EINVAL);
         const wantCreate = (fl & 4) || (cu & CUSTOM.O_CREAT);
         const isDir = this.dirs.has(p);
         let f = this.files.get(p);
-        if ((cu & CUSTOM.O_PATH)) {
-          if (!f && !isDir) return fail(E.ENOENT);
-          if ((cu & CUSTOM.O_DIRECTORY) && !isDir) return fail(E.ENOTDIR);
-          const fd = allocFd({ path: p, pos: 0, dir: isDir, pathOnly: true });
+        const finish = (desc) => {
+          const fd = allocFd(desc);
+          if (cu & CUSTOM.O_CLOEXEC) this.cloexec.add(fd);
           dv().setBigInt64(Number(outHandle), BigInt(fd + 1000000), true);
           return 0n;
+        };
+        if ((cu & CUSTOM.O_PATH)) {
+          if (!existsPath(p)) return fail(E.ENOENT);
+          if ((cu & CUSTOM.O_DIRECTORY) && !isDir) return fail(E.ENOTDIR);
+          return finish({ path: p, pos: 0, dir: isDir, pathOnly: true });
+        }
+        if (isUrandom(p)) {
+          // The read branch for this path existed but no open
+          // could reach it (the path was in no map), so the
+          // guest's entropy source answered ENOENT.
+          if (cu & CUSTOM.O_DIRECTORY) return fail(E.ENOTDIR);
+          if (wantCreate && (cu & CUSTOM.O_EXCL)) return fail(E.EEXIST);
+          return finish({ path: p, pos: 0, dev: "urandom",
+            readable: !(fl & 2) || !!(fl & 1), writable: !!(fl & 2) });
         }
         if (isDir) {
-          if (fl & 2) return fail(E.EISDIR); // write-open a directory
-          const fd = allocFd({ path: p, pos: 0, dir: true });
-          dv().setBigInt64(Number(outHandle), BigInt(fd + 1000000), true);
-          return 0n;
+          if (wantCreate && (cu & CUSTOM.O_EXCL)) return fail(E.EEXIST);
+          if ((fl & 2) || (fl & 8) || (cu & CUSTOM.O_TRUNC))
+            return fail(E.EISDIR); // write/truncate-open a directory
+          return finish({ path: p, pos: 0, dir: true,
+            readable: true, writable: false });
         }
         if ((cu & CUSTOM.O_DIRECTORY) && f) return fail(E.ENOTDIR);
         if (!f) {
           if (!wantCreate) return fail(E.ENOENT);
-          if (!this.dirs.has(parentOf(p))) return fail(E.ENOENT);
+          const pe = parentErr(p); if (pe) return fail(pe);
           f = this.#file(new Uint8Array(0));
           if (Number(createMode))
             f.mode = 0o100000 | (Number(createMode) & 0o7777);
@@ -526,15 +712,20 @@ export class BrowserFs {
           f.data = new Uint8Array(0); this.#writeThrough(f, p);
         }
         const append = !!((fl & 16) || (cu & CUSTOM.O_APPEND));
-        const fd = allocFd({ path: p, pos: append ? f.data.length : 0,
+        return finish({ path: p, pos: append ? f.data.length : 0,
           dir: false, append, readable: !(fl & 2) || !!(fl & 1),
           writable: !!(fl & 2) });
-        dv().setBigInt64(Number(outHandle), BigInt(fd + 1000000), true);
-        return 0n;
       },
       sa_fd_read: (fd, buf, cap) => {
         fd = Number(fd); cap = Number(cap);
-        if (fd === 0) {
+        const f = descFor(fd);
+        if (!f || f.pathOnly || f.dir) { setErrno(E.EBADF); return -1n; }
+        if (!Number.isSafeInteger(cap) || cap < 0) {
+          setErrno(E.EINVAL); return -1n;
+        }
+        if (!bufOk(buf, cap)) { setErrno(E.EFAULT); return -1n; }
+        if (f.stdio !== undefined) {
+          if (f.stdio !== 0) { setErrno(E.EBADF); return -1n; }
           const data = ctx.readStdin ? ctx.readStdin() : new Uint8Array(0);
           const n = Math.min(cap, data.length);
           if (n > 0) ctx.mem().set(data.subarray(0, n), Number(buf));
@@ -542,8 +733,6 @@ export class BrowserFs {
             ctx.unreadStdin(data.subarray(n));
           return BigInt(n); // 0 = EOF (empty queue, no SAB)
         }
-        const f = this.fds.get(fd);
-        if (!f || f.pathOnly || f.dir) { setErrno(E.EBADF); return -1n; }
         if (f.pipe) {
           if (f.pipeEnd !== "read") { setErrno(E.EBADF); return -1n; }
           const n = Math.min(cap, f.pipe.buf.length);
@@ -551,10 +740,17 @@ export class BrowserFs {
           f.pipe.buf = f.pipe.buf.slice(n);
           return BigInt(n); // 0 when drained (EOF shape; see README)
         }
-        if (f.path === "/dev/urandom") {
-          const data = new Uint8Array(cap);
-          globalThis.crypto.getRandomValues(data);
-          ctx.mem().set(data, Number(buf)); return BigInt(cap);
+        // Access mode is real: a write-only description does not
+        // read, whatever path it names.
+        if (!f.readable) { setErrno(E.EBADF); return -1n; }
+        if (f.dev === "urandom") {
+          // getRandomValues refuses views over 65536 bytes; fill
+          // the guest buffer in chunks instead of throwing.
+          const mem = ctx.mem(), base = Number(buf);
+          for (let off = 0; off < cap; off += 65536)
+            globalThis.crypto.getRandomValues(mem.subarray(
+              base + off, base + Math.min(cap, off + 65536)));
+          return BigInt(cap);
         }
         const file = this.files.get(f.path);
         if (!file) { setErrno(E.EBADF); return -1n; }
@@ -565,12 +761,18 @@ export class BrowserFs {
       },
       sa_fd_write: (fd, buf, len) => {
         fd = Number(fd); len = Number(len);
+        const f = descFor(fd);
+        if (!f || f.pathOnly || f.dir) { setErrno(E.EBADF); return -1n; }
+        if (!Number.isSafeInteger(len) || len < 0) {
+          setErrno(E.EINVAL); return -1n;
+        }
+        if (!bufOk(buf, len)) { setErrno(E.EFAULT); return -1n; }
         const data = readBytes(buf, len);
-        if (fd === 1) { ctx.writeOut(new TextDecoder().decode(data)); return BigInt(len); }
-        if (fd === 2) { ctx.writeErr(new TextDecoder().decode(data)); return BigInt(len); }
-        const f = this.fds.get(fd);
-        if (!f || f.pathOnly || f.dir || !f.writable && !f.pipe) {
-          setErrno(E.EBADF); return -1n;
+        if (f.stdio !== undefined) {
+          if (f.stdio === 1) ctx.writeOut(new TextDecoder().decode(data));
+          else if (f.stdio === 2) ctx.writeErr(new TextDecoder().decode(data));
+          else { setErrno(E.EBADF); return -1n; }
+          return BigInt(len);
         }
         if (f.pipe) {
           if (f.pipeEnd !== "write") { setErrno(E.EBADF); return -1n; }
@@ -578,10 +780,13 @@ export class BrowserFs {
           nb.set(f.pipe.buf); nb.set(data, f.pipe.buf.length);
           f.pipe.buf = nb; return BigInt(len);
         }
+        if (!f.writable) { setErrno(E.EBADF); return -1n; }
+        if (f.dev === "urandom") return BigInt(len); // discarded
         const file = this.files.get(f.path);
         if (!file) { setErrno(E.EBADF); return -1n; }
         if (f.append) f.pos = file.data.length;
         const need = f.pos + data.length;
+        if (need > MAX_FILE_BYTES) { setErrno(E.EFBIG); return -1n; }
         if (need > file.data.length) {
           const nf = new Uint8Array(need);
           nf.set(file.data); file.data = nf;
@@ -592,69 +797,136 @@ export class BrowserFs {
       },
       sa_fd_close: (fd) => {
         fd = Number(fd);
-        if (fd <= 2) return 0n;
-        if (!this.fds.delete(fd)) { setErrno(E.EBADF); return -1n; }
-        return 0n;
+        if (this.fds.delete(fd)) { this.cloexec.delete(fd); return 0n; }
+        if (Number.isSafeInteger(fd) && fd >= 0 && fd <= 2 &&
+            !this.stdioClosed.has(fd)) {
+          this.stdioClosed.add(fd); this.cloexec.delete(fd);
+          return 0n;
+        }
+        setErrno(E.EBADF); return -1n;
       },
       sa_std_fs_file_seek: (fd, whence, off, outPos) => {
-        const f = this.fds.get(Number(fd));
-        if (!f || f.dir || f.pipe) return fail(E.EBADF);
+        const f = descFor(Number(fd));
+        if (!f || f.pathOnly || f.dir) return fail(E.EBADF);
+        if (f.pipe || f.stdio !== undefined || f.dev)
+          return fail(E.ESPIPE);
         const file = this.files.get(f.path);
-        const base = Number(whence) === 0 ? 0
-          : Number(whence) === 1 ? f.pos : (file ? file.data.length : 0);
-        const pos = base + Number(off);
-        if (pos < 0) return fail(E.EINVAL);
+        if (!file) return fail(E.EBADF);
+        // An unknown whence was silently treated as SEEK_END.
+        const w = Number(whence), o = Number(off);
+        if (w !== 0 && w !== 1 && w !== 2) return fail(E.EINVAL);
+        if (!Number.isSafeInteger(o)) return fail(E.EINVAL);
+        const base = w === 0 ? 0 : w === 1 ? f.pos : file.data.length;
+        const pos = base + o;
+        if (!Number.isSafeInteger(pos) || pos < 0)
+          return fail(E.EINVAL);
         f.pos = pos;
         dv().setBigInt64(Number(outPos), BigInt(pos), true);
         return 0n;
       },
       sa_fs_file_truncate: (fd, newSize) => {
-        const f = this.fds.get(Number(fd));
-        const file = f && this.files.get(f.path);
+        const f = descFor(Number(fd));
+        if (!f || f.pathOnly || f.dir || f.pipe ||
+            f.stdio !== undefined || f.dev)
+          return fail(E.EBADF);
+        if (!f.writable) return fail(E.EBADF);
+        const file = this.files.get(f.path);
         if (!file) return fail(E.EBADF);
-        const nf = new Uint8Array(Number(newSize));
+        const size = Number(newSize);
+        if (!Number.isSafeInteger(size) || size < 0)
+          return fail(E.EINVAL);
+        if (size > MAX_FILE_BYTES) return fail(E.EFBIG);
+        const nf = new Uint8Array(size);
         nf.set(file.data.subarray(0, nf.length));
         file.data = nf; this.#writeThrough(file, f.path);
         return 0n;
       },
       sa_fs_file_sync: (fd) => {
-        const f = this.fds.get(Number(fd));
-        const file = f && this.files.get(f.path);
+        const f = descFor(Number(fd));
+        if (!f || f.pathOnly || f.stdio !== undefined)
+          return fail(E.EBADF);
+        if (f.pipe || f.dev) return fail(E.EINVAL);
+        const file = this.files.get(f.path);
         if (file && file.handle) file.handle.flush();
-        return f ? 0n : fail(E.EBADF);
+        return 0n;
       },
+      // Dup is a true alias of the same open description (shared
+      // offset), per the dup2/fcntl contract -- the old spread
+      // copy split the offset between the two descriptors.
       sa_std_fd_dup_raw: (fd, outHandle) => {
-        fd = Number(fd);
-        const src = fd <= 2 ? { stdio: fd } : this.fds.get(fd);
+        const src = descFor(Number(fd));
         if (!src) return fail(E.EBADF);
-        const nfd = allocFd({ ...src });
+        const nfd = allocFd(src);
         dv().setBigInt64(Number(outHandle), BigInt(nfd + 1000000), true);
         return 0n;
       },
       sa_dup2: (oldfd, newfd, flags) => {
         oldfd = Number(oldfd); newfd = Number(newfd);
-        const src = oldfd <= 2 ? { stdio: oldfd } : this.fds.get(oldfd);
-        if (oldfd === newfd && Number(flags) === 0) return newfd;
+        const fl = Number(flags);
+        if (fl !== 0 && fl !== CUSTOM.O_CLOEXEC)
+          return nfail(E.EINVAL);
+        if (!Number.isSafeInteger(newfd) || newfd < 0 ||
+            newfd > MAX_FD)
+          return nfail(E.EBADF);
+        if (oldfd === newfd) {
+          // Flagless self-dup succeeds even for a bad descriptor
+          // (the frontend never calls it; stock edge). Naming
+          // cloexec judges the descriptor and sets/clears the
+          // flag in place.
+          if (fl === 0) return newfd;
+          if (!descFor(oldfd)) return nfail(E.EBADF);
+          this.cloexec.add(newfd);
+          return newfd;
+        }
+        const src = descFor(oldfd);
         if (!src) return nfail(E.EBADF);
-        this.fds.set(newfd, { ...src });
+        this.fds.set(newfd, src);
+        this.stdioClosed.delete(newfd);
+        if (fl === CUSTOM.O_CLOEXEC) this.cloexec.add(newfd);
+        else this.cloexec.delete(newfd);
         if (newfd >= this.nextFd) this.nextFd = newfd + 1;
         return newfd;
       },
-      sa_fcntl: (fd, cmd, _arg) => {
+      sa_fcntl: (fd, cmd, arg) => {
         fd = Number(fd);
-        if (fd > 2 && !this.fds.has(fd)) return nfail(E.EBADF);
-        if (Number(cmd) === 2) return 0;              // F_SETFD cloexec
-        if (Number(cmd) === 1) return 0;              // F_GETFD
-        if (Number(cmd) === 1030) {                   // F_DUPFD_CLOEXEC
-          const src = fd <= 2 ? { stdio: fd } : this.fds.get(fd);
-          return allocFd({ ...src });
+        const src = descFor(fd);
+        if (!src) return nfail(E.EBADF);
+        const c = Number(cmd), a = Number(arg);
+        if (c === 2) {                                // F_SETFD
+          if (a !== 0 && a !== 1) return nfail(E.EINVAL);
+          if (a) this.cloexec.add(fd); else this.cloexec.delete(fd);
+          return 0;
+        }
+        if (c === 1) return this.cloexec.has(fd) ? 1 : 0; // F_GETFD
+        if (c === 1030) {                   // F_DUPFD_CLOEXEC
+          if (!Number.isSafeInteger(a) || a < 0 || a > MAX_FD)
+            return nfail(E.EINVAL);
+          let nfd = a;
+          while (this.fds.has(nfd) ||
+              (nfd <= 2 && !this.stdioClosed.has(nfd))) nfd++;
+          if (nfd > MAX_FD) return nfail(E.EINVAL);
+          this.fds.set(nfd, src);
+          this.stdioClosed.delete(nfd);
+          this.cloexec.add(nfd);
+          if (nfd >= this.nextFd) this.nextFd = nfd + 1;
+          return nfd;
         }
         return nfail(E.EINVAL); // loud, not fake success
       },
-      sa_pipe: (out, _flags) => {
+      sa_pipe: (out, flags) => {
+        const fl = Number(flags ?? 0);
+        // NONBLOCK pipe reads cannot be honored synchronously;
+        // unknown bits likewise refuse instead of being dropped.
+        if (fl & CUSTOM.O_NONBLOCK) return nfail(E.EINVAL);
+        if (fl & ~CUSTOM.O_CLOEXEC) return nfail(E.EINVAL);
         const pipe = { buf: new Uint8Array(0), id: this.nextFd };
-        const r = allocFd({ pipe, pipeEnd: "read", readable: true });
-        const w = allocFd({ pipe, pipeEnd: "write", writable: true });
+        const r = allocFd({ pipe, pipeEnd: "read",
+          readable: true, writable: false });
+        const w = allocFd({ pipe, pipeEnd: "write",
+          readable: false, writable: true });
+        if (fl & CUSTOM.O_CLOEXEC) {
+          this.cloexec.add(r); this.cloexec.add(w);
+        }
         const view = dv();
         view.setInt32(Number(out), r, true);
         view.setInt32(Number(out) + 4, w, true);
@@ -663,20 +935,30 @@ export class BrowserFs {
       sa_env_current_dir: () => allocDesc(this.cwd),
       sa_env_set_current_dir: (ptr, len) => {
         const p = path(ptr, len);
-        if (this.files.has(p)) { setErrno(E.ENOTDIR); return BigInt(E.ENOTDIR); }
+        if (this.files.has(p) || isUrandom(p)) {
+          setErrno(E.ENOTDIR); return BigInt(E.ENOTDIR);
+        }
         if (!this.dirs.has(p)) { setErrno(E.ENOENT); return BigInt(E.ENOENT); }
         this.cwd = p; return 0n;
       },
       sa_std_fd_is_terminal: (handle, outFlag) => {
-        const fd = Number(handle) - 1000000;
+        const f = descFor(Number(handle) - 1000000);
         dv().setBigInt64(Number(outFlag),
-          ctx.terminal && fd >= 0 && fd <= 2 ? 1n : 0n, true);
+          ctx.terminal && f && f.stdio !== undefined ? 1n : 0n, true);
         return 0n;
       },
       sa_term_winsize: (handle, out) => {
-        const fd = Number(handle) - 1000000;
-        if (!ctx.terminal || fd < 0 || fd > 2) return 8n; // probed pipe shape
-        const view = dv(), ws = ctx.winsize ? ctx.winsize() : { cols: 80, rows: 24 };
+        const f = descFor(Number(handle) - 1000000);
+        if (!ctx.terminal || !f || f.stdio === undefined)
+          return 8n; // probed pipe shape
+        const ws = ctx.winsize ? ctx.winsize() : { cols: 80, rows: 24 };
+        if (!ws || !Number.isSafeInteger(ws.cols) ||
+            !Number.isSafeInteger(ws.rows) ||
+            ws.cols < 1 || ws.cols > 65535 ||
+            ws.rows < 1 || ws.rows > 65535)
+          refuse("winsize() returned " + JSON.stringify(ws) +
+            "; refusing to wrap it into u16 fields");
+        const view = dv();
         view.setUint16(Number(out), ws.rows, true);
         view.setUint16(Number(out) + 2, ws.cols, true);
         return 0n;

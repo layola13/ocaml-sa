@@ -168,6 +168,33 @@ NotFoundError, and queued ops with no preloaded root refuse
 instead of reporting persisted. Self-test:
 node scripts/wasm-browser/opfs-fs.test.mjs (95 checks).
 
+OPFS extern boundary (browser-opfs-fs-extern-static, 2026-12-30):
+the extern surface itself is validated the same way. Dup/dup2/
+F_DUPFD_CLOEXEC are true aliases of one open description (shared
+offset; close-on-exec is per-descriptor and really stored, dup2
+flags exactly 0 or O_CLOEXEC, flagless self-dup succeeds, cloexec
+self-dup judges the descriptor). Only exactly 0/1/2 are stdio -- a
+negative fd answers EBADF, closing a stdio fd sticks, and a dup2
+onto a stdio number really redirects it. Access mode is enforced
+(write-only does not read, read-only does not truncate), seek
+whence and truncate/write sizes are validated (growth capped at
+256MiB, EFBIG), guest buffers outside linear memory answer EFAULT
+instead of trapping, and unknown open/pipe flag bits plus
+O_SYNC/O_DSYNC (durability the queued persist cannot promise)
+refuse EINVAL while O_CLOEXEC is stored. Empty/NUL paths name
+nothing (ENOENT family, not the cwd), a file parent is ENOTDIR,
+directory mode/mtime are stored so stat/chmod/access agree, and
+access judges R/W/X against owner bits. Rename is data-safe:
+self-rename queues nothing (it previously queued a write then a
+remove of the same path), renaming into the own subtree or across
+file/dir kinds refuses, a renamed file's sync handle is closed
+and its bytes queued at the new path instead of written through
+to the path the queued remove deletes, and the cwd follows a
+renamed ancestor (removing the cwd refuses). /dev/urandom is
+actually openable (its read branch was unreachable) and fills in
+65536-byte getRandomValues chunks. Self-test:
+node scripts/wasm-browser/opfs-fs.test.mjs (193 checks).
+
 Host/glue injection (browser-host-glue-static, 2026-12-30):
 host-glue.mjs validates what crosses the boundary when the entry
 functions contract.mjs checked are actually called. The opts the

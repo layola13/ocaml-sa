@@ -342,5 +342,182 @@ for (const bad of [-1, 1.5, NaN]) {
     "no OPFS root");
 }
 
+// --- extern boundary hardening (browser-opfs-fs-extern-static) ---
+{
+  const fsx = new BrowserFs();
+  const x = fsx.externs(ctx);
+  const open = (p, fl = 3, mode = 0, cu = 0) => {
+    const o = slot();
+    const rc = x.sa_std_fs_open_options(...put(p), fl, mode, cu, o);
+    return [rc, Number(readSlot(o)) - 1000000];
+  };
+  // Empty / NUL paths name nothing, not the cwd.
+  eq(x.sa_std_fs_exists(...put("")), 1n, "exists empty path nonzero");
+  eq(x.sa_std_fs_exists(...put("/home/ococ\0x")), 1n, "exists NUL path nonzero");
+  errno = 0; ok(x.sa_std_fs_canonicalize(...put(""), slot()) !== 0n,
+    "canonicalize empty refused");
+  eq(errno, 2, "canonicalize empty errno ENOENT");
+  // Negative fd is not stdio.
+  eq(x.sa_fstat(-1, st), -9, "fstat negative fd -EBADF");
+  errno = 0; eq(x.sa_fd_close(-1), -1n, "close negative fd refused");
+  eq(errno, 9, "close negative errno EBADF");
+  errno = 0; ok(x.sa_std_fd_dup_raw(-1, slot()) !== 0n, "dup negative refused");
+  eq(x.sa_fcntl(-1, 2, 0n), -9, "fcntl negative fd -EBADF");
+  eq(x.sa_dup2(-1, 40, 0), -9, "dup2 negative src -EBADF");
+  eq(x.sa_dup2(1, -1, 0), -9, "dup2 negative dst -EBADF");
+  eq(x.sa_dup2(1, 41, 999), -22, "dup2 junk flags -EINVAL");
+  // Create + write, then dup shares the offset (true alias).
+  let [rc, wfd2] = open("/home/ococ/alias.txt", 3 | 4, 0o644);
+  eq(rc, 0n, "alias create");
+  const ab = put("0123456789");
+  eq(x.sa_fd_write(wfd2, ab[0], ab[1]), 10n, "alias write");
+  eq(x.sa_std_fs_file_seek(wfd2, 0, 2, slot()), 0n, "alias seek 2");
+  const dout = slot();
+  eq(x.sa_std_fd_dup_raw(wfd2, dout), 0n, "dup_raw ok");
+  const dfd = Number(readSlot(dout)) - 1000000;
+  buf = slot(); bump += 64;
+  eq(x.sa_fd_read(dfd, buf, 3), 3n, "dup read 3");
+  eq(dec.decode(new Uint8Array(memBuf).slice(buf, buf + 3)), "234",
+    "dup read at shared offset");
+  const posOut = slot();
+  eq(x.sa_std_fs_file_seek(wfd2, 1, 0, posOut), 0n, "seek cur query");
+  eq(readSlot(posOut), 5n, "original offset moved by dup read");
+  // cloexec is really stored: F_SETFD/F_GETFD, dup2 flags, F_DUPFD_CLOEXEC.
+  eq(x.sa_fcntl(wfd2, 1, 0n), 0, "F_GETFD clear by default");
+  eq(x.sa_fcntl(wfd2, 2, 1n), 0, "F_SETFD set");
+  eq(x.sa_fcntl(wfd2, 1, 0n), 1, "F_GETFD reads back set");
+  eq(x.sa_fcntl(wfd2, 2, 7n), -22, "F_SETFD junk arg -EINVAL");
+  const cfd = x.sa_fcntl(wfd2, 1030, 0n);
+  ok(cfd >= 3 && cfd !== wfd2, "F_DUPFD_CLOEXEC new fd " + cfd);
+  eq(x.sa_fcntl(cfd, 1, 0n), 1, "F_DUPFD_CLOEXEC flag set");
+  eq(x.sa_dup2(wfd2, 42, 0), 42, "dup2 flagless");
+  eq(x.sa_fcntl(42, 1, 0n), 0, "dup2 flagless clears cloexec");
+  eq(x.sa_dup2(42, 42, 524288), 42, "dup2 self cloexec");
+  eq(x.sa_fcntl(42, 1, 0n), 1, "dup2 self cloexec set in place");
+  eq(x.sa_dup2(9999, 9999, 524288), -9, "dup2 self cloexec bad fd -EBADF");
+  // Access mode is real.
+  const [, wo] = open("/home/ococ/alias.txt", 2);
+  errno = 0; buf = slot(); bump += 64;
+  eq(x.sa_fd_read(wo, buf, 4), -1n, "read write-only refused");
+  eq(errno, 9, "read write-only errno EBADF");
+  const [, ro] = open("/home/ococ/alias.txt", 1);
+  errno = 0; eq(x.sa_fd_write(ro, ab[0], 1), -1n, "write read-only refused");
+  errno = 0; ok(x.sa_fs_file_truncate(ro, 0) !== 0n, "truncate read-only refused");
+  eq(errno, 9, "truncate read-only errno EBADF");
+  // Seek whence / truncate size validation.
+  errno = 0; ok(x.sa_std_fs_file_seek(ro, 99, 0, slot()) !== 0n,
+    "seek junk whence refused");
+  eq(errno, 22, "seek junk whence errno EINVAL");
+  errno = 0; ok(x.sa_fs_file_truncate(wfd2, -1) !== 0n,
+    "truncate negative refused");
+  eq(errno, 22, "truncate negative errno EINVAL");
+  errno = 0; ok(x.sa_fs_file_truncate(wfd2, 300 * 1024 * 1024) !== 0n,
+    "truncate over cap refused");
+  eq(errno, 27, "truncate over cap errno EFBIG");
+  // Buffer range / cap validation answers EFAULT/EINVAL, no trap.
+  errno = 0; eq(x.sa_fd_read(ro, memBuf.byteLength - 2, 64), -1n,
+    "read past memory refused");
+  eq(errno, 14, "read past memory errno EFAULT");
+  errno = 0; eq(x.sa_fd_read(ro, buf, -1), -1n, "read negative cap refused");
+  eq(errno, 22, "read negative cap errno EINVAL");
+  // Open flag validation: unknown bits and SYNC refuse loudly.
+  errno = 0; ok(open("/home/ococ/alias.txt", 1, 0, 1 << 20)[0] !== 0n,
+    "open unknown custom bit refused");
+  eq(errno, 22, "open unknown custom errno EINVAL");
+  errno = 0; ok(open("/home/ococ/alias.txt", 1, 0, 1052672)[0] !== 0n,
+    "open O_SYNC refused");
+  eq(errno, 22, "open O_SYNC errno EINVAL");
+  const [, cxfd] = open("/home/ococ/alias.txt", 1, 0, 524288);
+  eq(x.sa_fcntl(cxfd, 1, 0n), 1, "open O_CLOEXEC stored");
+  // /dev/urandom is openable and chunked past the 65536 cap.
+  eq(x.sa_std_fs_exists(...put("/dev/urandom")), 0n, "urandom exists");
+  eq(x.sa_stat(...put("/dev/urandom"), st), 0, "urandom stat");
+  eq(dv.getInt32(st + 24, true) & 0o170000, 0o020000, "urandom S_IFCHR");
+  const [, ufd] = open("/dev/urandom", 1);
+  buf = bump; bump += 70000;
+  eq(x.sa_fd_read(ufd, buf, 70000), 70000n, "urandom read 70000 chunked");
+  ok(new Uint8Array(memBuf).slice(buf, buf + 70000).some((b) => b !== 0),
+    "urandom bytes nonzero somewhere");
+  // Directory mode/mtime are stored, access judges owner bits.
+  eq(x.sa_fs_create_dir_mode(...put("/home/ococ/priv"), 0o700), 0n,
+    "mkdir mode 700");
+  eq(x.sa_stat(...put("/home/ococ/priv"), st), 0, "stat priv dir");
+  eq(dv.getInt32(st + 24, true) & 0o7777, 0o700, "dir mode stored");
+  eq(x.sa_chmod(...put("/home/ococ/priv"), 0o500), 0, "chmod dir");
+  eq(x.sa_access(...put("/home/ococ/priv"), 2), -13, "access W on 500 -EACCES");
+  eq(x.sa_access(...put("/home/ococ/priv"), 4), 0, "access R on 500 ok");
+  eq(x.sa_access(...put("/home/ococ/priv"), 99), -22, "access junk mode -EINVAL");
+  eq(x.sa_fs_set_times_ms(...put("/home/ococ/priv"), 0, 1700000000000), 0n,
+    "set_times dir");
+  eq(x.sa_stat(...put("/home/ococ/priv"), st), 0, "stat priv again");
+  eq(Number(dv.getBigInt64(st + 88, true)), 1700000000, "dir mtime stored");
+  errno = 0; ok(x.sa_fs_set_times_ms(...put("/home/ococ/priv"), 0, -5) !== 0n,
+    "set_times negative refused");
+  eq(errno, 22, "set_times negative errno EINVAL");
+  // Parent-is-file is ENOTDIR, not ENOENT.
+  errno = 0; ok(x.sa_fs_create_dir_mode(...put("/home/ococ/alias.txt/sub"),
+    0o755) !== 0n, "mkdir under file refused");
+  eq(errno, 20, "mkdir under file errno ENOTDIR");
+  // Rename: self no-op (no queued delete), into own subtree,
+  // file onto dir, dir onto file, cwd follows a renamed ancestor.
+  const q0 = fsx.persistQueue.length;
+  eq(x.sa_fs_rename(...put("/home/ococ/alias.txt"),
+    ...put("/home/ococ/alias.txt")), 0n, "rename self ok");
+  eq(fsx.persistQueue.length, q0, "rename self queues nothing");
+  eq(x.sa_std_fs_exists(...put("/home/ococ/alias.txt")), 0n,
+    "rename self file still exists");
+  errno = 0; ok(x.sa_fs_rename(...put("/home/ococ/priv"),
+    ...put("/home/ococ/priv/inner")) !== 0n, "rename into own subtree refused");
+  eq(errno, 22, "rename subtree errno EINVAL");
+  errno = 0; ok(x.sa_fs_rename(...put("/home/ococ/alias.txt"),
+    ...put("/home/ococ/priv")) !== 0n, "rename file onto dir refused");
+  eq(errno, 21, "rename file onto dir errno EISDIR");
+  errno = 0; ok(x.sa_fs_rename(...put("/home/ococ/priv"),
+    ...put("/home/ococ/alias.txt")) !== 0n, "rename dir onto file refused");
+  eq(errno, 20, "rename dir onto file errno ENOTDIR");
+  eq(x.sa_env_set_current_dir(...put("/home/ococ/priv")), 0n, "chdir priv");
+  errno = 0; ok(x.sa_fs_remove_dir(...put("/home/ococ/priv")) !== 0n,
+    "rmdir cwd refused");
+  eq(x.sa_fs_rename(...put("/home/ococ/priv"),
+    ...put("/home/ococ/priv2")), 0n, "rename cwd ancestor");
+  const cwdDesc = Number(x.sa_env_current_dir());
+  eq(dec.decode(new Uint8Array(memBuf).slice(cwdDesc + 16,
+    cwdDesc + 16 + Number(dv.getBigInt64(cwdDesc, true)))),
+    "/home/ococ/priv2", "cwd follows rename");
+  // read_dir negative cap, pipe flags.
+  errno = 0; ok(x.sa_std_fs_read_dir_entries(...put("/home/ococ"), -1n,
+    slot()) !== 0n, "read_dir negative cap refused");
+  eq(errno, 22, "read_dir negative cap errno EINVAL");
+  eq(x.sa_pipe(slot(), 2048), -22, "pipe NONBLOCK -EINVAL");
+  eq(x.sa_pipe(slot(), 999), -22, "pipe junk flags -EINVAL");
+  // Preload cap validation: NaN cap refuses instead of disabling.
+  await rejects(() => new BrowserFs().preloadOpfs(fakeDir({}),
+    { maxFileBytes: NaN }), "preload NaN cap refused", "maxFileBytes");
+}
+// Stdio close / dup2-onto-stdio on a fresh fs (stdout capture shared).
+{
+  const fsy = new BrowserFs();
+  const y = fsy.externs(ctx);
+  const o = slot();
+  eq(y.sa_std_fs_open_options(...put("/home/ococ/redir.txt"), 2 | 4,
+    0o644, 0, o), 0n, "redir create");
+  const rfd2 = Number(readSlot(o)) - 1000000;
+  eq(y.sa_dup2(rfd2, 1, 0), 1, "dup2 file onto stdout");
+  const mb = put("to-file");
+  eq(y.sa_fd_write(1, mb[0], mb[1]), 7n, "write fd1 after dup2");
+  eq(dec.decode(fsy.files.get("/home/ococ/redir.txt").data), "to-file",
+    "fd1 write landed in file, not stdout");
+  eq(y.sa_fd_close(2), 0n, "close stderr");
+  errno = 0; eq(y.sa_fd_write(2, mb[0], 1), -1n, "write closed stderr refused");
+  eq(errno, 9, "write closed stderr errno EBADF");
+  errno = 0; eq(y.sa_fd_close(2), -1n, "double close stderr refused");
+  const dout = slot();
+  eq(y.sa_std_fd_dup_raw(0, dout), 0n, "dup stdin");
+  const sfd = Number(readSlot(dout)) - 1000000;
+  const flag = slot();
+  y.sa_std_fd_is_terminal(BigInt(sfd + 1000000), flag);
+  eq(readSlot(flag), 1n, "duped stdin still terminal-shaped");
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);
