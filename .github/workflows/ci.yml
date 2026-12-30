@@ -101,6 +101,7 @@ jobs:
           python3 scripts/license_surface_audit.py
           python3 scripts/markdown_surface_audit.py
           python3 scripts/math_contract_audit.py
+          python3 scripts/marshal_interop_surface_audit.py
           python3 scripts/mem_block_contract_audit.py
           python3 scripts/memory_contract_audit.py
           python3 scripts/mli_interface_surface_audit.py

@@ -1203,6 +1203,8 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   vendored 与上游 stdlib 加两件既有审计、许可文件恰两件）
 - scripts/markdown_surface_audit.py 跟踪 markdown 面（唯一一级
   标题/层级不跳/围栏成对/无方括号链接，LICENSE 例外集钉住）
+- scripts/marshal_interop_surface_audit.py test/marshal_interop
+  双向互通形状（双写字节全等、四读一致、闭包拒读名逐行钉）
 - scripts/math_contract_audit.py 数学契约
   （二十出口无能力门宿主必须全供、裸 f64 bits 过界不装箱、
   atan2/hypot 参数序不换、log2 只有 Float.log2、无 pow 出口
