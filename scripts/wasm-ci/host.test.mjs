@@ -194,4 +194,39 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.sa_fd_write(ufd, ...put(api, "x", 2048)), -1n, "urandom write refused");
 }
 
+// Stub errno + io handle discipline: a -1 must carry its own
+// errno (ENOSYS for stubs), never a stale one from an earlier
+// call, and an unknown io handle must not fake success on stdout.
+{
+  const api = fakeApi();
+  const out = [], err = [];
+  const h = makeOcamlSaHost(api, { writeOut: (s) => out.push(s), writeErr: (s) => err.push(s) });
+  eq(h.sa_fd_close(99n), -1n, "poison errno EBADF");
+  eq(h.sa_last_errno(), 9n, "errno poisoned to 9");
+  eq(h.sa_access(...put(api, "/tmp"), 0n), -1, "stub sa_access -1 i32");
+  eq(h.sa_last_errno(), 38n, "stub errno ENOSYS not stale");
+  eq(h.sa_unix_fork(), -1, "stub fork -1");
+  eq(h.sa_last_errno(), 38n, "stub fork ENOSYS");
+  eq(h.sa_fs_rename(...put(api, "/a", 2048), ...put(api, "/b", 3072)), -1n, "stub rename -1n");
+  eq(h.sa_last_errno(), 38n, "stub rename ENOSYS");
+  eq(h.sa_term_winsize(), -1n, "winsize -1");
+  eq(h.sa_last_errno(), 25n, "winsize ENOTTY");
+  eq(h.sa_pty_winsize(), -1n, "pty winsize -1");
+  eq(h.sa_last_errno(), 25n, "pty winsize ENOTTY");
+  eq(h.mmap(0n, -1n, 0n, 0n, -1n, 0n), -1n, "mmap bad len -1");
+  eq(h.sa_last_errno(), 22n, "mmap bad len EINVAL not stale");
+  // io handles: 1 stdout, 3 stderr, everything else EBADF + no write.
+  eq(h.sa_io_write_all(1n, ...put(api, "out1")), 0, "io handle1 stdout");
+  eq(out.join(""), "out1", "stdout got handle1");
+  eq(h.sa_io_write_all(3n, ...put(api, "err3", 2048)), 0, "io handle3 stderr");
+  ok(err.join("").includes("err3"), "stderr got handle3");
+  const outBefore = out.join(""), errBefore = err.join("");
+  eq(h.sa_io_write_all(99n, ...put(api, "nope", 3072)), -1, "io unknown handle -1");
+  eq(h.sa_last_errno(), 9n, "io unknown handle EBADF");
+  eq(h.sa_io_write_all(2n, ...put(api, "nope2", 3072)), -1, "io handle2 refused");
+  eq(h.sa_io_write_all(0n, ...put(api, "nope0", 3072)), -1, "io handle0 refused");
+  eq(out.join(""), outBefore, "unknown handle nothing on stdout");
+  eq(err.join(""), errBefore, "unknown handle nothing on stderr");
+}
+
 console.log("host " + n + "/" + n + " ok");

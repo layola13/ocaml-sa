@@ -69,9 +69,15 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   const argvPtrs = [];
   const host = {
+    // io handles: 1 stdout, 3 stderr (the only handle the
+    // frontend emits, 83 call sites). Any other handle used to
+    // fall through to stdout and report success; refuse EBADF
+    // and write nothing instead.
     sa_io_write_all: (h, ptr, len) => {
+      const handle = Number(h);
+      if (handle !== 1 && handle !== 3) { host._errno = 9; return -1; }
       const s = readStr(ptr, len);
-      if (Number(h) === 3) writeErr(s); else writeOut(s);
+      if (handle === 3) writeErr(s); else writeOut(s);
       return 0;
     },
     sys_exit: (code) => { throw Object.assign(new Error("exit " + code), { exitCode: Number(code) }); },
@@ -89,7 +95,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     },
     // POSIX 6-arg mmap used by the GC heap: anonymous reserve.
     mmap: (addr, len, prot, flags, fd, off) => {
-      if (!Number.isSafeInteger(Number(len)) || Number(len) < 0) return -1n;
+      if (!Number.isSafeInteger(Number(len)) || Number(len) < 0) { host._errno = 22; return -1n; }
       if (Number(addr) !== 0) {
         // MAP_FIXED-style return of free pages: keep address,
         // zero the range (fresh anonymous pages semantics).
@@ -98,7 +104,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         return addr;
       }
       const ptr = reserve(Number(len), 4096);
-      return ptr ? BigInt(ptr) : -1n;
+      if (!ptr) { host._errno = 12; return -1n; } // ENOMEM, not stale errno
+      return BigInt(ptr);
     },
     mprotect: () => 0n,
     sa_modstate_get_u64: (k) => modstate.get(k) ?? 0n,
@@ -170,7 +177,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // full request; the old silent 10s truncation is gone.
     sa_time_sleep_ns: (ns) => { const ms = Number(ns) / 1e6; if (!Number.isFinite(ms) || ms < 0) { host._errno = 22; return 22n; } if (ms > 0) { if (opts.sleepMs) opts.sleepMs(ms); else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } return 0n; },
     sa_std_fd_is_terminal: () => 0n,
-    sa_term_winsize: () => -1n, sa_pty_winsize: () => -1n,
+    // No terminal on this face: -1 with ENOTTY, not stale errno.
+    sa_term_winsize: () => { host._errno = 25; return -1n; },
+    sa_pty_winsize: () => { host._errno = 25; return -1n; },
   });
 
   // --- trace v2: in-memory FS + real MD5 (semantics per frontend
@@ -440,6 +449,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         } catch(e) {}
         writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n"); }
       if (cnt % 100000 === 0 && cnt>0) writeErr("[stub x" + cnt + "] " + n + "\n");
+      // ENOSYS: a stub answering -1 with whatever errno an
+      // earlier call left behind sends the guest chasing the
+      // wrong failure (opfs-fs table has ENOSYS=38 too).
+      host._errno = 38;
       return i32Names.has(n) ? -1 : -1n;
     };
   }
