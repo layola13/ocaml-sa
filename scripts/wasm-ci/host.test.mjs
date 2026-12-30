@@ -1,6 +1,7 @@
 // CI/server host boundary (host.mjs): env/cwd are real, guest
 // pointers are checked, unknown fds refuse instead of faking
 // success on stdout. Fake api: 4MiB memory, heap bump at 64KiB.
+import { readFileSync } from "node:fs";
 import { makeOcamlSaHost } from "./host.mjs";
 
 let n = 0;
@@ -1379,6 +1380,54 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
     eq(h[name](0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n), -1n,
       name + " i64 -1n");
     eq(h.sa_last_errno(), 38n, name + " ENOSYS");
+  }
+}
+
+// Declaration-coverage audit for the CI host alone (no browser
+// overlay): every @extern declared in bin/main.ml must be present
+// on this one table -- the server/CI instantiation imports exactly
+// these names, and a missing one fails with LinkError before any
+// loud ENOSYS stub can run, which is how thirteen declared exits
+// stayed absent until the stub-shape audit above. The host must
+// not carry dead names the frontend never declares, and each exit
+// must answer in its declared return family (i32/f64 number,
+// i64/u64 bigint) on a typed-zero call, or the guest traps on a
+// type mismatch instead of reading an errno. sys_exit and
+// sa_thr_exit are throwing exits by design, pinned as throws.
+{
+  const src = readFileSync(new URL("../../bin/main.ml",
+    import.meta.url), "utf8");
+  const decls = [];
+  for (const m of src.matchAll(
+      /^@extern\s+([A-Za-z_]\w*)\(([^)]*)\)\s*->\s*(\w+)/gm)) {
+    const args = m[2].trim()
+      ? m[2].split(",").map((a) => a.split(":").pop().trim())
+      : [];
+    decls.push([m[1], args, m[3]]);
+  }
+  ok(decls.length > 100, "decl audit parsed main.ml externs " +
+    decls.length);
+  const declared = new Set(decls.map(([name]) => name));
+  eq(declared.size, decls.length, "decl audit no duplicate names");
+  const h = makeOcamlSaHost(fakeApi(), { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: () => {} });
+  for (const [name] of decls)
+    eq(typeof h[name], "function", "ci host covers declared " + name);
+  for (const name of Object.keys(h))
+    ok(declared.has(name), "ci host no undeclared " + name);
+  const zero = (t) =>
+    (t === "f64" || t === "i32" || t === "u32" || t === "u16")
+      ? 0 : 0n;
+  for (const [name, args, ret] of decls) {
+    if (name === "sys_exit" || name === "sa_thr_exit") {
+      throws(() => h[name](...args.map(zero)),
+        "ci host throwing exit " + name);
+      continue;
+    }
+    const r = h[name](...args.map(zero));
+    eq(typeof r,
+      (ret === "i32" || ret === "f64") ? "number" : "bigint",
+      "ci host return family " + name + " " + ret);
   }
 }
 
