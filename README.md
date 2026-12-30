@@ -762,6 +762,9 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
   （两次分配/循环分配/跑用户代码须带 shadow frame 并恢复、阻塞 IO
   锁外指针离堆、收集点后 value 寄存器不得 stale 用、VALUES 审计表
   齐全逐行钉）
+- scripts/gc_pressure_surface_audit.py test/gc_pressure GC 压力门
+  （六模式毒化全开、校准收集下限与 slice 门槛、与 stock 4.14.1
+  stdout/退出码/stderr 差分全等、无可跑模式响亮失败逐行钉）
 - scripts/c_source_surface_audit.py 跟踪 C 面（恰两件 .c、无头文件，
   winsize 两 CAMLprim、shim 零 include 两 itimer 出口）
 - scripts/cache_knob_claim_audit.py 构建缓存/调度开关
