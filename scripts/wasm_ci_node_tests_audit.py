@@ -88,7 +88,8 @@ check("setup-node before static audits",
       0 < ci.index("- uses: actions/setup-node@v4")
       < ci.index("- name: Static audits"))
 node_lines = [line.strip() for line in ci.splitlines()
-              if line.strip().startswith("node ")]
+              if line.strip().startswith("node ")
+              and "scripts/wasm-ci/" in line]
 check("ci node test lines exact and in order",
       node_lines == [
           "node --expose-gc scripts/wasm-ci/entry.test.mjs",

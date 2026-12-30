@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      # Node 24 for the wasm-ci tests in the static step below,
+      # Node 24 for the wasm-ci/wasm-browser tests below,
       # same major as the probe workflow that runs run-mem.mjs.
       - uses: actions/setup-node@v4
         with:
@@ -438,6 +438,19 @@ jobs:
           node --expose-gc scripts/wasm-ci/entry.test.mjs
           node --expose-gc scripts/wasm-ci/host.test.mjs
           node --expose-gc scripts/wasm-ci/run-mem-lib.test.mjs
+          node --expose-gc scripts/wasm-browser/contract.test.mjs
+          node --expose-gc scripts/wasm-browser/entry.test.mjs
+          node --expose-gc scripts/wasm-browser/fetch.test.mjs
+          node --expose-gc scripts/wasm-browser/gate.test.mjs
+          node --expose-gc scripts/wasm-browser/host-glue.test.mjs
+          node --expose-gc scripts/wasm-browser/main.test.mjs
+          node --expose-gc scripts/wasm-browser/opfs-fs.test.mjs
+          node --expose-gc scripts/wasm-browser/opfs-probe.test.mjs
+          node --expose-gc scripts/wasm-browser/protocol.test.mjs
+          node --expose-gc scripts/wasm-browser/query.test.mjs
+          node --expose-gc scripts/wasm-browser/sleep.test.mjs
+          node --expose-gc scripts/wasm-browser/worker-run.test.mjs
+          python3 scripts/wasm_browser_node_tests_audit.py
           python3 scripts/wasm_ci_node_tests_audit.py
           python3 scripts/wasm_mem_v2_audit.py
           python3 scripts/workflow_surface_audit.py
