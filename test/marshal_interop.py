@@ -71,12 +71,22 @@ open(clos, "w").write(
     '      let f : int -> int = Marshal.from_channel ic in\n'
     '      Printf.printf "%d\\n" (f 2)\n'
     '  | _ -> exit 2\n')
-run([os.path.join(HERE, "compile.sh"), clos, "-o", os.path.join(WORK, "clos_ours")])
-run(["ocamlc", "-o", os.path.join(WORK, "clos_stock"), clos])
-run([os.path.join(WORK, "clos_ours"), "write", os.path.join(WORK, "clos.bin")])
+for label, cmd in (
+        ("closure build", [os.path.join(HERE, "compile.sh"), clos,
+                           "-o", os.path.join(WORK, "clos_ours")]),
+        ("closure stock build", ["ocamlc", "-o",
+                                 os.path.join(WORK, "clos_stock"), clos]),
+        ("closure write", [os.path.join(WORK, "clos_ours"), "write",
+                           os.path.join(WORK, "clos.bin")])):
+    step = run(cmd)
+    if step.returncode != 0:
+        # Never judge stale clos_* artifacts from an earlier run.
+        print(f"marshal interop FAILED: {label}\n",
+              step.stderr.decode()[-600:])
+        sys.exit(1)
 own = run([os.path.join(WORK, "clos_ours"), "read", os.path.join(WORK, "clos.bin")])
 other = run([os.path.join(WORK, "clos_stock"), "read", os.path.join(WORK, "clos.bin")])
-if own.stdout != b"42\n":
+if own.returncode != 0 or own.stdout != b"42\n":
     fails.append(f"our closure did not come back: {own.stdout!r} {own.stderr[-200:]!r}")
 if b"unknown code module" not in other.stderr:
     fails.append(f"stock did not refuse our closure by name: {other.returncode} {other.stderr[-300:]!r}")

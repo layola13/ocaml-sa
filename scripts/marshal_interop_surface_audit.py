@@ -34,8 +34,13 @@ Pinned, 2026-12-31:
   surface silently;
 - the closure program exactly: k=40 captured, Marshal.Closures,
   read back and called with 2, unknown argv exits 2;
-- our closure round-trips to exactly 42 and stock refuses it
-  with "unknown code module" in stderr;
+- closure build, stock build and write steps each check their
+  returncode and exit 1 loudly on failure, never judging stale
+  clos_* artifacts from an earlier run (red probe 2026-12-31:
+  three bare run() calls discarded returncode at lines 74-76
+  while this audit stayed 20/20 green);
+- our closure round-trips to exactly 42 with exit 0 and stock
+  refuses it with "unknown code module" in stderr;
 - any failure prints the list and exits 1; the success line
   states byte count, four-read agreement and the closure
   asymmetry;
@@ -154,18 +159,23 @@ check("closure program shape exact",
       and 'Printf.printf "%d\\\\n" (f 2)' in text
       and "| _ -> exit 2" in text)
 check("closure built and written by ours, read by both exact",
-      'run([os.path.join(HERE, "compile.sh"), clos, "-o", '
-      'os.path.join(WORK, "clos_ours")])' in code
-      and 'run(["ocamlc", "-o", os.path.join(WORK, "clos_stock"), '
-          'clos])' in code
-      and 'run([os.path.join(WORK, "clos_ours"), "write", '
-          'os.path.join(WORK, "clos.bin")])' in code
+      '("closure build", [os.path.join(HERE, "compile.sh"), clos,' in code
+      and '"-o", os.path.join(WORK, "clos_ours")]),' in code
+      and '("closure stock build", ["ocamlc", "-o",' in code
+      and 'os.path.join(WORK, "clos_stock"), clos]),' in code
+      and '("closure write", [os.path.join(WORK, "clos_ours"), "write",' in code
+      and 'os.path.join(WORK, "clos.bin")] )):'.replace(' )',')') in code
       and 'own = run([os.path.join(WORK, "clos_ours"), "read", '
           'os.path.join(WORK, "clos.bin")])' in code
       and 'other = run([os.path.join(WORK, "clos_stock"), "read", '
           'os.path.join(WORK, "clos.bin")])' in code)
+check("closure steps fail loudly, no stale artifacts exact",
+      "step = run(cmd)" in code
+      and "if step.returncode != 0:" in code
+      and 'print(f"marshal interop FAILED: {label}\\n",' in code
+      and "step.stderr.decode()[-600:])" in code)
 check("our closure round-trips to exactly 42 exact",
-      'if own.stdout != b"42\\n":' in code
+      'if own.returncode != 0 or own.stdout != b"42\\n":' in code
       and 'fails.append(f"our closure did not come back: '
           '{own.stdout!r} {own.stderr[-200:]!r}")' in code)
 check("stock refuses our closure by name exact",
@@ -177,7 +187,7 @@ check("failure list exits 1 exact",
       "if fails:" in code
       and 'print("marshal interop FAILED:")' in code
       and 'for f in fails: print(" ", f)' in code
-      and text.count("sys.exit(1)") == 3)
+      and text.count("sys.exit(1)") == 4)
 check("success line states bytes, four reads, closure exact",
       'lines = reads[("ours", "stock")][1].decode().count("\\n")'
           in code
