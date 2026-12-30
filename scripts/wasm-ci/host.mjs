@@ -32,6 +32,26 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   const readBytes = (ptr, len) => { const [p, n] = checkRange(ptr, len, "read"); return mem().slice(p, p + n); };
   const readStr = (ptr, len) => dec.decode(readBytes(ptr, len));
+  // Path discipline mirrors opfs-fs (the browser face of the same
+  // contract): relative paths resolve against cwd, "."/".." and
+  // duplicate/trailing slashes collapse. Raw-string keys made
+  // chdir("sub") store a literal "sub" cwd and mkdir("rel") land
+  // outside the cwd it was relative to. Empty/NUL-bearing paths
+  // name nothing: "" is in no map, so every extern answers its
+  // family's ENOENT shape instead of normalizing to the cwd.
+  const normalizePath = (p) => {
+    if (!p.startsWith("/")) p = cwd.replace(/\/$/, "") + "/" + p;
+    const parts = [];
+    for (const seg of p.split("/")) {
+      if (seg === "" || seg === ".") continue;
+      if (seg === "..") parts.pop(); else parts.push(seg);
+    }
+    return "/" + parts.join("/");
+  };
+  const pathOf = (ptr, len) => {
+    const s = readStr(ptr, len);
+    return s === "" || s.includes("\0") ? "" : normalizePath(s);
+  };
   // Bump-reserve n bytes (align 4096 for GC mmap), zero-filled by
   // fresh/grown memory; explicitly zero reused ranges.
   const reserve = (n, align = 8) => {
@@ -193,7 +213,10 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     // below; this runs after construction). Missing dir answers
     // the errno value, same shape as opfs-fs chdir.
     sa_env_set_current_dir: (ptr, len) => {
-      const p = readStr(ptr, len);
+      const p = pathOf(ptr, len);
+      // A file (or urandom) is ENOTDIR, not ENOENT: conflating
+      // them misleads guest retries (opfs-fs chdir, same shape).
+      if (files.has(p) || p === "/dev/urandom") { host._errno = 20; return 20n; }
       if (!dirs.has(p)) { host._errno = 2; return 2n; }
       cwd = p; return 0n;
     },
@@ -215,7 +238,11 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // wrappers in ocaml-sa bin/main.ml: open status 0 + handle
   // fd+1000000, errno via sa_last_errno; stat 144B kernel struct,
   // 0 or -errno; md5 writes raw 16 bytes; exists 0=yes nonzero=no) ---
-  const dirs = new Set(["/", "/tmp", "/proc", "/etc", "/dev"]);
+  // Intermediate dirs of the seeded files are real dirs too
+  // (opfs-fs seeds them the same way): without them stat of
+  // /proc/self answered ENOENT while /proc/self/environ existed.
+  const dirs = new Set(["/", "/tmp", "/proc", "/etc", "/dev",
+    "/proc/self", "/proc/sys", "/proc/sys/kernel"]);
   const files = new Map([
     ["/proc/self/environ", new Uint8Array(0)],
     ["/proc/sys/kernel/ostype", enc.encode("Linux\n")],
@@ -237,6 +264,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // Parent must be a directory: a file parent is ENOTDIR, a
   // missing one ENOENT (opfs-fs parentErr, same reasoning).
   const parentErr = (path) => {
+    // "" names nothing; its "parent" must not resolve to "/" and
+    // let mkdir("")/open-create("") plant an empty-named entry.
+    if (path === "") return E.ENOENT;
     const par = parentOf(path);
     if (dirs.has(par)) return 0;
     return files.has(par) || par === "/dev/urandom" ? E.ENOTDIR : E.ENOENT;
@@ -269,9 +299,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   };
   Object.assign(host, {
     sa_md5: (data, len, out) => { const digest = MD5(readBytes(data, len)); const [o] = checkRange(out, 16, "md5 out"); mem().set(digest, o); return 0n; },
-    sa_std_fs_exists: (ptr, len) => { const p=readStr(ptr,len); const r=(dirs.has(p)||files.has(p))?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
+    sa_std_fs_exists: (ptr, len) => { const p=pathOf(ptr,len); const r=(dirs.has(p)||files.has(p)||p==="/dev/urandom")?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
     sa_fs_create_dir_mode: (ptr, len, mode) => {
-      const p=readStr(ptr,len);
+      const p=pathOf(ptr,len);
       // An existing file is EEXIST too: adding it to dirs as well
       // would make one path both file and directory.
       if(dirs.has(p)||files.has(p)||p==="/dev/urandom"){setErr(E.EEXIST);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;}
@@ -280,26 +310,34 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       dirs.add(p); writeErr("[fs] mkdir "+p+"\n"); return 0n;
     },
     sa_fs_remove_dir: (ptr, len) => {
-      const p=readStr(ptr,len);
+      const p=pathOf(ptr,len);
       if(files.has(p)||p==="/dev/urandom"){setErr(E.ENOTDIR);return 1n;}
       if(!dirs.has(p)){setErr(E.ENOENT);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;}
       // Root and non-empty dirs refuse; deleting "/" used to
       // succeed and strand every absolute path under it.
       if(p==="/"){setErr(E.EINVAL);return 1n;}
+      // Removing the cwd (or an ancestor) would leave relative
+      // paths resolving inside a directory that no longer
+      // exists; refuse loudly instead of dangling the cwd.
+      if(cwd===p||cwd.startsWith(p+"/")){setErr(E.EINVAL);return 1n;}
       for(const d of dirs) if(d!==p&&parentOf(d)===p){setErr(E.ENOTEMPTY);return 1n;}
       for(const f of files.keys()) if(parentOf(f)===p){setErr(E.ENOTEMPTY);return 1n;}
       dirs.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
     },
     sa_std_fs_remove: (ptr, len) => {
-      const p=readStr(ptr,len);
+      const p=pathOf(ptr,len);
       if(dirs.has(p)){setErr(E.EISDIR);return 1n;}
+      // urandom exists (stat/open/exists all say so) but is not
+      // removable storage: EINVAL, not the ENOENT of a missing
+      // file (opfs-fs remove, same shape).
+      if(p==="/dev/urandom"){setErr(E.EINVAL);return 1n;}
       if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
       writeErr("[fs] remove "+p+"\n"); return 0n;
     },
-    sa_stat: (ptr, len, out) => statInto(readStr(ptr,len), out),
-    sa_lstat: (ptr, len, out) => statInto(readStr(ptr,len), out),
+    sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
+    sa_lstat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
-      const p=readStr(ptr,len); const fl=Number(flags);
+      const p=pathOf(ptr,len); const fl=Number(flags);
       writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
       const isDir=dirs.has(p);
       // Validate the out slot before creating anything or burning

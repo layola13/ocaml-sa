@@ -258,4 +258,42 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   eq(h.mprotect(p, 4096n, 99n), -22n, "mprotect bad prot -EINVAL");
 }
 
+// Path consistency (opfs-fs discipline): relative paths resolve
+// against cwd, ./../trailing slashes collapse, exists agrees
+// with stat/open on urandom, empty paths name nothing, and the
+// cwd cannot be removed out from under relative resolution.
+{
+  const api = fakeApi();
+  const h = makeOcamlSaHost(api, { writeOut: () => {}, writeErr: () => {} });
+  eq(h.sa_std_fs_exists(...put(api, "/dev/urandom")), 0n, "exists urandom agrees with stat/open");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/")), 0n, "exists trailing slash");
+  eq(h.sa_stat(...put(api, "/tmp/"), 16384n), 0, "stat trailing slash");
+  eq(h.sa_stat(...put(api, "/proc/self"), 16384n), 0, "stat seeded intermediate dir");
+  eq(h.sa_env_set_current_dir(...put(api, "tmp")), 0n, "chdir relative");
+  eq(desc(api, h.sa_env_current_dir()), "/tmp", "cwd after relative chdir");
+  eq(h.sa_fs_create_dir_mode(...put(api, "sub"), 0o755n), 0n, "mkdir relative");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/sub")), 0n, "relative mkdir landed under cwd");
+  eq(h.sa_std_fs_exists(...put(api, "sub")), 0n, "exists relative");
+  eq(h.sa_env_set_current_dir(...put(api, "sub")), 0n, "chdir into relative sub");
+  eq(desc(api, h.sa_env_current_dir()), "/tmp/sub", "cwd is absolute, not literal sub");
+  eq(h.sa_env_set_current_dir(...put(api, "..")), 0n, "chdir dotdot");
+  eq(desc(api, h.sa_env_current_dir()), "/tmp", "cwd after dotdot");
+  eq(h.sa_env_set_current_dir(...put(api, ".")), 0n, "chdir dot");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp/../tmp")), 0n, "exists dotdot collapse");
+  eq(h.sa_env_set_current_dir(...put(api, "/proc/meminfo")), 20n, "chdir file ENOTDIR value");
+  eq(h.sa_last_errno(), 20n, "chdir file errno ENOTDIR");
+  eq(h.sa_fs_create_dir_mode(...put(api, ""), 0o755n), 1n, "mkdir empty refused");
+  eq(h.sa_last_errno(), 2n, "mkdir empty ENOENT");
+  eq(h.sa_std_fs_exists(...put(api, "")), 1n, "exists empty nonzero, no empty-named dir planted");
+  eq(h.sa_std_fs_open_options(...put(api, ""), 0n, 0o644n, 0n, 16384n), 1n, "open-create empty refused");
+  eq(h.sa_last_errno(), 2n, "open-create empty ENOENT");
+  eq(h.sa_std_fs_remove(...put(api, "/dev/urandom")), 1n, "remove urandom refused");
+  eq(h.sa_last_errno(), 22n, "remove urandom EINVAL not ENOENT");
+  eq(h.sa_fs_remove_dir(...put(api, "/tmp")), 1n, "rmdir cwd refused");
+  eq(h.sa_last_errno(), 22n, "rmdir cwd EINVAL");
+  eq(h.sa_std_fs_exists(...put(api, "/tmp")), 0n, "cwd dir still exists after refused rmdir");
+  eq(h.sa_env_set_current_dir(...put(api, "/")), 0n, "chdir root");
+  eq(h.sa_fs_remove_dir(...put(api, "tmp/sub")), 0n, "rmdir relative nested");
+}
+
 console.log("host " + n + "/" + n + " ok");
