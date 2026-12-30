@@ -175,6 +175,27 @@ jobs:
             [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }
           done
           grep -q "opencode v2.6.6" "$B/run-version.log"
+          # liftoff-only 对照（2026-12-30 第三轮对账后加）：第三轮
+          # 释放 Buffer 后常驻 179.3MiB、峰值 347.5MiB 发生在 main
+          # 阶段、after main 常驻 259.3MiB。这段 main 期增长大概率
+          # 是 tier-up 编译码缓存；liftoff-only 禁掉 tier-up 同跑
+          # --version，峰值/常驻差即 tier-up 份额，wall 差是代价。
+          # 不开 STREAM_PROBE，保持单变量。失败响亮红，不静默跳过。
+          echo "=== guest --version (liftoff-only) ==="
+          timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \
+            scripts/wasm-ci/run-mem.mjs "$B" --version \
+            > "$B/run-liftoff.log" 2>&1
+          rc=$?
+          echo "run liftoff-only rc=$rc"
+          grep -E "^\[guest\]|^\[result\]|after release bytes" "$B/run-liftoff.log" | head -20 || true
+          {
+            echo "LIFTOFF_ONLY=1"
+            echo "RUN_liftoff_RC=$rc"
+          } >> "$B/readings.env"
+          grep "^\[result\]" "$B/run-liftoff.log" >> "$B/readings.env" || true
+          grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true
+          [ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }
+          grep -q "opencode v2.6.6" "$B/run-liftoff.log"
           cat "$B/readings.env"
 
       - name: 读数进 step summary 并传 artifact
