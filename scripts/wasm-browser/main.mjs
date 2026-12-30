@@ -1,0 +1,226 @@
+// Main-thread probe wiring, pure and node-testable.
+//
+// query.mjs validates the URL, protocol.mjs main -> worker, gate.mjs
+// worker -> main evidence, but index.html itself still trusted its
+// own wiring: getElementById("log") was dereferenced per line, so a
+// missing element threw inside the catch that was reporting the
+// first failure and masked it; JSON.stringify(ev.data) ran before
+// gate.feed, so a BigInt or circular payload killed the handler
+// before the gate ever saw the message and only the timeout spoke;
+// there was no onmessageerror, so a deserialization failure was
+// silence until timeout; a verdict (or timeout, or worker error)
+// never terminated the worker, so a hung or spewing guest kept
+// running and late messages kept growing the DOM after BROWSER_OK /
+// BROWSER_FAIL; postMessage(start) throwing left the timer armed
+// and the worker alive behind a printed failure, and the timer
+// later printed a second verdict; a non-Error throw printed
+// "refused: undefined"; log lines were truncated per line but
+// unbounded in count.
+//
+// Rules, all refusing with SA_BROWSER_MAIN naming the stage, cause
+// kept: injected deps (log sink, Worker constructor, timers) are
+// shape-checked before anything starts; message formatting never
+// throws; exactly one verdict is shown, the timer is cleared and
+// the worker terminated exactly once on every terminal path
+// (verdict, timeout, worker error, messageerror, startup failure);
+// late messages after the verdict are dropped, not logged; the log
+// is capped in lines with the verdict always let through.
+import { makeGate } from "./gate.mjs";
+import { parseProbeQuery } from "./query.mjs";
+
+export const MAX_LOG_LINES = 2000;
+const MAX_LINE_CHARS = 500;
+
+function refuse(message, cause) {
+  const e = new Error("browser main: " + message);
+  e.code = "SA_BROWSER_MAIN";
+  if (cause !== undefined) e.cause = cause;
+  throw e;
+}
+
+// Error text that never reads "undefined": worker error events and
+// non-Error throws both land here.
+export function errText(e) {
+  if (e && typeof e.message === "string" && e.message) return e.message;
+  if (typeof e === "string" && e) return e;
+  if (e === null || e === undefined) return String(e);
+  try { return JSON.stringify(e) ?? String(e); }
+  catch { return String(e); }
+}
+
+// Log sink over a DOM-ish element. A missing or wrong-shaped element
+// refuses here, once, instead of throwing per line inside the
+// failure reporter and masking the original error.
+export function makeLogSink(element) {
+  if (!element || typeof element !== "object" ||
+      typeof element.textContent !== "string")
+    refuse("log element must be an object with string textContent, got " +
+      (element === null ? "null" : typeof element));
+  return (line) => { element.textContent += line + "\n"; };
+}
+
+// One worker message as one bounded log line. Never throws: BigInt
+// and circular payloads format instead of killing the handler
+// before gate.feed.
+export function formatMessage(data) {
+  let line;
+  try {
+    line = JSON.stringify(data,
+      (k, v) => (typeof v === "bigint" ? v.toString() + "n" : v));
+  } catch {
+    line = undefined;
+  }
+  if (line === undefined) line = String(data);
+  return line.length > MAX_LINE_CHARS
+    ? line.slice(0, MAX_LINE_CHARS) +
+      "...[truncated " + line.length + " chars]"
+    : line;
+}
+
+export function startProbe({ search = "", log, WorkerCtor,
+  workerUrl = "./worker.mjs",
+  setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+  maxLogLines = MAX_LOG_LINES } = {}) {
+  if (typeof log !== "function")
+    refuse("log must be a function, got " + typeof log);
+  if (typeof WorkerCtor !== "function")
+    refuse("Worker constructor must be a function, got " +
+      typeof WorkerCtor);
+  if (typeof workerUrl !== "string" || workerUrl.length === 0)
+    refuse("workerUrl must be a non-empty string, got " +
+      JSON.stringify(workerUrl));
+  if (typeof setTimeoutFn !== "function" ||
+      typeof clearTimeoutFn !== "function")
+    refuse("timer functions must be functions");
+  if (!Number.isInteger(maxLogLines) || maxLogLines < 1)
+    refuse("maxLogLines must be a positive integer, got " +
+      JSON.stringify(maxLogLines));
+  if (typeof search !== "string" &&
+      !(search instanceof URLSearchParams))
+    refuse("search must be a string, got " + typeof search);
+
+  let lines = 0, capped = false;
+  const emit = (line, force = false) => {
+    if (!force && lines >= maxLogLines) {
+      if (!capped) {
+        capped = true;
+        log("...[log capped at " + maxLogLines +
+          " lines; further worker messages suppressed]");
+      }
+      return;
+    }
+    lines++;
+    log(line);
+  };
+
+  let worker = null, timer = null, verdict = null, stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer !== null) {
+      try { clearTimeoutFn(timer); } catch { /* verdict stands */ }
+      timer = null;
+    }
+    if (worker) {
+      const w = worker;
+      worker = null;
+      try { w.terminate(); }
+      catch (e) { emit("worker terminate failed: " + errText(e), true); }
+    }
+  };
+  // Exactly one verdict reaches the page; every terminal path
+  // funnels here so timer/worker cleanup cannot be skipped.
+  const finish = (v) => {
+    if (verdict || !v) return verdict;
+    verdict = v;
+    const reasons = Array.isArray(v.reasons) ? v.reasons : [];
+    emit(v.marker + (reasons.length ? " " + reasons.join("; ") : ""),
+      true);
+    stop();
+    return verdict;
+  };
+  const failStart = (stage, e) => {
+    finish({ ok: false, marker: "BROWSER_FAIL",
+      reasons: [stage + " refused: " + errText(e)] });
+    return handle;
+  };
+
+  const handle = {
+    get verdict() { return verdict; },
+    get worker() { return worker; },
+    stop,
+  };
+
+  let probe, gate;
+  try {
+    probe = parseProbeQuery(search);
+    gate = makeGate({ expect: probe.expect });
+  } catch (e) {
+    return failStart("probe setup", e);
+  }
+
+  try {
+    worker = new WorkerCtor(workerUrl, { type: "module" });
+  } catch (e) {
+    return failStart("worker construction (" + workerUrl + ")", e);
+  }
+  if (!worker || typeof worker.postMessage !== "function" ||
+      typeof worker.terminate !== "function") {
+    const junk = worker;
+    if (!junk || typeof junk.terminate !== "function") worker = null;
+    return failStart("worker construction (" + workerUrl + ")",
+      new Error("constructor returned " +
+        (junk === null ? "null" : typeof junk) +
+        " without postMessage/terminate"));
+  }
+
+  const feed = (msg) => {
+    if (verdict) return; // late message after verdict: dropped
+    let v;
+    try { v = gate.feed(msg); }
+    catch (e) {
+      finish({ ok: false, marker: "BROWSER_FAIL",
+        reasons: ["gate refused worker message: " + errText(e)] });
+      return;
+    }
+    if (v) finish(v);
+  };
+
+  worker.onmessage = (ev) => {
+    if (verdict) return;
+    emit(formatMessage(ev && ev.data));
+    feed(ev && ev.data);
+  };
+  worker.onerror = (e) => {
+    if (verdict) return;
+    const where = e && e.filename
+      ? " at " + e.filename + ":" + (e.lineno ?? "?") : "";
+    const message = errText(e && e.message ? e :
+      "worker error event with no message") + where;
+    emit("worker error: " + message);
+    feed({ type: "error", message });
+  };
+  // A message that fails to deserialize never reaches onmessage;
+  // without this it was silence until the timeout verdict.
+  worker.onmessageerror = (e) => {
+    if (verdict) return;
+    const message = "worker message could not be deserialized" +
+      (e && e.data !== undefined ? ": " + formatMessage(e.data) : "");
+    emit("worker messageerror: " + message);
+    feed({ type: "error", message });
+  };
+
+  try {
+    timer = setTimeoutFn(() => finish(gate.timeout()), probe.timeoutMs);
+  } catch (e) {
+    return failStart("timeout arming", e);
+  }
+  try {
+    worker.postMessage(probe.start);
+  } catch (e) {
+    // No armed timer or live worker behind the printed failure,
+    // and no second verdict from the timer later.
+    return failStart("worker start postMessage", e);
+  }
+  return handle;
+}

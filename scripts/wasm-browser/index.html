@@ -4,40 +4,20 @@
 <!-- No SAB: plain static serving is enough, no COOP/COEP headers. -->
 <pre id="log"></pre>
 <script type="module">
-import { makeGate } from "./gate.mjs";
-import { parseProbeQuery } from "./query.mjs";
-const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
+import { startProbe, makeLogSink, errText } from "./main.mjs";
+// All wiring lives in main.mjs (validated deps, one verdict, worker
+// terminated on every terminal path); this page only supplies the
+// real DOM/Worker/timers. If even the log element is missing, the
+// failure still lands somewhere visible instead of masking itself.
 try {
-  // All query parameters validated in query.mjs: junk timeoutMs,
-  // unknown arg/parameter or empty URL refuse SA_BROWSER_QUERY and
-  // land in the catch below as BROWSER_FAIL, never silent defaults.
-  // BROWSER_OK needs opfs-ok + instantiated + exit rc0 + stdout that
-  // actually looks like the answer; rc0 alone used to read green.
-  const probe = parseProbeQuery(location.search);
-  const gate = makeGate({ expect: probe.expect });
-  const show = (v) => { if (v) log(v.marker +
-    (v.reasons.length ? " " + v.reasons.join("; ") : "")); };
-  const timer = setTimeout(
-    () => show(gate.timeout()), probe.timeoutMs);
-  const worker = new Worker("./worker.mjs", { type: "module" });
-  worker.onmessage = (ev) => {
-    // Log line truncated: a spewing guest must not grow the DOM
-    // without bound (gate caps the evidence the same way).
-    const line = JSON.stringify(ev.data) ?? String(ev.data);
-    log(line.length > 500
-      ? line.slice(0, 500) + "...[truncated " + line.length + " chars]"
-      : line);
-    const v = gate.feed(ev.data);
-    if (v) { clearTimeout(timer); show(v); }
-  };
-  worker.onerror = (e) => {
-    const message = e.message || "worker error event with no message";
-    log("worker error: " + message);
-    clearTimeout(timer);
-    show(gate.feed({ type: "error", message }));
-  };
-  worker.postMessage(probe.start);
+  startProbe({
+    search: location.search,
+    log: makeLogSink(document.getElementById("log")),
+    WorkerCtor: Worker,
+  });
 } catch (e) {
-  log("BROWSER_FAIL refused: " + e.message);
+  const line = "BROWSER_FAIL refused: " + errText(e);
+  console.error(line);
+  document.body.textContent += line + "\n";
 }
 </script>

@@ -1,0 +1,230 @@
+// node scripts/wasm-browser/main.test.mjs
+import { startProbe, makeLogSink, formatMessage, errText }
+  from "./main.mjs";
+
+let n = 0, bad = 0;
+const check = (name, cond) => {
+  n++;
+  if (!cond) { bad++; console.log("FAIL", name); }
+};
+const throwsMain = (name, fn) => {
+  try { fn(); check(name, false); }
+  catch (e) { check(name, e && e.code === "SA_BROWSER_MAIN"); }
+};
+
+function fakeEnv(extra = {}) {
+  const lines = [];
+  const timers = [];
+  class FakeWorker {
+    constructor(url, opts) {
+      this.url = url; this.opts = opts;
+      this.posted = []; this.terminated = 0;
+      FakeWorker.last = this;
+    }
+    postMessage(m) { this.posted.push(m); }
+    terminate() { this.terminated++; }
+  }
+  const env = {
+    search: "", lines, timers, FakeWorker,
+    log: (s) => lines.push(s),
+    WorkerCtor: FakeWorker,
+    setTimeoutFn: (fn, ms) => {
+      const t = { fn, ms, cleared: false };
+      timers.push(t);
+      return t;
+    },
+    clearTimeoutFn: (t) => { t.cleared = true; },
+    ...extra,
+  };
+  return env;
+}
+const okStages = (w) => {
+  w.onmessage({ data: { type: "opfs-ok", probe: "opfs-ok",
+    winsize: { cols: 80, rows: 24 }, fsFiles: 1, fsDirs: 1 } });
+  w.onmessage({ data: { type: "instantiated", linearMiB: 54.75 } });
+  w.onmessage({ data: { type: "stdout", s: "opencode v2.6.6\n" } });
+  w.onmessage({ data: { type: "exit", rc: 0, linearMiB: 54.75,
+    linearBeforeMiB: 54.75, persisted: 0 } });
+};
+
+// Happy path: start posted, verdict once, timer cleared, worker
+// terminated exactly once, late messages dropped.
+{
+  const env = fakeEnv();
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  check("worker built module type at default url",
+    w.url === "./worker.mjs" && w.opts.type === "module");
+  check("start message posted once",
+    w.posted.length === 1 && w.posted[0].type === "start" &&
+    w.posted[0].argv[1] === "--version");
+  check("timer armed at query timeout",
+    env.timers.length === 1 && env.timers[0].ms === 120000);
+  okStages(w);
+  check("BROWSER_OK shown", env.lines.at(-1) === "BROWSER_OK");
+  check("verdict ok", h.verdict && h.verdict.ok === true);
+  check("timer cleared and worker terminated once",
+    env.timers[0].cleared && w.terminated === 1);
+  const before = env.lines.length;
+  w.onmessage({ data: { type: "stdout", s: "late" } });
+  w.onerror({ message: "late error" });
+  env.timers[0].fn();
+  check("late message/error/timeout after verdict dropped",
+    env.lines.length === before && w.terminated === 1);
+}
+
+// Timeout verdict terminates the hung worker.
+{
+  const env = fakeEnv({ search: "?timeoutMs=5000" });
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  env.timers[0].fn();
+  check("timeout is BROWSER_FAIL naming missing stages",
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.at(-1).includes("opfs-ok"));
+  check("timeout terminates worker", w.terminated === 1 &&
+    h.verdict.ok === false);
+}
+
+// Worker error and messageerror both reach the gate by name.
+{
+  const env = fakeEnv();
+  startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onerror({ message: "script boom", filename: "worker.mjs",
+    lineno: 12 });
+  check("worker error verdict names message and place",
+    env.lines.at(-1).includes("script boom") &&
+    env.lines.at(-1).includes("worker.mjs:12") &&
+    w.terminated === 1);
+}
+{
+  const env = fakeEnv();
+  startProbe(env);
+  const w = env.FakeWorker.last;
+  check("onmessageerror installed",
+    typeof w.onmessageerror === "function");
+  w.onmessageerror({});
+  check("messageerror verdict instead of silent timeout",
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.at(-1).includes("deserialized") &&
+    w.terminated === 1);
+}
+{
+  const env = fakeEnv();
+  startProbe(env);
+  env.FakeWorker.last.onerror({});
+  check("messageless error event still named, not undefined",
+    env.lines.at(-1).includes("no message") &&
+    !env.lines.at(-1).includes("undefined"));
+}
+
+// Formatting never kills the handler before the gate: BigInt and
+// circular payloads log and still get judged.
+{
+  const env = fakeEnv();
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "exit", rc: 0n } });
+  check("BigInt payload reaches gate and fails there",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.some((l) => l.includes("0n")));
+  check("circular formats", (() => {
+    const c = { type: "x" }; c.self = c;
+    return formatMessage(c).includes("[object Object]");
+  })());
+  check("long line truncated with count",
+    formatMessage({ s: "x".repeat(900) }).includes("truncated"));
+}
+
+// Startup failures: one BROWSER_FAIL, no live worker, no armed
+// timer printing a second verdict.
+{
+  const env = fakeEnv({ search: "?arg=--bogus" });
+  const h = startProbe(env);
+  check("junk query fails before worker construction",
+    env.lines.length === 1 &&
+    env.lines[0].startsWith("BROWSER_FAIL") &&
+    env.FakeWorker.last === undefined && h.verdict.ok === false);
+}
+{
+  const boom = new Error("CSP blocked");
+  const env = fakeEnv({
+    WorkerCtor: class { constructor() { throw boom; } } });
+  startProbe(env);
+  check("worker construction failure named with cause text",
+    env.lines.at(-1).includes("worker construction") &&
+    env.lines.at(-1).includes("CSP blocked") &&
+    env.timers.length === 0);
+}
+{
+  const env = fakeEnv({ WorkerCtor: class {
+    constructor() { this.terminated = 0; FakeJunk.last = this; }
+    terminate() { this.terminated++; }
+  } });
+  function FakeJunk() {}
+  startProbe(env);
+  check("junk worker refused and terminated if possible",
+    env.lines.at(-1).includes("without postMessage/terminate") &&
+    FakeJunk.last.terminated === 1);
+}
+{
+  const env = fakeEnv();
+  env.WorkerCtor = class extends env.FakeWorker {
+    postMessage() { throw new Error("DataCloneError"); }
+  };
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  check("postMessage failure: fail once, worker stopped, timer cleared",
+    env.lines.length === 1 &&
+    env.lines[0].includes("DataCloneError") &&
+    w.terminated === 1 && env.timers[0].cleared);
+  env.timers[0].fn();
+  check("no second verdict from the disarmed timer",
+    env.lines.length === 1 && h.verdict.ok === false);
+}
+
+// Log cap: spew suppressed with one notice, verdict still shown.
+{
+  const env = fakeEnv({ maxLogLines: 3 });
+  startProbe(env);
+  const w = env.FakeWorker.last;
+  for (let i = 0; i < 10; i++)
+    w.onmessage({ data: { type: "stdout", s: "x" } });
+  check("log capped with single notice",
+    env.lines.filter((l) => l.includes("log capped")).length === 1 &&
+    env.lines.length <= 5);
+  w.onmessage({ data: { type: "error", message: "done" } });
+  check("verdict let through past the cap",
+    env.lines.at(-1).startsWith("BROWSER_FAIL"));
+}
+
+// Deps and sink validation refuse SA_BROWSER_MAIN up front.
+throwsMain("missing log refuses", () => startProbe(fakeEnv({ log: null })));
+throwsMain("missing WorkerCtor refuses",
+  () => startProbe(fakeEnv({ WorkerCtor: null })));
+throwsMain("empty workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "" })));
+throwsMain("junk timers refuse",
+  () => startProbe(fakeEnv({ setTimeoutFn: 1 })));
+throwsMain("junk maxLogLines refuses",
+  () => startProbe(fakeEnv({ maxLogLines: 0 })));
+throwsMain("junk search refuses",
+  () => startProbe(fakeEnv({ search: 42 })));
+throwsMain("null log element refuses", () => makeLogSink(null));
+throwsMain("element without textContent refuses",
+  () => makeLogSink({}));
+{
+  const el = { textContent: "" };
+  makeLogSink(el)("hello");
+  check("log sink appends line", el.textContent === "hello\n");
+}
+check("errText never undefined",
+  errText(undefined) === "undefined" &&
+  errText("plain") === "plain" &&
+  errText(new Error("boom")) === "boom" &&
+  errText({ code: 7 }).includes("7"));
+
+console.log(bad ? `main.test FAIL ${bad}/${n}` :
+  `main.test ok ${n}/${n}`);
+process.exit(bad ? 1 : 0);

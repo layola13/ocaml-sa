@@ -188,5 +188,24 @@ Self-test: node scripts/wasm-browser/host-glue.test.mjs (31
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 
+Main thread (browser-index-main-static, 2026-12-30): main.mjs is
+the index.html wiring boundary, extracted from the page. The log
+element is shape-checked once (a missing element used to throw
+inside the catch reporting the first failure and mask it), worker
+message formatting never throws (a BigInt/circular payload used to
+kill onmessage before gate.feed, leaving only the timeout),
+onmessageerror is installed (deserialization failure was silence
+until timeout), exactly one verdict is shown with the timer
+cleared and the worker terminated on every terminal path (verdict,
+timeout, worker error, startup failure — a hung guest no longer
+keeps running behind BROWSER_FAIL, and a failed start postMessage
+leaves no armed timer to print a second verdict), late messages
+after the verdict are dropped, the log is capped in lines with the
+verdict always let through, and non-Error throws no longer print
+"refused: undefined". index.html is now thin wiring supplying the
+real DOM/Worker/timers, with a body-text fallback if even the log
+element is missing. Self-test:
+node scripts/wasm-browser/main.test.mjs (33 checks).
+
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.
