@@ -142,6 +142,24 @@ release dispatch input block and publish step-env keys
 exactly, the probe dispatch bare with no inputs, and the
 probe with: blocks' keys in order.
 
+Fetch/expression shape added 2026-12-31 (next round): the
+pins above say when a workflow runs and what steps it has,
+but not where its code and tools come from -- a clone URL
+pointing at another owner's fork, an extra apt package, a
+new ${{ }} expression interpolating an unreviewed context
+into a run block, a curl|sh fetch, or a GITHUB_ENV write
+persisting a variable into later steps would all run while
+every structural pin stayed green.  Red probe: ci clone
+owner swapped, curl added to ci's apt list, and a
+github.actor expression added to a probe run block, audit
+stayed 79/79 green.  Now pinned exactly per workflow: the
+expression inventory, clone lines (URL, blob filter, target
+dir) and checkout pins with their HEAD assertions, the
+apt-get update/install package lists, no curl/wget/npm/pip/
+opam/gem/yarn/pnpm command at line start, GITHUB_STEP_SUMMARY
+write counts with no GITHUB_ENV/OUTPUT/PATH anywhere, and
+the B build-dir assignment form and count.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -642,6 +660,67 @@ check("probe with keys exactly node-version, then artifact "
       == ["node-version", "name", "path", "if-no-files-found",
           "retention-days"],
       repr(re.findall(r"^          ([a-z-]+):", probe, re.M)))
+
+# Fetch/expression shape (2026-12-31): see docstring.
+SCI = "git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git"
+OCOC = "git clone --filter=blob:none https://github.com/layola13/ococ.git"
+APT = ["sudo apt-get update",
+       "sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \\"]
+for label, code, exprs, clones, checkouts, apt_tail, summary, b in (
+        ("ci", ci_code, [],
+         [SCI + " ../ocaml-sci-81e801c"],
+         ['git checkout "$BACKEND_SHA"'],
+         ["libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3"],
+         0, []),
+        ("ococ-release", rel_code,
+         ["${{ secrets.GITHUB_TOKEN }}",
+          "${{ inputs.release_tag || github.ref_name }}"],
+         [SCI + " ../ocaml-sci-81e801c", OCOC + ' "$B/ococ"'],
+         ['git checkout "$BACKEND_SHA"', 'git checkout "$OCOC_SHA"',
+          'test "$(git rev-list -n 1 "$OCOC_TAG")" = "$OCOC_SHA"'],
+         ["libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \\",
+          "xz-utils time"],
+         1, ['B="$RUNNER_TEMP/ococ-build"'] * 7),
+        ("ococ-wasm-v2-probe", probe_code,
+         ["${{ runner.temp }}"] * 6,
+         [SCI + ' "$B/ocaml-sci"', OCOC + ' "$B/ococ"'],
+         ['git checkout "$BACKEND_SHA"',
+          'git -C "$B/ococ" checkout "$OCOC_SHA"',
+          'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"'],
+         ["libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 time"],
+         1, ['B="$RUNNER_TEMP/wasm-build"'] * 6)):
+    check("%s expressions exactly %s" % (label, exprs),
+          re.findall(r"\$\{\{[^}]*\}\}", code) == exprs,
+          repr(re.findall(r"\$\{\{[^}]*\}\}", code)))
+    check("%s clone lines exactly the pinned layola13 repos" % label,
+          [line.strip() for line in code.splitlines()
+           if "git clone" in line] == clones,
+          repr([line.strip() for line in code.splitlines()
+                if "git clone" in line]))
+    check("%s checkouts pinned with HEAD assertions" % label,
+          all(line in code for line in checkouts)
+          and len(re.findall(r"git (?:-C \"\$B/ococ\" )?checkout",
+                             code))
+          == len([c for c in checkouts if "checkout" in c]),
+          repr(checkouts))
+    check("%s apt package list exactly" % label,
+          [line.strip() for line in code.splitlines()
+           if "apt-get" in line
+           or line.strip().startswith(("libstdlib", "xz-utils"))]
+          == APT + apt_tail,
+          repr([line.strip() for line in code.splitlines()
+                if "apt-get" in line]))
+    check("%s no other fetch/install command, summary/env writes"
+          " exactly" % label,
+          not re.findall(
+              r"^\s+(?:sudo )?(?:curl|wget|npm|pip3?|opam install|"
+              r"gem|yarn|pnpm)\b", code, re.M)
+          and code.count("GITHUB_STEP_SUMMARY") == summary
+          and not any(v in code for v in
+                      ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH")))
+    check("%s B build-dir assignments exactly" % label,
+          re.findall(r'B="[^"]+"', code) == b,
+          repr(re.findall(r'B="[^"]+"', code)))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
