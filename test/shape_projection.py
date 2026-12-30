@@ -30,6 +30,10 @@ import subprocess
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(HERE, "test", "_work_shape_projection")
+# harness builds plus the 13 projection cases: the total is
+# pinned so a dropped case fails the gate instead of passing
+# it with fewer constraints on the splice projection.
+EXPECTED_TOTAL = 14
 passed, failed = 0, []
 
 
@@ -202,6 +206,11 @@ def main():
               "eq=%s state=%s %s" % (
                   r1.stdout == r2.stdout, state,
                   [l for l in err.splitlines() if "dce" in l]))
+    if passed + len(failed) != EXPECTED_TOTAL:
+        failed.append("case total %d != %d"
+                      % (passed + len(failed), EXPECTED_TOTAL))
+        print("FAIL case total %d != %d"
+              % (passed + len(failed) - 1, EXPECTED_TOTAL))
     print("shape-projection: %d passed, %d failed"
           % (passed, len(failed)))
     return 1 if failed else 0
