@@ -37,6 +37,13 @@ Pinned, 2026-12-31:
   runs printing the literal then 42, exit 0;
 - failure shape: readable-names FAIL list and exit 1,
   success summary with byte and line counts;
+- check total pinned: EXPECTED_TOTAL = 31 (5 LONG absent
+  + 14 SHORT absent + L_XO/v_b 2 + 5 LONG present + line
+  count/larger/literal/no-idx 4 + separate build/run 1),
+  counted at 10 sites, mismatch joins problems and exits 1
+  (red probe 2026-12-31: shrinking the SHORT loop by one
+  left the runtime itself with no count to trip; only this
+  audit turned red);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/readable_names_surface_audit.py
@@ -177,6 +184,12 @@ check("success summary exact",
           'build runs"' in code
       and "return 0" in code
       and code[-1] == "sys.exit(main())")
+check("check total gate exact",
+      "EXPECTED_TOTAL = 31" in code
+      and code.count("checks += 1") == 10
+      and "checks = 0" in code
+      and "if checks != EXPECTED_TOTAL:" in code
+      and 'problems.append("check total %d != %d"' in code)
 check("README scripts index lists this audit",
       "scripts/readable_names_surface_audit.py"
       in read("README.md"))
