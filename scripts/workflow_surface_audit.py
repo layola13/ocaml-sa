@@ -243,6 +243,28 @@ carrying a substitution in order, the $( and $(( counts
 (markdown in notes/summary only, never a shell substitution
 shape change), and no [[ or bare (( arithmetic command.
 
+Control-flow shape added 2026-12-31 (next round): the pins
+above cover captured values, but not the branches and loops
+deciding whether a step's work happens at all -- the release
+sampler's while loop, compile()'s return code, the
+create-vs-upload branch on gh release view, the probe's
+test_wasm executable check, its --version/--help loop list,
+and the readings.env presence check could all flip while
+every earlier pin stayed green (the FN_LIMIT_USED comparison
+and the tag case pattern were caught only incidentally, by
+the notes-consumed check and the bar count).  Red probe:
+while : to while false, return $rc to return 0, gh release
+view negated, the probe loop's --help swapped to a second
+--version, and the readings check negated, audit stayed
+145/145 green.  Now pinned exactly per workflow: the
+control lines in order (if/elif/else/fi, for/while/done,
+case arm and esac, return, the function definition, and the
+YAML if:/if-no-files-found lines the same shape catches),
+the keyword counts (YAML if: included, so a shell keyword
+added mid-line also goes red), and the function definition
+and call-site inventory, with no break/continue/until/
+function keyword anywhere.
+
 Run: python3 scripts/workflow_surface_audit.py
 """
 import os
@@ -1155,6 +1177,85 @@ for label, code, lines, subst, arith, backticks in (
           and code.count("((") == arith,
           repr([line.strip() for line in code.splitlines()
                 if "$(" in line]))
+
+# Control-flow shape (2026-12-31): see docstring.
+CONTROL_RE = re.compile(
+    r"^(?:- )?\(?\s*(?:if|elif|else|fi|for|while|until|done|"
+    r"case|esac|break|continue|return)\b"
+    r"|^[a-z_]+\(\)\s*\{|;;$")
+CONTROL_KW = ["if", "then", "else", "elif", "fi", "for",
+              "while", "until", "do", "done", "case", "esac",
+              "break", "continue", "return", "function"]
+REL_CONTROL = [
+    '( while :; do',
+    'done > "$B/mem-samples.txt" ) &',
+    'compile() {  # $1=日志名 $2=FN_LIMIT（空=默认）',
+    'if [ -n "$limit" ]; then export OCAML_SA_FN_LIMIT="$limit";'
+    ' else unset OCAML_SA_FN_LIMIT; fi',
+    'return $rc',
+    'if compile compile-default ""; then',
+    'elif grep -q "still has .* lines after splitting"'
+    ' "$B/compile-default.log"; then',
+    'else',
+    'fi',
+    'if [ "$FN_LIMIT_USED" = 4900 ]; then',
+    'else',
+    'fi',
+    'case "$TAG" in',
+    '*[!A-Za-z0-9._-]*|"") echo "标签不合法：$TAG" >&2; exit 2 ;;',
+    'esac',
+    'if gh release view "$TAG" --repo "$GITHUB_REPOSITORY"'
+    ' >/dev/null 2>&1; then',
+    'else',
+    'fi',
+    'if: always()',
+]
+PROBE_CONTROL = [
+    'if [ -x _build/default/test/test_wasm.exe ]; then',
+    'else',
+    'fi',
+    'for args in "--version" "--help"; do',
+    'done',
+    'if: always()',
+    'if [ -s "$B/readings.env" ]; then',
+    'else',
+    'fi',
+    'if [ $account_rc -ne 0 ] && grep -qE'
+    ' "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1"'
+    ' "$B/readings.env" 2>/dev/null; then',
+    'fi',
+    '- if: always()',
+    'if-no-files-found: error',
+]
+for label, code, lines, counts, defs, calls in (
+        ("ci", ci_code, [], [0] * 16, [], []),
+        ("ococ-release", rel_code, REL_CONTROL,
+         [5, 5, 4, 1, 4, 0, 1, 0, 1, 1, 1, 1, 0, 0, 1, 0],
+         ["compile"],
+         ['if compile compile-default ""; then',
+          'compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部：";'
+          ' tail -n 40 "$B/compile-4900.log"; exit 1; }']),
+        ("ococ-wasm-v2-probe", probe_code, PROBE_CONTROL,
+         [6, 3, 2, 0, 3, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],
+         [], [])):
+    stripped = [line.strip() for line in code.splitlines()]
+    check("%s control lines exactly" % label,
+          [s for s in stripped if CONTROL_RE.search(s)] == lines,
+          repr([s for s in stripped if CONTROL_RE.search(s)]))
+    check("%s control keyword counts exactly" % label,
+          [len(re.findall(r"\b%s\b" % kw, code))
+           for kw in CONTROL_KW] == counts,
+          repr([len(re.findall(r"\b%s\b" % kw, code))
+                for kw in CONTROL_KW]))
+    check("%s function definitions and call sites exactly" % label,
+          re.findall(r"^\s+([a-z_]+)\(\)\s*\{", code, re.M) == defs
+          and [s for s in stripped
+               if any(re.search(r"\b%s\s" % d, s)
+                      and not s.startswith(d + "()")
+                      for d in defs)] == calls,
+          repr((re.findall(r"^\s+([a-z_]+)\(\)\s*\{", code, re.M),
+                [s for s in stripped
+                 if any(re.search(r"\b%s\s" % d, s) for d in defs)])))
 
 check("README scripts index lists this audit",
       "scripts/workflow_surface_audit.py" in readme)
