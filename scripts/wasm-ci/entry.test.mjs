@@ -74,6 +74,41 @@ ok((workflow.match(/STREAM_PROBE=1 timeout/g) || []).length === 1,
 ok((workflow.match(/MODULE_PROBE=1 timeout/g) || []).length === 2,
   "MODULE_PROBE=1 prefixes exactly the two module runs");
 
+// Workflow <-> readings-account shape pin: every KEY= the
+// workflow echoes into readings.env is one readings-account
+// validates (INT_SCALARS / SHA_SCALARS / TEST_WASM_RC / RUN_*_RC
+// / markers), and no validated key is missing from the workflow.
+// A renamed or invented key on either side breaks this, not a
+// CI round. RUN_${name}_RC expands to version/help in the loop.
+const echoKeys = new Set(
+  [...workflow.matchAll(/echo "([A-Z][A-Za-z0-9_]*)=/g)].map((m) => m[1]));
+echoKeys.delete("RUN_"); // RUN_${name}_RC template, expanded below
+echoKeys.delete("ACCOUNT_RC"); // appended to account.txt, not readings
+for (const k of ["RUN_version_RC", "RUN_help_RC"]) echoKeys.add(k);
+const readingsKeys = [
+  "RUNNER_NPROC", "RUNNER_MEM_MIB", "FRONTEND_SHA", "BACKEND_SHA",
+  "OCOC_SHA", "BACKEND_BUILD_WALL_S", "TEST_WASM_RC",
+  "SRC_ML_COUNT", "FRONTEND_WALL_S", "FRONTEND_MAX_RSS_KB",
+  "SA_BYTES", "BACKEND_WALL_S", "BACKEND_MAX_RSS_KB", "WASM_BYTES",
+  "WASM_GZIP_BYTES", "GLUE_BYTES", "RUN_version_RC", "RUN_help_RC",
+  "LIFTOFF_ONLY", "RUN_liftoff_RC", "MODULE_PROBE", "RUN_module_RC",
+  "MODULE_LIFTOFF", "RUN_module_liftoff_RC",
+];
+ok(JSON.stringify([...echoKeys].sort()) ===
+   JSON.stringify([...readingsKeys].sort()),
+  "workflow readings.env keys match readings-account shape, got " +
+  [...echoKeys].sort().join(","));
+// Evidence greps feeding readings.env are line-anchored: guest
+// output is [guest]-prefixed, so an unanchored phrase grep would
+// haul a guest line containing the phrase into the evidence file.
+const evidenceGreps = workflow.split("\n")
+  .filter((l) => l.includes("grep") && l.includes('>> "$B/readings.env"'));
+ok(evidenceGreps.length === 9,
+  "nine evidence greps feed readings.env, got " + evidenceGreps.length);
+for (const l of evidenceGreps)
+  ok(/grep "\^\\\[(result|mem)\\\]/.test(l),
+    "evidence grep is anchored: " + l.trim());
+
 // The stream-probe child spawn keeps --expose-gc and a timeout:
 // without the timeout a hung compile hangs the whole probe step
 // with no evidence line at all.

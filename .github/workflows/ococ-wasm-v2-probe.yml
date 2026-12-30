@@ -43,6 +43,8 @@ jobs:
             echo "RUNNER_NPROC=$(nproc)"
             echo "RUNNER_MEM_MIB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)"
             echo "FRONTEND_SHA=$(git rev-parse HEAD)"
+            echo "BACKEND_SHA=$BACKEND_SHA"
+            echo "OCOC_SHA=$OCOC_SHA"
           } > "$RUNNER_TEMP/wasm-build/readings.env"
           cat "$RUNNER_TEMP/wasm-build/readings.env"
 
@@ -172,8 +174,8 @@ jobs:
             grep -E "^\[guest\]|^\[result\]|^\[mem\] linear|nonzero" "$B/run-$name.log" | head -20 || true
             echo "RUN_${name}_RC=$rc" >> "$B/readings.env"
             grep "^\[result\]" "$B/run-$name.log" >> "$B/readings.env" || true
-            grep "stream compile" "$B/run-$name.log" >> "$B/readings.env" || true
-            grep "after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true
+            grep "^\[mem\] stream compile" "$B/run-$name.log" >> "$B/readings.env" || true
+            grep "^\[mem\] after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true
             [ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }
           done
           grep -q "opencode v2.6.6" "$B/run-version.log" || { tail -n 30 "$B/run-version.log"; exit 1; }
@@ -195,7 +197,7 @@ jobs:
             echo "RUN_liftoff_RC=$rc"
           } >> "$B/readings.env"
           grep "^\[result\]" "$B/run-liftoff.log" >> "$B/readings.env" || true
-          grep "after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true
+          grep "^\[mem\] after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }
           grep -q "opencode v2.6.6" "$B/run-liftoff.log" || { tail -n 30 "$B/run-liftoff.log"; exit 1; }
           # MODULE_PROBE 全程流式实例化（2026-12-30 第四轮对账后
@@ -218,7 +220,7 @@ jobs:
             echo "RUN_module_RC=$rc"
           } >> "$B/readings.env"
           grep "^\[result\]" "$B/run-module.log" >> "$B/readings.env" || true
-          grep "after release bytes" "$B/run-module.log" >> "$B/readings.env" || true
+          grep "^\[mem\] after release bytes" "$B/run-module.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }
           grep -q "opencode v2.6.6" "$B/run-module.log" || { tail -n 30 "$B/run-module.log"; exit 1; }
           # 组合跑 module+liftoff（2026-12-30 预接）：服务器版配方
@@ -239,7 +241,7 @@ jobs:
             echo "RUN_module_liftoff_RC=$rc"
           } >> "$B/readings.env"
           grep "^\[result\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
-          grep "after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
+          grep "^\[mem\] after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true
           [ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }
           grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }
           cat "$B/readings.env"

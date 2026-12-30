@@ -63,6 +63,10 @@ INT_SCALARS = {
     "BACKEND_BUILD_WALL_S", "BACKEND_WALL_S", "BACKEND_MAX_RSS_KB",
     "WASM_BYTES", "WASM_GZIP_BYTES", "GLUE_BYTES",
 }
+# Provenance SHAs the workflow pins (frontend HEAD, backend and
+# ococ env pins): a crossed or truncated row must not print as
+# provenance. All three are full git SHAs.
+SHA_SCALARS = {"FRONTEND_SHA", "BACKEND_SHA", "OCOC_SHA"}
 RUN_RC_KEY = {
     "version": "RUN_version_RC", "help": "RUN_help_RC",
     "liftoff": "RUN_liftoff_RC", "module": "RUN_module_RC",
@@ -333,6 +337,11 @@ def parse(text):
                 raise AccountError(
                     f"scalar {key}={val!r} is not a non-negative "
                     "integer; broken evidence, not a reading")
+            if key in SHA_SCALARS and not re.fullmatch(
+                    r"[0-9a-f]{40}", val):
+                raise AccountError(
+                    f"scalar {key}={val!r} is not a full git SHA; "
+                    "provenance row broken")
             if key == "TEST_WASM_RC" and not (
                     (val.isdigit() and len(val) <= 10 and int(val) <= 255)
                     or val == "no-exe"):
@@ -667,9 +676,19 @@ def self_test():
                                      "TEST_WASM_RC=no-exe"))
     expect("WARNING TEST_WASM_RC=no-exe" in warned,
            "backend suite failure warned, not silent")
-    prov = account("FRONTEND_SHA=abc123\nSA_BYTES=5\n" + FIXTURE)
-    expect("FRONTEND_SHA=abc123" in prov and "SA_BYTES=5" in prov,
+    sha = "a" * 40
+    prov = account(f"FRONTEND_SHA={sha}\nBACKEND_SHA={sha}\n"
+                   f"OCOC_SHA={sha}\nSA_BYTES=5\n" + FIXTURE)
+    expect(f"FRONTEND_SHA={sha}" in prov
+           and f"BACKEND_SHA={sha}" in prov
+           and f"OCOC_SHA={sha}" in prov and "SA_BYTES=5" in prov,
            "provenance scalars printed, not dropped")
+    expect_error("FRONTEND_SHA=banana\n" + FIXTURE,
+                 "non-SHA FRONTEND_SHA provenance")
+    expect_error("BACKEND_SHA=" + "a" * 39 + "\n" + FIXTURE,
+                 "truncated BACKEND_SHA provenance")
+    expect_error("OCOC_SHA=" + "A" * 40 + "\n" + FIXTURE,
+                 "uppercase OCOC_SHA is not the pinned shape")
     zero_wall = account(FIXTURE.replace("wallMs=2114", "wallMs=0"))
     expect("(n/a)" in zero_wall, "wallMs=0 ratio is n/a, not crash")
     # Stream probe failure legitimately makes the process rc 1
