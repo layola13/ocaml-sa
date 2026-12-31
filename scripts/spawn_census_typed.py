@@ -29,14 +29,76 @@ import os
 import sys
 
 
+def _is_int(v):
+    return type(v) is int
+
+
+def _check_record(path, lineno, r):
+    # The producer (bin/spawn_plan.ml site_to_json) emits one fixed
+    # shape. Anything else is a torn or crossed census file, and
+    # counting it anyway lies in the review numbers: a string
+    # reasons field used to count per character, and hit=true
+    # beside reasons double-counted a site the producer calls a
+    # fallback (hit is reasons=[] and a plan, there). Refuse by
+    # file and line instead of traceback or silent miscount.
+    def bad(what):
+        raise SystemExit("%s:%d: census record %s; refusing to count "
+                         "a record the producer cannot emit"
+                         % (path, lineno, what))
+    if not isinstance(r, dict):
+        bad("is not an object")
+    for field, ok in (("rule", _is_int), ("enabled", lambda v: type(v) is bool),
+                      ("unit", lambda v: isinstance(v, str)),
+                      ("file", lambda v: isinstance(v, str)),
+                      ("line", _is_int), ("col", _is_int),
+                      ("hit", lambda v: type(v) is bool)):
+        if field not in r or not ok(r[field]):
+            bad("has no valid %s" % field)
+    if not isinstance(r.get("reasons"), list) \
+            or not all(isinstance(x, str) for x in r["reasons"]):
+        bad("has reasons that is not a list of strings")
+    plan = r.get("plan", "missing")
+    if plan is not None:
+        if not isinstance(plan, dict):
+            bad("has plan that is neither null nor an object")
+        if not isinstance(plan.get("stdio"), list) \
+                or not all(isinstance(x, str) for x in plan["stdio"]):
+            bad("has plan.stdio that is not a list of strings")
+        if not isinstance(plan.get("close"), list):
+            bad("has plan.close that is not a list")
+        if plan.get("cwd") is not None \
+                and not isinstance(plan.get("cwd"), str):
+            bad("has plan.cwd that is neither null nor a string")
+        if type(plan.get("setsid")) is not bool:
+            bad("has no valid plan.setsid")
+        if not _is_int(plan.get("flags")):
+            bad("has no valid plan.flags")
+        # plan.exec is null when the child has no exec yet; that
+        # is a producer shape, not corruption.
+        exe = plan.get("exec", "missing")
+        if exe is not None and not (isinstance(exe, dict)
+                                    and isinstance(exe.get("kind"), str)):
+            bad("has plan.exec that is neither null nor an object "
+                "with a kind")
+    if r["hit"] and (r["reasons"] or plan is None):
+        bad("claims hit with reasons or without a plan")
+
+
 def load(path):
     sites = {}
     with open(path) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except ValueError as e:
+                raise SystemExit("%s:%d: census line is not JSON (%s); "
+                                 "a torn line would count as a call "
+                                 "site that does not exist"
+                                 % (path, lineno, e))
+            _check_record(path, lineno, r)
             # A vendored unit can be checked in more than one
             # process. The site is the identity, and two records of
             # one site that disagree would be a recognizer bug worth
@@ -92,7 +154,8 @@ def main():
         if s["plan"]:
             p = s["plan"]
             plan = " [%s stdio=%s close=%d cwd=%s setsid=%s flags=%d]" % (
-                p["exec"]["kind"], "/".join(p["stdio"]), len(p["close"]),
+                p["exec"]["kind"] if p["exec"] else "-",
+                "/".join(p["stdio"]), len(p["close"]),
                 p["cwd"] or "-", p["setsid"], p["flags"])
         print("  %s:%d %s %s%s" % (
             name, s["line"], "HIT" if s["hit"] else "   ",

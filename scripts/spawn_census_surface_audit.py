@@ -57,6 +57,9 @@ Pinned, 2026-12-31:
   col with differing-duplicate warning to stderr, blank
   lines skipped, sorted by file/line/col;
 - typed distribution counts every reason per site;
+- typed record shape: torn JSON, non-object, string reasons
+  and hit-with-reasons refused by file:line, plan.exec null
+  (a producer shape) displays instead of crashing;
 - typed main arguments exact (census, --previous, --root,
   --only), only-filter applied to current and previous,
   rule/enabled line, sites/units/hits/fallbacks/plans line,
@@ -258,7 +261,7 @@ check("typed headline numbers and plan shape exact",
       'hits = [s for s in sites if s["hit"]]' in tcode
       and 'plans = [s for s in sites if s["plan"]]' in tcode
       and any('len({s["unit"] for s in sites})' in l for l in tcode)
-      and 'p["exec"]["kind"], "/".join(p["stdio"]), len(p["close"]),' in tcode
+      and 'p["exec"]["kind"] if p["exec"] else "-",' in tcode
       and any('name[len(a.root):].lstrip("/")' in l for l in tcode)
       and any('"HIT" if s["hit"] else "   ",' in l for l in tcode))
 check("typed R10 increment signs and deltas exact",
@@ -269,6 +272,13 @@ check("typed R10 increment signs and deltas exact",
       and any('"  %-24s %+d" % (reason, now[reason] - before[reason])'
               in l for l in tcode)
       and "sys.exit(main())" in tcode)
+check("typed record shape refused by file and line, exec null legal",
+      "def _check_record(path, lineno, r):" in tcode
+      and 'bad("has reasons that is not a list of strings")' in tcode
+      and 'bad("claims hit with reasons or without a plan")' in tcode
+      and "for lineno, line in enumerate(f, 1):" in tcode
+      and "_check_record(path, lineno, r)" in tcode
+      and any("census line is not JSON" in l for l in tcode))
 check("README scripts index lists this audit",
       "scripts/spawn_census_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",
