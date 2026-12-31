@@ -302,6 +302,22 @@ export function formatResultLine(f) {
         MAX_READING_MIB + "MiB");
     parts.push(name + "=" + v.toFixed(digits));
   }
+  // Whole pages, as on the browser side (contract/gate/worker-run):
+  // linear memory grows in 64KiB pages, so linearMiB is a multiple
+  // of 0.0625 and at least one page; nonzeroMiB counts whole pages
+  // inside it (nzPages * 0.0625, 0 legitimately), so a fractional
+  // page or a nonzero account larger than linear itself is forged
+  // or broken evidence, not a reading.
+  if (f.linearMiB < 0.0625 || !Number.isInteger(f.linearMiB * 16))
+    throw ciFail("result", "linearMiB=" + String(f.linearMiB) +
+      " is not a whole number of 64KiB wasm pages");
+  if (!Number.isInteger(f.nonzeroMiB * 16))
+    throw ciFail("result", "nonzeroMiB=" + String(f.nonzeroMiB) +
+      " is not a whole number of 64KiB wasm pages");
+  if (f.nonzeroMiB > f.linearMiB)
+    throw ciFail("result", "nonzeroMiB=" + String(f.nonzeroMiB) +
+      " exceeds linearMiB=" + String(f.linearMiB) +
+      "; nonzero pages are a subset of linear memory");
   if (!Number.isInteger(f.wallMs) || f.wallMs < 0 || f.wallMs > MAX_WALL_MS)
     throw ciFail("result", "wallMs=" + String(f.wallMs) +
       " is not an integer within 0.." + MAX_WALL_MS);

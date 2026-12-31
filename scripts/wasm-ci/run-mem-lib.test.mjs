@@ -167,7 +167,9 @@ ok(thrownMessage(undefined) === "undefined", "undefined throw named");
 // [result] line: exact shape readings-account.py parses.
 const line = formatResultLine({
   guestArgs: ["--version"], inputMode: "module", exit: 0,
-  linearMiB: 54.75, nonzeroMiB: 14.13, nodeMaxRssMiB: 416.2,
+  // nonzeroMiB raw is nzPages * 0.0625 (14.125); the line's
+  // toFixed(2) rendering is what reads 14.13.
+  linearMiB: 54.75, nonzeroMiB: 14.125, nodeMaxRssMiB: 416.2,
   rssAfterReleaseMiB: 320.2, rssAfterMainMiB: 330.0, heapUsedMiB: 20.0,
   externalMiB: 60.0, arrayBuffersMiB: 55.0, wallMs: 1608,
 });
@@ -208,6 +210,19 @@ for (const k of ["linearMiB", "nodeMaxRssMiB", "rssAfterReleaseMiB",
 ok(formatResultLine({ ...base, nonzeroMiB: 0, externalMiB: 0,
   arrayBuffersMiB: 0 }).includes("nonzeroMiB=0.00"),
   "legitimate zero readings still pass");
+// Whole pages, as on the browser side: fractional-page or sub-page
+// linear, fractional-page nonzero, and nonzero larger than linear
+// itself are impossible accounts.
+throwsCi(() => formatResultLine({ ...base, linearMiB: 54.76,
+  nonzeroMiB: 14.125 }), "result", "fractional-page linearMiB refuses");
+throwsCi(() => formatResultLine({ ...base, linearMiB: 0.03,
+  nonzeroMiB: 0 }), "result", "sub-page linearMiB refuses");
+throwsCi(() => formatResultLine({ ...base, linearMiB: 54.75,
+  nonzeroMiB: 14.13 }), "result", "fractional-page nonzeroMiB refuses");
+throwsCi(() => formatResultLine({ ...base, linearMiB: 54.75,
+  nonzeroMiB: 60 }), "result", "nonzeroMiB above linearMiB refuses");
+ok(formatResultLine({ ...base, linearMiB: 0.0625, nonzeroMiB: 0.0625 })
+  .includes("linearMiB=0.06"), "one whole page still passes");
 
 // Body boundary: forged evidence lines, stage naming, maxRSS
 // units, guest prefixing, stream-probe child output.
@@ -349,7 +364,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 152;
+const EXPECTED_CHECKS = 157;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
