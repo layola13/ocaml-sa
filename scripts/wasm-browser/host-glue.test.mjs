@@ -51,6 +51,21 @@ throws("junk env value refuses",
     { ...goodOpts(), env: { HOME: 42 } }));
 throws("null opts refuses",
   () => createHost(() => coreHost(), () => null, null));
+// Exact opts whitelist: a typo'd field used to pass straight
+// through to the factory and the host ran with defaults; terminal
+// was unchecked, so a string was accepted as the terminal flag.
+throws("typo opts field refuses by name",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), termianl: true }));
+throws("unknown opts field refuses",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), writeout: () => {} }));
+throws("string terminal refuses",
+  () => createHost(() => coreHost(), () => null,
+    { ...goodOpts(), terminal: "yes" }));
+check("terminal true passes",
+  typeof createHost(() => coreHost(), () => null,
+    { ...goodOpts(), terminal: true }).sys_exit === "function");
 throws("non-function getApi refuses",
   () => createHost(() => coreHost(), null, goodOpts()));
 throws("non-function factory refuses",

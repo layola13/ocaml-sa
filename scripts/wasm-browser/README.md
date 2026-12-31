@@ -216,8 +216,11 @@ node scripts/wasm-browser/opfs-fs.test.mjs (653 checks).
 Host/glue injection (browser-host-glue-static, 2026-12-30):
 host-glue.mjs validates what crosses the boundary when the entry
 functions contract.mjs checked are actually called. The opts the
-worker injects (callbacks, argv, env) are shape-checked before the
-host factory runs; makeFs is wrapped so the FS externs table is
+worker injects are shape-checked before the host factory runs,
+with an exact field whitelist (argv/env/terminal plus the seven
+callbacks) so a typo like termianl refuses by name instead of
+passing through to host defaults, and terminal must be a boolean;
+makeFs is wrapped so the FS externs table is
 validated (non-empty, every value a function) before host.mjs
 Object.assigns it — a junk table previously installed nothing and
 left the guest on stub externs silently. The created host must be
@@ -229,7 +232,7 @@ named together. instantiateSaWasm is awaited under its stage name
 and a junk api return (no instance.exports, no main) refuses
 there instead of surfacing as a linear-memory read error. All
 refusals are SA_BROWSER_HOST with the original error as cause.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (31
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (35
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 

@@ -16,9 +16,14 @@
 //
 // Rules, all refusing with SA_BROWSER_HOST naming the stage and the
 // offending piece, original error kept as cause:
-// - opts callbacks the worker injects must be functions when present,
-//   argv an array of strings, env an object of strings: a malformed
-//   injection fails here, not inside the host at first use.
+// - opts fields are an exact whitelist (argv/env/terminal plus the
+//   seven callbacks): an unknown field refuses by name, because a
+//   typo like termianl/writeout otherwise passed straight through
+//   to the factory and the host silently ran with its defaults.
+//   Callbacks must be functions when present, argv an array of
+//   strings, env an object of strings, terminal a boolean: a
+//   malformed injection fails here, not inside the host at first
+//   use (terminal was not checked at all, so "yes" was accepted).
 // - makeFs is wrapped so its externs return is validated (non-empty
 //   object, every value a function) before host.mjs assigns it.
 // - the created host must be a non-empty object whose values are
@@ -45,11 +50,17 @@ const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 
 const OPT_CALLBACKS = ["writeOut", "writeErr", "readStdin",
   "unreadStdin", "winsize", "sleepMs", "makeFs"];
+const OPT_FIELDS = ["argv", "env", "terminal", ...OPT_CALLBACKS];
 
 function checkOpts(opts, where) {
   if (!isObject(opts))
     refuse(where + " opts must be an object, got " +
       (opts === null ? "null" : typeof opts));
+  for (const k of Object.keys(opts))
+    if (!OPT_FIELDS.includes(k))
+      refuse(where + " opts has unknown field " +
+        JSON.stringify(k) + "; known fields are " +
+        OPT_FIELDS.join(", "));
   for (const k of OPT_CALLBACKS)
     if (opts[k] !== undefined && typeof opts[k] !== "function")
       refuse(where + " opts." + k + " must be a function, got " +
@@ -64,6 +75,10 @@ function checkOpts(opts, where) {
        Object.values(opts.env).some((v) => typeof v !== "string")))
     refuse(where + " opts.env must be an object of strings, got " +
       JSON.stringify(opts.env));
+  if (opts.terminal !== undefined &&
+      typeof opts.terminal !== "boolean")
+    refuse(where + " opts.terminal must be a boolean, got " +
+      JSON.stringify(opts.terminal));
 }
 
 // The externs table makeFs hands back for Object.assign into the
