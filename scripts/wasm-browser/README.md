@@ -49,11 +49,11 @@ throw SA_SYNC_DELAY_CAP before waiting — loud unsupported, never
 silently truncated or chunked busy-wait. The shared host takes
 opts.sleepMs for this; its server default now waits the full
 request (the old silent 10s cap is removed). A malformed request
-(NaN/undefined/non-number ms) or malformed glue (non-object, or
-syncDelayMs present but not a function) refuses SA_BROWSER_SLEEP
-instead of reading as a completed no-op or silently degrading to
-busy-wait. Self-test:
-node scripts/wasm-browser/sleep.test.mjs (18 checks).
+(NaN/undefined/non-number ms) or malformed glue (non-object,
+array, or syncDelayMs present but not a function) refuses
+SA_BROWSER_SLEEP instead of reading as a completed no-op or
+silently degrading to busy-wait. Self-test:
+node scripts/wasm-browser/sleep.test.mjs (21 checks).
 
 Gate harness (browser-gate-harness-static, 2026-12-30): gate.mjs is
 the pure BROWSER_OK verdict — opfs-ok, instantiated, exit rc0 and stdout

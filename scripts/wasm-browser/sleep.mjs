@@ -13,8 +13,12 @@
 // non-object glue) silently degraded to the local busy-wait even
 // though contract.mjs refuses that glue shape upstream -- a
 // caller bypassing contract got a silent downgrade instead of a
-// named refusal. Shape violations throw SA_BROWSER_SLEEP; the
-// cap itself stays SA_SYNC_DELAY_CAP.
+// named refusal. An array glue slipped the same way (typeof []
+// is "object"): makeBrowserSleep([]) busy-waited, and an array
+// carrying syncDelayMs delegated, while every sibling boundary
+// (contract/fetch/gate/main/protocol/worker-run) refuses arrays.
+// Shape violations throw SA_BROWSER_SLEEP; the cap itself stays
+// SA_SYNC_DELAY_CAP.
 export const BROWSER_SLEEP_MAX_MS = 50;
 
 function refuse(message) {
@@ -23,10 +27,11 @@ function refuse(message) {
 }
 
 export function makeBrowserSleep(glue = {}) {
-  if (glue === null ||
+  if (glue === null || Array.isArray(glue) ||
       (typeof glue !== "object" && typeof glue !== "function"))
     refuse("glue must be an object, got " +
-      (glue === null ? "null" : typeof glue));
+      (glue === null ? "null"
+        : Array.isArray(glue) ? "array" : typeof glue));
   if (glue.syncDelayMs !== undefined &&
       typeof glue.syncDelayMs !== "function")
     refuse("glue.syncDelayMs is present but not a function, got " +

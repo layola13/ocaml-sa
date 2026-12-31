@@ -53,6 +53,18 @@ ok(shapeThrows(() => makeBrowserSleep({ syncDelayMs: 123 })),
   "non-function syncDelayMs refuses, no silent fallback");
 ok(shapeThrows(() => makeBrowserSleep(null)), "null glue refuses");
 ok(shapeThrows(() => makeBrowserSleep("glue")), "string glue refuses");
+// Array glue used to slip typeof "object": [] busy-waited and an
+// array carrying syncDelayMs delegated, unlike every sibling
+// boundary. Function-shaped glue stays accepted.
+ok(shapeThrows(() => makeBrowserSleep([])),
+  "array glue refuses, no silent busy-wait");
+const arrGlue = []; arrGlue.syncDelayMs = () => ({ method: "glue" });
+ok(shapeThrows(() => makeBrowserSleep(arrGlue)),
+  "array glue with syncDelayMs still refuses");
+const fnGlue = () => {};
+fnGlue.syncDelayMs = () => ({ method: "glue" });
+ok(makeBrowserSleep(fnGlue)(10).method === "glue",
+  "function-shaped glue still delegates");
 
 // Host: opts.sleepMs override receives the full request (no 10s
 // silent truncation, no SharedArrayBuffer on the browser path).
