@@ -18,7 +18,13 @@ export function ciFail(stage, message, cause) {
   return e;
 }
 
-const isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
+// Arrays are not objects here: typeof [] is "object", so an array
+// carrying the right fields used to pass as env, glue/host module,
+// host table, api/instance/exports/memory, result fields,
+// resourceUsage, or a thrown exitCode, while the wasm-browser
+// side refuses array shapes everywhere.
+const isObj = (v) => v !== null && !Array.isArray(v) &&
+  (typeof v === "object" || typeof v === "function");
 
 // Env mode switches: only "1" (on), "0" (off) or unset (off).
 // Anything else ("true", "yes", "", " 1") is an operator error that
@@ -89,7 +95,7 @@ export function assertRegularFile(statFn, filePath, label) {
   let st;
   try { st = statFn(filePath); }
   catch (e) { throw ciFail("input", label + " not readable: " + filePath, e); }
-  if (!st || typeof st.isFile !== "function" || !st.isFile())
+  if (!st || Array.isArray(st) || typeof st.isFile !== "function" || !st.isFile())
     throw ciFail("input", label + " is not a regular file: " + filePath);
   if (!(st.size > 0))
     throw ciFail("input", label + " is empty: " + filePath);

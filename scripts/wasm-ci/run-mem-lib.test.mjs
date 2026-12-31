@@ -264,11 +264,49 @@ throwsCi(() => checkStreamProbeOutput(
   "stream-probe", "non-finite-scale child reading refuses");
 
 
+// Array shapes refuse everywhere: typeof [] is "object", so an
+// array carrying the right fields used to pass as env, glue/host
+// module, host table, api/instance/exports/memory, result fields,
+// resourceUsage, stat, or a thrown exitCode (red probe 2026-12-31:
+// all 13 accepted). Good shapes above are unchanged.
+const arr = (props) => Object.assign([], props);
+throwsCi(() => parseFlagEnv(arr({ STREAM_PROBE: "1" }), "STREAM_PROBE"),
+  "env", "array env refuses (flag)");
+throwsCi(() => parseKbEnv(arr({ GC_MAX_KB: "1024" }), "GC_MAX_KB"),
+  "env", "array env refuses (knob)");
+throwsCi(() => checkGlueModule(arr({ instantiateSaWasm: () => {} })),
+  "glue", "array glue module refuses");
+throwsCi(() => checkHostModule(arr({ makeOcamlSaHost: () => ({}) })),
+  "host", "array host module refuses");
+throwsCi(() => checkHost(arr({ sys_exit: () => {} })),
+  "host", "array host table refuses");
+throwsCi(() => checkApi(arr(api)), "api", "array api refuses");
+throwsCi(() => checkApi({ instance: arr(api.instance) }), "api",
+  "array instance refuses");
+throwsCi(() => checkApi({ instance: { exports: arr(api.instance.exports) } }),
+  "api", "array exports refuses");
+throwsCi(() => checkApi({ instance: { exports: {
+  memory: arr({ buffer: new ArrayBuffer(65536) }), main: () => 0 } } }),
+  "api", "array memory refuses");
+throwsCi(() => formatResultLine(arr(base)), "result",
+  "array result fields refuse");
+throwsCi(() => maxRssMiB(arr({ maxRSS: 1024 }), "linux"), "account",
+  "array resourceUsage refuses");
+ok(parseThrownExit(arr({ exitCode: 0 })) === null,
+  "array thrown exitCode is null, not exit 0");
+throwsCi(() => assertRegularFile(
+  () => arr({ isFile: () => true, size: 10 }), "x", "wasm"),
+  "input", "array stat refuses");
+ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glue"
+  && stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })) !== undefined
+  && stageError("x", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "x",
+  "array staged-error shape does not pass through unwrapped");
+
 // Count pinned: a deleted check must fail loudly, not shrink
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 122;
+const EXPECTED_CHECKS = 136;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
