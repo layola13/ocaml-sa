@@ -259,8 +259,20 @@ def check(a, cmd, t0):
     # cutoff paid, now that the cutoff lives here.
     manifest_path = os.path.join(os.path.dirname(a.stamp), "manifest.json")
     if os.path.exists(manifest_path):
+        # A manifest that is present but unreadable or the wrong
+        # shape is not a hit with stale evidence: reporting cached
+        # over a corrupt manifest leaves the corruption and the
+        # cold run's timings in place for whoever reads it next.
+        # Miss instead, like an unreadable stamp above -- the
+        # rebuild reruns the splitter, which rewrites the manifest
+        # whole, so the damage heals rather than being papered over.
         try:
             doc = json.load(open(manifest_path))
+            if (not isinstance(doc, dict)
+                    or not isinstance(doc.get("chunks", []), list)
+                    or not all(isinstance(ch, dict)
+                               for ch in doc.get("chunks", []))):
+                return 3
             for ch in doc.get("chunks", []):
                 ch["cached"] = True
             doc["split_s"] = 0.0
@@ -268,7 +280,7 @@ def check(a, cmd, t0):
             doc["total_s"] = round(time.time() - t0, 3)
             json.dump(doc, open(manifest_path, "w"), indent=1)
         except (ValueError, OSError):
-            pass
+            return 3
     if timing:
         sys.stderr.write("ocaml-sa: frontend: cache hit (%.2fs to "
                          "key the build; frontend and splitter "

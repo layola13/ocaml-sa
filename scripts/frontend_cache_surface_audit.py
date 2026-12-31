@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit: frontend_cache's key and hot-cutoff surface, line by line.
 
-scripts/frontend_cache.py (349 lines) is the whole-program
+scripts/frontend_cache.py (361 lines) is the whole-program
 frontend cache and the separate project's hot cutoff.
 frontend_cache_audit tests key behaviour and the env/cache knob
 audits pin ENV_KEYS membership, but red probe 2026-12-31 showed
@@ -22,7 +22,9 @@ Pinned, 2026-12-31:
 - check: .pending write, NO_CACHE miss, stored/out guards,
   stamp tail (backend identity, budget defaults 60000/800,
   constprop, saenv, linker choice, mode spellings, stamp
-  digest truncated to 16), manifest cached rewrite, exit 0;
+  digest truncated to 16), manifest cached rewrite with a
+  present-but-corrupt or wrong-shape manifest missing (exit 3)
+  instead of a silent hit, exit 0;
 - main argument shape, no-command exit 2, cache hit/miss
   placement with .idx riding along, unlink-before-run hazard;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -142,6 +144,12 @@ check("stamp digest truncation and mode spellings exact",
 check("stamp endswith and OSError miss exact",
       has('if not stamp.endswith(" " + tail):\n        return 3')
       and has("except OSError:\n        return 3"))
+check("corrupt or wrong-shape manifest misses, never silent hit",
+      has("if (not isinstance(doc, dict)")
+      and has('or not isinstance(doc.get("chunks", []), list)')
+      and has("or not all(isinstance(ch, dict)")
+      and has("except (ValueError, OSError):\n            return 3")
+      and "except (ValueError, OSError):\n            pass" not in src)
 check("manifest cached rewrite exact",
       has('ch["cached"] = True')
       and has('doc["split_s"] = 0.0')
