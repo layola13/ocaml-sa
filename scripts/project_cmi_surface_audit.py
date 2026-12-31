@@ -43,6 +43,18 @@ Pinned, 2026-12-31:
   crashing in cache_hit or dict(cache) with a traceback
   (red probe 2026-12-31: list/str/int/null top level and
   string/list entries all rc1 AttributeError/TypeError);
+- outputs never overwrite inputs or each other, and the graph
+  cache validates element shapes (red probe 2026-12-31:
+  --mls-out naming a source file compiled then overwrote the
+  source, rc0; two outputs on one path let the later write
+  replace the earlier; a cached modules list [123, lowercase]
+  dropped the dependency then crashed sorted() with a
+  TypeError, and a duplicated cached sorted entry passed set
+  equality): output paths refuse by name at exit 2 before
+  ocamldep (realpath plus samefile, symlink/hardlink included),
+  module_list_ok gates cached module lists element by element
+  with a bad list self-healing as a cache miss, and the cached
+  order needs exact length plus string elements;
 - build_one: ocamlc -c -no-keep-locs, mli -o .cmi, ml
   -stop-after typing -o .cmo, failure returns message;
 - scheduler: ready heap largest-first, inline hits, error drain
@@ -175,6 +187,20 @@ check("cmi cache wrong shape self-heals empty at load",
       and "if isinstance(loaded, dict) else {})" in code
       and code.index("loaded = json.load(open(cache_path))")
       < code.index("entry = cache.get(f)"))
+check("outputs refuse source/duplicate paths before ocamldep",
+      'for name, path in (("--mls-out", a.mls_out),' in code
+      and 'ap.error("%s %s is the source file %s; refusing "' in code
+      and 'ap.error("%s and %s name the same file %s; the "' in code
+      and "and os.path.samefile(path, src)):" in code
+      and code.index('for name, path in (("--mls-out", a.mls_out),')
+      < code.index('graph_path = os.path.join(build, ".cmi-graph.json")'))
+check("graph cache module lists and sorted shape validated",
+      "def module_list_ok(mods):" in code
+      and "return (isinstance(mods, list)" in code
+      and 'and "A" <= m[0] <= "Z"' in code
+      and "and module_list_ok(" in code
+      and 'and len(g["sorted"]) == len(rel)' in code
+      and "and all(isinstance(f, str)" in code)
 check("build_one ocamlc shape: no-keep-locs, stop-after typing",
       'cmd = ["ocamlc", "-c", "-no-keep-locs"] + unix_inc + ["-I", build] + inc_flags'
       in code

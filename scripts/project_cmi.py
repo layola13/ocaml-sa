@@ -121,6 +121,21 @@ def module_of(filename):
     return base[:1].upper() + base[1:]
 
 
+def module_list_ok(mods):
+    # A cached -modules list is only reusable element by element:
+    # ocamldep prints capitalised module names, so anything else
+    # (a number, a lowercase name, an empty string) is a torn
+    # cache, and reusing it drops the dependency silently -- or
+    # crashes sorted() in the deps output when types mix. The
+    # caller treats a bad list as a cache miss for that file and
+    # re-runs ocamldep, the same self-heal corrupt JSON gets.
+    return (isinstance(mods, list)
+            and all(isinstance(m, str) and m and m.isascii()
+                    and "A" <= m[0] <= "Z"
+                    and all(c.isalnum() or c in "_'" for c in m)
+                    for m in mods))
+
+
 def ocamldep_order(rel, mod_deps):
     """The order ocamldep -sort prints, from ocamldep -modules output.
 
@@ -246,6 +261,39 @@ def main():
         die("no .ml or .mli files in %s" % directory)
     rel = ["./" + f for f in files]
 
+    # The four outputs are written at the very end, after the
+    # graph and any ocamlc work, so an output path that names a
+    # source file used to compile the project and then overwrite
+    # the source with the mls/deps/digests text, exit 0; two
+    # outputs on one path likewise let the later write silently
+    # replace the earlier. Refuse both spellings up front --
+    # realpath for symlink spellings, samefile for hardlinks --
+    # before ocamldep runs or anything is written.
+    seen_outputs = {}
+    for name, path in (("--mls-out", a.mls_out),
+                       ("--deps-out", a.deps_out),
+                       ("--digests-out", a.digests_out),
+                       ("--digests-tsv-out", a.digests_tsv_out)):
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        for f in files:
+            src = os.path.join(directory, f)
+            if real == os.path.realpath(src) or (
+                    os.path.exists(path)
+                    and os.path.samefile(path, src)):
+                ap.error("%s %s is the source file %s; refusing "
+                         "to overwrite the input" % (name, path, f))
+        for other_name, other_path in seen_outputs.values():
+            if real == os.path.realpath(other_path) or (
+                    os.path.exists(path)
+                    and os.path.exists(other_path)
+                    and os.path.samefile(path, other_path)):
+                ap.error("%s and %s name the same file %s; the "
+                         "later write would replace the earlier"
+                         % (name, other_name, path))
+        seen_outputs[real] = (name, path)
+
     # The dependency graph, cached per file on source digests, and
     # the link order computed from it rather than parsed for again.
     # ocamldep used to run twice over every file here -- -sort for
@@ -283,12 +331,19 @@ def main():
                 cached_modules = g.get("modules", {})
                 for f in files:
                     if (cached_digests.get(f) == src_digest[f]
-                            and isinstance(cached_modules.get("./" + f),
-                                           list)):
+                            and module_list_ok(
+                                cached_modules.get("./" + f))):
                         mod_deps["./" + f] = cached_modules["./" + f]
                 graph_dirty = set(cached_digests) != set(files)
+                # The cached order must be exactly the file set:
+                # set equality alone let a duplicated entry ride
+                # through (and an unhashable entry crashed set()),
+                # so length and element type are checked first.
                 if (not graph_dirty
                         and isinstance(g.get("sorted"), list)
+                        and len(g["sorted"]) == len(rel)
+                        and all(isinstance(f, str)
+                                for f in g["sorted"])
                         and set(g["sorted"]) == set(rel)):
                     cached_sorted = g["sorted"]
         except (ValueError, OSError, AttributeError):
