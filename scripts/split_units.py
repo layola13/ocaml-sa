@@ -2454,12 +2454,33 @@ def main():
         # linked builds and are not this run's to delete.
         prev_path = os.path.join(directory, "manifest.json")
         if os.path.exists(prev_path):
+            # A previous manifest that cannot be read names no
+            # stale set, so treating it as empty would leave the
+            # last run's part chunks beside this run's whole ones
+            # for a globbing consumer to feed emit_c twice over
+            # (red probe 2026-12-31: corrupt manifest, re-cut at
+            # the default budget, part1/part2 survived, exit 0).
+            # Die before write_manifest overwrites the evidence;
+            # deleting the manifest by hand is the operator saying
+            # the directory holds no supply worth keeping.
             try:
-                prev = json.load(open(prev_path))
-            except (ValueError, OSError):
-                prev = {}
+                with open(prev_path) as f:
+                    prev = json.load(f)
+            except (ValueError, OSError) as e:
+                die("previous manifest %s is unreadable (%s); "
+                    "cannot tell which chunks are stale supply"
+                    % (prev_path, e))
+            if not isinstance(prev, dict) or not isinstance(
+                    prev.get("chunks", []), list):
+                die("previous manifest %s does not claim a chunk "
+                    "list; cannot tell which chunks are stale "
+                    "supply" % prev_path)
             current = {ch["name"] for ch in chunks}
             for old in prev.get("chunks", []):
+                if not isinstance(old, dict):
+                    die("previous manifest %s claims a non-object "
+                        "chunk entry; cannot tell which chunks "
+                        "are stale supply" % prev_path)
                 name = old.get("name")
                 if name and name not in current:
                     stale = os.path.join(directory, name + ".sa")

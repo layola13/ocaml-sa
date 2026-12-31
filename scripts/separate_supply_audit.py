@@ -199,6 +199,38 @@ def main():
               proc.returncode == 0
               and names == ["Alpha.sa", "Beta.sa", "manifest.json",
                             "runtime.sa"], str(names))
+        # A corrupt previous manifest names no stale set: treating
+        # it as empty left the last run's part chunks beside the
+        # whole ones, exit 0 (red probe 2026-12-31). It must die
+        # loudly and leave the corrupt manifest in place as the
+        # evidence; removing it by hand is the operator's call,
+        # after which the same run lands clean.
+        manifest_path = os.path.join(chunks_dir, "manifest.json")
+        with open(manifest_path, "w") as f:
+            f.write("{corrupt")
+        proc = subprocess.run(
+            [sys.executable, splitter, sa, "--chunks-only",
+             "--out", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with open(manifest_path) as f:
+            manifest_now = f.read()
+        check("corrupt previous manifest dies loudly, not stale-blind",
+              proc.returncode == 1
+              and "stale supply" in proc.stderr
+              and manifest_now == "{corrupt",
+              "rc=%d err=%r manifest=%r"
+              % (proc.returncode, proc.stderr[:200], manifest_now))
+        os.remove(manifest_path)
+        proc = subprocess.run(
+            [sys.executable, splitter, sa, "--chunks-only",
+             "--out", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("manifest removed by hand, supply run lands clean",
+              proc.returncode == 0
+              and sorted(os.listdir(chunks_dir)) == [
+                  "Alpha.sa", "Beta.sa", "manifest.json",
+                  "runtime.sa"],
+              "rc=%d err=%r" % (proc.returncode, proc.stderr[:200]))
         # Streamed input, the compile.sh project shape: a v1
         # stream header with an empty index falls back to reading
         # the text, and the supply cut still lands. (The version 4
