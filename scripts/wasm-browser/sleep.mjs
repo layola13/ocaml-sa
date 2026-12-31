@@ -18,7 +18,11 @@
 // carrying syncDelayMs delegated, while every sibling boundary
 // (contract/fetch/gate/main/protocol/worker-run) refuses arrays.
 // Shape violations throw SA_BROWSER_SLEEP; the cap itself stays
-// SA_SYNC_DELAY_CAP.
+// SA_SYNC_DELAY_CAP. The validated syncDelayMs is captured at
+// construction: re-reading glue.syncDelayMs per call let a
+// post-construction mutation (assign 123, delete the property)
+// silently downgrade to the local busy-wait, bypassing the very
+// shape check construction just ran.
 export const BROWSER_SLEEP_MAX_MS = 50;
 
 function refuse(message) {
@@ -32,10 +36,11 @@ export function makeBrowserSleep(glue = {}) {
     refuse("glue must be an object, got " +
       (glue === null ? "null"
         : Array.isArray(glue) ? "array" : typeof glue));
-  if (glue.syncDelayMs !== undefined &&
-      typeof glue.syncDelayMs !== "function")
+  const syncDelayMs = glue.syncDelayMs;
+  if (syncDelayMs !== undefined &&
+      typeof syncDelayMs !== "function")
     refuse("glue.syncDelayMs is present but not a function, got " +
-      typeof glue.syncDelayMs + "; refusing silent busy-wait fallback");
+      typeof syncDelayMs + "; refusing silent busy-wait fallback");
   return (ms) => {
     if (typeof ms !== "number" || Number.isNaN(ms))
       refuse("requested ms must be a number, got " +
@@ -47,7 +52,7 @@ export function makeBrowserSleep(glue = {}) {
           BROWSER_SLEEP_MAX_MS + "ms; whole sleeps are unsupported without SAB"),
         { code: "SA_SYNC_DELAY_CAP", requestedMs: ms, maxMs: BROWSER_SLEEP_MAX_MS });
     }
-    if (typeof glue.syncDelayMs === "function") return glue.syncDelayMs(ms);
+    if (typeof syncDelayMs === "function") return syncDelayMs(ms);
     // Frozen glue (remote 3ff6aaa7) has no syncDelayMs yet: same
     // capped busy-wait shape locally so the browser path still runs.
     const t0 = performance.now();

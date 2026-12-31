@@ -53,7 +53,11 @@ request (the old silent 10s cap is removed). A malformed request
 array, or syncDelayMs present but not a function) refuses
 SA_BROWSER_SLEEP instead of reading as a completed no-op or
 silently degrading to busy-wait. Self-test:
-node scripts/wasm-browser/sleep.test.mjs (21 checks).
+node scripts/wasm-browser/sleep.test.mjs (24 checks). The validated
+syncDelayMs is captured at construction
+(browser-sleep-glue-capture-shape): re-reading it per call let a
+post-construction mutation or deletion silently downgrade to the
+local busy-wait, bypassing the construction shape check.
 
 Gate harness (browser-gate-harness-static, 2026-12-30): gate.mjs is
 the pure BROWSER_OK verdict — opfs-ok, instantiated, exit rc0 and stdout

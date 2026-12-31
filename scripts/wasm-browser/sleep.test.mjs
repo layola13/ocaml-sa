@@ -66,6 +66,21 @@ fnGlue.syncDelayMs = () => ({ method: "glue" });
 ok(makeBrowserSleep(fnGlue)(10).method === "glue",
   "function-shaped glue still delegates");
 
+// The validated syncDelayMs is captured at construction: mutating
+// or deleting glue.syncDelayMs afterwards used to silently
+// downgrade to busy-wait, bypassing the construction shape check.
+const mutGlue = { syncDelayMs: (ms) => ({ method: "glue", ms }) };
+const mutSleep = makeBrowserSleep(mutGlue);
+mutGlue.syncDelayMs = 123;
+ok(mutSleep(10).method === "glue",
+  "syncDelayMs mutated to non-function still uses captured glue");
+delete mutGlue.syncDelayMs;
+ok(mutSleep(10).method === "glue",
+  "syncDelayMs deleted still uses captured glue");
+mutGlue.syncDelayMs = () => ({ method: "replacement" });
+ok(mutSleep(10).method === "glue",
+  "syncDelayMs replaced still uses captured glue, not the swap");
+
 // Host: opts.sleepMs override receives the full request (no 10s
 // silent truncation, no SharedArrayBuffer on the browser path).
 const hostSeen = [];
