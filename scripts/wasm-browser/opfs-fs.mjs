@@ -133,6 +133,15 @@ export class BrowserFs {
         "not as expected");
     if (!opts || typeof opts !== "object" || Array.isArray(opts))
       refuse("preload opts is not an object");
+    // Exact fields: a typo'd cap name (maxFileByte) would otherwise
+    // fall back to the large default bound while the caller believes
+    // the preload memory bound was tightened.
+    for (const k of Object.keys(opts))
+      if (!["maxFileBytes", "maxTotalBytes", "maxEntries",
+          "maxDepth"].includes(k))
+        refuse("preload opts has unknown field " + JSON.stringify(k) +
+          "; only maxFileBytes/maxTotalBytes/maxEntries/maxDepth " +
+          "are read");
     // A NaN/negative cap compares false against every size and
     // would silently disable the bound it names: refuse it.
     const cap = (name, dflt) => {

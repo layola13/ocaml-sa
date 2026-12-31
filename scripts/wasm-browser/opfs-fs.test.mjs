@@ -495,6 +495,16 @@ for (const bad of [-1, 1.5, NaN]) {
   // Preload cap validation: NaN cap refuses instead of disabling.
   await rejects(() => new BrowserFs().preloadOpfs(fakeDir({}),
     { maxFileBytes: NaN }), "preload NaN cap refused", "maxFileBytes");
+  // Typo'd cap names refuse by name instead of silently keeping the
+  // large default bound; unrelated fields are not read either.
+  await rejects(() => new BrowserFs().preloadOpfs(fakeDir({}),
+    { maxFileByte: 4 }), "preload typo cap refused", "maxFileByte");
+  await rejects(() => new BrowserFs().preloadOpfs(fakeDir({}),
+    { maxTotalByte: 4 }), "preload typo total cap refused",
+    "maxTotalByte");
+  await rejects(() => new BrowserFs().preloadOpfs(fakeDir({}),
+    { timeoutMs: 5 }), "preload unknown opts field refused",
+    "timeoutMs");
 }
 // Stdio close / dup2-onto-stdio on a fresh fs (stdout capture shared).
 {
