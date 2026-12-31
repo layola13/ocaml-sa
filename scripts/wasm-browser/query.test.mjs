@@ -120,5 +120,46 @@ check("omitted search still defaults",
     p.argv !== p.start.argv && p.winsize !== p.start.winsize);
 }
 
+// Refusal formatting funnel: a huge refused key/arg/timeoutMs/URL/
+// scheme used to enter the message unbounded (5000 chars in,
+// 5101-char message out), and JSON.stringify left U+0085/U+2028/
+// U+2029 raw in the message, forging a log line for splitlines()
+// consumers -- the header's own threat, through the error path.
+{
+  const refusal = (fn) => {
+    try { fn(); } catch (e) { return e; }
+    return null;
+  };
+  const huge = "x".repeat(5000);
+  const bounded = (name, fn) => {
+    const e = refusal(fn);
+    check(name, e && e.code === "SA_BROWSER_QUERY" &&
+      e.message.length < 700 && e.message.includes("[truncated"));
+  };
+  bounded("huge unknown key refusal is bounded",
+    () => parseProbeQuery(huge + "=1"));
+  bounded("huge arg refusal is bounded",
+    () => parseProbeQuery("arg=" + huge));
+  bounded("huge non-digit timeoutMs refusal is bounded",
+    () => parseProbeQuery("timeoutMs=" + huge));
+  bounded("huge out-of-range timeoutMs refusal is bounded",
+    () => parseProbeQuery("timeoutMs=" + "9".repeat(5000)));
+  bounded("huge whitespace URL refusal is bounded",
+    () => parseProbeQuery("wasm=" + huge + "%20b"));
+  bounded("huge scheme refusal is bounded",
+    () => parseProbeQuery("wasm=" + "a".repeat(5000) + ":x"));
+  const escaped = (name, fn, raw, literal) => {
+    const e = refusal(fn);
+    check(name, e && e.code === "SA_BROWSER_QUERY" &&
+      !e.message.includes(raw) && e.message.includes(literal));
+  };
+  escaped("NEL in refused URL is escaped, no raw line break",
+    () => parseProbeQuery("wasm=a%C2%85b"), "\u0085", "\\u0085");
+  escaped("U+2028 in refused arg is escaped, no raw line break",
+    () => parseProbeQuery("arg=a%E2%80%A8b"), "\u2028", "\\u2028");
+  escaped("NEL in unknown key is escaped, no raw line break",
+    () => parseProbeQuery("a%C2%85b=1"), "\u0085", "\\u0085");
+}
+
 console.log("query.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

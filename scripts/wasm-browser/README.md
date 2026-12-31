@@ -116,10 +116,17 @@ wasm/glue/host must be non-empty relative/http(s) URLs, cols/rows go
 through the protocol winsize rule, stdin is capped, and unknown or
 duplicate parameters refuse instead of being ignored. Violations
 throw SA_BROWSER_QUERY and the page prints BROWSER_FAIL. Self-test:
-node scripts/wasm-browser/query.test.mjs (39 checks). The input
+node scripts/wasm-browser/query.test.mjs (48 checks). The input
 itself must be a string or URLSearchParams: a plain object or empty
 array used to read as an empty query and silently run the default
 probe, and a tuple array threw a bare TypeError with no code.
+Refusal messages format the refused value through a bounded funnel
+(browser-query-refuse-value-format-funnel): a huge unknown key, arg,
+timeoutMs, URL or scheme used to enter unbounded, and a refused
+value carrying U+0085/U+2028/U+2029 put that raw line-break
+character into the message (JSON.stringify leaves all three
+unescaped), forging a log line through the error path; the funnel
+bounds at 500 chars and escapes the three as \uXXXX literals.
 
 Glue contract (browser-glue-contract-static, 2026-12-30):
 contract.mjs pins the glue/host/api shapes the worker was trusting
