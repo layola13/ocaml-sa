@@ -306,7 +306,15 @@ argv/env were only shallow-spread into the factory opts, so
 mutating the caller's array/object after createHost rewrote the
 approved shape, and capabilities crossed into the awaited
 instantiate by reference.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (45
+Refusal messages format the refused value through a
+never-throwing bounded funnel
+(browser-host-glue-refuse-value-format-funnel): bare
+JSON.stringify on a BigInt/circular argv/env/terminal/_errno/
+capabilities (or a throwing toJSON) threw raw with no
+SA_BROWSER_HOST code and masked the refusal, a Symbol read as
+null/{}/undefined, a huge unknown-field key entered unbounded,
+and errText leaked a hostile error's throwing message getter.
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (65
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 

@@ -242,6 +242,87 @@ check("CORE_HOST_EXTERNS frozen", Object.isFrozen(CORE_HOST_EXTERNS));
 throws("junk host still refused after clear attempt",
   () => checkHost({ only: () => 0 }));
 
+// Refusal messages format the refused value through a
+// never-throwing bounded funnel: bare JSON.stringify on a
+// BigInt/circular argv/env/terminal/_errno/capabilities (itself
+// or an element, or a throwing toJSON) used to escape raw with
+// no SA_BROWSER_HOST code and mask the refusal; a Symbol read
+// as null/{}/undefined, a huge unknown-field key entered
+// unbounded, and errText leaked a throwing message getter.
+{
+  const circ = {}; circ.self = circ;
+  const evilToJSON = { toJSON() { throw new Error("toJSON boom"); } };
+  const getterBoom = () => {
+    const e = {};
+    Object.defineProperty(e, "message",
+      { get() { throw new Error("getter boom"); } });
+    return e;
+  };
+  throws("argv BigInt element refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { argv: ["ococ", 7n] }));
+  throws("argv circular element refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { argv: ["ococ", circ] }));
+  throws("argv throwing toJSON element refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { argv: ["ococ", evilToJSON] }));
+  throws("argv Symbol element refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { argv: ["ococ", Symbol("s")] }));
+  throws("env BigInt value refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { env: { HOME: 7n } }));
+  throws("env circular value refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { env: { HOME: circ } }));
+  throws("env Symbol value refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { env: { HOME: Symbol("s") } }));
+  throws("terminal BigInt refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { terminal: 1n }));
+  throws("terminal circular refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { terminal: circ }));
+  throws("terminal Symbol refuses with code",
+    () => createHost(() => coreHost(), () => null,
+      { terminal: Symbol("s") }));
+  throws("_errno BigInt refuses with code",
+    () => checkHost(coreHost({ _errno: 7n })));
+  throws("_errno circular refuses with code",
+    () => checkHost(coreHost({ _errno: circ })));
+  throws("_errno Symbol refuses with code",
+    () => checkHost(coreHost({ _errno: Symbol("s") })));
+  await rejects("capabilities BigInt element refuses with code",
+    instantiateGuest(async () => ({ main: () => 0 }),
+      {}, coreHost(), ["cap_fs", 7n]));
+  await rejects("capabilities circular element refuses with code",
+    instantiateGuest(async () => ({ main: () => 0 }),
+      {}, coreHost(), ["cap_fs", circ]));
+  await rejects("capabilities Symbol element refuses with code",
+    instantiateGuest(async () => ({ main: () => 0 }),
+      {}, coreHost(), ["cap_fs", Symbol("s")]));
+  await rejects("capabilities throwing toJSON element refuses",
+    instantiateGuest(async () => ({ main: () => 0 }),
+      {}, coreHost(), ["cap_fs", evilToJSON]));
+  try {
+    createHost(() => coreHost(), () => null,
+      { ["x".repeat(5000)]: 1 });
+    check("huge unknown field key refuses bounded", false);
+  } catch (e) {
+    check("huge unknown field key refuses bounded",
+      e.code === "SA_BROWSER_HOST" && e.message.length < 800 &&
+      e.message.includes("truncated"));
+  }
+  throws("factory throwing message getter refuses with code",
+    () => createHost(() => { throw getterBoom(); },
+      () => null, goodOpts()));
+  await rejects("instantiate throwing message getter refuses",
+    instantiateGuest(async () => { throw getterBoom(); },
+      {}, coreHost(), ["cap_fs"]));
+}
+
 console.log(bad ? `host-glue.test FAIL ${bad}/${n}` :
   `host-glue.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

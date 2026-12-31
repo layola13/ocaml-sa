@@ -44,6 +44,13 @@
 //   shape checkOpts had just approved inside the factory's opts;
 //   capabilities likewise crossed into the awaited instantiate by
 //   reference, mutable from either side while it ran.
+// - refusal messages format the refused value through a
+//   never-throwing bounded funnel: bare JSON.stringify on a
+//   BigInt/circular argv/env/terminal/_errno/capabilities (or a
+//   throwing toJSON) threw raw with no SA_BROWSER_HOST code and
+//   masked the refusal, a Symbol read as null/{}/undefined, a
+//   huge unknown-field key entered unbounded, and errText
+//   leaked a hostile error's throwing message getter raw.
 // Frozen: clearing a mutable export silently disarmed the
 // core-extern gate in checkHost below.
 export const CORE_HOST_EXTERNS = Object.freeze([
@@ -58,8 +65,54 @@ function refuse(message, cause) {
   throw e;
 }
 
-const errText = (e) => String(e && e.message || e);
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular argv/env/terminal/
+// _errno/capabilities (itself or an element, or a throwing
+// toJSON) used to escape as a raw TypeError with no
+// SA_BROWSER_HOST code, masking the refusal it was formatting;
+// a Symbol element read as null, a Symbol env value vanished
+// into {}, a Symbol terminal/_errno read as "got undefined",
+// and a huge unknown-field key entered the message unbounded.
+// The replacer names nested BigInt/Symbol/function elements
+// instead of throwing on the first and nulling the rest
+// (browser-host-glue-refuse-value-format-funnel, same caliber
+// as contract.mjs / main.mjs / fetch.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundChars(s);
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
+// Error text that never throws and is bounded: a hostile
+// error's throwing message getter used to leak straight out of
+// the refusal reporting it, with no SA_BROWSER_HOST code.
+function errText(e) {
+  let s;
+  try {
+    if (e && typeof e.message === "string" && e.message) s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
+  }
+  return boundChars(s);
+}
 
 const OPT_CALLBACKS = ["writeOut", "writeErr", "readStdin",
   "unreadStdin", "winsize", "sleepMs", "makeFs"];
@@ -72,7 +125,7 @@ function checkOpts(opts, where) {
   for (const k of Object.keys(opts))
     if (!OPT_FIELDS.includes(k))
       refuse(where + " opts has unknown field " +
-        JSON.stringify(k) + "; known fields are " +
+        describeValue(k) + "; known fields are " +
         OPT_FIELDS.join(", "));
   for (const k of OPT_CALLBACKS)
     if (opts[k] !== undefined && typeof opts[k] !== "function")
@@ -82,16 +135,16 @@ function checkOpts(opts, where) {
       (!Array.isArray(opts.argv) ||
        opts.argv.some((a) => typeof a !== "string")))
     refuse(where + " opts.argv must be an array of strings, got " +
-      JSON.stringify(opts.argv));
+      describeValue(opts.argv));
   if (opts.env !== undefined &&
       (!isObject(opts.env) ||
        Object.values(opts.env).some((v) => typeof v !== "string")))
     refuse(where + " opts.env must be an object of strings, got " +
-      JSON.stringify(opts.env));
+      describeValue(opts.env));
   if (opts.terminal !== undefined &&
       typeof opts.terminal !== "boolean")
     refuse(where + " opts.terminal must be a boolean, got " +
-      JSON.stringify(opts.terminal));
+      describeValue(opts.terminal));
 }
 
 // The externs table makeFs hands back for Object.assign into the
@@ -128,7 +181,7 @@ export function checkHost(host, where = "host") {
       (typeof host._errno !== "number" ||
        !Number.isFinite(host._errno)))
     refuse(where + " host._errno must be a finite number, got " +
-      JSON.stringify(host._errno));
+      describeValue(host._errno));
   const missing = CORE_HOST_EXTERNS.filter(
     (k) => typeof host[k] !== "function");
   if (missing.length)
@@ -191,7 +244,7 @@ export async function instantiateGuest(instantiate, module, host,
         !/^[^\s\x00-\x1f\x7f\u0085]+$/.test(c)))
     refuse(where + " capabilities must be a non-empty array of " +
       "capability names without whitespace or control " +
-      "characters, got " + JSON.stringify(capabilities));
+      "characters, got " + describeValue(capabilities));
   if (new Set(capabilities).size !== capabilities.length)
     refuse(where + " capabilities has duplicates: " +
       capabilities.join(","));
