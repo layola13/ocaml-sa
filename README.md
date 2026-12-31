@@ -3286,7 +3286,7 @@ docs/NOTTY-PRINTEXC-RESULT.md 账本里是各节落地时的带日期读数，
 - scripts/readings_account_surface_audit.py readings 对账面
   （容差/标量清单/拒绝形状逐行钉，self-test 盲区红探针）
 - scripts/readings_account_wiring_audit.py readings 对账自测接线
-  （ci 静态步跑 readings-account 61 项自测、probe 同脚本对账）
+  （ci 静态步跑 readings-account 89 项自测、probe 同脚本对账）
 - scripts/readme_feature_pointer_claim_audit.py 功能段指针
   与账本历史口径一致
 - scripts/release_recipe_audit.py 发包配方各处口径一致

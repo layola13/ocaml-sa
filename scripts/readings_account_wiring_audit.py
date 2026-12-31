@@ -4,7 +4,7 @@
 scripts/wasm-ci/readings-account.py is the probe workflow's
 readings judge: it classifies the five Node runs by marker and
 prints the memory deltas the WASM work is judged on.  It carries
-an 81-check --self-test, but ci.yml never ran it, so a drifted
+an 89-check --self-test, but ci.yml never ran it, so a drifted
 classification or delta formula would surface only inside a
 probe round as a failed accounting or, worse, crossed rows.
 Red probe 2026-12-31: flipping peakOverRelease to
@@ -19,7 +19,7 @@ Pinned, 2026-12-31:
 - the probe workflow still accounts readings.env with the same
   script, so the tested judge is the shipped judge;
 - the script still exposes --self-test and names its checks,
-  and the self-test pins its count (EXPECTED_CHECKS 81, guard
+  and the self-test pins its count (EXPECTED_CHECKS 89, guard
   before the summary): a deleted expect shrank 61 to 60 still
   exiting 0 (red probe 2026-12-31);
 - README's scripts index lists this audit; ci.yml runs it.
@@ -68,8 +68,8 @@ check("self-test reports its check count",
       "readings-account self-test:" in script
       and "0 failures" in script)
 check("self-test pins its check count before summary",
-      "EXPECTED_CHECKS = 81" in script
-      and 0 < script.index("EXPECTED_CHECKS = 81")
+      "EXPECTED_CHECKS = 89" in script
+      and 0 < script.index("EXPECTED_CHECKS = 89")
       < script.index("readings-account self-test:")
       and "checks != EXPECTED_CHECKS" in script)
 check("marker classification still named",

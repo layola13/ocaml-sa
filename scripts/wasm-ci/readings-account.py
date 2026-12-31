@@ -33,11 +33,11 @@ import sys
 # with a bare traceback instead of a named refusal, and a plain
 # decimal class still accounts shapes the producer never emits
 # (linearMiB=55, nodeMaxRssMiB=347.55).
-NUM1 = r"\d+\.\d"
-NUM2 = r"\d+\.\d\d"
+NUM1 = r"[0-9]+\.[0-9]"
+NUM2 = r"[0-9]+\.[0-9][0-9]"
 RESULT_RE = re.compile(
     r"^\[result\] guest=(?P<guest>.+?) inputMode=(?P<mode>\S+) "
-    r"exit=(?P<exit>-?\d+|null) linearMiB=(?P<linear>" + NUM2 + r") "
+    r"exit=(?P<exit>-?[0-9]+|null) linearMiB=(?P<linear>" + NUM2 + r") "
     r"nonzeroMiB=(?P<nonzero>" + NUM2 + r") "
     r"nodeMaxRssMiB=(?P<peak>" + NUM1 + r") "
     r"rssAfterReleaseMiB=(?P<release>" + NUM1 + r") "
@@ -45,9 +45,9 @@ RESULT_RE = re.compile(
     r"heapUsedMiB=(?P<heap>" + NUM1 + r") "
     r"externalMiB=(?P<external>" + NUM1 + r") "
     r"arrayBuffersMiB=(?P<array_buffers>" + NUM1 + r") "
-    r"wallMs=(?P<wall>\d+)$")
+    r"wallMs=(?P<wall>[0-9]+)$")
 STREAM_RE = re.compile(
-    r"^\[mem\] stream compile (?P<ms>\d+)ms "
+    r"^\[mem\] stream compile (?P<ms>[0-9]+)ms "
     r"maxrss=(?P<peak>" + NUM1 + r")MiB rss=(?P<rss>" + NUM1 + r")MiB"
     r"(?: \(child, isolated\))?$")
 STREAM_FAIL_RE = re.compile(r"^\[mem\] stream compile FAILED\b")
@@ -119,6 +119,37 @@ class AccountError(Exception):
     pass
 
 
+def show(value):
+    """Bounded, single-line echo of untrusted evidence text.
+
+    Refusals quote the offending guest/mode/scalar/line; quoting it
+    raw let a 200k-char value flood the log (400k for a giant guest
+    quoted twice) and let ESC/NUL bytes reach the terminal. Escape
+    control and line-separator characters, cap the length, and say
+    how much was cut.
+    """
+    text = str(value)
+    out = []
+    for ch in text[:120]:
+        code = ord(ch)
+        if code < 0x20 or 0x7f <= code <= 0xa0 or \
+                code in (0x2028, 0x2029):
+            out.append(f"\\x{code:02x}" if code <= 0xff
+                       else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    if len(text) > 120:
+        out.append(f"...[{len(text)} chars total]")
+    return "".join(out)
+
+
+def ascii_digits(val):
+    # str.isdigit() accepts superscripts (int() then raises a bare
+    # ValueError) and non-ASCII decimal digits (int() parses them);
+    # the workflow only ever emits ASCII.
+    return val.isascii() and val.isdigit()
+
+
 def parse(text):
     scalars = {}
     runs = {}          # label -> dict of floats
@@ -137,7 +168,7 @@ def parse(text):
             mode = m.group("mode")
             if mode not in ("bytes", "module"):
                 raise AccountError(
-                    f"unknown inputMode={mode} for guest={guest}; "
+                    f"unknown inputMode={show(mode)} for guest={show(guest)}; "
                     "run-mem.mjs only emits bytes|module")
             if (liftoff_pending + module_pending
                     + module_liftoff_pending) > 1:
@@ -148,45 +179,45 @@ def parse(text):
             if liftoff_pending:
                 if guest != "--version" or mode != "bytes":
                     raise AccountError(
-                        f"LIFTOFF_ONLY marker before guest={guest} "
-                        f"inputMode={mode}, expected --version bytes; "
+                        f"LIFTOFF_ONLY marker before guest={show(guest)} "
+                        f"inputMode={show(mode)}, expected --version bytes; "
                         "readings order is broken")
                 label = "liftoff"
                 liftoff_pending = False
             elif module_liftoff_pending:
                 if guest != "--version" or mode != "module":
                     raise AccountError(
-                        f"MODULE_LIFTOFF marker before guest={guest} "
-                        f"inputMode={mode}, expected --version module; "
+                        f"MODULE_LIFTOFF marker before guest={show(guest)} "
+                        f"inputMode={show(mode)}, expected --version module; "
                         "readings order is broken")
                 label = "module_liftoff"
                 module_liftoff_pending = False
             elif module_pending:
                 if guest != "--version" or mode != "module":
                     raise AccountError(
-                        f"MODULE_PROBE marker before guest={guest} "
-                        f"inputMode={mode}, expected --version module; "
+                        f"MODULE_PROBE marker before guest={show(guest)} "
+                        f"inputMode={show(mode)}, expected --version module; "
                         "readings order is broken")
                 label = "module"
                 module_pending = False
             elif mode == "module":
                 raise AccountError(
-                    f"inputMode=module result for guest={guest} "
+                    f"inputMode=module result for guest={show(guest)} "
                     "without a MODULE_PROBE marker; refusing to "
                     "guess which run it is (module or combined)")
             else:
                 label = guest.lstrip("-").replace(" ", "_")
             if label in runs:
                 raise AccountError(
-                    f"duplicate run label {label!r}: a second "
-                    f"guest={guest} result without a LIFTOFF_ONLY/"
+                    f"duplicate run label {show(label)!r}: a second "
+                    f"guest={show(guest)} result without a LIFTOFF_ONLY/"
                     "MODULE_PROBE/MODULE_LIFTOFF marker is "
                     "ambiguous, refusing "
                     "to guess")
             if label not in RUN_ORDER:
                 raise AccountError(
-                    f"unknown run label {label!r} from "
-                    f"guest={guest}; the workflow only runs "
+                    f"unknown run label {show(label)!r} from "
+                    f"guest={show(guest)}; the workflow only runs "
                     "--version/--help plus the marked contrasts, "
                     "refusing to account an invented run")
             if order and RUN_ORDER.index(label) < \
@@ -214,14 +245,14 @@ def parse(text):
             if len(m.group("wall")) > 10 or \
                     int(m.group("wall")) > MAX_WALL_MS:
                 raise AccountError(
-                    f"run {label}: wallMs={m.group('wall')} "
+                    f"run {label}: wallMs={show(m.group('wall'))} "
                     "outside producer bound; broken evidence")
             run["wall_ms"] = int(m.group("wall"))
             run["mode"] = m.group("mode")
             run["exit"] = m.group("exit")
             if run["exit"] != "0":
                 raise AccountError(
-                    f"run {label}: guest exit={run['exit']}; "
+                    f"run {label}: guest exit={show(run['exit'])}; "
                     "readings from a failed guest are not "
                     "comparable memory evidence")
             # One page prints 0.06; below that is not a live
@@ -272,7 +303,7 @@ def parse(text):
             last_label = label
             continue
         if line.startswith("[result]"):
-            raise AccountError(f"unparseable result line: {line}")
+            raise AccountError(f"unparseable result line: {show(line)}")
         m = STREAM_RE.match(line)
         if m:
             if last_label is None:
@@ -303,7 +334,7 @@ def parse(text):
                     "outside producer bounds; broken evidence")
             if stream_peak <= 0 or stream_rss <= 0:
                 raise AccountError(
-                    f"{label}: stream compile maxrss="
+                    f"{last_label}: stream compile maxrss="
                     f"{stream_peak}MiB rss={stream_rss}MiB; a "
                     "live child process reading cannot be zero")
             if stream_peak + TOL < stream_rss:
@@ -331,7 +362,7 @@ def parse(text):
                 raise AccountError(
                     f"second stream compile FAILED line for "
                     f"{last_label}")
-            runs[last_label]["stream_failed"] = line
+            runs[last_label]["stream_failed"] = show(line)
             continue
         m = RELEASE_SNAP_RE.match(line)
         if m:
@@ -363,7 +394,7 @@ def parse(text):
             if snap_rss <= 0 or snap_peak <= 0 or \
                     snap["heap"] <= 0:
                 raise AccountError(
-                    f"{label}: after-release snap rss={snap_rss} "
+                    f"{last_label}: after-release snap rss={snap_rss} "
                     f"maxrss={snap_peak}MiB "
                     f"heapUsed={snap['heap']}MiB; a live process "
                     "reading cannot be zero")
@@ -405,29 +436,29 @@ def parse(text):
         if line.startswith(("[mem] stream compile",
                             "[mem] after release")):
             raise AccountError(
-                f"unparseable evidence line: {line}")
+                f"unparseable evidence line: {show(line)}")
         m = KV_RE.match(line)
         if m:
             key, val = m.group(1), m.group(2)
             if key in scalars:
                 raise AccountError(
-                    f"duplicate scalar {key}={val} (first "
-                    f"{scalars[key]}); refusing to let the later "
+                    f"duplicate scalar {key}={show(val)} (first "
+                    f"{show(scalars[key])}); refusing to let the later "
                     "row win silently")
             if key not in KNOWN_SCALARS:
                 raise AccountError(
-                    f"unknown scalar {key}={val}; the workflow "
+                    f"unknown scalar {key}={show(val)}; the workflow "
                     "never emits it, refusing to print an "
                     "invented row as provenance")
             if key in MARKERS and val != "1":
                 raise AccountError(
-                    f"marker {key}={val}; the workflow only emits "
+                    f"marker {key}={show(val)}; the workflow only emits "
                     f"{key}=1 before its run, anything else is "
                     "broken readings order")
             if key in INT_SCALARS and not (
-                    val.isdigit() and len(val) <= 15):
+                    ascii_digits(val) and len(val) <= 15):
                 raise AccountError(
-                    f"scalar {key}={val!r} is not a non-negative "
+                    f"scalar {key}={show(val)!r} is not a non-negative "
                     "integer; broken evidence, not a reading")
             if key in POSITIVE_SCALARS and int(val) == 0:
                 raise AccountError(
@@ -437,18 +468,18 @@ def parse(text):
             if key in SHA_SCALARS and not re.fullmatch(
                     r"[0-9a-f]{40}", val):
                 raise AccountError(
-                    f"scalar {key}={val!r} is not a full git SHA; "
+                    f"scalar {key}={show(val)!r} is not a full git SHA; "
                     "provenance row broken")
             if key == "TEST_WASM_RC" and not (
-                    (val.isdigit() and len(val) <= 10 and int(val) <= 255)
+                    (ascii_digits(val) and len(val) <= 10 and int(val) <= 255)
                     or val == "no-exe"):
                 raise AccountError(
-                    f"TEST_WASM_RC={val!r}; expected an exit code "
+                    f"TEST_WASM_RC={show(val)!r}; expected an exit code "
                     "or no-exe")
             if key.startswith("RUN_") and key.endswith("_RC") \
-                    and not (val.isdigit() and len(val) <= 10 and int(val) <= 255):
+                    and not (ascii_digits(val) and len(val) <= 10 and int(val) <= 255):
                 raise AccountError(
-                    f"{key}={val!r} is not an exit code")
+                    f"{key}={show(val)!r} is not an exit code")
             if key == "LIFTOFF_ONLY" and val == "1":
                 if liftoff_pending:
                     raise AccountError("two LIFTOFF_ONLY markers in a "
@@ -937,9 +968,56 @@ def self_test():
         "external=58.0MiB arrayBuffers=55.0MiB",
         "external=0.0MiB arrayBuffers=0.0MiB", 1)),
         "legitimate zero snap external/arrayBuffers account")
+    # Refuse-value funnel: non-ASCII digits are not producer
+    # shape (superscripts crashed int() bare, Arabic-Indic digits
+    # accounted), and refusal echoes are bounded and escaped
+    # instead of flooding the log or reaching the terminal raw.
+    expect_error(FIXTURE.replace("WASM_BYTES=100479659",
+                                 "WASM_BYTES=\u00b2\u00b2"),
+                 "superscript WASM_BYTES")
+    expect_error(FIXTURE.replace("BACKEND_WALL_S=809",
+                                 "BACKEND_WALL_S=\u0661\u0662\u0663"),
+                 "Arabic-Indic BACKEND_WALL_S")
+    expect_error(FIXTURE.replace("TEST_WASM_RC=0",
+                                 "TEST_WASM_RC=\u00b2"),
+                 "superscript TEST_WASM_RC")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=\u0665\u0664.\u0667\u0665", 1),
+                 "Arabic-Indic linearMiB")
+    try:
+        account(FIXTURE + "[result] " + "x" * 200000 + "\n")
+        giant_msg = ""
+    except AccountError as e:
+        giant_msg = str(e)
+    expect(0 < len(giant_msg) < 300 and "chars total" in giant_msg,
+           "giant unparseable line echo bounded")
+    try:
+        account(FIXTURE + "[result] \x1b[31mRED\x00\n")
+        esc_msg = ""
+    except AccountError as e:
+        esc_msg = str(e)
+    expect("\x1b" not in esc_msg and "\\x1b" in esc_msg
+           and "\x00" not in esc_msg,
+           "ESC/NUL escaped in refusal echo")
+    giant_failed = account(FIXTURE.replace(
+        "[mem] stream compile 900ms maxrss=210.0MiB "
+        "rss=200.0MiB (child, isolated)",
+        "[mem] stream compile FAILED " + "q" * 200000).replace(
+        "RUN_version_RC=0", "RUN_version_RC=1"))
+    expect(len(giant_failed) < 3000
+           and "chars total" in giant_failed,
+           "giant stream FAILED tail bounded in account")
+    try:
+        account(FIXTURE.replace("guest=--help",
+                                "guest=" + "g" * 200000))
+        guest_msg = ""
+    except AccountError as e:
+        guest_msg = str(e)
+    expect(0 < len(guest_msg) < 600,
+           "giant guest echo bounded in both quotes")
     # Count pinned: the summary alone let a deleted expect
     # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
-    EXPECTED_CHECKS = 81
+    EXPECTED_CHECKS = 89
     if checks != EXPECTED_CHECKS:
         raise AssertionError(
             f"self-test check count {checks} != {EXPECTED_CHECKS}")
@@ -958,7 +1036,7 @@ def main(argv):
         with open(argv[0], encoding="utf-8") as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
-        print(f"readings-account: cannot read {argv[0]}: {e}",
+        print(f"readings-account: cannot read {show(argv[0])}: {show(e)}",
               file=sys.stderr)
         return 2
     try:

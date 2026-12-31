@@ -2,7 +2,7 @@
 """Audit: readings-account's accounting surface, line by line.
 
 scripts/wasm-ci/readings-account.py (973 lines) is the probe
-workflow's readings judge.  Its 81-check --self-test is wired
+workflow's readings judge.  Its 89-check --self-test is wired
 into ci.yml (readings_account_wiring_audit), but the self-test
 only sees its fixture: red probe 2026-12-31 showed TOL widened
 0.15 to 15.0, WASM_GZIP_BYTES/GLUE_BYTES dropped from
@@ -62,14 +62,14 @@ check("shebang and imports exact",
       lines[0] == "#!/usr/bin/env python3"
       and "import math\nimport re\nimport sys\n" in src)
 check("NUM decimal shape pinned",
-      line_is('NUM1 = r"\\d+\\.\\d"')
-      and line_is('NUM2 = r"\\d+\\.\\d\\d"'))
+      line_is('NUM1 = r"[0-9]+\\.[0-9]"')
+      and line_is('NUM2 = r"[0-9]+\\.[0-9][0-9]"'))
 check("result regex fields in order",
       has('r"^\\[result\\] guest=(?P<guest>.+?) '
           'inputMode=(?P<mode>\\S+) "')
-      and has('r"wallMs=(?P<wall>\\d+)$")'))
+      and has('r"wallMs=(?P<wall>[0-9]+)$")'))
 check("stream and snap regexes pinned",
-      has('r"^\\[mem\\] stream compile (?P<ms>\\d+)ms "')
+      has('r"^\\[mem\\] stream compile (?P<ms>[0-9]+)ms "')
       and has('STREAM_FAIL_RE = re.compile('
               'r"^\\[mem\\] stream compile FAILED\\b")')
       and has('r"^\\[mem\\] after release bytes '
@@ -109,8 +109,8 @@ check("run order exact",
 check("marker classification refusals present",
       has('"more than one of LIFTOFF_ONLY/MODULE_PROBE/"')
       and has('"without a MODULE_PROBE marker; refusing to "')
-      and has('f"duplicate run label {label!r}: a second "')
-      and has('f"unknown run label {label!r} from "'))
+      and has('f"duplicate run label {show(label)!r}: a second "')
+      and has('f"unknown run label {show(label)!r} from "'))
 check("order and completeness refusals present",
       has('f"run {label} after {order[-1]}; readings "')
       and has('"run before it; an earlier run row is "')
@@ -129,18 +129,18 @@ check("snap subfield refusals present",
       and has('if snap["external"] + TOL < snap["array_buffers"]:')
       and has('snap["heap"] <= 0:'))
 check("scalar shape bounds exact",
-      has("val.isdigit() and len(val) <= 15")
+      has("ascii_digits(val) and len(val) <= 15")
       and src.count("int(val) <= 255") == 2
       and has('or val == "no-exe")'))
 check("scalar provenance shape refusals present",
       has('"FRONTEND_MAX_RSS_KB", "SA_BYTES", "BACKEND_MAX_RSS_KB",')
       and has("KNOWN_SCALARS = (INT_SCALARS | SHA_SCALARS | set(MARKERS)")
       and has('if key not in KNOWN_SCALARS:')
-      and has('f"unknown scalar {key}={val}; the workflow "')
+      and has('f"unknown scalar {key}={show(val)}; the workflow "')
       and has("if key in POSITIVE_SCALARS and int(val) == 0:")
       and has('if "TEST_WASM_RC" not in scalars:')
       and has('"version result with no TEST_WASM_RC; the workflow "')
-      and has("EXPECTED_CHECKS = 81"))
+      and has("EXPECTED_CHECKS = 89"))
 check("dangling marker refusals present",
       has('"LIFTOFF_ONLY marker with no following "')
       and has('"MODULE_PROBE marker with no following "')
