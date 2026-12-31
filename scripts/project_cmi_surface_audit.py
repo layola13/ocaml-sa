@@ -36,6 +36,11 @@ Pinned, 2026-12-31:
   library .cmi combined digest, -no-keep-locs in stamp;
 - key_for: stamp plus source digest plus sorted dependency
   name/digest pairs; cache_hit verifies on-disk .cmi digest;
+- .cmi-cache.json wrong shape (non-object top level, non-object
+  entries) self-heals empty like corrupt JSON, instead of
+  crashing in cache_hit or dict(cache) with a traceback
+  (red probe 2026-12-31: list/str/int/null top level and
+  string/list entries all rc1 AttributeError/TypeError);
 - build_one: ocamlc -c -no-keep-locs, mli -o .cmi, ml
   -stop-after typing -o .cmo, failure returns message;
 - scheduler: ready heap largest-first, inline hits, error drain
@@ -152,6 +157,13 @@ check("cache_hit verifies on-disk cmi digest, honours no-cache",
       "if (not a.no_cache and entry and entry.get(\"key\") == key"
       in code
       and "and digest_file(cmi) == entry.get(\"cmi\")):" in code)
+check("cmi cache wrong shape self-heals empty at load",
+      "loaded = json.load(open(cache_path))" in code
+      and "cache = ({f: entry for f, entry in loaded.items()" in code
+      and "if isinstance(entry, dict)}" in code
+      and "if isinstance(loaded, dict) else {})" in code
+      and code.index("loaded = json.load(open(cache_path))")
+      < code.index("entry = cache.get(f)"))
 check("build_one ocamlc shape: no-keep-locs, stop-after typing",
       'cmd = ["ocamlc", "-c", "-no-keep-locs"] + unix_inc + ["-I", build] + inc_flags'
       in code

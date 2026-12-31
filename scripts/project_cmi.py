@@ -513,9 +513,19 @@ def main():
     cache = {}
     if not a.no_cache and os.path.exists(cache_path):
         try:
-            cache = json.load(open(cache_path))
+            loaded = json.load(open(cache_path))
         except (ValueError, OSError):
-            cache = {}
+            loaded = {}
+        # A cache that parses but is the wrong shape -- a list, a
+        # string, an entry that is not an object -- is the same
+        # damage as one that does not parse, and gets the same
+        # answer: treat it as empty and let the rebuild rewrite it
+        # whole. Without this the wrong shape survived the load
+        # only to crash in cache_hit or dict(cache) with a
+        # traceback, where corrupt JSON self-healed.
+        cache = ({f: entry for f, entry in loaded.items()
+                  if isinstance(entry, dict)}
+                 if isinstance(loaded, dict) else {})
 
     digests = {}      # file -> digest of the .cmi it produced
     stats = {"compiled": 0, "cached": 0, "cpu": 0.0}
