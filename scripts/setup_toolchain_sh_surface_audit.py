@@ -18,7 +18,10 @@ Pinned, 2026-12-31:
 - every code line exactly, in order (set line, mktemp plus EXIT
   trap, codename read, the three Azure deb lines, both apt-get
   invocations with the temporary source list, the package list,
-  and the ocamlc/dune version echoes);
+  and the ocamlc/dune version asserts -- echoing the versions was
+  not checking them: the codename is read from the machine, so a
+  non-24.04 box installed a different toolchain and exited 0,
+  red probe 2026-12-31 with stubbed sudo/ocamlc/dune);
 - no other mirror host appears anywhere in the file;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -27,7 +30,7 @@ Run: python3 scripts/setup_toolchain_sh_surface_audit.py
 import os
 import sys
 
-CODE = ['set -euo pipefail', 'SOURCES="$(mktemp)"', 'trap \'rm -f "$SOURCES"\' EXIT', 'CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"', 'cat > "$SOURCES" <<EOF2', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-updates main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-security main universe', 'EOF2', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- update', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- \\', '  install -y ocaml libcompiler-libs-ocaml-dev libstdlib-ocaml-dev ocaml-dune', 'ocamlc -version   # 4.14.1', 'dune --version    # 3.14.0']
+CODE = ['set -euo pipefail', 'SOURCES="$(mktemp)"', 'trap \'rm -f "$SOURCES"\' EXIT', 'CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"', 'cat > "$SOURCES" <<EOF2', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-updates main universe', 'deb http://azure.archive.ubuntu.com/ubuntu $CODENAME-security main universe', 'EOF2', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- update', 'sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- \\', '  install -y ocaml libcompiler-libs-ocaml-dev libstdlib-ocaml-dev ocaml-dune', 'OCAMLC_VERSION="$(ocamlc -version)"', 'echo "$OCAMLC_VERSION"', 'if [ "$OCAMLC_VERSION" != "4.14.1" ]; then', '  echo "setup-toolchain: ocamlc is $OCAMLC_VERSION, need 4.14.1" >&2', '  exit 1', 'fi', 'DUNE_VERSION="$(dune --version)"', 'echo "$DUNE_VERSION"', 'if [ "$DUNE_VERSION" != "3.14.0" ]; then', '  echo "setup-toolchain: dune is $DUNE_VERSION, need 3.14.0" >&2', '  exit 1', 'fi']
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,9 +73,11 @@ check("three Azure deb lines, no other deb host",
 check("package list exact",
       "  install -y ocaml libcompiler-libs-ocaml-dev"
       " libstdlib-ocaml-dev ocaml-dune" in code)
-check("version echoes exact",
-      code[-2:] == ["ocamlc -version   # 4.14.1",
-                    "dune --version    # 3.14.0"], repr(code[-2:]))
+check("version asserts exact, mismatch dies loud",
+      code[-12:] == CODE[-12:]
+      and 'if [ "$OCAMLC_VERSION" != "4.14.1" ]; then' in code
+      and 'if [ "$DUNE_VERSION" != "3.14.0" ]; then' in code,
+      repr(code[-12:]))
 check("README scripts index lists this audit",
       "scripts/setup_toolchain_sh_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",

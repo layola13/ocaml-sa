@@ -27,5 +27,20 @@ sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- updat
 sudo apt-get -o Dir::Etc::sourcelist="$SOURCES" -o Dir::Etc::sourceparts=- \
   install -y ocaml libcompiler-libs-ocaml-dev libstdlib-ocaml-dev ocaml-dune
 
-ocamlc -version   # 4.14.1
-dune --version    # 3.14.0
+# Echoing the versions is not checking them: the codename above is
+# read from the machine, so on anything but Ubuntu 24.04 apt happily
+# installs a different OCaml/dune and the script used to exit 0 with
+# the wrong toolchain in place.  The pin is the point of the script,
+# so a mismatch dies here with the measured value.
+OCAMLC_VERSION="$(ocamlc -version)"
+echo "$OCAMLC_VERSION"
+if [ "$OCAMLC_VERSION" != "4.14.1" ]; then
+  echo "setup-toolchain: ocamlc is $OCAMLC_VERSION, need 4.14.1" >&2
+  exit 1
+fi
+DUNE_VERSION="$(dune --version)"
+echo "$DUNE_VERSION"
+if [ "$DUNE_VERSION" != "3.14.0" ]; then
+  echo "setup-toolchain: dune is $DUNE_VERSION, need 3.14.0" >&2
+  exit 1
+fi
