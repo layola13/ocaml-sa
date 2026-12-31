@@ -333,5 +333,64 @@ try {
   }
 }
 
+// DevToolsActivePort shape (ci-chrome-port-file-shape): the old
+// Number() check accepted 70000 (and 0x/1e4 spellings), fetch
+// threw on the undialable port every round, the throw read as
+// "CDP not answering", and a live chrome waited out the whole
+// timeoutMs before a "no page target" misreport. An invalid
+// non-empty port must refuse by name at once; an empty file is
+// a write still in flight and must keep waiting.
+{
+  const portDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-port-"));
+  try {
+    const writePort = (name, body) => {
+      const p = path.join(portDir, name);
+      fs.writeFileSync(p, "#!/bin/sh\n" +
+        "for a in \"$@\"; do case \"$a\" in " +
+        "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+        body);
+      fs.chmodSync(p, 0o755);
+      return p;
+    };
+    for (const [name, portText] of [["range", "70000"],
+        ["hex", "0x1f90"]]) {
+      const fake = writePort("fake-" + name + ".sh",
+        "printf '%s\\n/devtools/browser/x\\n' '" + portText +
+        "' > \"$d/DevToolsActivePort\"\nsleep 30\n");
+      const t0 = Date.now();
+      let msg = "", code = "";
+      try {
+        await runChromeGate({ url: "http://127.0.0.1:8901/",
+          chrome: fake, timeoutMs: 30000 });
+      } catch (e) { msg = e.message; code = e.code; }
+      const ms = Date.now() - t0;
+      ok(code === "SA_BROWSER_CI_CHROME" &&
+         msg.includes("invalid port") &&
+         msg.includes(portText),
+        "invalid port " + portText + " refuses by name, got " +
+        msg);
+      ok(ms < 10000,
+        "invalid port " + portText + " not waited out, took " +
+        ms + "ms");
+    }
+    const slow = writePort("fake-slow.sh",
+      ": > \"$d/DevToolsActivePort\"\nsleep 0.3\n" +
+      "printf '1\\n/devtools/browser/x\\n' " +
+      "> \"$d/DevToolsActivePort\"\nsleep 0.3\nkill -9 $$\n");
+    let slowMsg = "", slowCode = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: slow, timeoutMs: 30000 });
+    } catch (e) { slowMsg = e.message; slowCode = e.code; }
+    ok(slowCode === "SA_BROWSER_CI_CHROME" &&
+       slowMsg.includes("chrome killed by signal SIGKILL") &&
+       slowMsg.includes("before a page target"),
+      "empty port file waits for the write, got " + slowMsg);
+  } finally {
+    fs.rmSync(portDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

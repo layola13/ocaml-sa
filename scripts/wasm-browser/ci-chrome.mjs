@@ -168,11 +168,31 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
         " before CDP came up; chrome stderr tail: " +
         logTail(chromeErr()));
     }
-    try {
-      const [port] = fs.readFileSync(portFile, "utf8").split("\n");
-      const n = Number(port);
-      if (Number.isSafeInteger(n) && n > 0) return n;
-    } catch { /* not written yet */ }
+    let content = null;
+    try { content = fs.readFileSync(portFile, "utf8"); }
+    catch { /* not written yet */ }
+    if (content !== null && content.length > 0) {
+      // Strict shape, not Number(): Number("70000") passed the
+      // old safe-integer check, pageTarget's fetch then threw
+      // on the out-of-range port every round, the throw was
+      // swallowed as "CDP not answering", and a live chrome
+      // waited out the whole timeoutMs before the gate blamed
+      // a missing page target (red probe 2026-12-31: port
+      // 70000, refusal at the 8s deadline). Number() also
+      // accepts 0x/1e4/+123 spellings Chrome never writes.
+      // Refusing at once is safe against a torn write: any
+      // prefix of Chrome's own content is empty (still
+      // waiting, above), decimal digits forming a value no
+      // larger than the real port, or digits plus the path.
+      const [port] = content.split("\n");
+      const n = /^[0-9]+$/.test(port) ? Number(port) : NaN;
+      if (n >= 1 && n <= 65535) return n;
+      refuse("chrome DevToolsActivePort has invalid port " +
+        describeValue(port) +
+        "; refusing to wait out the deadline on a port no " +
+        "fetch can dial; chrome stderr tail: " +
+        logTail(chromeErr()));
+    }
     await sleep(100);
   }
   refuse("chrome CDP port never appeared in " + userDataDir +
