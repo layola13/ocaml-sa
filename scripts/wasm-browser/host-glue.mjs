@@ -38,6 +38,12 @@
 // - instantiate is awaited under its stage name and its api return
 //   must be an object exposing instance.exports or a main function,
 //   so a junk return refuses here instead of as a memory-read error.
+// - validated containers are handed over as copies: opts was only
+//   shallow-spread, so argv/env stayed aliased to the caller's
+//   array/object and mutating them after createHost rewrote the
+//   shape checkOpts had just approved inside the factory's opts;
+//   capabilities likewise crossed into the awaited instantiate by
+//   reference, mutable from either side while it ran.
 // Frozen: clearing a mutable export silently disarmed the
 // core-extern gate in checkHost below.
 export const CORE_HOST_EXTERNS = Object.freeze([
@@ -142,6 +148,11 @@ export function createHost(makeHost, getApi, opts, where = "host") {
     refuse(where + " getApi must be a function, got " + typeof getApi);
   checkOpts(opts, where);
   const wrapped = { ...opts };
+  // Copy the two nested containers checkOpts just validated, so
+  // later mutation of the caller's argv/env cannot rewrite the
+  // approved shape inside the opts the factory received.
+  if (opts.argv !== undefined) wrapped.argv = [...opts.argv];
+  if (opts.env !== undefined) wrapped.env = { ...opts.env };
   if (opts.makeFs !== undefined) {
     const makeFs = opts.makeFs;
     wrapped.makeFs = (ctx) => {
@@ -185,7 +196,10 @@ export async function instantiateGuest(instantiate, module, host,
     refuse(where + " capabilities has duplicates: " +
       capabilities.join(","));
   let api;
-  try { api = await instantiate(module, host, capabilities); }
+  // Hand over a copy: instantiate is awaited, and the caller's
+  // array must not be mutable into (or out of) the validated list
+  // while it runs.
+  try { api = await instantiate(module, host, [...capabilities]); }
   catch (e) {
     refuse(where + " instantiateSaWasm failed: " + errText(e), e);
   }

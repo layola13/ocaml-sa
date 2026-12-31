@@ -282,8 +282,13 @@ and a junk api return (no instance.exports, no main) refuses
 there instead of surfacing as a linear-memory read error. All
 refusals are SA_BROWSER_HOST with the original error as cause.
 CORE_HOST_EXTERNS is frozen the same way: clearing a mutable
-export silently disarmed the core-extern gate.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (42
+export silently disarmed the core-extern gate. Validated
+containers cross as copies (browser-host-opts-alias-shape):
+argv/env were only shallow-spread into the factory opts, so
+mutating the caller's array/object after createHost rewrote the
+approved shape, and capabilities crossed into the awaited
+instantiate by reference.
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (45
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 

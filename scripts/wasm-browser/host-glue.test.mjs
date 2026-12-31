@@ -198,6 +198,38 @@ await rejects("null module refuses",
 await rejects("non-function instantiate refuses",
   instantiateGuest(null, {}, coreHost(), ["cap_fs"]));
 
+// Validated containers cross as copies: mutating the caller's
+// argv/env after createHost must not rewrite the approved shape
+// inside the factory's opts, and the capabilities list must not
+// be mutable into or out of instantiate while it is awaited.
+{
+  const argv = ["ococ", "--version"];
+  const env = { HOME: "/home/ococ" };
+  let seen = null;
+  createHost((getApi, opts) => { seen = opts; return coreHost(); },
+    () => null, { ...goodOpts(), argv, env });
+  argv[0] = "MUTATED"; argv.push("--evil"); env.HOME = "MUTATED";
+  check("factory argv is a copy of the validated argv",
+    seen.argv.length === 2 && seen.argv[0] === "ococ");
+  check("factory env is a copy of the validated env",
+    seen.env.HOME === "/home/ococ");
+}
+{
+  const caps = ["cap_fs"];
+  let seen = null;
+  const pending = instantiateGuest(async (mod, host, got) => {
+    seen = got;
+    await new Promise((r) => setTimeout(r, 1));
+    got.push("cap_evil");
+    return { main: () => 0 };
+  }, {}, coreHost(), caps);
+  caps[0] = "MUTATED";
+  await pending;
+  check("capabilities cross as a copy both ways",
+    seen[0] === "cap_fs" && caps.length === 1 &&
+    caps[0] === "MUTATED");
+}
+
 // Exported core list is frozen: clearing it must not disarm the
 // core-extern gate.
 check("CORE_HOST_EXTERNS frozen", Object.isFrozen(CORE_HOST_EXTERNS));
