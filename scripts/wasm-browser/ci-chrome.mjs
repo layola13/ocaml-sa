@@ -324,6 +324,24 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         return;
       }
       if (msg.id !== 1) return;
+      // A CDP protocol error frame (id plus error, no result --
+      // "Inspected target navigated or closed" while the page
+      // is still navigating is the live shape) used to fall
+      // through to the definitive branch below as "page
+      // evaluate returned undefined": the gate refused at once,
+      // dropped the error code/message, and never retried a
+      // race that clears on the next attempt (red probe
+      // 2027-01-01: error frame first, good reply second,
+      // refusal at 648ms after one connection). It is a
+      // transport failure like a stall: name it, retry until
+      // the deadline, keep the cause for the refusal.
+      if (msg.error) {
+        transport("CDP evaluate protocol error " +
+          describeValue(msg.error.code) + ": " +
+          describeValue(msg.error.message));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       const result = msg.result && msg.result.result;
       if (msg.result && msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
