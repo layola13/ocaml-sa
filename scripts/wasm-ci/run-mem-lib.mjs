@@ -222,15 +222,46 @@ export function checkHost(host) {
   return host;
 }
 
+// Capture instance/exports/memory/buffer/main exactly once.
+// Re-reading them at call time (the old checkApi-then-
+// api.instance.exports.main() shape) let a getter hand the
+// validator one main and the caller another -- red probe
+// 2026-12-31: validated main returned 0, second access
+// returned 3, and the [result] line reported exit=3 for a
+// guest that never ran that function. A throwing getter on
+// any of these reads likewise escaped raw with no SA_WASM_CI
+// stage name. The captured shape is frozen; linearBytes
+// re-captures per call because grow detaches the buffer.
 function checkExports(api, stage) {
-  const exports = isObj(api) && isObj(api.instance) ? api.instance.exports : null;
-  if (!isObj(exports))
-    throw ciFail(stage, "instantiate returned no instance.exports");
-  if (!isObj(exports.memory) || !(exports.memory.buffer instanceof ArrayBuffer))
-    throw ciFail(stage, "instance.exports.memory.buffer is not an ArrayBuffer");
-  if (typeof exports.main !== "function")
-    throw ciFail(stage, "instance.exports.main is not a function");
-  return exports;
+  try {
+    const instance = isObj(api) ? api.instance : null;
+    const exports = isObj(instance) ? instance.exports : null;
+    if (!isObj(exports))
+      throw ciFail(stage, "instantiate returned no instance.exports");
+    const memory = exports.memory;
+    const buffer = isObj(memory) ? memory.buffer : null;
+    if (!(buffer instanceof ArrayBuffer))
+      throw ciFail(stage, "instance.exports.memory.buffer is not an ArrayBuffer");
+    const main = exports.main;
+    if (typeof main !== "function")
+      throw ciFail(stage, "instance.exports.main is not a function");
+    return Object.freeze({ exports, memory, buffer, main });
+  } catch (e) {
+    if (isObj(e)) {
+      const code = readProp(e, "code");
+      if (code.ok && code.value === "SA_WASM_CI") throw e;
+    }
+    throw ciFail(stage, "instance.exports unreadable: " +
+      thrownMessage(e), e);
+  }
+}
+
+function pageBytes(buffer, stage) {
+  const buf = new Uint8Array(buffer);
+  if (buf.length === 0 || buf.length % 65536 !== 0)
+    throw ciFail(stage, "linear memory length " + buf.length +
+      " is not a positive multiple of 65536");
+  return buf;
 }
 
 // Linear memory as bytes, re-read after main because grow detaches
@@ -238,18 +269,16 @@ function checkExports(api, stage) {
 // means the memory object is not the guest linear memory and page
 // accounting on it would be fiction.
 export function linearBytes(api, stage = "api") {
-  const { memory } = checkExports(api, stage);
-  const buf = new Uint8Array(memory.buffer);
-  if (buf.length === 0 || buf.length % 65536 !== 0)
-    throw ciFail(stage, "linear memory length " + buf.length +
-      " is not a positive multiple of 65536");
-  return buf;
+  return pageBytes(checkExports(api, stage).buffer, stage);
 }
 
+// Returns the frozen captured { exports, memory, buffer, main }:
+// callers must run the captured main, never re-read
+// api.instance.exports.main.
 export function checkApi(api) {
-  const exports = checkExports(api, "api");
-  linearBytes(api, "api");
-  return exports;
+  const cap = checkExports(api, "api");
+  pageBytes(cap.buffer, "api");
+  return cap;
 }
 
 export function countNonzeroPages(buf) {

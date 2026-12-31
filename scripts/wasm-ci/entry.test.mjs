@@ -83,8 +83,10 @@ ok((workflow.match(/MODULE_PROBE=1 timeout/g) || []).length === 2,
 const echoKeys = new Set(
   [...workflow.matchAll(/echo "([A-Z][A-Za-z0-9_]*)=/g)].map((m) => m[1]));
 echoKeys.delete("RUN_"); // RUN_${name}_RC template, expanded below
+echoKeys.delete("BROWSER_"); // BROWSER_${name}_RC template, expanded below
 echoKeys.delete("ACCOUNT_RC"); // appended to account.txt, not readings
-for (const k of ["RUN_version_RC", "RUN_help_RC"]) echoKeys.add(k);
+for (const k of ["RUN_version_RC", "RUN_help_RC",
+                 "BROWSER_version_RC", "BROWSER_help_RC"]) echoKeys.add(k);
 const readingsKeys = [
   "RUNNER_NPROC", "RUNNER_MEM_MIB", "FRONTEND_SHA", "BACKEND_SHA",
   "OCOC_SHA", "BACKEND_BUILD_WALL_S", "TEST_WASM_RC",
@@ -93,6 +95,7 @@ const readingsKeys = [
   "WASM_GZIP_BYTES", "GLUE_BYTES", "RUN_version_RC", "RUN_help_RC",
   "LIFTOFF_ONLY", "RUN_liftoff_RC", "MODULE_PROBE", "RUN_module_RC",
   "MODULE_LIFTOFF", "RUN_module_liftoff_RC",
+  "BROWSER_CHROME_RC", "BROWSER_version_RC", "BROWSER_help_RC",
 ];
 ok(JSON.stringify([...echoKeys].sort()) ===
    JSON.stringify([...readingsKeys].sort()),
@@ -103,10 +106,10 @@ ok(JSON.stringify([...echoKeys].sort()) ===
 // haul a guest line containing the phrase into the evidence file.
 const evidenceGreps = workflow.split("\n")
   .filter((l) => l.includes("grep") && l.includes('>> "$B/readings.env"'));
-ok(evidenceGreps.length === 9,
-  "nine evidence greps feed readings.env, got " + evidenceGreps.length);
+ok(evidenceGreps.length === 10,
+  "ten evidence greps feed readings.env, got " + evidenceGreps.length);
 for (const l of evidenceGreps)
-  ok(/grep "\^\\\[(result|mem)\\\]/.test(l),
+  ok(/grep "\^\\\[(result|mem|chrome)\\\]/.test(l),
     "evidence grep is anchored: " + l.trim());
 
 // The stream-probe child spawn keeps --expose-gc and a timeout:
@@ -275,6 +278,58 @@ ok(resultLine(r) && resultLine(r).includes("inputMode=module"),
   }
 }
 
+// Entry sync-throw funnel (wasm-ci-entry-sync-throw-funnel):
+// a throwing instance getter lost its stage name, a main getter
+// could hand the validator () => 0 and the caller () => 3, and
+// a sync Response throw in the MODULE_PROBE branch escaped as
+// a bare stack exit 1 (guest-nonzero shape). All three now
+// refuse/run through the named stage with the captured main.
+function runGlue(glue, env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wasm-ci-entry-"));
+  try {
+    fs.writeFileSync(path.join(dir, "ococ.wasm"), EMPTY_WASM);
+    fs.writeFileSync(path.join(dir, "ococ.wasm.glue.mjs"), glue);
+    return spawnSync(process.execPath,
+      [path.join(here, "run-mem.mjs"), dir, "--version"],
+      { encoding: "utf8", env: { ...process.env, ...env },
+        timeout: 60000 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+r = runGlue("export async function instantiateSaWasm() {" +
+  " const o = {}; Object.defineProperty(o, 'instance'," +
+  " { get() { throw new Error('instance getter boom'); } });" +
+  " return o; }");
+ok(r.status === 2, "instance getter throw -> rc 2, got " + r.status);
+ok(r.stderr.includes("SA_WASM_CI api"),
+  "instance getter throw names the api stage: " + r.stderr.trim());
+ok(!/\n\s+at /.test(r.stderr), "instance getter throw is not a bare stack");
+r = runGlue("export async function instantiateSaWasm() {" +
+  " let n = 0; const exports =" +
+  " { memory: { buffer: new ArrayBuffer(65536) } };" +
+  " Object.defineProperty(exports, 'main'," +
+  " { get() { n++; return n === 1 ? () => 0 : () => 3; } });" +
+  " return { instance: { exports } }; }");
+ok(r.status === 0, "main second-access shape -> rc 0, got " + r.status);
+ok(resultLine(r) && resultLine(r).includes("exit=0"),
+  "validated main is the one that runs, exit=0");
+r = runGlue("globalThis.Response = class {" +
+  " constructor() { throw new Error('response boom'); } };\n" +
+  "export async function instantiateSaWasm() { return" +
+  " { instance: { exports: { memory:" +
+  " { buffer: new ArrayBuffer(65536) }, main: () => 0 } } }; }",
+  { MODULE_PROBE: "1" });
+ok(r.status === 2, "Response sync throw -> rc 2, got " + r.status);
+ok(r.stderr.includes("SA_WASM_CI compile-streaming"),
+  "Response sync throw names its stage: " + r.stderr.trim());
+ok(resultLine(r) === null, "Response sync throw emits no [result]");
+ok(!/\n\s+at /.test(r.stderr), "Response sync throw is not a bare stack");
+// stream-probe carries the same construction wrap (no glue to
+// inject a throwing Response through, so pin it statically).
+ok(streamProbe.includes('runStageSync("compile-streaming"'),
+  "stream-probe wraps stream/Response construction in its stage");
+
 // stream-probe entry itself: valid module, invalid bytes, argv.
 function runProbe(args, wasm) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wasm-ci-probe-"));
@@ -308,7 +363,7 @@ ok(r.status === 2, "stream-probe extra arg rc 2, got " + r.status);
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 96;
+const EXPECTED_CHECKS = 107;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

@@ -112,8 +112,14 @@ if (streamProbe) {
 // to the Buffer path.
 let bytes = null, wasmModule = null;
 if (moduleProbe) {
-  const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
-  const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+  // Stream/Response construction is harness work too: a sync
+  // throw here (missing/throwing Response, unreadable path)
+  // used to escape as a bare stack with exit 1, indistinguishable
+  // from the guest exiting nonzero (red probe 2026-12-31).
+  const resp = stageSync("compile-streaming", () => {
+    const stream = fs.createReadStream(path.join(dir, "ococ.wasm"));
+    return new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+  });
   wasmModule = await runStage("compile-streaming",
     () => WebAssembly.compileStreaming(resp)).catch(harnessFail);
   out(`[mem] wasm module compiled streaming (no whole-file Buffer)`);
@@ -146,8 +152,10 @@ const t0 = Date.now();
 api = await runStage("instantiate",
   () => glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities))
   .catch(harnessFail);
-try { checkApi(api); } catch (e) { harnessFail(e); }
-out(`[mem] instantiate ${Date.now()-t0}ms linear=${(stageSync("api", () => linearBytes(api)).length/1048576).toFixed(2)}MiB`);
+// Captured once (checkApi): run the validated main, never
+// re-read api.instance.exports.main at call time.
+const apiCap = stageSync("api", () => checkApi(api));
+out(`[mem] instantiate ${Date.now()-t0}ms linear=${(apiCap.buffer.byteLength/1048576).toFixed(2)}MiB`);
 snap("after instantiate");
 // The wasm file Buffer (~100MiB) is dead weight once instantiated:
 // null alone does not drop RSS, an explicit gc returns it (measured
@@ -161,7 +169,7 @@ snap("after release bytes");
 const rssAfterReleaseMiB = process.memoryUsage().rss / 1048576;
 let exitCode = null, mainRc, mainReturned = false;
 try {
-  mainRc = api.instance.exports.main();
+  mainRc = apiCap.main();
   mainReturned = true;
 } catch (e) {
   // glue wraps host throw: "sa extern sys_exit threw: exit 0",

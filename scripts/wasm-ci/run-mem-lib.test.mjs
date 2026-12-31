@@ -135,6 +135,33 @@ throwsCi(() => checkApi({ instance: { exports: { memory: mem } } }), "api",
 throwsCi(() => linearBytes({ instance: { exports: {
   memory: { buffer: new ArrayBuffer(1000) }, main: () => 0 } } }), "api",
   "non-page-multiple linear refuses");
+// Captured once (wasm-ci-entry-sync-throw-funnel): a main getter
+// handing the validator () => 0 and a later reader () => 3 must
+// not change which function runs; checkApi captures the value.
+{
+  let accesses = 0;
+  const exports = { memory: mem };
+  Object.defineProperty(exports, "main", {
+    get() { accesses++; return accesses === 1 ? () => 0 : () => 3; } });
+  const cap = checkApi({ instance: { exports } });
+  ok(cap.main() === 0 && accesses === 1,
+    "checkApi captures main once, got accesses=" + accesses);
+  const bad = {};
+  Object.defineProperty(bad, "instance", {
+    get() { throw new Error("instance getter boom"); } });
+  throwsCi(() => checkApi(bad), "api",
+    "throwing instance getter refuses coded, not raw");
+  let bufAccesses = 0;
+  const memory = {};
+  Object.defineProperty(memory, "buffer", {
+    get() { bufAccesses++;
+      if (bufAccesses > 1) throw new Error("buffer getter boom");
+      return new ArrayBuffer(65536); } });
+  const cap2 = checkApi({ instance: { exports:
+    { memory, main: () => 0 } } });
+  ok(cap2.buffer.byteLength === 65536 && bufAccesses === 1,
+    "checkApi captures buffer once, got accesses=" + bufAccesses);
+}
 
 // Nonzero pages: exact count, tail byte counts, junk refuses.
 const buf = new Uint8Array(3 * 65536);
@@ -533,7 +560,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 203;
+const EXPECTED_CHECKS = 206;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

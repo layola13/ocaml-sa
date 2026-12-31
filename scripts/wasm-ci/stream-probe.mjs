@@ -18,8 +18,19 @@ try {
   process.exit(2);
 }
 const t0 = Date.now();
-const stream = fs.createReadStream(file);
-const resp = new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+// Stream/Response construction inside the stage too: a sync
+// throw here used to escape as a bare stack exit 1, which the
+// parent reads as a failed probe with no stage named.
+let resp;
+try {
+  resp = runStageSync("compile-streaming", () => {
+    const stream = fs.createReadStream(file);
+    return new Response(stream, { headers: { "Content-Type": "application/wasm" } });
+  });
+} catch (e) {
+  console.error(thrownMessage(e));
+  process.exit(2);
+}
 // Compile failure names its stage and exits 2 (harness), so the
 // parent can tell a broken probe from a measured one.
 let mod = await runStage("compile-streaming",
