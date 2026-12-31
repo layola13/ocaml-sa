@@ -96,8 +96,18 @@ RUN_RC_KEY = {
 # or invented row; printing it as provenance would bless evidence
 # no step produced (red probe: BANANA=1 and RUN_banana_RC=1 both
 # accounted rc0).
+# Chrome gate rows (2026-12-31 round seven): the workflow emits
+# BROWSER_CHROME_RC then, per guest, BROWSER_<name>_RC followed by
+# the grepped [chrome] verdict line. Round seven proved BROWSER_OK
+# for both guests yet the run went red here because these keys
+# were unknown; they are workflow rows, validated like RUN rc.
+BROWSER_RC_KEYS = ("BROWSER_CHROME_RC", "BROWSER_version_RC",
+                   "BROWSER_help_RC")
+CHROME_RE = re.compile(
+    r"^\[chrome\] BROWSER_(OK|FAIL)(?: .*?)? wallMs=(\d+)$")
 KNOWN_SCALARS = (INT_SCALARS | SHA_SCALARS | set(MARKERS)
-                 | {"TEST_WASM_RC"} | set(RUN_RC_KEY.values()))
+                 | {"TEST_WASM_RC"} | set(RUN_RC_KEY.values())
+                 | set(BROWSER_RC_KEYS))
 # toFixed(1) rounding on both sides of a comparison.
 TOL = 0.15
 # The workflow emits runs in exactly this order (version/help loop
@@ -154,6 +164,7 @@ def parse(text):
     scalars = {}
     runs = {}          # label -> dict of floats
     order = []
+    browser = []       # (guest, ok, wall_ms) in workflow order
     liftoff_pending = False
     module_pending = False
     module_liftoff_pending = False
@@ -301,6 +312,33 @@ def parse(text):
             runs[label] = run
             order.append(label)
             last_label = label
+            continue
+        if line.startswith("[chrome]"):
+            m = CHROME_RE.match(line)
+            if not m or len(m.group(2)) > 10 or \
+                    int(m.group(2)) > MAX_WALL_MS:
+                raise AccountError(
+                    f"unparseable chrome verdict line: {show(line)}")
+            guest = ("version", "help")[len(browser)] \
+                if len(browser) < 2 else None
+            if guest is None:
+                raise AccountError(
+                    "third chrome verdict line; the workflow runs "
+                    "only --version and --help in Chrome")
+            rc_key = f"BROWSER_{guest}_RC"
+            if rc_key not in scalars:
+                raise AccountError(
+                    f"chrome verdict for {guest} with no {rc_key}; "
+                    "evidence row incomplete")
+            rc = int(scalars[rc_key])
+            ok = m.group(1) == "OK"
+            if ok != (rc == 0) or (not ok and rc != 1):
+                raise AccountError(
+                    f"chrome verdict BROWSER_{m.group(1)} for "
+                    f"{guest} beside {rc_key}={rc}; ci-chrome "
+                    "exits 0 only on BROWSER_OK and 1 on "
+                    "BROWSER_FAIL, rows crossed")
+            browser.append((guest, ok, int(m.group(2))))
             continue
         if line.startswith("[result]"):
             raise AccountError(f"unparseable result line: {show(line)}")
@@ -476,7 +514,8 @@ def parse(text):
                 raise AccountError(
                     f"TEST_WASM_RC={show(val)!r}; expected an exit code "
                     "or no-exe")
-            if key.startswith("RUN_") and key.endswith("_RC") \
+            if (key.startswith("RUN_") or key in BROWSER_RC_KEYS) \
+                    and key.endswith("_RC") \
                     and not (ascii_digits(val) and len(val) <= 10 and int(val) <= 255):
                 raise AccountError(
                     f"{key}={show(val)!r} is not an exit code")
@@ -555,7 +594,30 @@ def parse(text):
                 f"run {label}: {rc_key}={rc} but guest exit=0 "
                 "with no stream compile FAILED line; the process "
                 "failure is unexplained, readings not trusted")
-    return scalars, runs, order
+    # Browser gate order: a guest rc row implies Chrome itself
+    # started (rc 0) and any earlier guest passed, because the
+    # workflow exits on the first nonzero; a verdict line is
+    # grepped after each guest rc, so rc 0/1 without its verdict
+    # is lost evidence (rc 2 harness failure emits no verdict).
+    if "BROWSER_version_RC" in scalars:
+        if scalars.get("BROWSER_CHROME_RC") != "0":
+            raise AccountError(
+                "browser --version ran with no BROWSER_CHROME_RC=0; "
+                "evidence row incomplete")
+    if "BROWSER_help_RC" in scalars:
+        if scalars.get("BROWSER_version_RC") != "0" or \
+                not browser or browser[0][0] != "version":
+            raise AccountError(
+                "browser --help ran without a passed browser "
+                "--version verdict; evidence row incomplete")
+    for guest in ("version", "help"):
+        rc = scalars.get(f"BROWSER_{guest}_RC")
+        if rc in ("0", "1") and \
+                guest not in [g for g, _, _ in browser]:
+            raise AccountError(
+                f"BROWSER_{guest}_RC={rc} with no chrome verdict "
+                "line; evidence row incomplete")
+    return scalars, runs, order, browser
 
 
 def wall_ratio(num_ms, den_ms):
@@ -567,7 +629,7 @@ def wall_ratio(num_ms, den_ms):
 
 
 def account(text):
-    scalars, runs, order = parse(text)
+    scalars, runs, order, browser = parse(text)
     out = []
     # Every scalar on the record, in file order: provenance
     # (FRONTEND_SHA, runner shape, frontend/backend walls) used to
@@ -648,6 +710,10 @@ def account(text):
                     f"wall {c['wall_ms'] - o['wall_ms']:+d}ms "
                     f"({wall_ratio(c['wall_ms'], o['wall_ms'])}) "
                     f"-- {what}")
+    for guest, ok, wall_ms in browser:
+        out.append(
+            f"browser {guest}: BROWSER_{'OK' if ok else 'FAIL'} "
+            f"wall={wall_ms}ms")
     return "\n".join(out) + "\n"
 
 
@@ -896,6 +962,28 @@ def self_test():
                  "unknown scalar printed as provenance")
     expect_error("RUN_banana_RC=1\n" + FIXTURE,
                  "invented RUN rc scalar")
+    # Chrome gate rows account (round seven shape); crossed or
+    # verdict-less rows refuse.
+    browser_ok = (FIXTURE + "BROWSER_CHROME_RC=0\n"
+                  "BROWSER_version_RC=0\n"
+                  "[chrome] BROWSER_OK wallMs=9159\n"
+                  "BROWSER_help_RC=0\n"
+                  "[chrome] BROWSER_OK wallMs=2271\n")
+    expect("browser version: BROWSER_OK wall=9159ms"
+           in account(browser_ok)
+           and "browser help: BROWSER_OK wall=2271ms"
+           in account(browser_ok),
+           "chrome BROWSER_OK rows account")
+    expect_error(browser_ok.replace("BROWSER_version_RC=0",
+                                     "BROWSER_version_RC=1"),
+                 "BROWSER_OK beside rc 1")
+    expect_error(browser_ok.replace(
+        "[chrome] BROWSER_OK wallMs=2271\n", ""),
+        "browser help rc without verdict")
+    expect_error(browser_ok.replace("BROWSER_CHROME_RC=0\n", ""),
+                 "browser guest without chrome rc")
+    expect_error(browser_ok + "[chrome] BROWSER_OK wallMs=1\n",
+                 "third chrome verdict")
     expect_error(FIXTURE.replace("WASM_BYTES=100479659",
                                  "WASM_BYTES=0"),
                  "zero WASM_BYTES beside a version run")
@@ -1017,7 +1105,7 @@ def self_test():
            "giant guest echo bounded in both quotes")
     # Count pinned: the summary alone let a deleted expect
     # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
-    EXPECTED_CHECKS = 89
+    EXPECTED_CHECKS = 94
     if checks != EXPECTED_CHECKS:
         raise AssertionError(
             f"self-test check count {checks} != {EXPECTED_CHECKS}")
