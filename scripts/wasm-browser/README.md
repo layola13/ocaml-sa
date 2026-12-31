@@ -313,7 +313,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (57 checks). Every log
+node scripts/wasm-browser/main.test.mjs (59 checks). Every log
 line is single-lined at the emit funnel, the DOM sink and
 index.html's fallback (browser-log-line-forge-shape): gate
 reasons embed worker error/flushError text raw and
@@ -345,7 +345,12 @@ carrying postMessage/terminate used to be accepted as a Worker
 and posted the start, and a frozen worker or a throwing
 postMessage getter threw raw out of startProbe with no verdict
 and no terminate; both now get one BROWSER_FAIL, one terminate,
-no start post and no armed timer.
+no start post and no armed timer. onmessageerror is installed
+inside the same handler funnel
+(browser-main-messageerror-install-funnel): it sat after the try,
+so a worker with writable onmessage/onerror but a read-only or
+throwing-setter onmessageerror still threw raw out of startProbe
+with no verdict and the worker left alive.
 
 Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
 is the guest lifecycle boundary, extracted from worker.mjs (now

@@ -223,6 +223,41 @@ const okStages = (w) => {
     env.lines.at(-1).includes("handler installation") &&
     terminated === 1 && env.timers.length === 0);
 }
+// onmessageerror installed outside the handler try: writable
+// onmessage/onerror beside a read-only onmessageerror threw raw
+// out of startProbe, no verdict, worker left alive.
+{
+  let posted = 0, terminated = 0;
+  const env = fakeEnv({ WorkerCtor: class {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      Object.defineProperty(this, "onmessageerror",
+        { value: null, writable: false });
+    }
+    postMessage() { posted++; }
+    terminate() { terminated++; }
+  } });
+  const h = startProbe(env);
+  check("read-only onmessageerror fails with verdict, terminated once",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.at(-1).includes("handler installation") &&
+    posted === 0 && terminated === 1 && env.timers.length === 0);
+}
+{
+  let posted = 0, terminated = 0;
+  const env = fakeEnv({ WorkerCtor: class {
+    set onmessageerror(v) { throw new Error("setter boom"); }
+    postMessage() { posted++; }
+    terminate() { terminated++; }
+  } });
+  const h = startProbe(env);
+  check("throwing onmessageerror setter fails named, terminated once",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.at(-1).includes("setter boom") &&
+    posted === 0 && terminated === 1 && env.timers.length === 0);
+}
 {
   let terminated = 0;
   const env = fakeEnv({ WorkerCtor: class {

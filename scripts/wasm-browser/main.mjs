@@ -41,6 +41,11 @@
 // and posted the start, and a frozen worker (or a throwing
 // postMessage getter) threw raw out of startProbe with no verdict
 // and no terminate -- both now land in the one-verdict funnel.
+// onmessageerror was installed after that funnel's try, so a
+// worker with writable onmessage/onerror but a read-only (or
+// throwing-setter) onmessageerror still threw raw the same way,
+// worker left alive behind no verdict
+// (browser-main-messageerror-install-funnel).
 import { makeGate } from "./gate.mjs";
 import { parseProbeQuery } from "./query.mjs";
 
@@ -293,21 +298,25 @@ export function startProbe(options = {}) {
       emit("worker error: " + message);
       feed({ type: "error", message });
     };
+    // A message that fails to deserialize never reaches
+    // onmessage; without this it was silence until the timeout
+    // verdict. Installed inside this try: a read-only or
+    // throwing-setter onmessageerror beside writable
+    // onmessage/onerror used to throw raw out of startProbe
+    // with no verdict and no terminate.
+    worker.onmessageerror = (e) => {
+      if (verdict) return;
+      const message = "worker message could not be deserialized" +
+        (e && e.data !== undefined ? ": " + formatMessage(e.data) : "");
+      emit("worker messageerror: " + message);
+      feed({ type: "error", message });
+    };
   } catch (e) {
     // A frozen worker refuses the handler assignments; that is
     // a startup failure with a verdict and a terminate, not a
     // raw TypeError escaping startProbe.
     return failStart("worker handler installation", e);
   }
-  // A message that fails to deserialize never reaches onmessage;
-  // without this it was silence until the timeout verdict.
-  worker.onmessageerror = (e) => {
-    if (verdict) return;
-    const message = "worker message could not be deserialized" +
-      (e && e.data !== undefined ? ": " + formatMessage(e.data) : "");
-    emit("worker messageerror: " + message);
-    feed({ type: "error", message });
-  };
 
   try {
     timer = setTimeoutFn(() => finish(gate.timeout()), probe.timeoutMs);
