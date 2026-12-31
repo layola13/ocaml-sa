@@ -29,6 +29,11 @@
 // anyway, headers.get throwing bubbled up unwrapped, and an import
 // role containing a newline could forge log lines. All refuse here
 // by name, SA_BROWSER_FETCH, before any fetch or import runs.
+// Arrays refuse too (browser-fetch-array-shape-loud): typeof [] is
+// "object", so an array carrying ok/status/headers passed as a
+// response, an array passed as the compiled module, and an array
+// passed as an import namespace, while contract/sleep/gate/
+// protocol/worker-run all refuse arrays at their boundaries.
 
 function refuse(message, cause) {
   const e = new Error("browser fetch: " + message);
@@ -78,8 +83,10 @@ export async function fetchWasmModule(url, deps = {}) {
   let resp;
   try { resp = await doFetch(url); }
   catch (e) { refuse("fetch of wasm " + url + " failed: " + errText(e), e); }
-  if (!resp || typeof resp !== "object")
-    refuse("fetch of wasm " + url + " returned no response object");
+  if (!resp || typeof resp !== "object" || Array.isArray(resp))
+    refuse("fetch of wasm " + url + " returned " +
+      (Array.isArray(resp) ? "an array, not a response object"
+        : "no response object"));
   if (typeof resp.ok !== "boolean" ||
       !Number.isInteger(resp.status) ||
       resp.status < 100 || resp.status > 599)
@@ -113,9 +120,10 @@ export async function fetchWasmModule(url, deps = {}) {
     refuse("compileStreaming of wasm " + url + " failed: " +
       errText(e), e);
   }
-  if (!mod || typeof mod !== "object")
-    refuse("compileStreaming of wasm " + url +
-      " returned no module object");
+  if (!mod || typeof mod !== "object" || Array.isArray(mod))
+    refuse("compileStreaming of wasm " + url + " returned " +
+      (Array.isArray(mod) ? "an array, not a module object"
+        : "no module object"));
   return mod;
 }
 
@@ -137,8 +145,10 @@ export async function importModule(role, url,
     refuse("import of " + role + " " + url + " failed: " +
       errText(e), e);
   }
-  if (!ns || (typeof ns !== "object" && typeof ns !== "function"))
-    refuse("import of " + role + " " + url +
-      " returned no module namespace");
+  if (!ns || Array.isArray(ns) ||
+      (typeof ns !== "object" && typeof ns !== "function"))
+    refuse("import of " + role + " " + url + " returned " +
+      (Array.isArray(ns) ? "an array, not a module namespace"
+        : "no module namespace"));
   return ns;
 }

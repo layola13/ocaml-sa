@@ -170,8 +170,13 @@ memory this line exists to save). Shapes are exact here too
 well, unknown deps fields refuse by name instead of vanishing into
 the globals fallback, ok/status must reconcile, a throwing
 headers.get wraps with cause, and import roles refuse whitespace.
+Arrays refuse at the three return boundaries too
+(browser-fetch-array-shape-loud): typeof [] is object, so an array
+carrying ok/status/headers passed as a response, an array as the
+compiled module, and an array as an import namespace; all three now
+refuse by name, function-shaped namespaces still return.
 Self-test:
-node scripts/wasm-browser/fetch.test.mjs (32 checks).
+node scripts/wasm-browser/fetch.test.mjs (37 checks).
 
 OPFS probe (browser-opfs-probe-static, 2026-12-30): opfs-probe.mjs
 is the root-acquisition and roundtrip-probe boundary, extracted

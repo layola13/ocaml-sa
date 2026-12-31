@@ -200,5 +200,34 @@ await rejects("role with newline refuses",
   () => importModule("glue\nFAKE-OK", "./glue.mjs", async () => ns),
   "role");
 
+// Arrays refuse at all three return boundaries: typeof [] is
+// "object", so an array carrying ok/status/headers used to pass as
+// a response, an array as the compiled module, and an array as an
+// import namespace (browser-fetch-array-shape-loud).
+{
+  const arrResp = [];
+  arrResp.ok = true; arrResp.status = 200;
+  arrResp.headers = { get: () => "application/wasm" };
+  let compiled = false;
+  await rejects("array response refuses before compile",
+    () => fetchWasmModule("./ococ.wasm", {
+      fetch: async () => arrResp,
+      compileStreaming: async () => { compiled = true; return {}; },
+    }), "an array, not a response object");
+  check("array response never reaches compileStreaming", !compiled);
+}
+await rejects("array compiled module refuses",
+  () => fetchWasmModule("./ococ.wasm", {
+    fetch: okDeps.fetch, compileStreaming: async () => [],
+  }), "an array, not a module object");
+await rejects("array import namespace refuses",
+  () => importModule("glue", "./glue.mjs", async () => []),
+  "an array, not a module namespace");
+{
+  const fnNs = () => {};
+  check("function-shaped namespace still returns",
+    await importModule("glue", "./glue.mjs", async () => fnNs) === fnNs);
+}
+
 console.log("fetch.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);
