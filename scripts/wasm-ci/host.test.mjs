@@ -33,6 +33,18 @@ throws(() => makeOcamlSaHost(fakeApi(), { argv: [1] }), "argv non-string");
 throws(() => makeOcamlSaHost(fakeApi(), { env: [] }), "env array");
 throws(() => makeOcamlSaHost(fakeApi(), { writeOut: 1 }), "writeOut not function");
 throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function");
+// Exact opts: a typo'd key used to drop silently onto defaults,
+// terminal accepted any truthy value, and writeOut/writeErr null
+// fell through to the console default.
+throws(() => makeOcamlSaHost(fakeApi(), { writeout: () => {} }), "opts typo writeout");
+throws(() => makeOcamlSaHost(fakeApi(), { terminl: true }), "opts typo terminl");
+throws(() => makeOcamlSaHost(fakeApi(), { BANANA: 1 }), "opts unknown key");
+throws(() => makeOcamlSaHost(fakeApi(), { terminal: "yes" }), "terminal string");
+throws(() => makeOcamlSaHost(fakeApi(), { terminal: "false" }), "terminal false-string");
+throws(() => makeOcamlSaHost(fakeApi(), { terminal: 1 }), "terminal number");
+throws(() => makeOcamlSaHost(fakeApi(), { writeOut: null }), "writeOut null");
+throws(() => makeOcamlSaHost(fakeApi(), { writeErr: 0 }), "writeErr zero");
+ok(makeOcamlSaHost(fakeApi(), { terminal: false, writeOut: () => {}, writeErr: () => {} }), "terminal false good shape");
 
 // Env: own-property only, set/remove real, caller object untouched.
 {
@@ -1436,7 +1448,7 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1320;
+const EXPECTED_CHECKS = 1329;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

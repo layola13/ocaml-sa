@@ -4,6 +4,21 @@
 export function makeOcamlSaHost(getApi, opts = {}) {
   if (typeof getApi !== "function") throw new TypeError("makeOcamlSaHost: getApi must be a function");
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("makeOcamlSaHost: opts must be an object");
+  // Exact opts (the browser host-glue face already is): an unknown
+  // key is a typo (writeout/terminl/sleepms) that used to be
+  // silently dropped while the host ran on defaults the caller
+  // never asked for -- output to console, pipe shape instead of
+  // terminal, Atomics.wait instead of the capped sleep.
+  const OPT_FIELDS = ["argv", "env", "writeOut", "writeErr",
+    "sleepMs", "makeFs", "readStdin", "unreadStdin", "winsize",
+    "terminal"];
+  for (const k of Object.keys(opts))
+    if (!OPT_FIELDS.includes(k))
+      throw new TypeError("makeOcamlSaHost: unknown opts." + k +
+        " (known: " + OPT_FIELDS.join("/") + ")");
+  if (opts.terminal !== undefined
+      && typeof opts.terminal !== "boolean")
+    throw new TypeError("makeOcamlSaHost: opts.terminal must be a boolean");
   // Copy argv like env: the caller's array staying live made a
   // later mutation change argc/exe while the cached argv0 C
   // string kept the old value, so Sys.argv[0] and
@@ -34,8 +49,13 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         || typeof env[k] !== "string" || env[k].includes("\0"))
       throw new TypeError("makeOcamlSaHost: opts.env must map non-empty NUL/=-free names to NUL-free strings");
   }
-  const writeOut = opts.writeOut || ((s) => console.log(s));
-  const writeErr = opts.writeErr || ((s) => console.error(s));
+  // Only an omitted callback defaults: an explicit null/0 used to
+  // fall through || to the console default silently, like the
+  // other callbacks below already refuse.
+  const writeOut = opts.writeOut === undefined
+    ? ((s) => console.log(s)) : opts.writeOut;
+  const writeErr = opts.writeErr === undefined
+    ? ((s) => console.error(s)) : opts.writeErr;
   if (typeof writeOut !== "function" || typeof writeErr !== "function") throw new TypeError("makeOcamlSaHost: writeOut/writeErr must be functions");
   if (opts.sleepMs !== undefined && typeof opts.sleepMs !== "function") throw new TypeError("makeOcamlSaHost: opts.sleepMs must be a function");
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
