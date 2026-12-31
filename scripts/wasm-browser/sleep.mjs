@@ -5,10 +5,36 @@
 // refuse loudly with SA_SYNC_DELAY_CAP before waiting. Never
 // silently truncate, never chunk busy-wait to fake a long sleep,
 // never touch SharedArrayBuffer (no SAB per user ruling 2026-12-30).
+//
+// The request and the glue are validated at this boundary too:
+// a NaN/undefined/non-number ms used to fall into the ms<=0 arm
+// and return method "none", so a malformed request read as a
+// completed no-op sleep, and a non-function syncDelayMs (or a
+// non-object glue) silently degraded to the local busy-wait even
+// though contract.mjs refuses that glue shape upstream -- a
+// caller bypassing contract got a silent downgrade instead of a
+// named refusal. Shape violations throw SA_BROWSER_SLEEP; the
+// cap itself stays SA_SYNC_DELAY_CAP.
 export const BROWSER_SLEEP_MAX_MS = 50;
 
+function refuse(message) {
+  throw Object.assign(new Error("browser sleep: " + message),
+    { code: "SA_BROWSER_SLEEP", maxMs: BROWSER_SLEEP_MAX_MS });
+}
+
 export function makeBrowserSleep(glue = {}) {
+  if (glue === null ||
+      (typeof glue !== "object" && typeof glue !== "function"))
+    refuse("glue must be an object, got " +
+      (glue === null ? "null" : typeof glue));
+  if (glue.syncDelayMs !== undefined &&
+      typeof glue.syncDelayMs !== "function")
+    refuse("glue.syncDelayMs is present but not a function, got " +
+      typeof glue.syncDelayMs + "; refusing silent busy-wait fallback");
   return (ms) => {
+    if (typeof ms !== "number" || Number.isNaN(ms))
+      refuse("requested ms must be a number, got " +
+        (typeof ms === "number" ? "NaN" : typeof ms));
     if (!(ms > 0)) return { requestedMs: ms, waitedMs: 0, maxMs: BROWSER_SLEEP_MAX_MS, method: "none" };
     if (!Number.isFinite(ms) || ms > BROWSER_SLEEP_MAX_MS) {
       throw Object.assign(
@@ -16,7 +42,7 @@ export function makeBrowserSleep(glue = {}) {
           BROWSER_SLEEP_MAX_MS + "ms; whole sleeps are unsupported without SAB"),
         { code: "SA_SYNC_DELAY_CAP", requestedMs: ms, maxMs: BROWSER_SLEEP_MAX_MS });
     }
-    if (glue && typeof glue.syncDelayMs === "function") return glue.syncDelayMs(ms);
+    if (typeof glue.syncDelayMs === "function") return glue.syncDelayMs(ms);
     // Frozen glue (remote 3ff6aaa7) has no syncDelayMs yet: same
     // capped busy-wait shape locally so the browser path still runs.
     const t0 = performance.now();

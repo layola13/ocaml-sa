@@ -31,6 +31,29 @@ err = null;
 try { noGlue(51); } catch (e) { err = e; }
 ok(err && err.code === "SA_SYNC_DELAY_CAP", "fallback also capped at 50ms");
 
+// Malformed requests refuse by name, never read as a done sleep:
+// NaN/undefined used to return method "none", a string was
+// misreported as over-cap.
+const shapeThrows = (fn) => {
+  try { fn(); } catch (e) { return e && e.code === "SA_BROWSER_SLEEP"; }
+  return false;
+};
+ok(shapeThrows(() => noGlue(NaN)), "NaN ms refuses, not none");
+ok(shapeThrows(() => noGlue(undefined)), "undefined ms refuses, not none");
+ok(shapeThrows(() => noGlue("10")), "string ms refuses by shape, not cap");
+ok(noGlue(-5).method === "none", "negative ms stays none (expired poll)");
+err = null;
+try { noGlue(Infinity); } catch (e) { err = e; }
+ok(err && err.code === "SA_SYNC_DELAY_CAP", "Infinity ms is cap, not shape");
+
+// Malformed glue refuses at construction, no silent busy-wait
+// downgrade (contract.mjs refuses it upstream; this boundary
+// must not depend on the caller having gone through contract).
+ok(shapeThrows(() => makeBrowserSleep({ syncDelayMs: 123 })),
+  "non-function syncDelayMs refuses, no silent fallback");
+ok(shapeThrows(() => makeBrowserSleep(null)), "null glue refuses");
+ok(shapeThrows(() => makeBrowserSleep("glue")), "string glue refuses");
+
 // Host: opts.sleepMs override receives the full request (no 10s
 // silent truncation, no SharedArrayBuffer on the browser path).
 const hostSeen = [];
