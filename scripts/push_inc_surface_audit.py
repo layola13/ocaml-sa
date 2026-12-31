@@ -4,9 +4,9 @@
 push_inc.py is the Git Data API path that pushes one commit to
 layola13/ocaml-sa main; only its existence was catalogued, its
 load-bearing guards were not.  The script's whole safety story
-is four asserts (remote head is the parent, each blob hashes to
-what git said, the tree reproduces, the commit reproduces) plus
-a non-force ref update.  Weakening any of them -- force True,
+is five asserts (remote head is the parent, each blob hashes to
+what git said, the tree reproduces, the commit reproduces, the
+ref answer is the pushed sha) plus a non-force ref update.  Weakening any of them -- force True,
 dropping the remote-is-parent assert, uploading a blob without
 the hash check -- would turn a checked push into a hope, and no
 audit went red.  Red probe 2026-12-31: force False flipped to
@@ -20,7 +20,7 @@ Pinned, 2026-12-31:
   bin path insert, api/git/parse_person from api_push;
 - repo and base constants exactly (ocaml-sa worktree, the
   layola13/ocaml-sa API base), HEAD default exactly;
-- the assert inventory exactly, in order (the four guards);
+- the assert inventory exactly, in order (the five guards);
 - every code line calling api( exactly, in order, so the API
   surface (GET ref, POST blobs/trees/commits, PATCH ref with
   force False) cannot drift silently;
@@ -42,6 +42,8 @@ ASSERTS = [
     'assert d["sha"]==newsha,(path,d["sha"],newsha)',
     'assert tree["sha"]==meta["tree"],(tree["sha"],meta["tree"])',
     'assert commit["sha"]==sha,(commit["sha"],sha)',
+    'assert d.get("object",{}).get("sha")==sha,'
+    '("ref update refused",d)',
 ]
 API_CALLS = [
     '_,ref=api("GET",f"{base}/git/ref/heads/main"); '
@@ -108,7 +110,7 @@ check("repo and base constants exact",
       'base="/repos/layola13/ocaml-sa"' in code)
 check("HEAD default exact",
       'head=sys.argv[1] if len(sys.argv)>1 else "HEAD"' in code)
-check("assert inventory exact (four guards, in order)",
+check("assert inventory exact (five guards, in order)",
       [l for l in code if l.startswith("assert ")] == ASSERTS,
       repr([l for l in code if l.startswith("assert ")]))
 check("api call inventory exact",

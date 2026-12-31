@@ -50,4 +50,8 @@ if commit["sha"]!=sha:
  body["message"]=message.decode().rstrip("\n"); _,commit=api("POST",f"{base}/git/commits",body)
 assert commit["sha"]==sha,(commit["sha"],sha)
 _,d=api("PATCH",f"{base}/git/refs/heads/main",{"sha":sha,"force":False})
+# The ref answer is the push. A refused PATCH (422, auth, ...)
+# answers an error body with no object sha; printing it and
+# exiting 0 would report a push that never landed.
+assert d.get("object",{}).get("sha")==sha,("ref update refused",d)
 print(json.dumps({"head":sha,"remote":d.get("object",{}).get("sha")}))

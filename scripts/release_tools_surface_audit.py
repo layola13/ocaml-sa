@@ -29,7 +29,8 @@ Pinned, 2026-12-31:
 - push_inc: shebang and usage line exactly; repo and base
   exactly (layola13/ocaml-sa main path); the assert inventory
   exactly and in order (remote is parent, blob hash, tree
-  hash, commit hash); the deletion entry shape (sha None);
+  hash, commit hash, ref answer is the pushed sha -- a refused
+  PATCH exits loud, never prints success); the deletion entry shape (sha None);
   the ref update PATCH exactly with force False; the final
   print reports both head and remote answer;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -181,7 +182,9 @@ check("push_inc assert inventory exact, in order",
           'assert d["sha"]==newsha,(path,d["sha"],newsha)',
           'assert tree["sha"]==meta["tree"],'
           '(tree["sha"],meta["tree"])',
-          'assert commit["sha"]==sha,(commit["sha"],sha)'],
+          'assert commit["sha"]==sha,(commit["sha"],sha)',
+          'assert d.get("object",{}).get("sha")==sha,'
+          '("ref update refused",d)'],
       repr([l for l in pcode if l.startswith("assert ")]))
 check("push_inc remote head read before parent assert",
       '_,ref=api("GET",f"{base}/git/ref/heads/main"); '
@@ -211,6 +214,10 @@ check("push_inc ref update exact, force False",
       '{"sha":sha,"force":False})' in pcode
       and push.count('"force"') == 1
       and '"force":True' not in push)
+check("push_inc ref answer asserted before final print",
+      pcode.index('assert d.get("object",{}).get("sha")==sha,'
+                  '("ref update refused",d)')
+      == len(pcode) - 2)
 check("push_inc final print reports head and remote",
       'print(json.dumps({"head":sha,'
       '"remote":d.get("object",{}).get("sha")}))' in pcode
