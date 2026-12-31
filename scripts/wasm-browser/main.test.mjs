@@ -362,6 +362,27 @@ throwsMain("junk timers refuse",
   () => startProbe(fakeEnv({ setTimeoutFn: 1 })));
 throwsMain("junk maxLogLines refuses",
   () => startProbe(fakeEnv({ maxLogLines: 0 })));
+// Refusal messages format the refused value: a BigInt/circular
+// workerUrl or maxLogLines (or a throwing toJSON) used to throw
+// a raw TypeError with no SA_BROWSER_MAIN code from inside
+// JSON.stringify, masking the refusal; a Symbol read as
+// "got undefined".
+throwsMain("BigInt workerUrl refuses coded",
+  () => startProbe(fakeEnv({ workerUrl: 10n })));
+throwsMain("BigInt maxLogLines refuses coded",
+  () => startProbe(fakeEnv({ maxLogLines: 10n })));
+{
+  const circ = {}; circ.self = circ;
+  throwsMain("circular workerUrl refuses coded",
+    () => startProbe(fakeEnv({ workerUrl: circ })));
+  throwsMain("circular maxLogLines refuses coded",
+    () => startProbe(fakeEnv({ maxLogLines: circ })));
+}
+throwsMain("throwing-toJSON workerUrl refuses coded",
+  () => startProbe(fakeEnv(
+    { workerUrl: { toJSON() { throw new Error("toJSON boom"); } } })));
+throwsMain("Symbol maxLogLines refuses coded",
+  () => startProbe(fakeEnv({ maxLogLines: Symbol("x") })));
 throwsMain("junk search refuses",
   () => startProbe(fakeEnv({ search: 42 })));
 // Exact option shapes: a typo'd field must refuse by name instead

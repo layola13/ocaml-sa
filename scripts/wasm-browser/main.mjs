@@ -61,7 +61,13 @@
 // funnel, so an event whose data/message/filename getter throws
 // escaped raw the same way -- no verdict, worker alive, timer
 // armed (browser-main-event-getter-funnel); those reads now land
-// in the one-verdict funnel too.
+// in the one-verdict funnel too. The refusal messages themselves
+// formatted the refused value with bare JSON.stringify, so a
+// BigInt/circular workerUrl or maxLogLines (or a throwing toJSON)
+// threw a raw TypeError with no SA_BROWSER_MAIN code and masked
+// the refusal, and a Symbol read as "got undefined"
+// (browser-main-refuse-value-format-funnel); describeValue below
+// never throws and is bounded like every other diagnostic.
 import { makeGate } from "./gate.mjs";
 import { parseProbeQuery } from "./query.mjs";
 
@@ -82,6 +88,22 @@ function refuse(message, cause) {
   e.code = "SA_BROWSER_MAIN";
   if (cause !== undefined) e.cause = cause;
   throw e;
+}
+
+// A refused option value as bounded diagnostic text. Never
+// throws: bare JSON.stringify on a BigInt/circular workerUrl or
+// maxLogLines (or a throwing toJSON) used to escape startProbe
+// as a raw TypeError with no SA_BROWSER_MAIN code, masking the
+// refusal it was formatting; a Symbol stringified to undefined
+// and read as "got undefined".
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n", MAX_LINE_CHARS);
+    const s = JSON.stringify(v);
+    if (s !== undefined) return boundChars(s, MAX_LINE_CHARS);
+  } catch { /* fall through to the type name */ }
+  return typeof v;
 }
 
 // One log line means one line for every consumer: gate reasons
@@ -167,7 +189,7 @@ export function startProbe(options = {}) {
       (options === null ? "null" : typeof options));
   for (const k of Object.keys(options))
     if (!START_PROBE_OPTIONS.includes(k))
-      refuse("unknown option " + JSON.stringify(k) +
+      refuse("unknown option " + describeValue(k) +
         "; known options are " + START_PROBE_OPTIONS.join(", "));
   const { search = "", log, WorkerCtor,
     workerUrl = "./worker.mjs",
@@ -180,20 +202,20 @@ export function startProbe(options = {}) {
       typeof WorkerCtor);
   if (typeof workerUrl !== "string" || workerUrl.length === 0)
     refuse("workerUrl must be a non-empty string, got " +
-      JSON.stringify(workerUrl));
+      describeValue(workerUrl));
   if (/[\s\x00-\x1f\x7f\u0085]/.test(workerUrl))
     refuse("workerUrl must not contain whitespace or control " +
-      "characters, got " + JSON.stringify(workerUrl));
+      "characters, got " + describeValue(workerUrl));
   const workerScheme = /^([a-z][a-z0-9+.-]*):/i.exec(workerUrl);
   if (workerScheme && !/^https?$/i.test(workerScheme[1]))
-    refuse("workerUrl scheme " + JSON.stringify(workerScheme[1]) +
+    refuse("workerUrl scheme " + describeValue(workerScheme[1]) +
       " refused; relative, http or https only");
   if (typeof setTimeoutFn !== "function" ||
       typeof clearTimeoutFn !== "function")
     refuse("timer functions must be functions");
   if (!Number.isInteger(maxLogLines) || maxLogLines < 1)
     refuse("maxLogLines must be a positive integer, got " +
-      JSON.stringify(maxLogLines));
+      describeValue(maxLogLines));
   if (typeof search !== "string" &&
       !(search instanceof URLSearchParams))
     refuse("search must be a string, got " + typeof search);

@@ -313,7 +313,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (67 checks). Every log
+node scripts/wasm-browser/main.test.mjs (73 checks). Every log
 line is single-lined at the emit funnel, the DOM sink and
 index.html's fallback (browser-log-line-forge-shape): gate
 reasons embed worker error/flushError text raw and
