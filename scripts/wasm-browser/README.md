@@ -198,9 +198,15 @@ Arrays refuse at the three return boundaries too
 (browser-fetch-array-shape-loud): typeof [] is object, so an array
 carrying ok/status/headers passed as a response, an array as the
 compiled module, and an array as an import namespace; all three now
-refuse by name, function-shaped namespaces still return.
+refuse by name, function-shaped namespaces still return. Refusal
+messages format the refused value through a never-throwing bounded
+describeValue (browser-fetch-refuse-value-format-funnel): bare
+JSON.stringify on a BigInt/circular url/deps/role or resp.ok/status
+threw raw with no SA_BROWSER_FETCH code and masked the refusal, a
+Symbol read as got undefined, and errText leaked a hostile error's
+throwing message getter; all now refuse coded and bounded.
 Self-test:
-node scripts/wasm-browser/fetch.test.mjs (39 checks).
+node scripts/wasm-browser/fetch.test.mjs (50 checks).
 
 OPFS probe (browser-opfs-probe-static, 2026-12-30): opfs-probe.mjs
 is the root-acquisition and roundtrip-probe boundary, extracted

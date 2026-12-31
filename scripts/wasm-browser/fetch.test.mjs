@@ -234,5 +234,58 @@ await rejects("array import namespace refuses",
     await importModule("glue", "./glue.mjs", async () => fnNs) === fnNs);
 }
 
+
+// Refusal messages format the refused value
+// (browser-fetch-refuse-value-format-funnel): bare
+// JSON.stringify on a BigInt/circular url/deps/role (or a
+// throwing toJSON, or resp.ok/status of those shapes) used to
+// throw a raw TypeError with no SA_BROWSER_FETCH code, masking
+// the refusal; a Symbol read as "got undefined"; a hostile
+// error's throwing message getter leaked raw out of errText.
+{
+  const circ = {}; circ.self = circ;
+  await rejects("BigInt wasm URL refuses coded",
+    () => fetchWasmModule(10n, okDeps), "10n");
+  await rejects("circular wasm URL refuses coded",
+    () => fetchWasmModule(circ, okDeps), "object");
+  await rejects("throwing-toJSON wasm URL refuses coded",
+    () => fetchWasmModule(
+      { toJSON() { throw new Error("toJSON boom"); } }, okDeps),
+    "object");
+  await rejects("Symbol wasm URL refuses coded, not undefined",
+    () => fetchWasmModule(Symbol("x"), okDeps), "symbol");
+  await rejects("BigInt deps refuses coded",
+    () => fetchWasmModule("./ococ.wasm", 10n), "10n");
+  await rejects("BigInt import role refuses coded",
+    () => importModule(10n, "./glue.mjs", async () => ns), "10n");
+  await rejects("circular import role refuses coded",
+    () => importModule(circ, "./glue.mjs", async () => ns), "object");
+  await rejects("BigInt ok / circular status refuses coded",
+    () => fetchWasmModule("./ococ.wasm", {
+      fetch: async () => resp({ ok: 10n, status: circ }),
+      compileStreaming: okDeps.compileStreaming,
+    }), "malformed response");
+  await rejects("BigInt content-type refuses coded",
+    () => fetchWasmModule("./ococ.wasm", {
+      fetch: async () => resp({ headers: { get: () => 10n } }),
+      compileStreaming: okDeps.compileStreaming,
+    }), "10n");
+  const hostile = {
+    get message() { throw new Error("msg getter boom"); },
+    toJSON() { throw new Error("toJSON boom"); },
+    toString() { throw new Error("toString boom"); },
+  };
+  await rejects("hostile fetch error refuses coded, unformattable",
+    () => fetchWasmModule("./ococ.wasm", {
+      fetch: async () => { throw hostile; },
+      compileStreaming: okDeps.compileStreaming,
+    }), "unformattable");
+  await rejects("spewing fetch error bounded in refusal",
+    () => fetchWasmModule("./ococ.wasm", {
+      fetch: async () => { throw new Error("x".repeat(100000)); },
+      compileStreaming: okDeps.compileStreaming,
+    }), "truncated 100000 chars");
+}
+
 console.log("fetch.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

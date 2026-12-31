@@ -34,6 +34,15 @@
 // response, an array passed as the compiled module, and an array
 // passed as an import namespace, while contract/sleep/gate/
 // protocol/worker-run all refuse arrays at their boundaries.
+// The refusal messages themselves formatted the refused value
+// with bare JSON.stringify, so a BigInt/circular url, deps or
+// role (or a throwing toJSON, or resp.ok/status of those shapes)
+// threw a raw TypeError with no SA_BROWSER_FETCH code and masked
+// the refusal, and a Symbol read as "got undefined"; errText
+// likewise leaked a hostile error's throwing message getter raw
+// (browser-fetch-refuse-value-format-funnel). describeValue and
+// errText below never throw and are bounded like every other
+// diagnostic (same caliber as main.mjs / worker-run.mjs).
 
 // U+0085 (NEL) is named explicitly in the control classes below:
 // JS \s covers U+2028/U+2029 but not NEL, while log consumers
@@ -46,30 +55,65 @@ function refuse(message, cause) {
   throw e;
 }
 
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular url/deps/role (or a
+// throwing toJSON) used to escape as a raw TypeError with no
+// SA_BROWSER_FETCH code, masking the refusal it was formatting;
+// a Symbol stringified to undefined and read as "got undefined".
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v);
+    if (s !== undefined) return boundChars(s);
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 function needUrl(what, url) {
   if (typeof url !== "string" || url.length === 0)
     refuse(what + " URL must be a non-empty string, got " +
-      JSON.stringify(url));
+      describeValue(url));
   if (/[\s\x00-\x1f\x7f\u0085]/.test(url))
     refuse(what + " URL must not contain whitespace or control " +
-      "characters, got " + JSON.stringify(url));
+      "characters, got " + describeValue(url));
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url);
   if (scheme && !/^https?$/i.test(scheme[1]))
-    refuse(what + " URL scheme " + JSON.stringify(scheme[1]) +
+    refuse(what + " URL scheme " + describeValue(scheme[1]) +
       " refused; relative, http or https only");
 }
 
-const errText = (e) => String(e && e.message || e);
+// Error text that never throws and is bounded: a hostile
+// error's throwing message getter / toJSON / toString used to
+// leak straight out of the refusal reporting it, with no code.
+function errText(e) {
+  let s;
+  try {
+    if (e && typeof e.message === "string" && e.message) s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
+  }
+  return boundChars(s);
+}
 
 // Fetch url and streaming-compile it. deps: { fetch,
 // compileStreaming } defaulting to the worker globals.
 export async function fetchWasmModule(url, deps = {}) {
   needUrl("wasm", url);
   if (!deps || typeof deps !== "object" || Array.isArray(deps))
-    refuse("deps must be an object, got " + JSON.stringify(deps));
+    refuse("deps must be an object, got " + describeValue(deps));
   for (const k of Object.keys(deps))
     if (k !== "fetch" && k !== "compileStreaming")
-      refuse("deps has unknown field " + JSON.stringify(k) +
+      refuse("deps has unknown field " + describeValue(k) +
         "; known: fetch, compileStreaming (a typo would otherwise " +
         "vanish and silently fall back to the globals)");
   // Key presence, not nullishness: an explicitly injected null is
@@ -95,8 +139,8 @@ export async function fetchWasmModule(url, deps = {}) {
       !Number.isInteger(resp.status) ||
       resp.status < 100 || resp.status > 599)
     refuse("fetch of wasm " + url + " returned a malformed response: " +
-      "ok=" + JSON.stringify(resp.ok) + " status=" +
-      JSON.stringify(resp.status));
+      "ok=" + describeValue(resp.ok) + " status=" +
+      describeValue(resp.status));
   if (!resp.ok)
     refuse("wasm fetch failed: HTTP " + resp.status + " for " + url);
   if (resp.status < 200 || resp.status > 299)
@@ -114,7 +158,7 @@ export async function fetchWasmModule(url, deps = {}) {
     ? ctype.split(";")[0].trim().toLowerCase() : "";
   if (mime !== "application/wasm")
     refuse("wasm " + url + " served as " +
-      (ctype ? JSON.stringify(ctype) : "no content-type") +
+      (ctype ? describeValue(ctype) : "no content-type") +
       ", compileStreaming requires application/wasm; an HTML " +
       "fallback page or wrong MIME mapping is the usual cause, " +
       "refusing to feed it to the compiler");
@@ -139,7 +183,7 @@ export async function importModule(role, url,
       /[\s\x00-\x1f\x7f\u0085]/.test(role))
     refuse("import role must be a non-empty string without " +
       "whitespace or control characters, got " +
-      JSON.stringify(role));
+      describeValue(role));
   needUrl(role, url);
   if (typeof importer !== "function")
     refuse("no importer available for " + role + " " + url);
