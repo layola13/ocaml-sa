@@ -223,5 +223,21 @@ throws("markDone while idle refuses", () => makeWorkerProtocol().markDone());
     p.readStdin().length === 0 && p.phase === "idle");
 }
 
+// Start winsize must not alias the internal size: mutating the
+// returned start.winsize after handle used to rewrite the
+// protocol's size to unvalidated values with no winsize message,
+// and a later winsize message must not rewrite the returned start.
+{
+  const p = makeWorkerProtocol();
+  const r = p.handle(start({ winsize: { cols: 100, rows: 40 } }));
+  r.start.winsize.cols = 999999;
+  r.start.winsize.rows = -5;
+  check("mutating returned start.winsize leaves protocol size intact",
+    p.winsize().cols === 100 && p.winsize().rows === 40);
+  p.handle({ type: "winsize", winsize: { cols: 120, rows: 50 } });
+  check("winsize message does not rewrite returned start.winsize",
+    r.start.winsize.cols === 999999 && p.winsize().cols === 120);
+}
+
 console.log(n - bad + "/" + n + " protocol checks passed");
 if (bad) process.exit(1);

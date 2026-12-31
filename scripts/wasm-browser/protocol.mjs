@@ -41,7 +41,13 @@
 // exported DEFAULT_WINSIZE was a mutable object: any importer
 // writing .cols rewrote every new protocol's initial size with no
 // error anywhere. Unknown fields and arrays refuse by name; the
-// default is frozen.
+// default is frozen. The start winsize crossed by reference too
+// (browser-protocol-start-winsize-alias-shape): handle stored the
+// validated object as the internal size and returned that same
+// object in start.winsize, so mutating the returned object after
+// the call rewrote the protocol's size to unvalidated values
+// (999999x-5) with no winsize message. Internal size and the
+// returned start now hold separate copies.
 export const DEFAULT_WINSIZE = Object.freeze({ cols: 80, rows: 24 });
 const MAX_WINSIZE = 10000;
 export const MAX_STDIN_QUEUE_BYTES = 262144;
@@ -196,7 +202,9 @@ export function makeWorkerProtocol() {
           // Append before applying winsize: a cap refusal must
           // leave phase, queue and winsize all untouched.
           if (start.stdin) append(start.stdin);
-          if (start.winsize) size = start.winsize;
+          // Copy: start.winsize goes back to the caller, and the
+          // internal size must not alias a caller-held object.
+          if (start.winsize) size = { ...start.winsize };
           phase = "running";
           return { kind: "start", start };
         }

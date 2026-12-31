@@ -90,7 +90,11 @@ queued; unreadStdin is exempt, those bytes were already admitted).
 Winsize shapes are exact too: unknown inner fields (col for cols)
 and array winsize refuse by name instead of silently keeping the
 read size, and the exported DEFAULT_WINSIZE is frozen so no
-importer can rewrite every new protocol's initial size.
+importer can rewrite every new protocol's initial size. The start
+winsize no longer aliases the protocol's internal size either:
+mutating the returned start.winsize after handle used to rewrite
+the internal size to unvalidated values with no winsize message;
+the two now hold separate copies.
 Self-test:
 Array messages refuse at both message boundaries too
 (browser-message-array-shape-loud): typeof [] is object, so an
@@ -100,7 +104,7 @@ opfsOk; main.mjs makeLogSink likewise accepted an array element.
 All three now refuse (gate: BROWSER_FAIL malformed; protocol:
 SA_BROWSER_PROTOCOL; main: SA_BROWSER_MAIN), good shapes
 unchanged.
-node scripts/wasm-browser/protocol.test.mjs (70 checks).
+node scripts/wasm-browser/protocol.test.mjs (72 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer
