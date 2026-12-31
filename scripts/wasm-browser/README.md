@@ -263,7 +263,10 @@ SA_BROWSER_MAIN.
 Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
 is the guest lifecycle boundary, extracted from worker.mjs (now
 thin wiring supplying the real deps). Injected deps and the proto
-shape are checked before anything runs; exactly one terminal
+shape are checked before anything runs, deps with an exact
+field set (worker-run-deps-exact: unknown dep names and arrays
+refuse, installWorker refuses a caller postMessage it would
+otherwise silently override with the scope's); exactly one terminal
 message (exit or error) is ever posted, and a terminal error
 before start aborts the worker so a later start cannot run a guest
 behind the error verdict. Protocol violations while the guest is
@@ -281,7 +284,7 @@ a second time and losing it, and a post-main linear-memory failure
 or shrink keeps the rc in the message. The probe string, fs shape
 and stage post failures refuse naming their stage
 (SA_BROWSER_WORKER). Self-test:
-node scripts/wasm-browser/worker-run.test.mjs (31 checks); gate
+node scripts/wasm-browser/worker-run.test.mjs (35 checks); gate
 43/43 with the protocolViolations verdict checks.
 
 Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):

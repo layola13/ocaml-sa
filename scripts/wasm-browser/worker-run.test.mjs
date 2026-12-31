@@ -293,6 +293,22 @@ throwsWorker("missing postMessage dep refuses",
   check("scope receives exit through bound postMessage",
     scope.posted.at(-1).type === "exit" && r.terminalPosted === true);
 }
+// Exact deps: unknown fields and arrays refuse by name, and
+// installWorker refuses a caller postMessage instead of silently
+// overriding it with the scope's.
+{
+  const env = fakeEnv();
+  throwsWorker("unknown dep field refuses",
+    () => makeWorkerRunner({ ...env.deps, makeFss: () => {} }));
+  throwsWorker("unrelated dep field refuses",
+    () => makeWorkerRunner({ ...env.deps, timeoutMs: 5 }));
+  const arr = [];
+  Object.assign(arr, env.deps);
+  throwsWorker("array deps refuse", () => makeWorkerRunner(arr));
+  const scope = { postMessage() {} };
+  throwsWorker("installWorker caller postMessage refuses",
+    () => installWorker(scope, env.deps));
+}
 throwsWorker("junk scope refuses install",
   () => installWorker(null, {}));
 throwsWorker("scope without postMessage refuses install",

@@ -25,7 +25,10 @@
 //   the guest and post exit behind the error verdict.
 //
 // Rules, all refusing with SA_BROWSER_WORKER naming the stage, cause
-// kept: injected deps are shape-checked before anything runs;
+// kept: injected deps are shape-checked before anything runs, with
+// an exact field set (unknown dep names refuse, arrays refuse, and
+// installWorker refuses a caller postMessage it would otherwise
+// silently override with the scope's);
 // exactly one terminal message (exit or error) is ever posted, and
 // a terminal error before start aborts the worker (reload for a new
 // run); protocol violations while running or after done never kill
@@ -64,9 +67,16 @@ const PROTO_FNS = ["handle", "markDone", "winsize", "readStdin",
   "unreadStdin"];
 
 function checkDeps(deps) {
-  if (!deps || typeof deps !== "object")
+  if (!deps || typeof deps !== "object" || Array.isArray(deps))
     refuse("deps must be an object, got " +
-      (deps === null ? "null" : typeof deps));
+      (deps === null ? "null" : Array.isArray(deps) ? "array"
+        : typeof deps));
+  // Exact field set: an unknown dep (makeFss, timeoutMs) used to
+  // be silently ignored, so a typo'd wiring looked installed.
+  for (const k of Object.keys(deps))
+    if (k !== "proto" && !DEP_FNS.includes(k))
+      refuse("deps has unknown field " + JSON.stringify(k) +
+        "; known deps are proto and " + DEP_FNS.join(", "));
   for (const k of DEP_FNS)
     if (typeof deps[k] !== "function")
       refuse("deps." + k + " must be a function, got " + typeof deps[k]);
@@ -337,6 +347,11 @@ export function installWorker(scope, deps = {}) {
       typeof scope.postMessage !== "function")
     refuse("worker scope must be an object with postMessage, got " +
       (scope === null ? "null" : typeof scope));
+  // postMessage is bound to the scope here; a caller-supplied one
+  // used to be silently overridden, so refuse it by name instead.
+  if (deps && typeof deps === "object" && "postMessage" in deps)
+    refuse("installWorker deps must not carry postMessage; it is " +
+      "bound to the worker scope");
   const runner = makeWorkerRunner({
     ...deps,
     postMessage: (msg) => scope.postMessage(msg),
