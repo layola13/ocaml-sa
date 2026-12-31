@@ -440,11 +440,65 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
   && stageError("x", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "x",
   "array staged-error shape does not pass through unwrapped");
 
+
+// Refuse-value format funnel (wasm-ci-refuse-value-format-
+// funnel): refusal messages used to format the refused env
+// value, guest arg and host._errno with bare JSON.stringify
+// (the KiB range refusal bare-concatenated), so a BigInt,
+// circular or throwing-toJSON value escaped raw with no
+// SA_WASM_CI code, a Symbol read as undefined, and a huge
+// value entered unbounded. Every shape must refuse coded,
+// named and bounded now.
+{
+  const circ = {}; circ.self = circ;
+  const badJson = { toJSON() { throw new Error("toJSON boom"); } };
+  const huge = "x".repeat(5000);
+  const grab = (fn) => { try { fn(); } catch (e) { return e; } return null; };
+  const coded = (e, stage) => !!e && e.code === "SA_WASM_CI" &&
+    e.stage === stage;
+  let e;
+  e = grab(() => parseFlagEnv({ F: 10n }, "F"));
+  ok(coded(e, "env") && e.message.includes("F=10n"), "flag BigInt coded+named");
+  e = grab(() => parseFlagEnv({ F: circ }, "F"));
+  ok(coded(e, "env"), "flag circular coded");
+  e = grab(() => parseFlagEnv({ F: badJson }, "F"));
+  ok(coded(e, "env"), "flag throwing toJSON coded");
+  e = grab(() => parseFlagEnv({ F: Symbol("s") }, "F"));
+  ok(coded(e, "env") && e.message.includes("symbol") &&
+    !e.message.includes("undefined"), "flag Symbol named");
+  e = grab(() => parseFlagEnv({ F: huge }, "F"));
+  ok(coded(e, "env") && e.message.length < 700, "flag huge bounded");
+  e = grab(() => parseFlagEnv({ F: "a\u2028b" }, "F"));
+  ok(coded(e, "env") && !e.message.includes("\u2028") &&
+    e.message.includes("\\u2028"), "flag U+2028 escaped");
+  e = grab(() => parseKbEnv({ K: 10n }, "K"));
+  ok(coded(e, "env") && e.message.includes("K=10n"), "kb BigInt coded+named");
+  e = grab(() => parseKbEnv({ K: circ }, "K"));
+  ok(coded(e, "env"), "kb circular coded");
+  e = grab(() => parseKbEnv({ K: Symbol("s") }, "K"));
+  ok(coded(e, "env") && e.message.includes("symbol"), "kb Symbol named");
+  e = grab(() => parseKbEnv({ K: "9".repeat(5000) }, "K"));
+  ok(coded(e, "env") && e.message.length < 700, "kb huge digits bounded");
+  e = grab(() => parseRunMemArgs(["dir", huge + "\u0001"]));
+  ok(coded(e, "args") && e.message.length < 700, "guest arg huge bounded");
+  e = grab(() => checkHost({ _errno: 10n, sys_exit() {} }));
+  ok(coded(e, "host") && e.message.includes("got 10n"), "errno BigInt coded+named");
+  e = grab(() => checkHost({ _errno: circ, sys_exit() {} }));
+  ok(coded(e, "host"), "errno circular coded");
+  e = grab(() => checkHost({ _errno: badJson, sys_exit() {} }));
+  ok(coded(e, "host"), "errno throwing toJSON coded");
+  e = grab(() => checkHost({ _errno: Symbol("s"), sys_exit() {} }));
+  ok(coded(e, "host") && e.message.includes("symbol") &&
+    !e.message.includes("undefined"), "errno Symbol named");
+  e = grab(() => checkHost({ _errno: huge, sys_exit() {} }));
+  ok(coded(e, "host") && e.message.length < 700, "errno huge bounded");
+}
+
 // Count pinned: a deleted check must fail loudly, not shrink
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 176;
+const EXPECTED_CHECKS = 192;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

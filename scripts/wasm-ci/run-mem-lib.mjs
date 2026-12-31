@@ -34,6 +34,45 @@ export function ciFail(stage, message, cause) {
   return e;
 }
 
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular/throwing-toJSON env
+// value or host._errno used to escape raw with no SA_WASM_CI
+// code, masking the refusal it was formatting; a Symbol read as
+// "undefined", and a huge env value, guest arg or digit string
+// entered the message unbounded (5000 chars in, 5068-char
+// message out). ciFail already single-lines U+0085/U+2028/
+// U+2029, so the escape here is belt and braces for any future
+// caller that prints the text elsewhere. The replacer names
+// nested BigInt/Symbol/function values instead of throwing on
+// the first and dropping the rest
+// (wasm-ci-refuse-value-format-funnel, same caliber as
+// wasm-browser/worker-run.mjs).
+const MAX_DESCRIBE_CHARS = 500;
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint") {
+      const t = v.toString() + "n";
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) {
+      const t = s.replace(/[\u0085\u2028\u2029]/g,
+        (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 // Arrays are not objects here: typeof [] is "object", so an array
 // carrying the right fields used to pass as env, glue/host module,
 // host table, api/instance/exports/memory, result fields,
@@ -50,7 +89,7 @@ export function parseFlagEnv(env, name) {
   const v = env[name];
   if (v === undefined || v === "0") return false;
   if (v === "1") return true;
-  throw ciFail("env", name + "=" + JSON.stringify(v) +
+  throw ciFail("env", name + "=" + describeValue(v) +
     " is not a mode switch; use " + name + "=1, " + name + "=0, or unset it");
 }
 
@@ -64,11 +103,12 @@ export function parseKbEnv(env, name) {
   const v = env[name];
   if (v === undefined) return null;
   if (typeof v !== "string" || !/^[0-9]+$/.test(v))
-    throw ciFail("env", name + "=" + JSON.stringify(v) +
+    throw ciFail("env", name + "=" + describeValue(v) +
       " is not a decimal KiB count");
   const n = Number(v);
   if (!Number.isSafeInteger(n) || n <= 0 || n > MAX_GC_KB)
-    throw ciFail("env", name + "=" + v + " KiB is outside 1.." + MAX_GC_KB);
+    throw ciFail("env", name + "=" + describeValue(v) +
+      " KiB is outside 1.." + MAX_GC_KB);
   return String(n);
 }
 
@@ -80,7 +120,7 @@ function checkGuestArg(a) {
   // break the evidence line.
   if (LINE_BREAK_RE.test(a) ||
       /(^| )(inputMode|exit)=/.test(a))
-    throw ciFail("args", "guest argument " + JSON.stringify(a) +
+    throw ciFail("args", "guest argument " + describeValue(a) +
       " contains a control character or a result-line field token");
   return a;
 }
@@ -173,7 +213,7 @@ export function checkHost(host) {
       (typeof host._errno !== "number" ||
        !Number.isFinite(host._errno)))
     throw ciFail("host", "host._errno must be a finite number, got " +
-      JSON.stringify(host._errno));
+      describeValue(host._errno));
   const missing = CORE_HOST_EXTERNS.filter(
     (k) => typeof host[k] !== "function");
   if (missing.length)

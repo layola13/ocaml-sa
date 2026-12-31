@@ -1489,11 +1489,58 @@ throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: () => 0 }) })
   eq(err.length, 2, "second stub name gets its own first line");
 }
 
+
+// Refuse-value format funnel (wasm-ci-refuse-value-format-
+// funnel): the winsize refusal formatted the winsize() return
+// with bare JSON.stringify and the stub first-call log the
+// guest path likewise, so a BigInt/circular/throwing-toJSON
+// cols escaped raw losing the host prefix, a Symbol cols was
+// silently dropped, a huge value entered unbounded, and
+// U+2028 entered raw forging a log line.
+{
+  const circ = {}; circ.self = circ;
+  const grabWs = (ws) => {
+    const h = makeOcamlSaHost(fakeApi(), { argv: ["ococ"], env: {},
+      writeOut: () => {}, writeErr: () => {},
+      terminal: true, winsize: () => ws });
+    try { h.sa_term_winsize(1000001n, 2048n); } catch (e) { return e; }
+    return null;
+  };
+  let e;
+  e = grabWs({ cols: 10n, rows: 24 });
+  ok(!!e && e.message.startsWith("host: winsize() returned") &&
+    e.message.includes("10n"), "winsize BigInt cols prefixed+named");
+  e = grabWs(circ);
+  ok(!!e && e.message.startsWith("host: winsize() returned"),
+    "winsize circular prefixed");
+  e = grabWs({ cols: "x", rows: 24,
+    toJSON() { throw new Error("toJSON boom"); } });
+  ok(!!e && e.message.startsWith("host: winsize() returned"),
+    "winsize throwing toJSON prefixed");
+  e = grabWs({ cols: Symbol("s"), rows: 24 });
+  ok(!!e && e.message.includes("symbol"), "winsize Symbol cols named");
+  e = grabWs({ cols: "x".repeat(5000), rows: 24 });
+  ok(!!e && e.message.length < 700, "winsize huge cols bounded");
+  e = grabWs({ cols: "a\u2028[result] exit=0", rows: 24 });
+  ok(!!e && !e.message.includes("\u2028") &&
+    e.message.includes("\\u2028"), "winsize U+2028 escaped");
+  e = grabWs({ cols: 0, rows: 24, extra: { deep: 10n } });
+  ok(!!e && e.message.includes("10n"), "winsize nested BigInt named");
+  const api = fakeApi();
+  let err = "";
+  const h = makeOcamlSaHost(api, { argv: ["ococ"], env: {},
+    writeOut: () => {}, writeErr: (t) => { err += t; } });
+  const path = "/tmp/a\u2028[result] exit=0 " + "x".repeat(3000);
+  h.sa_fs_chown(...put(api, path));
+  ok(err.length < 700 && !err.includes("\u2028"),
+    "stub path log bounded, no raw U+2028");
+}
+
 // Count pinned: a deleted check must fail loudly, not shrink
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1349;
+const EXPECTED_CHECKS = 1357;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

@@ -1,6 +1,46 @@
 // Host shim for ocaml-sa runtime externs on sa-wasm glue.
 // Browser-safe core (no node imports): stdout/stderr via callback,
 // env/argv from supplied values, mmap = bump reserve in linear memory.
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a winsize() return carrying a BigInt,
+// circular or throwing-toJSON cols (nested included) used to
+// escape raw, losing the "host: winsize()" refusal it was
+// formatting; a Symbol cols was silently dropped from the
+// object, a huge cols string entered unbounded (5000 chars in,
+// 5083-char message out), and U+0085/U+2028/U+2029 entered raw
+// into the refusal and the stub first-call path log, forging a
+// fresh log line for splitlines()-style consumers. The replacer
+// names
+// nested BigInt/Symbol/function values instead of throwing on
+// the first and dropping the rest
+// (wasm-ci-refuse-value-format-funnel, same caliber as
+// wasm-browser/worker-run.mjs).
+const MAX_DESCRIBE_CHARS = 500;
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint") {
+      const t = v.toString() + "n";
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) {
+      const t = s.replace(/[\u0085\u2028\u2029]/g,
+        (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 export function makeOcamlSaHost(getApi, opts = {}) {
   if (typeof getApi !== "function") throw new TypeError("makeOcamlSaHost: getApi must be a function");
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("makeOcamlSaHost: opts must be an object");
@@ -670,7 +710,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         || !Number.isSafeInteger(ws.rows)
         || ws.cols < 1 || ws.cols > 65535
         || ws.rows < 1 || ws.rows > 65535)
-      throw new Error("host: winsize() returned " + JSON.stringify(ws)
+      throw new Error("host: winsize() returned " + describeValue(ws)
         + "; refusing to wrap it into u16 fields");
     return ws;
   };
@@ -1765,7 +1805,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       // The x100000 milestone below keeps a hot stub visible.
       if (cnt === 1) {
         let extra=""; try { const a0=Number(args[0]), a1=Number(args[1]);
-          if (a0>0 && a1>0 && a1<4096) extra=" path="+JSON.stringify(readStr(a0,a1));
+          if (a0>0 && a1>0 && a1<4096) extra=" path="+describeValue(readStr(a0,a1));
         } catch(e) {}
         writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n");
       }
