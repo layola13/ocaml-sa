@@ -4,7 +4,8 @@
 <!-- No SAB: plain static serving is enough, no COOP/COEP headers. -->
 <pre id="log"></pre>
 <script type="module">
-import { startProbe, makeLogSink, errText } from "./main.mjs";
+import { startProbe, makeLogSink, errText, singleLine }
+  from "./main.mjs";
 // All wiring lives in main.mjs (validated deps, one verdict, worker
 // terminated on every terminal path); this page only supplies the
 // real DOM/Worker/timers. If even the log element is missing, the
@@ -16,7 +17,7 @@ try {
     WorkerCtor: Worker,
   });
 } catch (e) {
-  const line = "BROWSER_FAIL refused: " + errText(e);
+  const line = singleLine("BROWSER_FAIL refused: " + errText(e));
   console.error(line);
   document.body.textContent += line + "\n";
 }

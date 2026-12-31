@@ -54,6 +54,18 @@ function refuse(message, cause) {
   throw e;
 }
 
+// One log line means one line for every consumer: gate reasons
+// embed the worker's error/flushError text raw and formatMessage's
+// JSON.stringify leaves U+0085/U+2028/U+2029 unescaped, so a
+// message carrying a line boundary plus BROWSER_OK used to forge
+// a standalone green line behind the real BROWSER_FAIL for any
+// splitlines() reader. Every emitted line is single-lined here,
+// at the emit funnel, the DOM sink and index.html's fallback.
+const LINE_BOUNDARY_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
+export function singleLine(s) {
+  return String(s).replace(LINE_BOUNDARY_RE, " ");
+}
+
 // Error text that never reads "undefined": worker error events and
 // non-Error throws both land here.
 export function errText(e) {
@@ -73,7 +85,9 @@ export function makeLogSink(element) {
       typeof element.textContent !== "string")
     refuse("log element must be an object with string textContent, got " +
       (element === null ? "null" : typeof element));
-  return (line) => { element.textContent += line + "\n"; };
+  return (line) => {
+    element.textContent += singleLine(line) + "\n";
+  };
 }
 
 // One worker message as one bounded log line. Never throws: BigInt
@@ -150,7 +164,7 @@ export function startProbe(options = {}) {
       return;
     }
     lines++;
-    log(line);
+    log(singleLine(line));
   };
 
   let worker = null, timer = null, verdict = null, stopped = false;

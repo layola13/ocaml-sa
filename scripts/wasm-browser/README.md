@@ -300,7 +300,14 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (48 checks). startProbe
+node scripts/wasm-browser/main.test.mjs (52 checks). Every log
+line is single-lined at the emit funnel, the DOM sink and
+index.html's fallback (browser-log-line-forge-shape): gate
+reasons embed worker error/flushError text raw and
+formatMessage's JSON.stringify leaves U+0085/U+2028/U+2029
+unescaped, so a boundary plus BROWSER_OK inside either used to
+forge a standalone green line behind the real BROWSER_FAIL for
+splitlines() readers. startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an
@@ -364,7 +371,7 @@ every self-test count claimed above equals the count that test
 actually runs (four had drifted: opfs-fs 63, gate 14/40, preload
 95 against a real 193/43/193). Self-test:
 node scripts/wasm-browser/entry.test.mjs (its own count pinned
-in-file at 85; it runs the other suites to read their counts).
+in-file at 86; it runs the other suites to read their counts).
 
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

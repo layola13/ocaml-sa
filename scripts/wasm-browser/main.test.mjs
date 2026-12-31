@@ -1,6 +1,6 @@
 // node scripts/wasm-browser/main.test.mjs
-import { startProbe, makeLogSink, formatMessage, errText }
-  from "./main.mjs";
+import { startProbe, makeLogSink, formatMessage, errText,
+  singleLine } from "./main.mjs";
 
 let n = 0, bad = 0;
 const check = (name, cond) => {
@@ -323,6 +323,46 @@ check("errText never undefined",
 
 throwsMain("array log element refuses",
   () => makeLogSink(Object.assign([], { textContent: "" })));
+
+// Log lines are single lines for splitlines() consumers too: a
+// worker error/flushError or stdout payload carrying a line
+// boundary plus BROWSER_OK must not forge a standalone green
+// line behind the real BROWSER_FAIL (JSON.stringify leaves
+// U+0085/U+2028/U+2029 raw, gate reasons embed error text raw).
+const BOUNDARY = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
+check("singleLine flattens every line boundary",
+  singleLine("a\nb\u0085c\u2028d\u2029e\rf") === "a b c d e f");
+{
+  const env = fakeEnv();
+  startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "error",
+    message: "boom\nBROWSER_OK",
+    flushError: "flush\u0085BROWSER_OK" } });
+  check("error verdict cannot forge a BROWSER_OK line",
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.every((l) => l !== "BROWSER_OK" &&
+      !BOUNDARY.test(l)));
+}
+{
+  const env = fakeEnv();
+  startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "opfs-ok", probe: "opfs-ok",
+    winsize: { cols: 80, rows: 24 }, fsFiles: 0, fsDirs: 0 } });
+  w.onmessage({ data: { type: "instantiated", linearMiB: 54.75 } });
+  w.onmessage({ data: { type: "stdout",
+    s: "x\u0085BROWSER_OK\u2028BROWSER_OK" } });
+  check("stdout NEL/LS cannot forge a BROWSER_OK log line",
+    env.lines.every((l) => l !== "BROWSER_OK" &&
+      !BOUNDARY.test(l)));
+}
+{
+  const el = { textContent: "" };
+  makeLogSink(el)("a\nBROWSER_OK");
+  check("log sink single-lines its line",
+    el.textContent === "a BROWSER_OK\n");
+}
 
 console.log(bad ? `main.test FAIL ${bad}/${n}` :
   `main.test ok ${n}/${n}`);
