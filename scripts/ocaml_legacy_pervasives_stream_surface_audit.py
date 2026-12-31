@@ -82,6 +82,8 @@ STREAM_DOTTED = {"test/projects/lazy/main.ml":
                  {"take": 1, "shared": 2, "Cons": 2}}
 TOKEN_PATHS = [
     "examples/lazy_streams.ml",
+    "scripts/accept_stream_contract_audit.py",
+    "scripts/wasm-ci/stream-probe.mjs",
     "test/io/51_close_std_streams.json",
     "test/io/51_close_std_streams.ml",
     "test/projects/lazy/stream.ml",
@@ -162,7 +164,7 @@ paths = sorted(
                  r"([/_.-]|$)", p.lower())
     and p != SELF)
 check("tracked stream/pervasives-token paths exactly "
-      "the known five", paths == TOKEN_PATHS, str(paths))
+      "the known seven", paths == TOKEN_PATHS, str(paths))
 readme = read_text("README.md")
 ci = read_text(".github/workflows/ci.yml")
 check("README scripts index lists this audit",

@@ -128,7 +128,9 @@ for word, expected in sorted(WORD_TOTALS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"fhir|hl7|dicom|medical|patient|clinical|hospital|health|pharmacy|genom", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/ocaml_biology_genomics_library_surface_audit.py",
+        "scripts/ocaml_hospitality_library_surface_audit.py"))
 check("no tracked healthcare-library-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

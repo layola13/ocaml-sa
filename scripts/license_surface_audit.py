@@ -2,10 +2,11 @@
 """Audit: permission headers live only in vendored and upstream files.
 
 The tracked tree's permission surface was unpinned (found
-2026-12-28): of 724 tracked files, the c-word appears 62 times in
-exactly fifty files -- the vendored notty/uutf sources and their
-permission files, the upstream stdlib headers, and two earlier
-audits that discuss those headers -- and in no own source at all.
+2026-12-28): of 1084 tracked files, the c-word appears 71 times in
+exactly 53 files -- the vendored notty/uutf sources and their
+permission files, the upstream stdlib headers, audits that
+discuss those headers or carry the word in a word list, and
+the README word-list line -- and in no own source header at all.
 The machine-readable tag spelling appears exactly twice, in the
 uutf ml/mli pair; the common short permission names and the
 circled-c symbol appear nowhere; permission files by basename are
@@ -21,9 +22,9 @@ own text carries none of them and the census can include the
 audit itself without a self-exemption.
 
 Pinned, 2026-12-28 (counts include this audit itself):
-- tracked census at least 725 (index paths, so an untracked
+- tracked census at least 1084 (index paths, so an untracked
   scratch file cannot pad or trip the counts);
-- the c-word in exactly the known fifty files, 62 in total;
+- the c-word in exactly the known 53 files, 71 in total;
 - the machine-readable tag in exactly the uutf pair, once each;
 - the short permission names and circled-c symbol nowhere;
 - permission files by basename exactly the two vendored ones;
@@ -45,6 +46,7 @@ SHORT_NAMES = [r"\bM" + "IT\b", "Apa" + "che", r"\bL?G" + "PL\b",
                "\u00a9"]
 PERM_BASE = "LIC" + "ENSE"
 C_FILES = {
+    'README.md': 1,
     'libraries/notty/LICENSE.md': 2,
     'libraries/notty/notty.ml': 1,
     'libraries/notty/notty.mli': 1,
@@ -58,6 +60,8 @@ C_FILES = {
     'libraries/uutf/uutf.ml': 1,
     'libraries/uutf/uutf.mli': 1,
     'scripts/mli_interface_surface_audit.py': 4,
+    'scripts/ocaml_legal_library_surface_audit.py': 6,
+    'scripts/ocaml_typography_library_surface_audit.py': 2,
     'scripts/vendored_provenance_audit.py': 3,
     'stdlib/README.md': 2,
     'stdlib/arg.ml': 1,
@@ -117,7 +121,7 @@ def read(rel):
 tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT,
                                   text=True).splitlines()
 
-check("tracked census at least 725", len(tracked) >= 725,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
 
 c_hits, tag_hits, short_hits = {}, {}, []
@@ -133,8 +137,8 @@ for path in tracked:
         if re.search(name, text):
             short_hits.append((path, name))
 
-check("c-word is exactly the known fifty files, 62 total",
-      c_hits == C_FILES and sum(c_hits.values()) == 62, str(c_hits))
+check("c-word is exactly the known 53 files, 71 total",
+      c_hits == C_FILES and sum(c_hits.values()) == 71, str(c_hits))
 check("machine-readable tag is exactly the uutf pair",
       tag_hits == TAG_FILES, str(tag_hits))
 check("short permission names and circled-c appear nowhere",

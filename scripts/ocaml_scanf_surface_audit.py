@@ -60,6 +60,7 @@ FAILS = []
 CHECKS = [0]
 BIN_ML = ["bin/dce.ml", "bin/main.ml", "bin/spawn_plan.ml"]
 SCANF_PATHS = ['examples/scanf.ml',
+ 'scripts/scanf_matrix_surface_audit.py',
  'stdlib/scanf.ml',
  'test/corpus/95_scanf.ml',
  'test/corpus/96_scanf_buffers.ml',

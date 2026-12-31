@@ -88,6 +88,35 @@ def read(rel):
         return f.read()
 
 
+def const_value(node):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Mult, ast.Sub)):
+        left = const_value(node.left)
+        right = const_value(node.right)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        return left - right
+    if isinstance(node, ast.UnaryOp) and isinstance(
+            node.op, (ast.USub, ast.UAdd)):
+        value = const_value(node.operand)
+        return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items = [const_value(elt) for elt in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        if isinstance(node, ast.Set):
+            return set(items)
+        return items
+    if isinstance(node, ast.Dict):
+        return {const_value(k): const_value(v)
+                for k, v in zip(node.keys, node.values)}
+    raise ValueError("non-constant fixture node: %r" % (node,))
+
+
 text = read("test/cli_harness.py")
 lines = text.splitlines()
 code = [l.strip() for l in lines
@@ -98,12 +127,10 @@ for node in tree_ast.body:
     if isinstance(node, ast.Assign) and len(node.targets) == 1 \
             and isinstance(node.targets[0], ast.Name):
         # FIXTURE uses "x" * 200 repetition, which literal_eval
-        # rejects; evaluate only name/call-free constant trees.
+        # rejects; walk name/call-free constant trees directly.
         if not any(isinstance(n, (ast.Name, ast.Call, ast.Attribute))
                    for n in ast.walk(node.value)):
-            assigns[node.targets[0].id] = eval(
-                compile(ast.Expression(node.value), "<fixture>", "eval"),
-                {"__builtins__": {}}, {})
+            assigns[node.targets[0].id] = const_value(node.value)
 
 check("shebang and docstring claim exact",
       lines[0] == "#!/usr/bin/env python3"

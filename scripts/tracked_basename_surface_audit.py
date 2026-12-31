@@ -2,10 +2,11 @@
 """Audit: tracked basenames repeat only in the known groups.
 
 The tracked tree's basename surface was unpinned (found
-2026-12-28): 703 tracked files hold 676 unique basenames, and the
-repeats are exactly 15 groups over 42 files -- main.ml ten times
-(bin/, examples/project/, eight test/projects/), README.md five,
-run.py three, and twelve pairs (.gitignore, LICENSE.md, and the
+2026-12-28): 1084 tracked files hold 1055 unique basenames, and the
+repeats are exactly 16 groups over 45 files -- main.ml ten times
+(bin/, examples/project/, eight test/projects/), README.md six,
+run.py three, and thirteen pairs (.gitignore, LICENSE.md,
+entry.test.mjs in the two wasm harness trees, and the
 .ml/.mli pairs closures, exceptions, geom, marshal, printexc,
 printf, prog, scanf, weak_cache). tracked_path pins path spelling
 and case-fold collisions, tracked_duplicate pins content identity,
@@ -18,16 +19,18 @@ landing unreviewed surfaces only when a real build finally trips
 over the shadow -- behind the memory gate, later still.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 703, unique basenames at
-  least the current 676 (index paths, so an untracked scratch
+- tracked census at least the current 1084, unique basenames at
+  least the current 1055 (index paths, so an untracked scratch
   file cannot pad or trip either count);
-- the repeat groups are exactly the current 15, member for
-  member, 42 files in all, no group larger than main.ml's ten;
+- the repeat groups are exactly the current 16, member for
+  member, 45 files in all, no group larger than main.ml's ten;
 - the .ml/.mli repeat groups are exactly the current eleven and
   the non-source groups exactly .gitignore, LICENSE.md,
-  README.md and run.py;
-- scripts/, bin/, stdlib/ and docs/ are each internally
-  basename-unique (flat trees whose tooling keys on basename);
+  README.md, entry.test.mjs and run.py;
+- bin/, stdlib/ and docs/ are each internally basename-unique
+  (flat trees whose tooling keys on basename), and scripts/
+  repeats exactly entry.test.mjs across its two wasm harness
+  subtrees;
 - stdlib source basenames repeated outside stdlib/ are exactly
   marshal.ml, printexc.ml, printf.ml and scanf.ml, each with
   its counterpart in examples/ and nowhere else (stdlib's
@@ -51,8 +54,11 @@ KNOWN = {
     "LICENSE.md": ["libraries/notty/LICENSE.md",
                    "libraries/uutf/LICENSE.md"],
     "README.md": ["README.md", "libraries/README.md",
+                  "scripts/wasm-browser/README.md",
                   "stdlib/README.md", "test/cyclic_probes/README.md",
                   "test/io/README.md"],
+    "entry.test.mjs": ["scripts/wasm-browser/entry.test.mjs",
+                       "scripts/wasm-ci/entry.test.mjs"],
     "closures.ml": ["examples/closures.ml", "test/gc/closures.ml"],
     "exceptions.ml": ["examples/exceptions.ml",
                       "test/gc/exceptions.ml"],
@@ -103,18 +109,18 @@ for path in tracked:
 repeats = dict((base, sorted(paths))
                for base, paths in by_base.items() if len(paths) > 1)
 
-check("tracked census at least 703", len(tracked) >= 703,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
-check("unique basenames at least 676", len(by_base) >= 676,
+check("unique basenames at least 1055", len(by_base) >= 1055,
       "%d unique" % len(by_base))
-check("repeat groups are exactly the known 15, member for member",
+check("repeat groups are exactly the known 16, member for member",
       repeats == dict((base, sorted(paths))
                       for base, paths in KNOWN.items()),
       "extra %s missing %s" % (
           sorted(set(repeats) - set(KNOWN)),
           sorted(set(KNOWN) - set(repeats))))
-check("repeat members total exactly 42, largest group ten",
-      sum(len(p) for p in repeats.values()) == 42
+check("repeat members total exactly 45, largest group ten",
+      sum(len(p) for p in repeats.values()) == 45
       and max(len(p) for p in repeats.values()) == 10,
       "%d members" % sum(len(p) for p in repeats.values()))
 source_groups = sorted(base for base in repeats
@@ -123,16 +129,23 @@ check(".ml/.mli repeat groups are exactly the known eleven",
       source_groups == sorted(base for base in KNOWN
                               if base.endswith((".ml", ".mli"))),
       str(source_groups))
-check("non-source repeat groups are exactly the known four",
+check("non-source repeat groups are exactly the known five",
       sorted(base for base in repeats
              if not base.endswith((".ml", ".mli")))
-      == [".gitignore", "LICENSE.md", "README.md", "run.py"])
+      == [".gitignore", "LICENSE.md", "README.md",
+          "entry.test.mjs", "run.py"])
 for tree in FLAT_TREES:
     names = [os.path.basename(p) for p in tracked
              if p.startswith(tree + "/")]
-    check("%s/ is internally basename-unique" % tree,
-          len(names) == len(set(names)),
-          "%d files, %d unique" % (len(names), len(set(names))))
+    if tree == "scripts":
+        dup = sorted(base for base, n in
+                     collections.Counter(names).items() if n > 1)
+        check("scripts/ repeats exactly entry.test.mjs",
+              dup == ["entry.test.mjs"], str(dup))
+    else:
+        check("%s/ is internally basename-unique" % tree,
+              len(names) == len(set(names)),
+              "%d files, %d unique" % (len(names), len(set(names))))
 stdlib_out = dict(
     (base, [p for p in paths if not p.startswith("stdlib/")])
     for base, paths in repeats.items()

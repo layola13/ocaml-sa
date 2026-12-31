@@ -132,7 +132,8 @@ for word, expected in sorted(WORD_TOTALS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"environmental|ecosystem|pollution|recycling|conservation|landfill|biodiversity", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/ocaml_waste_recycling_library_surface_audit.py"))
 check("no tracked environment-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

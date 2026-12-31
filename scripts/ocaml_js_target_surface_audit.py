@@ -27,7 +27,9 @@ Pinned, 2026-12-29:
   units);
 - JS-toolchain names appear nowhere in any tracked
   .ml, quoted names included;
-- no tracked .js/.mjs/.ts file;
+- tracked .js/.mjs/.ts files exactly the known
+  WASM host files under scripts/wasm-browser and
+  scripts/wasm-ci;
 - JavaScript/javascript/browser word counts exactly
   as censused;
 - no tracked JS-toolchain-token path besides this
@@ -78,6 +80,41 @@ WORD_COUNTS = {
 SELF = "scripts/ocaml_js_target_surface_audit.py"
 
 
+JS_FILES = [
+    "scripts/wasm-browser/contract.mjs",
+    "scripts/wasm-browser/contract.test.mjs",
+    "scripts/wasm-browser/entry.test.mjs",
+    "scripts/wasm-browser/fetch.mjs",
+    "scripts/wasm-browser/fetch.test.mjs",
+    "scripts/wasm-browser/gate.mjs",
+    "scripts/wasm-browser/gate.test.mjs",
+    "scripts/wasm-browser/host-glue.mjs",
+    "scripts/wasm-browser/host-glue.test.mjs",
+    "scripts/wasm-browser/main.mjs",
+    "scripts/wasm-browser/main.test.mjs",
+    "scripts/wasm-browser/opfs-fs.mjs",
+    "scripts/wasm-browser/opfs-fs.test.mjs",
+    "scripts/wasm-browser/opfs-probe.mjs",
+    "scripts/wasm-browser/opfs-probe.test.mjs",
+    "scripts/wasm-browser/protocol.mjs",
+    "scripts/wasm-browser/protocol.test.mjs",
+    "scripts/wasm-browser/query.mjs",
+    "scripts/wasm-browser/query.test.mjs",
+    "scripts/wasm-browser/sleep.mjs",
+    "scripts/wasm-browser/sleep.test.mjs",
+    "scripts/wasm-browser/worker-run.mjs",
+    "scripts/wasm-browser/worker-run.test.mjs",
+    "scripts/wasm-browser/worker.mjs",
+    "scripts/wasm-ci/entry.test.mjs",
+    "scripts/wasm-ci/host.mjs",
+    "scripts/wasm-ci/host.test.mjs",
+    "scripts/wasm-ci/run-mem-lib.mjs",
+    "scripts/wasm-ci/run-mem-lib.test.mjs",
+    "scripts/wasm-ci/run-mem.mjs",
+    "scripts/wasm-ci/stream-probe.mjs",
+]
+
+
 def check(name, ok, detail=""):
     CHECKS[0] += 1
     print("%s %s%s" % ("ok  " if ok else "FAIL", name,
@@ -126,8 +163,9 @@ check("quoted JS-toolchain names nowhere in tracked .ml",
       not quoted_hits, str(dict(quoted_hits)))
 js_files = sorted(p for p in tracked
                   if p.endswith((".js", ".mjs", ".ts")))
-check("no tracked .js/.mjs/.ts file", not js_files,
-      str(js_files))
+check("tracked .js/.mjs/.ts files exactly the known %d "
+      "WASM host files" % len(JS_FILES),
+      js_files == JS_FILES, str(js_files))
 for pattern, expected in sorted(WORD_COUNTS.items()):
     counts = {}
     for p in all_ml:

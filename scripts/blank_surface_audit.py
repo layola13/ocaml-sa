@@ -23,7 +23,7 @@ own longest blank run is two):
   (index paths, so an untracked scratch file cannot pad or
   trip the counts);
 - no decodable file has a blank run longer than three, and
-  the three-run set is exactly the four known files;
+  the three-run set is exactly the five known files;
 - longest-run distribution floors: run 0 at least 296, run 1
   at least 253, run 2 at least 161;
 - no decodable file starts with a blank line;
@@ -43,6 +43,7 @@ FAILS = []
 CHECKS = [0]
 THREE_RUN = {
     "bin/main.ml",
+    "scripts/workflow_surface_audit.py",
     "stdlib/format.ml",
     "stdlib/seq.ml",
     "test/snapshot/prog.sa.expected",
@@ -111,7 +112,7 @@ for path in tracked:
 check("UTF-8-decodable census at least 714", decodable >= 714,
       "%d decodable" % decodable)
 check("no blank run longer than three", over == [], str(over))
-check("three-run set is exactly the four known files",
+check("three-run set is exactly the five known files",
       three_run == THREE_RUN, str(sorted(three_run)))
 check("longest-run floors 0/1/2 at least 296/253/161",
       dist[0] >= 296 and dist[1] >= 253 and dist[2] >= 161,

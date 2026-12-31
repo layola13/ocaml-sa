@@ -131,7 +131,8 @@ for word, expected in sorted(WORD_COUNTS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"robot|ros|arduino|raspberry|mqtt|zigbee|sensor|actuator|drone|firmware|microcontroller|gpio|lidar", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/subharness_roster_surface_audit.py"))
 check("no tracked robotics-library-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

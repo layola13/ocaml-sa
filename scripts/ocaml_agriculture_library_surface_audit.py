@@ -134,7 +134,8 @@ for word, expected in sorted(WORD_TOTALS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"agriculture|farm|livestock|harvest|irrigation|food", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/ocaml_food_restaurant_library_surface_audit.py"))
 check("no tracked agriculture-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

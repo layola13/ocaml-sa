@@ -136,7 +136,8 @@ for word, expected in sorted(WORD_COUNTS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"nltk|spacy|tokenizer|linguistic|chatbot|word2vec|natural_language", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/ocaml_linguistics_library_surface_audit.py"))
 check("no tracked natural-language-library-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

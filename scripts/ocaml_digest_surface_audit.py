@@ -63,7 +63,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
 BIN_ML = ["bin/dce.ml", "bin/main.ml", "bin/spawn_plan.ml"]
-DIGEST_PATHS = ['test/content_digest.py',
+DIGEST_PATHS = ['scripts/content_digest_surface_audit.py',
+ 'test/content_digest.py',
  'test/corpus/77_random_digest.ml',
  'test/io/35_digest_io.json',
  'test/io/35_digest_io.ml']

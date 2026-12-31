@@ -2,11 +2,13 @@
 """Audit: hyphens in tracked paths stay in their known homes.
 
 The tracked tree's hyphen surface was unpinned (found
-2026-12-28): of 707 tracked files exactly 26 paths carry a
-hyphen -- seventeen uppercase-hyphen docs/*.md, five patches/
-files, .github/workflows/ococ-release.yml, dune-project,
-scripts/setup-toolchain.sh and test/last-run.txt. No directory
-segment carries one, and no .ml/.mli/.json source or spec does
+2026-12-28): of 1084 tracked files exactly 61 paths carry a
+hyphen -- the two wasm harness trees scripts/wasm-browser (26)
+and scripts/wasm-ci (8), seventeen uppercase-hyphen docs/*.md,
+five patches/ files, two workflow files, dune-project,
+scripts/setup-toolchain.sh and test/last-run.txt. Only the two
+wasm harness directory segments carry one, and no .ml/.mli/.json
+source or spec does
 (OCaml module names cannot, and the script tree uses
 underscores). tracked_path only pins the charset including the
 hyphen and tracked_uppercase only the docs uppercase-hyphen
@@ -17,16 +19,17 @@ outside patches/ would surface only at review or a real run --
 behind the memory gate, later still.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 707 (index entries, so an
+- tracked census at least the current 1084 (index entries, so an
   untracked scratch file cannot pad or trip the counts);
-- hyphen paths are exactly the current 26, by home: docs 17,
-  patches 5, and the four singletons named above;
-- no directory segment carries a hyphen;
+- hyphen paths are exactly the current 61, by home:
+  scripts/wasm-browser 26, docs 17, scripts/wasm-ci 8,
+  patches 5, workflows 2, and root/scripts/test one each;
+- hyphen directory segments are exactly the two wasm harness
+  trees;
 - .ml, .mli and .json carry no hyphen at all; hyphen kinds are
-  exactly md 17, sh 3, patch 2, yml 1, py 1, txt 1 and the
-  extensionless dune-project;
-- multi-hyphen basenames are exactly docs/NOTTY-PRINTEXC-RESULT.md
-  and patches/catalog-raw-194.py;
+  exactly mjs 31, md 18, sh 3, yml 2, py 2, patch 2, html 1,
+  txt 1 and the extensionless dune-project;
+- multi-hyphen basenames are exactly the known five;
 - every docs hyphen file is uppercase-hyphen .md shape, and
   every patches hyphen file names its ococ baseline digits;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -42,11 +45,17 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
-SINGLETONS = [".github/workflows/ococ-release.yml", "dune-project",
-              "scripts/setup-toolchain.sh", "test/last-run.txt"]
-MULTI = ["docs/NOTTY-PRINTEXC-RESULT.md", "patches/catalog-raw-194.py"]
-KIND_COUNTS = {"md": 17, "sh": 3, "patch": 2, "yml": 1, "py": 1,
-               "txt": 1, "(none)": 1}
+SINGLETONS = [".github/workflows/ococ-release.yml",
+              ".github/workflows/ococ-wasm-v2-probe.yml",
+              "dune-project", "scripts/setup-toolchain.sh",
+              "test/last-run.txt"]
+MULTI = [".github/workflows/ococ-wasm-v2-probe.yml",
+         "docs/NOTTY-PRINTEXC-RESULT.md",
+         "patches/catalog-raw-194.py",
+         "scripts/wasm-ci/run-mem-lib.mjs",
+         "scripts/wasm-ci/run-mem-lib.test.mjs"]
+KIND_COUNTS = {"mjs": 31, "md": 18, "sh": 3, "yml": 2, "py": 2,
+               "patch": 2, "html": 1, "txt": 1, "(none)": 1}
 
 
 def check(name, ok, detail=""):
@@ -73,26 +82,35 @@ def kind_of(path):
     return base.rsplit(".", 1)[1] if "." in base else "(none)"
 
 
-check("tracked census at least 707", len(tracked) >= 707,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
-check("hyphen paths are exactly 26", len(hyphen) == 26,
+check("hyphen paths are exactly 61", len(hyphen) == 61,
       "%d: %s" % (len(hyphen), hyphen))
-check("hyphen homes are docs 17, patches 5, four singletons",
-      homes == collections.Counter({"docs": 17, "patches": 5,
-                                    ".github/workflows": 1, ".": 1,
+check("hyphen homes are the known split",
+      homes == collections.Counter({"scripts/wasm-browser": 26,
+                                    "docs": 17,
+                                    "scripts/wasm-ci": 8,
+                                    "patches": 5,
+                                    ".github/workflows": 2, ".": 1,
                                     "scripts": 1, "test": 1}),
       str(dict(homes)))
-check("the four singleton hyphen paths are the known ones",
+check("the singleton hyphen paths are the known ones",
       sorted(p for p in hyphen
-             if os.path.dirname(p) not in ("docs", "patches"))
+             if os.path.dirname(p) not in (
+                 "docs", "patches", "scripts/wasm-browser",
+                 "scripts/wasm-ci"))
       == sorted(SINGLETONS),
       str([p for p in hyphen
-           if os.path.dirname(p) not in ("docs", "patches")]))
-check("no directory segment carries a hyphen",
-      not [p for p in tracked
-           if any("-" in seg for seg in p.split("/")[:-1])],
-      str([p for p in tracked
-           if any("-" in seg for seg in p.split("/")[:-1])]))
+           if os.path.dirname(p) not in (
+               "docs", "patches", "scripts/wasm-browser",
+               "scripts/wasm-ci")]))
+check("hyphen directory segments are exactly the wasm trees",
+      sorted(set(seg for p in tracked
+                 for seg in p.split("/")[:-1] if "-" in seg))
+      == ["wasm-browser", "wasm-ci"],
+      str(sorted(set(seg for p in tracked
+                     for seg in p.split("/")[:-1]
+                     if "-" in seg))))
 check("no .ml/.mli/.json carries a hyphen",
       not [p for p in hyphen
            if p.endswith((".ml", ".mli", ".json"))],
@@ -101,7 +119,7 @@ check("hyphen kinds are exactly the known counts",
       collections.Counter(kind_of(p) for p in hyphen)
       == collections.Counter(KIND_COUNTS),
       str(dict(collections.Counter(kind_of(p) for p in hyphen))))
-check("multi-hyphen basenames are exactly the known two",
+check("multi-hyphen basenames are exactly the known five",
       sorted(p for p in hyphen if os.path.basename(p).count("-") > 1)
       == sorted(MULTI),
       str([p for p in hyphen if os.path.basename(p).count("-") > 1]))

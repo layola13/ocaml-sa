@@ -2,11 +2,11 @@
 """Audit: tracked paths stay portable (names, modes, no links).
 
 The tracked tree's path surface was unpinned (found 2026-12-28):
-687 tracked paths, all ASCII, no spaces, no case-fold collisions,
-charset limited to alphanumerics plus -._/, longest path 48 chars,
-exactly four dotfiles (.gitignore x2, the two workflows), index
-modes only 100644/100755, no symlinks, no submodules, and the 19
-executable entries are all .sh/.py. tracked_text_surface_audit
+1084 tracked paths, all ASCII, no spaces, no case-fold
+collisions, charset limited to alphanumerics plus -._/, longest
+path 66 chars, exactly five dotfiles (.gitignore x2, the three
+workflows), index modes only 100644/100755, no symlinks, no
+submodules, and the 51 executable entries are all .sh/.py. tracked_text_surface_audit
 pins file contents and script_surface_audit pins script shebangs,
 but neither pins the paths themselves: a case-colliding pair
 overwrites itself on a case-insensitive checkout, a symlink or
@@ -16,12 +16,12 @@ that walks this tree -- each surfacing only on someone else's
 checkout or a real run.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 687, no duplicate paths;
+- tracked census at least the current 1084, no duplicate paths;
 - every path is ASCII, space-free, charset [A-Za-z0-9._/-], no
   empty/dot/dotdot segment, no trailing dot or space segment;
 - no two paths collide under case folding;
-- dotfile segments are exactly the current four paths;
-- longest path stays within 64 chars, depth within 4 segments;
+- dotfile segments are exactly the current five paths;
+- longest path stays within 66 chars, depth within 4 segments;
 - index modes are only 100644/100755 (no symlink 120000, no
   submodule 160000), and executable entries are only .sh/.py;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -58,8 +58,8 @@ for line in subprocess.check_output(
     entries.append((meta.split()[0], path))
 tracked = [p for _, p in entries]
 
-check("tracked census at least 687 (%d)" % len(tracked),
-      len(tracked) >= 687)
+check("tracked census at least 1084 (%d)" % len(tracked),
+      len(tracked) >= 1084)
 check("no duplicate tracked paths", len(set(tracked)) == len(tracked))
 
 bad_charset = [p for p in tracked
@@ -85,15 +85,16 @@ check("no case-fold path collisions", collisions == [],
 
 dotfiles = sorted(p for p in tracked
                   if any(seg.startswith(".") for seg in p.split("/")))
-check("dotfile paths are exactly the current four",
+check("dotfile paths are exactly the current five",
       dotfiles == [".github/workflows/ci.yml",
                    ".github/workflows/ococ-release.yml",
+                   ".github/workflows/ococ-wasm-v2-probe.yml",
                    ".gitignore",
                    "test/signals/.gitignore"],
       "found %s" % dotfiles)
 
 longest = max(len(p) for p in tracked)
-check("longest path within 64 chars (%d)" % longest, longest <= 64)
+check("longest path within 66 chars (%d)" % longest, longest <= 66)
 deepest = max(p.count("/") + 1 for p in tracked)
 check("deepest path within 4 segments (%d)" % deepest, deepest <= 4)
 

@@ -138,7 +138,9 @@ for word, expected in sorted(WORD_TOTALS.items()):
 paths = sorted(
     p for p in tracked
     if re.search(r"transportation|logistics|shipping|freight|airline|flight|railway|gtfs|transit|fleet|courier|parcel", p.lower())
-    and p != SELF)
+    and p not in (SELF,
+        "scripts/ocaml_logistics_supply_chain_library_surface_audit.py",
+        "scripts/type_transition_contract_audit.py"))
 check("no tracked transportation-token path besides this audit",
       not paths, str(paths))
 readme = read_text("README.md")

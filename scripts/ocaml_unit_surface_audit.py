@@ -53,7 +53,10 @@ CHECKS = [0]
 BIN_ML = ["bin/dce.ml", "bin/main.ml", "bin/spawn_plan.ml"]
 UNIT_PATHS = [
     "docs/UNIT-CACHE.md",
+    "scripts/ocaml_backend_units_surface_audit.py",
     "scripts/split_units.py",
+    "scripts/split_units_surface_audit.py",
+    "scripts/unit_cache_surface_audit.py",
     "test/uncaught/u21_unit_exn.ml",
     "test/unit_cache.py",
 ]

@@ -76,7 +76,44 @@ WORD_COUNTS = {
     r"\bWASM\b": {},
 }
 SELF = "scripts/ocaml_wasm_target_surface_audit.py"
-ALLOWED_PATHS = {SELF, "scripts/wasm_mem_v2_audit.py"}
+ALLOWED_PATHS = {SELF, "scripts/wasm_mem_v2_audit.py",
+    ".github/workflows/ococ-wasm-v2-probe.yml",
+    "scripts/wasm-browser/README.md",
+    "scripts/wasm-browser/contract.mjs",
+    "scripts/wasm-browser/contract.test.mjs",
+    "scripts/wasm-browser/entry.test.mjs",
+    "scripts/wasm-browser/fetch.mjs",
+    "scripts/wasm-browser/fetch.test.mjs",
+    "scripts/wasm-browser/gate.mjs",
+    "scripts/wasm-browser/gate.test.mjs",
+    "scripts/wasm-browser/host-glue.mjs",
+    "scripts/wasm-browser/host-glue.test.mjs",
+    "scripts/wasm-browser/index.html",
+    "scripts/wasm-browser/main.mjs",
+    "scripts/wasm-browser/main.test.mjs",
+    "scripts/wasm-browser/opfs-fs.mjs",
+    "scripts/wasm-browser/opfs-fs.test.mjs",
+    "scripts/wasm-browser/opfs-probe.mjs",
+    "scripts/wasm-browser/opfs-probe.test.mjs",
+    "scripts/wasm-browser/protocol.mjs",
+    "scripts/wasm-browser/protocol.test.mjs",
+    "scripts/wasm-browser/query.mjs",
+    "scripts/wasm-browser/query.test.mjs",
+    "scripts/wasm-browser/sleep.mjs",
+    "scripts/wasm-browser/sleep.test.mjs",
+    "scripts/wasm-browser/worker-run.mjs",
+    "scripts/wasm-browser/worker-run.test.mjs",
+    "scripts/wasm-browser/worker.mjs",
+    "scripts/wasm-ci/entry.test.mjs",
+    "scripts/wasm-ci/host.mjs",
+    "scripts/wasm-ci/host.test.mjs",
+    "scripts/wasm-ci/readings-account.py",
+    "scripts/wasm-ci/run-mem-lib.mjs",
+    "scripts/wasm-ci/run-mem-lib.test.mjs",
+    "scripts/wasm-ci/run-mem.mjs",
+    "scripts/wasm-ci/stream-probe.mjs",
+    "scripts/wasm_browser_node_tests_audit.py",
+    "scripts/wasm_ci_node_tests_audit.py"}
 
 
 def check(name, ok, detail=""):
@@ -141,7 +178,8 @@ paths = sorted(
     p for p in tracked
     if re.search(r"wasm|wasi|emscripten", p.lower())
     and p not in ALLOWED_PATHS)
-check("no tracked WASM-toolchain-token path besides audits",
+check("no tracked WASM-toolchain-token path besides audits "
+      "and the known WASM host files",
       not paths, str(paths))
 readme = read_text("README.md")
 ci = read_text(".github/workflows/ci.yml")

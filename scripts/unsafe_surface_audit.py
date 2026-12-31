@@ -30,8 +30,8 @@ Pinned, 2026-12-28 (counts include this audit itself):
   ten files, per file;
 - unchecked-access spellings in bin/*.ml are exactly the known
   203 plus 3, per file;
-- the raw field-mutation spelling is exactly the known five
-  across two files, the three probe-only mutation spellings are
+- the raw field-mutation spelling is exactly the known six
+  across three files, the three probe-only mutation spellings are
   exactly two each in the sweep probe, and the two remaining
   mutation spellings appear in no tracked UTF-8 file;
 - warning-suppression attributes are exactly the known six,
@@ -65,7 +65,9 @@ CAST_EXPECTED = {
 UNCHECKED_PAT = re.compile(r"\b\w+\.%s_\w+" % ("uns" + "afe"))
 UNCHECKED_EXPECTED = {"bin/dce.ml": 203, "bin/main.ml": 3}
 SET_FIELD_PAT = re.compile(r"\b%s\.%s\b" % (OBJ, "set" + "_field"))
-SET_FIELD_EXPECTED = {"bin/main.ml": 2, "test/stdlib_sweep.py": 3}
+SET_FIELD_EXPECTED = {"bin/main.ml": 2,
+                      "scripts/ocaml_runtime_surface_audit.py": 1,
+                      "test/stdlib_sweep.py": 3}
 PROBE = "test/stdlib_sweep.py"
 MUTATION_EXPECTED = {
     "set" + "_tag": {PROBE: 2},
@@ -134,7 +136,7 @@ unchecked_hits = census(UNCHECKED_PAT, bin_ml)
 check("unchecked access in bin/*.ml is exactly the known 206",
       unchecked_hits == UNCHECKED_EXPECTED, str(unchecked_hits))
 set_field_hits = census(SET_FIELD_PAT)
-check("raw field mutation is exactly the known five in two files",
+check("raw field mutation is exactly the known six in three files",
       set_field_hits == SET_FIELD_EXPECTED, str(set_field_hits))
 mutation_hits = {}
 for name in MUTATION_EXPECTED:

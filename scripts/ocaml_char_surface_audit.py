@@ -56,7 +56,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
 BIN_ML = ["bin/dce.ml", "bin/main.ml", "bin/spawn_plan.ml"]
-CHAR_PATHS = ['scripts/ocaml_uchar_surface_audit.py',
+CHAR_PATHS = ['scripts/ocaml_nonprofit_charity_library_surface_audit.py',
+ 'scripts/ocaml_uchar_surface_audit.py',
  'stdlib/char.ml',
  'stdlib/uchar.ml',
  'test/corpus/111_char_prims.ml',

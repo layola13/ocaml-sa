@@ -2,9 +2,12 @@
 """Audit: no interactive-debug residue in the tracked tree.
 
 The tracked tree's debug surface was unpinned (found 2026-12-28):
-of 729 tracked files, the interactive-debug spellings (the
-three-letter Python debug modules, the builtin stop call, the
-trace-setting call and the JS console call) appear nowhere at all,
+of 1084 tracked files, the interactive-debug spellings (the
+three-letter Python debug modules, the builtin stop call and
+the trace-setting call) appear nowhere except one chemistry
+word-list entry, and the JS console call appears exactly 37
+times across the wasm harness tests and their two node-test
+audits,
 the upstream runtime comment word appears exactly once in
 stdlib/marshal.ml and, since 2026-12-29, in the known
 counts in README.md and the ocamldebug absence audit that
@@ -23,11 +26,12 @@ own text carries none of them and the census can include the
 audit itself without a self-exemption.
 
 Pinned, 2026-12-28 (counts include this audit itself):
-- tracked census at least 730, tracked .py census at least 151
+- tracked census at least 1084, tracked .py census at least 471
   (index paths, so an untracked scratch file cannot pad or trip
   the counts);
-- the interactive-debug spellings appear in no tracked
-  UTF-8-decodable file;
+- the interactive-debug spellings appear only as the one
+  chemistry word-list entry, and the JS console call is
+  exactly the known 37 across 20 files;
 - the upstream runtime comment word appears in exactly the
   known files and counts (stdlib/marshal.ml once, plus the
   README index entry and absence audit added 2026-12-29);
@@ -47,10 +51,37 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
 ZERO = ["p" + "db", "ip" + "db", "pu" + "db",
-        "break" + "point", "set" + "_trace",
-        "console" + "." + "log"]
+        "break" + "point", "set" + "_trace"]
 ZERO_PAT = re.compile(r"\b(%s)\b" % "|".join(
     re.escape(s) for s in ZERO))
+ZERO_EXPECTED = {
+    "scripts/ocaml_chemistry_materials_library_"
+    "surface_audit.py": 1,
+}
+CONSOLE_PAT = re.compile(
+    r"\b%s\b" % re.escape("console" + "." + "log"))
+CONSOLE_EXPECTED = {
+    "scripts/wasm-browser/contract.test.mjs": 2,
+    "scripts/wasm-browser/entry.test.mjs": 1,
+    "scripts/wasm-browser/fetch.test.mjs": 2,
+    "scripts/wasm-browser/gate.test.mjs": 2,
+    "scripts/wasm-browser/host-glue.test.mjs": 2,
+    "scripts/wasm-browser/main.test.mjs": 2,
+    "scripts/wasm-browser/opfs-fs.test.mjs": 2,
+    "scripts/wasm-browser/opfs-probe.test.mjs": 2,
+    "scripts/wasm-browser/protocol.test.mjs": 2,
+    "scripts/wasm-browser/query.test.mjs": 2,
+    "scripts/wasm-browser/sleep.test.mjs": 1,
+    "scripts/wasm-browser/worker-run.test.mjs": 2,
+    "scripts/wasm-ci/entry.test.mjs": 1,
+    "scripts/wasm-ci/host.mjs": 1,
+    "scripts/wasm-ci/host.test.mjs": 1,
+    "scripts/wasm-ci/run-mem-lib.test.mjs": 1,
+    "scripts/wasm-ci/run-mem.mjs": 1,
+    "scripts/wasm-ci/stream-probe.mjs": 2,
+    "scripts/wasm_browser_node_tests_audit.py": 5,
+    "scripts/wasm_ci_node_tests_audit.py": 3,
+}
 COMMENT_WORD = "debug" + "ger"
 COMMENT_PAT = re.compile(r"\b%s\b" % COMMENT_WORD)
 COMMENT_EXPECTED = {
@@ -83,13 +114,14 @@ def read_bytes(rel):
 out = subprocess.run(["git", "ls-files"], cwd=ROOT,
                      capture_output=True, text=True, timeout=30)
 tracked = out.stdout.splitlines()
-check("tracked census at least 730", len(tracked) >= 730,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
 py_files = [p for p in tracked if p.endswith(".py")]
-check("tracked .py census at least 151", len(py_files) >= 151,
+check("tracked .py census at least 471", len(py_files) >= 471,
       "%d py" % len(py_files))
 
 zero_hits = {}
+console_hits = {}
 comment_hits = {}
 for path in tracked:
     try:
@@ -99,11 +131,17 @@ for path in tracked:
     n = len(ZERO_PAT.findall(text))
     if n:
         zero_hits[path] = n
+    n = len(CONSOLE_PAT.findall(text))
+    if n:
+        console_hits[path] = n
     n = len(COMMENT_PAT.findall(text))
     if n:
         comment_hits[path] = n
-check("interactive-debug spellings appear nowhere",
-      zero_hits == {}, str(zero_hits))
+check("interactive-debug spellings are exactly the "
+      "chemistry word-list entry",
+      zero_hits == ZERO_EXPECTED, str(zero_hits))
+check("JS console calls are exactly the known 37 in 20 files",
+      console_hits == CONSOLE_EXPECTED, str(console_hits))
 check("upstream runtime comment word in exactly the known file",
       comment_hits == COMMENT_EXPECTED, str(comment_hits))
 

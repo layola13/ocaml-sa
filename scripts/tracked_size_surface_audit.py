@@ -2,12 +2,13 @@
 """Audit: tracked tree stays small and typed (sizes, extensions).
 
 The tracked tree's size/type surface was unpinned (found
-2026-12-28): 688 tracked files totalling 8,708,009 bytes, the two
+2026-12-28): 1084 tracked files totalling about 12.6 MB, the two
 largest being test/snapshot/prog.sa.expected (2,146,574) and
-bin/main.ml (1,380,898), exactly four files over 256 KiB, exactly
-16 extension classes (.ml 443, .py 109, .json 32, .md 28, .mli 16,
-.sa 12, .out 11, .sh 7, .cmi/.cmo 7 each, extensionless 5, .txt 3,
-.yml/.c/.patch/.expected 2 each), and exactly 15 top-level entries.
+bin/main.ml, exactly four files over 256 KiB, exactly
+18 extension classes (.py 471, .ml 443, .json 32, .mjs 31,
+.md 29, .mli 16, .sa 12, .out 11, .sh 7, .cmi/.cmo 7 each,
+extensionless 5, .yml 3, .txt 3, .c/.patch/.expected 2 each,
+.html 1), and exactly 15 top-level entries.
 tracked_text_surface_audit pins contents and
 tracked_path_surface_audit pins path spelling, but neither pins
 bulk: a generated artifact or binary blob committed by accident, a
@@ -16,10 +17,10 @@ surfaces as a heavy clone -- the same shape as the 2026-12-23
 evidence-dump disk-quota incident, one commit earlier.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 688, total within 16 MiB;
+- tracked census at least the current 1084, total within 16 MiB;
 - files over 1 MiB are exactly the current two, files over
   256 KiB are exactly the current four, no file over 4 MiB;
-- extension classes are exactly the current 16 (extensionless
+- extension classes are exactly the current 18 (extensionless
   counted), each at least its current census floor;
 - top-level entries are exactly the current 15;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -54,8 +55,8 @@ tracked = subprocess.check_output(
 sizes = {p: os.path.getsize(os.path.join(ROOT, p)) for p in tracked}
 total = sum(sizes.values())
 
-check("tracked census at least 688 (%d)" % len(tracked),
-      len(tracked) >= 688)
+check("tracked census at least 1084 (%d)" % len(tracked),
+      len(tracked) >= 1084)
 check("tracked total within 16 MiB (%d bytes)" % total,
       total <= 16 * 1024 * 1024)
 
@@ -75,11 +76,11 @@ check("no tracked file over 4 MiB (largest %d)" % largest,
 
 ext = collections.Counter(
     os.path.splitext(p)[1] or "(none)" for p in tracked)
-floors = {".ml": 443, ".py": 109, ".json": 32, ".md": 28,
-          ".mli": 16, ".sa": 12, ".out": 11, ".sh": 7,
-          ".cmi": 7, ".cmo": 7, "(none)": 5, ".txt": 3,
-          ".yml": 2, ".c": 2, ".patch": 2, ".expected": 2}
-check("extension classes are exactly the current 16",
+floors = {".py": 471, ".ml": 443, ".json": 32, ".mjs": 31,
+          ".md": 29, ".mli": 16, ".sa": 12, ".out": 11, ".sh": 7,
+          ".cmi": 7, ".cmo": 7, "(none)": 5, ".yml": 3, ".txt": 3,
+          ".c": 2, ".patch": 2, ".expected": 2, ".html": 1}
+check("extension classes are exactly the current 18",
       set(ext) == set(floors), "found %s" % sorted(ext))
 check("each extension class at least its census floor",
       all(ext[k] >= v for k, v in floors.items()),

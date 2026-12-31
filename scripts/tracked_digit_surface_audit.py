@@ -2,14 +2,15 @@
 """Audit: digits in tracked paths stay in their known homes.
 
 The tracked tree's digit surface was unpinned outside the
-numbered suites (found 2026-12-28): of 708 tracked files 342
+numbered suites (found 2026-12-28): of 1084 tracked files 371
 paths carry a digit. Most are case numbers in the six numbered
 suites (corpus/io/unix/threads/neg/uncaught), whose internal
 numbering corpus_numbering already pins. Outside those suites
-exactly 19 digit paths exist: five patches/ files naming their
-ococ baseline, scripts/wasm_mem_v2_audit.py,
-test/io/inputs/utf8.txt, four test/threads_smoke files and
-eight test/unix_probes files. No directory segment carries a
+exactly 48 digit paths exist: five patches/ files naming their
+ococ baseline, 29 scripts/ files (the joint lane contract
+audits, dup2/f64/i32/i64/u64 spellings, wasm_mem_v2),
+the wasm v2 probe workflow, test/io/inputs/utf8.txt, four
+test/threads_smoke files and eight test/unix_probes files. No directory segment carries a
 digit, and no basename outside the numbered suites starts with
 one. Nothing pinned that whole surface: a versioned script, a
 digit-bearing directory, or a stray numbered file outside the
@@ -17,20 +18,20 @@ suites would surface only at review or a real run -- behind the
 memory gate, later still.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 708 and digit paths at
-  least the current 342 (index entries, so an untracked
+- tracked census at least the current 1084 and digit paths at
+  least the current 371 (index entries, so an untracked
   scratch file cannot pad or trip the counts);
 - numbered-suite digit homes at least their current counts
   (corpus 122, io 84, unix 38, uncaught 32, threads 25,
   neg 22), so a deleted case cannot shrink the surface
   silently while new cases may still land;
 - digit paths outside the numbered suites are exactly the
-  known 19, by home: patches 5, unix_probes 8,
-  threads_smoke 4, scripts 1, io/inputs 1;
+  known 48, by home: patches 5, unix_probes 8,
+  threads_smoke 4, scripts 29, workflows 1, io/inputs 1;
 - no directory segment carries a digit, and no basename
   outside the numbered suites starts with a digit;
-- digit kinds at least ml 293, json 32, out 4, sa 4, py 2,
-  sh 2, patch 2, txt 1, cmi 1, cmo 1, and no other kind
+- digit kinds at least ml 293, json 32, py 30, out 4, sa 4,
+  sh 2, patch 2, yml 1, txt 1, cmi 1, cmo 1, and no other kind
   carries a digit;
 - every patches digit file names a three-digit ococ baseline;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -49,11 +50,40 @@ CHECKS = [0]
 SUITE_HOMES = {"test/corpus": 122, "test/io": 84, "test/unix": 38,
                "test/uncaught": 32, "test/threads": 25,
                "test/neg": 22}
-OUTSIDE = ["patches/catalog-raw-194.py",
+OUTSIDE = [".github/workflows/ococ-wasm-v2-probe.yml",
+           "patches/catalog-raw-194.py",
            "patches/flatten-ococ192.sh",
            "patches/flatten-ococ194.sh",
            "patches/komodo192-v74.patch",
            "patches/komodo194-v75.patch",
+           "scripts/dup2_fcntl_contract_audit.py",
+           "scripts/f64_count_i64_count_joint_contract_audit.py",
+           "scripts/f64_count_ptr_count_joint_contract_audit.py",
+           "scripts/f64_count_u64_count_joint_contract_audit.py",
+           "scripts/f64_u64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/i32_count_f64_count_joint_contract_audit.py",
+           "scripts/i32_count_i64_count_joint_contract_audit.py",
+           "scripts/i32_count_ptr_count_joint_contract_audit.py",
+           "scripts/i32_count_return_joint_contract_audit.py",
+           "scripts/i32_count_u64_count_joint_contract_audit.py",
+           "scripts/i32_f64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/i32_f64_u64_three_lane_joint_contract_audit.py",
+           "scripts/i32_i64_f64_three_lane_joint_contract_audit.py",
+           "scripts/i32_i64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/i32_i64_u64_three_lane_joint_contract_audit.py",
+           "scripts/i32_u64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/i64_count_ptr_count_joint_contract_audit.py",
+           "scripts/i64_count_return_joint_contract_audit.py",
+           "scripts/i64_count_u64_count_joint_contract_audit.py",
+           "scripts/i64_f64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/i64_u64_f64_three_lane_joint_contract_audit.py",
+           "scripts/i64_u64_ptr_three_lane_joint_contract_audit.py",
+           "scripts/ocaml_i18n_localization_library_surface_audit.py",
+           "scripts/ocaml_int32_surface_audit.py",
+           "scripts/ocaml_int64_surface_audit.py",
+           "scripts/ocaml_ppx_camlp4_surface_audit.py",
+           "scripts/u64_count_ptr_count_joint_contract_audit.py",
+           "scripts/u64_count_return_joint_contract_audit.py",
            "scripts/wasm_mem_v2_audit.py",
            "test/io/inputs/utf8.txt",
            "test/threads_smoke/exit1.ml",
@@ -68,8 +98,9 @@ OUTSIDE = ["patches/catalog-raw-194.py",
            "test/unix_probes/exec3.sa",
            "test/unix_probes/spawn2.out",
            "test/unix_probes/spawn2.sa"]
-KIND_FLOORS = {"ml": 293, "json": 32, "out": 4, "sa": 4, "py": 2,
-               "sh": 2, "patch": 2, "txt": 1, "cmi": 1, "cmo": 1}
+KIND_FLOORS = {"ml": 293, "json": 32, "py": 30, "out": 4, "sa": 4,
+               "sh": 2, "patch": 2, "yml": 1, "txt": 1,
+               "cmi": 1, "cmo": 1}
 
 
 def check(name, ok, detail=""):
@@ -99,21 +130,22 @@ def kind_of(path):
 
 kinds = collections.Counter(kind_of(p) for p in digit)
 
-check("tracked census at least 708", len(tracked) >= 708,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
-check("digit paths at least 342", len(digit) >= 342,
+check("digit paths at least 371", len(digit) >= 371,
       "%d digit paths" % len(digit))
 check("numbered-suite digit homes at least current counts",
       all(homes[h] >= n for h, n in SUITE_HOMES.items()),
       str({h: homes[h] for h in SUITE_HOMES}))
-check("digit paths outside numbered suites are exactly 19",
-      len(outside) == 19, "%d: %s" % (len(outside), outside))
-check("outside digit paths are the known 19",
+check("digit paths outside numbered suites are exactly 48",
+      len(outside) == 48, "%d: %s" % (len(outside), outside))
+check("outside digit paths are the known 48",
       sorted(outside) == sorted(OUTSIDE), str(sorted(outside)))
 check("outside digit homes are the known counts",
       collections.Counter(os.path.dirname(p) for p in outside)
       == collections.Counter({"patches": 5, "test/unix_probes": 8,
-                              "test/threads_smoke": 4, "scripts": 1,
+                              "test/threads_smoke": 4, "scripts": 29,
+                              ".github/workflows": 1,
                               "test/io/inputs": 1}),
       str(dict(collections.Counter(os.path.dirname(p)
                                    for p in outside))))

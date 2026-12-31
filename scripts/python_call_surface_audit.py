@@ -12,7 +12,7 @@ test's fixed ocamldep sort command), network imports only in
 the release script (two urllib import lines), no socket or
 serialization-loader imports anywhere, exactly one os.execv
 (the printexc pty probe re-execing itself), and dynamic module
-loading through importlib in exactly five test harnesses.
+loading through importlib in exactly six harnesses.
 unsafe_surface pins the OCaml side of this; the Python side
 was unpinned, so one casual dynamic-evaluation call, shell
 string, or network import slipped into a script or test would
@@ -36,8 +36,8 @@ Pinned, 2026-12-28 (counts include this audit itself):
   and socket/pickle/marshal/ftplib/smtplib/telnetlib/http/
   requests imports appear nowhere;
 - os.execv is exactly the known one in the printexc probe;
-- importlib exec_module loading is exactly the known five
-  test harnesses, once each;
+- importlib exec_module loading is exactly the known six
+  harnesses, once each;
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/python_call_surface_audit.py
@@ -60,6 +60,7 @@ ZERO_IMPORTS = {"socket", "pickle", "marshal", "ftplib",
                 "smtplib", "telnetlib", "http", "requests"}
 EXECV_EXPECTED = {"test/printexc_notty/run.py": 1}
 EXEC_MODULE_EXPECTED = {
+    "scripts/stdlib_sweep_surface_audit.py": 1,
     "test/chunk_identity.py": 1,
     "test/comdat_guard.py": 1,
     "test/compile_perf.py": 1,
@@ -160,7 +161,7 @@ check("no socket/serialization/network imports anywhere",
       not zero_import_hits, str(dict(zero_import_hits)))
 check("os.execv is exactly the known one in the printexc probe",
       dict(execv_hits) == EXECV_EXPECTED, str(dict(execv_hits)))
-check("exec_module loading is exactly the known five harnesses",
+check("exec_module loading is exactly the known six harnesses",
       dict(exec_module_hits) == EXEC_MODULE_EXPECTED,
       str(dict(exec_module_hits)))
 

@@ -2,8 +2,8 @@
 """Audit: uppercase letters live only on the known tracked names.
 
 The tracked tree's uppercase surface was unpinned (found
-2026-12-28): 705 tracked files, exactly 32 carrying an uppercase
-letter -- twenty docs/*.md in uppercase-hyphen shape, five
+2026-12-28): 1084 tracked files, exactly 33 carrying an uppercase
+letter -- twenty docs/*.md in uppercase-hyphen shape, six
 README.md, two vendored LICENSE.md, root CHANGELOG.md and
 VERSION, and the three vendored camlinternal camelCase units in
 stdlib. Every tracked .md is uppercase and no directory segment
@@ -17,16 +17,16 @@ a fourth camelCase exception would surface only at review or on
 a case-sensitive checkout -- behind the memory gate, later still.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 705 (index entries, so an
+- tracked census at least the current 1084 (index entries, so an
   untracked scratch file cannot pad or trip the counts);
-- the uppercase set is exactly the current 32, member for member;
-- uppercase splits exactly .md 28, .ml 3, extensionless 1, and
+- the uppercase set is exactly the current 33, member for member;
+- uppercase splits exactly .md 29, .ml 3, extensionless 1, and
   every tracked .md is uppercase;
 - no directory segment carries uppercase;
 - docs uppercase files are exactly twenty, each in
   uppercase-hyphen shape;
 - README.md sits exactly at root, libraries, stdlib,
-  test/cyclic_probes and test/io; LICENSE.md exactly in the two
+  scripts/wasm-browser, test/cyclic_probes and test/io; LICENSE.md exactly in the two
   vendored library trees;
 - the only uppercase non-markdown files are VERSION and the
   three stdlib camlinternal units;
@@ -73,11 +73,13 @@ UPPERCASE = [
     "stdlib/README.md",
     "stdlib/camlinternalAtomic.ml",
     "stdlib/camlinternalFormat.ml",
+    "scripts/wasm-browser/README.md",
     "stdlib/camlinternalFormatBasics.ml",
     "test/cyclic_probes/README.md",
     "test/io/README.md",
 ]
 READMES = ["README.md", "libraries/README.md", "stdlib/README.md",
+           "scripts/wasm-browser/README.md",
            "test/cyclic_probes/README.md", "test/io/README.md"]
 LICENSES = ["libraries/notty/LICENSE.md",
             "libraries/uutf/LICENSE.md"]
@@ -103,20 +105,20 @@ tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT,
                                   text=True).splitlines()
 upper = sorted(p for p in tracked if any(c.isupper() for c in p))
 
-check("tracked census at least 705", len(tracked) >= 705,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
-check("uppercase set is exactly the known 32, member for member",
+check("uppercase set is exactly the known 33, member for member",
       upper == sorted(UPPERCASE),
       "extra %s missing %s" % (sorted(set(upper) - set(UPPERCASE)),
                                sorted(set(UPPERCASE) - set(upper))))
 by_ext = collections.Counter(os.path.splitext(p)[1] or "(none)"
                              for p in upper)
-check("uppercase splits exactly .md 28 / .ml 3 / extensionless 1",
-      dict(by_ext) == {".md": 28, ".ml": 3, "(none)": 1},
+check("uppercase splits exactly .md 29 / .ml 3 / extensionless 1",
+      dict(by_ext) == {".md": 29, ".ml": 3, "(none)": 1},
       str(dict(by_ext)))
 md = [p for p in tracked if p.endswith(".md")]
-check("every tracked .md is uppercase, at least 28 of them",
-      len(md) >= 28 and all(p in upper for p in md),
+check("every tracked .md is uppercase, at least 29 of them",
+      len(md) >= 29 and all(p in upper for p in md),
       str([p for p in md if p not in upper]))
 upper_dirs = [p for p in tracked
               if any(c.isupper() for c in os.path.dirname(p))]
@@ -128,7 +130,7 @@ check("docs uppercase files are exactly twenty, hyphen shape",
           re.fullmatch(r"docs/[A-Z0-9]+(-[A-Z0-9]+)*\.md", p)
           for p in docs),
       str(docs))
-check("README.md sits exactly at the known five places",
+check("README.md sits exactly at the known six places",
       sorted(p for p in tracked
              if os.path.basename(p) == "README.md") == sorted(READMES))
 check("LICENSE.md sits exactly in the two vendored trees",

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Audit: tracked extensions stay inside the known seventeen kinds.
+"""Audit: tracked extensions stay inside the known nineteen kinds.
 
 The tracked tree's extension surface was unpinned (found
-2026-12-28): 707 tracked files over exactly seventeen extension
-kinds -- ml, py, json, md, mli in bulk, then sa 12, out 11, sh 7,
-cmi 7, cmo 7, txt 3, yml 2, gitignore 2, c 2, patch 2, expected 2
-and three extensionless files. tracked_size already pins the
+2026-12-28): 1084 tracked files over exactly nineteen extension
+kinds -- py, ml, json, mjs, md, mli in bulk, then sa 12, out 11,
+sh 7, cmi 7, cmo 7, txt 3, yml 3, gitignore 2, c 2, patch 2,
+expected 2, html 1 and three extensionless files. tracked_size already pins the
 sixteen splitext classes (the two .gitignore fold into
 extensionless there) with census floors only, and each source
 audit pins the inside of its own extension, but none pins the
@@ -15,16 +15,18 @@ probe tree, a third dotfile, or a new multi-dot name would
 surface only at review -- behind the memory gate, later still.
 
 Pinned, 2026-12-28:
-- tracked census at least the current 707 (index entries, so an
+- tracked census at least the current 1084 (index entries, so an
   untracked scratch file cannot pad or trip the counts);
-- the extension kind set is exactly the known seventeen;
-- bulk kinds keep their floors: ml 443, py 128, json 32, md 28,
-  mli 16;
+- the extension kind set is exactly the known nineteen;
+- bulk kinds keep their floors: py 471, ml 443, json 32,
+  mjs 31, md 29, mli 16;
 - rare kinds keep exact counts: sa 12, out 11, sh 7, cmi 7,
-  cmo 7, txt 3, yml 2, gitignore 2, c 2, patch 2, expected 2;
+  cmo 7, txt 3, yml 3, gitignore 2, c 2, patch 2, expected 2,
+  html 1;
 - extensionless is exactly VERSION, bin/dune, dune-project;
-  multi-dot names exactly the golden txt plus two snapshot
-  .sa.expected; dotfiles exactly the two .gitignore;
+  multi-dot names exactly the fifteen wasm .test.mjs plus the
+  golden txt and two snapshot .sa.expected; dotfiles exactly
+  the two .gitignore;
 - cmi and cmo stems pair up exactly, seven pairs; the eleven
   unix_probes .sa pair with eleven .out, examples/smoke.sa the
   only unpaired .sa;
@@ -43,15 +45,31 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
 CHECKS = [0]
-KINDS = {"ml", "py", "json", "md", "mli", "sa", "out", "sh", "cmi",
-         "cmo", "txt", "yml", "gitignore", "c", "patch", "expected",
-         "(none)"}
-FLOORS = {"ml": 443, "py": 128, "json": 32, "md": 28, "mli": 16}
+KINDS = {"ml", "py", "json", "mjs", "md", "mli", "sa", "out", "sh",
+         "cmi", "cmo", "txt", "yml", "gitignore", "c", "patch",
+         "expected", "html", "(none)"}
+FLOORS = {"py": 471, "ml": 443, "json": 32, "mjs": 31, "md": 29,
+          "mli": 16}
 EXACT = {"sa": 12, "out": 11, "sh": 7, "cmi": 7, "cmo": 7, "txt": 3,
-         "yml": 2, "gitignore": 2, "c": 2, "patch": 2, "expected": 2,
-         "(none)": 3}
+         "yml": 3, "gitignore": 2, "c": 2, "patch": 2, "expected": 2,
+         "html": 1, "(none)": 3}
 EXTENSIONLESS = ["VERSION", "bin/dune", "dune-project"]
-MULTIDOT = ["test/reload_pass.golden.txt",
+MULTIDOT = ["scripts/wasm-browser/contract.test.mjs",
+            "scripts/wasm-browser/entry.test.mjs",
+            "scripts/wasm-browser/fetch.test.mjs",
+            "scripts/wasm-browser/gate.test.mjs",
+            "scripts/wasm-browser/host-glue.test.mjs",
+            "scripts/wasm-browser/main.test.mjs",
+            "scripts/wasm-browser/opfs-fs.test.mjs",
+            "scripts/wasm-browser/opfs-probe.test.mjs",
+            "scripts/wasm-browser/protocol.test.mjs",
+            "scripts/wasm-browser/query.test.mjs",
+            "scripts/wasm-browser/sleep.test.mjs",
+            "scripts/wasm-browser/worker-run.test.mjs",
+            "scripts/wasm-ci/entry.test.mjs",
+            "scripts/wasm-ci/host.test.mjs",
+            "scripts/wasm-ci/run-mem-lib.test.mjs",
+            "test/reload_pass.golden.txt",
             "test/snapshot/prog.dce.sa.expected",
             "test/snapshot/prog.sa.expected"]
 DOTFILES = [".gitignore", "test/signals/.gitignore"]
@@ -80,9 +98,9 @@ tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT,
                                   text=True).splitlines()
 counts = collections.Counter(ext_of(p) for p in tracked)
 
-check("tracked census at least 707", len(tracked) >= 707,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
-check("extension kinds are exactly the known seventeen",
+check("extension kinds are exactly the known nineteen",
       set(counts) == KINDS,
       "extra %s missing %s" % (sorted(set(counts) - KINDS),
                                sorted(KINDS - set(counts))))
@@ -96,7 +114,7 @@ check("extensionless is exactly VERSION, bin/dune, dune-project",
       sorted(p for p in tracked if ext_of(p) == "(none)")
       == sorted(EXTENSIONLESS),
       str([p for p in tracked if ext_of(p) == "(none)"]))
-check("multi-dot names are exactly the known three",
+check("multi-dot names are exactly the known eighteen",
       sorted(p for p in tracked
              if os.path.basename(p).count(".") > 1)
       == sorted(MULTIDOT),

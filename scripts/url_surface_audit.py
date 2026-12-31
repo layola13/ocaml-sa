@@ -2,15 +2,16 @@
 """Audit: outbound links live only in the pinned files and hosts.
 
 The tracked tree's link surface was unpinned (found 2026-12-28):
-of 720 tracked files, a scheme-bearing link appears in exactly
-ten -- README and the two workflows (github.com clone and
+of 1084 tracked files, a scheme-bearing link appears in exactly
+15 -- README and the three workflows (github.com clone and
 release links), scripts/setup-toolchain.sh (the ubuntu archive
-mirror), scripts/github_release.py (a templated host), and the
-literature links inside vendored libraries/notty and
-libraries/uutf plus upstream stdlib bytes and filename.  The
-literal hosts are exactly nineteen, plain (unencrypted) links
-sit only in the vendored docs, upstream filename and the
-toolchain mirror, and the git-at, ssh, ftp and websocket
+mirror), scripts/github_release.py (a templated host), audits
+pinning those workflow/toolchain lines verbatim, a wasm-browser
+query test fixture naming example.com, and the literature links
+inside vendored libraries/notty and libraries/uutf plus upstream
+stdlib bytes and filename.  The literal hosts are exactly twenty,
+plain (unencrypted) links sit only in the vendored docs, upstream
+filename, the toolchain mirror and the audit pinning it, and the git-at, ssh, ftp and websocket
 spellings appear nowhere.  The network reach of this tree is a
 drawn boundary: a fresh link landing in own source or CI widens
 the outbound surface, and nothing pinned it, so it would surface
@@ -22,13 +23,13 @@ audit's own text carries none of them and the census can include
 the audit itself without a self-exemption.
 
 Pinned, 2026-12-28 (counts include this audit itself):
-- tracked census at least 721 (index paths, so an untracked
+- tracked census at least 1084 (index paths, so an untracked
   scratch file cannot pad or trip the counts);
-- scheme-bearing files are exactly the known ten, with exact
+- scheme-bearing files are exactly the known 15, with exact
   per-file occurrence counts;
-- literal hosts are exactly the known nineteen, and github.com
-  is named exactly eleven times (README eight, workflows three);
-- plain links appear in exactly the known five files;
+- literal hosts are exactly the known twenty, and github.com
+  is named exactly twenty times;
+- plain links appear in exactly the known six files;
 - the git-at, ssh, ftp and websocket spellings appear nowhere;
 - README's scripts index lists this audit; ci.yml runs it.
 
@@ -52,12 +53,17 @@ HOST = re.compile(r"\b(?:%s|%s)%s([A-Za-z0-9.-]+)"
 EXPECTED = {
     ".github/workflows/ci.yml": 1,
     ".github/workflows/ococ-release.yml": 2,
+    ".github/workflows/ococ-wasm-v2-probe.yml": 2,
     "README.md": 8,
     "libraries/notty/notty.mli": 12,
     "libraries/notty/notty_grapheme_cluster.ml": 3,
     "libraries/uutf/uutf.mli": 20,
     "scripts/github_release.py": 1,
+    "scripts/release_tools_surface_audit.py": 1,
     "scripts/setup-toolchain.sh": 3,
+    "scripts/setup_toolchain_sh_surface_audit.py": 3,
+    "scripts/wasm-browser/query.test.mjs": 2,
+    "scripts/workflow_surface_audit.py": 7,
     "stdlib/bytes.ml": 1,
     "stdlib/filename.ml": 6,
 }
@@ -66,6 +72,7 @@ PLAIN_FILES = {
     "libraries/notty/notty_grapheme_cluster.ml",
     "libraries/uutf/uutf.mli",
     "scripts/setup-toolchain.sh",
+    "scripts/setup_toolchain_sh_surface_audit.py",
     "stdlib/filename.ml",
 }
 HOSTS = {
@@ -74,6 +81,7 @@ HOSTS = {
     "caml.inria.fr",
     "docs.microsoft.com",
     "erratique.ch",
+    "example.com",
     "gist.github.com",
     "github.com",
     "hsivonen.fi",
@@ -109,7 +117,7 @@ def read(rel):
 tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT,
                                   text=True).splitlines()
 
-check("tracked census at least 721", len(tracked) >= 721,
+check("tracked census at least 1084", len(tracked) >= 1084,
       "%d tracked" % len(tracked))
 
 found = {}
@@ -128,13 +136,13 @@ for path in tracked:
         if spelling in text:
             other.append((path, spelling))
 
-check("scheme-bearing files are exactly the known ten",
+check("scheme-bearing files are exactly the known 15",
       found == EXPECTED, str(found))
-check("literal hosts are exactly the known nineteen",
+check("literal hosts are exactly the known twenty",
       set(hosts) == HOSTS, str(sorted(hosts)))
-check("github.com is named exactly eleven times",
-      hosts["github.com"] == 11, str(hosts["github.com"]))
-check("plain links appear in exactly the known five files",
+check("github.com is named exactly twenty times",
+      hosts["github.com"] == 20, str(hosts["github.com"]))
+check("plain links appear in exactly the known six files",
       plain == PLAIN_FILES, str(sorted(plain)))
 check("git-at, ssh, ftp and websocket spellings appear nowhere",
       other == [], str(other))

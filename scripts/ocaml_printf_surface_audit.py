@@ -67,6 +67,7 @@ CHECKS = [0]
 BIN_ML = ["bin/dce.ml", "bin/main.ml", "bin/spawn_plan.ml"]
 PRINTF_PATHS = ['examples/hello_printf.ml',
  'examples/printf.ml',
+ 'scripts/printf_matrix_surface_audit.py',
  'stdlib/printf.ml',
  'test/corpus/106_fast_float_printf.ml',
  'test/corpus/80_printf.ml',
