@@ -6,6 +6,7 @@
 import { parseChromeGateArgs, verdictFromLog, logTail,
   runChromeGate, DEFAULT_TIMEOUT_MS } from "./ci-chrome.mjs";
 import fs from "fs";
+import net from "net";
 import os from "os";
 import path from "path";
 
@@ -128,6 +129,70 @@ try {
     earlyMsg.length);
 } finally {
   fs.rmSync(fakeDir, { recursive: true, force: true });
+}
+
+// A CDP port that accepts and then never answers must not hang
+// the gate past its deadline: the fetch in pageTarget carried no
+// timeout, so the loop-head deadline check never ran again and
+// only the workflow timeout spoke (ci-chrome-cdp-fetch-deadline).
+// The fake chrome writes DevToolsActivePort naming a stall
+// server; the gate must refuse by name near timeoutMs, and a
+// chrome that exits during the stall must be seen as exited,
+// not waited out to the deadline.
+{
+  const sockets = new Set();
+  const stall = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+  });
+  await new Promise((r) => stall.listen(0, "127.0.0.1", r));
+  process.env.STALL_PORT = String(stall.address().port);
+  const stallDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-stall-"));
+  try {
+    const writePort = "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$STALL_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\n";
+    const sleeper = path.join(stallDir, "fake-chrome-sleep.sh");
+    fs.writeFileSync(sleeper, writePort + "sleep 30\n");
+    fs.chmodSync(sleeper, 0o755);
+    let t0 = Date.now(), stallMsg = "", stallCode = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: sleeper, timeoutMs: 2000 });
+    } catch (e) { stallMsg = e.message; stallCode = e.code; }
+    const stallMs = Date.now() - t0;
+    ok(stallCode === "SA_BROWSER_CI_CHROME" &&
+       stallMsg.includes("no page target"),
+      "stalled CDP refuses by name, got " + stallMsg);
+    ok(stallMs < 6000,
+      "stalled CDP refuses near deadline, took " + stallMs + "ms");
+    const exiter = path.join(stallDir, "fake-chrome-exit.sh");
+    fs.writeFileSync(exiter, writePort +
+      "printf '%s\\n' 'fake chrome: dying during stall' >&2\n" +
+      "sleep 0.3\nexit 3\n");
+    fs.chmodSync(exiter, 0o755);
+    t0 = Date.now();
+    let exitMsg = "", exitCode2 = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: exiter, timeoutMs: 30000 });
+    } catch (e) { exitMsg = e.message; exitCode2 = e.code; }
+    const exitMs = Date.now() - t0;
+    ok(exitCode2 === "SA_BROWSER_CI_CHROME" &&
+       exitMsg.includes("chrome exited rc=3"),
+      "exit during CDP stall seen as exited, got " + exitMsg);
+    ok(exitMs < 10000,
+      "exit during stall not waited out, took " + exitMs + "ms");
+  } finally {
+    delete process.env.STALL_PORT;
+    for (const s of sockets) s.destroy();
+    stall.close();
+    fs.rmSync(stallDir, { recursive: true, force: true });
+  }
 }
 
 console.log("ci-chrome.test " + (n - bad) + "/" + n);

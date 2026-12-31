@@ -172,7 +172,22 @@ async function pageTarget(port, deadline, child, chromeErr) {
         logTail(chromeErr()));
     }
     try {
-      const res = await fetch("http://127.0.0.1:" + port + "/json/list");
+      // Per-attempt cap, not just the deadline: a CDP port that
+      // accepts the connection and then never answers (wedged
+      // Chrome, a stale port file naming some other listener)
+      // used to hang this await forever -- the deadline check
+      // at the loop head never ran again, the gate produced no
+      // harness-failure line, and only the workflow timeout
+      // spoke (red probe 2026-12-31: timeoutMs=2000 still hung
+      // past 8s). The signal also bounds res.json(), so a body
+      // that stalls mid-stream aborts the same way. Aborting
+      // one attempt is not a refusal: the loop rechecks the
+      // child exit and the deadline, then retries, so a slow
+      // but live CDP still gets its page target.
+      const attemptMs = Math.max(1,
+        Math.min(2000, deadline - Date.now()));
+      const res = await fetch("http://127.0.0.1:" + port + "/json/list",
+        { signal: AbortSignal.timeout(attemptMs) });
       const targets = await res.json();
       const page = Array.isArray(targets) &&
         targets.find((t) => t && t.type === "page" &&
