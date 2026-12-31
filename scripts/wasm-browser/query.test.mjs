@@ -81,5 +81,21 @@ throws("unknown parameter refuses (typo would be ignored)",
 throws("duplicate parameter refuses",
   () => parseProbeQuery("arg=--help&arg=--version"));
 
+// Input shape: only a string or URLSearchParams. A plain object or
+// empty array used to read as an empty query and silently run the
+// default probe; a tuple array threw a bare TypeError with no code;
+// null/numbers were misreported as unknown parameters.
+throws("object search refuses, no silent default probe",
+  () => parseProbeQuery({}));
+throws("empty array search refuses, no silent default probe",
+  () => parseProbeQuery([]));
+throws("tuple array search refuses with code, not bare TypeError",
+  () => parseProbeQuery([["arg", "--help"]]));
+throws("null search refuses by shape", () => parseProbeQuery(null));
+throws("number search refuses by shape", () => parseProbeQuery(123));
+throws("boolean search refuses by shape", () => parseProbeQuery(true));
+check("omitted search still defaults",
+  parseProbeQuery().arg === "--version");
+
 console.log("query.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

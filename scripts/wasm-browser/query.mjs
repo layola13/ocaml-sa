@@ -61,9 +61,20 @@ function urlField(q, k, fallback) {
 }
 
 // search: a query string (with or without "?") or URLSearchParams.
-// Returns everything index.html needs, including the start message
-// for the worker, so the page itself holds no parsing logic.
+// Anything else refuses by shape: URLSearchParams itself would take
+// a plain object or empty array as an empty iterable and silently
+// run the default probe, a tuple array would throw a bare TypeError
+// with no code, and null/numbers would be misreported as an unknown
+// parameter named after the value. Returns everything index.html
+// needs, including the start message for the worker, so the page
+// itself holds no parsing logic.
 export function parseProbeQuery(search = "") {
+  if (typeof search !== "string" &&
+      !(search instanceof URLSearchParams))
+    refuse("search must be a query string or URLSearchParams, got " +
+      (search === null ? "null"
+        : Array.isArray(search) ? "array" : typeof search) +
+      "; refusing to run the default probe on a malformed input");
   const q = search instanceof URLSearchParams
     ? search : new URLSearchParams(search);
   for (const k of q.keys()) {
