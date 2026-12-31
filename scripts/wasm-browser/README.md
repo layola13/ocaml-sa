@@ -271,8 +271,8 @@ search/log/WorkerCtor with a visible BROWSER_FAIL fallback, and
 every self-test count claimed above equals the count that test
 actually runs (four had drifted: opfs-fs 63, gate 14/40, preload
 95 against a real 193/43/193). Self-test:
-node scripts/wasm-browser/entry.test.mjs (checks counted in its
-own ok line; it runs the other suites to read their counts).
+node scripts/wasm-browser/entry.test.mjs (its own count pinned
+in-file at 85; it runs the other suites to read their counts).
 
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run.

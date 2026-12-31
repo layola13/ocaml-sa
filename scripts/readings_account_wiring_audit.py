@@ -18,7 +18,10 @@ Pinned, 2026-12-31:
 - ci.yml's static-audit step runs the self-test exactly once;
 - the probe workflow still accounts readings.env with the same
   script, so the tested judge is the shipped judge;
-- the script still exposes --self-test and names its checks;
+- the script still exposes --self-test and names its checks,
+  and the self-test pins its count (EXPECTED_CHECKS 61, guard
+  before the summary): a deleted expect shrank 61 to 60 still
+  exiting 0 (red probe 2026-12-31);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/readings_account_wiring_audit.py
@@ -64,6 +67,11 @@ check("script exposes --self-test",
 check("self-test reports its check count",
       "readings-account self-test:" in script
       and "0 failures" in script)
+check("self-test pins its check count before summary",
+      "EXPECTED_CHECKS = 61" in script
+      and 0 < script.index("EXPECTED_CHECKS = 61")
+      < script.index("readings-account self-test:")
+      and "checks != EXPECTED_CHECKS" in script)
 check("marker classification still named",
       'MARKERS = ("LIFTOFF_ONLY", "MODULE_PROBE", "MODULE_LIFTOFF")'
       in script)

@@ -28,6 +28,10 @@ Pinned, 2026-12-31:
   after the wasm-ci tests and before the OCaml install
   step -- seconds-fast, no toolchain needed;
 - the subjects under test all exist beside the tests;
+- entry.test.mjs pins its own check count (EXPECTED_CHECKS
+  85, guard before the summary): it pins the other eleven
+  counts via the README, but a deleted check in entry itself
+  shrank 85 to 84 still exiting 0 (red probe 2026-12-31);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/wasm_browser_node_tests_audit.py
@@ -138,6 +142,12 @@ check("browser tests after wasm-ci tests, before OCaml install",
 check("every roster test wired exactly once",
       all(ci.count("scripts/wasm-browser/" + name) == 1
           for name in ROSTER))
+entry = read("scripts/wasm-browser/entry.test.mjs")
+check("entry.test pins its own check count before summary",
+      "const EXPECTED_CHECKS = 85;" in entry
+      and 0 < entry.index("const EXPECTED_CHECKS = 85;")
+      < entry.rindex("entry.test ok")
+      and "n !== EXPECTED_CHECKS" in entry)
 check("README scripts index lists this audit",
       "scripts/wasm_browser_node_tests_audit.py" in read("README.md"))
 check("ci.yml runs this audit",

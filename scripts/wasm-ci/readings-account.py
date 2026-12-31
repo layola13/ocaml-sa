@@ -752,6 +752,12 @@ def self_test():
     swapped[v_idx], swapped[h_idx] = swapped[h_idx], swapped[v_idx]
     expect_error("\n".join(swapped),
                  "help result before version result")
+    # Count pinned: the summary alone let a deleted expect
+    # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
+    EXPECTED_CHECKS = 61
+    if checks != EXPECTED_CHECKS:
+        raise AssertionError(
+            f"self-test check count {checks} != {EXPECTED_CHECKS}")
     print(f"readings-account self-test: {checks} checks, 0 failures")
     return 0
 
