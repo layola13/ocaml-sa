@@ -197,6 +197,11 @@ const okStages = (w) => {
   const env = fakeEnv({ maxLogLines: 3 });
   startProbe(env);
   const w = env.FakeWorker.last;
+  // Stages first: stdout before instantiated is a gate FAIL now,
+  // and this block measures the log cap, not stage order.
+  w.onmessage({ data: { type: "opfs-ok", probe: "opfs-ok",
+    winsize: { cols: 80, rows: 24 }, fsFiles: 1, fsDirs: 1 } });
+  w.onmessage({ data: { type: "instantiated", linearMiB: 54.75 } });
   for (let i = 0; i < 10; i++)
     w.onmessage({ data: { type: "stdout", s: "x" } });
   check("log capped with single notice",

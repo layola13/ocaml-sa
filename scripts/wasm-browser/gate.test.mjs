@@ -28,16 +28,31 @@ check("rc0 with wrong stdout fails",
   full(version(), "hello\n").ok === false);
 check("missing opfs-ok fails", (() => {
   const g = version();
-  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
   const v = g.feed(exitOk);
   return !v.ok && v.reasons.join().includes("opfs-ok");
 })());
 check("missing instantiated fails", (() => {
   const g = version();
   g.feed(opfsOk);
-  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
   const v = g.feed(exitOk);
   return !v.ok && v.reasons.join().includes("instantiated");
+})());
+check("stdout before any stage fails, not banked as evidence", (() => {
+  const g = version();
+  const v = g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !v.ok && v.reasons.join().includes("stdout before instantiated") &&
+    g.feed(opfsOk) === null && !g.state.verdict.ok;
+})());
+check("stdout after opfs-ok but before instantiated fails", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  const v = g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return !v.ok && v.reasons.join().includes("stdout before instantiated");
+})());
+check("stderr before stages still allowed (violation warnings)", (() => {
+  const g = version();
+  g.feed({ type: "stderr", s: "[worker] protocol violation ignored\n" });
+  return full(g).ok;
 })());
 check("nonzero rc fails even with banner", (() => {
   const g = stages(version());

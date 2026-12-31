@@ -20,6 +20,13 @@
 // message shape is now checked against what worker.mjs actually
 // posts; anything else is BROWSER_FAIL naming the field. Output is
 // capped so a spewing guest cannot grow the page without bound.
+// Stdout order is checked too: worker-run posts instantiated
+// before runMain, so guest stdout can only arrive after it, but
+// the gate used to accept stdout at any point -- a banner fed
+// before the stages plus an rc0 exit with zero guest output read
+// BROWSER_OK, the same false green the gate exists to refuse.
+// Stderr stays unordered: protocol-violation warnings legitimately
+// post before the stages and never satisfy the expectation.
 import { validateWinsize } from "./protocol.mjs";
 
 const DEFAULT_MAX_OUTPUT_CHARS = 1000000;
@@ -111,6 +118,9 @@ export function makeGate(options = {}) {
         }
         case "stdout":
         case "stderr": {
+          if (msg.type === "stdout" && !state.instantiated)
+            return fail(["stdout before instantiated; guest output " +
+              "cannot precede the instance, refusing it as evidence"]);
           if (typeof msg.s !== "string")
             return fail([msg.type + ".s must be a string, got " +
               show(msg.s) + "; refusing to coerce it into the evidence"]);
