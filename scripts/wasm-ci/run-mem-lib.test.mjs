@@ -223,6 +223,17 @@ throwsCi(() => formatResultLine({ ...base, linearMiB: 54.75,
   nonzeroMiB: 60 }), "result", "nonzeroMiB above linearMiB refuses");
 ok(formatResultLine({ ...base, linearMiB: 0.0625, nonzeroMiB: 0.0625 })
   .includes("linearMiB=0.06"), "one whole page still passes");
+// Peak order: a current RSS above the process peak, or
+// arrayBuffers above its external superset, is impossible.
+throwsCi(() => formatResultLine({ ...base, nodeMaxRssMiB: 416.2,
+  rssAfterReleaseMiB: 500, rssAfterMainMiB: 330 }), "result",
+  "rssAfterReleaseMiB above peak refuses");
+throwsCi(() => formatResultLine({ ...base, nodeMaxRssMiB: 416.2,
+  rssAfterReleaseMiB: 320.2, rssAfterMainMiB: 500 }), "result",
+  "rssAfterMainMiB above peak refuses");
+throwsCi(() => formatResultLine({ ...base, externalMiB: 60,
+  arrayBuffersMiB: 70 }), "result",
+  "arrayBuffersMiB above externalMiB refuses");
 
 // Body boundary: forged evidence lines, stage naming, maxRSS
 // units, guest prefixing, stream-probe child output.
@@ -320,6 +331,20 @@ throwsCi(() => checkStreamProbeOutput(
   "MiB rss=1.0MiB (child, isolated)\n" +
   "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
   "stream-probe", "non-finite-scale child reading refuses");
+// Peak order: current rss above its line's maxrss, or a release
+// peak below the compile peak, cannot come from a real child.
+throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=416.2MiB rss=500.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=320.2MiB maxrss=416.2MiB (child, isolated)"),
+  "stream-probe", "compile rss above maxrss refuses");
+throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=416.2MiB rss=400.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=500.0MiB maxrss=416.2MiB (child, isolated)"),
+  "stream-probe", "release rss above maxrss refuses");
+throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=416.2MiB rss=400.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=320.2MiB maxrss=300.0MiB (child, isolated)"),
+  "stream-probe", "release maxrss below compile maxrss refuses");
 
 
 // Array shapes refuse everywhere: typeof [] is "object", so an
@@ -364,7 +389,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 157;
+const EXPECTED_CHECKS = 163;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

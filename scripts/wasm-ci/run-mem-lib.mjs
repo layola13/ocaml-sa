@@ -318,6 +318,20 @@ export function formatResultLine(f) {
     throw ciFail("result", "nonzeroMiB=" + String(f.nonzeroMiB) +
       " exceeds linearMiB=" + String(f.linearMiB) +
       "; nonzero pages are a subset of linear memory");
+  // Peak order, same subset shape: nodeMaxRssMiB is the process
+  // peak sampled after both current-RSS readings, so a current
+  // reading above the peak is impossible; arrayBuffers is a
+  // subset of external in the same memoryUsage snapshot.
+  for (const k of ["rssAfterReleaseMiB", "rssAfterMainMiB"])
+    if (f[k] > f.nodeMaxRssMiB)
+      throw ciFail("result", k + "=" + String(f[k]) +
+        " exceeds nodeMaxRssMiB=" + String(f.nodeMaxRssMiB) +
+        "; a current RSS cannot exceed the process peak");
+  if (f.arrayBuffersMiB > f.externalMiB)
+    throw ciFail("result", "arrayBuffersMiB=" +
+      String(f.arrayBuffersMiB) + " exceeds externalMiB=" +
+      String(f.externalMiB) +
+      "; arrayBuffers is a subset of external");
   if (!Number.isInteger(f.wallMs) || f.wallMs < 0 || f.wallMs > MAX_WALL_MS)
     throw ciFail("result", "wallMs=" + String(f.wallMs) +
       " is not an integer within 0.." + MAX_WALL_MS);
@@ -418,7 +432,15 @@ export function checkStreamProbeOutput(text) {
     ")MiB maxrss=(" + num + ")MiB \\(child, isolated\\)$");
   const cm = lines.length === 2 ? compile.exec(lines[0]) : null;
   const rm = lines.length === 2 ? release.exec(lines[1]) : null;
-  if (!cm || !rm ||
+  // Peak order: maxrss is the monotonic process peak, so each
+  // line's current rss sits at or under its maxrss and the
+  // release peak cannot fall below the compile peak. The child
+  // samples rss before maxrss on both lines, so a real run
+  // satisfies this by construction.
+  const peakOrder = cm && rm &&
+    Number(cm[3]) <= Number(cm[2]) && Number(rm[1]) <= Number(rm[2]) &&
+    Number(rm[2]) >= Number(cm[2]);
+  if (!cm || !rm || !peakOrder ||
       [cm[2], cm[3], rm[1], rm[2]].some(
         (v) => !(Number(v) > 0 && Number(v) <= MAX_READING_MIB)) ||
       !(Number(cm[1]) <= MAX_WALL_MS))

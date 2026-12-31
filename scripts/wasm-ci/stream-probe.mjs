@@ -33,7 +33,12 @@ const rss = () => (process.memoryUsage().rss / 1048576).toFixed(1);
 // measured probe.
 try {
   runStageSync("account", () => {
-    console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB rss=${rss()}MiB (child, isolated)`);
+    // Sample rss before the peak (as the release line already
+    // does) so rss <= maxrss holds by construction for the
+    // parent's peak-order check.
+    const rssNow = rss();
+    const peak = maxRssMiB(process.resourceUsage(), process.platform).toFixed(1);
+    console.log(`[mem] stream compile ${Date.now() - t0}ms maxrss=${peak}MiB rss=${rssNow}MiB (child, isolated)`);
   });
   mod = null;
   if (global.gc) { global.gc(); global.gc(); }
