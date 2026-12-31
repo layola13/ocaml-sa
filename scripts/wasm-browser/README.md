@@ -76,8 +76,15 @@ SA_BROWSER_PROTOCOL, which the worker posts as error (gate:
 BROWSER_FAIL) instead of silently ignoring. A refused start leaves
 the worker idle so a corrected start can run. The worker also
 checks the wasm fetch response ok before compileStreaming, so a
-404 names URL and status instead of a bare MIME error. Self-test:
-node scripts/wasm-browser/protocol.test.mjs (45 checks).
+404 names URL and status instead of a bare MIME error. Message
+shapes are exact: unknown fields refuse by name (a typo'd stdinn
+used to drop pre-queued input silently), start URLs follow the
+query rule (relative/http/https, no whitespace or control), argv
+refuses control characters, and the stdin queue is capped at
+262144 bytes (over-cap posts refuse whole, nothing partially
+queued; unreadStdin is exempt, those bytes were already admitted).
+Self-test:
+node scripts/wasm-browser/protocol.test.mjs (59 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer

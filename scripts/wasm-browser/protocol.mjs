@@ -15,8 +15,24 @@
 // queued, the synchronous guest read drains the queue, empty reads
 // as EOF. Stdin/winsize may arrive before or during the run; after
 // done they refuse loudly rather than vanish.
+//
+// Message shapes are exact (browser-protocol-start-shape-loud): an
+// unknown field refuses by name instead of vanishing (a typo'd
+// stdinn used to drop the pre-queued input silently), the three
+// start URLs follow the query.mjs rule (no whitespace/control, only
+// relative/http/https schemes -- a javascript: glue URL or a padded
+// wasm URL used to pass when a message reached the worker without
+// going through the query parser), argv refuses control characters,
+// and the stdin queue is capped: query.mjs caps its stdin parameter
+// but the queue itself accepted megabytes of pre-posted input on a
+// line whose whole point is memory. The cap is 4x the query char
+// cap so any query-legal stdin (UTF-8 expands) still fits.
+// unreadStdin is exempt: those bytes were already admitted once.
 export const DEFAULT_WINSIZE = { cols: 80, rows: 24 };
 const MAX_WINSIZE = 10000;
+export const MAX_STDIN_QUEUE_BYTES = 262144;
+const START_FIELDS = new Set(["type", "wasmUrl", "glueUrl", "hostUrl",
+  "argv", "terminal", "winsize", "stdin"]);
 
 function refuse(message) {
   throw Object.assign(new Error("browser worker protocol: " + message),
@@ -53,10 +69,26 @@ function urlField(msg, k) {
   if (typeof v !== "string" || v.length === 0)
     refuse("start." + k + " must be a non-empty string, got " +
       JSON.stringify(v));
+  if (/[\s\x00-\x1f\x7f]/.test(v))
+    refuse("start." + k + " must not contain whitespace or control " +
+      "characters, got " + JSON.stringify(v));
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(v);
+  if (scheme && !/^https?$/i.test(scheme[1]))
+    refuse("start." + k + " scheme " + JSON.stringify(scheme[1]) +
+      " refused; relative, http or https only");
   return v;
 }
 
+function exactFields(msg, known, where) {
+  for (const k of Object.keys(msg))
+    if (!known.has(k))
+      refuse(where + " has unknown field " + JSON.stringify(k) +
+        "; known: " + [...known].join(", ") +
+        " (a typo would otherwise vanish silently)");
+}
+
 export function validateStart(msg) {
+  exactFields(msg, START_FIELDS, "start");
   let argv = ["ococ", "--version"];
   if (msg.argv !== undefined) {
     if (!Array.isArray(msg.argv) || msg.argv.length === 0 ||
@@ -64,6 +96,9 @@ export function validateStart(msg) {
         msg.argv[0].length === 0)
       refuse("start.argv must be a non-empty array of strings with a " +
         "non-empty argv[0], got " + JSON.stringify(msg.argv));
+    if (msg.argv.some((a) => /[\x00-\x1f\x7f]/.test(a)))
+      refuse("start.argv must not contain control characters, got " +
+        JSON.stringify(msg.argv));
     argv = msg.argv.slice();
   }
   if (msg.terminal !== undefined && typeof msg.terminal !== "boolean")
@@ -87,6 +122,12 @@ export function makeWorkerProtocol() {
   let queue = new Uint8Array(0);
   let size = { ...DEFAULT_WINSIZE };
   const append = (bytes) => {
+    if (queue.length + bytes.length > MAX_STDIN_QUEUE_BYTES)
+      refuse("stdin queue would reach " +
+        (queue.length + bytes.length) + " bytes, cap is " +
+        MAX_STDIN_QUEUE_BYTES +
+        "; pre-queued input is for batch probes, refusing the " +
+        "whole post (nothing partially queued)");
     const next = new Uint8Array(queue.length + bytes.length);
     next.set(queue); next.set(bytes, queue.length);
     queue = next;
@@ -115,10 +156,12 @@ export function makeWorkerProtocol() {
       switch (msg.type) {
         case "stdin":
           if (phase === "done") refuse("stdin after exit; guest is gone");
+          exactFields(msg, new Set(["type", "data"]), "stdin");
           append(stdinBytes(msg.data));
           return { kind: "stdin" };
         case "winsize":
           if (phase === "done") refuse("winsize after exit; guest is gone");
+          exactFields(msg, new Set(["type", "winsize"]), "winsize");
           size = validateWinsize(msg.winsize);
           return { kind: "winsize", winsize: { ...size } };
         case "start": {
@@ -126,8 +169,10 @@ export function makeWorkerProtocol() {
             refuse("duplicate start while " + phase +
               "; one guest per worker, reload for a new run");
           const start = validateStart(msg);
-          if (start.winsize) size = start.winsize;
+          // Append before applying winsize: a cap refusal must
+          // leave phase, queue and winsize all untouched.
           if (start.stdin) append(start.stdin);
+          if (start.winsize) size = start.winsize;
           phase = "running";
           return { kind: "start", start };
         }

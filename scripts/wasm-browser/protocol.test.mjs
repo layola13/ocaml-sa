@@ -1,6 +1,6 @@
 // node scripts/wasm-browser/protocol.test.mjs
 import { makeWorkerProtocol, validateStart, validateWinsize,
-  stdinBytes } from "./protocol.mjs";
+  stdinBytes, MAX_STDIN_QUEUE_BYTES } from "./protocol.mjs";
 
 let n = 0, bad = 0;
 const check = (name, cond) => {
@@ -131,6 +131,50 @@ check("winsize exact shape kept, extras dropped",
   check("mid-run winsize applies, copy isolated",
     p.winsize().cols === 110 && p.winsize().rows === 35);
 }
+// Exact message shapes: unknown fields refuse by name instead of
+// vanishing (a typo'd stdinn dropped pre-queued input silently),
+// URLs follow the query rule, argv refuses control characters.
+throws("start unknown field refuses",
+  () => validateStart(start({ stdinn: "hello" })));
+throws("start javascript: glueUrl refuses",
+  () => validateStart(start({ glueUrl: "javascript:alert(1)" })));
+throws("start padded wasmUrl refuses",
+  () => validateStart(start({ wasmUrl: " ./ococ.wasm " })));
+throws("start data: hostUrl refuses",
+  () => validateStart(start({ hostUrl: "data:text/javascript,x" })));
+check("https URL accepted",
+  validateStart(start({ wasmUrl: "https://example.invalid/o.wasm" }))
+    .wasmUrl.startsWith("https://"));
+throws("argv control character refuses",
+  () => validateStart(start({ argv: ["ococ", "--ver\u0000sion"] })));
+{
+  const p = makeWorkerProtocol();
+  throws("stdin unknown field refuses",
+    () => p.handle({ type: "stdin", data: "a", extra: 1 }));
+  throws("winsize unknown field refuses",
+    () => p.handle({ type: "winsize",
+      winsize: { cols: 80, rows: 24 }, extra: 1 }));
+  check("refused posts queued nothing", p.readStdin().length === 0);
+}
+// Stdin queue cap: over-cap post refuses whole, queue untouched;
+// exactly-at-cap fits; a refused start leaves phase and winsize.
+{
+  const p = makeWorkerProtocol();
+  p.handle({ type: "stdin", data: "x".repeat(MAX_STDIN_QUEUE_BYTES) });
+  throws("one byte over cap refuses",
+    () => p.handle({ type: "stdin", data: "y" }));
+  check("at-cap queue intact after refusal",
+    p.readStdin().length === MAX_STDIN_QUEUE_BYTES);
+  const q = makeWorkerProtocol();
+  throws("oversize start.stdin refuses",
+    () => q.handle(start({ stdin: "x".repeat(MAX_STDIN_QUEUE_BYTES + 1),
+      winsize: { cols: 111, rows: 33 } })));
+  check("oversize start leaves idle, winsize and queue untouched",
+    q.phase === "idle" && q.winsize().cols === 80 &&
+    q.readStdin().length === 0);
+  check("corrected start still runs", q.handle(start()).kind === "start");
+}
+
 // markDone misuse is loud, not a silent phase jump.
 throws("markDone while idle refuses", () => makeWorkerProtocol().markDone());
 
