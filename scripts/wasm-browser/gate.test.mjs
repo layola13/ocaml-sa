@@ -352,5 +352,20 @@ check("instantiated with fractional-page linearMiB fails", (() => {
   return !v.ok && v.reasons.join().includes("whole-page");
 })());
 
+// Diagnostic formatting never throws (browser-diagnostic-format-
+// shape): circular and BigInt fields are structured-cloneable, so
+// they can really arrive; show() used to throw out of feed instead
+// of producing the BROWSER_FAIL verdict naming the field.
+check("circular malformed message fails, not throws", (() => {
+  const circ = { type: 42 }; circ.self = circ;
+  const v = version().feed(circ);
+  return v && !v.ok && v.reasons.join().includes("malformed");
+})());
+check("BigInt exit rc fails naming rc, not throws", (() => {
+  const v = version().feed({ type: "exit", rc: 10n,
+    linearMiB: 54.75, linearBeforeMiB: 54.75, persisted: 0 });
+  return v && !v.ok && v.reasons.join().includes("exit.rc");
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

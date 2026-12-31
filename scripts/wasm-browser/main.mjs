@@ -79,14 +79,20 @@ export function singleLine(s) {
 // non-Error throws both land here. Bounded like every other log
 // text: failStart/onerror reasons and index.html's fallback embed
 // this raw, so a spewing throw must not grow the page unbounded.
+// Never throws either: a throwing message getter, toJSON or
+// toString on the value being reported used to leak straight out
+// of the handler that was reporting it, masking the failure and
+// skipping the verdict (browser-diagnostic-format-shape).
 export function errText(e) {
   let s;
-  if (e && typeof e.message === "string" && e.message) s = e.message;
-  else if (typeof e === "string" && e) s = e;
-  else if (e === null || e === undefined) s = String(e);
-  else {
-    try { s = JSON.stringify(e) ?? String(e); }
-    catch { s = String(e); }
+  try {
+    if (e && typeof e.message === "string" && e.message) s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
   }
   return boundChars(s, MAX_LINE_CHARS);
 }
@@ -116,7 +122,13 @@ export function formatMessage(data) {
   } catch {
     line = undefined;
   }
-  if (line === undefined) line = String(data);
+  if (line === undefined) {
+    // String(data) can throw too (throwing toString/Symbol
+    // .toPrimitive): the fallback must not break the never-throws
+    // promise the onmessage handler relies on.
+    try { line = String(data); }
+    catch { line = "[unformattable " + typeof data + " message]"; }
+  }
   return boundChars(line, MAX_LINE_CHARS);
 }
 

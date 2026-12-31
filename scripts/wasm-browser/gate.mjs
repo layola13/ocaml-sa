@@ -61,9 +61,24 @@ const isCount = (v) => Number.isInteger(v) && v >= 0;
 // as impossible as 0 (contract.mjs enforces it at the source).
 const isMiB = (v) => typeof v === "number" && Number.isFinite(v) &&
   v >= 0.0625 && Number.isInteger(v * 16);
+// Diagnostic formatting must never throw: a circular message or a
+// BigInt field (both structured-cloneable, so both can really
+// arrive) used to make JSON.stringify throw out of feed instead
+// of producing the BROWSER_FAIL verdict naming the field, and a
+// throwing toJSON/toString did the same. Strings are cut before
+// stringifying so a spewing field is not copied whole to be
+// sliced to 80 chars.
 const show = (v) => {
-  const s = JSON.stringify(v);
-  return s === undefined ? String(v) : s.slice(0, 80);
+  let s;
+  try {
+    s = JSON.stringify(typeof v === "string" ? v.slice(0, 80) : v,
+      (k, x) => (typeof x === "bigint" ? x.toString() + "n" : x));
+  } catch { s = undefined; }
+  if (s === undefined) {
+    try { s = String(v); }
+    catch { return "[unformattable " + typeof v + "]"; }
+  }
+  return s.slice(0, 80);
 };
 // Error text is bounded like guest output: message/flushError used
 // to embed raw into the verdict reasons, so a spewing throw (a

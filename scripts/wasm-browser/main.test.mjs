@@ -392,6 +392,20 @@ check("errText bounds a spewing throw",
     env.lines.at(-1).startsWith("BROWSER_FAIL"));
 }
 
+// Diagnostic formatting never throws (browser-diagnostic-format-
+// shape): a throwing message getter / toJSON / toString used to
+// leak out of errText/formatMessage, masking the failure being
+// reported and skipping the verdict.
+{
+  const evil = { get message() { throw new Error("getter boom"); },
+    toJSON() { throw new Error("toJSON boom"); },
+    toString() { throw new Error("toString boom"); } };
+  check("errText survives a hostile error value",
+    errText(evil).includes("unformattable"));
+  check("formatMessage survives a hostile message value",
+    formatMessage(evil).includes("unformattable"));
+}
+
 console.log(bad ? `main.test FAIL ${bad}/${n}` :
   `main.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

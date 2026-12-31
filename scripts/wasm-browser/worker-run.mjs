@@ -49,14 +49,31 @@ function refuse(message, cause) {
   throw e;
 }
 
-// Error text that never reads "undefined".
+// Error text that never reads "undefined", never throws and is
+// bounded: a throwing stack/message getter or toJSON/toString
+// used to leak out of the failure reporter itself, and a spewing
+// stack crossed postMessage whole (5M chars reproduced) into the
+// error message the gate and page then had to bound downstream
+// (browser-diagnostic-format-shape). 2000 keeps the stack head;
+// the gate truncates its reason further.
+const MAX_ERROR_CHARS = 2000;
 export function errText(e) {
-  if (e && typeof e.stack === "string" && e.stack) return e.stack;
-  if (e && typeof e.message === "string" && e.message) return e.message;
-  if (typeof e === "string" && e) return e;
-  if (e === null || e === undefined) return String(e);
-  try { return JSON.stringify(e) ?? String(e); }
-  catch { return String(e); }
+  let s;
+  try {
+    if (e && typeof e.stack === "string" && e.stack) s = e.stack;
+    else if (e && typeof e.message === "string" && e.message)
+      s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
+  }
+  return s.length > MAX_ERROR_CHARS
+    ? s.slice(0, MAX_ERROR_CHARS) +
+      "...[truncated " + s.length + " chars]"
+    : s;
 }
 
 const DEP_FNS = ["postMessage", "opfsRoot", "opfsProbe", "makeFs",

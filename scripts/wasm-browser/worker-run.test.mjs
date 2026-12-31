@@ -1,6 +1,6 @@
 // node scripts/wasm-browser/worker-run.test.mjs
-import { makeWorkerRunner, installWorker, MAX_OUTPUT_CHUNK_CHARS }
-  from "./worker-run.mjs";
+import { makeWorkerRunner, installWorker, MAX_OUTPUT_CHUNK_CHARS,
+  errText } from "./worker-run.mjs";
 import { makeWorkerProtocol } from "./protocol.mjs";
 
 let n = 0, bad = 0;
@@ -412,6 +412,23 @@ for (const badMiB of [0.03, 54.76]) {
     types(env) === "opfs-ok,error" && env.calls.runMain === 0 &&
     env.posted.at(-1).message.includes("whole-page"));
 }
+
+// Diagnostic formatting never throws and is bounded
+// (browser-diagnostic-format-shape): a throwing stack getter used
+// to leak out of the failure reporter, and a spewing stack crossed
+// postMessage whole into the error message.
+check("errText survives a hostile error value", (() => {
+  const evil = { get stack() { throw new Error("getter boom"); },
+    toJSON() { throw new Error("toJSON boom"); },
+    toString() { throw new Error("toString boom"); } };
+  return errText(evil).includes("unformattable");
+})());
+check("errText bounds a spewing stack",
+  errText(Object.assign(new Error("x"),
+    { stack: "y".repeat(100000) })).length < 2100 &&
+  errText(Object.assign(new Error("x"),
+    { stack: "y".repeat(100000) }))
+    .includes("truncated 100000 chars"));
 
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

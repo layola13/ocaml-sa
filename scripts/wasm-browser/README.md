@@ -63,7 +63,7 @@ messages through it (120s default timeout, timeoutMs query override).
 The worker flushes OPFS persist queue on the error path too, and the
 exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
-node scripts/wasm-browser/gate.test.mjs (67 checks).
+node scripts/wasm-browser/gate.test.mjs (69 checks).
 
 Worker protocol (browser-worker-protocol-static, 2026-12-30):
 protocol.mjs is the main-thread message boundary — every message
@@ -167,7 +167,7 @@ capped (1M chars), makeGate options are exact too (a typo'd expct
 refused instead of silently dropping the banner check), an OPFS flushError on the error path surfaces in
 the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
-node scripts/wasm-browser/gate.test.mjs (67 checks).
+node scripts/wasm-browser/gate.test.mjs (69 checks).
 
 Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
 wasm acquisition boundary. The worker used to check resp.ok only,
@@ -300,7 +300,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (55 checks). Every log
+node scripts/wasm-browser/main.test.mjs (57 checks). Every log
 line is single-lined at the emit funnel, the DOM sink and
 index.html's fallback (browser-log-line-forge-shape): gate
 reasons embed worker error/flushError text raw and
@@ -311,7 +311,13 @@ splitlines() readers. Error text is bounded too
 (browser-error-text-bound-shape): gate error/flushError reasons,
 errText and every emitted line truncate with the original length
 noted, so a spewing throw cannot grow the page past the log cap
-behind the forced verdict. startProbe
+behind the forced verdict. Diagnostic formatting never throws
+either (browser-diagnostic-format-shape): a throwing message/stack
+getter, toJSON or toString, or a circular/BigInt field in a worker
+message used to leak out of main/gate/worker-run errText and
+formatMessage, masking the failure being reported instead of
+producing the verdict; worker-run errText is bounded at 2000 chars
+so a spewing stack no longer crosses postMessage whole. startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an
@@ -358,7 +364,7 @@ array carrying the needed fields/methods used to pass as proto,
 makeFs's fs, fs.files/dirs, start, the proto.handle action and
 the installWorker scope; all six now refuse by name with
 SA_BROWSER_WORKER, good shapes unchanged.
-node scripts/wasm-browser/worker-run.test.mjs (45 checks); gate
+node scripts/wasm-browser/worker-run.test.mjs (47 checks); gate
 65/65 with the protocolViolations verdict checks.
 
 Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):
