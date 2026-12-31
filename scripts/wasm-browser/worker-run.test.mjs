@@ -430,5 +430,38 @@ check("errText bounds a spewing stack",
     { stack: "y".repeat(100000) }))
     .includes("truncated 100000 chars"));
 
+// Deps/proto capture (browser-worker-run-deps-capture): validated
+// functions are captured at construction, so mutating deps or
+// proto methods afterwards cannot swap or delete what runs --
+// before, deps.postMessage = null made the terminal error itself
+// fail to post and a swapped opfsRoot ran unvalidated.
+{
+  const env = fakeEnv();
+  const r = env.runner();
+  env.deps.postMessage = null;
+  env.deps.opfsRoot = async () => { throw new Error("swapped"); };
+  delete env.deps.runMain;
+  await r.onmessage({ data: start });
+  check("deps mutated after construction do not swap what runs",
+    types(env) === "opfs-ok,instantiated,stdout,exit" &&
+    env.calls.runMain === 1);
+}
+{
+  const env = fakeEnv();
+  const r = env.runner();
+  env.proto.handle = () => { throw new Error("swapped handle"); };
+  await r.onmessage({ data: start });
+  check("proto.handle swapped after construction is not used",
+    types(env).endsWith(",exit") && env.calls.runMain === 1);
+}
+{
+  const env = fakeEnv();
+  const r = env.runner();
+  env.deps.postMessage = () => { throw new Error("swapped post"); };
+  await r.onmessage({ data: { type: "bogus" } });
+  check("terminal error still posts through captured postMessage",
+    types(env) === "error" && r.terminalPosted === true);
+}
+
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

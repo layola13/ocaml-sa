@@ -168,12 +168,29 @@ function checkMiB(v, where) {
 export function makeWorkerRunner(deps = {}) {
   checkDeps(deps);
   const proto = deps.proto;
+  // Capture the validated functions once: re-reading deps.* per
+  // call let a post-construction mutation swap or delete a dep
+  // behind the shape check (deps.postMessage = null after
+  // construction made the terminal error itself fail to post, and
+  // a swapped opfsRoot ran instead of the validated one), the same
+  // capture shape sleep.mjs closed for glue.syncDelayMs. Proto
+  // methods bind to proto; phase stays a live getter read.
+  const { postMessage, opfsRoot, opfsProbe, makeFs,
+    fetchWasmModule, importModule, glueEntry, hostEntry,
+    capabilitiesOf, createHost, instantiateGuest,
+    linearMiB: depLinearMiB,
+    runMain, exitCodeFromError, makeBrowserSleep } = deps;
+  const protoHandle = proto.handle.bind(proto);
+  const protoMarkDone = proto.markDone.bind(proto);
+  const protoWinsize = proto.winsize.bind(proto);
+  const protoReadStdin = proto.readStdin.bind(proto);
+  const protoUnreadStdin = proto.unreadStdin.bind(proto);
   let violations = 0;
   let terminalPosted = false;
   let aborted = false; // terminal error before start: no guest, ever
 
   const post = (msg, stage) => {
-    try { deps.postMessage(msg); }
+    try { postMessage(msg); }
     catch (e) { refuse(stage + " postMessage failed: " + errText(e), e); }
   };
   // Exactly one terminal message; a failure to post it propagates
@@ -181,7 +198,7 @@ export function makeWorkerRunner(deps = {}) {
   const postTerminal = (msg) => {
     if (terminalPosted) return false;
     terminalPosted = true;
-    try { deps.postMessage(msg); }
+    try { postMessage(msg); }
     catch (e) {
       refuse("terminal " + msg.type + " postMessage failed: " +
         errText(e), e);
@@ -195,7 +212,7 @@ export function makeWorkerRunner(deps = {}) {
   const noteViolation = (what, e) => {
     violations++;
     try {
-      deps.postMessage({ type: "stderr",
+      postMessage({ type: "stderr",
         s: "[worker] protocol violation ignored (" + what + "): " +
           errText(e) + "\n" });
     } catch { /* count stands; exit carries it */ }
@@ -216,12 +233,12 @@ export function makeWorkerRunner(deps = {}) {
     let linearBeforeMiB = null, linearMiB = null;
     try {
       checkStart(start);
-      const root = await deps.opfsRoot();
-      const probe = await deps.opfsProbe(root);
+      const root = await opfsRoot();
+      const probe = await opfsProbe(root);
       if (probe !== "opfs-ok")
         refuse("opfsProbe must return the roundtrip string " +
           "\"opfs-ok\", got " + JSON.stringify(probe));
-      const candidate = deps.makeFs();
+      const candidate = makeFs();
       checkFs(candidate);
       fs = candidate;
       // FS 23 layer: preload OPFS tree (async) so guest externs can
@@ -230,52 +247,52 @@ export function makeWorkerRunner(deps = {}) {
       checkFs(fs);
       fs.persistQueue.push({ kind: "mkdir", path: "/home" },
         { kind: "mkdir", path: "/home/ococ" });
-      const winsize = proto.winsize();
+      const winsize = protoWinsize();
       if (!winsize || !Number.isInteger(winsize.cols) ||
           !Number.isInteger(winsize.rows))
-        refuse("proto.winsize() must return integer cols/rows, got " +
+        refuse("protoWinsize() must return integer cols/rows, got " +
           JSON.stringify(winsize));
       post({ type: "opfs-ok", probe, winsize,
         fsFiles: fs.files.size, fsDirs: fs.dirs.size }, "opfs-ok");
       // Streaming compile (fetch.mjs): no whole-file residency.
-      const module = await deps.fetchWasmModule(start.wasmUrl);
-      const glue = await deps.importModule("glue", start.glueUrl);
-      const instantiate = deps.glueEntry(glue, start.glueUrl);
+      const module = await fetchWasmModule(start.wasmUrl);
+      const glue = await importModule("glue", start.glueUrl);
+      const instantiate = glueEntry(glue, start.glueUrl);
       if (typeof instantiate !== "function")
         refuse("glueEntry must return the instantiate function, got " +
           typeof instantiate);
-      const makeHost = deps.hostEntry(
-        await deps.importModule("host", start.hostUrl), start.hostUrl);
+      const makeHost = hostEntry(
+        await importModule("host", start.hostUrl), start.hostUrl);
       if (typeof makeHost !== "function")
         refuse("hostEntry must return the host factory, got " +
           typeof makeHost);
       let api = null;
-      const host = deps.createHost(makeHost, () => api, {
+      const host = createHost(makeHost, () => api, {
         argv: start.argv,
         env: { HOME: "/home/ococ" },
         writeOut: output("stdout", "writeOut"),
         writeErr: output("stderr", "writeErr"),
-        readStdin: () => proto.readStdin(),
-        unreadStdin: (b) => proto.unreadStdin(b),
-        winsize: () => proto.winsize(),
+        readStdin: () => protoReadStdin(),
+        unreadStdin: (b) => protoUnreadStdin(b),
+        winsize: () => protoWinsize(),
         terminal: start.terminal,
         makeFs: (ctx) => fs.externs(ctx),
         // 10ms poll sleeps via glue syncDelay (cap 50ms); whole
         // second-class sleeps throw SA_SYNC_DELAY_CAP, never fake.
-        sleepMs: deps.makeBrowserSleep(glue),
+        sleepMs: makeBrowserSleep(glue),
       }, start.hostUrl);
       // Capabilities third argument mirrors the server path.
-      api = await deps.instantiateGuest(instantiate, module, host,
-        deps.capabilitiesOf(glue, start.glueUrl), start.glueUrl);
-      linearBeforeMiB = checkMiB(deps.linearMiB(api), "instantiated");
+      api = await instantiateGuest(instantiate, module, host,
+        capabilitiesOf(glue, start.glueUrl), start.glueUrl);
+      linearBeforeMiB = checkMiB(depLinearMiB(api), "instantiated");
       post({ type: "instantiated", linearMiB: linearBeforeMiB },
         "instantiated");
       // Entry point is instance.exports.main (contract.mjs); a
       // sys_exit throw may arrive glue-wrapped, exitCodeFromError
       // parses both shapes.
-      try { rc = deps.runMain(api); }
+      try { rc = runMain(api); }
       catch (e) {
-        const code = deps.exitCodeFromError(e);
+        const code = exitCodeFromError(e);
         if (code === null) throw e;
         rc = code;
       }
@@ -284,7 +301,7 @@ export function makeWorkerRunner(deps = {}) {
           JSON.stringify(rc));
       // linearMiB is read after main: memory grown during the run
       // is part of the account, and it only ever grows.
-      linearMiB = checkMiB(deps.linearMiB(api), "exit");
+      linearMiB = checkMiB(depLinearMiB(api), "exit");
       if (linearMiB < linearBeforeMiB)
         refuse("linearMiB shrank from " + linearBeforeMiB + " to " +
           linearMiB + "; wasm memory only grows, readings are bogus");
@@ -308,7 +325,7 @@ export function makeWorkerRunner(deps = {}) {
     }
     let doneError = null;
     try {
-      if (proto.phase === "running") proto.markDone();
+      if (proto.phase === "running") protoMarkDone();
     } catch (e) { doneError = e; }
     if (!primary && !flushError && !doneError) {
       postTerminal({ type: "exit", rc, linearMiB, linearBeforeMiB,
@@ -348,7 +365,7 @@ export function makeWorkerRunner(deps = {}) {
       catch (e) { violationBeforeStart("message event", e); return; }
       if (aborted) { violations++; return; }
       let action;
-      try { action = proto.handle(data); }
+      try { action = protoHandle(data); }
       catch (e) { violationBeforeStart("protocol", e); return; }
       if (!action || typeof action !== "object" ||
           Array.isArray(action) ||

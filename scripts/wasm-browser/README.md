@@ -376,8 +376,14 @@ Array shapes refuse at the remaining worker-run boundaries too
 array carrying the needed fields/methods used to pass as proto,
 makeFs's fs, fs.files/dirs, start, the proto.handle action and
 the installWorker scope; all six now refuse by name with
-SA_BROWSER_WORKER, good shapes unchanged.
-node scripts/wasm-browser/worker-run.test.mjs (47 checks); gate
+SA_BROWSER_WORKER, good shapes unchanged. Validated deps and
+proto methods are captured at construction
+(browser-worker-run-deps-capture): re-reading deps.* per call let
+a post-construction mutation swap or delete a dep behind the
+shape check -- deps.postMessage = null made the terminal error
+itself fail to post, a swapped opfsRoot ran unvalidated; calls
+now use only the captures (proto phase stays a live getter).
+node scripts/wasm-browser/worker-run.test.mjs (50 checks); gate
 65/65 with the protocolViolations verdict checks.
 
 Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):
