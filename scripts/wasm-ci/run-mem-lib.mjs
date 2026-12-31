@@ -300,6 +300,15 @@ export function formatResultLine(f) {
         " is not a finite " + (positive ? "positive " : "") +
         "reading within " + (positive ? "(0.." : "0..") +
         MAX_READING_MIB + "MiB");
+    // Printed shape: a positive reading under half the last
+    // printed digit (heapUsedMiB=0.04 at one decimal) prints as
+    // 0.0, which readings-account.py refuses as a zero live
+    // reading; the producer gate must refuse it here instead of
+    // emitting evidence the accountant rejects downstream.
+    if (positive && Number(v.toFixed(digits)) === 0)
+      throw ciFail("result", name + "=" + String(v) +
+        " prints as zero at " + digits + " decimals; a live " +
+        "reading that small is not evidence");
     parts.push(name + "=" + v.toFixed(digits));
   }
   // Whole pages, as on the browser side (contract/gate/worker-run):

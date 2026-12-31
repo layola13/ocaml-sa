@@ -210,6 +210,21 @@ for (const k of ["linearMiB", "nodeMaxRssMiB", "rssAfterReleaseMiB",
 ok(formatResultLine({ ...base, nonzeroMiB: 0, externalMiB: 0,
   arrayBuffersMiB: 0 }).includes("nonzeroMiB=0.00"),
   "legitimate zero readings still pass");
+// Printed zero: a positive live reading under half the last
+// printed digit prints 0.0, which the accountant refuses as a
+// zero reading; the producer refuses it first. A reading that
+// prints 0.1 passes, and sub-digit external still prints its
+// legitimate 0.0.
+throwsCi(() => formatResultLine({ ...base, heapUsedMiB: 0.04 }),
+  "result", "heapUsedMiB printing zero refuses");
+throwsCi(() => formatResultLine({ ...base, nodeMaxRssMiB: 0.04,
+  rssAfterReleaseMiB: 0.03, rssAfterMainMiB: 0.03 }),
+  "result", "nodeMaxRssMiB printing zero refuses");
+throwsCi(() => formatResultLine({ ...base, rssAfterReleaseMiB: 0.04 }),
+  "result", "rssAfterReleaseMiB printing zero refuses");
+ok(formatResultLine({ ...base, heapUsedMiB: 0.06, externalMiB: 0.04,
+  arrayBuffersMiB: 0 }).includes("heapUsedMiB=0.1"),
+  "smallest printing-positive reading still passes");
 // Whole pages, as on the browser side: fractional-page or sub-page
 // linear, fractional-page nonzero, and nonzero larger than linear
 // itself are impossible accounts.
@@ -402,7 +417,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 166;
+const EXPECTED_CHECKS = 170;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
