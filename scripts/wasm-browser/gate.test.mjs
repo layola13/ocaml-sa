@@ -367,5 +367,37 @@ check("BigInt exit rc fails naming rc, not throws", (() => {
   return v && !v.ok && v.reasons.join().includes("exit.rc");
 })());
 
+// State/verdict alias (browser-gate-state-alias-shape): the live
+// state object used to cross by reference, so writing the stage
+// flags and stdout forged BROWSER_OK with no worker message, and
+// mutating a returned verdict rewrote the recorded one.
+check("mutating the state snapshot does not forge stages", (() => {
+  const g = version();
+  const s = g.state;
+  s.opfsOk = true; s.instantiated = true;
+  s.stdout = "opencode v2.6.6\n"; s.linearBeforeMiB = 54.75;
+  const v = g.feed(exitOk);
+  return !v.ok && v.reasons.join().includes("missing stage");
+})());
+check("mutating a returned verdict does not rewrite the record",
+  (() => {
+    const g = version();
+    const v = g.feed({ type: "bogus" });
+    v.ok = true; v.marker = "BROWSER_OK"; v.reasons.length = 0;
+    const recorded = g.state.verdict;
+    return !recorded.ok && recorded.marker === "BROWSER_FAIL" &&
+      recorded.reasons.length === 1 && g.timeout() === null;
+  })());
+check("state snapshot nested objects are copies", (() => {
+  const g = version();
+  full(g);
+  const s = g.state;
+  s.opfs.winsize.cols = 999999; s.opfs.fsFiles = 0;
+  s.verdict.reasons.push("forged");
+  const fresh = g.state;
+  return fresh.opfs.winsize.cols === 80 &&
+    fresh.opfs.fsFiles === 3 && fresh.verdict.reasons.length === 0;
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

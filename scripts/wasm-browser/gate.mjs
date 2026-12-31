@@ -18,7 +18,14 @@
 // with no linearMiB/persisted, a non-integer rc, or memory readings
 // that shrink (wasm memory only grows) still read BROWSER_OK. Every
 // message shape is now checked against what worker.mjs actually
-// posts; anything else is BROWSER_FAIL naming the field. Output is
+// posts; anything else is BROWSER_FAIL naming the field. The
+// internal state crossed by reference too (browser-gate-state-
+// alias-shape): makeGate returned the live state object, so a
+// caller writing state.opfsOk/instantiated/stdout forged the
+// stages and banner with no worker message at all and the next
+// exit read BROWSER_OK, and mutating a returned verdict rewrote
+// the recorded one. State and verdicts now cross as snapshots.
+// Output is
 // capped so a spewing guest cannot grow the page without bound.
 // Stdout order is checked too: worker-run posts instantiated
 // before runMain, so guest stdout can only arrive after it, but
@@ -115,9 +122,13 @@ export function makeGate(options = {}) {
     persisted: null, verdict: null,
   };
   let outputChars = 0;
+  // Snapshots, not the live objects: see the header note.
+  const verdictCopy = () => state.verdict && {
+    ...state.verdict, reasons: state.verdict.reasons.slice(),
+  };
   const fail = (reasons) => {
     state.verdict = { ok: false, marker: "BROWSER_FAIL", reasons };
-    return state.verdict;
+    return verdictCopy();
   };
   const missing = () => {
     const m = [];
@@ -126,7 +137,15 @@ export function makeGate(options = {}) {
     return m;
   };
   return {
-    state,
+    get state() {
+      return {
+        ...state,
+        opfs: state.opfs && {
+          ...state.opfs, winsize: { ...state.opfs.winsize },
+        },
+        verdict: verdictCopy(),
+      };
+    },
     feed(msg) {
       if (state.verdict) return null;
       // typeof [] is object: an array carrying type/probe/winsize
@@ -264,7 +283,7 @@ export function makeGate(options = {}) {
           state.linearMiB = msg.linearMiB;
           state.persisted = msg.persisted;
           state.verdict = { ok: true, marker: "BROWSER_OK", reasons: [] };
-          return state.verdict;
+          return verdictCopy();
         }
         default:
           return fail(["unknown worker message type " + show(msg.type) +
