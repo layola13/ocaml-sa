@@ -757,5 +757,61 @@ try {
   }
 }
 
+// The finally used to SIGKILL only the chrome leader, so its
+// children (zygote/renderer in a real Chrome, a sleep here)
+// survived as orphans holding the stderr pipe and the
+// user-data-dir (ci-chrome-orphan-children). Both shapes must
+// leave no grandchild behind: chrome exits early leaving one,
+// and chrome stays alive until the gate deadline with one.
+{
+  const orphanDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-orphan-"));
+  const pidFile = path.join(orphanDir, "child.pid");
+  process.env.CHILD_PID_FILE = pidFile;
+  const grandchildAlive = async () => {
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    for (let i = 0; i < 40; i++) {
+      let state = null;
+      try {
+        state = fs.readFileSync("/proc/" + pid + "/stat", "utf8")
+          .split(") ")[1].split(" ")[0];
+      } catch { return false; }
+      if (state === "Z" || state === "X") return false;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    return true;
+  };
+  try {
+    const exiter = path.join(orphanDir, "fake-orphan-exit.sh");
+    fs.writeFileSync(exiter, "#!/bin/sh\nsleep 30 &\n" +
+      "echo $! > \"$CHILD_PID_FILE\"\nexit 3\n");
+    fs.chmodSync(exiter, 0o755);
+    let msg = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: exiter, timeoutMs: 5000 });
+    } catch (e) { msg = e.message; }
+    ok(msg.includes("chrome exited rc=3") &&
+       !(await grandchildAlive()),
+      "early-exit chrome leaves no orphan, got " + msg);
+    const sleeper = path.join(orphanDir, "fake-orphan-sleep.sh");
+    fs.writeFileSync(sleeper, "#!/bin/sh\nsleep 30 &\n" +
+      "echo $! > \"$CHILD_PID_FILE\"\nsleep 30\n");
+    fs.chmodSync(sleeper, 0o755);
+    msg = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: sleeper, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; }
+    ok(msg.includes("CDP port never appeared") &&
+       !(await grandchildAlive()),
+      "deadline-killed chrome leaves no orphan, got " + msg);
+  } finally {
+    delete process.env.CHILD_PID_FILE;
+    fs.rmSync(orphanDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

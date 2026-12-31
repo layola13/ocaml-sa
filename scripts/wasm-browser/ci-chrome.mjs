@@ -381,12 +381,22 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
   const deadline = Date.now() + timeoutMs;
   const userDataDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "ci-chrome-"));
+  // detached puts Chrome in its own process group so the
+  // finally below can kill the whole tree: Chrome's zygote and
+  // renderer children outlive a SIGKILL aimed only at the main
+  // process, orphaned but still holding the stderr pipe and
+  // the user-data-dir (red probe 2027-01-01: fake chrome
+  // spawned a sleep child and exited rc=3; the gate refused
+  // correctly and the grandchild was still alive afterwards,
+  // its grip on the pipe also forcing drainStderr to burn its
+  // whole 500ms cap). Orphans left on a CI runner keep the
+  // pipe open past the gate and can drag later steps.
   const child = spawn(chrome, [
     "--headless=new", "--no-sandbox", "--disable-gpu",
     "--disable-dev-shm-usage", "--no-first-run",
     "--remote-debugging-port=0",
     "--user-data-dir=" + userDataDir, url,
-  ], { stdio: ["ignore", "ignore", "pipe"] });
+  ], { stdio: ["ignore", "ignore", "pipe"], detached: true });
   let chromeErr = "";
   child.stderr.on("data", (d) => {
     // Rolling tail: stopping at the cap would keep the first
@@ -449,7 +459,21 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
       "; page log tail: " + logTail(lastLog) +
       "; chrome stderr tail: " + logTail(chromeErr));
   } finally {
-    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    // Kill the group, not just the leader: the leader may
+    // already be dead while its children still hold the pipe
+    // and the profile dir, and the group id outlives it as
+    // long as any member does. ESRCH (group already empty)
+    // and a spawn that never got a pid both fall back to the
+    // plain child kill.
+    let groupKilled = false;
+    if (typeof child.pid === "number") {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        groupKilled = true;
+      } catch { /* group already gone */ }
+    }
+    if (!groupKilled)
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
     try {
       fs.rmSync(userDataDir, { recursive: true, force: true });
     } catch { /* temp dir cleanup never masks the verdict */ }
