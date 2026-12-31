@@ -45,7 +45,18 @@
 // worker with writable onmessage/onerror but a read-only (or
 // throwing-setter) onmessageerror still threw raw the same way,
 // worker left alive behind no verdict
-// (browser-main-messageerror-install-funnel).
+// (browser-main-messageerror-install-funnel). The log sink itself
+// was only shape-checked as a function: a log that throws (a
+// frozen/read-only log element behind makeLogSink, a DOM sink
+// failing mid-run) escaped raw from onmessage before gate.feed,
+// and from finish before stop(), so no verdict was recorded as
+// shown, the worker stayed alive and the timer stayed armed
+// behind the throw; a startup failure with a throwing log threw
+// out of startProbe instead of returning the verdict handle
+// (browser-main-log-throw-funnel). Emit now never throws: the
+// line is lost if the sink refuses it (there is no second sink),
+// but the gate still judges, the verdict still records on the
+// handle, and cleanup still runs exactly once.
 import { makeGate } from "./gate.mjs";
 import { parseProbeQuery } from "./query.mjs";
 
@@ -183,17 +194,26 @@ export function startProbe(options = {}) {
     refuse("search must be a string, got " + typeof search);
 
   let lines = 0, capped = false;
+  // Emit never throws: log is only shape-checked as a function,
+  // and a throwing sink used to escape onmessage before
+  // gate.feed and finish before stop(), leaving the worker alive
+  // and the timer armed behind a raw throw with no verdict
+  // shown. A refused line is lost (no second sink exists), but
+  // judging, verdict recording and cleanup proceed regardless.
   const emit = (line, force = false) => {
     if (!force && lines >= maxLogLines) {
       if (!capped) {
         capped = true;
-        log("...[log capped at " + maxLogLines +
-          " lines; further worker messages suppressed]");
+        try {
+          log("...[log capped at " + maxLogLines +
+            " lines; further worker messages suppressed]");
+        } catch { /* sink refused the notice; cap stands */ }
       }
       return;
     }
     lines++;
-    log(boundChars(singleLine(line), MAX_EMIT_CHARS));
+    try { log(boundChars(singleLine(line), MAX_EMIT_CHARS)); }
+    catch { /* sink refused the line; verdict/cleanup stand */ }
   };
 
   let worker = null, timer = null, verdict = null, stopped = false;

@@ -441,6 +441,59 @@ check("errText bounds a spewing throw",
     formatMessage(evil).includes("unformattable"));
 }
 
+// A throwing log sink (browser-main-log-throw-funnel): log was
+// only shape-checked as a function, so a sink that throws escaped
+// onmessage before gate.feed and finish before stop() -- raw
+// throw, worker alive, timer armed, no verdict. Emit now never
+// throws; the refused line is lost but judging, verdict and
+// cleanup proceed.
+{
+  const env = fakeEnv({ log: () => { throw new Error("sink boom"); } });
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "error", message: "boom" } });
+  check("throwing log: verdict records, worker stopped, timer cleared",
+    h.verdict && h.verdict.ok === false &&
+    w.terminated === 1 && env.timers[0].cleared);
+}
+{
+  const lines = [];
+  const env = fakeEnv({ log: (s) => {
+    if (!s.startsWith("BROWSER_")) throw new Error("sink boom");
+    lines.push(s);
+  } });
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "error", message: "boom" } });
+  check("log throwing on message lines still reaches gate verdict",
+    lines.length === 1 && lines[0].startsWith("BROWSER_FAIL") &&
+    h.verdict.ok === false && w.terminated === 1);
+}
+{
+  const env = fakeEnv({ search: "?arg=--bogus",
+    log: () => { throw new Error("sink boom"); } });
+  const h = startProbe(env);
+  check("startup failure with throwing log returns verdict handle",
+    h.verdict && h.verdict.ok === false &&
+    env.FakeWorker.last === undefined);
+}
+{
+  const lines = [];
+  const env = fakeEnv({ maxLogLines: 1, log: (s) => {
+    if (s.includes("log capped")) throw new Error("sink boom");
+    lines.push(s);
+  } });
+  const h = startProbe(env);
+  const w = env.FakeWorker.last;
+  w.onmessage({ data: { type: "opfs-ok", probe: "opfs-ok",
+    winsize: { cols: 80, rows: 24 }, fsFiles: 0, fsDirs: 0 } });
+  w.onmessage({ data: { type: "instantiated", linearMiB: 54.75 } });
+  w.onmessage({ data: { type: "error", message: "boom" } });
+  check("throwing capped notice does not block the verdict",
+    lines.at(-1).startsWith("BROWSER_FAIL") &&
+    h.verdict.ok === false && w.terminated === 1);
+}
+
 console.log(bad ? `main.test FAIL ${bad}/${n}` :
   `main.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

@@ -313,7 +313,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (59 checks). Every log
+node scripts/wasm-browser/main.test.mjs (63 checks). Every log
 line is single-lined at the emit funnel, the DOM sink and
 index.html's fallback (browser-log-line-forge-shape): gate
 reasons embed worker error/flushError text raw and
@@ -350,7 +350,14 @@ inside the same handler funnel
 (browser-main-messageerror-install-funnel): it sat after the try,
 so a worker with writable onmessage/onerror but a read-only or
 throwing-setter onmessageerror still threw raw out of startProbe
-with no verdict and the worker left alive.
+with no verdict and the worker left alive. The log sink is held
+the same way (browser-main-log-throw-funnel): log was only
+shape-checked as a function, so a throwing sink escaped onmessage
+before gate.feed and finish before stop(), worker alive and timer
+armed behind a raw throw, and a startup failure with a throwing
+log threw out of startProbe instead of returning the verdict
+handle; emit now never throws — a refused line is lost (no second
+sink), but judging, verdict recording and cleanup proceed.
 
 Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
 is the guest lifecycle boundary, extracted from worker.mjs (now
