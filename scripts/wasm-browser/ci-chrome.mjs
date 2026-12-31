@@ -322,9 +322,28 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       } catch { transport("CDP websocket send failed"); }
     };
     ws.onmessage = (ev) => {
+      // CDP frames are JSON text, always. An unparseable frame
+      // (or a binary one, whose data is a Blob) is a wrong or
+      // wedged listener, not a reply still in flight: it used
+      // to return silently, so the attempt burned its whole
+      // 2s cap, every retry met the same frame, and the gate
+      // finally refused as "CDP evaluate timed out" with the
+      // real cause never named (red probe 2027-01-01: one
+      // connection in a 2000ms gate, recovery after a bad
+      // frame took 2613ms). Name it as transport, retry on a
+      // fresh connection like the other bad-frame shapes.
       let msg;
-      try { msg = JSON.parse(String(ev.data)); }
-      catch { return; }
+      try {
+        if (typeof ev.data !== "string") throw new Error("binary");
+        msg = JSON.parse(ev.data);
+      } catch {
+        transport("CDP evaluate got an unparseable frame: " +
+          (typeof ev.data === "string"
+            ? describeValue(ev.data)
+            : typeof ev.data));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       // A frame that parses but is not an object (JSON null is
       // the live shape from a stale or wrong listener) used to
       // throw on msg.id inside this handler, crashing the
