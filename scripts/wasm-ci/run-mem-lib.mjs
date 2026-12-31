@@ -102,7 +102,12 @@ export function assertRegularFile(statFn, filePath, label) {
   return st.size;
 }
 
-export const DEFAULT_CAPABILITIES = ["cap_fs", "cap_net", "cap_host"];
+// Frozen: a mutable export let any importer push a capability the
+// glue never declared (checkGlueModule then hands it to the guest)
+// or clear the defaults to zero caps silently; the wasm-browser
+// contract copy is frozen the same way.
+export const DEFAULT_CAPABILITIES = Object.freeze(
+  ["cap_fs", "cap_net", "cap_host"]);
 
 // Glue module shape + the capabilities list handed to instantiate.
 // A present-but-malformed requiredCapabilities must not degrade to

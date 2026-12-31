@@ -78,6 +78,13 @@ ok(JSON.stringify(caps) === JSON.stringify(DEFAULT_CAPABILITIES),
   "absent caps use defaults");
 ok(checkGlueModule({ instantiateSaWasm: () => {}, requiredCapabilities: ["cap_fs"] })
   .length === 1, "declared caps pass");
+ok(Object.isFrozen(DEFAULT_CAPABILITIES), "DEFAULT_CAPABILITIES frozen");
+let capsThrew = false;
+try { DEFAULT_CAPABILITIES.push("cap_evil"); } catch { capsThrew = true; }
+ok(capsThrew, "pushing a capability onto the defaults throws");
+ok(JSON.stringify(checkGlueModule({ instantiateSaWasm: () => {} }))
+  === JSON.stringify(["cap_fs", "cap_net", "cap_host"]),
+  "default caps unchanged after mutation attempt");
 throwsCi(() => checkGlueModule({}), "glue", "glue without instantiate refuses");
 throwsCi(() => checkGlueModule(null), "glue", "null glue refuses");
 throwsCi(() => checkGlueModule({ instantiateSaWasm: () => {}, requiredCapabilities: [] }),
@@ -306,7 +313,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 136;
+const EXPECTED_CHECKS = 139;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
