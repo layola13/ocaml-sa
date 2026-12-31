@@ -275,5 +275,63 @@ try {
   }
 }
 
+// A chrome killed by a signal leaves exitCode null (only
+// signalCode is set); the loops checked exitCode alone, so an
+// OOM-killed chrome was invisible and the gate waited out the
+// whole timeoutMs before blaming a missing port/target
+// (ci-chrome-signal-death). Both stages must refuse by name,
+// naming the signal, near the death -- not near the deadline.
+{
+  const sigDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-signal-"));
+  try {
+    const prePort = path.join(sigDir, "fake-chrome-oom.sh");
+    fs.writeFileSync(prePort, "#!/bin/sh\n" +
+      "printf '%s\\n' 'fake chrome: oom death incoming' >&2\n" +
+      "sleep 0.3\nkill -9 $$\n");
+    fs.chmodSync(prePort, 0o755);
+    let t0 = Date.now(), sigMsg = "", sigCode = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: prePort, timeoutMs: 30000 });
+    } catch (e) { sigMsg = e.message; sigCode = e.code; }
+    const sigMs = Date.now() - t0;
+    ok(sigCode === "SA_BROWSER_CI_CHROME" &&
+       sigMsg.includes("chrome killed by signal SIGKILL") &&
+       sigMsg.includes("oom death incoming"),
+      "signal death before port refuses naming signal, got " +
+      sigMsg);
+    ok(sigMs < 10000,
+      "signal death not waited out, took " + sigMs + "ms");
+    const postPort = path.join(sigDir, "fake-chrome-oom2.sh");
+    fs.writeFileSync(postPort, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '1\\n/devtools/browser/x\\n' " +
+      "> \"$d/DevToolsActivePort\"\n" +
+      "printf '%s\\n' 'fake chrome: oom after port' >&2\n" +
+      "sleep 0.3\nkill -9 $$\n");
+    fs.chmodSync(postPort, 0o755);
+    t0 = Date.now();
+    let sig2Msg = "", sig2Code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: postPort, timeoutMs: 30000 });
+    } catch (e) { sig2Msg = e.message; sig2Code = e.code; }
+    const sig2Ms = Date.now() - t0;
+    ok(sig2Code === "SA_BROWSER_CI_CHROME" &&
+       sig2Msg.includes("chrome killed by signal SIGKILL") &&
+       sig2Msg.includes("before a page target") &&
+       sig2Msg.includes("oom after port"),
+      "signal death after port refuses naming signal, got " +
+      sig2Msg);
+    ok(sig2Ms < 10000,
+      "signal death after port not waited out, took " +
+      sig2Ms + "ms");
+  } finally {
+    fs.rmSync(sigDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

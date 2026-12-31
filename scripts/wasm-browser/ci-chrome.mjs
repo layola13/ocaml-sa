@@ -143,12 +143,28 @@ async function drainStderr(child) {
     new Promise((r) => child.once("close", r)), sleep(500)]);
 }
 
+// A chrome killed by a signal (the CI OOM killer's SIGKILL is
+// the live shape) leaves exitCode null and sets only
+// signalCode; checking exitCode alone made every loop below
+// blind to that death, so the gate waited out the whole
+// timeoutMs and then blamed a missing port/target/verdict
+// (red probe 2026-12-31: SIGKILL at 0.3s, refusal at the 8s
+// deadline as "CDP port never appeared").
+function childDeath(child) {
+  if (child.exitCode !== null)
+    return "chrome exited rc=" + child.exitCode;
+  if (child.signalCode)
+    return "chrome killed by signal " + child.signalCode;
+  return null;
+}
+
 async function waitForPort(userDataDir, child, deadline, chromeErr) {
   const portFile = path.join(userDataDir, "DevToolsActivePort");
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
+    const death = childDeath(child);
+    if (death) {
       await drainStderr(child);
-      refuse("chrome exited rc=" + child.exitCode +
+      refuse(death +
         " before CDP came up; chrome stderr tail: " +
         logTail(chromeErr()));
     }
@@ -165,9 +181,10 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 
 async function pageTarget(port, deadline, child, chromeErr) {
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
+    const death = childDeath(child);
+    if (death) {
       await drainStderr(child);
-      refuse("chrome exited rc=" + child.exitCode +
+      refuse(death +
         " before a page target; chrome stderr tail: " +
         logTail(chromeErr()));
     }
@@ -280,9 +297,10 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
     let lastLog = "";
     let lastTransportError = "";
     while (Date.now() < deadline) {
-      if (child.exitCode !== null) {
+      const death = childDeath(child);
+      if (death) {
         await drainStderr(child);
-        refuse("chrome exited rc=" + child.exitCode +
+        refuse(death +
           " before a verdict; page log tail: " + logTail(lastLog) +
           "; chrome stderr tail: " + logTail(chromeErr));
       }
