@@ -14,6 +14,14 @@
 # Azure, rather than editing the system's own configuration.
 set -euo pipefail
 
+# No arguments exist.  Silently swallowing one is worse than a typo
+# here: an operator passing --dry-run would watch a real sudo apt
+# install run and exit 0.  Refuse before mktemp and sudo alike.
+if [ "$#" -ne 0 ]; then
+  echo "usage: setup-toolchain.sh (no arguments; got: $*)" >&2
+  exit 2
+fi
+
 SOURCES="$(mktemp)"
 trap 'rm -f "$SOURCES"' EXIT
 CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
