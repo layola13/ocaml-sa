@@ -182,6 +182,33 @@ eq(h.sa_fd_read(0, buf, 5), 5n, "stdin read 5");
 eq(dec.decode(new Uint8Array(memBuf).slice(buf, buf + 5)), "hello", "stdin bytes");
 eq(h.sa_fd_read(0, buf, 64), 6n, "stdin remainder after unread");
 eq(h.sa_fd_read(0, buf, 64), 0n, "stdin empty EOF");
+// readStdin return exact: junk shapes refuse by name (they used
+// to crash unnamed or as BigInt(NaN)), and the pair is required
+// together so a remainder past cap is never silently dropped.
+for (const [name, ret] of [["null", null], ["string", "abc"],
+    ["array", [65, 66]], ["arraybuffer", new ArrayBuffer(3)],
+    ["number", 42]]) {
+  const bad = new BrowserFs().externs({ ...ctx,
+    readStdin: () => ret, unreadStdin: () => {} });
+  let err = null;
+  try { bad.sa_fd_read(0, buf, 64); } catch (e) { err = e; }
+  ok(err instanceof TypeError
+    && /readStdin must return a Uint8Array/.test(err.message),
+    "stdin junk return refuses " + name);
+}
+for (const [name, over] of [["readStdin alone",
+    { readStdin: () => new Uint8Array(0), unreadStdin: undefined }],
+  ["unreadStdin alone",
+    { readStdin: undefined, unreadStdin: () => {} }],
+  ["readStdin not function",
+    { readStdin: "x", unreadStdin: () => {} }]]) {
+  let err = null;
+  try { new BrowserFs().externs({ ...ctx, ...over }); }
+  catch (e) { err = e; }
+  ok(err instanceof TypeError
+    && /supplied together/.test(err.message),
+    "stdin pair exact " + name);
+}
 const ws = slot();
 eq(h.sa_term_winsize(1000001n, ws), 0n, "winsize status");
 eq(dv.getUint16(ws, true), 41, "winsize row u16@0");

@@ -376,6 +376,29 @@ export class BrowserFs {
     const fail = (e) => { setErrno(e); return 1n; };       // status
     const nfail = (e) => -e;                               // neg-errno i32
     const dv = () => new DataView(ctx.mem().buffer);
+    // Stdin pair exact (host.mjs's own face already is): this
+    // overlay replaces sa_fd_read/epoll, so its chunk shape is
+    // the only gate left. An unchecked return crashed unnamed
+    // (null/string/array) or as BigInt(NaN) (ArrayBuffer/number,
+    // length undefined), and readStdin without unreadStdin
+    // silently dropped every byte past cap -- and the whole
+    // queue on an epoll peek. Real callers pair the two.
+    if ((ctx.readStdin === undefined) !== (ctx.unreadStdin === undefined)
+        || (ctx.readStdin !== undefined
+          && (typeof ctx.readStdin !== "function"
+            || typeof ctx.unreadStdin !== "function")))
+      throw new TypeError("opfs-fs externs: ctx.readStdin and " +
+        "ctx.unreadStdin must be supplied together as functions");
+    const stdinChunk = () => {
+      if (!ctx.readStdin) return new Uint8Array(0);
+      const data = ctx.readStdin();
+      if (!(data instanceof Uint8Array))
+        throw new TypeError("opfs-fs externs: ctx.readStdin must " +
+          "return a Uint8Array, got " +
+          (data === null ? "null" : Array.isArray(data) ? "array"
+            : typeof data));
+      return data;
+    };
     // Empty and NUL-bearing paths name nothing (unix.ml refuses
     // them with ENOENT before the exit; a host that normalized ""
     // to the cwd would answer exists/canonicalize for a path the
@@ -767,11 +790,10 @@ export class BrowserFs {
         if (!bufOk(buf, cap)) { setErrno(E.EFAULT); return -1n; }
         if (f.stdio !== undefined) {
           if (f.stdio !== 0) { setErrno(E.EBADF); return -1n; }
-          const data = ctx.readStdin ? ctx.readStdin() : new Uint8Array(0);
+          const data = stdinChunk();
           const n = Math.min(cap, data.length);
           if (n > 0) ctx.mem().set(data.subarray(0, n), Number(buf));
-          if (data.length > n && ctx.unreadStdin)
-            ctx.unreadStdin(data.subarray(n));
+          if (data.length > n) ctx.unreadStdin(data.subarray(n));
           return BigInt(n); // 0 = EOF (empty queue, no SAB)
         }
         if (f.pipe) {
@@ -1085,9 +1107,8 @@ export class BrowserFs {
             // Peek without consuming: pull the queue and put it
             // straight back. Empty queue reads EOF here, and
             // EOF is readable (IN|HUP).
-            const data = ctx.readStdin ? ctx.readStdin()
-              : new Uint8Array(0);
-            if (data.length && ctx.unreadStdin) ctx.unreadStdin(data);
+            const data = stdinChunk();
+            if (data.length) ctx.unreadStdin(data);
             m |= data.length > 0 ? 1 : 17;
           } else if (f.stdio !== undefined) {
             m |= 4;
