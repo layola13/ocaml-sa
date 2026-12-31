@@ -423,9 +423,13 @@ export function checkStreamProbeOutput(text) {
   if (typeof text !== "string" || text.trim().length === 0)
     throw ciFail("stream-probe", "child produced no output");
   const lines = text.trim().split(/\r\n|\r|\n/);
-  // Same decimal grammar as readings-account.py: a loose [\d.]+
-  // also matches 1.2.3 and a bare ".", which are not readings.
-  const num = "\\d+(?:\\.\\d+)?";
+  // Producer shape, same as readings-account.py NUM1: the child
+  // prints every reading toFixed(1), so an integer (maxrss=210)
+  // or a three-decimal reading (rss=200.555) is a shape no run
+  // emits; a loose decimal class accepted both here and the
+  // accountant refused them downstream, two gates disagreeing
+  // on the same evidence.
+  const num = "\\d+\\.\\d";
   const compile = new RegExp("^\\[mem\\] stream compile (\\d+)ms maxrss=(" +
     num + ")MiB rss=(" + num + ")MiB \\(child, isolated\\)$");
   const release = new RegExp("^\\[mem\\] stream release rss=(" + num +

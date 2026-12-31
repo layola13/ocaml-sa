@@ -323,9 +323,22 @@ throwsCi(() => checkStreamProbeOutput(
   "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
   "stream-probe", "malformed decimal child reading refuses");
 throwsCi(() => checkStreamProbeOutput(
-  "[mem] stream compile 5ms maxrss=0MiB rss=0MiB (child, isolated)\n" +
-  "[mem] stream release rss=0MiB maxrss=0MiB (child, isolated)"),
+  "[mem] stream compile 5ms maxrss=0.0MiB rss=0.0MiB (child, isolated)\n" +
+  "[mem] stream release rss=0.0MiB maxrss=0.0MiB (child, isolated)"),
   "stream-probe", "zero child maxrss/rss refuses");
+// Producer shape: the child prints toFixed(1) readings and the
+// accountant only parses that shape, so integer or extra-decimal
+// child readings refuse here instead of passing this gate and
+// failing accounting.
+throwsCi(() => checkStreamProbeOutput(
+  probeOut.replace("maxrss=100.0MiB", "maxrss=100MiB")),
+  "stream-probe", "integer child maxrss refuses");
+throwsCi(() => checkStreamProbeOutput(
+  probeOut.replace("rss=90.0MiB", "rss=90.555MiB")),
+  "stream-probe", "three-decimal child rss refuses");
+throwsCi(() => checkStreamProbeOutput(
+  probeOut.replace("release rss=80.0MiB", "release rss=80MiB")),
+  "stream-probe", "integer child release rss refuses");
 throwsCi(() => checkStreamProbeOutput(
   "[mem] stream compile 5ms maxrss=" + "9".repeat(400) +
   "MiB rss=1.0MiB (child, isolated)\n" +
@@ -389,7 +402,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 163;
+const EXPECTED_CHECKS = 166;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
