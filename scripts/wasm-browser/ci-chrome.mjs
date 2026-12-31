@@ -260,13 +260,31 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       transport("CDP evaluate timed out after " + timeoutMs + "ms");
       try { ws.close(); } catch { /* verdict stands */ }
     }, timeoutMs);
-    ws.onopen = () => ws.send(JSON.stringify({ id: 1,
-      method: "Runtime.evaluate",
-      params: { expression, returnByValue: true } }));
+    ws.onopen = () => {
+      try {
+        ws.send(JSON.stringify({ id: 1,
+          method: "Runtime.evaluate",
+          params: { expression, returnByValue: true } }));
+      } catch { transport("CDP websocket send failed"); }
+    };
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(String(ev.data)); }
       catch { return; }
+      // A frame that parses but is not an object (JSON null is
+      // the live shape from a stale or wrong listener) used to
+      // throw on msg.id inside this handler, crashing the
+      // process with exit 1 -- which reads as BROWSER_FAIL, not
+      // harness failure (red probe 2026-12-31: one null frame,
+      // bare TypeError, no refusal line). It is a transport
+      // failure like a stall: name it, let the caller retry
+      // until the deadline, and keep the cause for the refusal.
+      if (!msg || typeof msg !== "object") {
+        transport("CDP evaluate got a non-object frame: " +
+          describeValue(msg));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (msg.id !== 1) return;
       const result = msg.result && msg.result.result;
       if (msg.result && msg.result.exceptionDetails)
