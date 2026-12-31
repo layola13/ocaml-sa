@@ -1160,5 +1160,111 @@ try {
   }
 }
 
+// fetch follows redirects by default, and real CDP never
+// redirects /json/list, so a wrong listener answering 302
+// handed the gate to another service whose target list was
+// dialed as if the CDP port itself had named it
+// (ci-chrome-json-list-redirect). A redirect must refuse by
+// name without the second service ever being hit, and a
+// later direct well-formed reply must still recover.
+{
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const good = JSON.stringify([{ type: "page",
+    webSocketDebuggerUrl:
+      "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  let goodHits = 0;
+  const goodSrv = http.createServer((req, res) => {
+    goodHits++;
+    res.setHeader("content-type", "application/json");
+    res.end(good);
+  });
+  await new Promise((r) => goodSrv.listen(0, "127.0.0.1", r));
+  let hits = 0, recoverAfter = Infinity;
+  const cdpHttp = http.createServer((req, res) => {
+    hits++;
+    if (hits > recoverAfter) {
+      res.setHeader("content-type", "application/json");
+      res.end(good);
+      return;
+    }
+    res.statusCode = 302;
+    res.setHeader("location", "http://127.0.0.1:" +
+      goodSrv.address().port + "/json/list");
+    res.end();
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const redirDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-redirect-"));
+  try {
+    const fake = path.join(redirDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("no page target") &&
+       msg.includes("last /json/list reply was HTTP 302") &&
+       goodHits === 0 && ms < 6000,
+      "redirected /json/list refuses naming 302, second " +
+      "service unhit, took " + ms + "ms got " + msg);
+    hits = 0;
+    goodHits = 0;
+    recoverAfter = 1;
+    t0 = Date.now();
+    const verdict = await runChromeGate(
+      { url: "http://127.0.0.1:8901/", chrome: fake,
+        timeoutMs: 10000 });
+    const recoverMs = Date.now() - t0;
+    ok(verdict.ok === true && hits >= 2 && goodHits === 0 &&
+       recoverMs < 4000,
+      "direct list after a redirect reaches the verdict, " +
+      "hits=" + hits + " took " + recoverMs + "ms");
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    goodSrv.close();
+    cdpHttp.close();
+    fs.rmSync(redirDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

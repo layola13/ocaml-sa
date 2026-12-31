@@ -260,8 +260,18 @@ async function pageTarget(port, deadline, child, chromeErr,
       // but live CDP still gets its page target.
       const attemptMs = Math.max(1,
         Math.min(2000, deadline - Date.now()));
+      // redirect manual, not fetch's follow default: real CDP
+      // answers /json/list directly with 200 and never
+      // redirects, so a 302 is a wrong listener handing the
+      // gate to some other service -- whose target list was
+      // then dialed as if the CDP port itself had named it
+      // (red probe 2027-01-01: 302 to a second listener
+      // carrying a good list reached the verdict in 1183ms).
+      // Manual makes the 3xx land in the non-2xx branch
+      // below, named as the last /json/list cause.
       const res = await fetch("http://127.0.0.1:" + port + "/json/list",
-        { signal: AbortSignal.timeout(attemptMs) });
+        { signal: AbortSignal.timeout(attemptMs),
+          redirect: "manual" });
       // A wrong listener on the port (stale port file, some
       // other service) answers /json/list with an HTTP error,
       // a non-JSON body, or a JSON error object -- all of
