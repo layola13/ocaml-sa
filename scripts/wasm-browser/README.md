@@ -116,7 +116,7 @@ wasm/glue/host must be non-empty relative/http(s) URLs, cols/rows go
 through the protocol winsize rule, stdin is capped, and unknown or
 duplicate parameters refuse instead of being ignored. Violations
 throw SA_BROWSER_QUERY and the page prints BROWSER_FAIL. Self-test:
-node scripts/wasm-browser/query.test.mjs (36 checks). The input
+node scripts/wasm-browser/query.test.mjs (39 checks). The input
 itself must be a string or URLSearchParams: a plain object or empty
 array used to read as an empty query and silently run the default
 probe, and a tuple array threw a bare TypeError with no code.

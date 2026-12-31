@@ -114,8 +114,13 @@ export function parseProbeQuery(search = "") {
     winsize,
     stdin,
   };
+  // start crosses to the worker as its own message, so it holds
+  // copies: sharing argv/winsize with out let a post-parse write
+  // to either side rewrite the validated probe (argv --help ->
+  // --version beside the --help expectation, winsize cols past
+  // the validated cap) with no refusal.
   out.start = { type: "start", wasmUrl: out.wasmUrl,
-    glueUrl: out.glueUrl, hostUrl: out.hostUrl, argv: out.argv,
-    winsize: out.winsize, stdin: out.stdin };
+    glueUrl: out.glueUrl, hostUrl: out.hostUrl, argv: [...out.argv],
+    winsize: { ...out.winsize }, stdin: out.stdin };
   return out;
 }

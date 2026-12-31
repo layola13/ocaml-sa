@@ -100,5 +100,25 @@ throws("boolean search refuses by shape", () => parseProbeQuery(true));
 check("omitted search still defaults",
   parseProbeQuery().arg === "--version");
 
+// out and start hold separate argv/winsize copies: mutating one
+// side after parse must not rewrite the validated probe the other
+// side carries (argv --help -> --version beside the --help
+// expectation read BROWSER_OK off the version banner).
+{
+  const p = parseProbeQuery("arg=--help&cols=100&rows=40");
+  p.argv[1] = "--version";
+  p.winsize.cols = 999999;
+  check("mutating out does not rewrite start",
+    p.start.argv[1] === "--help" && p.start.winsize.cols === 100 &&
+    p.start.winsize.rows === 40);
+  const q = parseProbeQuery("");
+  q.start.argv[1] = "--help";
+  q.start.winsize.rows = -5;
+  check("mutating start does not rewrite out",
+    q.argv[1] === "--version" && q.winsize.rows === 24);
+  check("start argv/winsize are copies, not aliases",
+    p.argv !== p.start.argv && p.winsize !== p.start.winsize);
+}
+
 console.log("query.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);
