@@ -274,6 +274,37 @@ for (const bad of [-1, 1.5, NaN]) {
   await rejects(() => fs2.preloadOpfs({}),
     "preload root without values refused", "values()");
 }
+// Array shapes refused by name at every handle boundary (typeof []
+// is "object", so a method-carrying array passed as root, entry,
+// sync handle and flush file handle alike).
+{
+  const arrRoot = []; arrRoot.values = async function* () {};
+  await rejects(() => new BrowserFs().preloadOpfs(arrRoot),
+    "preload array root refused", "array");
+  const arrEntry = []; arrEntry.name = "a.txt"; arrEntry.kind = "file";
+  arrEntry.createSyncAccessHandle = async () => ({});
+  const entryRoot = { values: async function* () { yield arrEntry; } };
+  await rejects(() => new BrowserFs().preloadOpfs(entryRoot),
+    "preload array entry refused", "array");
+  const arrAh = [];
+  Object.assign(arrAh, { truncate() {}, write() { return 0; },
+    read() { return 0; }, flush() {}, getSize() { return 0; },
+    close() {} });
+  const ahFile = { kind: "file", name: "a.txt",
+    createSyncAccessHandle: async () => arrAh };
+  await rejects(() => new BrowserFs().preloadOpfs(
+    { values: async function* () { yield ahFile; } }),
+    "preload array sync handle refused", "array");
+  const fsArr = new BrowserFs();
+  const arrFh = []; arrFh.createSyncAccessHandle = async () => arrAh;
+  fsArr.opfsRoot = { getFileHandle: async () => arrFh };
+  fsArr.persistQueue.push({ kind: "write", path: "/x.txt",
+    data: enc.encode("A") });
+  await rejects(() => fsArr.flushAsync(),
+    "flush array file handle refused", "array");
+  eq(fsArr.persistQueue.length, 1,
+    "flush array refusal keeps op queued");
+}
 // Total cap across files.
 {
   const fs2 = new BrowserFs();

@@ -47,6 +47,12 @@ function refuse(message, cause) {
 const errText = (e) => String(e && e.message || e);
 
 function needSyncHandle(ah, stage) {
+  // typeof [] is "object": an array carrying the six methods is
+  // not a sync access handle (opfs-probe refuses arrays at the
+  // same boundary; keep the two faces one caliber).
+  if (Array.isArray(ah))
+    refuse(stage + ": createSyncAccessHandle returned an array, " +
+      "not a sync access handle");
   if (!ah || typeof ah !== "object")
     refuse(stage + ": createSyncAccessHandle returned no handle");
   for (const m of ["truncate", "write", "read", "flush",
@@ -127,6 +133,8 @@ export class BrowserFs {
   // handle keeps the file's exclusive lock) and leaves dirs/files/
   // opfsRoot exactly as before, never a half-loaded HOME.
   async preloadOpfs(root, opts = {}) {
+    if (Array.isArray(root))
+      refuse("preload root is an array, not an OPFS directory handle");
     if (!root || typeof root !== "object" ||
         typeof root.values !== "function")
       refuse("preload root has no values(); OPFS directory shape " +
@@ -165,6 +173,9 @@ export class BrowserFs {
         if (++entries > maxEntries)
           refuse("preload: more than " + maxEntries +
             " entries; refusing unbounded tree walk");
+        if (Array.isArray(entry))
+          refuse("preload " + (prefix || "/") +
+            ": entry is an array, not a handle object");
         if (!entry || typeof entry !== "object")
           refuse("preload " + (prefix || "/") +
             ": entry is not a handle object");
@@ -293,6 +304,9 @@ export class BrowserFs {
       let fh;
       try { fh = await dir.getFileHandle(name, { create: true }); }
       catch (e) { refuse(stage + " failed: " + errText(e), e); }
+      if (Array.isArray(fh))
+        refuse(stage + ": getFileHandle returned an array, " +
+          "not a file handle");
       if (!fh || typeof fh.createSyncAccessHandle !== "function")
         refuse(stage + ": getFileHandle returned no file handle " +
           "with createSyncAccessHandle()");
