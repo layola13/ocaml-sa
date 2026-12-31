@@ -213,6 +213,17 @@ throwsMain("missing WorkerCtor refuses",
   () => startProbe(fakeEnv({ WorkerCtor: null })));
 throwsMain("empty workerUrl refuses",
   () => startProbe(fakeEnv({ workerUrl: "" })));
+// workerUrl caliber matches query/protocol/fetch: non-http(s)
+// schemes and whitespace/control characters refuse before any
+// Worker is constructed.
+throwsMain("javascript workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "javascript:alert(1)" })));
+throwsMain("data workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "data:text/javascript,1" })));
+throwsMain("spaced workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "./worker .mjs" })));
+throwsMain("newline workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "https://x/y\nz" })));
 throwsMain("junk timers refuse",
   () => startProbe(fakeEnv({ setTimeoutFn: 1 })));
 throwsMain("junk maxLogLines refuses",

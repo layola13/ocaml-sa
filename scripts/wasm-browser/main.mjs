@@ -18,7 +18,11 @@
 // unbounded in count.
 //
 // Rules, all refusing with SA_BROWSER_MAIN naming the stage, cause
-// kept: options are exact (a typo'd workerURL/maxLogLine used to
+// kept: workerUrl is relative/http/https with no whitespace or
+// control characters, the same caliber query/protocol/fetch apply
+// to their URLs (a javascript:/data:/padded workerUrl used to be
+// handed straight to the Worker constructor); options are exact
+// (a typo'd workerURL/maxLogLine used to
 // destructure away and start with defaults); injected deps (log
 // sink, Worker constructor, timers) are
 // shape-checked before anything starts; message formatting never
@@ -107,6 +111,13 @@ export function startProbe(options = {}) {
   if (typeof workerUrl !== "string" || workerUrl.length === 0)
     refuse("workerUrl must be a non-empty string, got " +
       JSON.stringify(workerUrl));
+  if (/[\s\x00-\x1f\x7f]/.test(workerUrl))
+    refuse("workerUrl must not contain whitespace or control " +
+      "characters, got " + JSON.stringify(workerUrl));
+  const workerScheme = /^([a-z][a-z0-9+.-]*):/i.exec(workerUrl);
+  if (workerScheme && !/^https?$/i.test(workerScheme[1]))
+    refuse("workerUrl scheme " + JSON.stringify(workerScheme[1]) +
+      " refused; relative, http or https only");
   if (typeof setTimeoutFn !== "function" ||
       typeof clearTimeoutFn !== "function")
     refuse("timer functions must be functions");
