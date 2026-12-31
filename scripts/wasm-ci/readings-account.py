@@ -67,11 +67,26 @@ INT_SCALARS = {
 # ococ env pins): a crossed or truncated row must not print as
 # provenance. All three are full git SHAs.
 SHA_SCALARS = {"FRONTEND_SHA", "BACKEND_SHA", "OCOC_SHA"}
+# Size/count/rss scalars cannot be 0 beside a --version run that
+# already executed the wasm they measure; a 0 is a crossed or
+# failed stat row, not a reading. Wall seconds may legitimately
+# round to 0 and stay allowed.
+POSITIVE_SCALARS = {
+    "RUNNER_NPROC", "RUNNER_MEM_MIB", "SRC_ML_COUNT",
+    "FRONTEND_MAX_RSS_KB", "SA_BYTES", "BACKEND_MAX_RSS_KB",
+    "WASM_BYTES", "WASM_GZIP_BYTES", "GLUE_BYTES",
+}
 RUN_RC_KEY = {
     "version": "RUN_version_RC", "help": "RUN_help_RC",
     "liftoff": "RUN_liftoff_RC", "module": "RUN_module_RC",
     "module_liftoff": "RUN_module_liftoff_RC",
 }
+# Every scalar key the workflow emits. Anything else is a crossed
+# or invented row; printing it as provenance would bless evidence
+# no step produced (red probe: BANANA=1 and RUN_banana_RC=1 both
+# accounted rc0).
+KNOWN_SCALARS = (INT_SCALARS | SHA_SCALARS | set(MARKERS)
+                 | {"TEST_WASM_RC"} | set(RUN_RC_KEY.values()))
 # toFixed(1) rounding on both sides of a comparison.
 TOL = 0.15
 # The workflow emits runs in exactly this order (version/help loop
@@ -327,6 +342,11 @@ def parse(text):
                     f"duplicate scalar {key}={val} (first "
                     f"{scalars[key]}); refusing to let the later "
                     "row win silently")
+            if key not in KNOWN_SCALARS:
+                raise AccountError(
+                    f"unknown scalar {key}={val}; the workflow "
+                    "never emits it, refusing to print an "
+                    "invented row as provenance")
             if key in MARKERS and val != "1":
                 raise AccountError(
                     f"marker {key}={val}; the workflow only emits "
@@ -337,6 +357,11 @@ def parse(text):
                 raise AccountError(
                     f"scalar {key}={val!r} is not a non-negative "
                     "integer; broken evidence, not a reading")
+            if key in POSITIVE_SCALARS and int(val) == 0:
+                raise AccountError(
+                    f"scalar {key}=0; a size/count/rss row "
+                    "cannot be zero beside a run that executed "
+                    "what it measures, broken evidence")
             if key in SHA_SCALARS and not re.fullmatch(
                     r"[0-9a-f]{40}", val):
                 raise AccountError(
@@ -383,6 +408,15 @@ def parse(text):
     if "version" not in runs:
         raise AccountError("no default --version result line; "
                            "nothing to account")
+    # The workflow writes TEST_WASM_RC (pass, fail, or no-exe)
+    # before any Node run; a version result without it means the
+    # row was lost, and accounting would silently treat the
+    # backend suite status as verified (nonzero warns, missing
+    # used to say nothing).
+    if "TEST_WASM_RC" not in scalars:
+        raise AccountError(
+            "version result with no TEST_WASM_RC; the workflow "
+            "writes it before the runs, evidence row lost")
     for label in order:
         # A present result row implies the workflow also wrote
         # its RUN_*_RC and grepped its after-release snap (and,
@@ -752,9 +786,26 @@ def self_test():
     swapped[v_idx], swapped[h_idx] = swapped[h_idx], swapped[v_idx]
     expect_error("\n".join(swapped),
                  "help result before version result")
+    # Scalar provenance shape: unknown keys, zero size/count
+    # rows, and a lost TEST_WASM_RC refuse instead of accounting
+    # as provenance; a zero wall-second row still accounts.
+    expect_error("BANANA=1\n" + FIXTURE,
+                 "unknown scalar printed as provenance")
+    expect_error("RUN_banana_RC=1\n" + FIXTURE,
+                 "invented RUN rc scalar")
+    expect_error(FIXTURE.replace("WASM_BYTES=100479659",
+                                 "WASM_BYTES=0"),
+                 "zero WASM_BYTES beside a version run")
+    expect_error("RUNNER_NPROC=0\n" + FIXTURE,
+                 "zero RUNNER_NPROC")
+    expect_error(FIXTURE.replace("TEST_WASM_RC=0\n", ""),
+                 "TEST_WASM_RC row lost")
+    expect("FRONTEND_WALL_S=0" in account(
+        "FRONTEND_WALL_S=0\n" + FIXTURE),
+        "zero wall seconds still account")
     # Count pinned: the summary alone let a deleted expect
     # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
-    EXPECTED_CHECKS = 61
+    EXPECTED_CHECKS = 67
     if checks != EXPECTED_CHECKS:
         raise AssertionError(
             f"self-test check count {checks} != {EXPECTED_CHECKS}")

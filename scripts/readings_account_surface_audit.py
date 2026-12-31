@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Audit: readings-account's accounting surface, line by line.
 
-scripts/wasm-ci/readings-account.py (782 lines) is the probe
-workflow's readings judge.  Its 61-check --self-test is wired
+scripts/wasm-ci/readings-account.py (839 lines) is the probe
+workflow's readings judge.  Its 67-check --self-test is wired
 into ci.yml (readings_account_wiring_audit), but the self-test
 only sees its fixture: red probe 2026-12-31 showed TOL widened
 0.15 to 15.0, WASM_GZIP_BYTES/GLUE_BYTES dropped from
@@ -121,6 +121,15 @@ check("scalar shape bounds exact",
       has("val.isdigit() and len(val) <= 15")
       and src.count("int(val) <= 255") == 2
       and has('or val == "no-exe")'))
+check("scalar provenance shape refusals present",
+      has('"FRONTEND_MAX_RSS_KB", "SA_BYTES", "BACKEND_MAX_RSS_KB",')
+      and has("KNOWN_SCALARS = (INT_SCALARS | SHA_SCALARS | set(MARKERS)")
+      and has('if key not in KNOWN_SCALARS:')
+      and has('f"unknown scalar {key}={val}; the workflow "')
+      and has("if key in POSITIVE_SCALARS and int(val) == 0:")
+      and has('if "TEST_WASM_RC" not in scalars:')
+      and has('"version result with no TEST_WASM_RC; the workflow "')
+      and has("EXPECTED_CHECKS = 67"))
 check("dangling marker refusals present",
       has('"LIFTOFF_ONLY marker with no following "')
       and has('"MODULE_PROBE marker with no following "')
