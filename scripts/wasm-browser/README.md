@@ -63,7 +63,7 @@ messages through it (120s default timeout, timeoutMs query override).
 The worker flushes OPFS persist queue on the error path too, and the
 exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
-node scripts/wasm-browser/gate.test.mjs (60 checks).
+node scripts/wasm-browser/gate.test.mjs (63 checks).
 
 Worker protocol (browser-worker-protocol-static, 2026-12-30):
 protocol.mjs is the main-thread message boundary — every message
@@ -167,7 +167,7 @@ capped (1M chars), makeGate options are exact too (a typo'd expct
 refused instead of silently dropping the banner check), an OPFS flushError on the error path surfaces in
 the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
-node scripts/wasm-browser/gate.test.mjs (60 checks).
+node scripts/wasm-browser/gate.test.mjs (63 checks).
 
 Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
 wasm acquisition boundary. The worker used to check resp.ok only,
@@ -347,7 +347,7 @@ array carrying the needed fields/methods used to pass as proto,
 makeFs's fs, fs.files/dirs, start, the proto.handle action and
 the installWorker scope; all six now refuse by name with
 SA_BROWSER_WORKER, good shapes unchanged.
-node scripts/wasm-browser/worker-run.test.mjs (42 checks); gate
+node scripts/wasm-browser/worker-run.test.mjs (43 checks); gate
 43/43 with the protocolViolations verdict checks.
 
 Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):

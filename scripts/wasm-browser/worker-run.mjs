@@ -132,10 +132,13 @@ function checkStart(start) {
       JSON.stringify(start.terminal));
 }
 
-const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+// Positive like gate.mjs: contract.mjs refuses byteLength <= 0
+// and a real memory is at least one 64KiB page, so a linearMiB
+// dep returning 0 is a broken reading, not a stage to post.
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
 function checkMiB(v, where) {
   if (!isMiB(v))
-    refuse(where + " linearMiB must be a finite non-negative " +
+    refuse(where + " linearMiB must be a finite positive " +
       "number, got " + JSON.stringify(v));
   return v;
 }

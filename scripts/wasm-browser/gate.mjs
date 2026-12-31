@@ -52,7 +52,11 @@ const MESSAGE_KEYS = {
     "protocolViolations"],
 };
 const isCount = (v) => Number.isInteger(v) && v >= 0;
-const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+// Positive, not merely non-negative: contract.mjs refuses a
+// byteLength <= 0 buffer, and a real wasm memory is at least one
+// 64KiB page, so a 0 MiB reading is impossible evidence -- it used
+// to reconcile with itself (0 before, 0 after) and read BROWSER_OK.
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
 const show = (v) => {
   const s = JSON.stringify(v);
   return s === undefined ? String(v) : s.slice(0, 80);
@@ -136,7 +140,7 @@ export function makeGate(options = {}) {
             return fail(["instantiated before opfs-ok; stages out of order"]);
           if (!isMiB(msg.linearMiB))
             return fail(["instantiated.linearMiB must be a finite " +
-              "non-negative number, got " + show(msg.linearMiB)]);
+              "positive number, got " + show(msg.linearMiB)]);
           state.instantiated = true;
           state.linearBeforeMiB = msg.linearMiB;
           return null;
@@ -191,7 +195,7 @@ export function makeGate(options = {}) {
           for (const k of ["linearMiB", "linearBeforeMiB"])
             if (!isMiB(msg[k]))
               reasons.push("exit." + k + " must be a finite " +
-                "non-negative number, got " + show(msg[k]));
+                "positive number, got " + show(msg[k]));
           if (isMiB(msg.linearMiB) && isMiB(msg.linearBeforeMiB) &&
               msg.linearMiB < msg.linearBeforeMiB)
             reasons.push("exit.linearMiB " + msg.linearMiB +

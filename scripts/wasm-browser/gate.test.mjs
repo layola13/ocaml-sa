@@ -301,5 +301,26 @@ check("error with full worker-run shape still just fails on message", (() => {
     v.reasons[0].includes("boom");
 })());
 
+check("instantiated with zero linearMiB fails naming positive", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  const v = g.feed({ type: "instantiated", linearMiB: 0 });
+  return !v.ok && v.reasons.join().includes("positive");
+})());
+check("exit with zero memory readings fails, not reconciled green", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const v = g.feed({ ...exitOk, linearMiB: 0, linearBeforeMiB: 0 });
+  return !v.ok && v.reasons.join().includes("positive");
+})());
+check("one-page memory reading still passes", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  g.feed({ type: "instantiated", linearMiB: 0.0625 });
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  return g.feed({ ...exitOk, linearMiB: 0.0625,
+    linearBeforeMiB: 0.0625 }).ok;
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

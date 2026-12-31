@@ -390,5 +390,17 @@ for (const [name, makeFs] of [
     () => installWorker(scope, rest));
 }
 
+{
+  // A linearMiB dep returning 0 is an impossible reading (real
+  // memory is at least one page; contract.mjs refuses byteLength
+  // <= 0): terminal error naming positive, guest never runs.
+  const env = fakeEnv({ linearMiB: () => 0 });
+  const r = env.runner();
+  await r.onmessage({ data: start });
+  check("zero linearMiB refuses as terminal error, no guest",
+    types(env) === "opfs-ok,error" && env.calls.runMain === 0 &&
+    env.posted.at(-1).message.includes("positive"));
+}
+
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);
