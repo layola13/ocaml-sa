@@ -134,9 +134,35 @@ export function checkHostModule(mod) {
 
 // The created host is injected into instantiate; a non-object here
 // would fail inside glue without naming the host as the culprit.
+// Same exact shape the browser host-glue checkHost already
+// enforces: every value an extern function (the one data field,
+// _errno, numeric when present) and the core externs the guest
+// cannot start without all present, named when missing. This copy
+// used to check non-empty only, so a table with sys_exit as a
+// string, a single extern, or a string _errno passed here and
+// failed deep inside glue instantiation unnamed.
+const CORE_HOST_EXTERNS = [
+  "sys_exit", "sa_io_write_all", "sa_env_get", "sys_argc", "sys_argv",
+  "mmap", "sa_last_errno", "sa_fd_write", "sa_time_sleep_ns",
+];
 export function checkHost(host) {
   if (!isObj(host) || Object.keys(host).length === 0)
     throw ciFail("host", "makeOcamlSaHost returned no extern table");
+  const bad = Object.keys(host).filter((k) => k !== "_errno" &&
+    typeof host[k] !== "function");
+  if (bad.length)
+    throw ciFail("host", "host entries not extern functions: " +
+      bad.join(", "));
+  if (host._errno !== undefined &&
+      (typeof host._errno !== "number" ||
+       !Number.isFinite(host._errno)))
+    throw ciFail("host", "host._errno must be a finite number, got " +
+      JSON.stringify(host._errno));
+  const missing = CORE_HOST_EXTERNS.filter(
+    (k) => typeof host[k] !== "function");
+  if (missing.length)
+    throw ciFail("host", "host missing core externs: " +
+      missing.join(", "));
   return host;
 }
 

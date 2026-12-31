@@ -96,7 +96,27 @@ throwsCi(() => checkGlueModule({ instantiateSaWasm: () => {},
 ok(typeof checkHostModule({ makeOcamlSaHost: () => ({}) }) === "function",
   "host module passes");
 throwsCi(() => checkHostModule({}), "host", "host module without factory refuses");
-ok(checkHost({ sys_exit: () => {} }).sys_exit !== undefined, "host table passes");
+// checkHost exact like the browser host-glue copy: values are
+// extern functions (_errno numeric when present) and the core
+// externs are all there. A string sys_exit, a lone extern, or a
+// string _errno used to pass and fail unnamed inside glue.
+const coreHost = () => ({
+  sys_exit: () => {}, sa_io_write_all: () => {}, sa_env_get: () => {},
+  sys_argc: () => {}, sys_argv: () => {}, mmap: () => {},
+  sa_last_errno: () => {}, sa_fd_write: () => {},
+  sa_time_sleep_ns: () => {},
+});
+ok(checkHost(coreHost()).sys_exit !== undefined, "host table passes");
+ok(checkHost({ ...coreHost(), _errno: 9 })._errno === 9,
+  "numeric _errno passes");
+throwsCi(() => checkHost({ ...coreHost(), sys_exit: "yes" }), "host",
+  "non-function extern refuses");
+throwsCi(() => checkHost({ ...coreHost(), extra_junk: 1 }), "host",
+  "non-function extra entry refuses");
+throwsCi(() => checkHost({ sys_exit: () => {} }), "host",
+  "missing core externs refuse");
+throwsCi(() => checkHost({ ...coreHost(), _errno: "9" }), "host",
+  "string _errno refuses");
 throwsCi(() => checkHost({}), "host", "empty host table refuses");
 throwsCi(() => checkHost(null), "host", "null host refuses");
 
@@ -313,7 +333,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 139;
+const EXPECTED_CHECKS = 144;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
