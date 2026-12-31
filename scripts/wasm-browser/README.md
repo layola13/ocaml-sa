@@ -250,7 +250,12 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (33 checks).
+node scripts/wasm-browser/main.test.mjs (38 checks). startProbe
+options are exact too (browser-main-options-loud): a typo'd
+workerURL/maxLogLine used to destructure away and start with the
+default worker URL / log cap, null threw a raw TypeError and an
+array was accepted; unknown fields now refuse by name with
+SA_BROWSER_MAIN.
 
 Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
 is the guest lifecycle boundary, extracted from worker.mjs (now

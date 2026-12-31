@@ -18,7 +18,9 @@
 // unbounded in count.
 //
 // Rules, all refusing with SA_BROWSER_MAIN naming the stage, cause
-// kept: injected deps (log sink, Worker constructor, timers) are
+// kept: options are exact (a typo'd workerURL/maxLogLine used to
+// destructure away and start with defaults); injected deps (log
+// sink, Worker constructor, timers) are
 // shape-checked before anything starts; message formatting never
 // throws; exactly one verdict is shown, the timer is cleared and
 // the worker terminated exactly once on every terminal path
@@ -77,10 +79,26 @@ export function formatMessage(data) {
     : line;
 }
 
-export function startProbe({ search = "", log, WorkerCtor,
-  workerUrl = "./worker.mjs",
-  setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
-  maxLogLines = MAX_LOG_LINES } = {}) {
+const START_PROBE_OPTIONS = ["search", "log", "WorkerCtor",
+  "workerUrl", "setTimeoutFn", "clearTimeoutFn", "maxLogLines"];
+
+export function startProbe(options = {}) {
+  // Exact option shapes: a typo'd field (workerURL, maxLogLine)
+  // used to destructure away silently, so the probe started with
+  // the default worker URL / log cap instead of the caller's;
+  // null threw a raw TypeError with no code, an array was accepted.
+  if (!options || typeof options !== "object" ||
+      Array.isArray(options))
+    refuse("options must be an object, got " +
+      (options === null ? "null" : typeof options));
+  for (const k of Object.keys(options))
+    if (!START_PROBE_OPTIONS.includes(k))
+      refuse("unknown option " + JSON.stringify(k) +
+        "; known options are " + START_PROBE_OPTIONS.join(", "));
+  const { search = "", log, WorkerCtor,
+    workerUrl = "./worker.mjs",
+    setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+    maxLogLines = MAX_LOG_LINES } = options;
   if (typeof log !== "function")
     refuse("log must be a function, got " + typeof log);
   if (typeof WorkerCtor !== "function")

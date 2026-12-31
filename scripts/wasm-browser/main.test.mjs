@@ -25,7 +25,7 @@ function fakeEnv(extra = {}) {
     terminate() { this.terminated++; }
   }
   const env = {
-    search: "", lines, timers, FakeWorker,
+    search: "",
     log: (s) => lines.push(s),
     WorkerCtor: FakeWorker,
     setTimeoutFn: (fn, ms) => {
@@ -36,6 +36,14 @@ function fakeEnv(extra = {}) {
     clearTimeoutFn: (t) => { t.cleared = true; },
     ...extra,
   };
+  // Harness bookkeeping rides along non-enumerably so startProbe
+  // sees exactly the option fields (its unknown-option refusal
+  // would otherwise fire on lines/timers/FakeWorker).
+  Object.defineProperties(env, {
+    lines: { value: lines },
+    timers: { value: timers },
+    FakeWorker: { value: FakeWorker },
+  });
   return env;
 }
 const okStages = (w) => {
@@ -211,6 +219,17 @@ throwsMain("junk maxLogLines refuses",
   () => startProbe(fakeEnv({ maxLogLines: 0 })));
 throwsMain("junk search refuses",
   () => startProbe(fakeEnv({ search: 42 })));
+// Exact option shapes: a typo'd field must refuse by name instead
+// of destructuring away and starting with defaults.
+throwsMain("typo workerURL refuses",
+  () => startProbe(fakeEnv({ workerURL: "./evil.mjs" })));
+throwsMain("typo maxLogLine refuses",
+  () => startProbe(fakeEnv({ maxLogLine: 5 })));
+throwsMain("unknown option refuses",
+  () => startProbe(fakeEnv({ timoutMs: 5 })));
+throwsMain("null options refuses", () => startProbe(null));
+throwsMain("array options refuses",
+  () => startProbe(Object.assign([], fakeEnv())));
 throwsMain("null log element refuses", () => makeLogSink(null));
 throwsMain("element without textContent refuses",
   () => makeLogSink({}));
