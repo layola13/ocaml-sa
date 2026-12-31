@@ -22,7 +22,9 @@ Pinned, 2026-12-31:
   HTTPError branch returns the code and body, never swallows;
   main() checks the target commit exists first, then the tag
   guard block exactly (existing tag elsewhere stops, same tag
-  only prints), then the release POST body exactly with draft
+  only prints, a tag lookup that is neither 200 nor 404 stops
+  loud instead of POSTing against an unverified tag), then the
+  release POST body exactly with draft
   and prerelease both False, and failure stops loud;
 - push_inc: shebang and usage line exactly; repo and base
   exactly (layola13/ocaml-sa main path); the assert inventory
@@ -125,13 +127,19 @@ check("github_release tag guard block exact",
        "if existing != sha:",
        'raise SystemExit(f"tag {tag} already points at '
        '{existing}, not {sha}; refusing to move it")',
-       'print(f"tag {tag} already at {sha}")']
+       'print(f"tag {tag} already at {sha}")',
+       "elif status != 404:",
+       'raise SystemExit(f"tag check: GET git/ref/tags/{tag} '
+       '-> {status}: {data}; refusing to create a release '
+       'against an unverified tag")']
       == [l for l in code
           if "git/ref/tags" in l
           or ("existing" in l
               and not l.startswith("existing tag"))
           or "already at" in l
-          or l == "if status == 200:"])
+          or "unverified tag" in l
+          or l in ("if status == 200:",
+                   "elif status != 404:")])
 check("github_release release POST body exact, not draft",
       ['status, data = api("POST", f"/repos/{repo}/releases", {',
        '"tag_name": tag,',

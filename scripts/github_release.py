@@ -59,6 +59,13 @@ def main():
         if existing != sha:
             raise SystemExit(f"tag {tag} already points at {existing}, not {sha}; refusing to move it")
         print(f"tag {tag} already at {sha}")
+    elif status != 404:
+        # Only a definite 404 means the tag is absent. Any other
+        # answer (403, 5xx, ...) leaves the existing-tag question
+        # open, and POSTing anyway would create the release
+        # against a tag nobody verified -- the refuse-to-move
+        # guarantee above would be void exactly when it matters.
+        raise SystemExit(f"tag check: GET git/ref/tags/{tag} -> {status}: {data}; refusing to create a release against an unverified tag")
     status, data = api("POST", f"/repos/{repo}/releases", {
         "tag_name": tag,
         "target_commitish": sha,
