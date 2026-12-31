@@ -52,6 +52,39 @@ def main():
                          "<commit-sha> <notes-file> (got %d arguments)"
                          % (len(sys.argv) - 1))
     repo, tag, sha, notes_path = sys.argv[1:5]
+    # repo and tag are interpolated straight into API paths, so
+    # their shape is part of the endpoint: a repo with extra
+    # segments (layola13/ocaml-sa/../../heads/main) rewrites
+    # every call, and a tag like ../../heads/main makes the
+    # tag check below read the main branch ref instead -- the
+    # refuse-to-move guarantee would verify a different ref
+    # than the tag being created, then POST anyway.  A query
+    # or fragment spelling (?x=1, #...) likewise changes what
+    # the GET asks.  Refuse anything that is not exactly
+    # owner/repo and a plain ref name, before any API call.
+    owner, sep, name = repo.partition("/")
+    if not sep or "/" in name or not owner or not name \
+            or owner.startswith("-") or owner.endswith("-") \
+            or name in (".", "..") \
+            or any(c not in "abcdefghijklmnopqrstuvwxyz"
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+                   for c in owner) \
+            or any(c not in "abcdefghijklmnopqrstuvwxyz"
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+                   for c in name):
+        raise SystemExit(f"repo {repo!r} is not owner/repo; "
+                         "refusing to build API paths from it")
+    if not tag or tag.startswith(("-", ".", "/")) \
+            or tag.endswith((".", "/", ".lock")) \
+            or ".." in tag or "//" in tag or "@{" in tag \
+            or any(c not in "abcdefghijklmnopqrstuvwxyz"
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-"
+                   for c in tag) \
+            or any(part.startswith(".")
+                   or part.endswith(".lock")
+                   for part in tag.split("/")):
+        raise SystemExit(f"tag {tag!r} is not a plain ref name; "
+                         "refusing to build API paths from it")
     # The target must be a full commit sha, spelled out: a branch
     # name passes the existence check below just as well, and
     # target_commitish=<branch> would pin the tag to wherever the

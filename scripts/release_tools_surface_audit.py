@@ -31,7 +31,11 @@ Pinned, 2026-12-31:
   answer naming the requested sha, and the creation answer
   confirming tag_name with id and html_url present -- a 201
   naming another tag or a None url stops loud, never prints
-  success;
+  success; repo exactly owner/repo and tag a plain ref name,
+  both refused loud before the first api call -- extra repo
+  segments or a ../../heads/main tag would rewrite the API
+  paths so the tag check reads a different ref than the tag
+  being created;
 - push_inc: shebang and usage line exactly; repo and base
   exactly (layola13/ocaml-sa main path); the assert inventory
   exactly and in order (remote is parent, blob hash, tree
@@ -184,6 +188,24 @@ check("github_release args, sha shape and answers asserted loud",
       < code.index('if data.get("sha") != sha:')
       < code.index('if data.get("tag_name") != tag '
                      'or not data.get("id") \\'))
+check("github_release repo and tag shape refused before api",
+      'owner, sep, name = repo.partition("/")' in code
+      and 'if not sep or "/" in name or not owner or not name \\'
+          in code
+      and 'raise SystemExit(f"repo {repo!r} is not owner/repo; "'
+          in code
+      and 'if not tag or tag.startswith(("-", ".", "/")) \\'
+          in code
+      and 'or ".." in tag or "//" in tag or "@{" in tag \\'
+          in code
+      and 'raise SystemExit(f"tag {tag!r} is not a plain ref name; "'
+          in code
+      and code.index('owner, sep, name = repo.partition("/")')
+      < code.index('status, data = api("GET", '
+                    'f"/repos/{repo}/commits/{sha}")')
+      and code.index('if not tag or tag.startswith(("-", ".", "/")) \\')
+      < code.index('notes = open(notes_path, '
+                    'encoding="utf-8").read()'))
 
 push = read("scripts/push_inc.py")
 plines = push.splitlines()
