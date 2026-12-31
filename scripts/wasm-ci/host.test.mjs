@@ -45,6 +45,23 @@ throws(() => makeOcamlSaHost(fakeApi(), { terminal: 1 }), "terminal number");
 throws(() => makeOcamlSaHost(fakeApi(), { writeOut: null }), "writeOut null");
 throws(() => makeOcamlSaHost(fakeApi(), { writeErr: 0 }), "writeErr zero");
 ok(makeOcamlSaHost(fakeApi(), { terminal: false, writeOut: () => {}, writeErr: () => {} }), "terminal false good shape");
+// makeFs return table: a junk return used to Object.assign straight
+// into the host -- null/empty silently left the guest on the
+// in-memory FS (no persistence, no error), a string installed its
+// index keys, a non-function value overwrote a real extern.
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => null }), "makeFs null table");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({}) }), "makeFs empty table");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => { const a = []; a.sa_stat = () => 0n; return a; } }), "makeFs array table");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => "sa_stat" }), "makeFs string table");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stat: 42 }) }), "makeFs non-function extern");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stat: () => 0n, junk: 1 }) }), "makeFs mixed junk value");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: 0, sa_stat: () => 0n }) }), "makeFs _errno data field");
+{
+  // Good shape still overrides the in-memory FS wholesale.
+  const marker = () => 777n;
+  const h = makeOcamlSaHost(fakeApi(), { writeOut: () => {}, writeErr: () => {}, makeFs: () => ({ sa_stat: marker }) });
+  eq(h.sa_stat, marker, "makeFs good table overrides");
+}
 
 // Env: own-property only, set/remove real, caller object untouched.
 {
@@ -1448,7 +1465,7 @@ ok(makeOcamlSaHost(fakeApi(), { terminal: false, writeOut: () => {}, writeErr: (
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1329;
+const EXPECTED_CHECKS = 1337;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

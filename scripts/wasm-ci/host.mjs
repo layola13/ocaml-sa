@@ -1644,8 +1644,15 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // Browser FS override (scripts/wasm-browser/opfs-fs.mjs): when the
   // worker supplies makeFs, its externs replace the in-memory FS
   // above wholesale. Server/CI path passes no makeFs and is unchanged.
+  // The returned table is shape-checked here, at the assign point,
+  // with the same rules host-glue.mjs checkExterns enforces on the
+  // browser path: this face used to Object.assign whatever came
+  // back, so a null/empty return silently left the guest on the
+  // in-memory FS (files never persisted, no error), a string
+  // installed its index keys, and a non-function value overwrote a
+  // real extern to fail unnamed at first guest call.
   if (opts.makeFs) {
-    Object.assign(host, opts.makeFs({
+    const fsTable = opts.makeFs({
       mem, readStr, readBytes, allocDesc,
       setErrno: (e) => { host._errno = e; },
       writeOut, writeErr,
@@ -1653,7 +1660,18 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       sleepMs: opts.sleepMs,
       winsize: opts.winsize, terminal: !!opts.terminal,
       umask: () => fileUmask,
-    }));
+    });
+    if (!fsTable || typeof fsTable !== "object" || Array.isArray(fsTable))
+      throw new TypeError("makeOcamlSaHost: opts.makeFs must return an externs object, got " +
+        (fsTable === null ? "null" : Array.isArray(fsTable) ? "array" : typeof fsTable));
+    const fsKeys = Object.keys(fsTable);
+    if (fsKeys.length === 0)
+      throw new TypeError("makeOcamlSaHost: opts.makeFs returned an empty externs table; refusing to run the guest against the in-memory FS");
+    const fsBad = fsKeys.filter((k) => typeof fsTable[k] !== "function");
+    if (fsBad.length)
+      throw new TypeError("makeOcamlSaHost: opts.makeFs externs not functions: " +
+        fsBad.join(", "));
+    Object.assign(host, fsTable);
   }
 
   for (const n of ["sa_time_instant_ns","sa_time_cpu_ns","sa_time_unix_ns","sa_time_sleep_ns","sa_crypto_random_bytes","sa_env_get","sa_signal_pending","sa_modstate_get_u64","sa_modstate_set_u64","mmap","mprotect","memset","memmove","memcmp"]) {
