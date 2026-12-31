@@ -44,7 +44,61 @@ function refuse(message, cause) {
   if (cause !== undefined) e.cause = cause;
   throw e;
 }
-const errText = (e) => String(e && e.message || e);
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+// U+0085/U+2028/U+2029 as \uXXXX literals: JSON.stringify
+// leaves those three unescaped, so a refused name, key, kind or
+// error message carrying one used to put a raw line-break
+// character into the refusal, forging a fresh log line for
+// splitlines()-style consumers (query.mjs caliber).
+const escapeLineBreaks = (s) => s.replace(/[\u0085\u2028\u2029]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular preload cap or
+// winsize return (or a throwing toJSON) used to escape raw
+// with no SA_BROWSER_OPFS code, masking the refusal it was
+// formatting; the same shape in an entry name, getSize()
+// return or entry kind was swallowed by the preload walk's
+// outer catch into a generic walk failure; a Symbol read as
+// "undefined" (or vanished from the winsize object), and a
+// huge name/key/kind entered the message unbounded. The
+// replacer names nested BigInt/Symbol/function values instead
+// of throwing on the first and dropping the rest
+// (browser-opfs-fs-refuse-value-format-funnel, same caliber
+// as query.mjs / protocol.mjs / host-glue.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundChars(escapeLineBreaks(s));
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
+// Error text that never throws and is bounded: a hostile
+// error's throwing message getter used to leak out of the
+// refusal reporting it (masked as a generic walk failure),
+// and a huge or line-break-carrying message entered raw.
+function errText(e) {
+  let s;
+  try {
+    if (e && typeof e.message === "string" && e.message) s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
+  }
+  return boundChars(escapeLineBreaks(s));
+}
 
 function needSyncHandle(ah, stage) {
   // typeof [] is "object": an array carrying the six methods is
@@ -67,12 +121,12 @@ function needSyncHandle(ah, stage) {
 function needSegment(name, stage) {
   if (typeof name !== "string" || name === "" || name === "." ||
       name === ".." || name.includes("/") || name.includes("\0"))
-    refuse(stage + ": invalid entry name " + JSON.stringify(name));
+    refuse(stage + ": invalid entry name " + describeValue(name));
   return name;
 }
 function needSizeValue(size, stage) {
   if (!Number.isSafeInteger(size) || size < 0)
-    refuse(stage + ": getSize() returned " + JSON.stringify(size) +
+    refuse(stage + ": getSize() returned " + describeValue(size) +
       ", not a non-negative integer; refusing to allocate by it");
   return size;
 }
@@ -147,7 +201,7 @@ export class BrowserFs {
     for (const k of Object.keys(opts))
       if (!["maxFileBytes", "maxTotalBytes", "maxEntries",
           "maxDepth"].includes(k))
-        refuse("preload opts has unknown field " + JSON.stringify(k) +
+        refuse("preload opts has unknown field " + describeValue(k) +
           "; only maxFileBytes/maxTotalBytes/maxEntries/maxDepth " +
           "are read");
     // A NaN/negative cap compares false against every size and
@@ -155,7 +209,7 @@ export class BrowserFs {
     const cap = (name, dflt) => {
       const v = opts[name] ?? dflt;
       if (!Number.isSafeInteger(v) || v < 0)
-        refuse("preload opts." + name + " is " + JSON.stringify(v) +
+        refuse("preload opts." + name + " is " + describeValue(v) +
           ", not a non-negative integer cap");
       return v;
     };
@@ -226,7 +280,7 @@ export class BrowserFs {
           pendingFiles.get(p).data = data;
         } else {
           refuse("preload " + p + ": unknown entry kind " +
-            JSON.stringify(entry.kind) +
+            describeValue(entry.kind) +
             "; refusing to guess file or directory");
         }
       }
@@ -1052,7 +1106,7 @@ export class BrowserFs {
             !Number.isSafeInteger(ws.rows) ||
             ws.cols < 1 || ws.cols > 65535 ||
             ws.rows < 1 || ws.rows > 65535)
-          refuse("winsize() returned " + JSON.stringify(ws) +
+          refuse("winsize() returned " + describeValue(ws) +
             "; refusing to wrap it into u16 fields");
         const view = dv();
         view.setUint16(Number(out), ws.rows, true);

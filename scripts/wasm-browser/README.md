@@ -39,8 +39,18 @@ created during the run queue an async persist drained by flushAsync()
 after main returns. Symlinks/hard links refuse loudly (ENOSYS, OPFS
 has none), NONBLOCK open refuses EINVAL, O_PATH gives a metadata fd.
 host.mjs takes opts.makeFs for this override; the server/CI path
-passes none and is unchanged. Self-test with a fake OPFS tree:
-node scripts/wasm-browser/opfs-fs.test.mjs (680 checks).
+passes none and is unchanged. Refusal messages format the refused
+value through a never-throwing bounded describeValue
+(browser-opfs-fs-refuse-value-format-funnel): bare JSON.stringify
+on a BigInt/circular preload cap or winsize return (or a throwing
+toJSON) used to escape raw with no SA_BROWSER_OPFS code, the same
+shapes in an entry name, getSize() return or entry kind were
+masked as a generic walk failure, a Symbol read as undefined (or
+vanished from the winsize object), a huge name/key/kind entered
+unbounded, and U+0085/U+2028/U+2029 entered raw forging log lines;
+errText is likewise never-throwing, bounded and line-break-escaped.
+Self-test with a fake OPFS tree:
+node scripts/wasm-browser/opfs-fs.test.mjs (711 checks).
 
 Sleep (2026-12-30, Cluster117 shape): guest poll-class sleeps are a
 fixed 10ms and go through the glue syncDelay (cap 50ms, sleep.mjs);
@@ -258,7 +268,7 @@ silent drop; write handles close in finally, short writes and
 persisted-size mismatch refuse, remove tolerates only
 NotFoundError, and queued ops with no preloaded root refuse
 instead of reporting persisted. Self-test:
-node scripts/wasm-browser/opfs-fs.test.mjs (680 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (711 checks).
 
 OPFS extern boundary (browser-opfs-fs-extern-static, 2026-12-30):
 the extern surface itself is validated the same way. Dup/dup2/
@@ -285,7 +295,7 @@ to the path the queued remove deletes, and the cwd follows a
 renamed ancestor (removing the cwd refuses). /dev/urandom is
 actually openable (its read branch was unreachable) and fills in
 65536-byte getRandomValues chunks. Self-test:
-node scripts/wasm-browser/opfs-fs.test.mjs (680 checks).
+node scripts/wasm-browser/opfs-fs.test.mjs (711 checks).
 
 Host/glue injection (browser-host-glue-static, 2026-12-30):
 host-glue.mjs validates what crosses the boundary when the entry

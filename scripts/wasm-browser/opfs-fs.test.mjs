@@ -788,5 +788,119 @@ for (const bad of [-1, 1.5, NaN]) {
   }
 }
 
+
+// Refuse-value format funnel (browser-opfs-fs-refuse-value-
+// format-funnel): refusal messages used to format the refused
+// entry name, getSize() return, preload opts key/cap, entry
+// kind and winsize return with bare JSON.stringify, and error
+// text with bare String(e.message). BigInt/circular/throwing-
+// toJSON caps and winsize returns escaped raw with no
+// SA_BROWSER_OPFS code; the same shapes in name/size/kind were
+// masked as a generic walk failure; Symbols read as undefined
+// (or vanished from winsize); huge values entered unbounded;
+// U+0085/U+2028/U+2029 entered raw and forged log lines; a
+// throwing message getter masked the failure it reported.
+// Every shape below must refuse coded, bounded, single-line.
+{
+  const circ = {}; circ.self = circ;
+  const throwJson = { toJSON() { throw new Error("toJSON boom"); } };
+  const dirOf = (entries) => ({ kind: "directory", name: "",
+    async *values() { yield* entries; } });
+  const fileEntry = (name, handleFn, kind = "file") =>
+    ({ kind, name, createSyncAccessHandle: handleFn });
+  const goodHandle = (size) => async () => ({ truncate() {},
+    write() {}, read() { return size; }, flush() {},
+    getSize: () => size, close() {} });
+  const refuseCase = async (label, fn, needle) => {
+    let e = null;
+    try { await fn(); } catch (err) { e = err; }
+    ok(e && e.code === "SA_BROWSER_OPFS" &&
+      e.message.length < 700 &&
+      !/[\u0085\u2028\u2029]/.test(e.message) &&
+      e.message.includes(needle),
+      "opfs funnel " + label + " got=" +
+        (e ? (e.code || "no-code") + " len=" + e.message.length +
+          " " + e.message.slice(0, 90) : "no throw"));
+  };
+  const fresh = () => new BrowserFs();
+  await refuseCase("opts huge key",
+    () => fresh().preloadOpfs(dirOf([]), { ["x".repeat(5000)]: 1 }),
+    "truncated");
+  await refuseCase("opts NEL key",
+    () => fresh().preloadOpfs(dirOf([]), { ["a\u0085b"]: 1 }),
+    "\\u0085");
+  for (const [label, v, needle] of [
+      ["cap BigInt", 10n, "10n"], ["cap circular", circ, "object"],
+      ["cap Symbol", Symbol("s"), '"symbol"'],
+      ["cap throwing toJSON", throwJson, "object"],
+      ["cap huge string", "y".repeat(5000), "truncated"],
+      ["cap U+2028 string", "a\u2028b", "\\u2028"]])
+    await refuseCase(label,
+      () => fresh().preloadOpfs(dirOf([]), { maxFileBytes: v }),
+      needle);
+  for (const [label, name, needle] of [
+      ["name BigInt", 10n, "10n"],
+      ["name Symbol", Symbol("s"), '"symbol"'],
+      ["name circular", circ, "invalid entry name object"],
+      ["name huge slash", "z".repeat(5000) + "/x", "truncated"],
+      ["name NEL slash", "a\u0085/x", "\\u0085"]])
+    await refuseCase(label, () => fresh().preloadOpfs(
+      dirOf([fileEntry(name, goodHandle(0))])), needle);
+  for (const [label, size, needle] of [
+      ["size BigInt", 10n, "10n"],
+      ["size Symbol", Symbol("s"), '"symbol"'],
+      ["size circular", circ, "getSize() returned object"],
+      ["size throwing toJSON", throwJson, "getSize() returned object"],
+      ["size huge string", "y".repeat(5000), "truncated"]])
+    await refuseCase(label, () => fresh().preloadOpfs(
+      dirOf([fileEntry("f.txt", goodHandle(size))])), needle);
+  for (const [label, kind, needle] of [
+      ["kind BigInt", 10n, "10n"],
+      ["kind Symbol", Symbol("s"), '"symbol"'],
+      ["kind huge", "k".repeat(5000), "truncated"],
+      ["kind U+2029", "a\u2029b", "\\u2029"]])
+    await refuseCase(label, () => fresh().preloadOpfs(
+      dirOf([fileEntry("f.txt", goodHandle(0), kind)])), needle);
+  const evilErr = {};
+  Object.defineProperty(evilErr, "message",
+    { get() { throw new Error("getter boom"); } });
+  await refuseCase("error throwing message getter",
+    () => fresh().preloadOpfs(dirOf([fileEntry("f.txt",
+      async () => { throw evilErr; })])),
+    "createSyncAccessHandle failed");
+  await refuseCase("error huge message",
+    () => fresh().preloadOpfs(dirOf([fileEntry("f.txt",
+      async () => { throw new Error("e".repeat(5000)); })])),
+    "truncated");
+  await refuseCase("error NEL message",
+    () => fresh().preloadOpfs(dirOf([fileEntry("f.txt",
+      async () => { throw new Error("a\u0085BROWSER_OK"); })])),
+    "\\u0085");
+  const winsizeCase = (ws) => () => {
+    const mem = new ArrayBuffer(4096);
+    const h = fresh().externs({
+      mem: () => new Uint8Array(mem), readStr: () => "",
+      readBytes: () => new Uint8Array(0), allocDesc: () => 0n,
+      setErrno: () => {}, writeOut: () => {}, writeErr: () => {},
+      readStdin: () => new Uint8Array(0), unreadStdin: () => {},
+      terminal: true, winsize: () => ws });
+    h.sa_term_winsize(1000001, 64);
+  };
+  const circWs = { cols: 0, rows: 24 }; circWs.self = circWs;
+  for (const [label, ws, needle] of [
+      ["winsize BigInt cols", { cols: 10n, rows: 24 }, '"10n"'],
+      ["winsize circular", circWs, "object"],
+      ["winsize Symbol cols", { cols: Symbol("s"), rows: 24 },
+        '"symbol"'],
+      ["winsize huge cols", { cols: "c".repeat(5000), rows: 24 },
+        "truncated"],
+      ["winsize NEL cols", { cols: "a\u0085b", rows: 24 },
+        "\\u0085"],
+      ["winsize throwing toJSON",
+        { cols: 0, rows: 24, toJSON() { throw new Error("tj"); } },
+        "object"]])
+    await refuseCase(label, winsizeCase(ws), needle);
+}
+
 console.log("opfs-fs self-test: " + (checks - fails) + "/" + checks + " checks passed");
 if (fails) process.exit(1);
