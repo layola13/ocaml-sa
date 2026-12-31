@@ -160,6 +160,7 @@ function childDeath(child) {
 
 async function waitForPort(userDataDir, child, deadline, chromeErr) {
   const portFile = path.join(userDataDir, "DevToolsActivePort");
+  let lastTorn = null;
   while (Date.now() < deadline) {
     const death = childDeath(child);
     if (death) {
@@ -180,10 +181,21 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
       // a missing page target (red probe 2026-12-31: port
       // 70000, refusal at the 8s deadline). Number() also
       // accepts 0x/1e4/+123 spellings Chrome never writes.
-      // Refusing at once is safe against a torn write: any
-      // prefix of Chrome's own content is empty (still
-      // waiting, above), decimal digits forming a value no
-      // larger than the real port, or digits plus the path.
+      // A torn write is not safe to judge, though: Chrome's
+      // file is port, newline, ws path, so a poll that catches
+      // the write mid-flight reads a digit prefix of the real
+      // port with no newline yet ("46" of 46177) -- a valid
+      // in-range port, just the wrong one. Returning it sent
+      // pageTarget to dial the prefix port until the deadline
+      // and refuse "no page target on CDP port 46", never
+      // re-reading the completed file (red probe 2027-01-01).
+      // No newline means not written yet: keep waiting, and
+      // name the torn content if the deadline passes on it.
+      if (!content.includes("\n")) {
+        lastTorn = content;
+        await sleep(100);
+        continue;
+      }
       const [port] = content.split("\n");
       const n = /^[0-9]+$/.test(port) ? Number(port) : NaN;
       if (n >= 1 && n <= 65535) return n;
@@ -196,6 +208,10 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
     await sleep(100);
   }
   refuse("chrome CDP port never appeared in " + userDataDir +
+    (lastTorn !== null
+      ? "; DevToolsActivePort held only the unterminated " +
+        describeValue(lastTorn)
+      : "") +
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 

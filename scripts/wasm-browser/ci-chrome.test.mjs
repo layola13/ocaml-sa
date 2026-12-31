@@ -667,5 +667,95 @@ try {
   }
 }
 
+// waitForPort judged a torn DevToolsActivePort write as the
+// port itself: Chrome's file is port/newline/path, so a poll
+// mid-write reads a digit prefix ("46" of 46177, no newline)
+// -- in range, just wrong -- and pageTarget then dialed the
+// prefix port until the deadline, never re-reading the
+// completed file (ci-chrome-cdp-port-torn-write). No newline
+// must read as not-written-yet; content that never terminates
+// must refuse near the deadline naming what it held.
+{
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const tornDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-torn-"));
+  try {
+    const fakeHead = "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n";
+    const torn = path.join(tornDir, "fake-torn.sh");
+    fs.writeFileSync(torn, fakeHead +
+      "printf '%s' \"$(printf '%s' \"$CDP_PORT\" | cut -c1-2)\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 0.6\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(torn, 0o755);
+    const verdict = await runChromeGate(
+      { url: "http://127.0.0.1:8901/", chrome: torn,
+        timeoutMs: 10000 });
+    ok(verdict.ok === true,
+      "torn port prefix waits for the completed file");
+    const stuck = path.join(tornDir, "fake-stuck.sh");
+    fs.writeFileSync(stuck, fakeHead +
+      "printf '46' > \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(stuck, 0o755);
+    const t0 = Date.now();
+    let msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: stuck, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("unterminated") && msg.includes("46"),
+      "unterminated port file refuses naming it, got " + msg);
+    ok(ms >= 1500 && ms < 6000,
+      "unterminated port file refuses near deadline, took " +
+      ms + "ms");
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(tornDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
