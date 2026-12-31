@@ -1431,4 +1431,13 @@ throws(() => makeOcamlSaHost(fakeApi(), { sleepMs: 1 }), "sleepMs not function")
   }
 }
 
+
+// Count pinned: a deleted check must fail loudly, not shrink
+// the n/n summary silently (red probe 2026-12-31: entry
+// 85 -> 84 still exited 0; the browser tests pin counts
+// via README, these three had no pin anywhere).
+const EXPECTED_CHECKS = 1320;
+if (n !== EXPECTED_CHECKS)
+  throw new Error("check count " + n + " != EXPECTED_CHECKS "
+    + EXPECTED_CHECKS);
 console.log("host " + n + "/" + n + " ok");

@@ -263,4 +263,13 @@ throwsCi(() => checkStreamProbeOutput(
   "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
   "stream-probe", "non-finite-scale child reading refuses");
 
+
+// Count pinned: a deleted check must fail loudly, not shrink
+// the n/n summary silently (red probe 2026-12-31: entry
+// 85 -> 84 still exited 0; the browser tests pin counts
+// via README, these three had no pin anywhere).
+const EXPECTED_CHECKS = 122;
+if (n !== EXPECTED_CHECKS)
+  throw new Error("check count " + n + " != EXPECTED_CHECKS "
+    + EXPECTED_CHECKS);
 console.log("run-mem-lib.test " + n + "/" + n + " PASS");

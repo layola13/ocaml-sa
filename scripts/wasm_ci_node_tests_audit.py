@@ -18,7 +18,11 @@ Pinned, 2026-12-31:
 - the *.test.mjs roster in scripts/wasm-ci is exactly the
   three named tests, each ending in its n/n summary line,
   so a new test file cannot land unwired and a summary
-  cannot quietly stop reporting the count;
+  cannot quietly stop reporting the count; each test also
+  pins EXPECTED_CHECKS (85/1320/122) guarded before the
+  summary, because the n/n alone let a deleted check shrink
+  the gate silently (entry 85 -> 84 exited 0, red probe
+  2026-12-31);
 - ci.yml sets up Node 24 exactly once (setup-node@v4,
   same major as the probe workflow) before the Static
   audits step, and that step runs each test exactly once
@@ -73,6 +77,26 @@ for name in roster:
     text = read(os.path.join("scripts", "wasm-ci", name))
     check("%s summary line exact" % name,
           text.rstrip("\n").splitlines()[-1] == SUMMARIES[name])
+
+# Check counts pinned in each test (2026-12-31): the n/n summary
+# alone let a deleted check shrink the gate silently -- entry
+# 85 -> 84 still exited 0 in the red probe.  The browser tests
+# pin counts via README; these three pin EXPECTED_CHECKS in
+# file, guarded before the summary, and the values are pinned
+# here so lowering one to match a deletion is a visible edit.
+EXPECTED_CHECKS = {
+    "entry.test.mjs": 85,
+    "host.test.mjs": 1320,
+    "run-mem-lib.test.mjs": 122,
+}
+for name in roster:
+    text = read(os.path.join("scripts", "wasm-ci", name))
+    check("%s EXPECTED_CHECKS pinned" % name,
+          ("const EXPECTED_CHECKS = %d;" % EXPECTED_CHECKS[name])
+          in text
+          and "if (n !== EXPECTED_CHECKS)" in text
+          and text.index("if (n !== EXPECTED_CHECKS)")
+          < text.index(SUMMARIES[name]))
 
 for subject in ("host.mjs", "run-mem.mjs", "stream-probe.mjs",
                 "run-mem-lib.mjs"):

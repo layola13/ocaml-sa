@@ -256,4 +256,13 @@ ok(r.status === 2, "stream-probe no file rc 2, got " + r.status);
 r = runProbe(["FILE", "extra"], EMPTY_WASM);
 ok(r.status === 2, "stream-probe extra arg rc 2, got " + r.status);
 
+
+// Count pinned: a deleted check must fail loudly, not shrink
+// the n/n summary silently (red probe 2026-12-31: entry
+// 85 -> 84 still exited 0; the browser tests pin counts
+// via README, these three had no pin anywhere).
+const EXPECTED_CHECKS = 85;
+if (n !== EXPECTED_CHECKS)
+  throw new Error("check count " + n + " != EXPECTED_CHECKS "
+    + EXPECTED_CHECKS);
 console.log("entry.test ok " + n + "/" + n);
