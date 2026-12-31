@@ -475,7 +475,7 @@ is the dependency-free CDP driver: it polls the page log for the
 one verdict line and exits 0 only on BROWSER_OK (1 on
 BROWSER_FAIL, 2 when Chrome/CDP/timeout breaks the harness, so a
 missing browser never reads as a guest result). Self-test:
-node scripts/wasm-browser/ci-chrome.test.mjs (68 checks).
+node scripts/wasm-browser/ci-chrome.test.mjs (70 checks).
 
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
 net externs (no fake success), Chrome BROWSER_OK run (wired into

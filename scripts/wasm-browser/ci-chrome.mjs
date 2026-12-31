@@ -232,7 +232,8 @@ function dialableWsUrl(v) {
   } catch { return false; }
 }
 
-async function pageTarget(port, deadline, child, chromeErr) {
+async function pageTarget(port, deadline, child, chromeErr,
+    preferWsUrl = null) {
   let lastBadWsUrl = null;
   let lastListCause = null;
   while (Date.now() < deadline) {
@@ -290,14 +291,28 @@ async function pageTarget(port, deadline, child, chromeErr) {
         }
         if (Array.isArray(targets)) {
           lastListCause = null;
+          let firstDialable = null;
           for (const t of targets) {
             if (!t || t.type !== "page") continue;
-            if (dialableWsUrl(t.webSocketDebuggerUrl)) return t;
+            if (dialableWsUrl(t.webSocketDebuggerUrl)) {
+              // On a refresh the current target wins while it
+              // is still listed: a transport failure can be a
+              // busy page main thread, and switching to some
+              // other listed page (a blank tab answers evaluate
+              // with an empty log, no transport error) would
+              // strand the gate polling the wrong page. Only
+              // a current target gone from the list is dead.
+              if (t.webSocketDebuggerUrl === preferWsUrl)
+                return t;
+              if (firstDialable === null) firstDialable = t;
+              continue;
+            }
             // Skip the bad entry, keep looking in this list
             // and in later polls: the list may still settle.
             if (typeof t.webSocketDebuggerUrl === "string")
               lastBadWsUrl = t.webSocketDebuggerUrl;
           }
+          if (firstDialable !== null) return firstDialable;
         } else if (targets !== null) {
           lastListCause = "non-array JSON " +
             describeValue(targets);
@@ -467,10 +482,11 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
     const port = await Promise.race([
       waitForPort(userDataDir, child, deadline, () => chromeErr),
       spawnError]);
-    const page = await pageTarget(port, deadline, child,
+    let page = await pageTarget(port, deadline, child,
       () => chromeErr);
     let lastLog = "";
     let lastTransportError = "";
+    let lastRefreshError = "";
     while (Date.now() < deadline) {
       const death = childDeath(child);
       if (death) {
@@ -495,12 +511,39 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
           "document.getElementById('log')?.textContent ?? ''",
           attemptMs);
         lastTransportError = "";
+        lastRefreshError = "";
       } catch (e) {
         if (!e || !e.cdpTransport)
           refuse(String(e && e.message || e) +
             "; page log tail: " + logTail(lastLog) +
             "; chrome stderr tail: " + logTail(chromeErr));
         lastTransportError = e.message;
+        // The page target can die under the gate (closed or
+        // replaced while navigating): Chrome then lists a new
+        // page target, but the gate used to retry the dead
+        // webSocketDebuggerUrl until the deadline and refuse
+        // as a bare evaluate error, never re-reading the list
+        // (red probe 2027-01-01: dead target first, live one
+        // listed from 800ms, refusal at the 6000ms deadline
+        // after exactly one /json/list hit). Re-discover on
+        // transport failure, briefly: the current target is
+        // kept while still listed (pageTarget preferWsUrl),
+        // a list with no page yet is not a refusal -- keep
+        // the old target and let the loop recheck death and
+        // deadline -- and the refresh cause rides the final
+        // refusal so an empty list is named, not silent.
+        if (Date.now() < deadline) {
+          try {
+            page = await pageTarget(port,
+              Math.min(deadline, Date.now() + 600), child,
+              () => chromeErr, page.webSocketDebuggerUrl);
+            lastRefreshError = "";
+          } catch (re) {
+            lastRefreshError = String(re && re.message || re)
+              .replace(/^ci-chrome: /, "")
+              .split("; chrome stderr tail:")[0];
+          }
+        }
       }
       const verdict = verdictFromLog(lastLog);
       if (verdict) return { ...verdict, log: lastLog };
@@ -510,6 +553,9 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
     refuse("no BROWSER_OK/BROWSER_FAIL within " + timeoutMs +
       "ms" + (lastTransportError
         ? "; last CDP evaluate error: " + lastTransportError
+        : "") +
+      (lastRefreshError
+        ? "; last page-target refresh: " + lastRefreshError
         : "") +
       "; page log tail: " + logTail(lastLog) +
       "; chrome stderr tail: " + logTail(chromeErr));
