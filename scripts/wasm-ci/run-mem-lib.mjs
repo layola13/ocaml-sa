@@ -10,8 +10,24 @@
 // loudly with SA_WASM_CI naming the stage; nothing falls back to a
 // different mode, a default knob, or a guessed reading.
 
+// Line boundaries as the accountant sees them: readings-account.py
+// splits the log with Python splitlines(), which also breaks on
+// U+0085 (NEL), U+2028 and U+2029, not just CR/LF. A producer-side
+// class covering only C0 controls let those three through in guest
+// output, thrown messages and guest args, where the accountant
+// then read the text after them as a fresh, unprefixed log line --
+// a forged [result]/[mem] evidence line. Every boundary check and
+// single-lining below uses this full class.
+const LINE_BREAK_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
+const LINE_BREAKS_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
+
 export function ciFail(stage, message, cause) {
-  const e = new Error("SA_WASM_CI " + stage + ": " + message);
+  // Messages embed operator/guest strings (env values, paths, host
+  // keys) and are printed into the same log the accountant parses;
+  // a line boundary inside one would forge an evidence line, so
+  // the message itself is single-lined here, once.
+  const e = new Error("SA_WASM_CI " + stage + ": " +
+    String(message).replace(LINE_BREAKS_RE, " "));
   e.code = "SA_WASM_CI";
   e.stage = stage;
   if (cause !== undefined) e.cause = cause;
@@ -62,7 +78,7 @@ function checkGuestArg(a) {
   // The [result] line is one line and readings-account.py splits it
   // on " inputMode="; a guest arg carrying either would forge or
   // break the evidence line.
-  if (/[\u0000-\u001f\u007f]/.test(a) ||
+  if (LINE_BREAK_RE.test(a) ||
       /(^| )(inputMode|exit)=/.test(a))
     throw ciFail("args", "guest argument " + JSON.stringify(a) +
       " contains a control character or a result-line field token");
@@ -74,7 +90,7 @@ export function parseRunMemArgs(argv) {
   if (!Array.isArray(argv) || argv.length < 2)
     throw ciFail("args", "usage: run-mem.mjs DIR GUEST_ARG... (e.g. --version)");
   const [dir, ...guestArgs] = argv;
-  if (typeof dir !== "string" || dir.length === 0 || /[\u0000-\u001f\u007f]/.test(dir))
+  if (typeof dir !== "string" || dir.length === 0 || LINE_BREAK_RE.test(dir))
     throw ciFail("args", "DIR must be a non-empty path string");
   return { dir, guestArgs: guestArgs.map(checkGuestArg) };
 }
@@ -85,7 +101,7 @@ export function parseStreamProbeArgs(argv) {
   if (!Array.isArray(argv) || argv.length !== 1)
     throw ciFail("args", "usage: stream-probe.mjs FILE.wasm (exactly one file)");
   const [file] = argv;
-  if (typeof file !== "string" || file.length === 0 || /[\u0000-\u001f\u007f]/.test(file))
+  if (typeof file !== "string" || file.length === 0 || LINE_BREAK_RE.test(file))
     throw ciFail("args", "FILE.wasm must be a non-empty path string");
   return { file };
 }
@@ -258,7 +274,7 @@ export function thrownMessage(e) {
   // with an embedded newline/CR could forge an evidence line.
   const raw = isObj(e) && typeof e.message === "string" && e.message.length > 0
     ? e.message : String(e);
-  const s = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  const s = raw.replace(LINE_BREAKS_RE, " ").trim();
   return s.length > 0 ? s : "(empty throw)";
 }
 
@@ -348,12 +364,13 @@ export function formatResultLine(f) {
   return parts.join(" ");
 }
 
-// One physical line, always: a message carrying newlines (or a
-// bare CR, which Python's universal-newline reading also splits
-// on) could forge a [result]/[mem] evidence line in the log the
-// accountant parses. Control characters become spaces.
+// One physical line, always: a message carrying a line boundary
+// (CR/LF, or the U+0085/U+2028/U+2029 boundaries Python's
+// splitlines also splits on) could forge a [result]/[mem]
+// evidence line in the log the accountant parses. Boundaries
+// become spaces.
 export function singleLine(s) {
-  return String(s).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return String(s).replace(LINE_BREAKS_RE, " ").trim();
 }
 
 // Stage wrapper for the harness's own steps (imports, compile,
@@ -396,7 +413,7 @@ export function maxRssMiB(resourceUsage, platform) {
 // concatenate onto guest text. CR and CRLF both end a line.
 export function createLinePrefixer(prefix, write) {
   if (typeof prefix !== "string" || prefix.length === 0 ||
-      /[\u0000-\u001f\u007f]/.test(prefix))
+      LINE_BREAK_RE.test(prefix))
     throw ciFail("guest-out", "line prefix must be a plain string");
   if (typeof write !== "function")
     throw ciFail("guest-out", "line prefixer needs a write function");
@@ -406,7 +423,7 @@ export function createLinePrefixer(prefix, write) {
     write(chunk) {
       if (typeof chunk !== "string")
         throw ciFail("guest-out", "guest output chunk is not a string");
-      pending += chunk.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+      pending += chunk.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/g, " ");
       for (;;) {
         const m = /\r\n|\r|\n/.exec(pending);
         if (!m) break;

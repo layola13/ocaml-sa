@@ -51,6 +51,8 @@ throwsCi(() => parseRunMemArgs(["/tmp/b"]), "args", "no guest arg refuses");
 throwsCi(() => parseRunMemArgs(["", "--version"]), "args", "empty dir refuses");
 throwsCi(() => parseRunMemArgs(["b", ""]), "args", "empty guest arg refuses");
 throwsCi(() => parseRunMemArgs(["b", "--ver\nsion"]), "args", "newline guest arg refuses");
+throwsCi(() => parseRunMemArgs(["b", "--version\u2028x"]), "args",
+  "U+2028 guest arg refuses (Python splitlines boundary)");
 throwsCi(() => parseRunMemArgs(["b", "x inputMode=module"]), "args",
   "result-separator guest arg refuses");
 throwsCi(() => parseRunMemArgs(["b", "--version", "inputMode=bytes"]), "args",
@@ -256,6 +258,20 @@ ok(singleLine("a\n[result] guest=x\rb") === "a [result] guest=x b",
   "singleLine breaks forged lines");
 ok(thrownMessage(new Error("boom\n[result] guest=--version")) ===
   "boom [result] guest=--version", "thrown message single-lined");
+// Python splitlines() also breaks on U+0085/U+2028/U+2029: those
+// boundaries must not survive single-lining, or the accountant
+// reads the text after them as a fresh unprefixed evidence line.
+ok(singleLine("a\u0085b\u2028[result] guest=x\u2029c") ===
+  "a b [result] guest=x c", "singleLine breaks unicode line boundaries");
+ok(thrownMessage(new Error("boom\u2028[result] guest=--version")) ===
+  "boom [result] guest=--version", "thrown U+2028 single-lined");
+{
+  let err = null;
+  try { parseFlagEnv({ STREAM_PROBE: "1\u2028[result] guest=x" }, "STREAM_PROBE"); }
+  catch (e) { err = e; }
+  ok(err && !/[\u0085\u2028\u2029]/.test(err.message),
+    "ciFail message carries no unicode line boundary");
+}
 ok(stageError("instantiate", new Error("bad\nline")).message ===
   "SA_WASM_CI instantiate: bad line", "stage error names stage, one line");
 const ciErr = stageError("glue", Object.assign(new Error("x"),
@@ -317,6 +333,17 @@ throwsCi(() => createLinePrefixer("", () => {}), "guest-out",
   "empty prefix refuses");
 throwsCi(() => createLinePrefixer("[g]\n", () => {}), "guest-out",
   "newline prefix refuses");
+throwsCi(() => createLinePrefixer("[g]\u2029", () => {}), "guest-out",
+  "U+2029 prefix refuses");
+{
+  const [out, w] = collect();
+  const p = createLinePrefixer("[guest] ", w);
+  p.write("hi\u2029[result] guest=--version inputMode=bytes exit=0\n");
+  p.flush();
+  ok(out.length === 1 && out[0].startsWith("[guest] ") &&
+    !/[\u0085\u2028\u2029]/.test(out[0]),
+    "guest U+2029 cannot forge an unprefixed evidence line");
+}
 throwsCi(() => createLinePrefixer("[g] ", null), "guest-out",
   "missing write refuses");
 throwsCi(() => createLinePrefixer("[g] ", () => {}).write(42), "guest-out",
@@ -417,7 +444,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 170;
+const EXPECTED_CHECKS = 176;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
