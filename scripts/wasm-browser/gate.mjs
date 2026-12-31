@@ -27,6 +27,11 @@
 // BROWSER_OK, the same false green the gate exists to refuse.
 // Stderr stays unordered: protocol-violation warnings legitimately
 // post before the stages and never satisfy the expectation.
+// Message key sets are exact per type too: an exit carrying
+// protocolViolation (one letter short) used to drop the violation
+// count silently and read BROWSER_OK, and unknown keys on any
+// message were ignored. The sets below are what worker-run.mjs
+// actually posts; a future field must be added here deliberately.
 import { validateWinsize } from "./protocol.mjs";
 
 const DEFAULT_MAX_OUTPUT_CHARS = 1000000;
@@ -36,6 +41,16 @@ function badOptions(message) {
     { code: "SA_BROWSER_GATE" });
 }
 
+const MESSAGE_KEYS = {
+  "opfs-ok": ["type", "probe", "winsize", "fsFiles", "fsDirs"],
+  "instantiated": ["type", "linearMiB"],
+  "stdout": ["type", "s"],
+  "stderr": ["type", "s"],
+  "exit": ["type", "rc", "linearMiB", "linearBeforeMiB",
+    "persisted", "protocolViolations"],
+  "error": ["type", "message", "persisted", "flushError",
+    "protocolViolations"],
+};
 const isCount = (v) => Number.isInteger(v) && v >= 0;
 const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const show = (v) => {
@@ -86,6 +101,16 @@ export function makeGate(options = {}) {
       if (!msg || typeof msg !== "object" || Array.isArray(msg) ||
           typeof msg.type !== "string")
         return fail(["malformed worker message: " + show(msg)]);
+      const knownKeys = MESSAGE_KEYS[msg.type];
+      if (knownKeys) {
+        const unknown = Object.keys(msg)
+          .filter((k) => !knownKeys.includes(k));
+        if (unknown.length)
+          return fail([msg.type + " message with unknown key(s) " +
+            unknown.map(show).join(", ") + "; known keys are " +
+            knownKeys.join(", ") +
+            "; refusing to ignore a possibly typo'd field"]);
+      }
       switch (msg.type) {
         case "opfs-ok": {
           if (state.opfsOk)
@@ -142,6 +167,11 @@ export function makeGate(options = {}) {
               "integer, got " + show(msg.persisted));
           else if (msg.persisted !== undefined)
             state.persisted = msg.persisted;
+          if (msg.protocolViolations !== undefined &&
+              !isCount(msg.protocolViolations))
+            reasons.push("error.protocolViolations must be a " +
+              "non-negative integer, got " +
+              show(msg.protocolViolations));
           // The worker flushes OPFS on the error path and posts a
           // flush failure here; it used to vanish from the verdict.
           if (msg.flushError !== undefined && msg.flushError !== null) {

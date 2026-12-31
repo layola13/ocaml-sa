@@ -255,5 +255,51 @@ check("array opfs-ok message fails, opfsOk stays false", (() => {
     v.reasons.join().includes("malformed");
 })());
 
+// Exact key sets per message type: a typo'd field must not vanish.
+check("exit with typo'd protocolViolation fails, count not dropped", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const { protocolViolations, ...rest } = exitOk;
+  const v = g.feed({ ...rest, protocolViolation: 3 });
+  return !v.ok && v.reasons.join().includes("protocolViolation");
+})());
+check("unknown key on opfs-ok fails naming it", (() => {
+  const v = version().feed({ ...opfsOk, evil: 1 });
+  return !v.ok && v.reasons.join().includes("evil");
+})());
+check("unknown key on instantiated fails naming it", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  const v = g.feed({ ...instantiated, evil: 1 });
+  return !v.ok && v.reasons.join().includes("evil");
+})());
+check("unknown key on stdout fails naming it",
+  !stages(version()).feed({ type: "stdout", s: "x", evil: 1 }).ok);
+check("unknown key on stderr fails naming it",
+  !stages(version()).feed({ type: "stderr", s: "x", evil: 1 }).ok);
+check("unknown key on exit fails naming it", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "opencode v2.6.6\n" });
+  const v = g.feed({ ...exitOk, evil: 1 });
+  return !v.ok && v.reasons.join().includes("evil");
+})());
+check("unknown key on error fails naming it", (() => {
+  const v = version().feed({ type: "error", message: "boom",
+    persisted: 0, flushError: null, protocolViolations: 0, evil: 1 });
+  return !v.ok && v.reasons.join().includes("evil");
+})());
+check("error with junk protocolViolations names the field", (() => {
+  const v = version().feed({ type: "error", message: "boom",
+    persisted: 0, flushError: null, protocolViolations: "many" });
+  return !v.ok &&
+    v.reasons.join().includes("error.protocolViolations");
+})());
+check("error with full worker-run shape still just fails on message", (() => {
+  const v = version().feed({ type: "error", message: "boom",
+    persisted: 0, flushError: null, protocolViolations: 2 });
+  return !v.ok && v.reasons.length === 1 &&
+    v.reasons[0].includes("boom");
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);
