@@ -68,7 +68,12 @@ Pinned, 2026-12-31:
 - typed distribution counts every reason per site;
 - typed record shape: torn JSON, non-object, string reasons
   and hit-with-reasons refused by file:line, plan.exec null
-  (a producer shape) displays instead of crashing;
+  (a producer shape) displays instead of crashing; hit is the
+  producer's exact equivalence (no reasons and a plan), so a
+  denied hit, a repeated reason, line/col outside the source
+  and a non-string plan.close are refused too, and an empty
+  or unreadable census dies loud instead of reporting 0 sites
+  like a clean program;
 - typed main arguments exact (census, --previous, --root,
   --only), only-filter applied to current and previous,
   rule/enabled line, sites/units/hits/fallbacks/plans line,
@@ -306,10 +311,19 @@ check("typed R10 increment signs and deltas exact",
 check("typed record shape refused by file and line, exec null legal",
       "def _check_record(path, lineno, r):" in tcode
       and 'bad("has reasons that is not a list of strings")' in tcode
-      and 'bad("claims hit with reasons or without a plan")' in tcode
+      and 'bad("claims hit with reasons or without a plan, or denies "' in tcode
       and "for lineno, line in enumerate(f, 1):" in tcode
       and "_check_record(path, lineno, r)" in tcode
       and any("census line is not JSON" in l for l in tcode))
+check("typed hit equivalence, dedup reasons, bounds, empty census loud",
+      'if r["hit"] != (not r["reasons"] and plan is not None):' in tcode
+      and 'if len(set(r["reasons"])) != len(r["reasons"]):' in tcode
+      and 'bad("repeats a reason")' in tcode
+      and 'if r["line"] < 1 or r["col"] < 0:' in tcode
+      and 'bad("has plan.close that is not a list of strings")' in tcode
+      and "if not sites:" in tcode
+      and any("census has no records" in l for l in tcode)
+      and any("cannot read census" in l for l in tcode))
 check("README scripts index lists this audit",
       "scripts/spawn_census_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",

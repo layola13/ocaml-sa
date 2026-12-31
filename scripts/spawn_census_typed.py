@@ -54,9 +54,16 @@ def _check_record(path, lineno, r):
                       ("hit", lambda v: type(v) is bool)):
         if field not in r or not ok(r[field]):
             bad("has no valid %s" % field)
+    if r["line"] < 1 or r["col"] < 0:
+        bad("has line/col outside the source it names")
     if not isinstance(r.get("reasons"), list) \
             or not all(isinstance(x, str) for x in r["reasons"]):
         bad("has reasons that is not a list of strings")
+    # The producer deduplicates reasons as it collects them, so a
+    # repeated reason is a torn record; counting it would make one
+    # site read as two in the distribution the review trusts.
+    if len(set(r["reasons"])) != len(r["reasons"]):
+        bad("repeats a reason")
     plan = r.get("plan", "missing")
     if plan is not None:
         if not isinstance(plan, dict):
@@ -64,8 +71,9 @@ def _check_record(path, lineno, r):
         if not isinstance(plan.get("stdio"), list) \
                 or not all(isinstance(x, str) for x in plan["stdio"]):
             bad("has plan.stdio that is not a list of strings")
-        if not isinstance(plan.get("close"), list):
-            bad("has plan.close that is not a list")
+        if not isinstance(plan.get("close"), list) \
+                or not all(isinstance(x, str) for x in plan["close"]):
+            bad("has plan.close that is not a list of strings")
         if plan.get("cwd") is not None \
                 and not isinstance(plan.get("cwd"), str):
             bad("has plan.cwd that is neither null nor a string")
@@ -80,13 +88,24 @@ def _check_record(path, lineno, r):
                                     and isinstance(exe.get("kind"), str)):
             bad("has plan.exec that is neither null nor an object "
                 "with a kind")
-    if r["hit"] and (r["reasons"] or plan is None):
-        bad("claims hit with reasons or without a plan")
+    # The producer defines hit as exactly (no reasons and a plan),
+    # so the converse is corruption too: hit=false beside empty
+    # reasons and a plan counts as a fallback no reason explains,
+    # and the distribution silently loses the site.
+    if r["hit"] != (not r["reasons"] and plan is not None):
+        bad("claims hit with reasons or without a plan, or denies "
+            "a hit its reasons and plan make")
 
 
 def load(path):
     sites = {}
-    with open(path) as f:
+    try:
+        f = open(path)
+    except OSError as e:
+        raise SystemExit("%s: cannot read census (%s); refusing to "
+                         "report numbers for a file that is not there"
+                         % (path, e.strerror or e))
+    with f:
         for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line:
@@ -108,6 +127,13 @@ def load(path):
                 print("warning: site %s recorded twice, differently" % (key,),
                       file=sys.stderr)
             sites[key] = r
+    if not sites:
+        # An empty file is indistinguishable from a warm or torn
+        # run that never reached the recognizer; reporting 0 sites
+        # would read as a clean program in the review table.
+        raise SystemExit("%s: census has no records; an empty file "
+                         "cannot tell a fork-free program from a run "
+                         "that never reached the recognizer" % path)
     return sorted(sites.values(), key=lambda r: (r["file"], r["line"], r["col"]))
 
 
