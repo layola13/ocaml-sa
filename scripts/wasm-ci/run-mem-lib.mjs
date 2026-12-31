@@ -292,30 +292,65 @@ export function parseMainRc(rc) {
   return checkExitInt(rc, "main");
 }
 
+// Reading a property off a thrown value can itself throw (a
+// hostile or broken getter on message/exitCode/code): the read
+// must not escape raw with no SA_WASM_CI code and mask the
+// failure it was classifying (wasm-ci-thrown-message-funnel).
+// Returns { ok, value }; ok=false means the getter threw.
+function readProp(e, name) {
+  try { return { ok: true, value: e[name] }; }
+  catch { return { ok: false, value: undefined }; }
+}
+
 // sys_exit throw shape: exitCode property, or the glue-wrapped
 // "... exit N" message (property lost in wrapping). Returns null
 // when the throw carries no exit code at all; the caller reports
-// that as a failed run, never as exit 0.
+// that as a failed run, never as exit 0. An unreadable
+// exitCode/message getter is a malformed throw shape and
+// refuses by name (harness exit 2), never a raw getter escape.
 export function parseThrownExit(e) {
-  if (isObj(e) && e.exitCode !== undefined) {
-    if (typeof e.exitCode === "bigint") return parseMainRc(e.exitCode);
-    return checkExitInt(e.exitCode, "main");
-  }
-  const msg = isObj(e) && typeof e.message === "string" ? e.message : null;
-  if (msg !== null) {
-    const m = /(?:^|\s)exit (-?[0-9]+)\s*$/.exec(msg);
-    if (m) return checkExitInt(Number(m[1]), "main");
+  if (isObj(e)) {
+    const ec = readProp(e, "exitCode");
+    if (!ec.ok)
+      throw ciFail("main", "thrown exitCode is unreadable (getter threw)");
+    if (ec.value !== undefined) {
+      if (typeof ec.value === "bigint") return parseMainRc(ec.value);
+      return checkExitInt(ec.value, "main");
+    }
+    const msg = readProp(e, "message");
+    if (!msg.ok)
+      throw ciFail("main", "thrown message is unreadable (getter threw)");
+    if (typeof msg.value === "string") {
+      const m = /(?:^|\s)exit (-?[0-9]+)\s*$/.exec(msg.value);
+      if (m) return checkExitInt(Number(m[1]), "main");
+    }
   }
   return null;
 }
 
 export function thrownMessage(e) {
-  // Single line: callers embed this in a [mem] line, and a message
-  // with an embedded newline/CR could forge an evidence line.
-  const raw = isObj(e) && typeof e.message === "string" && e.message.length > 0
-    ? e.message : String(e);
+  // Never throws, bounded, single line: callers embed this in a
+  // [mem] line and print it as the harness refusal, so a throwing
+  // message getter, a null-prototype object (String() throws), a
+  // throwing toString, or a 5000-char message must not escape
+  // raw, forge an evidence line, or flood the log unbounded
+  // (wasm-ci-thrown-message-funnel, describeValue caliber).
+  let raw = null;
+  if (isObj(e)) {
+    const msg = readProp(e, "message");
+    if (msg.ok && typeof msg.value === "string" && msg.value.length > 0)
+      raw = msg.value;
+  }
+  if (raw === null) {
+    try { raw = String(e); } catch { raw = null; }
+  }
+  if (raw === null) raw = "(unreadable " + typeof e + " throw)";
   const s = raw.replace(LINE_BREAKS_RE, " ").trim();
-  return s.length > 0 ? s : "(empty throw)";
+  if (s.length === 0) return "(empty throw)";
+  return s.length > MAX_DESCRIBE_CHARS
+    ? s.slice(0, MAX_DESCRIBE_CHARS) +
+      "...[truncated " + s.length + " chars]"
+    : s;
 }
 
 // Third element: the reading cannot be zero. A wasm linear
@@ -418,7 +453,12 @@ export function singleLine(s) {
 // can exit 2 (harness broke) instead of a bare stack whose exit
 // code is indistinguishable from the guest exiting nonzero.
 export function stageError(stage, e) {
-  if (isObj(e) && e.code === "SA_WASM_CI") return e;
+  // code read through readProp: a throwing code getter used to
+  // escape raw here, before the stage could name itself.
+  if (isObj(e)) {
+    const code = readProp(e, "code");
+    if (code.ok && code.value === "SA_WASM_CI") return e;
+  }
   return ciFail(stage, singleLine(thrownMessage(e)) || "(no message)", e);
 }
 export async function runStage(stage, fn) {

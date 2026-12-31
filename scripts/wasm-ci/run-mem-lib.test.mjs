@@ -286,6 +286,41 @@ catch (e) { asyncErr = e; }
 ok(asyncErr && asyncErr.stage === "compile-streaming", "async stage wraps failure");
 ok(await runStage("x", async () => 9) === 9, "async stage passes value");
 
+// Thrown-value funnel (wasm-ci-thrown-message-funnel): reading
+// message/exitCode/code off a thrown value can itself throw, and
+// String() throws on a null-prototype object -- both used to
+// escape raw with no SA_WASM_CI code, masking the failure being
+// classified; a 5000-char message entered the log unbounded.
+const getterThrow = (prop, extra = {}) => {
+  const o = { ...extra };
+  Object.defineProperty(o, prop, { get() { throw new Error("getter boom"); } });
+  return o;
+};
+ok(thrownMessage(getterThrow("message")) === "[object Object]",
+  "throwing message getter does not escape thrownMessage");
+ok(thrownMessage(Object.create(null)) === "(unreadable object throw)",
+  "null-prototype throw named, String() escape closed");
+ok(thrownMessage({ toString() { throw new Error("ts boom"); } }) ===
+  "(unreadable object throw)", "throwing toString does not escape");
+ok(thrownMessage(Symbol("x")) === "Symbol(x)", "symbol throw named");
+ok(thrownMessage(new Error("x".repeat(5000))).length === 525 &&
+  thrownMessage(new Error("x".repeat(5000))).includes("[truncated 5000 chars]"),
+  "huge thrown message bounded with truncation note");
+throwsCi(() => parseThrownExit(getterThrow("exitCode")), "main",
+  "throwing exitCode getter refuses by name");
+throwsCi(() => parseThrownExit(getterThrow("message")), "main",
+  "throwing message getter refuses by name in exit parse");
+ok(parseThrownExit(getterThrow("message", { exitCode: 0 })) === 0,
+  "exitCode wins without touching a throwing message getter");
+ok(stageError("glue", getterThrow("code")).message ===
+  "SA_WASM_CI glue: [object Object]",
+  "throwing code getter wrapped, stage still named");
+ok(stageError("glue", Object.create(null)).message ===
+  "SA_WASM_CI glue: (unreadable object throw)",
+  "null-prototype throw wrapped by stage");
+ok(stageError("glue", new Error("y".repeat(5000))).message.length === 542,
+  "stage message bounded for huge thrown message");
+
 ok(maxRssMiB({ maxRSS: 102400 }, "linux") === 100, "linux maxRSS KiB to MiB");
 ok(maxRssMiB({ maxRSS: 104857600 }, "darwin") === 100, "darwin maxRSS bytes to MiB");
 throwsCi(() => maxRssMiB({ maxRSS: 1 }, "win32"), "account",
@@ -498,7 +533,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 192;
+const EXPECTED_CHECKS = 203;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

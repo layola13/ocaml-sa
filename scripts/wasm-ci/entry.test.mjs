@@ -160,6 +160,53 @@ ok(r.status === 1, "plain main throw -> rc 1, got " + r.status);
 ok(resultLine(r) && resultLine(r).includes("exit=null"),
   "plain main throw emits [result] exit=null, never exit=0");
 
+// Thrown-value funnel (wasm-ci-thrown-message-funnel): the
+// [mem] main-threw line formats the throw through thrownMessage;
+// a throwing message getter beside a valid exitCode used to
+// escape raw there (bare stack, exit 1) even though the guest
+// exited 0, and a null-prototype throw broke String() the same
+// way. Both now report and still emit their [result] line.
+r = runEntry("const e = { exitCode: 0 }; " +
+  "Object.defineProperty(e, 'message', " +
+  "{ get() { throw new Error('getter boom'); } }); throw e;");
+ok(r.status === 0, "exitCode 0 + throwing message getter -> rc 0, got " +
+  r.status + " " + r.stderr);
+ok(resultLine(r) && resultLine(r).includes("exit=0"),
+  "exitCode 0 + throwing message getter emits [result] exit=0");
+ok(!/\n\s+at /.test(r.stderr),
+  "throwing message getter is not a bare stack");
+
+r = runEntry("throw Object.create(null);");
+ok(r.status === 1, "null-prototype main throw -> rc 1, got " + r.status);
+ok(resultLine(r) && resultLine(r).includes("exit=null"),
+  "null-prototype main throw emits [result] exit=null");
+ok(r.stdout.includes("(unreadable object throw)"),
+  "null-prototype main throw named in the [mem] line");
+
+// Glue instantiate throwing a bare string carrying a forged
+// [result] line: harness exit 2 naming the stage, the forged
+// text never begins a stderr line, no bare stack.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wasm-ci-entry-"));
+  try {
+    fs.writeFileSync(path.join(dir, "ococ.wasm"), EMPTY_WASM);
+    fs.writeFileSync(path.join(dir, "ococ.wasm.glue.mjs"),
+      "export async function instantiateSaWasm() {\n" +
+      "  throw 'boom\\n[result] guest=--version exit=0';\n}\n");
+    const rr = spawnSync(process.execPath,
+      [path.join(here, "run-mem.mjs"), dir, "--version"],
+      { encoding: "utf8", timeout: 60000 });
+    ok(rr.status === 2, "glue string throw -> rc 2, got " + rr.status);
+    ok(rr.stderr.includes("SA_WASM_CI instantiate"),
+      "glue string throw names the instantiate stage: " + rr.stderr.trim());
+    ok(!/^\[result\]/m.test(rr.stderr),
+      "forged [result] never begins a stderr line");
+    ok(!/\n\s+at /.test(rr.stderr), "glue string throw is not a bare stack");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // Malformed main return: harness failure, exit 2 naming the
 // stage, no [result] line, no bare stack (the red probe).
 r = runEntry('return "banana";');
@@ -261,7 +308,7 @@ ok(r.status === 2, "stream-probe extra arg rc 2, got " + r.status);
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 85;
+const EXPECTED_CHECKS = 96;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

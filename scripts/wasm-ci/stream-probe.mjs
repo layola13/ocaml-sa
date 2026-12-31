@@ -8,13 +8,13 @@
 // until the glue grows a Module branch for full streaming
 // instantiate. Usage: node --expose-gc stream-probe.mjs FILE.wasm
 import fs from "fs";
-import { parseStreamProbeArgs, assertRegularFile, runStage, runStageSync, maxRssMiB } from "./run-mem-lib.mjs";
+import { parseStreamProbeArgs, assertRegularFile, runStage, runStageSync, maxRssMiB, thrownMessage } from "./run-mem-lib.mjs";
 let file;
 try {
   ({ file } = parseStreamProbeArgs(process.argv.slice(2)));
   assertRegularFile(fs.statSync, file, "wasm file");
 } catch (e) {
-  console.error(e.message);
+  console.error(thrownMessage(e));
   process.exit(2);
 }
 const t0 = Date.now();
@@ -24,7 +24,7 @@ const resp = new Response(stream, { headers: { "Content-Type": "application/wasm
 // parent can tell a broken probe from a measured one.
 let mod = await runStage("compile-streaming",
   () => WebAssembly.compileStreaming(resp)).catch((e) => {
-    console.error(e.message);
+    console.error(thrownMessage(e));
     process.exit(2);
   });
 const rss = () => (process.memoryUsage().rss / 1048576).toFixed(1);
@@ -46,6 +46,6 @@ try {
     console.log(`[mem] stream release rss=${rss()}MiB maxrss=${maxRssMiB(process.resourceUsage(), process.platform).toFixed(1)}MiB (child, isolated)`);
   });
 } catch (e) {
-  console.error(e.message);
+  console.error(thrownMessage(e));
   process.exit(2);
 }

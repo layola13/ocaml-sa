@@ -27,12 +27,17 @@ try {
   assertRegularFile(fs.statSync, path.join(dir, "ococ.wasm"), "ococ.wasm");
   assertRegularFile(fs.statSync, path.join(dir, "ococ.wasm.glue.mjs"), "glue");
 } catch (e) {
-  console.error(e.message);
+  console.error(thrownMessage(e));
   process.exit(2);
 }
 // Harness failures (imports, compile, instantiate) exit 2 naming
 // the stage, distinct from the guest exiting nonzero (exit 1).
-const harnessFail = (e) => { console.error(e.message); process.exit(2); };
+// thrownMessage, never e.message: a raw host-factory throw
+// (string, null, throwing message getter, forged [result]
+// line in the message) must print as one bounded line,
+// not escape as a bare stack or read as undefined
+// (wasm-ci-thrown-message-funnel).
+const harnessFail = (e) => { console.error(thrownMessage(e)); process.exit(2); };
 const stageSync = (stage, fn) => {
   try { return runStageSync(stage, fn); } catch (e) { harnessFail(e); }
 };
@@ -130,14 +135,13 @@ const guestOut = createLinePrefixer("[guest] ",
   (s) => process.stdout.write(s));
 const guestErr = createLinePrefixer("[guest-err] ",
   (s) => process.stderr.write(s));
-let host;
-try {
-  host = checkHost(makeOcamlSaHost(() => api, {
-    argv: ["ococ", ...guestArgs], env,
-    writeOut: (s) => guestOut.write(s),
-    writeErr: (s) => guestErr.write(s),
-  }));
-} catch (e) { harnessFail(e); }
+// The factory call itself is a harness stage: its raw throw
+// used to reach harnessFail unwrapped, unnamed by any stage.
+const host = stageSync("host", () => checkHost(makeOcamlSaHost(() => api, {
+  argv: ["ococ", ...guestArgs], env,
+  writeOut: (s) => guestOut.write(s),
+  writeErr: (s) => guestErr.write(s),
+})));
 const t0 = Date.now();
 api = await runStage("instantiate",
   () => glue.instantiateSaWasm(moduleProbe ? wasmModule : bytes, host, capabilities))
