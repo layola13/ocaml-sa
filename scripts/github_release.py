@@ -47,12 +47,35 @@ def api(method, path, body=None):
 
 
 def main():
+    if len(sys.argv) != 5:
+        raise SystemExit("usage: github_release.py owner/repo v0.1.1 "
+                         "<commit-sha> <notes-file> (got %d arguments)"
+                         % (len(sys.argv) - 1))
     repo, tag, sha, notes_path = sys.argv[1:5]
+    # The target must be a full commit sha, spelled out: a branch
+    # name passes the existence check below just as well, and
+    # target_commitish=<branch> would pin the tag to wherever the
+    # branch head happens to be when the POST lands -- the exact
+    # opposite of the explicit target commit this script promises.
+    # A short sha is refused for the same reason: it names a
+    # prefix, not the commit the caller verified.
+    if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        raise SystemExit(f"target {sha!r} is not a full 40-hex commit "
+                         "sha; refusing to pin a tag to a branch name "
+                         "or a short prefix")
     notes = open(notes_path, encoding="utf-8").read()
-    # The target commit has to exist on the remote first.
+    # The target commit has to exist on the remote first, and the
+    # answer has to be that commit: a 200 naming some other sha
+    # means the check verified a different commit than the one
+    # the tag would point at.
     status, data = api("GET", f"/repos/{repo}/commits/{sha}")
     if status != 200:
         raise SystemExit(f"target commit check: GET commits/{sha} -> {status}: {data}")
+    if data.get("sha") != sha:
+        raise SystemExit(f"target commit check: GET commits/{sha} answered "
+                         f"sha {data.get('sha')!r}, not the requested "
+                         "commit; refusing to create a release against "
+                         "an unverified target")
     status, data = api("GET", f"/repos/{repo}/git/ref/tags/{tag}")
     if status == 200:
         existing = data.get("object", {}).get("sha")
@@ -76,6 +99,15 @@ def main():
     })
     if status not in (200, 201):
         raise SystemExit(f"release creation failed: POST releases -> {status}: {json.dumps(data, ensure_ascii=False)}")
+    # A 201 whose answer names another tag, or carries no id/url,
+    # is not evidence this release exists where the caller thinks:
+    # printing it as success would send the caller to a None url
+    # for a release nobody verified.
+    if data.get("tag_name") != tag or not data.get("id") \
+            or not data.get("html_url"):
+        raise SystemExit(f"release creation answer does not confirm tag "
+                         f"{tag}: POST releases -> {status}: "
+                         f"{json.dumps(data, ensure_ascii=False)}")
     print(f"release {tag} -> {data.get('html_url')} (id {data.get('id')}, target {sha})")
 
 

@@ -25,7 +25,13 @@ Pinned, 2026-12-31:
   only prints, a tag lookup that is neither 200 nor 404 stops
   loud instead of POSTing against an unverified tag), then the
   release POST body exactly with draft
-  and prerelease both False, and failure stops loud;
+  and prerelease both False, and failure stops loud; exactly
+  four arguments, a full 40-hex target sha (a branch name or
+  short prefix is refused, never pinned), the commit-check
+  answer naming the requested sha, and the creation answer
+  confirming tag_name with id and html_url present -- a 201
+  naming another tag or a None url stops loud, never prints
+  success;
 - push_inc: shebang and usage line exactly; repo and base
   exactly (layola13/ocaml-sa main path); the assert inventory
   exactly and in order (remote is parent, blob hash, tree
@@ -163,6 +169,18 @@ check("github_release creation failure stops loud",
           '{json.dumps(data, ensure_ascii=False)}")' in code
       and 'print(f"release {tag} -> {data.get(\'html_url\')} '
           '(id {data.get(\'id\')}, target {sha})")' in code)
+check("github_release args, sha shape and answers asserted loud",
+      "if len(sys.argv) != 5:" in code
+      and 'if len(sha) != 40 or any(c not in '
+          '"0123456789abcdef" for c in sha):' in code
+      and 'if data.get("sha") != sha:' in code
+      and 'if data.get("tag_name") != tag or not data.get("id") \\'
+          in code
+      and 'or not data.get("html_url"):' in code
+      and code.index("if len(sys.argv) != 5:")
+      < code.index('if data.get("sha") != sha:')
+      < code.index('if data.get("tag_name") != tag '
+                     'or not data.get("id") \\'))
 
 push = read("scripts/push_inc.py")
 plines = push.splitlines()
