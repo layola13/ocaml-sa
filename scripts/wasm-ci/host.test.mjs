@@ -1536,11 +1536,70 @@ throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: () => 0 }) })
     "stub path log bounded, no raw U+2028");
 }
 
+
+// Diagnostic log surface: [fs] lines interpolated the guest
+// path raw (forged log lines via NL/U+2028, raw ESC, a 200k
+// path made a 200k log line), unknown opts/makeFs refusal
+// names joined raw and unbounded (200 junk keys = 22k chars),
+// a throwing log sink broke the guest call being logged, and
+// a huge-BigInt range refusal printed every digit.
+{
+  const api = fakeApi(); const err = [];
+  const h = makeOcamlSaHost(api, { writeOut: () => {},
+    writeErr: (t) => err.push(t) });
+  h.sa_std_fs_exists(...put(api, "/x\n[result] forged\u2028\x1b[31m"));
+  const line = err.join("");
+  ok(line.endsWith("\n") && !line.slice(0, -1).includes("\n")
+    && !line.includes("\u2028") && !line.includes("\x1b"),
+    "fs exists log single-line escaped");
+  err.length = 0;
+  h.sa_std_fs_exists(...put(api, "/" + "a".repeat(200000)));
+  ok(err.join("").length < 700, "fs exists huge path log bounded");
+  err.length = 0;
+  h.sa_fs_create_dir_mode(...put(api, "/d\nforged", 2048), 0o755n);
+  ok(!err.join("").slice(0, -1).includes("\n"),
+    "fs mkdir log single-line");
+  const grab = (fn) => { try { fn(); } catch (e) { return e; } return null; };
+  let e = grab(() => makeOcamlSaHost(fakeApi(),
+    { ["k".repeat(5000) + "\u2028forged"]: 1 }));
+  ok(!!e && e.message.length < 800 && !e.message.includes("\u2028"),
+    "unknown opts huge key bounded escaped");
+  e = grab(() => makeOcamlSaHost(fakeApi(), { makeFs: () =>
+    Object.fromEntries(Array.from({ length: 200 },
+      (_, i) => ["bad" + i + "x".repeat(100), () => 0n])) }));
+  ok(!!e && e.message.length < 2000
+    && e.message.includes("and 192 more"),
+    "makeFs unknown many bounded counted");
+  e = grab(() => makeOcamlSaHost(fakeApi(), { makeFs: () =>
+    ({ ["z".repeat(5000) + "\nforged"]: () => 0n }) }));
+  ok(!!e && e.message.length < 1400 && !e.message.includes("\n"),
+    "makeFs unknown huge key bounded single-line");
+  e = grab(() => makeOcamlSaHost(fakeApi(), { makeFs: () =>
+    ({ ["y".repeat(5000)]: 42 }) }));
+  ok(!!e && e.message.length < 700,
+    "makeFs not-function huge key bounded");
+  e = grab(() => h.sa_std_fs_exists(2n ** 10000n, 1n));
+  ok(!!e && e.message.length < 700, "range huge BigInt bounded");
+  // A dead log sink must not break the guest call it logs;
+  // guest stderr itself still goes through writeErr raw.
+  const api2 = fakeApi();
+  const h2 = makeOcamlSaHost(api2, { writeOut: () => {},
+    writeErr: () => { throw new Error("log sink dead"); } });
+  eq(h2.sa_std_fs_exists(...put(api2, "/nope")), 1n,
+    "throwing log sink fs exists answers");
+  eq(h2.sa_env_get(...put(api2, "HOME")), 0n,
+    "throwing log sink cnt env get answers");
+  eq(h2.sa_pty_close(0n), -1n, "throwing log sink stub answers");
+  eq(h2._errno, 38, "throwing log sink stub errno ENOSYS");
+  throws(() => h2.sa_io_write_all(3n, ...put(api2, "guest err")),
+    "guest stderr write failure still surfaces");
+}
+
 // Count pinned: a deleted check must fail loudly, not shrink
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1357;
+const EXPECTED_CHECKS = 1370;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

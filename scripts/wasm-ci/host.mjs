@@ -40,6 +40,15 @@ function describeValue(v) {
   } catch { /* fall through to the type name */ }
   return typeof v;
 }
+// A refused-name list (makeFs unknown/not-function externs) as
+// bounded diagnostic text: joining every key raw let 200 junk
+// keys make a 22k-char refusal and one huge/newline key forge
+// log lines inside it. First names named, the rest counted.
+function describeNames(keys) {
+  const shown = keys.slice(0, 8).map(describeValue).join(", ");
+  return keys.length > 8
+    ? shown + ", ... and " + (keys.length - 8) + " more" : shown;
+}
 
 export function makeOcamlSaHost(getApi, opts = {}) {
   if (typeof getApi !== "function") throw new TypeError("makeOcamlSaHost: getApi must be a function");
@@ -54,7 +63,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     "terminal"];
   for (const k of Object.keys(opts))
     if (!OPT_FIELDS.includes(k))
-      throw new TypeError("makeOcamlSaHost: unknown opts." + k +
+      throw new TypeError("makeOcamlSaHost: unknown opts " + describeValue(k) +
         " (known: " + OPT_FIELDS.join("/") + ")");
   if (opts.terminal !== undefined
       && typeof opts.terminal !== "boolean")
@@ -97,6 +106,12 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   const writeErr = opts.writeErr === undefined
     ? ((s) => console.error(s)) : opts.writeErr;
   if (typeof writeOut !== "function" || typeof writeErr !== "function") throw new TypeError("makeOcamlSaHost: writeOut/writeErr must be functions");
+  // Diagnostic log lines ([fs]/[cnt]/[stub]) are host
+  // observability, not guest output: a throwing log sink used
+  // to break the guest call being logged (fs exists and the
+  // [cnt]-wrapped env get threw instead of answering). Guest
+  // stderr itself still goes through writeErr raw below.
+  const diag = (s) => { try { writeErr(s); } catch { /* sink dead: guest continues */ } };
   if (opts.sleepMs !== undefined && typeof opts.sleepMs !== "function") throw new TypeError("makeOcamlSaHost: opts.sleepMs must be a function");
   if (opts.makeFs !== undefined && typeof opts.makeFs !== "function") throw new TypeError("makeOcamlSaHost: opts.makeFs must be a function");
   if (opts.readStdin !== undefined && typeof opts.readStdin !== "function") throw new TypeError("makeOcamlSaHost: opts.readStdin must be a function");
@@ -176,7 +191,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   const checkRange = (ptr, len, what) => {
     const p = Number(ptr), n = Number(len), size = mem().length;
     if (!Number.isSafeInteger(p) || !Number.isSafeInteger(n) || p < 0 || n < 0 || p > size || n > size - p)
-      throw new RangeError("host " + what + ": range ptr=" + String(ptr) + " len=" + String(len) + " outside linear memory " + size);
+      throw new RangeError("host " + what + ": range ptr=" + describeValue(ptr) + " len=" + describeValue(len) + " outside linear memory " + size);
     return [p, n];
   };
   const readBytes = (ptr, len) => { const [p, n] = checkRange(ptr, len, "read"); return mem().slice(p, p + n); };
@@ -204,8 +219,8 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   // Bump-reserve n bytes (align 4096 for GC mmap), zero-filled by
   // fresh/grown memory; explicitly zero reused ranges.
   const reserve = (n, align = 8) => {
-    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("host reserve: bad size " + String(n));
-    if (!Number.isSafeInteger(align) || align < 1 || (align & (align - 1)) !== 0) throw new RangeError("host reserve: bad align " + String(align));
+    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("host reserve: bad size " + describeValue(n));
+    if (!Number.isSafeInteger(align) || align < 1 || (align & (align - 1)) !== 0) throw new RangeError("host reserve: bad align " + describeValue(align));
     const heap = getApi().instance.exports.sa_heap_ptr;
     let ptr = Math.ceil(heap.value / align) * align;
     const end = ptr + n;
@@ -269,7 +284,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if (handle === 3) writeErr(s); else writeOut(s);
       return 0;
     },
-    sys_exit: (code) => { throw Object.assign(new Error("exit " + code), { exitCode: Number(code) }); },
+    sys_exit: (code) => { throw Object.assign(new Error("exit " + describeValue(code)), { exitCode: Number(code) }); },
     sa_env_get: (name, nlen) => {
       const k = readStr(name, nlen);
       return Object.hasOwn(env, k) ? allocDesc(env[k]) : 0n;
@@ -963,24 +978,24 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       return 0;
     },
     sa_md5: (data, len, out) => { const digest = MD5(readBytes(data, len)); const [o] = checkRange(out, 16, "md5 out"); mem().set(digest, o); return 0n; },
-    sa_std_fs_exists: (ptr, len) => { const p=pathOf(ptr,len); const r=(dirs.has(p)||files.has(p)||p==="/dev/urandom")?0n:1n; writeErr("[fs] exists "+p+" -> "+r+"\n"); return r; },
+    sa_std_fs_exists: (ptr, len) => { const p=pathOf(ptr,len); const r=(dirs.has(p)||files.has(p)||p==="/dev/urandom")?0n:1n; diag("[fs] exists "+describeValue(p)+" -> "+r+"\n"); return r; },
     sa_fs_create_dir_mode: (ptr, len, mode) => {
       const p=pathOf(ptr,len);
       // An existing file is EEXIST too: adding it to dirs as well
       // would make one path both file and directory.
-      if(dirs.has(p)||files.has(p)||p==="/dev/urandom"){setErr(E.EEXIST);writeErr("[fs] mkdir "+p+" EEXIST\n");return 1n;}
+      if(dirs.has(p)||files.has(p)||p==="/dev/urandom"){setErr(E.EEXIST);diag("[fs] mkdir "+describeValue(p)+" EEXIST\n");return 1n;}
       const pe=parentErr(p);
-      if(pe){setErr(pe);writeErr("[fs] mkdir "+p+" parent errno="+pe+"\n");return 1n;}
+      if(pe){setErr(pe);diag("[fs] mkdir "+describeValue(p)+" parent errno="+pe+"\n");return 1n;}
       dirs.add(p);
       dirModes.set(p,
         (Number(mode) ? Number(mode) & 0o7777 : 0o777) & ~fileUmask);
       dirMtimes.set(p, Date.now());
-      writeErr("[fs] mkdir "+p+"\n"); return 0n;
+      diag("[fs] mkdir "+describeValue(p)+"\n"); return 0n;
     },
     sa_fs_remove_dir: (ptr, len) => {
       const p=pathOf(ptr,len);
       if(files.has(p)||p==="/dev/urandom"){setErr(E.ENOTDIR);return 1n;}
-      if(!dirs.has(p)){setErr(E.ENOENT);writeErr("[fs] rmdir "+p+" ENOENT\n");return 1n;}
+      if(!dirs.has(p)){setErr(E.ENOENT);diag("[fs] rmdir "+describeValue(p)+" ENOENT\n");return 1n;}
       // Root and non-empty dirs refuse; deleting "/" used to
       // succeed and strand every absolute path under it.
       if(p==="/"){setErr(E.EINVAL);return 1n;}
@@ -990,7 +1005,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(cwd===p||cwd.startsWith(p+"/")){setErr(E.EINVAL);return 1n;}
       for(const d of dirs) if(d!==p&&parentOf(d)===p){setErr(E.ENOTEMPTY);return 1n;}
       for(const f of files.keys()) if(parentOf(f)===p){setErr(E.ENOTEMPTY);return 1n;}
-      dirs.delete(p); dirModes.delete(p); dirMtimes.delete(p); writeErr("[fs] rmdir "+p+"\n"); return 0n;
+      dirs.delete(p); dirModes.delete(p); dirMtimes.delete(p); diag("[fs] rmdir "+describeValue(p)+"\n"); return 0n;
     },
     sa_std_fs_remove: (ptr, len) => {
       const p=pathOf(ptr,len);
@@ -1001,7 +1016,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       if(p==="/dev/urandom"){setErr(E.EINVAL);return 1n;}
       if(!files.delete(p)){setErr(E.ENOENT);return 1n;}
       fileModes.delete(p); fileMtimes.delete(p); fileLocks.delete(p);
-      writeErr("[fs] remove "+p+"\n"); return 0n;
+      diag("[fs] remove "+describeValue(p)+"\n"); return 0n;
     },
     sa_stat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
     sa_lstat: (ptr, len, out) => statInto(pathOf(ptr,len), out),
@@ -1141,7 +1156,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       for(const f of fds.values())
         if(f.path&&(f.path===from||f.path.startsWith(from+"/")))
           f.path=to+f.path.slice(from.length);
-      writeErr("[fs] rename "+from+" -> "+to+"\n");
+      diag("[fs] rename "+describeValue(from)+" -> "+describeValue(to)+"\n");
       return 0n;
     },
     sa_fs_set_times_ms: (ptr, len, _ams, mms) => {
@@ -1196,7 +1211,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     },
     sa_std_fs_open_options: (ptr, len, flags, createMode, custom, outHandle) => {
       const p=pathOf(ptr,len); const fl=Number(flags), cu=Number(custom);
-      writeErr("[fs] open "+p+" flags="+fl+" create="+createMode+" custom="+custom+"\n");
+      diag("[fs] open "+describeValue(p)+" flags="+fl+" create="+describeValue(createMode)+" custom="+describeValue(custom)+"\n");
       // Flag discipline mirrors opfs-fs (same contract, browser
       // face): sa_std bits 1 read, 2 write, 4 create, 8 truncate,
       // 16 append; custom_flags are Linux bits. This face used to
@@ -1360,7 +1375,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
       const data=files.get(f.path)||new Uint8Array(0);
       const n=Math.min(capN, Math.max(0, data.length-f.pos));
       if(n>0) mem().set(data.subarray(f.pos,f.pos+n), Number(buf));
-      f.pos+=n; writeErr("[fs] read fd="+fd+" "+f.path+" -> "+n+"\n");
+      f.pos+=n; diag("[fs] read fd="+describeValue(fd)+" "+describeValue(f.path)+" -> "+n+"\n");
       return BigInt(n);
     },
     // Real seek on in-memory files (the early stub answered -1
@@ -1617,7 +1632,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
   });
   function statInto(p, out){
     const isDir=dirs.has(p), isFile=files.has(p);
-    writeErr("[fs] stat "+p+" dir="+isDir+" file="+isFile+"\n");
+    diag("[fs] stat "+describeValue(p)+" dir="+isDir+" file="+isFile+"\n");
     if(!isDir && !isFile && p!=="/dev/urandom") return -E.ENOENT;
     // A bad out pointer answers -EFAULT in the same -errno shape
     // instead of throwing a bare DataView RangeError.
@@ -1676,7 +1691,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const need=f.pos+data.length; const nf=new Uint8Array(Math.max(old.length,need));
     nf.set(old); nf.set(data,f.pos); files.set(f.path,nf); f.pos=need;
     fileMtimes.set(f.path, Date.now());
-    writeErr("[fs] write fd="+fd+" "+f.path+" "+data.length+"B\n");
+    diag("[fs] write fd="+describeValue(fd)+" "+describeValue(f.path)+" "+data.length+"B\n");
     return BigInt(len);
   };
 
@@ -1710,7 +1725,7 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const fsBad = fsKeys.filter((k) => typeof fsTable[k] !== "function");
     if (fsBad.length)
       throw new TypeError("makeOcamlSaHost: opts.makeFs externs not functions: " +
-        fsBad.join(", "));
+        describeNames(fsBad));
     // Keys are exact too: the table replaces the in-memory FS, so
     // its keys are the FS externs (the opfs-fs overlay set). A
     // typo'd key (sa_stattt) used to install silently while the
@@ -1737,13 +1752,13 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     const fsUnknown = fsKeys.filter((k) => !FS_KEYS.includes(k));
     if (fsUnknown.length)
       throw new TypeError("makeOcamlSaHost: opts.makeFs unknown externs: " +
-        fsUnknown.join(", ") + " (FS externs: " + FS_KEYS.join("/") + ")");
+        describeNames(fsUnknown) + " (FS externs: " + FS_KEYS.join("/") + ")");
     Object.assign(host, fsTable);
   }
 
   for (const n of ["sa_time_instant_ns","sa_time_cpu_ns","sa_time_unix_ns","sa_time_sleep_ns","sa_crypto_random_bytes","sa_env_get","sa_signal_pending","sa_modstate_get_u64","sa_modstate_set_u64","mmap","mprotect","memset","memmove","memcmp"]) {
     const orig = host[n]; let c=0;
-    if (orig) host[n]=(...a)=>{ c++; if(c<=5||c%100000===0) writeErr("[cnt] "+n+" #"+c+" "+a.map(String).join(",")+"\n"); return orig(...a); };
+    if (orig) host[n]=(...a)=>{ c++; if(c<=5||c%100000===0) diag("[cnt] "+n+" #"+c+" "+a.map(describeValue).join(",")+"\n"); return orig(...a); };
   }
   // Loud stubs for fs/net/pty/process/epoll/unix: return -1 and
   // log first call per name. These are the web-port work list,
@@ -1807,9 +1822,9 @@ export function makeOcamlSaHost(getApi, opts = {}) {
         let extra=""; try { const a0=Number(args[0]), a1=Number(args[1]);
           if (a0>0 && a1>0 && a1<4096) extra=" path="+describeValue(readStr(a0,a1));
         } catch(e) {}
-        writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n");
+        diag("[stub#"+cnt+"] " + n + " args=" + args.map(describeValue).join(",") + extra + "\n");
       }
-      if (cnt % 100000 === 0 && cnt>0) writeErr("[stub x" + cnt + "] " + n + "\n");
+      if (cnt % 100000 === 0 && cnt>0) diag("[stub x" + cnt + "] " + n + "\n");
       // ENOSYS: a stub answering -1 with whatever errno an
       // earlier call left behind sends the guest chasing the
       // wrong failure (opfs-fs table has ENOSYS=38 too).
