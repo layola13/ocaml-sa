@@ -36,7 +36,10 @@ Pinned, 2026-12-31:
   exactly (layola13/ocaml-sa main path); the assert inventory
   exactly and in order (remote is parent, blob hash, tree
   hash, commit hash, ref answer is the pushed sha -- a refused
-  PATCH exits loud, never prints success); the deletion entry shape (sha None);
+  PATCH exits loud, never prints success); at most one
+  argument and exactly one parent, both refused loud before
+  the first api call (extra arguments never silently
+  swallowed, a root or merge commit never pushed); the deletion entry shape (sha None);
   the ref update PATCH exactly with force False; the final
   print reports both head and remote answer;
 - README's scripts index lists this audit; ci.yml runs it.
@@ -212,6 +215,18 @@ check("push_inc remote head read before parent assert",
           'remote=ref["object"]["sha"]')
       < pcode.index('assert remote==parents[0], '
                     '"remote is not parent, stop"'))
+check("push_inc argv and parent-count guards before first api call",
+      'if len(sys.argv)>2: raise SystemExit('
+      '"usage: scripts/push_inc.py [HEAD]")' in pcode
+      and 'if len(parents)!=1: raise SystemExit(f"push_inc: '
+      '{sha} has {len(parents)} parents, want exactly 1 '
+      '(one commit on top of remote main)")' in pcode
+      and pcode.index('if len(parents)!=1: raise SystemExit('
+                      'f"push_inc: {sha} has {len(parents)} '
+                      'parents, want exactly 1 (one commit on '
+                      'top of remote main)")')
+      < pcode.index('_,ref=api("GET",f"{base}/git/ref/heads/main"); '
+                    'remote=ref["object"]["sha"]'))
 check("push_inc blob upload and deletion entry exact",
       '_,d=api("POST",f"{base}/git/blobs",'
       '{"content":base64.b64encode(content).decode(),'

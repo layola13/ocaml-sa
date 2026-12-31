@@ -16,6 +16,7 @@ import sys, base64, json
 sys.path.insert(0,"/home/hatch/workspace/custom-connectors/custom.github-fine-grained/bin")
 from api_push import api, git, parse_person
 repo="/home/hatch/workspace/projects/ocaml-sa"; base="/repos/layola13/ocaml-sa"
+if len(sys.argv)>2: raise SystemExit("usage: scripts/push_inc.py [HEAD]")
 head=sys.argv[1] if len(sys.argv)>1 else "HEAD"
 sha=git(repo,"rev-parse",head).strip()
 raw=git(repo,"cat-file","commit",sha,text=False); header,_,message=raw.partition(b"\n\n")
@@ -23,6 +24,7 @@ meta={};parents=[]
 for line in header.decode().splitlines():
  k,_,v=line.partition(" ")
  (parents.append(v) if k=="parent" else meta.__setitem__(k,v))
+if len(parents)!=1: raise SystemExit(f"push_inc: {sha} has {len(parents)} parents, want exactly 1 (one commit on top of remote main)")
 _,ref=api("GET",f"{base}/git/ref/heads/main"); remote=ref["object"]["sha"]
 print("remote",remote,"parent",parents)
 assert remote==parents[0], "remote is not parent, stop"

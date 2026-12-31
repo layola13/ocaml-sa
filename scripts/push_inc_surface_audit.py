@@ -19,7 +19,11 @@ Pinned, 2026-12-31:
 - the import surface exactly: sys/base64/json, the connector
   bin path insert, api/git/parse_person from api_push;
 - repo and base constants exactly (ocaml-sa worktree, the
-  layola13/ocaml-sa API base), HEAD default exactly;
+  layola13/ocaml-sa API base), HEAD default exactly, at most
+  one argument (extra arguments refused with usage, never
+  silently swallowed by a push tool) and exactly one parent
+  (a root or merge commit refused by count), both guards
+  before the first api call;
 - the assert inventory exactly, in order (the five guards);
 - every code line calling api( exactly, in order, so the API
   surface (GET ref, POST blobs/trees/commits, PATCH ref with
@@ -110,6 +114,20 @@ check("repo and base constants exact",
       'base="/repos/layola13/ocaml-sa"' in code)
 check("HEAD default exact",
       'head=sys.argv[1] if len(sys.argv)>1 else "HEAD"' in code)
+check("argv and parent-count guards exact, before first api call",
+      'if len(sys.argv)>2: raise SystemExit('
+      '"usage: scripts/push_inc.py [HEAD]")' in code
+      and 'if len(parents)!=1: raise SystemExit(f"push_inc: '
+      '{sha} has {len(parents)} parents, want exactly 1 '
+      '(one commit on top of remote main)")' in code
+      and code.index('if len(sys.argv)>2: raise SystemExit('
+                     '"usage: scripts/push_inc.py [HEAD]")')
+      < code.index(API_CALLS[0])
+      and code.index('if len(parents)!=1: raise SystemExit('
+                     'f"push_inc: {sha} has {len(parents)} '
+                     'parents, want exactly 1 (one commit on '
+                     'top of remote main)")')
+      < code.index(API_CALLS[0]))
 check("assert inventory exact (five guards, in order)",
       [l for l in code if l.startswith("assert ")] == ASSERTS,
       repr([l for l in code if l.startswith("assert ")]))
