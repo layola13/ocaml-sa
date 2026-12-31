@@ -482,5 +482,97 @@ try {
   }
 }
 
+// pageTarget accepted any string webSocketDebuggerUrl, so a
+// bad entry (empty, http:) ahead of a good page target made
+// new WebSocket throw synchronously and the gate refused at
+// once with a bare "TypeError: Invalid URL", never trying the
+// good target (ci-chrome-cdp-ws-url-shape). Bad entries must
+// be skipped, and a list with only bad entries must refuse
+// near the deadline naming the last bad url.
+{
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  let onlyBad = false;
+  const cdpHttp = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    const good = { type: "page", webSocketDebuggerUrl:
+      "ws://127.0.0.1:" + wsPort + "/devtools/page/x" };
+    res.end(JSON.stringify(onlyBad
+      ? [{ type: "page", webSocketDebuggerUrl: "" },
+         { type: "page",
+           webSocketDebuggerUrl: "http://127.0.0.1:9/nope" }]
+      : [{ type: "page", webSocketDebuggerUrl: "" },
+         { type: "page",
+           webSocketDebuggerUrl: "http://127.0.0.1:9/nope" },
+         good]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const wsDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-wsurl-"));
+  try {
+    const fake = path.join(wsDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    const verdict = await runChromeGate(
+      { url: "http://127.0.0.1:8901/", chrome: fake,
+        timeoutMs: 10000 });
+    ok(verdict.ok === true,
+      "bad ws urls ahead of a good target are skipped");
+    onlyBad = true;
+    const t0 = Date.now();
+    let msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("invalid webSocketDebuggerUrl") &&
+       msg.includes("http://127.0.0.1:9/nope"),
+      "only-bad ws urls refuse naming the bad url, got " + msg);
+    ok(ms >= 1500 && ms < 6000,
+      "only-bad ws urls refuse near deadline, took " + ms +
+      "ms");
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

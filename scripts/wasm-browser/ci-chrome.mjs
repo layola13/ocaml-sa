@@ -199,7 +199,25 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
+// A page target is only dialable with a ws/wss debugger URL.
+// pageTarget used to accept any string, so a stale or wrong
+// listener (or a target list caught mid-update) naming "" or an
+// http: URL as webSocketDebuggerUrl made new WebSocket throw
+// synchronously in cdpEvaluate: the gate refused at once with a
+// bare "TypeError: Invalid URL", never tried a later good
+// target in the same list, and never named the bad value (red
+// probe 2027-01-01: empty url first, good target second,
+// refusal at 181ms after one /json/list hit).
+function dialableWsUrl(v) {
+  if (typeof v !== "string" || v.length === 0) return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === "ws:" || u.protocol === "wss:";
+  } catch { return false; }
+}
+
 async function pageTarget(port, deadline, child, chromeErr) {
+  let lastBadWsUrl = null;
   while (Date.now() < deadline) {
     const death = childDeath(child);
     if (death) {
@@ -226,14 +244,24 @@ async function pageTarget(port, deadline, child, chromeErr) {
       const res = await fetch("http://127.0.0.1:" + port + "/json/list",
         { signal: AbortSignal.timeout(attemptMs) });
       const targets = await res.json();
-      const page = Array.isArray(targets) &&
-        targets.find((t) => t && t.type === "page" &&
-          typeof t.webSocketDebuggerUrl === "string");
-      if (page) return page;
+      if (Array.isArray(targets)) {
+        for (const t of targets) {
+          if (!t || t.type !== "page") continue;
+          if (dialableWsUrl(t.webSocketDebuggerUrl)) return t;
+          // Skip the bad entry, keep looking in this list and
+          // in later polls: the list may still be settling.
+          if (typeof t.webSocketDebuggerUrl === "string")
+            lastBadWsUrl = t.webSocketDebuggerUrl;
+        }
+      }
     } catch { /* CDP not answering yet */ }
     await sleep(100);
   }
   refuse("no page target on CDP port " + port +
+    (lastBadWsUrl !== null
+      ? "; last page target had invalid " +
+        "webSocketDebuggerUrl " + describeValue(lastBadWsUrl)
+      : "") +
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
@@ -243,7 +271,6 @@ async function pageTarget(port, deadline, child, chromeErr) {
 // result is definitive and carries no tag.
 function cdpEvaluate(wsUrl, expression, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
     let settled = false;
     const done = (fn, v) => {
       if (settled) return;
@@ -258,8 +285,19 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // Settle before closing: close() fires onerror/onclose,
       // which must not overwrite the timeout as the reason.
       transport("CDP evaluate timed out after " + timeoutMs + "ms");
-      try { ws.close(); } catch { /* verdict stands */ }
+      try { ws && ws.close(); } catch { /* verdict stands */ }
     }, timeoutMs);
+    // Construction can still throw synchronously (a URL shape
+    // pageTarget accepted but this runtime rejects); that is a
+    // transport failure to retry by name, not a bare TypeError
+    // refusing the whole gate on the first attempt.
+    let ws = null;
+    try { ws = new WebSocket(wsUrl); }
+    catch {
+      transport("CDP websocket constructor refused " +
+        describeValue(wsUrl));
+      return;
+    }
     ws.onopen = () => {
       try {
         ws.send(JSON.stringify({ id: 1,
