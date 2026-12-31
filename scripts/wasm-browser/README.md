@@ -83,8 +83,12 @@ query rule (relative/http/https, no whitespace or control), argv
 refuses control characters, and the stdin queue is capped at
 262144 bytes (over-cap posts refuse whole, nothing partially
 queued; unreadStdin is exempt, those bytes were already admitted).
+Winsize shapes are exact too: unknown inner fields (col for cols)
+and array winsize refuse by name instead of silently keeping the
+read size, and the exported DEFAULT_WINSIZE is frozen so no
+importer can rewrite every new protocol's initial size.
 Self-test:
-node scripts/wasm-browser/protocol.test.mjs (59 checks).
+node scripts/wasm-browser/protocol.test.mjs (65 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer

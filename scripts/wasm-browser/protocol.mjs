@@ -28,7 +28,16 @@
 // line whose whole point is memory. The cap is 4x the query char
 // cap so any query-legal stdin (UTF-8 expands) still fits.
 // unreadStdin is exempt: those bytes were already admitted once.
-export const DEFAULT_WINSIZE = { cols: 80, rows: 24 };
+//
+// Winsize shapes are exact too (browser-winsize-exact-loud):
+// validateWinsize is the one rule query/protocol/gate share, but it
+// only read cols/rows -- an unknown field (col for cols) vanished
+// silently and an array with cols/rows hung on it passed. And the
+// exported DEFAULT_WINSIZE was a mutable object: any importer
+// writing .cols rewrote every new protocol's initial size with no
+// error anywhere. Unknown fields and arrays refuse by name; the
+// default is frozen.
+export const DEFAULT_WINSIZE = Object.freeze({ cols: 80, rows: 24 });
 const MAX_WINSIZE = 10000;
 export const MAX_STDIN_QUEUE_BYTES = 262144;
 const START_FIELDS = new Set(["type", "wasmUrl", "glueUrl", "hostUrl",
@@ -40,7 +49,14 @@ function refuse(message) {
 }
 
 export function validateWinsize(w, where = "winsize") {
-  if (!w || typeof w !== "object") refuse(where + " must be an object");
+  if (!w || typeof w !== "object" || Array.isArray(w))
+    refuse(where + " must be an object, got " +
+      (w === null ? "null" : Array.isArray(w) ? "array" : typeof w));
+  for (const k of Object.keys(w))
+    if (k !== "cols" && k !== "rows")
+      refuse(where + " has unknown field " + JSON.stringify(k) +
+        "; known: cols, rows (a typo would otherwise vanish " +
+        "silently and the size would not be what was asked)");
   const out = {};
   for (const k of ["cols", "rows"]) {
     const v = w[k];

@@ -1,6 +1,7 @@
 // node scripts/wasm-browser/protocol.test.mjs
 import { makeWorkerProtocol, validateStart, validateWinsize,
-  stdinBytes, MAX_STDIN_QUEUE_BYTES } from "./protocol.mjs";
+  stdinBytes, MAX_STDIN_QUEUE_BYTES,
+  DEFAULT_WINSIZE } from "./protocol.mjs";
 
 let n = 0, bad = 0;
 const check = (name, cond) => {
@@ -84,8 +85,8 @@ for (const [name, w] of [["zero cols", { cols: 0, rows: 24 }],
     ["huge cols", { cols: 10001, rows: 24 }],
     ["null winsize", null]])
   throws("winsize " + name + " refuses", () => validateWinsize(w));
-check("winsize exact shape kept, extras dropped",
-  JSON.stringify(validateWinsize({ cols: 120, rows: 40, x: 1 })) ===
+check("winsize exact shape kept",
+  JSON.stringify(validateWinsize({ cols: 120, rows: 40 })) ===
   JSON.stringify({ cols: 120, rows: 40 }));
 // stdin queue semantics: order, drain=EOF, unread prepends.
 {
@@ -173,6 +174,32 @@ throws("argv control character refuses",
     q.phase === "idle" && q.winsize().cols === 80 &&
     q.readStdin().length === 0);
   check("corrected start still runs", q.handle(start()).kind === "start");
+}
+
+// Winsize exactness: unknown inner field (col for cols) and array
+// shape refuse instead of silently keeping the read size; the
+// exported default is frozen so no importer can rewrite every new
+// protocol's initial size.
+throws("winsize unknown inner field refuses",
+  () => validateWinsize({ cols: 80, rows: 24, col: 120 }));
+{
+  const a = []; a.cols = 80; a.rows = 24;
+  throws("array winsize refuses", () => validateWinsize(a));
+  const p = makeWorkerProtocol();
+  throws("winsize message unknown inner field refuses",
+    () => p.handle({ type: "winsize",
+      winsize: { cols: 80, rows: 24, col: 120 } }));
+  check("refused winsize left size untouched",
+    p.winsize().cols === 80 && p.winsize().rows === 24);
+}
+check("DEFAULT_WINSIZE frozen at 80x24",
+  Object.isFrozen(DEFAULT_WINSIZE) &&
+  DEFAULT_WINSIZE.cols === 80 && DEFAULT_WINSIZE.rows === 24);
+{
+  let threw = false;
+  try { DEFAULT_WINSIZE.cols = 999; } catch { threw = true; }
+  check("mutating DEFAULT_WINSIZE throws, default intact",
+    threw && makeWorkerProtocol().winsize().cols === 80);
 }
 
 // markDone misuse is loud, not a silent phase jump.
