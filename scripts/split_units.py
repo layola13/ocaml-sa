@@ -2509,16 +2509,36 @@ def main():
                     "list; cannot tell which chunks are stale "
                     "supply" % prev_path)
             current = {ch["name"] for ch in chunks}
+            # Every claimed name is validated before any file is
+            # removed: the name goes straight into a path this
+            # run deletes, so a torn or crossed manifest claiming
+            # ../victim or an absolute path would delete a .sa
+            # outside the supply directory (red probe 2026-12-31:
+            # both spellings deleted, then a non-string name
+            # tracebacked after the damage). A chunk name this
+            # splitter writes is a bare unit name, optionally
+            # .partN -- never a path.
+            stale_names = []
             for old in prev.get("chunks", []):
                 if not isinstance(old, dict):
                     die("previous manifest %s claims a non-object "
                         "chunk entry; cannot tell which chunks "
                         "are stale supply" % prev_path)
                 name = old.get("name")
-                if name and name not in current:
-                    stale = os.path.join(directory, name + ".sa")
-                    if os.path.exists(stale):
-                        os.remove(stale)
+                if (not isinstance(name, str) or not name
+                        or name in (".", "..")
+                        or "/" in name or "\\" in name
+                        or "\0" in name):
+                    die("previous manifest %s claims chunk name "
+                        "%r, which is not a bare chunk name; "
+                        "refusing to delete by it"
+                        % (prev_path, name))
+                if name not in current:
+                    stale_names.append(name)
+            for name in stale_names:
+                stale = os.path.join(directory, name + ".sa")
+                if os.path.exists(stale):
+                    os.remove(stale)
     write_manifest(a, chunks, results, notes, source, jobs, t_split,
                    t_ld, backend_batch, directory, t0, linker, mode,
                    prelude_info)

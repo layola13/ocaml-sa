@@ -231,6 +231,66 @@ def main():
                   "Alpha.sa", "Beta.sa", "manifest.json",
                   "runtime.sa"],
               "rc=%d err=%r" % (proc.returncode, proc.stderr[:200]))
+        # A claimed name goes straight into a path this run
+        # deletes, so a torn or crossed manifest must not be
+        # able to aim the deletion outside the supply directory
+        # (red probe 2026-12-31: ../victim and an absolute path
+        # both deleted, then a non-string name tracebacked).
+        # Every name is validated before any file is removed:
+        # the escape spellings die by name with both victims
+        # alive, and a bad entry after a legal stale claim
+        # leaves even that legal file in place.
+        victims = [os.path.join(td, "victim.sa"),
+                   os.path.join(td, "victim2.sa")]
+        for v in victims:
+            with open(v, "w") as f:
+                f.write("keep me")
+        with open(manifest_path, "w") as f:
+            json.dump({"chunks": [{"name": "../victim"},
+                                  {"name": victims[1][:-3]},
+                                  {"name": 123}]}, f)
+        proc = subprocess.run(
+            [sys.executable, splitter, sa, "--chunks-only",
+             "--out", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("escaping manifest names die, nothing deleted",
+              proc.returncode == 1
+              and "not a bare chunk name" in proc.stderr
+              and all(os.path.exists(v) for v in victims),
+              "rc=%d err=%r victims=%r"
+              % (proc.returncode, proc.stderr[:200],
+                 [os.path.exists(v) for v in victims]))
+        ghost = os.path.join(chunks_dir, "Ghost.sa")
+        with open(ghost, "w") as f:
+            f.write("stale but unvalidated")
+        with open(manifest_path, "w") as f:
+            json.dump({"chunks": [{"name": "Ghost"},
+                                  {"name": 123}]}, f)
+        proc = subprocess.run(
+            [sys.executable, splitter, sa, "--chunks-only",
+             "--out", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("bad name after legal stale claim deletes nothing",
+              proc.returncode == 1
+              and "not a bare chunk name" in proc.stderr
+              and "Traceback" not in proc.stderr
+              and os.path.exists(ghost),
+              "rc=%d err=%r ghost=%r"
+              % (proc.returncode, proc.stderr[:200],
+                 os.path.exists(ghost)))
+        os.remove(manifest_path)
+        os.remove(ghost)
+        proc = subprocess.run(
+            [sys.executable, splitter, sa, "--chunks-only",
+             "--out", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("escape manifest removed by hand, run lands clean",
+              proc.returncode == 0
+              and sorted(os.listdir(chunks_dir)) == [
+                  "Alpha.sa", "Beta.sa", "manifest.json",
+                  "runtime.sa"]
+              and all(os.path.exists(v) for v in victims),
+              "rc=%d err=%r" % (proc.returncode, proc.stderr[:200]))
         # Streamed input, the compile.sh project shape: a v1
         # stream header with an empty index falls back to reading
         # the text, and the supply cut still lands. (The version 4
