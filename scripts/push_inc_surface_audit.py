@@ -30,6 +30,12 @@ Pinned, 2026-12-31:
   force False) cannot drift silently;
 - the deletion entry (sha None), the diff-tree -z walk and
   the author/committer parse_person body line exactly;
+- the commit/diff shape guards exactly, all before the first
+  api call (HEAD not an option and resolving to a commit,
+  header key set exactly tree/parent/author/committer with no
+  continuation lines, UTF-8 header/message, diff status in
+  M/A/D/T, entry mode a regular/executable/symlink blob --
+  gitlink refused);
 - no key-shaped string in the file (no auth header name,
   no auth scheme word, no gh token prefix; spellings
   assembled from fragments so this audit carries none);
@@ -143,7 +149,39 @@ check("deletion entry carries sha None",
 check("diff-tree -z walk exact",
       'out=git(repo,"diff-tree","-r","--no-commit-id","-z",sha,'
       'text=False)' in code
-      and 'items=out.split(b"\\x00"); entries=[]; i=0' in code)
+      and 'items=out.split(b"\\x00"); changes=[]; i=0' in code)
+# Shape guards (2026-12-31 red probe, stub api + temp repo, zero
+# network): an encoding/gpgsig header was silently dropped in the
+# recreation and only asserted after blob+tree upload; a gitlink
+# entry died in cat-file after earlier blobs uploaded; a non-UTF-8
+# message died in decode after tree upload; a tree sha or --help
+# as HEAD died as traceback/man exec.  All must refuse by name
+# before the first api call.
+SHAPE_GUARDS = [
+    'if head.startswith("-"): raise SystemExit(f"push_inc: HEAD '
+    '{head!r} starts with \'-\', want a ref or commit sha")',
+    'if kind!="commit": raise SystemExit(f"push_inc: {head} '
+    'resolves to a {kind} ({sha}), want a commit")',
+    'except UnicodeDecodeError as e: raise SystemExit('
+    'f"push_inc: commit {sha} header/message is not UTF-8 ({e}); '
+    'the API recreation cannot carry it")',
+    'if k not in ("tree","parent","author","committer"): '
+    'raise SystemExit(f"push_inc: commit {sha} has header {k!r}; '
+    'only tree/parent/author/committer can be recreated, '
+    'refusing to drop it silently")',
+    'if status not in ("M","A","D","T"): raise SystemExit('
+    'f"push_inc: {path} has diff status {status!r}, want one '
+    'of M/A/D/T")',
+    'if effmode not in ("100644","100755","120000"): '
+    'raise SystemExit(f"push_inc: {path} has mode {effmode}; '
+    'only regular/executable/symlink blobs can be pushed this '
+    'way (gitlink/submodule refused)")',
+]
+check("commit/diff shape guards exact, before first api call",
+      all(g in code for g in SHAPE_GUARDS)
+      and all(code.index(g) < code.index(API_CALLS[0])
+              for g in SHAPE_GUARDS),
+      repr([g for g in SHAPE_GUARDS if g not in code]))
 check("commit body author/committer via parse_person",
       'body={"message":message.decode(),"tree":meta["tree"],'
       '"parents":parents,"author":parse_person(meta["author"]),'
