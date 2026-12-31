@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit: frontend_cache's key and hot-cutoff surface, line by line.
 
-scripts/frontend_cache.py (432 lines) is the whole-program
+scripts/frontend_cache.py (472 lines) is the whole-program
 frontend cache and the separate project's hot cutoff.
 frontend_cache_audit tests key behaviour and the env/cache knob
 audits pin ENV_KEYS membership, but red probe 2026-12-31 showed
@@ -37,6 +37,15 @@ Pinned, 2026-12-31:
   directories, --input present and non-empty, digests stamp
   string, src/cmi string-to-string, no unknown digests keys,
   command stat and run failures named (127 when uncached);
+- output-shape refusals (2026-12-31 red probe: a wrapped
+  command exiting 0 without writing --out reported success
+  with no .sa on disk, --out naming an --input or the
+  --digests file was unlinked before the run and still exited
+  0, and an unwritable KEYFILE.pending tracebacked): --out
+  and wrap-mode --out.idx refuse same-file inputs/digests by
+  name before unlinking, rc0-without-out refuses in both the
+  cached and NO_CACHE paths, pending-key write failure is a
+  named exit 2, an unreadable stored key misses (exit 3);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/frontend_cache_surface_audit.py
@@ -175,6 +184,7 @@ check("vendored and env/cwd tree hashing exact",
       and has('h.update(b"cwd-tree library-cmi ")'))
 check("check pending and miss guards exact",
       has('with open(a.check + ".pending", "w") as f:')
+      and has('refuse("cannot write pending key %s: %s"')
       and has('if os.environ.get("OCAML_SA_NO_CACHE") '
               'not in (None, "", "0"):\n        return 3')
       and has("if stored != key or not os.path.exists(a.out):"
@@ -219,7 +229,7 @@ check("main argument shape exact",
 check("no-command and no-cache passthrough exact",
       has('sys.stderr.write("ocaml-sa: frontend cache: '
           'no command\\n")\n        return 2')
-      and has("return run_cmd(cmd)")
+      and has("rc = run_cmd(cmd)")
       and src.count("subprocess.run(cmd)") == 1)
 check("cache hit idx rides along exact",
       has('cached = os.path.join(a.cache_dir, key + ".sa")')
@@ -229,8 +239,16 @@ check("cache hit idx rides along exact",
 check("unlink before run and store on success exact",
       has('for p in (a.out, a.out + ".idx"):')
       and has("rc = run_cmd(cmd)")
-      and has("if rc == 0 and os.path.exists(a.out):")
       and has("place(a.out, cached)"))
+check("output shape refusal exact",
+      has("def same_file(p, q):")
+      and has("os.path.realpath(p) == os.path.realpath(q)")
+      and has("return os.path.samefile(p, q)")
+      and has('outputs = [a.out] if a.check else [a.out, a.out + ".idx"]')
+      and has('refuse("--out %s is the same file as %s; refusing "')
+      and src.count('refuse("command exited 0 but wrote no --out %s"'
+                  " % a.out)") == 2
+      and has("if not same_file(cached, a.out):"))
 check("entry point exact",
       line_is('if __name__ == "__main__":')
       and line_is("    sys.exit(main())"))

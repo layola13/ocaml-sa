@@ -54,7 +54,13 @@ directory, a missing or empty --input list, a command that does
 not exist, and a digests file whose inner shape is wrong (stamp
 not a string, src/cmi not string-to-string objects, unknown
 keys): each of those used to traceback, or worse, silently drop
-part of the key and serve a stale hit.
+part of the key and serve a stale hit. The output side is guarded
+the same way: --out (and, in wrap mode, --out.idx, which the
+unlink-before-run removes) naming an --input or the --digests
+file is refused before anything is unlinked, a wrapped command
+that exits 0 without writing --out dies loudly instead of
+reporting a .sa that does not exist, and an unwritable
+KEYFILE.pending is a named refusal, not a traceback.
 
 usage: frontend_cache.py --here DIR --out OUT.sa --cache-dir DIR
                          [--digests FILE] --include DIR...
@@ -105,6 +111,15 @@ ENV_KEYS = ["OCAML_SA_DCE", "OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_S
 def refuse(msg):
     sys.stderr.write("ocaml-sa: frontend cache: %s\n" % msg)
     raise SystemExit(2)
+
+
+def same_file(p, q):
+    if os.path.realpath(p) == os.path.realpath(q):
+        return True
+    try:
+        return os.path.samefile(p, q)
+    except OSError:
+        return False
 
 
 def run_cmd(cmd):
@@ -262,14 +277,21 @@ def compute_key(a, cmd):
 
 def check(a, cmd, t0):
     key = compute_key(a, cmd)
-    with open(a.check + ".pending", "w") as f:
-        f.write(key + "\n")
+    try:
+        with open(a.check + ".pending", "w") as f:
+            f.write(key + "\n")
+    except OSError as e:
+        refuse("cannot write pending key %s: %s"
+               % (a.check + ".pending", e.strerror or e))
     timing = os.environ.get("OCAML_SA_TIMING") not in (None, "", "0")
     if os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"):
         return 3
     stored = ""
     if os.path.exists(a.check):
-        stored = open(a.check).read().strip()
+        try:
+            stored = open(a.check).read().strip()
+        except OSError:
+            return 3
     if stored != key or not os.path.exists(a.out):
         return 3
     # The splitter's stamp tail: the backend's stat identity, the
@@ -374,11 +396,26 @@ def main():
             refuse("--check needs --stamp and --backend")
     elif a.stamp or a.backend:
         refuse("--stamp/--backend need --check")
+    # --out is written (wrap) or trusted as the built binary
+    # (check), and wrap unlinks --out/--out.idx before running:
+    # either naming an --input or the --digests file destroys a
+    # source (or the key evidence) and still exits 0. Refuse by
+    # name before anything is unlinked or trusted.
+    protected = list(a.input) + ([a.digests] if a.digests else [])
+    outputs = [a.out] if a.check else [a.out, a.out + ".idx"]
+    for out_path in outputs:
+        for src_path in protected:
+            if same_file(out_path, src_path):
+                refuse("--out %s is the same file as %s; refusing "
+                       "to overwrite an input" % (out_path, src_path))
     t0 = time.time()
     if a.check:
         return check(a, cmd, t0)
     if os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"):
-        return run_cmd(cmd)
+        rc = run_cmd(cmd)
+        if rc == 0 and not os.path.isfile(a.out):
+            refuse("command exited 0 but wrote no --out %s" % a.out)
+        return rc
     if not a.cache_dir:
         refuse("wrap mode needs --cache-dir")
     key = compute_key(a, cmd)
@@ -401,7 +438,8 @@ def main():
         # bytes; a hit that restored one without the other would hand
         # the splitter last build's map, which its digest check would
         # refuse at the price of the slow path.
-        place(cached, a.out)
+        if not same_file(cached, a.out):
+            place(cached, a.out)
         if os.path.exists(cached + ".idx"):
             place(cached + ".idx", a.out + ".idx")
         elif os.path.exists(a.out + ".idx"):
@@ -418,7 +456,9 @@ def main():
         if os.path.exists(p):
             os.remove(p)
     rc = run_cmd(cmd)
-    if rc == 0 and os.path.exists(a.out):
+    if rc == 0 and not os.path.isfile(a.out):
+        refuse("command exited 0 but wrote no --out %s" % a.out)
+    if rc == 0:
         place(a.out, cached)
         if os.path.exists(a.out + ".idx"):
             place(a.out + ".idx", cached + ".idx")
