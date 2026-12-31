@@ -459,6 +459,7 @@ jobs:
           node --expose-gc scripts/wasm-ci/entry.test.mjs
           node --expose-gc scripts/wasm-ci/host.test.mjs
           node --expose-gc scripts/wasm-ci/run-mem-lib.test.mjs
+          node --expose-gc scripts/wasm-browser/ci-chrome.test.mjs
           node --expose-gc scripts/wasm-browser/contract.test.mjs
           node --expose-gc scripts/wasm-browser/entry.test.mjs
           node --expose-gc scripts/wasm-browser/fetch.test.mjs

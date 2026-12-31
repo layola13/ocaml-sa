@@ -246,6 +246,48 @@ jobs:
           grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }
           cat "$B/readings.env"
 
+      - name: Chrome 跑 --version 与 --help（BROWSER_OK 门）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/wasm-build"
+          # 浏览器门上 CI（2026-12-31）：本机无 Chrome 且内存远低于
+          # 构建门，BROWSER_OK 只能在这里验。staging 按 query.mjs
+          # 默认形摆：wasm-browser/ococ.wasm + glue.mjs +
+          # ../wasm-ci/host.mjs，静态服务无 COOP/COEP（无 SAB
+          # 裁定），python http.server 给 .wasm 正确的
+          # application/wasm（compileStreaming 要这个 MIME）。
+          # 驱动 ci-chrome.mjs 无依赖 CDP 轮询页面判定行：
+          # BROWSER_OK rc0、BROWSER_FAIL rc1、无 Chrome/CDP 坏/
+          # 超时 rc2，响亮红，不静默跳过、不冒充已过。
+          S="$B/browser-stage"
+          mkdir -p "$S/wasm-browser" "$S/wasm-ci"
+          cp scripts/wasm-browser/*.mjs scripts/wasm-browser/index.html "$S/wasm-browser/"
+          cp scripts/wasm-ci/host.mjs "$S/wasm-ci/"
+          cp "$B/ococ.wasm" "$S/wasm-browser/ococ.wasm"
+          cp "$B/ococ.wasm.glue.mjs" "$S/wasm-browser/glue.mjs"
+          if [ -f "$B/sa-authfs.mjs" ]; then cp "$B/sa-authfs.mjs" "$S/wasm-browser/"; fi
+          google-chrome --version > "$B/browser-chrome-version.log" 2>&1
+          rc=$?
+          cat "$B/browser-chrome-version.log"
+          echo "BROWSER_CHROME_RC=$rc" >> "$B/readings.env"
+          [ $rc -eq 0 ] || exit $rc
+          python3 -m http.server 8901 --bind 127.0.0.1 --directory "$S" > "$B/browser-server.log" 2>&1 &
+          server_pid=$!
+          for arg in --version --help; do
+            name=$(echo "$arg" | tr -d '-')
+            echo "=== browser guest $arg ==="
+            timeout 360 node scripts/wasm-browser/ci-chrome.mjs \
+              --url "http://127.0.0.1:8901/wasm-browser/index.html?arg=$arg" \
+              > "$B/browser-$name.log" 2>&1
+            rc=$?
+            cat "$B/browser-$name.log"
+            echo "BROWSER_${name}_RC=$rc" >> "$B/readings.env"
+            grep "^\[chrome\] BROWSER_" "$B/browser-$name.log" >> "$B/readings.env" || true
+            if [ $rc -ne 0 ]; then kill $server_pid; exit $rc; fi
+          done
+          kill $server_pid
+          cat "$B/readings.env"
+
       - name: 读数进 step summary 并传 artifact
         if: always()
         run: |

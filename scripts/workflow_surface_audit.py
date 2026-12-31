@@ -85,15 +85,16 @@ their own exit, and the summary step opens with an explicit
 set -euo pipefail instead of relying on the runner default.
 The artifact upload used if-no-files-found: warn, so the
 readings evidence could vanish entirely on a green job; it is
-now error.  Pinned: the nine step names, no
-continue-on-error/shell/secrets, six -euo plus three -uo set
+now error.  Pinned: the ten step names (the tenth is the Chrome
+BROWSER_OK gate added 2026-12-31, browser-ci-chrome-gate), no
+continue-on-error/shell/secrets, six -euo plus four -uo set
 lines and the single test_wasm set +e/-e pair, if: always()
 exactly twice (summary and upload), the 4.14.1 assertion once,
 TEST_WASM_RC recorded on both branches (the suite is
 accounted, never gating; readings-account warns on nonzero),
 no dead test/grep assertion in the -uo steps, upload
 if-no-files-found: error with 14-day retention, the exit-code
-inventory, and the seventeen || true lines exactly (test_wasm
+inventory, and the eighteen || true lines exactly (test_wasm
 build, time greps, file listing, result/stream/release greps
 into readings.env -- a missing result line is caught by
 readings-account in the summary step, which exits red when
@@ -606,7 +607,7 @@ check("release || true lines exactly the nine informational",
             if "|| true" in line]))
 
 probe_steps = re.findall(r"^\s+- name: (.+)$", probe, re.M)
-check("probe steps exactly the nine claimed",
+check("probe steps exactly the ten claimed",
       probe_steps == ["机器读数（不猜 runner 规格）",
                       "装 OCaml 4.14.1、dune、Node 24",
                       "编后端整合头并亲跑 test_wasm",
@@ -615,15 +616,16 @@ check("probe steps exactly the nine claimed",
                       "前端出整份 SA（wasm profile v2）",
                       "后端 build-wasm（整合头默认形，strip-names）",
                       "Node 跑 --version 与 --help（内存三读数）",
+                      "Chrome 跑 --version 与 --help（BROWSER_OK 门）",
                       "读数进 step summary 并传 artifact"],
       repr(probe_steps))
 check("probe body cannot swallow a step failure",
       "continue-on-error" not in probe_code
       and not re.search(r"^\s+shell:", probe_code, re.M)
       and "secrets." not in probe_code)
-check("probe set lines: six -euo, three rc-capturing -uo, one +e/-e pair",
+check("probe set lines: six -euo, four rc-capturing -uo, one +e/-e pair",
       len(re.findall(r"^\s+set -euo pipefail$", probe, re.M)) == 6
-      and len(re.findall(r"^\s+set -uo pipefail$", probe, re.M)) == 3
+      and len(re.findall(r"^\s+set -uo pipefail$", probe, re.M)) == 4
       and len(re.findall(r"^\s+set \+e$", probe, re.M)) == 1
       and len(re.findall(r"^\s+set -e$", probe, re.M)) == 1)
 check("probe only if: is always() twice (summary + upload)",
@@ -657,10 +659,11 @@ check("probe exit codes exactly the inventoried set",
       sorted(re.findall(r"\bexit ([0-9]+|\$rc|\$account_rc)\b",
                         probe_code))
       == ["$account_rc", "$rc", "$rc", "$rc", "$rc", "$rc", "$rc",
+          "$rc", "$rc",
           "1", "1", "1", "1", "1", "1", "1"],
       str(re.findall(r"\bexit ([0-9]+|\$rc|\$account_rc)\b",
                      probe_code)))
-check("probe || true lines exactly the seventeen informational",
+check("probe || true lines exactly the eighteen informational",
       [line.strip() for line in probe_code.splitlines()
        if "|| true" in line]
       == ['dune build -j 2 test/test_wasm.exe || true',
@@ -688,6 +691,8 @@ check("probe || true lines exactly the seventeen informational",
           ' "$B/run-module-liftoff.log" | head -20 || true',
           'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true',
           'grep "^\\[mem\\] after release bytes" "$B/run-module-liftoff.log"'
+          ' >> "$B/readings.env" || true',
+          'grep "^\\[chrome\\] BROWSER_" "$B/browser-$name.log"'
           ' >> "$B/readings.env" || true'],
       repr([line.strip() for line in probe_code.splitlines()
             if "|| true" in line]))
@@ -877,11 +882,11 @@ check("release step keys exactly eleven run, one env, one if",
       == ["description", "required", "default"]
       + ["run"] * 9 + ["env", "run", "if", "run"],
       repr(re.findall(r"^        ([a-z-]+):", rel, re.M)))
-check("probe step keys exactly nine run, two with, one if, "
+check("probe step keys exactly ten run, two with, one if, "
       "one uses",
       re.findall(r"^        ([a-z-]+):", probe, re.M)
       == ["run", "run", "with", "run", "run", "run", "run",
-          "run", "run", "if", "run", "uses", "with"],
+          "run", "run", "run", "if", "run", "uses", "with"],
       repr(re.findall(r"^        ([a-z-]+):", probe, re.M)))
 check("release dispatch input exactly release_tag "
       "description/required/default, no type/options",
@@ -930,7 +935,7 @@ for label, code, exprs, clones, checkouts, apt_tail, summary, b in (
           'git -C "$B/ococ" checkout "$OCOC_SHA"',
           'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"'],
          ["libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 time"],
-         1, ['B="$RUNNER_TEMP/wasm-build"'] * 6)):
+         1, ['B="$RUNNER_TEMP/wasm-build"'] * 7)):
     check("%s expressions exactly %s" % (label, exprs),
           re.findall(r"\$\{\{[^}]*\}\}", code) == exprs,
           repr(re.findall(r"\$\{\{[^}]*\}\}", code)))
@@ -975,7 +980,14 @@ for label, code, cds, timeouts, traps, heredocs, chmods, cps, dots in (
          ['cp lib/*.ml "$B/src/"', 'cp "${mli[@]}" "$B/src/"'],
          ['. "$B/readings.env"']),
         ("ococ-wasm-v2-probe", probe_code, ['"$B/ocaml-sci"'],
-         ["1800", "300", "300", "300", "300"], [], [], [], [], [])):
+         ["1800", "300", "300", "300", "300", "360"],
+         ["if [ $rc -ne 0 ]; then kill $server_pid; exit $rc; fi",
+          "kill $server_pid"], [],
+         [], ['cp scripts/wasm-browser/*.mjs scripts/wasm-browser/index.html "$S/wasm-browser/"',
+              'cp scripts/wasm-ci/host.mjs "$S/wasm-ci/"',
+              'cp "$B/ococ.wasm" "$S/wasm-browser/ococ.wasm"',
+              'cp "$B/ococ.wasm.glue.mjs" "$S/wasm-browser/glue.mjs"',
+              'cp "$B/sa-authfs.mjs" "$S/wasm-browser/"'], [])):
     check("%s cd targets exactly %s" % (label, cds),
           re.findall(r"^\s+cd (\S+)\s*$", code, re.M) == cds,
           repr(re.findall(r"^\s+cd (\S+)\s*$", code, re.M)))
@@ -1102,6 +1114,11 @@ PROBE_OUT = (['> "$RUNNER_TEMP/wasm-build/readings.env"',
              + ['>> "$B/readings.env"'] * 3
              + ['> "$B/run-module-liftoff.log"']
              + ['>> "$B/readings.env"'] * 3
+             + ['> "$B/browser-chrome-version.log"',
+                '>> "$B/readings.env"',
+                '> "$B/browser-server.log"',
+                '> "$B/browser-$name.log"']
+             + ['>> "$B/readings.env"'] * 2
              + ['> "$B/account.txt"', '> "$B/account.txt"',
                 '>> "$B/account.txt"',
                 '>> "$GITHUB_STEP_SUMMARY"'])
@@ -1115,8 +1132,8 @@ for label, code, outs, errs, ins in (
          []),
         ("ococ-wasm-v2-probe", probe_code, PROBE_OUT,
          ["2>&1", "2>&1", "2>&1", "2>/dev/null", "2>&1",
-          "2>&1", "2>&1", "2>&1", "2>&1", "2>/dev/null",
-          "2>/dev/null"],
+          "2>&1", "2>&1", "2>&1", "2>&1", "2>&1", "2>&1",
+          "2>&1", "2>/dev/null", "2>/dev/null"],
          ['"$GITHUB_WORKSPACE/patches/komodo194-v75.patch"'])):
     check("%s stdout redirect targets exactly" % label,
           stdout_redirects(code) == outs,
@@ -1165,6 +1182,7 @@ PROBE_PIPES = [
     'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming'
     '|after release bytes" "$B/run-module-liftoff.log"'
     ' | head -20 || true',
+    "name=$(echo \"$arg\" | tr -d '-')",
 ]
 REL_ORS = [
     'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ]'
@@ -1198,6 +1216,7 @@ PROBE_ORS = [
     " exit $rc; }",
     'grep -q "opencode v2.6.6" "$B/run-module-liftoff.log"'
     ' || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }',
+    "[ $rc -eq 0 ] || exit $rc",
     '> "$B/account.txt" 2>&1 || account_rc=$?',
     'cat "$B/readings.env" 2>/dev/null'
     ' || echo "(readings.env 缺失)"',
@@ -1208,8 +1227,8 @@ for label, code, pipes, bars, ors, or_count, ands in (
          ['FINAL=compile-default; [ "$FN_NOTE" = 4900 ]'
           " && FINAL=compile-4900",
           "xz -d ${ASSET} -c > opencode && chmod +x opencode"]),
-        ("ococ-wasm-v2-probe", probe_code, PROBE_PIPES, 96,
-         PROBE_ORS, 32,
+        ("ococ-wasm-v2-probe", probe_code, PROBE_PIPES, 102,
+         PROBE_ORS, 34,
          ['(cd "$B/src194" && patch -p1'
           ' < "$GITHUB_WORKSPACE/patches/komodo194-v75.patch")',
           "if [ $account_rc -ne 0 ] && grep -qE"
@@ -1297,11 +1316,12 @@ PROBE_SUBST = [
     'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"',
     'echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"',
     'name=$(echo "$args" | tr -d \'-\')',
+    'name=$(echo "$arg" | tr -d \'-\')',
 ]
 for label, code, lines, subst, arith, backticks in (
         ("ci", ci_code, CI_SUBST, 1, 0, 0),
         ("ococ-release", rel_code, REL_SUBST, 31, 3, 52),
-        ("ococ-wasm-v2-probe", probe_code, PROBE_SUBST, 28, 5, 12)):
+        ("ococ-wasm-v2-probe", probe_code, PROBE_SUBST, 29, 5, 12)):
     check("%s substitution lines exactly, $( %d, $(( %d, "
           "backticks %d, no [[ or bare (("
           % (label, subst, arith, backticks),
@@ -1353,6 +1373,11 @@ PROBE_CONTROL = [
     'fi',
     'for args in "--version" "--help"; do',
     'done',
+    'if [ -f "$B/sa-authfs.mjs" ]; then cp "$B/sa-authfs.mjs"'
+    ' "$S/wasm-browser/"; fi',
+    'for arg in --version --help; do',
+    'if [ $rc -ne 0 ]; then kill $server_pid; exit $rc; fi',
+    'done',
     'if: always()',
     'if [ -s "$B/readings.env" ]; then',
     'else',
@@ -1373,7 +1398,7 @@ for label, code, lines, counts, defs, calls in (
           'compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部：";'
           ' tail -n 40 "$B/compile-4900.log"; exit 1; }']),
         ("ococ-wasm-v2-probe", probe_code, PROBE_CONTROL,
-         [6, 3, 2, 0, 3, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],
+         [8, 5, 2, 0, 5, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0],
          [], [])):
     stripped = [line.strip() for line in code.splitlines()]
     check("%s control lines exactly" % label,
@@ -1395,7 +1420,7 @@ for label, code, lines, counts, defs, calls in (
                  if any(re.search(r"\b%s\s" % d, s) for d in defs)])))
 
 # Flag shape (2026-12-31): see docstring.
-CI_FLAGS = ["--self-test"] + ["--expose-gc"] * 15 + [
+CI_FLAGS = ["--self-test"] + ["--expose-gc"] * 16 + [
             "--version", "--filter=blob:none"]
 REL_FLAGS = ["--output=avail", "--version", "--version",
              "--filter=blob:none", "--filter=blob:none",
@@ -1415,7 +1440,9 @@ PROBE_FLAGS = ["--version", "--version", "--filter=blob:none",
                "--version", "--stack-size=16384", "--expose-gc",
                "--version", "--version", "--stack-size=16384",
                "--expose-gc", "--liftoff-only", "--version",
-               "--version"]
+               "--version", "--help", "--version",
+               "--bind", "--directory", "--version", "--help",
+               "--url", "--version"]
 for label, code, flags, jobs, levels in (
         ("ci", ci_code, CI_FLAGS, ["2", "2"], []),
         ("ococ-release", rel_code, REL_FLAGS, ["2", "2"], ["9"]),
@@ -1450,8 +1477,8 @@ PROBE_SHORT = ["-euo", "-m", "-h", "-a", "-p", "-euo", "-y", "-version",
     "-n", "-E", "-eq", "-s", "-s", "-c", "-9", "-c", "-c", "-c",
     "-l", "-uo", "-d", "-E", "-20", "-eq", "-n", "-q", "-n", "-E",
     "-20", "-eq", "-n", "-q", "-n", "-E", "-20", "-eq", "-n", "-q",
-    "-n", "-E", "-20", "-eq", "-n", "-q", "-n", "-euo", "-s", "-ne",
-    "-qE"]
+    "-n", "-E", "-20", "-eq", "-n", "-q", "-n", "-uo", "-p", "-f",
+    "-eq", "-m", "-d", "-ne", "-euo", "-s", "-ne", "-qE"]
 for label, code, flags, nvals in (
         ("ci", ci_code, CI_SHORT, []),
         ("ococ-release", rel_code, REL_SHORT, ['1', '5', '40', '40', '5']),
@@ -1467,7 +1494,7 @@ for label, code, flags, nvals in (
 # Assertion shape (2026-12-31): see docstring.
 CI_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test -x _build/default/bin/main.exe']
 REL_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test -x _build/default/bin/main.exe', 'test -x _build/default/bin/main.exe', 'test "$(git rev-list -n 1 "$OCOC_TAG")" = "$OCOC_SHA"', 'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ] || cp "${mli[@]}" "$B/src/"', 'if [ -n "$limit" ]; then export OCAML_SA_FN_LIMIT="$limit"; else unset OCAML_SA_FN_LIMIT; fi', 'grep -E "Maximum resident|Elapsed" "$B/$log.time" || true', 'elif grep -q "still has .* lines after splitting" "$B/compile-default.log"; then', 'grep "still has .* lines after splitting" "$B/compile-default.log"', 'test -x "$B/opencode"', 'FINAL=compile-default; [ "$FN_NOTE" = 4900 ] && FINAL=compile-4900', 'grep "ocaml-sa: separate:" "$B/$FINAL.log" > "$B/separate-line.txt" || true', 'grep "fn-size-guard" "$B/$FINAL.log" > "$B/fn-warnings.txt" || true', 'grep -q "opencode-fast 0.1.24" "$B/help.out"', 'test "$(xz -dc "$ASSET" | sha256sum | cut -d\' \' -f1)" = "$(grep ^STRIPPED_SHA256= readings.env | cut -d= -f2)"', 'if [ "$FN_LIMIT_USED" = 4900 ]; then', '[ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"']
-PROBE_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test "$(git rev-parse HEAD)" = "$BACKEND_SHA"', 'test -x _build/default/bin/main.exe', 'if [ -x _build/default/test/test_wasm.exe ]; then', 'test -x _build/default/bin/main.exe', 'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"', 'grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.sa" || exit 1', 'grep -E "Maximum resident|Elapsed" "$B/backend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.wasm" || exit 1', 'test -s "$B/ococ.wasm.glue.mjs" || exit 1', 'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero" "$B/run-$name.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] stream compile" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-version.log" || { tail -n 30 "$B/run-version.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes" "$B/run-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-liftoff.log" || { tail -n 30 "$B/run-liftoff.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module.log" || { tail -n 30 "$B/run-module.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }', 'if [ -s "$B/readings.env" ]; then', 'if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1" "$B/readings.env" 2>/dev/null; then']
+PROBE_ASSERT = ['test "$(ocamlc -version)" = "4.14.1"', 'test "$(git rev-parse HEAD)" = "$BACKEND_SHA"', 'test -x _build/default/bin/main.exe', 'if [ -x _build/default/test/test_wasm.exe ]; then', 'test -x _build/default/bin/main.exe', 'test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"', 'grep -E "Maximum resident|Elapsed" "$B/frontend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.sa" || exit 1', 'grep -E "Maximum resident|Elapsed" "$B/backend.time" || true', '[ $rc -eq 0 ] || exit $rc', 'test -s "$B/ococ.wasm" || exit 1', 'test -s "$B/ococ.wasm.glue.mjs" || exit 1', 'grep -E "^\\[guest\\]|^\\[result\\]|^\\[mem\\] linear|nonzero" "$B/run-$name.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] stream compile" "$B/run-$name.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-$name.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-$name.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-version.log" || { tail -n 30 "$B/run-version.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after release bytes" "$B/run-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-liftoff.log" || { tail -n 30 "$B/run-liftoff.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module.log" || { tail -n 30 "$B/run-module.log"; exit 1; }', 'grep -E "^\\[guest\\]|^\\[result\\]|after compileStreaming|after release bytes" "$B/run-module-liftoff.log" | head -20 || true', 'grep "^\\[result\\]" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', 'grep "^\\[mem\\] after release bytes" "$B/run-module-liftoff.log" >> "$B/readings.env" || true', '[ $rc -eq 0 ] || { tail -n 30 "$B/run-module-liftoff.log"; exit $rc; }', 'grep -q "opencode v2.6.6" "$B/run-module-liftoff.log" || { tail -n 30 "$B/run-module-liftoff.log"; exit 1; }', 'if [ -f "$B/sa-authfs.mjs" ]; then cp "$B/sa-authfs.mjs" "$S/wasm-browser/"; fi', '[ $rc -eq 0 ] || exit $rc', 'grep "^\\[chrome\\] BROWSER_" "$B/browser-$name.log" >> "$B/readings.env" || true', 'if [ $rc -ne 0 ]; then kill $server_pid; exit $rc; fi', 'if [ -s "$B/readings.env" ]; then', 'if [ $account_rc -ne 0 ] && grep -qE "^(LIFTOFF_ONLY|MODULE_PROBE|MODULE_LIFTOFF)=1" "$B/readings.env" 2>/dev/null; then']
 for label, code, want in (("ci", ci_code, CI_ASSERT),
                           ("ococ-release", rel_code, REL_ASSERT),
                           ("ococ-wasm-v2-probe", probe_code,
@@ -1481,7 +1508,7 @@ for label, code, want in (("ci", ci_code, CI_ASSERT),
 # Assignment shape (2026-12-31): see docstring.
 CI_ASSIGN = []
 REL_ASSIGN = ['B="$RUNNER_TEMP/ococ-build"', 'mli=(lib/*.mli); [ ${#mli[@]} -eq 0 ] || cp "${mli[@]}" "$B/src/"', 'B="$RUNNER_TEMP/ococ-build"', 'SAMPLER=$!', 'local log="$1" limit="$2" start end', 'start=$(date +%s)', 'OCAML_SA_SEPARATE_STATS=1 /usr/bin/time -v -o "$B/$log.time" \\', 'local rc=$?', 'end=$(date +%s)', 'FN_NOTE=default', 'FN_NOTE=4900', 'FINAL=compile-default; [ "$FN_NOTE" = 4900 ] && FINAL=compile-4900', 'B="$RUNNER_TEMP/ococ-build"', 'HOME="$B/smoke-home" timeout 60 "$B/opencode" --help > "$B/help.out" 2> "$B/help.err"', 'HOME="$B/smoke-home" timeout 60 "$B/opencode" --version > "$B/version.out" 2> "$B/version.err"', 'B="$RUNNER_TEMP/ococ-build"', 'start=$(date +%s)', 'B="$RUNNER_TEMP/ococ-build"', 'FN_TEXT="前端拆分器还切不开 ococ 的两个巨型子模块（Pty.Persistent、Machine_link，一个结构项两千多条指令），默认上限 2000 下这次编译被响亮拒绝，workflow 才用 \\`OCAML_SA_FN_LIMIT=4900\\` 重编。sci 的 2000 警告、5000 报错是故意约束，这个包在报错线内、警告线外，警告原文在构建日志里。拆分落地后重跑这个 workflow，说明会自动改口径。"', 'FN_TEXT="这次编译在默认函数上限（2000）下直接通过，没用 \\`OCAML_SA_FN_LIMIT\\` 放宽。"', 'WARNINGS=$(cat "$B/fn-warnings.txt" 2>/dev/null || true)', '[ -n "$WARNINGS" ] || WARNINGS="（无 fn-size 警告）"', 'VERSION=$(cat "$B/version.out")', 'SEPARATE=$(cat "$B/separate-line.txt" 2>/dev/null || true)', 'B="$RUNNER_TEMP/ococ-build"', 'TITLE="ococ 0.1.24 via ocaml-sa (experimental, ff080bf)"', 'B="$RUNNER_TEMP/ococ-build"']
-PROBE_ASSIGN = ['B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'B="$RUNNER_TEMP/wasm-build"', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'OCAML_SA_WASM_PROFILE=1 OCAML_SA_KEEP_SA=1 SA_CLEAR_OUTLINE=1 \\', 'OCAML_SA_JOBS=2 OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe" \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'SA_MAX_SOURCE_BYTES=536870912 SA_WASM_GC_RESERVE_MIB=128 \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'name=$(echo "$args" | tr -d \'-\')', 'STREAM_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'account_rc=0', '> "$B/account.txt" 2>&1 || account_rc=$?', 'account_rc=1']
+PROBE_ASSIGN = ['B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'B="$RUNNER_TEMP/wasm-build"', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'OCAML_SA_WASM_PROFILE=1 OCAML_SA_KEEP_SA=1 SA_CLEAR_OUTLINE=1 \\', 'OCAML_SA_JOBS=2 OCAML_SCI="$B/ocaml-sci/_build/default/bin/main.exe" \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'start=$(date +%s)', 'SA_MAX_SOURCE_BYTES=536870912 SA_WASM_GC_RESERVE_MIB=128 \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'name=$(echo "$args" | tr -d \'-\')', 'STREAM_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc \\', 'rc=$?', 'MODULE_PROBE=1 timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \\', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'S="$B/browser-stage"', 'rc=$?', 'server_pid=$!', 'name=$(echo "$arg" | tr -d \'-\')', 'rc=$?', 'B="$RUNNER_TEMP/wasm-build"', 'account_rc=0', '> "$B/account.txt" 2>&1 || account_rc=$?', 'account_rc=1']
 for label, code, want in (("ci", ci_code, CI_ASSIGN),
                           ("ococ-release", rel_code, REL_ASSIGN),
                           ("ococ-wasm-v2-probe", probe_code,
@@ -1497,7 +1524,7 @@ for label, code, want in (("ci", ci_code, CI_ASSIGN),
 # Echo shape (2026-12-31): see docstring.
 CI_ECHO = []
 REL_ECHO = ['echo "nproc=$(nproc)"', 'echo "RUNNER_NPROC=$(nproc)"', 'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"', 'echo "RUNNER_DISK_FREE_GIB=$(df -BG --output=avail . | tail -1 | tr -dc \'0-9\')"', 'echo "src .ml 数：$(ls "$B/src"/*.ml | wc -l)"', 'echo "SRC_ML_COUNT=$(ls "$B/src"/*.ml | wc -l)" >> "$B/readings.env"', 'awk \'/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\\n",(t-a)/1024}\' /proc/meminfo', 'echo "$log: rc=$rc wall=$((end-start))s"', 'echo "$((end-start))" > "$B/$log.wall"', 'echo "默认 FN_LIMIT（2000）编过了，拆分已经落地。"', 'echo "默认上限撞上已知的巨型初始化块拒绝，原文："', 'echo "用 OCAML_SA_FN_LIMIT=4900 重编（警告线外、5000 报错线内）。"', 'compile compile-4900 4900 || { echo "4900 重编也失败，日志尾部："; tail -n 40 "$B/compile-4900.log"; exit 1; }', 'echo "默认编译失败且不是已知的拆分拒绝，不重试。日志尾部："', 'echo "FN_LIMIT_USED=$FN_NOTE"', 'echo "COMPILE_DEFAULT_WALL_S=$(cat "$B/compile-default.wall")"', 'echo "COMPILE_FINAL_WALL_S=$(cat "$B/$FINAL.wall")"', 'echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt" | tail -1)"', 'echo "MEM_BASELINE_USED_MIB=$(head -1 "$B/mem-samples.txt")"', 'echo "TIME_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/$FINAL.time")"', 'echo "SA_BYTES=$(stat -c %s "$B/opencode.sa")"', 'echo "BINARY_BYTES=$(stat -c %s "$B/opencode")"', 'echo "STRIPPED_BYTES=$(stat -c %s opencode)" >> readings.env', 'echo "STRIPPED_SHA256=$(sha256sum opencode | cut -d\' \' -f1)" >> readings.env', 'echo "XZ_WALL_S=$(( $(date +%s) - start ))" >> readings.env', 'echo "XZ_BYTES=$(stat -c %s "$ASSET")" >> readings.env', 'echo "XZ_SHA256=$(cut -d\' \' -f1 "$ASSET.sha256")" >> readings.env', '*[!A-Za-z0-9._-]*|"") echo "标签不合法：$TAG" >&2; exit 2 ;;', 'echo "release $TAG 已存在，覆盖 asset 并更新说明。"', 'echo "## ococ 0.1.24 SA 实验包读数"', "echo '```'", 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', "echo '```'"]
-PROBE_ECHO = ['echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a', 'echo "RUNNER_NPROC=$(nproc)"', 'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"', 'echo "FRONTEND_SHA=$(git rev-parse HEAD)"', 'echo "BACKEND_SHA=$BACKEND_SHA"', 'echo "OCOC_SHA=$OCOC_SHA"', 'echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"', 'echo "TEST_WASM_RC=$?" >> "$B/readings.env"', 'echo "TEST_WASM_RC=no-exe" >> "$B/readings.env"', 'echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"', 'echo "frontend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "FRONTEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/frontend.time")"', 'echo "SA_BYTES=$(stat -c %s "$B/ococ.sa")"', 'echo "backend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "BACKEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/backend.time")"', 'echo "WASM_BYTES=$(stat -c %s "$B/ococ.wasm")"', 'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"', 'echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"', 'name=$(echo "$args" | tr -d \'-\')', 'echo "=== guest $args ==="', 'echo "run $args rc=$rc"', 'echo "RUN_${name}_RC=$rc" >> "$B/readings.env"', 'echo "=== guest --version (liftoff-only) ==="', 'echo "run liftoff-only rc=$rc"', 'echo "LIFTOFF_ONLY=1"', 'echo "RUN_liftoff_RC=$rc"', 'echo "=== guest --version (module probe) ==="', 'echo "run module-probe rc=$rc"', 'echo "MODULE_PROBE=1"', 'echo "RUN_module_RC=$rc"', 'echo "=== guest --version (module+liftoff) ==="', 'echo "run module+liftoff rc=$rc"', 'echo "MODULE_LIFTOFF=1"', 'echo "RUN_module_liftoff_RC=$rc"', 'echo "(readings.env 缺失，无对账)" > "$B/account.txt"', 'echo "ACCOUNT_RC=$account_rc" >> "$B/account.txt"', 'echo "## ococ WASM v2 CI 探针读数"', "echo '```'", 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', "echo '```'", 'echo "### 对账（readings-account.py）"', "echo '```'", "echo '```'", 'echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"', 'echo "readings 形状完整但对账失败，响亮红"']
+PROBE_ECHO = ['echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a', 'echo "RUNNER_NPROC=$(nproc)"', 'echo "RUNNER_MEM_MIB=$(awk \'/MemTotal/{printf "%d", $2/1024}\' /proc/meminfo)"', 'echo "FRONTEND_SHA=$(git rev-parse HEAD)"', 'echo "BACKEND_SHA=$BACKEND_SHA"', 'echo "OCOC_SHA=$OCOC_SHA"', 'echo "BACKEND_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"', 'echo "TEST_WASM_RC=$?" >> "$B/readings.env"', 'echo "TEST_WASM_RC=no-exe" >> "$B/readings.env"', 'echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"', 'echo "frontend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "FRONTEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "FRONTEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/frontend.time")"', 'echo "SA_BYTES=$(stat -c %s "$B/ococ.sa")"', 'echo "backend rc=$rc wall=$(( $(date +%s) - start ))s"', 'echo "BACKEND_WALL_S=$(( $(date +%s) - start ))"', 'echo "BACKEND_MAX_RSS_KB=$(awk \'/Maximum resident/{print $6}\' "$B/backend.time")"', 'echo "WASM_BYTES=$(stat -c %s "$B/ococ.wasm")"', 'echo "WASM_GZIP_BYTES=$(gzip -9 -c "$B/ococ.wasm" | wc -c)"', 'echo "GLUE_BYTES=$(stat -c %s "$B/ococ.wasm.glue.mjs")"', 'name=$(echo "$args" | tr -d \'-\')', 'echo "=== guest $args ==="', 'echo "run $args rc=$rc"', 'echo "RUN_${name}_RC=$rc" >> "$B/readings.env"', 'echo "=== guest --version (liftoff-only) ==="', 'echo "run liftoff-only rc=$rc"', 'echo "LIFTOFF_ONLY=1"', 'echo "RUN_liftoff_RC=$rc"', 'echo "=== guest --version (module probe) ==="', 'echo "run module-probe rc=$rc"', 'echo "MODULE_PROBE=1"', 'echo "RUN_module_RC=$rc"', 'echo "=== guest --version (module+liftoff) ==="', 'echo "run module+liftoff rc=$rc"', 'echo "MODULE_LIFTOFF=1"', 'echo "RUN_module_liftoff_RC=$rc"', 'echo "BROWSER_CHROME_RC=$rc" >> "$B/readings.env"', 'name=$(echo "$arg" | tr -d \'-\')', 'echo "=== browser guest $arg ==="', 'echo "BROWSER_${name}_RC=$rc" >> "$B/readings.env"', 'echo "(readings.env 缺失，无对账)" > "$B/account.txt"', 'echo "ACCOUNT_RC=$account_rc" >> "$B/account.txt"', 'echo "## ococ WASM v2 CI 探针读数"', "echo '```'", 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', "echo '```'", 'echo "### 对账（readings-account.py）"', "echo '```'", "echo '```'", 'echo "对照：v1 linear 204.69MiB/非零 14.1MiB/Node 峰值 RSS 399.4MiB；原生 --version 峰值 RSS 27.8MiB；v2 估算 linear 约 56MiB。"', 'echo "readings 形状完整但对账失败，响亮红"']
 for label, code, want in (("ci", ci_code, CI_ECHO),
                           ("ococ-release", rel_code, REL_ECHO),
                           ("ococ-wasm-v2-probe", probe_code,
@@ -1513,13 +1540,13 @@ INVOKE_RE = re.compile(
     r"^(?:(?:dune|python3|gh|sleep|strip|sed|mkdir|cat|ls|head|"
     r"tail|xz|sha256sum|free|df|uname|git|cd|cp|chmod|apt-get|"
     r"ocamlc|node) |timeout \d|/usr/bin/time |\./|scripts/)")
-CI_INVOKE = ['node --expose-gc scripts/wasm-ci/entry.test.mjs', 'node --expose-gc scripts/wasm-ci/host.test.mjs', 'node --expose-gc scripts/wasm-ci/run-mem-lib.test.mjs', 'node --expose-gc scripts/wasm-browser/contract.test.mjs', 'node --expose-gc scripts/wasm-browser/entry.test.mjs', 'node --expose-gc scripts/wasm-browser/fetch.test.mjs', 'node --expose-gc scripts/wasm-browser/gate.test.mjs', 'node --expose-gc scripts/wasm-browser/host-glue.test.mjs', 'node --expose-gc scripts/wasm-browser/main.test.mjs', 'node --expose-gc scripts/wasm-browser/opfs-fs.test.mjs', 'node --expose-gc scripts/wasm-browser/opfs-probe.test.mjs', 'node --expose-gc scripts/wasm-browser/protocol.test.mjs', 'node --expose-gc scripts/wasm-browser/query.test.mjs', 'node --expose-gc scripts/wasm-browser/sleep.test.mjs', 'node --expose-gc scripts/wasm-browser/worker-run.test.mjs', 'ocamlc -version', 'dune --version', 'git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-81e801c', 'cd ../ocaml-sci-81e801c', 'git checkout "$BACKEND_SHA"', 'dune build -j 2']
+CI_INVOKE = ['node --expose-gc scripts/wasm-ci/entry.test.mjs', 'node --expose-gc scripts/wasm-ci/host.test.mjs', 'node --expose-gc scripts/wasm-ci/run-mem-lib.test.mjs', 'node --expose-gc scripts/wasm-browser/ci-chrome.test.mjs', 'node --expose-gc scripts/wasm-browser/contract.test.mjs', 'node --expose-gc scripts/wasm-browser/entry.test.mjs', 'node --expose-gc scripts/wasm-browser/fetch.test.mjs', 'node --expose-gc scripts/wasm-browser/gate.test.mjs', 'node --expose-gc scripts/wasm-browser/host-glue.test.mjs', 'node --expose-gc scripts/wasm-browser/main.test.mjs', 'node --expose-gc scripts/wasm-browser/opfs-fs.test.mjs', 'node --expose-gc scripts/wasm-browser/opfs-probe.test.mjs', 'node --expose-gc scripts/wasm-browser/protocol.test.mjs', 'node --expose-gc scripts/wasm-browser/query.test.mjs', 'node --expose-gc scripts/wasm-browser/sleep.test.mjs', 'node --expose-gc scripts/wasm-browser/worker-run.test.mjs', 'ocamlc -version', 'dune --version', 'git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-81e801c', 'cd ../ocaml-sci-81e801c', 'git checkout "$BACKEND_SHA"', 'dune build -j 2']
 REL_INVOKE = ['free -m', 'df -h . "$RUNNER_TEMP"', 'uname -a', 'mkdir -p "$RUNNER_TEMP/ococ-build"', 'cat "$RUNNER_TEMP/ococ-build/readings.env"', 'ocamlc -version', 'dune --version', 'xz --version | head -1', 'git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git ../ocaml-sci-81e801c', 'cd ../ocaml-sci-81e801c', 'git checkout "$BACKEND_SHA"', 'dune build -j 2', 'git rev-parse HEAD', 'dune build -j 2', 'git rev-parse HEAD', 'git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"', 'cd "$B/ococ"', 'git checkout "$OCOC_SHA"', 'git rev-parse HEAD', 'mkdir -p "$B/src"', 'cp lib/*.ml "$B/src/"', 'sed \'s/Ocaml_opencode_lib\\.//g\' bin/main.ml > "$B/src/main.ml"', 'sleep 2', './compile.sh --separate --project "$B/src" -o "$B/opencode" \\', 'tail -n 5 "$B/$log.log"', 'tail -n 40 "$B/compile-default.log"', 'cat "$B/readings.env"; cat "$B/separate-line.txt"; cat "$B/fn-warnings.txt"', 'mkdir -p "$B/smoke-home"', 'head -n 5 "$B/help.out"', 'cat "$B/version.out"', 'cd "$B"', 'strip opencode', 'xz -9 -c opencode > "$ASSET"', 'sha256sum "$ASSET" > "$ASSET.sha256"', 'xz -t "$ASSET"', 'ls -l "$ASSET" "$ASSET.sha256"', 'cat readings.env', 'cat > "$B/notes.md" <<EOF', 'sha256sum -c ${ASSET}.sha256', 'xz -d ${ASSET} -c > opencode && chmod +x opencode', './opencode --help', 'cat "$B/notes.md"', 'gh release upload "$TAG" "$B/$ASSET" "$B/$ASSET.sha256" \\', 'gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \\', 'gh release create "$TAG" "$B/$ASSET" "$B/$ASSET.sha256" \\', 'gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \\', 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', 'cat "$B/separate-line.txt" 2>/dev/null || true', 'cat "$B/fn-warnings.txt" 2>/dev/null || true']
-PROBE_INVOKE = ['mkdir -p "$RUNNER_TEMP/wasm-build"', 'cat "$RUNNER_TEMP/wasm-build/readings.env"', 'ocamlc -version; dune --version', 'git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"', 'cd "$B/ocaml-sci"', 'git checkout "$BACKEND_SHA"', 'dune build -j 2', 'dune build -j 2 test/test_wasm.exe || true', 'timeout 1800 ./_build/default/test/test_wasm.exe > "$B/test-wasm.log" 2>&1', 'tail -n 5 "$B/test-wasm.log"', 'dune build -j 2', 'git rev-parse HEAD', 'git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"', 'git -C "$B/ococ" checkout "$OCOC_SHA"', './patches/flatten-ococ194.sh "$B/ococ" "$B/src194"', 'python3 patches/catalog-raw-194.py "$B/src194"', 'cat "$B/readings.env"', '/usr/bin/time -v -o "$B/frontend.time" \\', './compile.sh --chunks-only --project "$B/src194" -o "$B/ococ" \\', 'tail -n 10 "$B/frontend.log"', 'cat "$B/readings.env"', '/usr/bin/time -v -o "$B/backend.time" \\', 'tail -n 20 "$B/backend.log"', 'ls -l "$B"/ococ.wasm* "$B"/sa-authfs.mjs 2>/dev/null || true', 'cat "$B/readings.env"', 'scripts/wasm-ci/run-mem.mjs "$B" $args \\', 'timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'cat "$B/readings.env"', 'python3 scripts/wasm-ci/readings-account.py "$B/readings.env" \\', 'cat "$B/account.txt"', 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', 'cat "$B/account.txt"']
+PROBE_INVOKE = ['mkdir -p "$RUNNER_TEMP/wasm-build"', 'cat "$RUNNER_TEMP/wasm-build/readings.env"', 'ocamlc -version; dune --version', 'git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"', 'cd "$B/ocaml-sci"', 'git checkout "$BACKEND_SHA"', 'dune build -j 2', 'dune build -j 2 test/test_wasm.exe || true', 'timeout 1800 ./_build/default/test/test_wasm.exe > "$B/test-wasm.log" 2>&1', 'tail -n 5 "$B/test-wasm.log"', 'dune build -j 2', 'git rev-parse HEAD', 'git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"', 'git -C "$B/ococ" checkout "$OCOC_SHA"', './patches/flatten-ococ194.sh "$B/ococ" "$B/src194"', 'python3 patches/catalog-raw-194.py "$B/src194"', 'cat "$B/readings.env"', '/usr/bin/time -v -o "$B/frontend.time" \\', './compile.sh --chunks-only --project "$B/src194" -o "$B/ococ" \\', 'tail -n 10 "$B/frontend.log"', 'cat "$B/readings.env"', '/usr/bin/time -v -o "$B/backend.time" \\', 'tail -n 20 "$B/backend.log"', 'ls -l "$B"/ococ.wasm* "$B"/sa-authfs.mjs 2>/dev/null || true', 'cat "$B/readings.env"', 'scripts/wasm-ci/run-mem.mjs "$B" $args \\', 'timeout 300 node --stack-size=16384 --expose-gc --liftoff-only \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'scripts/wasm-ci/run-mem.mjs "$B" --version \\', 'cat "$B/readings.env"', 'mkdir -p "$S/wasm-browser" "$S/wasm-ci"', 'cp scripts/wasm-browser/*.mjs scripts/wasm-browser/index.html "$S/wasm-browser/"', 'cp scripts/wasm-ci/host.mjs "$S/wasm-ci/"', 'cp "$B/ococ.wasm" "$S/wasm-browser/ococ.wasm"', 'cp "$B/ococ.wasm.glue.mjs" "$S/wasm-browser/glue.mjs"', 'cat "$B/browser-chrome-version.log"', 'python3 -m http.server 8901 --bind 127.0.0.1 --directory "$S" > "$B/browser-server.log" 2>&1 &', 'timeout 360 node scripts/wasm-browser/ci-chrome.mjs \\', 'cat "$B/browser-$name.log"', 'cat "$B/readings.env"', 'python3 scripts/wasm-ci/readings-account.py "$B/readings.env" \\', 'cat "$B/account.txt"', 'cat "$B/readings.env" 2>/dev/null || echo "(readings.env 缺失)"', 'cat "$B/account.txt"']
 for label, code, want, py_count in (
         ("ci", ci_code, CI_INVOKE, 422),
         ("ococ-release", rel_code, REL_INVOKE, 0),
-        ("ococ-wasm-v2-probe", probe_code, PROBE_INVOKE, 2)):
+        ("ococ-wasm-v2-probe", probe_code, PROBE_INVOKE, 3)):
     got = [line.strip() for line in code.splitlines()
            if INVOKE_RE.match(line.strip())]
     check("%s invocation lines exactly (%d+%d python3)"
@@ -1559,7 +1586,7 @@ for label, code, want in (("ci", ci, CI_NOTES),
 # Comment shape (2026-12-31): see docstring.
 CI_COMMENTS = ['# Independent referee for this compiler. The development machine gets', '# replaced often enough that "it passed locally" stopped being a', '# durable claim; CI rebuilds the toolchain and the backend from', '# pinned sources and runs the full differential gate against stock', '# OCaml 4.14.1.', '#', '# The backend commit is pinned on purpose. bear moves fast, and a CI', '# that chases his head would go red for reasons that have nothing to', '# do with the change under test. Bumping the pin is a deliberate', '# commit here, with the retest readings in the message.', '# Node 24 for the wasm-ci/wasm-browser tests below,', '# same major as the probe workflow that runs run-mem.mjs.', '# Static audits first: they read sources only (the two that', '# spawn processes run validation shapes and synthetic inputs,', '# never a build), so a drift they pin fails in seconds', '# instead of after the toolchain and backend builds.', '# ci_audit_wiring_audit keeps this list complete: a new', '# scripts/*_audit.py that is not named here goes red.', "# The gate's stock reference is 4.14.1 by claim; assert", '# it like the release/probe workflows do, so a runner', '# image OCaml bump goes red instead of silently', '# re-basing every differential reading.']
 REL_COMMENTS = ['# 实验发包：把 lion 的 ococ 0.1.24 用 ocaml-sa 全量编译成 x86-64', '# 原生二进制，strip、xz、SHA256 之后传到本仓库的 GitHub Release。', '#', '# 为什么在 Actions 里编，而不是从开发机传现成的产物：', '#   1. 开发机的 fine-grained token 只注册了 api.github.com，asset 上传', '#      走 uploads.github.com，那条路没验通；Actions 里的 GITHUB_TOKEN', '#      对本仓库有 contents: write，上传是官方路。', '#   2. 开发机换得勤、内存小（本地全量是 4 核 8GB 上量出来的），', '#      CI 从钉死的源码重编，产物和读数都可复现，不依赖谁的盘。', '#', '# 钉死的东西（改任何一个都是有意的提交，不追头）：', '#   - ococ ff080bf，即标签 v2.5.1-0.1.24。lion 的 main 已经走远了，', '#     深测基线锁的是这个标签，包也必须和基线同一个提交。', '#   - 后端 81e801c，和 ci.yml 同一个 pin。两处重复是故意的：', '#     抬 pin 时两边一起改、一起看读数，别让发包悄悄跑新后端。', '#   - OCaml 4.14.1（ubuntu-24.04 的 apt 包），和 ci.yml 一样。', '#', '# FN_LIMIT 的情况如实说：ococ 有两个巨型子模块（Pty.Persistent、', '# Machine_link），一个结构项就是两千多条指令，前端拆分器目前切不开，', '# 默认上限 2000 下前端会响亮拒绝。这个 workflow 先按默认上限编一次；', '# 只有当失败原因确切是那条拆分拒绝时，才用 OCAML_SA_FN_LIMIT=4900', '# 重编（sci 2000 警告、5000 报错是故意约束，4900 在报错线内、警告', '# 照样打）。拆分落地之后第一次编译就会过，release 说明也会自动', '# 改口径，不用记得回来改这里。别的失败不重试，直接红。', '#', '# lion 在中继 63712 回了他的发法：直接 API（api.github.com 建', '# release、uploads.github.com 传 asset），前提是用户在安全连接页把', '# 同一 token 重连一次、两个主机都登记。那条路要用户动手，且产物还是', '# 开发机上的；Actions 这条不用凭证操作、从钉死源码重编，所以不换。', '# 用户哪天想直传，lion 的答复就是说明书。', '#', '# 本地读数（komodo-evidence/ococ-0.1.24-ff080bf，4 核 8GB）：', '# .cmi 34s、前端(4900) 108s、后端分离汇编链接 171s（4 jobs，', '# 326 个目标文件），产物 66,294,656 字节，strip 后 61,695,192，', '# xz -9 后 7,810,380。CI 的机器规格不猜，这个 workflow 自己打印', '# 核数、内存、磁盘，并采样编译期间的内存峰值，读数进日志、', '# step summary 和 release 说明。', '# workflow_dispatch 是正门，但开发机的 fine-grained token 没有', '# Actions 写权限，API 触发实测 403（Resource not accessible by', '# personal access token），网页上点当然可以。标签推送是第二条路：', '# SSH 推 ococ-*-sa-experimental* 标签就触发，标签名即 release 名，', '# 不用谁去改 token 权限。构建失败的话标签还在，修好删了重推即可。', '# 标签必须正好指着钉死的提交，对不上就停，不悄悄编别的。', '# compile.sh --project 吃的是一个目录顶层的 .ml/.mli。', '# ococ 的形状是 lib/ 261 个模块加 bin/main.ml，main 里只有', '# 两处 Ocaml_opencode_lib. 前缀（dune 的库命名空间），', '# 平铺之后去掉前缀即可。lib 文件一字不改，这和本地证据', '# komodo-evidence/ococ-0.1.24-ff080bf/src 的摆法逐文件相同', '# （本地核过：261 个 lib 文件字节相同，main 只差这两处前缀）。', '# 编译期间每 2 秒采样一次系统已用内存（MemTotal-MemAvailable），', '# 后端是并行的，GNU time 的 max RSS 只算最大的单个子进程，', '# 两个数都记，峰值以采样为准。', '# 解回来核一遍，压缩不是单程票。', '## 实验包：ococ 0.1.24 经 ocaml-sa 编译的 x86-64 二进制', '### 这次构建的读数', '### 验过什么，没验什么', '### 冷启动退出码 2（已归因，没修）', '### 已知缺口和 known-fail', '### 用法']
-PROBE_COMMENTS = ['# WASM v2 实证探针（2026-12-30 用户定走 CI）：本机内存整天', '# 0.6-1.7GB 开不了约 3GB 构建门，照 ococ-release.yml 骨架在', '# Actions 全量编。钉死三头，不追头：', '#   前端 本分支 feat/wasm-mem-v2-20261228（标签所指提交）', '#   后端 layola13/ocaml-sci 小火车整合头 646edb7（cluster104-115', '#   重放到冻结头 3ff6aaa7 之上，glue Module 直入 cluster115）', '#   ococ layola13/ococ 194 054bc18c（与 v0.1.87 同基线）', '# 触发：fine-grained token 无 Actions 写权限，SSH 推专用标签', '# ococ-wasm-v2-probe-*；失败删标签重推。产物只传 artifact，', '# 不发 release、不动版本号。读数分 linear 跨度/非零页/Node', '# 峰值 RSS，与原生 --version 峰值 RSS 27.8MiB 对照。', '# 整合头 448/448 此前是我方未亲验，CI 亲跑补这一环；', '# 红了不挡后面的 ococ 编译读数，但如实记账。', '# v1 配方是 stage1+NO_*；整合头 structured/coalesce', '# 已打通，默认 stage4 全形 + strip-names 是下一轮口径。', '# 默认形若失败响亮红，不静默退 stage1 冒充。', '# liftoff-only 对照（2026-12-30 第三轮对账后加）：第三轮', '# 释放 Buffer 后常驻 179.3MiB、峰值 347.5MiB 发生在 main', '# 阶段、after main 常驻 259.3MiB。这段 main 期增长大概率', '# 是 tier-up 编译码缓存；liftoff-only 禁掉 tier-up 同跑', '# --version，峰值/常驻差即 tier-up 份额，wall 差是代价。', '# 不开 STREAM_PROBE，保持单变量。失败响亮红，不静默跳过。', '# MODULE_PROBE 全程流式实例化（2026-12-30 第四轮对账后', '# 预接）：compileStreaming 出 Module 直喂 glue，第一参', '# bytes|Module 形状已与小火车对齐（107776），量全程峰值', '# 对默认整文件 Buffer 路径的差。BACKEND_SHA 已抬到', '# cluster115 落地头 646edb7 并核远端（muse 107896）；', '# 这一步若红是真问题响亮红，不许删步绕过、不许', '# 静默退 Buffer 路径冒充。标记 MODULE_PROBE=1 必须写在', '# result 行之前，readings-account.py 靠它分类。', '# 组合跑 module+liftoff（2026-12-30 预接）：服务器版配方', '# 要的是两刀叠加的最低峰值路，单切两条量不出叠加是否', '# 成立、wall 代价多少。第五轮一次量齐，免再等一整轮 CI。', '# 同 module 步的 BACKEND_SHA 前提（646edb7）。标记', '# MODULE_LIFTOFF=1 写在', '# result 行之前，readings-account.py 靠它分类组合行。', '# 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：', '# version/help/liftoff/module/module+liftoff 五条', '# result 行靠 LIFTOFF_ONLY/MODULE_PROBE/MODULE_LIFTOFF', '# 标记分类，', '# 手工对账易串行。readings 形状完整（有 liftoff 标记）却对账', '# 失败是真问题，响亮红；形状不完整多半是上游步先红，只记', '# ACCOUNT_RC 进 summary，不掩盖上游失败、不断 artifact 上传。']
+PROBE_COMMENTS = ['# WASM v2 实证探针（2026-12-30 用户定走 CI）：本机内存整天', '# 0.6-1.7GB 开不了约 3GB 构建门，照 ococ-release.yml 骨架在', '# Actions 全量编。钉死三头，不追头：', '#   前端 本分支 feat/wasm-mem-v2-20261228（标签所指提交）', '#   后端 layola13/ocaml-sci 小火车整合头 646edb7（cluster104-115', '#   重放到冻结头 3ff6aaa7 之上，glue Module 直入 cluster115）', '#   ococ layola13/ococ 194 054bc18c（与 v0.1.87 同基线）', '# 触发：fine-grained token 无 Actions 写权限，SSH 推专用标签', '# ococ-wasm-v2-probe-*；失败删标签重推。产物只传 artifact，', '# 不发 release、不动版本号。读数分 linear 跨度/非零页/Node', '# 峰值 RSS，与原生 --version 峰值 RSS 27.8MiB 对照。', '# 整合头 448/448 此前是我方未亲验，CI 亲跑补这一环；', '# 红了不挡后面的 ococ 编译读数，但如实记账。', '# v1 配方是 stage1+NO_*；整合头 structured/coalesce', '# 已打通，默认 stage4 全形 + strip-names 是下一轮口径。', '# 默认形若失败响亮红，不静默退 stage1 冒充。', '# liftoff-only 对照（2026-12-30 第三轮对账后加）：第三轮', '# 释放 Buffer 后常驻 179.3MiB、峰值 347.5MiB 发生在 main', '# 阶段、after main 常驻 259.3MiB。这段 main 期增长大概率', '# 是 tier-up 编译码缓存；liftoff-only 禁掉 tier-up 同跑', '# --version，峰值/常驻差即 tier-up 份额，wall 差是代价。', '# 不开 STREAM_PROBE，保持单变量。失败响亮红，不静默跳过。', '# MODULE_PROBE 全程流式实例化（2026-12-30 第四轮对账后', '# 预接）：compileStreaming 出 Module 直喂 glue，第一参', '# bytes|Module 形状已与小火车对齐（107776），量全程峰值', '# 对默认整文件 Buffer 路径的差。BACKEND_SHA 已抬到', '# cluster115 落地头 646edb7 并核远端（muse 107896）；', '# 这一步若红是真问题响亮红，不许删步绕过、不许', '# 静默退 Buffer 路径冒充。标记 MODULE_PROBE=1 必须写在', '# result 行之前，readings-account.py 靠它分类。', '# 组合跑 module+liftoff（2026-12-30 预接）：服务器版配方', '# 要的是两刀叠加的最低峰值路，单切两条量不出叠加是否', '# 成立、wall 代价多少。第五轮一次量齐，免再等一整轮 CI。', '# 同 module 步的 BACKEND_SHA 前提（646edb7）。标记', '# MODULE_LIFTOFF=1 写在', '# result 行之前，readings-account.py 靠它分类组合行。', '# 浏览器门上 CI（2026-12-31）：本机无 Chrome 且内存远低于', '# 构建门，BROWSER_OK 只能在这里验。staging 按 query.mjs', '# 默认形摆：wasm-browser/ococ.wasm + glue.mjs +', '# ../wasm-ci/host.mjs，静态服务无 COOP/COEP（无 SAB', '# 裁定），python http.server 给 .wasm 正确的', '# application/wasm（compileStreaming 要这个 MIME）。', '# 驱动 ci-chrome.mjs 无依赖 CDP 轮询页面判定行：', '# BROWSER_OK rc0、BROWSER_FAIL rc1、无 Chrome/CDP 坏/', '# 超时 rc2，响亮红，不静默跳过、不冒充已过。', '# 对账工具随 artifact 一起出（2026-12-30，107832 落地后接线）：', '# version/help/liftoff/module/module+liftoff 五条', '# result 行靠 LIFTOFF_ONLY/MODULE_PROBE/MODULE_LIFTOFF', '# 标记分类，', '# 手工对账易串行。readings 形状完整（有 liftoff 标记）却对账', '# 失败是真问题，响亮红；形状不完整多半是上游步先红，只记', '# ACCOUNT_RC 进 summary，不掩盖上游失败、不断 artifact 上传。']
 for label, code, want in (("ci", ci, CI_COMMENTS),
                           ("ococ-release", rel, REL_COMMENTS),
                           ("ococ-wasm-v2-probe", probe,
@@ -1574,12 +1601,12 @@ for label, code, want in (("ci", ci, CI_COMMENTS),
 # Yaml-structure shape (2026-12-31): see docstring.
 CI_STRUCTURE = ['name: ci', 'on:', '  push:', '    branches: [main]', '  pull_request:', 'env:', '  BACKEND_SHA: 81e801cf6f809bbcef576e6a47ba3d8b153c31bc', 'jobs:', '  gate:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 60', '    steps:', '      - uses: actions/checkout@v4', '      - uses: actions/setup-node@v4', '        with:', '      - name: Static audits', '        run: |', '      - name: Install OCaml 4.14.1 and dune', '        run: |', '      - name: Build the pinned bear backend', '        run: |', '      - name: Build ocaml-sa', '        run: dune build -j 2', '      - name: Full differential gate', '        run: ./test/run_tests.sh']
 REL_STRUCTURE = ['name: ococ-release', 'on:', '  push:', '    tags: ["ococ-*-sa-experimental*"]', '  workflow_dispatch:', '    inputs:', '      release_tag:', '        description: "Release tag（实验包，标 prerelease；已存在则覆盖 asset）"', '        required: true', '        default: "ococ-0.1.24-sa-experimental"', 'permissions:', '  contents: write', 'concurrency:', '  group: ococ-release', '  cancel-in-progress: false', 'env:', '  BACKEND_SHA: 81e801cf6f809bbcef576e6a47ba3d8b153c31bc', '  OCOC_SHA: ff080bfcf794142ae9da713e0fa14945eb7a9479', '  OCOC_TAG: v2.5.1-0.1.24', '  ASSET: opencode-ococ-0.1.24-ff080bf-ocaml-sa-linux-x86_64.xz', 'jobs:', '  build-and-release:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 120', '    steps:', '      - uses: actions/checkout@v4', '      - name: 机器读数（不猜 runner 规格）', '        run: |', '      - name: 装 OCaml 4.14.1、dune 和打包工具', '        run: |', '      - name: 编钉死的 bear 后端', '        run: |', '      - name: 编 ocaml-sa', '        run: |', '      - name: 拉 ococ 0.1.24（ff080bf 钉死）并摆成项目目录', '        run: |', '      - name: 全量编译（默认 FN_LIMIT 先试，确切撞拆分拒绝才用 4900 重编）', '        run: |', '      - name: 冒烟（help 和 version；serve 不在 CI 里验，理由见 release 说明）', '        run: |', '      - name: strip、xz -9、SHA256', '        run: |', '      - name: 写 release 说明（读数现填，已知问题写实）', '        run: |', '      - name: 用 GITHUB_TOKEN 发 release asset', '        env:', '        run: |', '      - name: 读数进 step summary', '        if: always()', '        run: |']
-PROBE_STRUCTURE = ['name: ococ-wasm-v2-probe', 'on:', '  push:', '    tags: ["ococ-wasm-v2-probe-*"]', '  workflow_dispatch:', 'permissions:', '  contents: read', 'concurrency:', '  group: ococ-wasm-v2-probe', '  cancel-in-progress: false', 'env:', '  BACKEND_SHA: 646edb7678f0a3da3a12e10515827229a2834380', '  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9', 'jobs:', '  build-and-run:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 120', '    steps:', '      - uses: actions/checkout@v4', '      - name: 机器读数（不猜 runner 规格）', '        run: |', '      - name: 装 OCaml 4.14.1、dune、Node 24', '        run: |', '      - uses: actions/setup-node@v4', '        with:', '      - run: node --version', '      - name: 编后端整合头并亲跑 test_wasm', '        run: |', '      - name: 编 ocaml-sa 前端', '        run: |', '      - name: 拉 ococ 194 平铺+补丁+catalog', '        run: |', '      - name: 前端出整份 SA（wasm profile v2）', '        run: |', '      - name: 后端 build-wasm（整合头默认形，strip-names）', '        run: |', '      - name: Node 跑 --version 与 --help（内存三读数）', '        run: |', '      - name: 读数进 step summary 并传 artifact', '        if: always()', '        run: |', '      - if: always()', '        uses: actions/upload-artifact@v4', '        with:']
+PROBE_STRUCTURE = ['name: ococ-wasm-v2-probe', 'on:', '  push:', '    tags: ["ococ-wasm-v2-probe-*"]', '  workflow_dispatch:', 'permissions:', '  contents: read', 'concurrency:', '  group: ococ-wasm-v2-probe', '  cancel-in-progress: false', 'env:', '  BACKEND_SHA: 646edb7678f0a3da3a12e10515827229a2834380', '  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9', 'jobs:', '  build-and-run:', '    runs-on: ubuntu-24.04', '    timeout-minutes: 120', '    steps:', '      - uses: actions/checkout@v4', '      - name: 机器读数（不猜 runner 规格）', '        run: |', '      - name: 装 OCaml 4.14.1、dune、Node 24', '        run: |', '      - uses: actions/setup-node@v4', '        with:', '      - run: node --version', '      - name: 编后端整合头并亲跑 test_wasm', '        run: |', '      - name: 编 ocaml-sa 前端', '        run: |', '      - name: 拉 ococ 194 平铺+补丁+catalog', '        run: |', '      - name: 前端出整份 SA（wasm profile v2）', '        run: |', '      - name: 后端 build-wasm（整合头默认形，strip-names）', '        run: |', '      - name: Node 跑 --version 与 --help（内存三读数）', '        run: |', '      - name: Chrome 跑 --version 与 --help（BROWSER_OK 门）', '        run: |', '      - name: 读数进 step summary 并传 artifact', '        if: always()', '        run: |', '      - if: always()', '        uses: actions/upload-artifact@v4', '        with:']
 for label, code, want, blanks in (("ci", ci, CI_STRUCTURE, 8),
                                   ("ococ-release", rel,
                                    REL_STRUCTURE, 36),
                                   ("ococ-wasm-v2-probe", probe,
-                                   PROBE_STRUCTURE, 14)):
+                                   PROBE_STRUCTURE, 15)):
     got = []
     inside = False
     for line in code.splitlines():

@@ -1,0 +1,265 @@
+// Chrome BROWSER_OK gate driver for CI (browser-ci-chrome-gate,
+// 2026-12-31): the browser proof cannot run on the dev machine
+// (no Chrome, MemAvailable far under the build gate), so it runs
+// in the ococ-wasm-v2-probe workflow beside the Node readings.
+// Dependency-free CDP: launch headless Chrome with
+// --remote-debugging-port=0, read DevToolsActivePort from the
+// user-data-dir, attach to the page target over the global
+// WebSocket (Node 24), and poll the #log element until main.mjs
+// emits its one verdict line. Exit 0 only on BROWSER_OK, 1 on
+// BROWSER_FAIL, 2 on harness failure (no Chrome, CDP broke,
+// timeout) -- the run-mem.mjs caliber, so a missing browser can
+// never read as a guest failure or, worse, as silence.
+import { spawn } from "child_process";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const MAX_DESCRIBE_CHARS = 500;
+const LINE_BREAKS_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
+
+function refuse(message) {
+  throw Object.assign(new Error("ci-chrome: " + message),
+    { code: "SA_BROWSER_CI_CHROME" });
+}
+
+// Same never-throwing bounded funnel as the sibling modules: a
+// refused argv value must not mask the refusal it formats.
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint") {
+      const t = v.toString() + "n";
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) {
+      const t = s.replace(/[\u0085\u2028\u2029]/g,
+        (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+      return t.length > MAX_DESCRIBE_CHARS
+        ? t.slice(0, MAX_DESCRIBE_CHARS) +
+          "...[truncated " + t.length + " chars]"
+        : t;
+    }
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
+export const DEFAULT_TIMEOUT_MS = 300000;
+const MIN_TIMEOUT_MS = 1000;
+const MAX_TIMEOUT_MS = 900000;
+
+// argv after the script name: --url is required and must be an
+// http(s) URL (the staging server); --chrome names the binary
+// (default google-chrome, what ubuntu-24.04 runners carry);
+// --timeout-ms bounds the whole wait and must cover the probe's
+// own 120s default timeout plus compileStreaming of the wasm.
+export function parseChromeGateArgs(argv) {
+  if (!Array.isArray(argv))
+    refuse("argv must be an array, got " + describeValue(argv));
+  const out = { url: null, chrome: "google-chrome",
+    timeoutMs: DEFAULT_TIMEOUT_MS };
+  const seen = new Set();
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (flag !== "--url" && flag !== "--chrome" &&
+        flag !== "--timeout-ms")
+      refuse("unknown argument " + describeValue(flag) +
+        "; known: --url, --chrome, --timeout-ms");
+    if (seen.has(flag))
+      refuse("duplicate argument " + flag +
+        "; first-wins would hide the second value");
+    seen.add(flag);
+    const value = argv[++i];
+    if (typeof value !== "string" || value.length === 0)
+      refuse(flag + " needs a non-empty value, got " +
+        describeValue(value));
+    if (flag === "--url") out.url = value;
+    else if (flag === "--chrome") out.chrome = value;
+    else {
+      if (!/^[0-9]+$/.test(value))
+        refuse("--timeout-ms must be a decimal count, got " +
+          describeValue(value));
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < MIN_TIMEOUT_MS ||
+          n > MAX_TIMEOUT_MS)
+        refuse("--timeout-ms " + describeValue(value) +
+          " is outside " + MIN_TIMEOUT_MS + ".." + MAX_TIMEOUT_MS);
+      out.timeoutMs = n;
+    }
+  }
+  if (out.url === null)
+    refuse("--url is required; refusing to guess the probe page");
+  let parsed;
+  try { parsed = new URL(out.url); }
+  catch { refuse("--url is not a URL: " + describeValue(out.url)); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+    refuse("--url must be http(s), got " +
+      describeValue(parsed.protocol) +
+      "; OPFS needs a secure context and file: has none");
+  return out;
+}
+
+// The verdict is the first line-anchored BROWSER_OK/BROWSER_FAIL
+// in the page log: main.mjs emits exactly one, single-lined, and
+// worker posts reach the log JSON-escaped, so guest text cannot
+// forge a line-start marker. Anything else is still running.
+export function verdictFromLog(text) {
+  if (typeof text !== "string") return null;
+  const m = text.match(/^BROWSER_(OK|FAIL)\b.*$/m);
+  if (!m) return null;
+  return { ok: m[1] === "OK", marker: "BROWSER_" + m[1],
+    line: m[0].replace(LINE_BREAKS_RE, " ").slice(0, 1000) };
+}
+
+// Bounded single-line tail for failure reports: the page log is
+// guest-influenced text and must not flood or forge CI lines.
+export function logTail(text, maxChars = 2000) {
+  if (typeof text !== "string" || text.length === 0)
+    return "(page log empty)";
+  const lines = text.split("\n")
+    .map((l) => l.replace(LINE_BREAKS_RE, " ").trim())
+    .filter((l) => l.length > 0);
+  const tail = lines.slice(-20).join(" | ");
+  return tail.length > maxChars
+    ? "..." + tail.slice(tail.length - maxChars) : tail;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForPort(userDataDir, child, deadline) {
+  const portFile = path.join(userDataDir, "DevToolsActivePort");
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null)
+      refuse("chrome exited rc=" + child.exitCode +
+        " before CDP came up");
+    try {
+      const [port] = fs.readFileSync(portFile, "utf8").split("\n");
+      const n = Number(port);
+      if (Number.isSafeInteger(n) && n > 0) return n;
+    } catch { /* not written yet */ }
+    await sleep(100);
+  }
+  refuse("chrome CDP port never appeared in " + userDataDir);
+}
+
+async function pageTarget(port, deadline) {
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch("http://127.0.0.1:" + port + "/json/list");
+      const targets = await res.json();
+      const page = Array.isArray(targets) &&
+        targets.find((t) => t && t.type === "page" &&
+          typeof t.webSocketDebuggerUrl === "string");
+      if (page) return page;
+    } catch { /* CDP not answering yet */ }
+    await sleep(100);
+  }
+  refuse("no page target on CDP port " + port);
+}
+
+function cdpEvaluate(wsUrl, expression, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch { /* verdict stands */ }
+      reject(new Error("CDP evaluate timed out"));
+    }, timeoutMs);
+    const done = (fn, v) => { clearTimeout(timer); fn(v); };
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1,
+      method: "Runtime.evaluate",
+      params: { expression, returnByValue: true } }));
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); }
+      catch { return; }
+      if (msg.id !== 1) return;
+      try { ws.close(); } catch { /* verdict stands */ }
+      const result = msg.result && msg.result.result;
+      if (msg.result && msg.result.exceptionDetails)
+        done(reject, new Error("page evaluate threw: " +
+          describeValue(msg.result.exceptionDetails.text)));
+      else if (result && typeof result.value === "string")
+        done(resolve, result.value);
+      else
+        done(reject, new Error("page evaluate returned " +
+          describeValue(result && result.type)));
+    };
+    ws.onerror = () =>
+      done(reject, new Error("CDP websocket error"));
+  });
+}
+
+export async function runChromeGate({ url, chrome, timeoutMs }) {
+  const deadline = Date.now() + timeoutMs;
+  const userDataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-"));
+  const child = spawn(chrome, [
+    "--headless=new", "--no-sandbox", "--disable-gpu",
+    "--disable-dev-shm-usage", "--no-first-run",
+    "--remote-debugging-port=0",
+    "--user-data-dir=" + userDataDir, url,
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  let chromeErr = "";
+  child.stderr.on("data", (d) => {
+    if (chromeErr.length < 4000) chromeErr += String(d);
+  });
+  const spawnError = new Promise((_, reject) =>
+    child.once("error", (e) => reject(Object.assign(
+      new Error("ci-chrome: cannot launch " +
+        describeValue(chrome) + ": " + e.message),
+      { code: "SA_BROWSER_CI_CHROME" }))));
+  try {
+    const port = await Promise.race([
+      waitForPort(userDataDir, child, deadline), spawnError]);
+    const page = await pageTarget(port, deadline);
+    let lastLog = "";
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null)
+        refuse("chrome exited rc=" + child.exitCode +
+          " before a verdict; page log tail: " + logTail(lastLog) +
+          "; chrome stderr tail: " + logTail(chromeErr));
+      lastLog = await cdpEvaluate(page.webSocketDebuggerUrl,
+        "document.getElementById('log')?.textContent ?? ''",
+        Math.max(1000, deadline - Date.now()));
+      const verdict = verdictFromLog(lastLog);
+      if (verdict) return { ...verdict, log: lastLog };
+      await sleep(500);
+    }
+    refuse("no BROWSER_OK/BROWSER_FAIL within " + timeoutMs +
+      "ms; page log tail: " + logTail(lastLog));
+  } finally {
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch { /* temp dir cleanup never masks the verdict */ }
+  }
+}
+
+const isMain = process.argv[1] &&
+  fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+if (isMain) {
+  let args;
+  try { args = parseChromeGateArgs(process.argv.slice(2)); }
+  catch (e) { console.error(e.message); process.exit(2); }
+  const t0 = Date.now();
+  try {
+    const verdict = await runChromeGate(args);
+    console.log("[chrome] " + verdict.line + " wallMs=" +
+      (Date.now() - t0));
+    if (!verdict.ok)
+      console.error("[chrome] page log tail: " +
+        logTail(verdict.log));
+    process.exit(verdict.ok ? 0 : 1);
+  } catch (e) {
+    console.error("[chrome] harness failure: " +
+      String(e && e.message || e).replace(LINE_BREAKS_RE, " "));
+    process.exit(2);
+  }
+}

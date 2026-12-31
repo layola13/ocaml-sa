@@ -130,7 +130,7 @@ for (const f of testFiles)
 // Count pinned: this suite pins the other eleven counts via
 // the README, but its own n/n summary let a deleted check
 // shrink silently (red probe 2026-12-31: 85 -> 84, exit 0).
-const EXPECTED_CHECKS = 86;
+const EXPECTED_CHECKS = 89;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

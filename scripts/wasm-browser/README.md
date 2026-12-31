@@ -463,7 +463,20 @@ every self-test count claimed above equals the count that test
 actually runs (four had drifted: opfs-fs 63, gate 14/40, preload
 95 against a real 193/43/193). Self-test:
 node scripts/wasm-browser/entry.test.mjs (its own count pinned
-in-file at 86; it runs the other suites to read their counts).
+in-file at 89; it runs the other suites to read their counts).
+
+Chrome gate in CI (browser-ci-chrome-gate, 2026-12-31): the dev
+machine has no Chrome and its memory is far under the build gate,
+so BROWSER_OK is verified in the ococ-wasm-v2-probe workflow,
+which stages this directory plus ococ.wasm, glue.mjs and
+../wasm-ci/host.mjs behind a plain static server (no COOP/COEP)
+and runs --version and --help in headless Chrome. ci-chrome.mjs
+is the dependency-free CDP driver: it polls the page log for the
+one verdict line and exits 0 only on BROWSER_OK (1 on
+BROWSER_FAIL, 2 when Chrome/CDP/timeout breaks the harness, so a
+missing browser never reads as a guest result). Self-test:
+node scripts/wasm-browser/ci-chrome.test.mjs (27 checks).
 
 Not yet: real LLM turn, TUI rendering, blocking interactive stdin,
-net externs (no fake success), Chrome BROWSER_OK run.
+net externs (no fake success), Chrome BROWSER_OK run (wired into
+the probe workflow above; first green round still owed).

@@ -4,7 +4,8 @@
 scripts/wasm-browser is the browser skeleton for web ococ
 (Worker plus OPFS, no SharedArrayBuffer): contract, fetch,
 gate, host-glue, main, opfs-fs, opfs-probe, protocol, query,
-sleep, worker and worker-run modules, with twelve node test
+sleep, worker, worker-run and ci-chrome modules, with
+thirteen node test
 files over them (1051 checks in total when wired).  Until
 2026-12-31 ci.yml never ran any of them -- the wasm-ci tests
 were wired the same day, these were not -- and no audit
@@ -18,7 +19,7 @@ the test, would have stayed green too.
 
 Pinned, 2026-12-31:
 - the *.test.mjs roster in scripts/wasm-browser is exactly
-  the twelve named tests, each carrying its n/n summary
+  the thirteen named tests, each carrying its n/n summary
   marker and a nonzero exit on failure, so a new test file
   cannot land unwired and a summary cannot quietly stop
   reporting the count;
@@ -29,7 +30,7 @@ Pinned, 2026-12-31:
   step -- seconds-fast, no toolchain needed;
 - the subjects under test all exist beside the tests;
 - entry.test.mjs pins its own check count (EXPECTED_CHECKS
-  85, guard before the summary): it pins the other eleven
+  89, guard before the summary): it pins the other twelve
   counts via the README, but a deleted check in entry itself
   shrank 85 to 84 still exiting 0 (red probe 2026-12-31);
 - README's scripts index lists this audit; ci.yml runs it.
@@ -60,7 +61,8 @@ def read(rel):
 
 
 BROWSER = os.path.join(ROOT, "scripts", "wasm-browser")
-ROSTER = ["contract.test.mjs", "entry.test.mjs",
+ROSTER = ["ci-chrome.test.mjs", "contract.test.mjs",
+          "entry.test.mjs",
           "fetch.test.mjs", "gate.test.mjs",
           "host-glue.test.mjs", "main.test.mjs",
           "opfs-fs.test.mjs", "opfs-probe.test.mjs",
@@ -71,6 +73,8 @@ roster = sorted(f for f in os.listdir(BROWSER)
 check("test roster exact", roster == ROSTER, repr(roster))
 
 SUMMARIES = {
+    "ci-chrome.test.mjs":
+        'console.log("ci-chrome.test " + (n - bad) + "/" + n);',
     "contract.test.mjs": "contract.test FAIL ${bad}/${n}",
     "entry.test.mjs": 'console.log("entry.test ok " + n + "/" + n);',
     "fetch.test.mjs": '"fetch.test: " + (n - bad) + "/" + n + " ok"',
@@ -90,6 +94,7 @@ SUMMARIES = {
         "console.log(`worker-run.test ${n - bad}/${n}`);",
 }
 EXITS = {
+    "ci-chrome.test.mjs": "if (bad) process.exit(1);",
     "contract.test.mjs": "process.exit(bad ? 1 : 0);",
     "entry.test.mjs": 'throw new Error("FAIL " + name);',
     "fetch.test.mjs": "if (bad) process.exit(1);",
@@ -111,7 +116,8 @@ for name in ROSTER:
         check("%s nonzero exit on failure" % name,
               EXITS[name] in text)
 
-for subject in ("contract.mjs", "fetch.mjs", "gate.mjs",
+for subject in ("ci-chrome.mjs", "contract.mjs",
+                "fetch.mjs", "gate.mjs",
                 "host-glue.mjs", "main.mjs", "opfs-fs.mjs",
                 "opfs-probe.mjs", "protocol.mjs", "query.mjs",
                 "sleep.mjs", "worker.mjs", "worker-run.mjs",
@@ -144,8 +150,8 @@ check("every roster test wired exactly once",
           for name in ROSTER))
 entry = read("scripts/wasm-browser/entry.test.mjs")
 check("entry.test pins its own check count before summary",
-      "const EXPECTED_CHECKS = 85;" in entry
-      and 0 < entry.index("const EXPECTED_CHECKS = 85;")
+      "const EXPECTED_CHECKS = 89;" in entry
+      and 0 < entry.index("const EXPECTED_CHECKS = 89;")
       < entry.rindex("entry.test ok")
       and "n !== EXPECTED_CHECKS" in entry)
 check("README scripts index lists this audit",
