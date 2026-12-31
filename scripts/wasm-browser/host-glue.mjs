@@ -169,9 +169,14 @@ export async function instantiateGuest(instantiate, module, host,
       (module === null ? "null" : typeof module));
   checkHost(host, where + " instantiate host");
   if (!Array.isArray(capabilities) || capabilities.length === 0 ||
-      capabilities.some((c) => typeof c !== "string" || !c))
+      capabilities.some((c) => typeof c !== "string" ||
+        !/^[^\s\x00-\x1f\x7f]+$/.test(c)))
     refuse(where + " capabilities must be a non-empty array of " +
-      "strings, got " + JSON.stringify(capabilities));
+      "capability names without whitespace or control " +
+      "characters, got " + JSON.stringify(capabilities));
+  if (new Set(capabilities).size !== capabilities.length)
+    refuse(where + " capabilities has duplicates: " +
+      capabilities.join(","));
   let api;
   try { api = await instantiate(module, host, capabilities); }
   catch (e) {

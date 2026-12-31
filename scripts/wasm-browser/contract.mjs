@@ -56,14 +56,22 @@ export function hostEntry(mod, where = "host") {
 // Third instantiateSaWasm argument, mirroring run-mem.mjs: the
 // glue's own requiredCapabilities when declared, else the server
 // default trio. A declared-but-malformed list refuses instead of
-// silently widening or narrowing what the guest may use.
+// silently widening or narrowing what the guest may use: the server
+// checkGlueModule already refuses duplicates, and a blank or
+// whitespace-padded name matches no capability the glue knows, so
+// both shapes refuse here too instead of reaching instantiate.
 export function capabilitiesOf(glue, where = "glue") {
   const caps = glue && glue.requiredCapabilities;
   if (caps === undefined) return [...DEFAULT_CAPABILITIES];
   if (!Array.isArray(caps) || caps.length === 0 ||
-      caps.some((c) => typeof c !== "string" || c.length === 0))
+      caps.some((c) => typeof c !== "string" ||
+        !/^[^\s\x00-\x1f\x7f]+$/.test(c)))
     refuse(where + ".requiredCapabilities must be a non-empty array " +
-      "of non-empty strings, got " + JSON.stringify(caps));
+      "of capability names without whitespace or control " +
+      "characters, got " + JSON.stringify(caps));
+  if (new Set(caps).size !== caps.length)
+    refuse(where + ".requiredCapabilities has duplicates: " +
+      caps.join(","));
   return [...caps];
 }
 

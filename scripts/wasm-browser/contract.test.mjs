@@ -48,6 +48,12 @@ throws("junk capability entry refuses",
   () => capabilitiesOf({ requiredCapabilities: ["cap_fs", 7] }));
 throws("non-array capabilities refuse",
   () => capabilitiesOf({ requiredCapabilities: "cap_fs" }));
+throws("duplicate capabilities refuse (server parity)",
+  () => capabilitiesOf({ requiredCapabilities: ["cap_fs", "cap_fs"] }));
+throws("blank capability name refuses",
+  () => capabilitiesOf({ requiredCapabilities: [" "] }));
+throws("whitespace-padded capability name refuses",
+  () => capabilitiesOf({ requiredCapabilities: [" cap_fs "] }));
 
 // Main resolution: instance.exports.main is the proven shape; the old
 // api.main-or-rc0 silently skipped the guest when only exports exist.

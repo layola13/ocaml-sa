@@ -174,6 +174,12 @@ await rejects("api without exports or main refuses",
 await rejects("junk capabilities refuse before instantiate",
   instantiateGuest(async () => ({ main: () => 0 }),
     {}, coreHost(), []));
+await rejects("duplicate capabilities refuse before instantiate",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    {}, coreHost(), ["cap_fs", "cap_fs"]));
+await rejects("blank capability name refuses before instantiate",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    {}, coreHost(), ["cap_fs", " "]));
 await rejects("junk host refuses before instantiate",
   instantiateGuest(async () => ({ main: () => 0 }),
     {}, { sys_exit: () => {} }, ["cap_fs"]));

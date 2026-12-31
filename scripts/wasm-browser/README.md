@@ -111,8 +111,13 @@ instantiateSaWasm argument mirroring the server default trio, linear
 memory is re-read fresh (grow detaches the old buffer), and exit
 codes must be integers whether they arrive as the main return
 value, a thrown exitCode property, or the glue-wrapped message
-tail (the wrap drops the property, server-proven). Self-test:
-node scripts/wasm-browser/contract.test.mjs (39 checks).
+tail (the wrap drops the property, server-proven). Capabilities
+match the server rule too (browser-capabilities-parity-loud):
+duplicate names refuse like run-mem-lib checkGlueModule, and a
+blank or whitespace-padded name refuses instead of matching no
+capability silently; instantiateGuest in host-glue.mjs applies
+the same rule at its boundary. Self-test:
+node scripts/wasm-browser/contract.test.mjs (42 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.
@@ -232,7 +237,7 @@ named together. instantiateSaWasm is awaited under its stage name
 and a junk api return (no instance.exports, no main) refuses
 there instead of surfacing as a linear-memory read error. All
 refusals are SA_BROWSER_HOST with the original error as cause.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (35
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (37
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 
