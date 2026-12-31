@@ -133,12 +133,25 @@ export function logTail(text, maxChars = 2000) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForPort(userDataDir, child, deadline) {
+// exitCode is set before stderr drains; refusing on exit alone
+// races the pipe and drops the very reason Chrome printed.
+// Wait for close (stdio drained), capped so an already-closed
+// child cannot stall the refusal.
+async function drainStderr(child) {
+  if (child.stderr && child.stderr.readableEnded) return;
+  await Promise.race([
+    new Promise((r) => child.once("close", r)), sleep(500)]);
+}
+
+async function waitForPort(userDataDir, child, deadline, chromeErr) {
   const portFile = path.join(userDataDir, "DevToolsActivePort");
   while (Date.now() < deadline) {
-    if (child.exitCode !== null)
+    if (child.exitCode !== null) {
+      await drainStderr(child);
       refuse("chrome exited rc=" + child.exitCode +
-        " before CDP came up");
+        " before CDP came up; chrome stderr tail: " +
+        logTail(chromeErr()));
+    }
     try {
       const [port] = fs.readFileSync(portFile, "utf8").split("\n");
       const n = Number(port);
@@ -146,11 +159,18 @@ async function waitForPort(userDataDir, child, deadline) {
     } catch { /* not written yet */ }
     await sleep(100);
   }
-  refuse("chrome CDP port never appeared in " + userDataDir);
+  refuse("chrome CDP port never appeared in " + userDataDir +
+    "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
-async function pageTarget(port, deadline) {
+async function pageTarget(port, deadline, child, chromeErr) {
   while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      await drainStderr(child);
+      refuse("chrome exited rc=" + child.exitCode +
+        " before a page target; chrome stderr tail: " +
+        logTail(chromeErr()));
+    }
     try {
       const res = await fetch("http://127.0.0.1:" + port + "/json/list");
       const targets = await res.json();
@@ -161,7 +181,8 @@ async function pageTarget(port, deadline) {
     } catch { /* CDP not answering yet */ }
     await sleep(100);
   }
-  refuse("no page target on CDP port " + port);
+  refuse("no page target on CDP port " + port +
+    "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
 function cdpEvaluate(wsUrl, expression, timeoutMs) {
@@ -208,7 +229,9 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
   ], { stdio: ["ignore", "ignore", "pipe"] });
   let chromeErr = "";
   child.stderr.on("data", (d) => {
-    if (chromeErr.length < 4000) chromeErr += String(d);
+    // Rolling tail: stopping at the cap would keep the first
+    // 4000 chars and drop the final reason Chrome printed.
+    chromeErr = (chromeErr + String(d)).slice(-4000);
   });
   const spawnError = new Promise((_, reject) =>
     child.once("error", (e) => reject(Object.assign(
@@ -217,14 +240,18 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
       { code: "SA_BROWSER_CI_CHROME" }))));
   try {
     const port = await Promise.race([
-      waitForPort(userDataDir, child, deadline), spawnError]);
-    const page = await pageTarget(port, deadline);
+      waitForPort(userDataDir, child, deadline, () => chromeErr),
+      spawnError]);
+    const page = await pageTarget(port, deadline, child,
+      () => chromeErr);
     let lastLog = "";
     while (Date.now() < deadline) {
-      if (child.exitCode !== null)
+      if (child.exitCode !== null) {
+        await drainStderr(child);
         refuse("chrome exited rc=" + child.exitCode +
           " before a verdict; page log tail: " + logTail(lastLog) +
           "; chrome stderr tail: " + logTail(chromeErr));
+      }
       lastLog = await cdpEvaluate(page.webSocketDebuggerUrl,
         "document.getElementById('log')?.textContent ?? ''",
         Math.max(1000, deadline - Date.now()));

@@ -4,7 +4,10 @@
 // failure tails are bounded single lines. The live Chrome run
 // itself is the probe workflow's job; this suite is node-only.
 import { parseChromeGateArgs, verdictFromLog, logTail,
-  DEFAULT_TIMEOUT_MS } from "./ci-chrome.mjs";
+  runChromeGate, DEFAULT_TIMEOUT_MS } from "./ci-chrome.mjs";
+import fs from "fs";
+import os from "os";
+import path from "path";
 
 let n = 0, bad = 0;
 const ok = (cond, name) => {
@@ -87,6 +90,45 @@ const manyLines = logTail(
   Array.from({ length: 100 }, (_, i) => "line" + i).join("\n"));
 ok(manyLines.includes("line99") && !manyLines.includes("line0 "),
   "tail keeps the last lines");
+
+// Live harness shapes with a fake chrome: a missing binary and an
+// early exit must refuse with the SA_BROWSER_CI_CHROME code, and
+// the early exit must carry its stderr reason (bounded, single
+// line) -- that tail is the only diagnosis CI gets when Chrome
+// cannot start (missing library, sandbox refusal).
+let missingMsg = "", missingCode = "";
+try {
+  await runChromeGate({ url: "http://127.0.0.1:8901/",
+    chrome: "/nonexistent/chrome-xyz", timeoutMs: 5000 });
+} catch (e) { missingMsg = e.message; missingCode = e.code; }
+ok(missingCode === "SA_BROWSER_CI_CHROME" &&
+   missingMsg.includes("cannot launch"),
+  "missing chrome refuses by name, got " + missingMsg);
+const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ci-chrome-test-"));
+try {
+  const fake = path.join(fakeDir, "fake-chrome.sh");
+  fs.writeFileSync(fake, "#!/bin/sh\n" +
+    "printf '%s\\n' 'fake chrome: libnss3 missing' >&2\n" +
+    "python3 -c \"import sys; sys.stderr.write('x' * 200000)\"\n" +
+    "printf '%s\\n' 'fake chrome: giving up' >&2\n" +
+    "exit 3\n");
+  fs.chmodSync(fake, 0o755);
+  let earlyMsg = "", earlyCode = "";
+  try {
+    await runChromeGate({ url: "http://127.0.0.1:8901/",
+      chrome: fake, timeoutMs: 5000 });
+  } catch (e) { earlyMsg = e.message; earlyCode = e.code; }
+  ok(earlyCode === "SA_BROWSER_CI_CHROME" &&
+     earlyMsg.includes("chrome exited rc=3"),
+    "early-exit chrome refuses with rc, got " + earlyMsg);
+  ok(earlyMsg.includes("fake chrome: giving up"),
+    "early exit carries stderr reason, got " + earlyMsg);
+  ok(earlyMsg.length < 2200 && !earlyMsg.includes("\n"),
+    "early-exit message bounded single line, got " +
+    earlyMsg.length);
+} finally {
+  fs.rmSync(fakeDir, { recursive: true, force: true });
+}
 
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
