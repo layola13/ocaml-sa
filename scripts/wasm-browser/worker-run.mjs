@@ -81,9 +81,12 @@ function checkDeps(deps) {
     if (typeof deps[k] !== "function")
       refuse("deps." + k + " must be a function, got " + typeof deps[k]);
   const proto = deps.proto;
-  if (!proto || typeof proto !== "object")
+  // typeof [] is object: an array carrying the protocol methods
+  // and phase is the same wrong shape deps itself refuses.
+  if (!proto || typeof proto !== "object" || Array.isArray(proto))
     refuse("deps.proto must be a protocol object, got " +
-      (proto === null ? "null" : typeof proto));
+      (proto === null ? "null" : Array.isArray(proto) ? "array"
+        : typeof proto));
   for (const k of PROTO_FNS)
     if (typeof proto[k] !== "function")
       refuse("deps.proto." + k + " must be a function, got " +
@@ -94,25 +97,29 @@ function checkDeps(deps) {
 }
 
 function checkFs(fs) {
-  if (!fs || typeof fs !== "object")
+  if (!fs || typeof fs !== "object" || Array.isArray(fs))
     refuse("makeFs() must return an fs object, got " +
-      (fs === null ? "null" : typeof fs));
+      (fs === null ? "null" : Array.isArray(fs) ? "array"
+        : typeof fs));
   for (const k of ["preloadOpfs", "flushAsync", "externs"])
     if (typeof fs[k] !== "function")
       refuse("fs." + k + " must be a function, got " + typeof fs[k]);
   for (const k of ["files", "dirs"])
-    if (!fs[k] || typeof fs[k] !== "object" ||
+    if (!fs[k] || typeof fs[k] !== "object" || Array.isArray(fs[k]) ||
         !Number.isInteger(fs[k].size) || fs[k].size < 0)
-      refuse("fs." + k + ".size must be a non-negative integer");
+      refuse("fs." + k + " must be a map/set with non-negative " +
+        "integer size, got " +
+        (Array.isArray(fs[k]) ? "array" : typeof fs[k]));
   if (!Array.isArray(fs.persistQueue))
     refuse("fs.persistQueue must be an array, got " +
       typeof fs.persistQueue);
 }
 
 function checkStart(start) {
-  if (!start || typeof start !== "object")
+  if (!start || typeof start !== "object" || Array.isArray(start))
     refuse("start must be an object, got " +
-      (start === null ? "null" : typeof start));
+      (start === null ? "null" : Array.isArray(start) ? "array"
+        : typeof start));
   for (const k of ["wasmUrl", "glueUrl", "hostUrl"])
     if (typeof start[k] !== "string" || start[k].length === 0)
       refuse("start." + k + " must be a non-empty string, got " +
@@ -319,6 +326,7 @@ export function makeWorkerRunner(deps = {}) {
       try { action = proto.handle(data); }
       catch (e) { violationBeforeStart("protocol", e); return; }
       if (!action || typeof action !== "object" ||
+          Array.isArray(action) ||
           !["start", "stdin", "winsize"].includes(action.kind)) {
         violationBeforeStart("protocol",
           new Error("proto.handle returned junk action " +
@@ -343,10 +351,11 @@ export function makeWorkerRunner(deps = {}) {
 // handlers assigned and verified, so a junk scope refuses here
 // instead of leaving a worker that never answers.
 export function installWorker(scope, deps = {}) {
-  if (!scope || typeof scope !== "object" ||
+  if (!scope || typeof scope !== "object" || Array.isArray(scope) ||
       typeof scope.postMessage !== "function")
     refuse("worker scope must be an object with postMessage, got " +
-      (scope === null ? "null" : typeof scope));
+      (scope === null ? "null" : Array.isArray(scope) ? "array"
+        : typeof scope));
   // postMessage is bound to the scope here; a caller-supplied one
   // used to be silently overridden, so refuse it by name instead.
   if (deps && typeof deps === "object" && "postMessage" in deps)

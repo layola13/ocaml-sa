@@ -322,7 +322,13 @@ a second time and losing it, and a post-main linear-memory failure
 or shrink keeps the rc in the message. The probe string, fs shape
 and stage post failures refuse naming their stage
 (SA_BROWSER_WORKER). Self-test:
-node scripts/wasm-browser/worker-run.test.mjs (35 checks); gate
+Array shapes refuse at the remaining worker-run boundaries too
+(browser-worker-run-array-shape-loud): typeof [] is object, so an
+array carrying the needed fields/methods used to pass as proto,
+makeFs's fs, fs.files/dirs, start, the proto.handle action and
+the installWorker scope; all six now refuse by name with
+SA_BROWSER_WORKER, good shapes unchanged.
+node scripts/wasm-browser/worker-run.test.mjs (42 checks); gate
 43/43 with the protocolViolations verdict checks.
 
 Entry wiring (wasm-browser-entry-wiring-static, 2026-12-30):

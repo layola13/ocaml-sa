@@ -314,5 +314,81 @@ throwsWorker("junk scope refuses install",
 throwsWorker("scope without postMessage refuses install",
   () => installWorker({}, {}));
 
+
+// Array shapes refuse at every remaining boundary
+// (browser-worker-run-array-shape-loud): typeof [] is object, so
+// an array carrying the needed fields/methods used to pass as
+// proto, fs, fs.files/dirs, start, action and scope alike.
+{
+  const env = fakeEnv();
+  const proto = [];
+  for (const k of ["handle", "markDone", "winsize", "readStdin",
+    "unreadStdin"]) proto[k] = () => {};
+  proto.phase = "idle";
+  throwsWorker("array proto refuses",
+    () => makeWorkerRunner({ ...env.deps, proto }));
+}
+for (const [name, makeFs] of [
+  ["array fs", () => {
+    const fs = [];
+    Object.assign(fs, { files: new Map(), dirs: new Set(["/"]),
+      persistQueue: [], preloadOpfs: async () => {},
+      flushAsync: async () => 0, externs: () => ({}) });
+    return fs;
+  }],
+  ["array fs.files", () => {
+    const files = []; files.size = 0;
+    return { files, dirs: new Set(["/"]), persistQueue: [],
+      preloadOpfs: async () => {}, flushAsync: async () => 0,
+      externs: () => ({}) };
+  }],
+  ["array fs.dirs", () => {
+    const dirs = []; dirs.size = 1;
+    return { files: new Map(), dirs, persistQueue: [],
+      preloadOpfs: async () => {}, flushAsync: async () => 0,
+      externs: () => ({}) };
+  }],
+]) {
+  const env = fakeEnv({ makeFs });
+  const r = env.runner();
+  await r.onmessage({ data: start });
+  check(name + " refuses as terminal error, no guest",
+    types(env) === "error" && env.calls.runMain === 0 &&
+    env.posted[0].message.includes("array"));
+}
+{
+  // Array start/action arrive through a junk proto.handle.
+  const junkProto = (action) => ({
+    handle: () => action, markDone: () => {},
+    winsize: () => ({ cols: 80, rows: 24 }),
+    readStdin: () => new Uint8Array(), unreadStdin: () => {},
+    phase: "idle",
+  });
+  const arrStart = [];
+  Object.assign(arrStart, { wasmUrl: "a.wasm", glueUrl: "g.mjs",
+    hostUrl: "h.mjs", argv: ["ococ"], terminal: false });
+  const env = fakeEnv({ proto: junkProto({ kind: "start",
+    start: arrStart }) });
+  const r = env.runner();
+  await r.onmessage({ data: start });
+  check("array start refuses as terminal error, no guest",
+    types(env) === "error" && env.calls.runMain === 0 &&
+    env.posted[0].message.includes("array"));
+  const arrAction = []; arrAction.kind = "stdin";
+  const env2 = fakeEnv({ proto: junkProto(arrAction) });
+  const r2 = env2.runner();
+  await r2.onmessage({ data: start });
+  check("array action refuses as terminal error",
+    types(env2) === "error" &&
+    env2.posted[0].message.includes("junk action"));
+}
+{
+  const env = fakeEnv();
+  const scope = []; scope.postMessage = () => {};
+  const { postMessage, ...rest } = env.deps;
+  throwsWorker("array scope refuses install",
+    () => installWorker(scope, rest));
+}
+
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);
