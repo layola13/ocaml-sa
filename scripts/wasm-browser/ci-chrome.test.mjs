@@ -909,5 +909,67 @@ try {
   }
 }
 
+// pageTarget swallowed every /json/list failure shape, so a
+// wrong listener on the port (HTTP error, non-JSON body, JSON
+// error object) read exactly like a CDP still coming up and
+// the deadline refusal named no cause; a 500 carrying an
+// array body was even accepted as a target list and dialed
+// (ci-chrome-json-list-cause). The last such cause must ride
+// the refusal, and targets never come from a non-2xx reply.
+{
+  const listDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-json-list-"));
+  const fake = path.join(listDir, "fake-chrome.sh");
+  fs.writeFileSync(fake, "#!/bin/sh\n" +
+    "for a in \"$@\"; do case \"$a\" in " +
+    "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+    "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+    "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+  fs.chmodSync(fake, 0o755);
+  const probeList = async (handler) => {
+    const srv = http.createServer(handler);
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    process.env.CDP_PORT = String(srv.address().port);
+    let msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    srv.close();
+    return { msg, code };
+  };
+  try {
+    const notFound = await probeList((req, res) => {
+      res.statusCode = 404; res.end("not found here");
+    });
+    ok(notFound.code === "SA_BROWSER_CI_CHROME" &&
+       notFound.msg.includes("no page target") &&
+       notFound.msg.includes("last /json/list reply was HTTP 404"),
+      "404 /json/list refuses naming the status, got " +
+      notFound.msg);
+    const objectBody = await probeList((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "nope" }));
+    });
+    ok(objectBody.msg.includes("non-array JSON") &&
+       objectBody.msg.includes("nope"),
+      "object /json/list refuses naming the body, got " +
+      objectBody.msg);
+    const errorArray = await probeList((req, res) => {
+      res.statusCode = 500;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify([{ type: "page",
+        webSocketDebuggerUrl: "ws://127.0.0.1:1/x" }]));
+    });
+    ok(errorArray.msg.includes("no page target") &&
+       errorArray.msg.includes("HTTP 500"),
+      "500 array body is not a target list, got " +
+      errorArray.msg);
+  } finally {
+    delete process.env.CDP_PORT;
+    fs.rmSync(listDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

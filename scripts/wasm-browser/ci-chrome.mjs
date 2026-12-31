@@ -234,6 +234,7 @@ function dialableWsUrl(v) {
 
 async function pageTarget(port, deadline, child, chromeErr) {
   let lastBadWsUrl = null;
+  let lastListCause = null;
   while (Date.now() < deadline) {
     const death = childDeath(child);
     if (death) {
@@ -259,21 +260,56 @@ async function pageTarget(port, deadline, child, chromeErr) {
         Math.min(2000, deadline - Date.now()));
       const res = await fetch("http://127.0.0.1:" + port + "/json/list",
         { signal: AbortSignal.timeout(attemptMs) });
-      const targets = await res.json();
-      if (Array.isArray(targets)) {
-        for (const t of targets) {
-          if (!t || t.type !== "page") continue;
-          if (dialableWsUrl(t.webSocketDebuggerUrl)) return t;
-          // Skip the bad entry, keep looking in this list and
-          // in later polls: the list may still be settling.
-          if (typeof t.webSocketDebuggerUrl === "string")
-            lastBadWsUrl = t.webSocketDebuggerUrl;
+      // A wrong listener on the port (stale port file, some
+      // other service) answers /json/list with an HTTP error,
+      // a non-JSON body, or a JSON error object -- all of
+      // which used to land in the catch below or the
+      // non-array fall-through, indistinguishable from a CDP
+      // still coming up, so the deadline refusal said only
+      // "no page target" and CI could not tell a dead Chrome
+      // from a port that was never CDP (red probe 2027-01-01:
+      // 404 text and 200 object both refused unnamed; a 500
+      // carrying an array body was even accepted as a target
+      // list and dialed). Name the last such cause in the
+      // refusal, and never take targets from a non-2xx reply.
+      // A well-formed array clears the cause: the list is
+      // settling, not wrong.
+      if (!res.ok) {
+        lastListCause = "HTTP " + res.status;
+        try { await res.body?.cancel(); } catch { /* named */ }
+      } else {
+        let targets = null;
+        try { targets = await res.json(); }
+        catch (e) {
+          // A body that stalls past the attempt cap aborts
+          // here too; that is a stall, not a wrong listener,
+          // so it keeps the outer catch's unnamed retry.
+          if (e && (e.name === "TimeoutError" ||
+              e.name === "AbortError")) throw e;
+          lastListCause = "non-JSON body";
+        }
+        if (Array.isArray(targets)) {
+          lastListCause = null;
+          for (const t of targets) {
+            if (!t || t.type !== "page") continue;
+            if (dialableWsUrl(t.webSocketDebuggerUrl)) return t;
+            // Skip the bad entry, keep looking in this list
+            // and in later polls: the list may still settle.
+            if (typeof t.webSocketDebuggerUrl === "string")
+              lastBadWsUrl = t.webSocketDebuggerUrl;
+          }
+        } else if (targets !== null) {
+          lastListCause = "non-array JSON " +
+            describeValue(targets);
         }
       }
     } catch { /* CDP not answering yet */ }
     await sleep(100);
   }
   refuse("no page target on CDP port " + port +
+    (lastListCause !== null
+      ? "; last /json/list reply was " + lastListCause
+      : "") +
     (lastBadWsUrl !== null
       ? "; last page target had invalid " +
         "webSocketDebuggerUrl " + describeValue(lastBadWsUrl)
