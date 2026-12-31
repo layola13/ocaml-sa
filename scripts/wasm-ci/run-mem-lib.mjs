@@ -262,9 +262,15 @@ export function thrownMessage(e) {
   return s.length > 0 ? s : "(empty throw)";
 }
 
+// Third element: the reading cannot be zero. A wasm linear
+// memory is at least one 64KiB page and a running Node process
+// has nonzero RSS/heap, so 0 there is forged or broken evidence
+// (the browser gate/worker-run boundaries already refuse it);
+// nonzero/external/arrayBuffers can legitimately read 0.
 const RESULT_FIELDS = [
-  ["linearMiB", 2], ["nonzeroMiB", 2], ["nodeMaxRssMiB", 1],
-  ["rssAfterReleaseMiB", 1], ["rssAfterMainMiB", 1], ["heapUsedMiB", 1],
+  ["linearMiB", 2, true], ["nonzeroMiB", 2], ["nodeMaxRssMiB", 1, true],
+  ["rssAfterReleaseMiB", 1, true], ["rssAfterMainMiB", 1, true],
+  ["heapUsedMiB", 1, true],
   ["externalMiB", 1], ["arrayBuffersMiB", 1],
 ];
 
@@ -286,12 +292,14 @@ export function formatResultLine(f) {
     throw ciFail("result", "inputMode must be bytes|module, got " + String(f.inputMode));
   const exit = f.exit === null ? "null" : String(checkExitInt(f.exit, "result"));
   const parts = ["[result] guest=" + guest, "inputMode=" + f.inputMode, "exit=" + exit];
-  for (const [name, digits] of RESULT_FIELDS) {
+  for (const [name, digits, positive] of RESULT_FIELDS) {
     const v = f[name];
     if (typeof v !== "number" || !Number.isFinite(v) || v < 0 ||
-        v > MAX_READING_MIB)
+        (positive && v === 0) || v > MAX_READING_MIB)
       throw ciFail("result", name + "=" + String(v) +
-        " is not a finite reading within 0.." + MAX_READING_MIB + "MiB");
+        " is not a finite " + (positive ? "positive " : "") +
+        "reading within " + (positive ? "(0.." : "0..") +
+        MAX_READING_MIB + "MiB");
     parts.push(name + "=" + v.toFixed(digits));
   }
   if (!Number.isInteger(f.wallMs) || f.wallMs < 0 || f.wallMs > MAX_WALL_MS)
@@ -332,8 +340,9 @@ export function runStageSync(stage, fn) {
 // refuses rather than publishing a guessed reading.
 export function maxRssMiB(resourceUsage, platform) {
   const v = isObj(resourceUsage) ? resourceUsage.maxRSS : undefined;
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
-    throw ciFail("account", "maxRSS=" + String(v) + " is not a finite reading");
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0)
+    throw ciFail("account", "maxRSS=" + String(v) +
+      " is not a finite positive reading");
   if (platform === "linux") return v / 1024;
   if (platform === "darwin") return v / 1048576;
   throw ciFail("account", "maxRSS units unknown on platform " +
@@ -395,7 +404,7 @@ export function checkStreamProbeOutput(text) {
   const rm = lines.length === 2 ? release.exec(lines[1]) : null;
   if (!cm || !rm ||
       [cm[2], cm[3], rm[1], rm[2]].some(
-        (v) => !(Number(v) <= MAX_READING_MIB)) ||
+        (v) => !(Number(v) > 0 && Number(v) <= MAX_READING_MIB)) ||
       !(Number(cm[1]) <= MAX_WALL_MS))
     throw ciFail("stream-probe",
       "child output is not its two [mem] lines: " + singleLine(text).slice(0, 200));

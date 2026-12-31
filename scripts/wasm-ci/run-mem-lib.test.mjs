@@ -198,6 +198,16 @@ throwsCi(() => formatResultLine({ ...base, linearMiB: 1e21 }), "result",
   "exponent-notation-scale reading refuses");
 throwsCi(() => formatResultLine({ ...base, wallMs: 8 * 24 * 3600 * 1000 }),
   "result", "wallMs beyond producer bound refuses");
+// Impossible zero readings refuse (browser gate/worker-run already
+// do): linear memory is at least one page, a running Node process
+// has nonzero RSS/heap. nonzero/external/arrayBuffers may be 0.
+for (const k of ["linearMiB", "nodeMaxRssMiB", "rssAfterReleaseMiB",
+                 "rssAfterMainMiB", "heapUsedMiB"])
+  throwsCi(() => formatResultLine({ ...base, [k]: 0 }), "result",
+    "zero " + k + " refuses");
+ok(formatResultLine({ ...base, nonzeroMiB: 0, externalMiB: 0,
+  arrayBuffersMiB: 0 }).includes("nonzeroMiB=0.00"),
+  "legitimate zero readings still pass");
 
 // Body boundary: forged evidence lines, stage naming, maxRSS
 // units, guest prefixing, stream-probe child output.
@@ -226,6 +236,8 @@ throwsCi(() => maxRssMiB({ maxRSS: 1 }, "win32"), "account",
 throwsCi(() => maxRssMiB({ maxRSS: NaN }, "linux"), "account",
   "NaN maxRSS refuses");
 throwsCi(() => maxRssMiB({}, "linux"), "account", "missing maxRSS refuses");
+throwsCi(() => maxRssMiB({ maxRSS: 0 }, "linux"), "account",
+  "zero maxRSS refuses");
 
 const collect = () => { const out = []; return [out, (s) => out.push(s)]; };
 {
@@ -285,6 +297,10 @@ throwsCi(() => checkStreamProbeOutput(
   "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
   "stream-probe", "malformed decimal child reading refuses");
 throwsCi(() => checkStreamProbeOutput(
+  "[mem] stream compile 5ms maxrss=0MiB rss=0MiB (child, isolated)\n" +
+  "[mem] stream release rss=0MiB maxrss=0MiB (child, isolated)"),
+  "stream-probe", "zero child maxrss/rss refuses");
+throwsCi(() => checkStreamProbeOutput(
   "[mem] stream compile 5ms maxrss=" + "9".repeat(400) +
   "MiB rss=1.0MiB (child, isolated)\n" +
   "[mem] stream release rss=1.0MiB maxrss=2.0MiB (child, isolated)"),
@@ -333,7 +349,7 @@ ok(stageError("glue", arr({ code: "SA_WASM_CI", stage: "glue" })).stage === "glu
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 144;
+const EXPECTED_CHECKS = 152;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
