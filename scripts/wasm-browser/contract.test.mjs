@@ -172,6 +172,51 @@ check("DEFAULT_CAPABILITIES frozen", Object.isFrozen(DEFAULT_CAPABILITIES));
       JSON.stringify(["cap_fs", "cap_net", "cap_host"]));
 }
 
+// Refusal messages format the refused value
+// (browser-contract-refuse-value-format-funnel): bare
+// JSON.stringify on a BigInt/circular requiredCapabilities
+// (itself or an element, or a throwing toJSON) and on a
+// circular main return / thrown exitCode used to throw a raw
+// TypeError with no SA_BROWSER_CONTRACT code, masking the
+// refusal; a Symbol read as "got undefined" (null nested).
+{
+  const throwsMsg = (name, fn, needle) => {
+    try { fn(); check(name, false); }
+    catch (e) {
+      check(name, e && e.code === "SA_BROWSER_CONTRACT" &&
+        e.message.includes(needle));
+    }
+  };
+  const circ = {}; circ.self = circ;
+  const badToJson = { toJSON() { throw new Error("toJSON boom"); } };
+  throwsMsg("BigInt capability element refuses coded, named",
+    () => capabilitiesOf({ requiredCapabilities: [10n] }), "10n");
+  throwsMsg("circular capability element refuses coded",
+    () => capabilitiesOf({ requiredCapabilities: [circ] }), "object");
+  throwsMsg("throwing-toJSON capability element refuses coded",
+    () => capabilitiesOf({ requiredCapabilities: [badToJson] }),
+    "object");
+  throwsMsg("Symbol capability element refuses coded, not null",
+    () => capabilitiesOf({ requiredCapabilities: [Symbol("x")] }),
+    "symbol");
+  throwsMsg("BigInt requiredCapabilities refuses coded, named",
+    () => capabilitiesOf({ requiredCapabilities: 10n }), "10n");
+  throwsMsg("circular requiredCapabilities refuses coded",
+    () => capabilitiesOf({ requiredCapabilities: circ }), "object");
+  throwsMsg("spewing capability name bounded in refusal",
+    () => capabilitiesOf(
+      { requiredCapabilities: [" " + "x".repeat(100000)] }),
+    "truncated 100005 chars");
+  throwsMsg("circular main return refuses coded",
+    () => runMain(apiWith(() => circ)), "object");
+  throwsMsg("Symbol main return refuses coded, not undefined",
+    () => runMain(apiWith(() => Symbol("x"))), "symbol");
+  throwsMsg("throwing-toJSON main return refuses coded",
+    () => runMain(apiWith(() => badToJson)), "object");
+  throwsMsg("circular thrown exitCode refuses coded",
+    () => exitCodeFromError({ exitCode: circ }), "object");
+}
+
 console.log(bad ? `contract.test FAIL ${bad}/${n}` :
   `contract.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

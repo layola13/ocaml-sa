@@ -35,6 +35,34 @@ function refuse(message) {
     { code: "SA_BROWSER_CONTRACT" });
 }
 
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular requiredCapabilities
+// (itself or an element, or a throwing toJSON) and on a circular
+// main return / thrown exitCode used to escape as a raw
+// TypeError with no SA_BROWSER_CONTRACT code, masking the
+// refusal it was formatting; a Symbol read as "got undefined"
+// (or null nested in the caps array). The replacer names nested
+// BigInt/Symbol/function elements instead of throwing on the
+// first and nulling the rest (browser-contract-refuse-value-
+// format-funnel, same caliber as main.mjs / fetch.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundChars(s);
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 function entry(mod, name, where) {
   // A module namespace is never an array: capabilitiesOf already
   // refuses an array glue, and an array with the entry function
@@ -91,7 +119,7 @@ export function capabilitiesOf(glue, where = "glue") {
         !/^[^\s\x00-\x1f\x7f\u0085]+$/.test(c)))
     refuse(where + ".requiredCapabilities must be a non-empty array " +
       "of capability names without whitespace or control " +
-      "characters, got " + JSON.stringify(caps));
+      "characters, got " + describeValue(caps));
   if (new Set(caps).size !== caps.length)
     refuse(where + ".requiredCapabilities has duplicates: " +
       caps.join(","));
@@ -159,7 +187,7 @@ function exitInt(v, where) {
   if (typeof n !== "number" || !Number.isInteger(n) ||
       n < -2147483648 || n > 2147483647)
     refuse(where + " must be an integer exit code, got " +
-      (typeof v === "bigint" ? v.toString() + "n" : JSON.stringify(v)));
+      describeValue(v));
   return n;
 }
 

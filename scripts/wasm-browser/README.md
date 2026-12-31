@@ -156,8 +156,16 @@ byteLength no longer computes a memory account; instantiateGuest
 refuses an array instance the same way. The exported
 DEFAULT_CAPABILITIES is frozen (browser-exported-constants-frozen):
 a mutable export let any importer push a capability that
-capabilitiesOf({}) then handed the guest.
-Self-test: node scripts/wasm-browser/contract.test.mjs (62 checks).
+capabilitiesOf({}) then handed the guest. Refusal messages
+format the refused value through a never-throwing bounded
+describeValue (browser-contract-refuse-value-format-funnel):
+bare JSON.stringify on a BigInt/circular requiredCapabilities
+(itself or an element, or a throwing toJSON) and on a circular
+main return or thrown exitCode used to throw a raw TypeError
+with no SA_BROWSER_CONTRACT code and mask the refusal, and a
+Symbol read as got undefined (null nested in the caps array);
+nested BigInt/Symbol/function elements are now named.
+Self-test: node scripts/wasm-browser/contract.test.mjs (73 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.
