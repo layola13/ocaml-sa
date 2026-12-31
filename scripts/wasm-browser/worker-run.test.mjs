@@ -463,5 +463,125 @@ check("errText bounds a spewing stack",
     types(env) === "error" && r.terminalPosted === true);
 }
 
+
+// Refuse-value format funnel (browser-worker-run-refuse-value-
+// format-funnel): refusal messages formatted the unknown dep key,
+// proto.phase, start fields, opfsProbe/protoWinsize/linearMiB/rc/
+// flushAsync returns and junk action.kind with bare
+// JSON.stringify, the rc bare-concatenated into the error
+// account, onmessageerror data bare String(), and errText left
+// U+0085/U+2028/U+2029 raw -- a BigInt/circular/throwing-toJSON
+// value escaped with no SA_BROWSER_WORKER code (constructor,
+// onmessage) or masked as a generic guest/flush failure, a
+// Symbol read as undefined (and a Symbol rc threw concatenating),
+// a huge value entered unbounded, and a line-break character
+// forged a log line.
+{
+  const circ = {}; circ.self = circ;
+  const thrower = { toJSON() { throw new Error("toJSON boom"); } };
+  const junkProto = (phase) => ({ handle() {}, markDone() {},
+    winsize() {}, readStdin() {}, unreadStdin() {}, phase });
+  for (const [nm, v, want] of [["bigint", 7n, "7n"],
+      ["circular", circ, "object"], ["throwing toJSON", thrower, "object"],
+      ["symbol", Symbol("s"), '"symbol"']]) {
+    const env = fakeEnv({ proto: junkProto(v) });
+    let msg = "";
+    try { makeWorkerRunner(env.deps); } catch (e) {
+      msg = e.code === "SA_BROWSER_WORKER" ? e.message : "NO-CODE";
+    }
+    check("proto.phase " + nm + " refuses coded naming the value",
+      msg.includes("deps.proto.phase") && msg.includes(want));
+  }
+  {
+    const env = fakeEnv({ proto: junkProto("x".repeat(5000)) });
+    let msg = "";
+    try { makeWorkerRunner(env.deps); } catch (e) { msg = e.message; }
+    check("proto.phase huge value bounded",
+      msg.length < 700 && msg.includes("truncated"));
+  }
+  {
+    const env = fakeEnv();
+    env.deps["x".repeat(5000)] = 1;
+    let msg = "";
+    try { makeWorkerRunner(env.deps); } catch (e) { msg = e.message; }
+    check("unknown dep huge key bounded",
+      msg.includes("unknown field") && msg.length < 900);
+    const env2 = fakeEnv();
+    env2.deps["a\u2028b"] = 1;
+    let msg2 = "";
+    try { makeWorkerRunner(env2.deps); } catch (e) { msg2 = e.message; }
+    check("unknown dep U+2028 key escaped, no raw line break",
+      !msg2.includes("\u2028") && msg2.includes("\\u2028"));
+  }
+  const runMsg = async (extra, mutate) => {
+    const env = fakeEnv(extra);
+    if (mutate) mutate(env);
+    const r = env.runner();
+    await r.onmessage({ data: start });
+    const last = env.posted.at(-1);
+    return (last && (last.message || "")) + " " +
+      (last && (last.flushError || ""));
+  };
+  for (const [nm, v, want] of [["bigint", 7n, "7n"],
+      ["circular", circ, "object"], ["symbol", Symbol("p"), '"symbol"']]) {
+    const m = await runMsg({ opfsProbe: async () => v });
+    check("opfsProbe " + nm + " return refuses naming the value",
+      m.includes("opfsProbe must return") && m.includes(want));
+  }
+  check("opfsProbe huge return bounded",
+    (await runMsg({ opfsProbe: async () => "x".repeat(5000) }))
+      .length < 1200);
+  const probeLb = await runMsg({ opfsProbe: async () => "a\u2028b" });
+  check("opfsProbe U+2028 return escaped",
+    !probeLb.includes("\u2028") && probeLb.includes("\\u2028"));
+  check("linearMiB bigint return refuses naming the value",
+    (await runMsg({ linearMiB: () => 7n }))
+      .includes("linearMiB") && (await runMsg({ linearMiB: () => 7n }))
+      .includes("7n"));
+  check("linearMiB symbol return named, not undefined",
+    (await runMsg({ linearMiB: () => Symbol("m") }))
+      .includes('"symbol"'));
+  check("rc bigint refuses naming the value",
+    (await runMsg({ runMain: () => 7n })).includes("7n"));
+  check("rc symbol refuses coded instead of throwing on concat",
+    (await runMsg({ runMain: () => Symbol("r") }))
+      .includes("guest exit code"));
+  check("rc huge string bounded",
+    (await runMsg({ runMain: () => "x".repeat(5000) })).length < 2200);
+  check("flushAsync bigint return refuses naming the value",
+    (await runMsg({}, (env) => {
+      env.fs.flushAsync = async () => 7n; })).includes("7n"));
+  check("flushAsync symbol return named, not undefined",
+    (await runMsg({}, (env) => {
+      env.fs.flushAsync = async () => Symbol("f"); }))
+      .includes('"symbol"'));
+  {
+    const env = fakeEnv();
+    env.deps.proto = { handle: () => ({ kind: 7n }), markDone() {},
+      winsize: () => ({ cols: 80, rows: 24 }),
+      readStdin: () => new Uint8Array(), unreadStdin() {},
+      phase: "idle" };
+    const r = env.runner();
+    await r.onmessage({ data: start });
+    check("junk action.kind bigint is terminal error naming it",
+      types(env) === "error" &&
+      env.posted[0].message.includes("junk action 7n"));
+  }
+  for (const [nm, v] of [["symbol", Symbol("d")],
+      ["throwing toString", { toString() { throw new Error("ts"); } }],
+      ["huge", "x".repeat(5000)], ["U+2028", "a\u2028b"]]) {
+    const env = fakeEnv();
+    const r = env.runner();
+    r.onmessageerror({ data: v });
+    const m = env.posted.at(-1).message;
+    check("onmessageerror " + nm + " data bounded/escaped terminal",
+      types(env) === "error" && m.length < 900 &&
+      !m.includes("\u2028"));
+  }
+  check("errText escapes U+2028/U+0085/U+2029",
+    !/[\u0085\u2028\u2029]/.test(errText(new Error("a\u2028b\u0085c\u2029d"))) &&
+    errText(new Error("a\u2028b")).includes("\\u2028"));
+}
+
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

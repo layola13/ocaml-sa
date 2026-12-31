@@ -56,6 +56,46 @@ function refuse(message, cause) {
 // error message the gate and page then had to bound downstream
 // (browser-diagnostic-format-shape). 2000 keeps the stack head;
 // the gate truncates its reason further.
+const MAX_DIAG_CHARS = 500;
+const boundDiag = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+// U+0085/U+2028/U+2029 as \uXXXX literals: JSON.stringify
+// leaves those three unescaped, so a refused dep key, phase,
+// probe/winsize/rc/flush return or error text carrying one used
+// to put a raw line-break character into the refusal, forging a
+// fresh log line for splitlines()-style consumers (query.mjs
+// caliber).
+const escapeLineBreaks = (s) => s.replace(/[\u0085\u2028\u2029]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular proto.phase, start
+// field, opfsProbe/protoWinsize/linearMiB/rc/flushAsync return
+// or junk action.kind (or a throwing toJSON) used to escape raw
+// with no SA_BROWSER_WORKER code -- out of the constructor, out
+// of onmessage, or masked as a generic guest/flush failure --
+// a Symbol read as "undefined", and a huge value entered the
+// message unbounded (5000 chars in, 7037-char message out for a
+// string rc). The rc was also concatenated bare into the error
+// account, so a Symbol rc threw there instead. The replacer
+// names nested BigInt/Symbol/function values instead of
+// throwing on the first and dropping the rest
+// (browser-worker-run-refuse-value-format-funnel, same caliber
+// as opfs-probe.mjs / query.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundDiag(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundDiag(escapeLineBreaks(s));
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 const MAX_ERROR_CHARS = 2000;
 export function errText(e) {
   let s;
@@ -70,6 +110,7 @@ export function errText(e) {
     try { s = String(e); }
     catch { s = "[unformattable " + typeof e + " error]"; }
   }
+  s = escapeLineBreaks(s);
   return s.length > MAX_ERROR_CHARS
     ? s.slice(0, MAX_ERROR_CHARS) +
       "...[truncated " + s.length + " chars]"
@@ -92,7 +133,7 @@ function checkDeps(deps) {
   // be silently ignored, so a typo'd wiring looked installed.
   for (const k of Object.keys(deps))
     if (k !== "proto" && !DEP_FNS.includes(k))
-      refuse("deps has unknown field " + JSON.stringify(k) +
+      refuse("deps has unknown field " + describeValue(k) +
         "; known deps are proto and " + DEP_FNS.join(", "));
   for (const k of DEP_FNS)
     if (typeof deps[k] !== "function")
@@ -110,7 +151,7 @@ function checkDeps(deps) {
         typeof proto[k]);
   if (!["idle", "running", "done"].includes(proto.phase))
     refuse("deps.proto.phase must be idle/running/done, got " +
-      JSON.stringify(proto.phase));
+      describeValue(proto.phase));
 }
 
 function checkFs(fs) {
@@ -140,13 +181,13 @@ function checkStart(start) {
   for (const k of ["wasmUrl", "glueUrl", "hostUrl"])
     if (typeof start[k] !== "string" || start[k].length === 0)
       refuse("start." + k + " must be a non-empty string, got " +
-        JSON.stringify(start[k]));
+        describeValue(start[k]));
   if (!Array.isArray(start.argv) || start.argv.length === 0 ||
       start.argv.some((a) => typeof a !== "string"))
     refuse("start.argv must be a non-empty array of strings");
   if (typeof start.terminal !== "boolean")
     refuse("start.terminal must be a boolean, got " +
-      JSON.stringify(start.terminal));
+      describeValue(start.terminal));
 }
 
 // Positive like gate.mjs: contract.mjs refuses byteLength <= 0
@@ -161,7 +202,7 @@ function checkMiB(v, where) {
   if (!isMiB(v))
     refuse(where + " linearMiB must be a finite positive " +
       "whole-page number (multiple of 0.0625MiB), got " +
-      JSON.stringify(v));
+      describeValue(v));
   return v;
 }
 
@@ -237,7 +278,7 @@ export function makeWorkerRunner(deps = {}) {
       const probe = await opfsProbe(root);
       if (probe !== "opfs-ok")
         refuse("opfsProbe must return the roundtrip string " +
-          "\"opfs-ok\", got " + JSON.stringify(probe));
+          "\"opfs-ok\", got " + describeValue(probe));
       const candidate = makeFs();
       checkFs(candidate);
       fs = candidate;
@@ -251,7 +292,7 @@ export function makeWorkerRunner(deps = {}) {
       if (!winsize || !Number.isInteger(winsize.cols) ||
           !Number.isInteger(winsize.rows))
         refuse("protoWinsize() must return integer cols/rows, got " +
-          JSON.stringify(winsize));
+          describeValue(winsize));
       post({ type: "opfs-ok", probe, winsize,
         fsFiles: fs.files.size, fsDirs: fs.dirs.size }, "opfs-ok");
       // Streaming compile (fetch.mjs): no whole-file residency.
@@ -298,7 +339,7 @@ export function makeWorkerRunner(deps = {}) {
       }
       if (!Number.isInteger(rc))
         refuse("guest exit code must be an integer, got " +
-          JSON.stringify(rc));
+          describeValue(rc));
       // linearMiB is read after main: memory grown during the run
       // is part of the account, and it only ever grows.
       linearMiB = checkMiB(depLinearMiB(api), "exit");
@@ -317,7 +358,7 @@ export function makeWorkerRunner(deps = {}) {
         persisted = await fs.flushAsync();
         if (!Number.isInteger(persisted) || persisted < 0)
           refuse("flushAsync must return a non-negative integer " +
-            "count, got " + JSON.stringify(persisted));
+            "count, got " + describeValue(persisted));
       } catch (fe) {
         flushError = errText(fe);
         persisted = 0;
@@ -335,7 +376,7 @@ export function makeWorkerRunner(deps = {}) {
     const parts = [];
     if (primary)
       parts.push(errText(primary) +
-        (rc !== null ? " (guest rc=" + rc + ")" : ""));
+        (rc !== null ? " (guest rc=" + describeValue(rc) + ")" : ""));
     else if (flushError)
       parts.push("guest exited rc=" + rc +
         " but OPFS flush failed");
@@ -372,7 +413,7 @@ export function makeWorkerRunner(deps = {}) {
           !["start", "stdin", "winsize"].includes(action.kind)) {
         violationBeforeStart("protocol",
           new Error("proto.handle returned junk action " +
-            JSON.stringify(action && action.kind)));
+            describeValue(action && action.kind)));
         return;
       }
       if (action.kind !== "start") return; // stdin/winsize buffered
@@ -383,7 +424,7 @@ export function makeWorkerRunner(deps = {}) {
     // during the run it is a counted violation like any other.
     onmessageerror(ev) {
       const e = new Error("worker message could not be deserialized" +
-        (ev && ev.data !== undefined ? ": " + String(ev.data) : ""));
+        (ev && ev.data !== undefined ? ": " + describeValue(ev.data) : ""));
       violationBeforeStart("messageerror", e);
     },
   };
