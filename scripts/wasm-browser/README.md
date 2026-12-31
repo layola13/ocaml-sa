@@ -250,8 +250,15 @@ Short write/read counts and roundtrip mismatch name the actual
 values. Array shapes refuse at all four boundaries (storage, root,
 file handle, sync handle): typeof [] is object, so an array
 carrying the methods used to pass every check and run the probe
-to opfs-ok. Self-test:
-node scripts/wasm-browser/opfs-probe.test.mjs (36 checks).
+to opfs-ok. Refused sizes, write/read return counts, read-back
+text and error text format through a never-throwing bounded
+funnel (browser-opfs-probe-refuse-value-format-funnel,
+2026-12-31): a BigInt/circular getSize() return or a Symbol
+write return used to mask the specific refusal as a generic
+probe failure, huge values entered unbounded, U+0085/U+2028/
+U+2029 entered raw, and a throwing message getter escaped
+with no code. Self-test:
+node scripts/wasm-browser/opfs-probe.test.mjs (57 checks).
 
 OPFS preload/flush (browser-opfs-fs-preload-flush-static,
 2026-12-30): preloadOpfs is transactional — entry names/kinds and

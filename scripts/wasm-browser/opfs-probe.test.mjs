@@ -248,5 +248,98 @@ await rejects("root without values refuses at acquisition",
         createSyncAccessHandle: async () => ah }) }), "array");
 }
 
+// Refused values format through a never-throwing bounded
+// funnel (browser-opfs-probe-refuse-value-format-funnel): a
+// BigInt/circular/throwing-toJSON getSize() return used to be
+// masked as a generic "probe write failed", a Symbol size read
+// as "undefined", a Symbol/throwing-toString write/read return
+// masked the short-write/read refusal, a BigInt return read as
+// "7 of 7 bytes", huge values entered unbounded (5000 chars in,
+// 5049-5156-char messages out), U+0085/U+2028/U+2029 entered raw
+// forging log lines, and a throwing message getter escaped the
+// refusal with no SA_BROWSER_OPFS code.
+{
+  const circ = {}; circ.self = circ;
+  const getterErr = {};
+  Object.defineProperty(getterErr, "message",
+    { get() { throw new Error("getter boom"); } });
+  const clean = async (name, fn, part) => {
+    try { await fn(); check(name, false); }
+    catch (e) {
+      const m = String(e && e.message);
+      check(name, e && e.code === "SA_BROWSER_OPFS" &&
+        m.includes(part) && m.length < 700 &&
+        !/[\u0085\u2028\u2029]/.test(m));
+    }
+  };
+  for (const [label, size, part] of [
+    ["size BigInt", 7n, "probe file size is 7n"],
+    ["size circular", circ, "probe file size is object"],
+    ["size throwing toJSON",
+      { toJSON() { throw new Error("toJSON boom"); } },
+      "probe file size is object"],
+    ["size Symbol", Symbol("s"), "probe file size is \"symbol\""],
+    ["size huge string", "x".repeat(5000), "truncated"],
+    ["size NEL string", "a\u0085b", "\\u0085"],
+  ])
+    await clean(label + " refuses cleanly",
+      () => opfsProbe(fakeRoot(fakeFile({ getSize: () => size }))),
+      part);
+  for (const [label, w, part] of [
+    ["written Symbol", Symbol("w"), "short write, \"symbol\" of"],
+    ["written BigInt", 7n, "short write, 7n of"],
+    ["written circular", circ, "short write, object of"],
+    ["written throwing toString",
+      { toString() { throw new Error("toString boom"); } },
+      "short write,"],
+    ["written huge string", "y".repeat(5000), "truncated"],
+    ["written U+2028 string", "a\u2028b", "\\u2028"],
+  ])
+    await clean(label + " refuses cleanly",
+      () => opfsProbe(fakeRoot(fakeFile({ writeReturns: w }))),
+      part);
+  for (const [label, r, part] of [
+    ["read Symbol", Symbol("r"), "short read, \"symbol\" of"],
+    ["read huge string", "z".repeat(5000), "truncated"],
+    ["read U+2029 string", "a\u2029b", "\\u2029"],
+  ])
+    await clean(label + " refuses cleanly",
+      () => opfsProbe(fakeRoot(fakeFile({ readReturns: r }))),
+      part);
+  {
+    // Read-back content carrying U+2028 (3 UTF-8 bytes) must not
+    // put the raw line separator into the mismatch refusal.
+    const fh = fakeFile();
+    const orig = fh.createSyncAccessHandle.bind(fh);
+    let first = true;
+    fh.createSyncAccessHandle = async () => {
+      const ah = await orig();
+      if (first) { first = false; return ah; }
+      return { ...ah, read(buf) {
+        buf.set(new Uint8Array(
+          [0xe2, 0x80, 0xa8, 0x61, 0x62, 0x63, 0x64]));
+        return 7; } };
+    };
+    await clean("mismatch U+2028 content refuses cleanly",
+      () => opfsProbe(fakeRoot(fh)), "\\u2028");
+  }
+  await clean("getDirectory throwing message getter refuses",
+    () => opfsRoot({ getDirectory: async () => {
+      throw getterErr; } }), "getDirectory() failed");
+  await clean("getDirectory huge message bounded",
+    () => opfsRoot({ getDirectory: async () => {
+      throw new Error("h".repeat(5000)); } }), "truncated");
+  await clean("getDirectory NEL message escaped",
+    () => opfsRoot({ getDirectory: async () => {
+      throw new Error("a\u0085b"); } }), "\\u0085");
+  await clean("getFileHandle throwing message getter refuses",
+    () => opfsProbe({ async *values() {},
+      getFileHandle: async () => { throw getterErr; } }),
+    "failed");
+  await clean("createSyncAccessHandle U+2028 message escaped",
+    () => opfsProbe(fakeRoot(fakeFile(
+      { createThrows: new Error("a\u2028b") }))), "\\u2028");
+}
+
 console.log("opfs-probe.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

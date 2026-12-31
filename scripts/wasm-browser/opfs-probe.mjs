@@ -25,7 +25,64 @@ function refuse(message, cause) {
   throw e;
 }
 
-const errText = (e) => String(e && e.message || e);
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+// U+0085/U+2028/U+2029 as \uXXXX literals: JSON.stringify
+// leaves those three unescaped, so a refused size, write/read
+// return, read-back text or error message carrying one used to
+// put a raw line-break character into the refusal, forging a
+// fresh log line for splitlines()-style consumers (query.mjs
+// caliber).
+const escapeLineBreaks = (s) => s.replace(/[\u0085\u2028\u2029]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular getSize() return
+// (or a throwing toJSON) used to be swallowed by
+// withSyncHandle's outer catch into a generic "probe write
+// failed", masking the size refusal it was formatting; a
+// Symbol size read as "undefined", and a huge size string
+// entered the message unbounded. The write/read return counts
+// were concatenated bare, so a Symbol or throwing-toString
+// return masked the short-write/read refusal the same way, a
+// BigInt 7n read as the misleading "7 of 7 bytes", and a huge
+// or line-break-carrying return entered raw. The replacer
+// names nested BigInt/Symbol/function values instead of
+// throwing on the first and dropping the rest
+// (browser-opfs-probe-refuse-value-format-funnel, same caliber
+// as opfs-fs.mjs / query.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundChars(escapeLineBreaks(s));
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
+// Error text that never throws and is bounded: a hostile
+// error's throwing message getter used to leak out of the
+// refusal reporting it with no SA_BROWSER_OPFS code, and a
+// huge or line-break-carrying message entered raw.
+function errText(e) {
+  let s;
+  try {
+    if (e && typeof e.message === "string" && e.message) s = e.message;
+    else if (typeof e === "string" && e) s = e;
+    else if (e === null || e === undefined) s = String(e);
+    else s = JSON.stringify(e) ?? String(e);
+  } catch {
+    try { s = String(e); }
+    catch { s = "[unformattable " + typeof e + " error]"; }
+  }
+  return boundChars(escapeLineBreaks(s));
+}
 
 export const PROBE_NAME = ".ococ-opfs-probe";
 export const PROBE_TEXT = "opfs-ok";
@@ -110,7 +167,7 @@ async function withSyncHandle(fh, stage, fn) {
 function needSize(ah, stage, want) {
   const size = ah.getSize();
   if (size !== want)
-    refuse(stage + ": probe file size is " + JSON.stringify(size) +
+    refuse(stage + ": probe file size is " + describeValue(size) +
       ", expected exactly " + want + "; refusing to allocate or " +
       "trust a probe whose truncate/write did not take");
 }
@@ -140,7 +197,7 @@ export async function opfsProbe(root) {
     // Spec write() returns the byte count; undefined is tolerated
     // (some fakes), a different count is a short write.
     if (written !== undefined && written !== PROBE_BYTES.length)
-      refuse("probe write: short write, " + written + " of " +
+      refuse("probe write: short write, " + describeValue(written) + " of " +
         PROBE_BYTES.length + " bytes");
     ah.flush();
     needSize(ah, "probe write after flush", PROBE_BYTES.length);
@@ -151,14 +208,14 @@ export async function opfsProbe(root) {
     const buf = new Uint8Array(PROBE_BYTES.length);
     const read = ah.read(buf, { at: 0 });
     if (read !== undefined && read !== PROBE_BYTES.length)
-      refuse("probe read: short read, " + read + " of " +
+      refuse("probe read: short read, " + describeValue(read) + " of " +
         PROBE_BYTES.length + " bytes");
     return new TextDecoder().decode(buf);
   });
   if (got !== PROBE_TEXT)
     refuse("probe roundtrip mismatch: wrote " +
-      JSON.stringify(PROBE_TEXT) + ", read back " +
-      JSON.stringify(got.slice(0, 64)) + " (" + got.length +
+      describeValue(PROBE_TEXT) + ", read back " +
+      describeValue(got.slice(0, 64)) + " (" + got.length +
       " chars)");
   return got;
 }
