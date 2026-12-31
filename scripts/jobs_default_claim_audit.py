@@ -52,9 +52,13 @@ check("frontend misspelled JOBS is loud exit 2",
 
 for rel in ("scripts/split_units.py", "scripts/project_cmi.py"):
     src = read(rel)
-    check(rel + " unset or 0 -> None",
-          'default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None'
-          in src)
+    # The splitter reads the knob through env_count so a
+    # misspelling dies naming the knob at exit 2, like the
+    # frontend; project_cmi still spells the bare int().
+    spelling = ('default=env_count("OCAML_SA_JOBS",'
+                if rel.endswith("split_units.py") else
+                'default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None')
+    check(rel + " unset or 0 -> None", spelling in src)
     check(rel + " auto -> min(4, cpu_count)",
           "jobs = a.jobs or min(4, os.cpu_count() or 1)" in src)
 

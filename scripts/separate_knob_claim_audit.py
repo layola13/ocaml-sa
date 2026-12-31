@@ -58,8 +58,8 @@ check("frontend budget defaults are 60000 lines / 800 funcs",
       'budget "OCAML_SA_UNIT_LINES" 60000' in main_ml
       and 'budget "OCAML_SA_UNIT_FUNCS" 800' in main_ml)
 check("splitter budget defaults match the frontend",
-      'os.environ.get("OCAML_SA_UNIT_LINES", "60000")' in split_units
-      and 'os.environ.get("OCAML_SA_UNIT_FUNCS", "800")' in split_units)
+      'env_count("OCAML_SA_UNIT_LINES", 60000)' in split_units
+      and 'env_count("OCAML_SA_UNIT_FUNCS", 800)' in split_units)
 check("SEPARATE_STATS is a boolean-spelling stats switch",
       'os.environ.get("OCAML_SA_SEPARATE_STATS")' in split_units
       and 'not in (None, "", "0")' in split_units)

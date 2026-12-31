@@ -49,7 +49,7 @@ def main():
     # argparse; the doc must quote the same numbers.
     for env, flag in (("OCAML_SA_UNIT_LINES", "--budget-lines"),
                       ("OCAML_SA_UNIT_FUNCS", "--budget-funcs")):
-        m = re.search(r'os\.environ\.get\("%s", "(\d+)"\)' % env, split)
+        m = re.search(r'env_count\("%s", (\d+)\)' % env, split)
         check("%s default in code" % env, m is not None)
         if m:
             check("doc quotes %s=%s" % (env, m.group(1)),

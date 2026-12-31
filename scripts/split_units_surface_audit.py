@@ -24,7 +24,10 @@ measured on.
 Pinned, 2026-12-31:
 - shebang, imports exact, version_stamp reached via sys.path;
 - CHUNK_IDENTITY version string, IDENT/CALL_REF/AMP_REF regexes;
-- die: stderr prefix and exit 1, the only loud exit shape;
+- die: stderr prefix and exit 1; env_count: a misspelled count
+  knob dies naming the knob at exit 2, matching the frontend,
+  and the jobs/budget range guards refuse negative jobs and
+  sub-1 budgets whichever spelling supplied them;
 - asm_mode conflict refusal (legacy-strip plus explicit
   DIRECT_O dies, never silently picks one);
 - object guards: OBJECT_FORBIDDEN three shapes, OBJECT_SECTIONS
@@ -153,6 +156,19 @@ check("main mode refusals exact",
       and 'ap.error("--backend is required unless '
           '--chunks-only")' in code
       and "if a.chunks_only and a.backend_cache_dir:" in code)
+check("count knobs loud: env_count names knob, exit 2",
+      'default=env_count("OCAML_SA_JOBS", 0) or None' in src
+      and 'default=env_count("OCAML_SA_UNIT_LINES", 60000)' in src
+      and 'default=env_count("OCAML_SA_UNIT_FUNCS", 800)' in src
+      and '"ocaml-sa: separate: %s is not a count: %r\\n"' in src
+      and code.count("sys.exit(2)") == 1)
+check("jobs/budget range guards exact",
+      "if a.jobs is not None and a.jobs < 0:" in src
+      and '"--jobs / OCAML_SA_JOBS must not be negative, "' in src
+      and "if a.budget_lines < 1:" in src
+      and '"--budget-lines / OCAML_SA_UNIT_LINES must be "' in src
+      and "if a.budget_funcs < 1:" in src
+      and '"--budget-funcs / OCAML_SA_UNIT_FUNCS must be "' in src)
 check("jobs cap 4 and directory suffixes exact",
       "jobs = a.jobs or min(4, os.cpu_count() or 1)" in code
       and 'directory = a.dir or (a.out + (".chunks" if a.chunks_only'

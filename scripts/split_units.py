@@ -243,6 +243,24 @@ def die(msg):
     sys.exit(1)
 
 
+def env_count(name, default):
+    # The count knobs (OCAML_SA_JOBS, OCAML_SA_UNIT_LINES,
+    # OCAML_SA_UNIT_FUNCS) arrive as argparse defaults, so a bare
+    # int() here died with a ValueError traceback that never named
+    # the knob -- while the frontend spells the same misspelling
+    # loud at exit 2 (bin/main.ml, OCAML_SA_JOBS). Name the knob
+    # and the bad value, same exit.
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        sys.stderr.write("ocaml-sa: separate: %s is not a count: %r\n"
+                         % (name, raw))
+        sys.exit(2)
+
+
 def asm_mode():
     # "object" drives bear's --object/--runtime; "legacy-strip"
     # is the text surgery it replaced, kept behind an environment
@@ -2006,11 +2024,11 @@ def main():
                          "turns it off); defaults to "
                          "<units>/.backend-cache")
     ap.add_argument("--jobs", type=int,
-                    default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
+                    default=env_count("OCAML_SA_JOBS", 0) or None)
     ap.add_argument("--budget-lines", type=int,
-                    default=int(os.environ.get("OCAML_SA_UNIT_LINES", "60000")))
+                    default=env_count("OCAML_SA_UNIT_LINES", 60000))
     ap.add_argument("--budget-funcs", type=int,
-                    default=int(os.environ.get("OCAML_SA_UNIT_FUNCS", "800")))
+                    default=env_count("OCAML_SA_UNIT_FUNCS", 800))
     ap.add_argument("--stats", action="store_true",
                     default=os.environ.get("OCAML_SA_SEPARATE_STATS")
                     not in (None, "", "0"))
@@ -2020,6 +2038,21 @@ def main():
     if a.chunks_only and a.backend_cache_dir:
         ap.error("--backend-cache-dir has no meaning with "
                  "--chunks-only (no backend runs)")
+    # Range, whichever spelling supplied the value (flag or env):
+    # a zero or negative budget cuts every function into its own
+    # chunk in partition() and still exits 0, and a negative job
+    # count rode into the manifest (chunks-only) or the backend's
+    # --jobs instead of dying where it was spelled. Jobs 0 stays
+    # auto, matching the frontend.
+    if a.jobs is not None and a.jobs < 0:
+        ap.error("--jobs / OCAML_SA_JOBS must not be negative, "
+                 "got %d" % a.jobs)
+    if a.budget_lines < 1:
+        ap.error("--budget-lines / OCAML_SA_UNIT_LINES must be "
+                 "at least 1, got %d" % a.budget_lines)
+    if a.budget_funcs < 1:
+        ap.error("--budget-funcs / OCAML_SA_UNIT_FUNCS must be "
+                 "at least 1, got %d" % a.budget_funcs)
     jobs = a.jobs or min(4, os.cpu_count() or 1)
     # A supply run gets its own directory by default: rewriting
     # the linked build's <out>.units chunk files and manifest
