@@ -27,31 +27,41 @@ import math
 import re
 import sys
 
-# Producer readings are toFixed decimals; a loose [\d.]+ class also
-# matches 1.2.3, which used to crash float() with a bare traceback
-# instead of a named refusal.
-NUM = r"\d+(?:\.\d+)?"
+# Producer readings are toFixed decimals with a fixed digit
+# count per field (linear/nonzero 2, the rest 1); a loose
+# [\d.]+ class also matches 1.2.3, which used to crash float()
+# with a bare traceback instead of a named refusal, and a plain
+# decimal class still accounts shapes the producer never emits
+# (linearMiB=55, nodeMaxRssMiB=347.55).
+NUM1 = r"\d+\.\d"
+NUM2 = r"\d+\.\d\d"
 RESULT_RE = re.compile(
     r"^\[result\] guest=(?P<guest>.+?) inputMode=(?P<mode>\S+) "
-    r"exit=(?P<exit>-?\d+|null) linearMiB=(?P<linear>" + NUM + r") "
-    r"nonzeroMiB=(?P<nonzero>" + NUM + r") "
-    r"nodeMaxRssMiB=(?P<peak>" + NUM + r") "
-    r"rssAfterReleaseMiB=(?P<release>" + NUM + r") "
-    r"rssAfterMainMiB=(?P<after_main>" + NUM + r") "
-    r"heapUsedMiB=(?P<heap>" + NUM + r") "
-    r"externalMiB=(?P<external>" + NUM + r") "
-    r"arrayBuffersMiB=(?P<array_buffers>" + NUM + r") "
+    r"exit=(?P<exit>-?\d+|null) linearMiB=(?P<linear>" + NUM2 + r") "
+    r"nonzeroMiB=(?P<nonzero>" + NUM2 + r") "
+    r"nodeMaxRssMiB=(?P<peak>" + NUM1 + r") "
+    r"rssAfterReleaseMiB=(?P<release>" + NUM1 + r") "
+    r"rssAfterMainMiB=(?P<after_main>" + NUM1 + r") "
+    r"heapUsedMiB=(?P<heap>" + NUM1 + r") "
+    r"externalMiB=(?P<external>" + NUM1 + r") "
+    r"arrayBuffersMiB=(?P<array_buffers>" + NUM1 + r") "
     r"wallMs=(?P<wall>\d+)$")
 STREAM_RE = re.compile(
     r"^\[mem\] stream compile (?P<ms>\d+)ms "
-    r"maxrss=(?P<peak>" + NUM + r")MiB rss=(?P<rss>" + NUM + r")MiB"
+    r"maxrss=(?P<peak>" + NUM1 + r")MiB rss=(?P<rss>" + NUM1 + r")MiB"
     r"(?: \(child, isolated\))?$")
 STREAM_FAIL_RE = re.compile(r"^\[mem\] stream compile FAILED\b")
 RELEASE_SNAP_RE = re.compile(
-    r"^\[mem\] after release bytes rss=(?P<rss>" + NUM + r")MiB "
-    r"maxrss=(?P<peak>" + NUM + r")MiB "
-    r"heapUsed=" + NUM + r"MiB external=" + NUM + r"MiB "
-    r"arrayBuffers=" + NUM + r"MiB$")
+    r"^\[mem\] after release bytes rss=(?P<rss>" + NUM1 + r")MiB "
+    r"maxrss=(?P<peak>" + NUM1 + r")MiB "
+    r"heapUsed=" + NUM1 + r"MiB external=" + NUM1 + r"MiB "
+    r"arrayBuffers=" + NUM1 + r"MiB$")
+# Whole 64KiB pages printed at 2 decimals: a page is 0.0625MiB,
+# so the hundredths part of a page-exact reading is one of
+# these (14.125MiB prints 14.13). Anything else (54.76, 14.14)
+# is a fractional page the producer refuses to emit.
+PAGE_HUNDREDTHS = {0, 6, 13, 19, 25, 31, 38, 44,
+                   50, 56, 63, 69, 75, 81, 88, 94}
 KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)=(.*)$")
 MARKERS = ("LIFTOFF_ONLY", "MODULE_PROBE", "MODULE_LIFTOFF")
 # Scalars the workflow emits as plain non-negative integers; anything
@@ -213,10 +223,32 @@ def parse(text):
                     f"run {label}: guest exit={run['exit']}; "
                     "readings from a failed guest are not "
                     "comparable memory evidence")
-            if run["linear"] <= 0:
+            # One page prints 0.06; below that is not a live
+            # linear memory, and a fractional-page fraction is
+            # a reading the producer refuses to emit.
+            if run["linear"] < 0.06:
                 raise AccountError(
                     f"run {label}: linearMiB={run['linear']} "
                     "is not a live linear memory")
+            for field in ("linear", "nonzero"):
+                if int(round(run[field] * 100)) % 100 \
+                        not in PAGE_HUNDREDTHS:
+                    raise AccountError(
+                        f"run {label}: {field}MiB={run[field]} "
+                        "is not a whole number of 64KiB wasm "
+                        "pages; rows crossed?")
+            # A live Node process has nonzero peak/current RSS
+            # and heap; the producer refuses exact zeros and a
+            # printed 0.0 is under 0.05MiB, no such process.
+            # nonzero/external/arrayBuffers may legitimately
+            # read zero and stay allowed.
+            for field in ("peak", "release", "after_main",
+                          "heap"):
+                if run[field] <= 0:
+                    raise AccountError(
+                        f"run {label}: {field} reading "
+                        f"{run[field]}MiB is not a live process "
+                        "reading; rows crossed?")
             if run["nonzero"] > run["linear"] + 0.01:
                 raise AccountError(
                     f"run {label}: nonzeroMiB={run['nonzero']} "
@@ -268,6 +300,11 @@ def parse(text):
                 raise AccountError(
                     f"{last_label}: stream compile reading "
                     "outside producer bounds; broken evidence")
+            if stream_peak <= 0 or stream_rss <= 0:
+                raise AccountError(
+                    f"{label}: stream compile maxrss="
+                    f"{stream_peak}MiB rss={stream_rss}MiB; a "
+                    "live child process reading cannot be zero")
             if stream_peak + TOL < stream_rss:
                 raise AccountError(
                     f"{last_label}: stream maxrss={stream_peak}MiB "
@@ -313,6 +350,11 @@ def parse(text):
                 raise AccountError(
                     f"{last_label}: after-release snap reading "
                     "outside producer bounds; broken evidence")
+            if snap_rss <= 0 or snap_peak <= 0:
+                raise AccountError(
+                    f"{label}: after-release snap rss={snap_rss} "
+                    f"maxrss={snap_peak}MiB; a live process "
+                    "reading cannot be zero")
             # Snap is taken just before rssAfterReleaseMiB is read in
             # the same process; a wide gap means rows are crossed.
             if abs(snap_rss - runs[last_label]["release"]) > 2.0:
@@ -803,9 +845,49 @@ def self_test():
     expect("FRONTEND_WALL_S=0" in account(
         "FRONTEND_WALL_S=0\n" + FIXTURE),
         "zero wall seconds still account")
+    # Producer-shape mirror: the producer refuses zero live
+    # readings and fractional pages and prints fixed decimals;
+    # accounting those shapes anyway would bless evidence no
+    # run emitted. Legal zeros still account.
+    expect_error(FIXTURE.replace("nodeMaxRssMiB=347.5",
+                                 "nodeMaxRssMiB=0.0")
+                 .replace("rssAfterReleaseMiB=179.3",
+                          "rssAfterReleaseMiB=0.0")
+                 .replace("rssAfterMainMiB=259.3",
+                          "rssAfterMainMiB=0.0")
+                 .replace("heapUsedMiB=20.0", "heapUsedMiB=0.0", 1)
+                 .replace("rss=179.1MiB maxrss=300.0MiB",
+                          "rss=0.0MiB maxrss=0.0MiB"),
+                 "zero peak/release/afterMain/heap readings")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=54.76", 1),
+                 "fractional-page linearMiB")
+    expect_error(FIXTURE.replace("nonzeroMiB=14.13",
+                                 "nonzeroMiB=14.14", 1),
+                 "fractional-page nonzeroMiB")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=0.03", 1)
+                 .replace("nonzeroMiB=14.13",
+                          "nonzeroMiB=0.00", 1),
+                 "sub-page linearMiB")
+    expect_error(FIXTURE.replace("maxrss=210.0MiB rss=200.0MiB",
+                                 "maxrss=0.0MiB rss=0.0MiB"),
+                 "zero stream compile peak/rss")
+    expect_error(FIXTURE.replace("rss=179.1MiB maxrss=300.0MiB",
+                                 "rss=0.0MiB maxrss=0.0MiB"),
+                 "zero after-release snap")
+    expect_error(FIXTURE.replace("nodeMaxRssMiB=347.5",
+                                 "nodeMaxRssMiB=347.55"),
+                 "three-decimal peak the producer never prints")
+    expect_error(FIXTURE.replace("linearMiB=54.75",
+                                 "linearMiB=55", 1),
+                 "integer linearMiB the producer never prints")
+    expect("nonzero=0.00MiB" in account(FIXTURE.replace(
+        "nonzeroMiB=14.13", "nonzeroMiB=0.00", 1)),
+        "legitimate zero nonzero still accounts")
     # Count pinned: the summary alone let a deleted expect
     # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
-    EXPECTED_CHECKS = 67
+    EXPECTED_CHECKS = 76
     if checks != EXPECTED_CHECKS:
         raise AssertionError(
             f"self-test check count {checks} != {EXPECTED_CHECKS}")
