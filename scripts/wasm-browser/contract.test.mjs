@@ -54,6 +54,17 @@ throws("blank capability name refuses",
   () => capabilitiesOf({ requiredCapabilities: [" "] }));
 throws("whitespace-padded capability name refuses",
   () => capabilitiesOf({ requiredCapabilities: [" cap_fs "] }));
+// Glue shape itself: a wrong-shaped glue must not default the trio.
+throws("undefined glue refuses, no default trio",
+  () => capabilitiesOf(undefined));
+throws("null glue refuses, no default trio",
+  () => capabilitiesOf(null));
+throws("string glue refuses, no default trio",
+  () => capabilitiesOf("glue"));
+throws("number glue refuses, no default trio",
+  () => capabilitiesOf(123));
+throws("array glue refuses, no default trio",
+  () => capabilitiesOf([]));
 
 // Main resolution: instance.exports.main is the proven shape; the old
 // api.main-or-rc0 silently skipped the guest when only exports exist.

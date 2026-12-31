@@ -60,8 +60,18 @@ export function hostEntry(mod, where = "host") {
 // checkGlueModule already refuses duplicates, and a blank or
 // whitespace-padded name matches no capability the glue knows, so
 // both shapes refuse here too instead of reaching instantiate.
+// The glue itself must be a module-shaped object too: passing
+// undefined/a string/a number/an array used to fall through to the
+// default trio, silently rewriting the guest's capability surface
+// when the caller handed over the wrong thing entirely.
 export function capabilitiesOf(glue, where = "glue") {
-  const caps = glue && glue.requiredCapabilities;
+  if (!glue || (typeof glue !== "object" &&
+        typeof glue !== "function") || Array.isArray(glue))
+    refuse(where + " module did not load as an object, got " +
+      (glue === null ? "null" :
+        Array.isArray(glue) ? "array" : typeof glue) +
+      "; refusing to default the capability surface");
+  const caps = glue.requiredCapabilities;
   if (caps === undefined) return [...DEFAULT_CAPABILITIES];
   if (!Array.isArray(caps) || caps.length === 0 ||
       caps.some((c) => typeof c !== "string" ||

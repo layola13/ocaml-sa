@@ -116,8 +116,11 @@ match the server rule too (browser-capabilities-parity-loud):
 duplicate names refuse like run-mem-lib checkGlueModule, and a
 blank or whitespace-padded name refuses instead of matching no
 capability silently; instantiateGuest in host-glue.mjs applies
-the same rule at its boundary. Self-test:
-node scripts/wasm-browser/contract.test.mjs (42 checks).
+the same rule at its boundary. The glue argument itself must be a
+module-shaped object (browser-capabilities-glue-shape-loud):
+undefined/a string/a number/an array used to fall through to the
+default trio, silently rewriting the guest capability surface.
+Self-test: node scripts/wasm-browser/contract.test.mjs (47 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.
