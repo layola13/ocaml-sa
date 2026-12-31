@@ -219,5 +219,34 @@ await rejects("root without values refuses at acquisition",
   () => opfsRoot({ getDirectory: async () => ({
     getFileHandle: async () => fakeFile() }) }), "values");
 
+// Array shapes refuse at all four boundaries: typeof [] is object,
+// so an array carrying the methods used to pass as storage, root,
+// file handle and sync handle alike (opfsProbe([]) ran to opfs-ok).
+{
+  const root = [];
+  root.getFileHandle = async () => fakeFile();
+  root.values = async function* () {};
+  await rejects("array root refuses",
+    () => opfsProbe(root), "array");
+  const store = [];
+  store.getDirectory = async () => fakeRoot(fakeFile());
+  await rejects("array storage refuses",
+    () => opfsRoot(store), "array");
+  await rejects("array root from getDirectory refuses",
+    () => opfsRoot({ getDirectory: async () => root }), "array");
+  const fh = [];
+  fh.createSyncAccessHandle = async () => ({});
+  await rejects("array file handle refuses",
+    () => opfsProbe({ async *values() {},
+      getFileHandle: async () => fh }), "array");
+  const ah = [];
+  for (const m of ["truncate", "write", "read", "flush",
+      "getSize", "close"]) ah[m] = () => 0;
+  await rejects("array sync handle refuses",
+    () => opfsProbe({ async *values() {},
+      getFileHandle: async () => ({
+        createSyncAccessHandle: async () => ah }) }), "array");
+}
+
 console.log("opfs-probe.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

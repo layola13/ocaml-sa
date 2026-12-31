@@ -195,8 +195,11 @@ exactly 7 after truncate, after flush and before the read
 allocation, so a truncate that did not take or a stale large
 probe file cannot turn the probe into an arbitrary allocation.
 Short write/read counts and roundtrip mismatch name the actual
-values. Self-test:
-node scripts/wasm-browser/opfs-probe.test.mjs (31 checks).
+values. Array shapes refuse at all four boundaries (storage, root,
+file handle, sync handle): typeof [] is object, so an array
+carrying the methods used to pass every check and run the probe
+to opfs-ok. Self-test:
+node scripts/wasm-browser/opfs-probe.test.mjs (36 checks).
 
 OPFS preload/flush (browser-opfs-fs-preload-flush-static,
 2026-12-30): preloadOpfs is transactional — entry names/kinds and

@@ -32,6 +32,8 @@ export const PROBE_TEXT = "opfs-ok";
 const PROBE_BYTES = new TextEncoder().encode(PROBE_TEXT);
 
 function needRoot(root, what) {
+  if (Array.isArray(root))
+    refuse(what + " returned an array, not a directory handle");
   if (!root || typeof root !== "object")
     refuse(what + " returned no directory handle object");
   // getFileHandle is the probe's need; values() is what the FS
@@ -51,6 +53,9 @@ export async function opfsRoot(storage) {
   const store = storage === undefined
     ? (globalThis.navigator && globalThis.navigator.storage)
     : storage;
+  if (Array.isArray(store))
+    refuse("navigator.storage is an array, not a StorageManager; " +
+      "refusing in-memory HOME");
   if (!store || typeof store !== "object")
     refuse("navigator.storage unavailable; refusing in-memory HOME");
   if (typeof store.getDirectory !== "function")
@@ -66,6 +71,9 @@ export async function opfsRoot(storage) {
 }
 
 function needSyncHandle(ah, stage) {
+  if (Array.isArray(ah))
+    refuse(stage + ": createSyncAccessHandle returned an array, " +
+      "not a sync access handle");
   if (!ah || typeof ah !== "object")
     refuse(stage + ": createSyncAccessHandle returned no handle");
   for (const m of ["truncate", "write", "read", "flush",
@@ -118,6 +126,9 @@ export async function opfsProbe(root) {
     refuse("getFileHandle(" + PROBE_NAME + ") failed: " +
       errText(e), e);
   }
+  if (Array.isArray(fh))
+    refuse("getFileHandle(" + PROBE_NAME + ") returned an array, " +
+      "not a file handle with createSyncAccessHandle()");
   if (!fh || typeof fh !== "object" ||
       typeof fh.createSyncAccessHandle !== "function")
     refuse("getFileHandle(" + PROBE_NAME + ") returned no file " +
