@@ -91,6 +91,23 @@ def die(msg):
     sys.exit(1)
 
 
+def env_count(name, default):
+    # OCAML_SA_JOBS arrives as an argparse default, so a bare int()
+    # here died with a ValueError traceback that never named the
+    # knob -- while the frontend and the splitter spell the same
+    # misspelling loud at exit 2. Name the knob and the bad value,
+    # same exit.
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        sys.stderr.write("ocaml-sa: cmi: %s is not a count: %r\n"
+                         % (name, raw))
+        sys.exit(2)
+
+
 def digest_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -192,7 +209,7 @@ def main():
     ap.add_argument("--include", action="append", default=[])
     ap.add_argument("--unix-inc", default="")
     ap.add_argument("--jobs", type=int,
-                    default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)
+                    default=env_count("OCAML_SA_JOBS", 0) or None)
     ap.add_argument("--mls-out")
     ap.add_argument("--deps-out")
     ap.add_argument("--digests-out")
@@ -206,6 +223,13 @@ def main():
     ap.add_argument("--no-cache", action="store_true",
                     default=os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"))
     a = ap.parse_args()
+    # A negative job count used to ride through to the thread pool
+    # and die there as a ValueError traceback; refuse it where it
+    # was spelled, whichever spelling supplied it. Jobs 0 stays
+    # auto, matching the frontend and the splitter.
+    if a.jobs is not None and a.jobs < 0:
+        ap.error("--jobs / OCAML_SA_JOBS must not be negative, "
+                 "got %d" % a.jobs)
     t0 = time.time()
     jobs = a.jobs or min(4, os.cpu_count() or 1)
     directory = os.path.abspath(a.dir)

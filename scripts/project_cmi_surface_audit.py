@@ -27,7 +27,9 @@ Pinned, 2026-12-31:
   reversal, no-progress returns None;
 - main arguments exact (dir, --build required, include/unix-inc/
   jobs/mls/deps/digests/stats/graph-only/no-cache), jobs cap 4,
-  env defaults OCAML_SA_JOBS/TIMING/NO_CACHE;
+  env defaults OCAML_SA_JOBS/TIMING/NO_CACHE, jobs knob
+  misspelling loud exit 2 naming the knob and negative jobs
+  refused at parse (0 stays auto);
 - graph cache: flags_key, per-file digest reuse, .cmi-graph.json,
   corrupt cache falls back empty, stock_sort relay shape;
 - dep sharding thresholds (jobs>1, >=16 files, >=262144 bytes,
@@ -121,13 +123,22 @@ check("main argument list exact",
           'ap.add_argument("--graph-only", action="store_true",',
           'ap.add_argument("--no-cache", action="store_true",'])
 check("env defaults and jobs cap 4 exact",
-      'default=int(os.environ.get("OCAML_SA_JOBS", "0")) or None)'
+      'default=env_count("OCAML_SA_JOBS", 0) or None)'
       in code
       and 'default=os.environ.get("OCAML_SA_TIMING") not in (None, "", "0"))'
       in code
       and 'default=os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"))'
       in code
       and "jobs = a.jobs or min(4, os.cpu_count() or 1)" in code)
+check("jobs knob misspelling loud exit 2 naming knob",
+      "def env_count(name, default):" in code
+      and 'sys.stderr.write("ocaml-sa: cmi: %s is not a count: %r\\n"'
+      in code
+      and "sys.exit(2)" in code)
+check("negative jobs refused at parse, 0 stays auto",
+      "if a.jobs is not None and a.jobs < 0:" in code
+      and 'ap.error("--jobs / OCAML_SA_JOBS must not be negative, "'
+      in code)
 check("graph cache keyed on flags and per-file digests",
       "flags_key = json.dumps([unix_inc, inc_flags])" in code
       and 'graph_path = os.path.join(build, ".cmi-graph.json")' in code
