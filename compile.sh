@@ -221,6 +221,17 @@ if [ "${1:-}" = "-o" ]; then
 fi
 [ -n "$OUT" ] || die "empty output path"
 [ $# -eq 0 ] || die "unexpected argument: $1"
+# The output must not be the input file: -o prog.ml used to read
+# the source, then let ld (or the splitter, in separate mode)
+# write the binary back over it and exit 0, destroying the source
+# it just compiled. -ef compares inodes, so a symlink or hardlink
+# spelling of the same file is refused too. Chunks-only is exempt:
+# there OUT is only a prefix for the .chunks directory and nothing
+# is written at OUT itself. The project spelling of this guard
+# sits below, where the source list is known.
+if [ "$MODE" = single ] && [ -z "$CHUNKS_ONLY" ] && [ "$OUT" -ef "$IN" ]; then
+  die "output would overwrite input file: $OUT"
+fi
 [ -x "$HERE/_build/default/bin/main.exe" ] || (cd "$HERE" && dune build -j 2)
 # Separate assembly: the frontend and DCE still see the whole
 # program, and the cut lands where the scale probe found the wall,
@@ -295,6 +306,18 @@ if [ "$MODE" = project ]; then
   cd "$DIR"
   shopt -s nullglob
   FILES=(./*.ml ./*.mli)
+  # Same guard as the single-file one above, against every project
+  # source: --project DIR -o DIR/foo.ml would otherwise link the
+  # binary over foo.ml. Checked here, after the cd, so a relative
+  # -o is judged where the link will actually write it, and before
+  # project_cmi spends anything.
+  if [ -z "$CHUNKS_ONLY" ]; then
+    for f in "${FILES[@]}"; do
+      if [ "$OUT" -ef "$f" ]; then
+        die "output would overwrite project source file: $f"
+      fi
+    done
+  fi
   # Unix lives in the standard library's unix subdirectory on some
   # installs, and the stock tools in this pipeline need telling so,
   # or a project that mentions Unix or Thread fails here before our compiler

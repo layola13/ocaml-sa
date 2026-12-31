@@ -122,6 +122,11 @@ for args, want_rc, want_text in [
     (["prog.txt"], 2, "input must be a .ml file"),
     ([], 2, "no input file"),
     (["prog.ml", "-o", "out", "extra"], 2, "unexpected argument: extra"),
+    # -o onto the input itself: the link would write the binary
+    # over the source and exit 0. Dies in validation, like the
+    # shapes above, so the audit still builds nothing.
+    (["examples/arrays.ml", "-o", "examples/arrays.ml"], 2,
+     "output would overwrite input file"),
 ]:
     proc = subprocess.run(
         ["./compile.sh"] + args, cwd=ROOT,

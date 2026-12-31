@@ -25,6 +25,9 @@ Pinned, 2026-12-31:
   its own rc);
 - every code line naming main.exe or "$SA" exactly, in order,
   so frontend/backend invocation drift goes red here first;
+- the output-overwrites-input guards (single-file before the dune
+  build, project before project_cmi), so -o onto a source file
+  keeps dying instead of linking the binary over it;
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/compile_sh_surface_audit.py
@@ -81,6 +84,15 @@ check("exit-line inventory exact",
 check("frontend/backend invocation lines exact",
       [l for l in code if "main.exe" in l or '"$SA"' in l] == INVOKE,
       repr([l for l in code if "main.exe" in l or '"$SA"' in l]))
+check("output-overwrites-input guards exact and before the build",
+      code.count('die "output would overwrite input file: $OUT"') == 1
+      and code.count(
+          'die "output would overwrite project source file: $f"') == 1
+      and '[ "$OUT" -ef "$IN" ]' in text
+      and text.index('die "output would overwrite input file: $OUT"')
+      < text.index(DUNE_GUARD)
+      and text.index('die "output would overwrite project source file: $f"')
+      < text.index("scripts/project_cmi.py"))
 check("README scripts index lists this audit",
       "scripts/compile_sh_surface_audit.py" in read("README.md"))
 check("ci.yml runs this audit",
