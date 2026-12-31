@@ -17,6 +17,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 
 const MAX_DESCRIBE_CHARS = 500;
+const MAX_LIST_BODY_BYTES = 1048576;
 const LINE_BREAKS_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
 
 function refuse(message) {
@@ -280,8 +281,41 @@ async function pageTarget(port, deadline, child, chromeErr,
         try { await res.body?.cancel(); } catch { /* named */ }
       } else {
         let targets = null;
-        try { targets = await res.json(); }
-        catch (e) {
+        try {
+          // Capped streaming read, not res.json(): the attempt
+          // signal bounds time, not size, and a wrong listener
+          // on loopback can pour hundreds of MB of valid JSON
+          // inside 2s, all of it landing in memory before the
+          // parse (red probe 2027-01-01: a 16MiB list body was
+          // swallowed whole, RSS up 58.8MiB, good target at the
+          // tail dialed as if nothing were wrong). A real
+          // target list is a few KB; past the cap the reply is
+          // a wrong listener, named and cancelled, and a later
+          // well-formed poll still recovers the gate.
+          const chunks = [];
+          let total = 0;
+          if (res.body) {
+            const reader = res.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.length;
+              if (total > MAX_LIST_BODY_BYTES) {
+                try { await reader.cancel(); }
+                catch { /* named below */ }
+                break;
+              }
+              chunks.push(value);
+            }
+          }
+          if (total > MAX_LIST_BODY_BYTES) {
+            lastListCause = "oversized body over " +
+              MAX_LIST_BODY_BYTES + " bytes";
+          } else {
+            targets = JSON.parse(
+              Buffer.concat(chunks).toString("utf8"));
+          }
+        } catch (e) {
           // A body that stalls past the attempt cap aborts
           // here too; that is a stall, not a wrong listener,
           // so it keeps the outer catch's unnamed retry.
