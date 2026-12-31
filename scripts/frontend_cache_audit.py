@@ -139,6 +139,33 @@ def main():
         check("cwd stdlib contents hashed", key() != k1)
         os.chdir(saved_cwd)
 
+        # The exact shape project_cmi.py writes, lib included:
+        # accepted, and a lib move alone moves the key (lib is
+        # also folded into stamp by the producer, but the key
+        # must not depend on that folding).  A non-string lib
+        # and a truly unknown key still die loudly.
+        write(digests, json.dumps(
+            {"stamp": "s1", "src": {"main.ml": "d1", "main.mli": "i1"},
+             "cmi": {}, "lib": "lib1"}))
+        k_lib = key()
+        check("producer digests shape with lib accepted", k_lib != base)
+        write(digests, json.dumps(
+            {"stamp": "s1", "src": {"main.ml": "d1", "main.mli": "i1"},
+             "cmi": {}, "lib": "lib2"}))
+        check("lib digest move misses", key() != k_lib)
+        for name, shape in (
+                ("non-string lib dies",
+                 {"stamp": "s1", "src": {}, "cmi": {}, "lib": 7}),
+                ("unknown digests key dies",
+                 {"stamp": "s1", "src": {}, "cmi": {}, "libs": "x"})):
+            write(digests, json.dumps(shape))
+            try:
+                key()
+                check(name, False, "compute_key returned a key")
+            except SystemExit as e:
+                check(name, e.code not in (0, None),
+                      "exit code %r" % (e.code,))
+
         # Sanity: a source edit misses through the digest the .cmi
         # phase recomputes for it (the input bytes themselves are
         # deliberately not re-hashed when a digest is handed over).

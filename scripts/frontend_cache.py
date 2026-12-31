@@ -193,17 +193,23 @@ def compute_key(a, cmd):
             refuse("cannot read digests %s: %s" % (a.digests, e))
         if not isinstance(digests, dict):
             refuse("digests %s is not a JSON object" % a.digests)
-        # The inner shape too: a non-string stamp, src/cmi that
-        # are not string-to-string objects, or an unknown key
-        # (a typo'd field name) used to traceback here or drop
-        # that part of the key silently.  project_cmi.py writes
-        # exactly src/cmi/stamp; anything else is a broken file.
-        unknown = sorted(set(digests) - {"src", "cmi", "stamp"})
+        # The inner shape too: a non-string stamp/lib, src/cmi
+        # that are not string-to-string objects, or an unknown
+        # key (a typo'd field name) used to traceback here or
+        # drop that part of the key silently.  project_cmi.py
+        # writes exactly src/cmi/stamp/lib (lib is the library
+        # .cmi digest, also folded into stamp); anything else is
+        # a broken file.  This list once omitted lib and refused
+        # every project build the producer itself had written
+        # (CI probe round six, 2026-12-31).
+        unknown = sorted(set(digests) - {"src", "cmi", "stamp", "lib"})
         if unknown:
             refuse("digests %s: unknown keys %s"
                    % (a.digests, ", ".join(unknown)))
-        if not isinstance(digests.get("stamp", ""), str):
-            refuse("digests %s: stamp is not a string" % a.digests)
+        for field in ("stamp", "lib"):
+            if not isinstance(digests.get(field, ""), str):
+                refuse("digests %s: %s is not a string"
+                       % (a.digests, field))
         for field in ("src", "cmi"):
             v = digests.get(field, {})
             if not isinstance(v, dict) or not all(
@@ -213,6 +219,8 @@ def compute_key(a, cmd):
                        "object" % (a.digests, field))
     if digests.get("stamp"):
         h.update(("cmi-stamp " + digests["stamp"]).encode())
+    if digests.get("lib"):
+        h.update(("lib-cmi " + digests["lib"]).encode())
     src = digests.get("src", {})
     # Every source the graph hashed, interfaces included. The inputs
     # are the .ml files, and an .mli edit used to reach this key only

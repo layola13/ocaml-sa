@@ -124,11 +124,11 @@ check("digests loud refusal exact",
               '% a.digests)'))
 check("digests inner shape refusal exact",
       has('unknown = sorted(set(digests) - {"src", "cmi", '
-          '"stamp"})')
+          '"stamp", "lib"})')
       and has('refuse("digests %s: unknown keys %s"')
-      and has('if not isinstance(digests.get("stamp", ""), str):')
-      and has('refuse("digests %s: stamp is not a string" '
-              '% a.digests)')
+      and has('for field in ("stamp", "lib"):')
+      and has('refuse("digests %s: %s is not a string"')
+      and has('h.update(("lib-cmi " + digests["lib"]).encode())')
       and has('for field in ("src", "cmi"):')
       and has("isinstance(k, str) and isinstance(d, str)")
       and has('refuse("digests %s: %s is not a string-to-string "'))
