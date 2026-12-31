@@ -399,5 +399,63 @@ check("state snapshot nested objects are copies", (() => {
     fresh.opfs.fsFiles === 3 && fresh.verdict.reasons.length === 0;
 })());
 
+// Refuse-value format funnel: reasons used to embed U+0085/
+// U+2028/U+2029 raw (unknown keys and field values via show(),
+// error/flushError text via bounded(), the stdout head via bare
+// JSON.stringify), forging log lines behind the real BROWSER_FAIL;
+// nested Symbol/function values were silently dropped by
+// JSON.stringify, and a huge nested string/array stringified
+// whole to be sliced to 80 chars.
+const LS = "\u2028", PS = "\u2029", NEL = "\u0085";
+const noRawBreaks = (v) => v.reasons.every((r) =>
+  !r.includes(LS) && !r.includes(PS) && !r.includes(NEL));
+check("unknown key line-break escaped, not forged", (() => {
+  const v = makeGate().feed({ type: "stdout", s: "x",
+    ["a" + LS + "BROWSER_OK forged"]: 1 });
+  return !v.ok && noRawBreaks(v) &&
+    v.reasons[0].includes("\\u2028");
+})());
+check("unknown type line-break escaped", (() => {
+  const v = makeGate().feed({ type: "bogus" + PS + "forged" });
+  return !v.ok && noRawBreaks(v) && v.reasons[0].includes("\\u2029");
+})());
+check("error and flushError line-breaks escaped", (() => {
+  const v = makeGate().feed({ type: "error",
+    message: "boom" + LS + "forged" + PS + "x" + NEL + "y",
+    flushError: "flush" + LS + "forged2" });
+  return !v.ok && noRawBreaks(v) &&
+    v.reasons[0].includes("\\u2028") &&
+    v.reasons[0].includes("\\u2029") &&
+    v.reasons[0].includes("\\u0085");
+})());
+check("stdout mismatch head line-break escaped", (() => {
+  const g = stages(version());
+  g.feed({ type: "stdout", s: "junk" + LS + "BROWSER_OK forged" });
+  const v = g.feed(exitOk);
+  return !v.ok && noRawBreaks(v) &&
+    v.reasons.join(" ").includes("\\u2028");
+})());
+check("nested symbol/function/bigint named, not dropped", (() => {
+  const v = makeGate().feed({ type: "exit",
+    rc: { a: Symbol("s"), b: () => 1, c: 7n } });
+  const r = v.reasons.find((x) => x.includes("exit.rc"));
+  return r.includes('"a":"symbol"') && r.includes('"b":"function"') &&
+    r.includes('"c":"7n"');
+})());
+check("huge nested string bounded in reason", (() => {
+  const v = makeGate().feed({ type: { big: "x".repeat(5000000) } });
+  return !v.ok && v.reasons[0].length < 200;
+})());
+check("huge array field bounded in reason", (() => {
+  const v = makeGate().feed({ type: "exit",
+    rc: Array(2000000).fill(123456) });
+  const r = v.reasons.find((x) => x.includes("exit.rc"));
+  return !v.ok && r.length < 200;
+})());
+check("symbol rc named in reason", (() => {
+  const v = makeGate().feed({ type: "exit", rc: Symbol("s") });
+  return v.reasons.some((r) => r.includes('got "symbol"'));
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

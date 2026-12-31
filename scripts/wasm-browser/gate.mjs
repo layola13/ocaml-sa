@@ -68,24 +68,42 @@ const isCount = (v) => Number.isInteger(v) && v >= 0;
 // as impossible as 0 (contract.mjs enforces it at the source).
 const isMiB = (v) => typeof v === "number" && Number.isFinite(v) &&
   v >= 0.0625 && Number.isInteger(v * 16);
+// JSON.stringify leaves U+0085/U+2028/U+2029 unescaped, so a
+// refused key, error text or stdout head carrying one forged a
+// fresh log line for splitlines()-style consumers behind the real
+// BROWSER_FAIL (worker-run.mjs caliber). Escape them as literals
+// everywhere a reason embeds outside text.
+const escapeLineBreaks = (s) => s.replace(/[\u0085\u2028\u2029]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 // Diagnostic formatting must never throw: a circular message or a
 // BigInt field (both structured-cloneable, so both can really
 // arrive) used to make JSON.stringify throw out of feed instead
 // of producing the BROWSER_FAIL verdict naming the field, and a
 // throwing toJSON/toString did the same. Strings are cut before
 // stringifying so a spewing field is not copied whole to be
-// sliced to 80 chars.
+// sliced to 80 chars; nested strings and arrays are cut in the
+// replacer for the same reason (a 2M-element rc array used to
+// stringify whole, ~0.8s, to be sliced to 80), and nested
+// Symbol/function values are named instead of silently dropped.
 const show = (v) => {
   let s;
   try {
     s = JSON.stringify(typeof v === "string" ? v.slice(0, 80) : v,
-      (k, x) => (typeof x === "bigint" ? x.toString() + "n" : x));
+      (k, x) => (typeof x === "bigint" ? x.toString() + "n"
+        : typeof x === "symbol" || typeof x === "function"
+          ? typeof x
+          : typeof x === "string" && x.length > 80
+            ? x.slice(0, 80) + "...[truncated " + x.length + " chars]"
+            : Array.isArray(x) && x.length > 32
+              ? [...x.slice(0, 32),
+                 "...[truncated " + x.length + " items]"]
+              : x));
   } catch { s = undefined; }
   if (s === undefined) {
     try { s = String(v); }
     catch { return "[unformattable " + typeof v + "]"; }
   }
-  return s.slice(0, 80);
+  return escapeLineBreaks(s).slice(0, 80);
 };
 // Error text is bounded like guest output: message/flushError used
 // to embed raw into the verdict reasons, so a spewing throw (a
@@ -93,10 +111,13 @@ const show = (v) => {
 // verdict line, past every output/log cap. The head and the
 // original length stay on the record.
 const MAX_ERROR_CHARS = 500;
-const bounded = (s) => s.length > MAX_ERROR_CHARS
-  ? s.slice(0, MAX_ERROR_CHARS) +
-    "...[truncated " + s.length + " chars]"
-  : s;
+const bounded = (s) => {
+  const e = escapeLineBreaks(s);
+  return e.length > MAX_ERROR_CHARS
+    ? e.slice(0, MAX_ERROR_CHARS) +
+      "...[truncated " + s.length + " chars]"
+    : e;
+};
 
 export function makeGate(options = {}) {
   // Exact option shapes: a typo'd field (expct for expect) used to
@@ -276,8 +297,10 @@ export function makeGate(options = {}) {
           if (expect) {
             expect.lastIndex = 0; // a /g expectation must not drift
             if (!expect.test(state.stdout))
-              reasons.push("stdout did not match " + expect +
-                " (got " + JSON.stringify(state.stdout.slice(0, 120)) + ")");
+              reasons.push("stdout did not match " +
+                escapeLineBreaks(String(expect)) +
+                " (got " + escapeLineBreaks(
+                  JSON.stringify(state.stdout.slice(0, 120))) + ")");
           }
           if (reasons.length) return fail(reasons);
           state.linearMiB = msg.linearMiB;
