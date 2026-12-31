@@ -49,6 +49,21 @@ await rejects("empty wasm URL refuses",
   () => fetchWasmModule("", okDeps), "non-empty");
 await rejects("non-string wasm URL refuses",
   () => fetchWasmModule(42, okDeps), "non-empty");
+// URL scheme/whitespace: same rule as query/protocol, enforced here
+// too so reaching fetch.mjs directly cannot bypass it.
+await rejects("javascript: wasm URL refuses",
+  () => fetchWasmModule("javascript:alert(1)", okDeps), "scheme");
+await rejects("padded wasm URL refuses",
+  () => fetchWasmModule(" ./ococ.wasm ", okDeps), "whitespace");
+check("https wasm URL accepted",
+  await fetchWasmModule("https://example.invalid/ococ.wasm", okDeps)
+    === fakeModule);
+// deps shape: a typo must not vanish into the globals fallback.
+await rejects("typo'd deps field refuses by name",
+  () => fetchWasmModule("./ococ.wasm",
+    { ...okDeps, compileStreamng: null }), "compileStreamng");
+await rejects("null deps refuses with code, not raw TypeError",
+  () => fetchWasmModule("./ococ.wasm", null), "deps must be an object");
 // No streaming: refuse, never silently buffer the whole file.
 await rejects("missing compileStreaming refuses, no buffer fallback",
   () => fetchWasmModule("./ococ.wasm",
@@ -84,6 +99,32 @@ await rejects("fetch returning nothing refuses",
     fetch: async () => undefined,
     compileStreaming: okDeps.compileStreaming,
   }), "no response");
+// Response shape must reconcile: ok is boolean, status an HTTP code,
+// and ok=true beside a non-2xx status is bogus evidence.
+await rejects("string ok beside 404 refuses",
+  () => fetchWasmModule("./ococ.wasm", {
+    fetch: async () => resp({ ok: "yes", status: 404 }),
+    compileStreaming: okDeps.compileStreaming,
+  }), "malformed response");
+await rejects("ok true beside HTTP 404 refuses",
+  () => fetchWasmModule("./ococ.wasm", {
+    fetch: async () => resp({ ok: true, status: 404 }),
+    compileStreaming: okDeps.compileStreaming,
+  }), "does not reconcile");
+{
+  const boom = new Error("hdr boom");
+  try {
+    await fetchWasmModule("./ococ.wasm", {
+      fetch: async () => resp({ headers: { get: () => { throw boom; } } }),
+      compileStreaming: okDeps.compileStreaming,
+    });
+    check("headers.get throw refuses", false);
+  } catch (e) {
+    check("headers.get throw wrapped with code and cause",
+      e.code === "SA_BROWSER_FETCH" && e.cause === boom &&
+      e.message.includes("content-type"));
+  }
+}
 // MIME: the HTML-fallback page must not reach the compiler.
 {
   let compiled = false;
@@ -152,6 +193,12 @@ await rejects("empty role refuses",
   () => importModule("", "./glue.mjs", async () => ns), "role");
 await rejects("missing importer refuses",
   () => importModule("glue", "./glue.mjs", null), "no importer");
+await rejects("data: import URL refuses",
+  () => importModule("glue", "data:text/javascript,export{}",
+    async () => ns), "scheme");
+await rejects("role with newline refuses",
+  () => importModule("glue\nFAKE-OK", "./glue.mjs", async () => ns),
+  "role");
 
 console.log("fetch.test: " + (n - bad) + "/" + n + " ok");
 if (bad) process.exit(1);

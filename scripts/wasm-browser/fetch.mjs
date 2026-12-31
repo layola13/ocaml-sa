@@ -18,6 +18,17 @@
 // the MIME type is wrong, buffering a ~100MB ococ.wasm whole would
 // silently spend the memory this line exists to save (server peak
 // lesson). Refuse loudly and let the serving setup be fixed.
+//
+// Shapes are exact at this boundary too (browser-fetch-shape-loud):
+// query.mjs and protocol.mjs already refuse javascript:/data: and
+// whitespace-padded URLs, but fetch.mjs itself accepted them, so a
+// caller reaching it without those layers fed them straight to
+// fetch/import. A typo'd deps field (compileStreamng) vanished and
+// silently fell back to the globals, deps=null threw a raw TypeError
+// with no code, a response with ok="yes" beside status 404 compiled
+// anyway, headers.get throwing bubbled up unwrapped, and an import
+// role containing a newline could forge log lines. All refuse here
+// by name, SA_BROWSER_FETCH, before any fetch or import runs.
 
 function refuse(message, cause) {
   const e = new Error("browser fetch: " + message);
@@ -30,6 +41,13 @@ function needUrl(what, url) {
   if (typeof url !== "string" || url.length === 0)
     refuse(what + " URL must be a non-empty string, got " +
       JSON.stringify(url));
+  if (/[\s\x00-\x1f\x7f]/.test(url))
+    refuse(what + " URL must not contain whitespace or control " +
+      "characters, got " + JSON.stringify(url));
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url);
+  if (scheme && !/^https?$/i.test(scheme[1]))
+    refuse(what + " URL scheme " + JSON.stringify(scheme[1]) +
+      " refused; relative, http or https only");
 }
 
 const errText = (e) => String(e && e.message || e);
@@ -38,6 +56,13 @@ const errText = (e) => String(e && e.message || e);
 // compileStreaming } defaulting to the worker globals.
 export async function fetchWasmModule(url, deps = {}) {
   needUrl("wasm", url);
+  if (!deps || typeof deps !== "object" || Array.isArray(deps))
+    refuse("deps must be an object, got " + JSON.stringify(deps));
+  for (const k of Object.keys(deps))
+    if (k !== "fetch" && k !== "compileStreaming")
+      refuse("deps has unknown field " + JSON.stringify(k) +
+        "; known: fetch, compileStreaming (a typo would otherwise " +
+        "vanish and silently fall back to the globals)");
   // Key presence, not nullishness: an explicitly injected null is
   // "unavailable" and must refuse below, not fall back to globals.
   const doFetch = "fetch" in deps ? deps.fetch : globalThis.fetch;
@@ -55,10 +80,25 @@ export async function fetchWasmModule(url, deps = {}) {
   catch (e) { refuse("fetch of wasm " + url + " failed: " + errText(e), e); }
   if (!resp || typeof resp !== "object")
     refuse("fetch of wasm " + url + " returned no response object");
+  if (typeof resp.ok !== "boolean" ||
+      !Number.isInteger(resp.status) ||
+      resp.status < 100 || resp.status > 599)
+    refuse("fetch of wasm " + url + " returned a malformed response: " +
+      "ok=" + JSON.stringify(resp.ok) + " status=" +
+      JSON.stringify(resp.status));
   if (!resp.ok)
     refuse("wasm fetch failed: HTTP " + resp.status + " for " + url);
-  const ctype = resp.headers && typeof resp.headers.get === "function"
-    ? resp.headers.get("content-type") : null;
+  if (resp.status < 200 || resp.status > 299)
+    refuse("fetch of wasm " + url + " claims ok beside HTTP " +
+      resp.status + "; response shape does not reconcile");
+  let ctype = null;
+  if (resp.headers && typeof resp.headers.get === "function") {
+    try { ctype = resp.headers.get("content-type"); }
+    catch (e) {
+      refuse("reading content-type of wasm " + url + " failed: " +
+        errText(e), e);
+    }
+  }
   const mime = typeof ctype === "string"
     ? ctype.split(";")[0].trim().toLowerCase() : "";
   if (mime !== "application/wasm")
@@ -83,8 +123,10 @@ export async function fetchWasmModule(url, deps = {}) {
 // so a broken trio member is identifiable from the error alone.
 export async function importModule(role, url,
     importer = (u) => import(u)) {
-  if (typeof role !== "string" || role.length === 0)
-    refuse("import role must be a non-empty string, got " +
+  if (typeof role !== "string" || role.length === 0 ||
+      /[\s\x00-\x1f\x7f]/.test(role))
+    refuse("import role must be a non-empty string without " +
+      "whitespace or control characters, got " +
       JSON.stringify(role));
   needUrl(role, url);
   if (typeof importer !== "function")

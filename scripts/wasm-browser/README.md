@@ -142,8 +142,14 @@ type before the compiler sees it, HTTP/network/compile failures
 name stage and URL with the original error as cause, glue/host
 import failures name role and URL, and a missing compileStreaming
 refuses instead of silently buffering the whole ~100MB wasm (the
-memory this line exists to save). Self-test:
-node scripts/wasm-browser/fetch.test.mjs (22 checks).
+memory this line exists to save). Shapes are exact here too
+(browser-fetch-shape-loud): URLs follow the query/protocol rule
+(relative/http/https, no whitespace/control) at this boundary as
+well, unknown deps fields refuse by name instead of vanishing into
+the globals fallback, ok/status must reconcile, a throwing
+headers.get wraps with cause, and import roles refuse whitespace.
+Self-test:
+node scripts/wasm-browser/fetch.test.mjs (32 checks).
 
 OPFS probe (browser-opfs-probe-static, 2026-12-30): opfs-probe.mjs
 is the root-acquisition and roundtrip-probe boundary, extracted
