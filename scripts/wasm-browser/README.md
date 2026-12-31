@@ -120,7 +120,13 @@ the same rule at its boundary. The glue argument itself must be a
 module-shaped object (browser-capabilities-glue-shape-loud):
 undefined/a string/a number/an array used to fall through to the
 default trio, silently rewriting the guest capability surface.
-Self-test: node scripts/wasm-browser/contract.test.mjs (47 checks).
+The sibling boundaries hold the same shape rule
+(browser-contract-module-shape-loud): glueEntry/hostEntry refuse
+an array module even with the entry function hung on it, mainOf
+refuses an array api or array instance.exports, and linearMiB
+refuses a fractional byteLength instead of computing a memory
+account from a fake buffer.
+Self-test: node scripts/wasm-browser/contract.test.mjs (52 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.

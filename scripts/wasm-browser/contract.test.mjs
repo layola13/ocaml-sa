@@ -29,11 +29,15 @@ throws("glue instantiateSaWasm not a function refuses",
 throws("glue junk syncDelayMs refuses, no silent fallback",
   () => glueEntry({ instantiateSaWasm: () => {}, syncDelayMs: "x" }));
 throws("glue null module refuses", () => glueEntry(null));
+throws("array glue module refuses, entry hung on it or not",
+  () => glueEntry(Object.assign([], { instantiateSaWasm: () => {} })));
 check("host entry returned", typeof hostEntry(
   { makeOcamlSaHost: () => {} }) === "function");
 throws("host missing makeOcamlSaHost refuses", () => hostEntry({}));
 throws("host makeOcamlSaHost not a function refuses",
   () => hostEntry({ makeOcamlSaHost: null }));
+throws("array host module refuses, entry hung on it or not",
+  () => hostEntry(Object.assign([], { makeOcamlSaHost: () => {} })));
 
 // Capabilities: server default trio, declared list honoured, junk refuses.
 check("default capabilities mirror server",
@@ -81,6 +85,11 @@ throws("api.main junk refuses", () => runMain({ main: "main" }));
 throws("null api refuses", () => runMain(null));
 throws("exports.main junk with no api.main refuses",
   () => mainOf(apiWith(42)));
+throws("array api refuses, main hung on it or not",
+  () => runMain(Object.assign([], { main: () => 7 })));
+throws("array instance.exports refuses, main hung on it or not",
+  () => runMain({ instance: { exports:
+    Object.assign([], { main: () => 9 }) } }));
 
 // Return value must be an integer exit code.
 check("nonzero rc passes through", runMain(apiWith(() => 2)) === 2);
@@ -102,6 +111,9 @@ throws("missing memory refuses",
   () => linearMiB({ instance: { exports: { main: () => 0 } } }));
 throws("empty buffer refuses", () => linearMiB(apiWith(() => 0, 0)));
 throws("no instance refuses", () => linearMiB({ main: () => 0 }));
+throws("fractional byteLength refuses, no fake memory account",
+  () => linearMiB({ instance: { exports: { main: () => 0,
+    memory: { buffer: { byteLength: 1048576.5 } } } } }));
 
 // sys_exit throws: property shape, glue-wrapped message shape, junk.
 check("exitCode property parsed",

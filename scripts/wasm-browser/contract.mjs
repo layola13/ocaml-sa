@@ -28,9 +28,14 @@ function refuse(message) {
 }
 
 function entry(mod, name, where) {
-  if (!mod || (typeof mod !== "object" && typeof mod !== "function"))
+  // A module namespace is never an array: capabilitiesOf already
+  // refuses an array glue, and an array with the entry function
+  // hung on it is the same wrong shape reaching a sibling boundary.
+  if (!mod || (typeof mod !== "object" && typeof mod !== "function") ||
+      Array.isArray(mod))
     refuse(where + " module did not load as an object, got " +
-      (mod === null ? "null" : typeof mod));
+      (mod === null ? "null" :
+        Array.isArray(mod) ? "array" : typeof mod));
   if (typeof mod[name] !== "function")
     refuse(where + " module has no " + name + " function export, got " +
       typeof mod[name]);
@@ -87,16 +92,20 @@ export function capabilitiesOf(glue, where = "glue") {
 
 function exportsOf(api) {
   const ex = api && api.instance && api.instance.exports;
-  return ex && typeof ex === "object" ? ex : null;
+  // instance.exports is a plain object in every real glue; an array
+  // with main hung on it is a wrong shape, not an exports table
+  // (instantiateGuest in host-glue.mjs refuses it the same way).
+  return ex && typeof ex === "object" && !Array.isArray(ex) ? ex : null;
 }
 
 // The guest entry point. instance.exports.main is the shape the
 // server path proves; api.main is accepted only if it is actually a
 // function. Neither present refuses -- never a fabricated rc=0.
 export function mainOf(api) {
-  if (!api || typeof api !== "object")
+  if (!api || typeof api !== "object" || Array.isArray(api))
     refuse("instantiateSaWasm returned no api object, got " +
-      (api === null ? "null" : typeof api));
+      (api === null ? "null" :
+        Array.isArray(api) ? "array" : typeof api));
   const ex = exportsOf(api);
   if (ex && typeof ex.main === "function") return ex.main;
   if (typeof api.main === "function") return api.main;
@@ -112,8 +121,11 @@ export function linearMiB(api) {
   const ex = exportsOf(api);
   const mem = ex && ex.memory;
   const buf = mem && mem.buffer;
+  // A real ArrayBuffer byteLength is a positive integer; a
+  // fractional or sub-byte length is a fake buffer shape, and the
+  // memory account must not be computed from it.
   if (!buf || typeof buf.byteLength !== "number" ||
-      !Number.isFinite(buf.byteLength) || buf.byteLength <= 0)
+      !Number.isInteger(buf.byteLength) || buf.byteLength <= 0)
     refuse("api.instance.exports.memory.buffer is not a readable " +
       "non-empty buffer, got " +
       (buf ? String(buf.byteLength) : typeof buf));
