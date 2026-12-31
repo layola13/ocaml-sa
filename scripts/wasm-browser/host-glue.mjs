@@ -1,5 +1,10 @@
 // Host/glue injection boundary, pure and node-testable.
 //
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
+//
 // contract.mjs validates that the glue/host modules export the entry
 // functions; this module validates what crosses the boundary when
 // those entries are actually called. Before this, worker.mjs passed
@@ -172,7 +177,7 @@ export async function instantiateGuest(instantiate, module, host,
   checkHost(host, where + " instantiate host");
   if (!Array.isArray(capabilities) || capabilities.length === 0 ||
       capabilities.some((c) => typeof c !== "string" ||
-        !/^[^\s\x00-\x1f\x7f]+$/.test(c)))
+        !/^[^\s\x00-\x1f\x7f\u0085]+$/.test(c)))
     refuse(where + " capabilities must be a non-empty array of " +
       "capability names without whitespace or control " +
       "characters, got " + JSON.stringify(capabilities));

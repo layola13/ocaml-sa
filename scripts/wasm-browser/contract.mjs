@@ -1,5 +1,10 @@
 // Glue/host/api contract boundary, pure and node-testable.
 //
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
+//
 // Before this, worker.mjs trusted every shape it was handed: glue
 // missing instantiateSaWasm or host missing makeOcamlSaHost surfaced
 // as a bare TypeError naming neither module nor export, and the
@@ -83,7 +88,7 @@ export function capabilitiesOf(glue, where = "glue") {
   if (caps === undefined) return [...DEFAULT_CAPABILITIES];
   if (!Array.isArray(caps) || caps.length === 0 ||
       caps.some((c) => typeof c !== "string" ||
-        !/^[^\s\x00-\x1f\x7f]+$/.test(c)))
+        !/^[^\s\x00-\x1f\x7f\u0085]+$/.test(c)))
     refuse(where + ".requiredCapabilities must be a non-empty array " +
       "of capability names without whitespace or control " +
       "characters, got " + JSON.stringify(caps));

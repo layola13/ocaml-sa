@@ -35,6 +35,10 @@
 // passed as an import namespace, while contract/sleep/gate/
 // protocol/worker-run all refuse arrays at their boundaries.
 
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
 function refuse(message, cause) {
   const e = new Error("browser fetch: " + message);
   e.code = "SA_BROWSER_FETCH";
@@ -46,7 +50,7 @@ function needUrl(what, url) {
   if (typeof url !== "string" || url.length === 0)
     refuse(what + " URL must be a non-empty string, got " +
       JSON.stringify(url));
-  if (/[\s\x00-\x1f\x7f]/.test(url))
+  if (/[\s\x00-\x1f\x7f\u0085]/.test(url))
     refuse(what + " URL must not contain whitespace or control " +
       "characters, got " + JSON.stringify(url));
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url);
@@ -132,7 +136,7 @@ export async function fetchWasmModule(url, deps = {}) {
 export async function importModule(role, url,
     importer = (u) => import(u)) {
   if (typeof role !== "string" || role.length === 0 ||
-      /[\s\x00-\x1f\x7f]/.test(role))
+      /[\s\x00-\x1f\x7f\u0085]/.test(role))
     refuse("import role must be a non-empty string without " +
       "whitespace or control characters, got " +
       JSON.stringify(role));

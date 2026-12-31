@@ -58,6 +58,8 @@ throws("blank capability name refuses",
   () => capabilitiesOf({ requiredCapabilities: [" "] }));
 throws("whitespace-padded capability name refuses",
   () => capabilitiesOf({ requiredCapabilities: [" cap_fs "] }));
+throws("NEL capability name refuses",
+  () => capabilitiesOf({ requiredCapabilities: ["cap\u0085BROWSER_OK"] }));
 // Glue shape itself: a wrong-shaped glue must not default the trio.
 throws("undefined glue refuses, no default trio",
   () => capabilitiesOf(undefined));

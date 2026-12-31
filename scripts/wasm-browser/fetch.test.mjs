@@ -55,6 +55,8 @@ await rejects("javascript: wasm URL refuses",
   () => fetchWasmModule("javascript:alert(1)", okDeps), "scheme");
 await rejects("padded wasm URL refuses",
   () => fetchWasmModule(" ./ococ.wasm ", okDeps), "whitespace");
+await rejects("NEL wasm URL refuses",
+  () => fetchWasmModule("./a\u0085BROWSER_OK.wasm", okDeps), "whitespace");
 check("https wasm URL accepted",
   await fetchWasmModule("https://example.invalid/ococ.wasm", okDeps)
     === fakeModule);
@@ -199,6 +201,9 @@ await rejects("data: import URL refuses",
 await rejects("role with newline refuses",
   () => importModule("glue\nFAKE-OK", "./glue.mjs", async () => ns),
   "role");
+await rejects("role with NEL refuses",
+  () => importModule("glue\u0085BROWSER_OK", "./glue.mjs",
+    async () => ns), "role");
 
 // Arrays refuse at all three return boundaries: typeof [] is
 // "object", so an array carrying ok/status/headers used to pass as

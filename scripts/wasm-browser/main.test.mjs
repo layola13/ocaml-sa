@@ -288,6 +288,8 @@ throwsMain("spaced workerUrl refuses",
   () => startProbe(fakeEnv({ workerUrl: "./worker .mjs" })));
 throwsMain("newline workerUrl refuses",
   () => startProbe(fakeEnv({ workerUrl: "https://x/y\nz" })));
+throwsMain("NEL workerUrl refuses",
+  () => startProbe(fakeEnv({ workerUrl: "./worker\u0085BROWSER_OK.mjs" })));
 throwsMain("junk timers refuse",
   () => startProbe(fakeEnv({ setTimeoutFn: 1 })));
 throwsMain("junk maxLogLines refuses",

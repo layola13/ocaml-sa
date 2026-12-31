@@ -96,7 +96,7 @@ opfsOk; main.mjs makeLogSink likewise accepted an array element.
 All three now refuse (gate: BROWSER_FAIL malformed; protocol:
 SA_BROWSER_PROTOCOL; main: SA_BROWSER_MAIN), good shapes
 unchanged.
-node scripts/wasm-browser/protocol.test.mjs (67 checks).
+node scripts/wasm-browser/protocol.test.mjs (70 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer
@@ -108,7 +108,7 @@ wasm/glue/host must be non-empty relative/http(s) URLs, cols/rows go
 through the protocol winsize rule, stdin is capped, and unknown or
 duplicate parameters refuse instead of being ignored. Violations
 throw SA_BROWSER_QUERY and the page prints BROWSER_FAIL. Self-test:
-node scripts/wasm-browser/query.test.mjs (35 checks). The input
+node scripts/wasm-browser/query.test.mjs (36 checks). The input
 itself must be a string or URLSearchParams: a plain object or empty
 array used to read as an empty query and silently run the default
 probe, and a tuple array threw a bare TypeError with no code.
@@ -149,7 +149,7 @@ refuses an array instance the same way. The exported
 DEFAULT_CAPABILITIES is frozen (browser-exported-constants-frozen):
 a mutable export let any importer push a capability that
 capabilitiesOf({}) then handed the guest.
-Self-test: node scripts/wasm-browser/contract.test.mjs (61 checks).
+Self-test: node scripts/wasm-browser/contract.test.mjs (62 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.
@@ -192,7 +192,7 @@ carrying ok/status/headers passed as a response, an array as the
 compiled module, and an array as an import namespace; all three now
 refuse by name, function-shaped namespaces still return.
 Self-test:
-node scripts/wasm-browser/fetch.test.mjs (37 checks).
+node scripts/wasm-browser/fetch.test.mjs (39 checks).
 
 OPFS probe (browser-opfs-probe-static, 2026-12-30): opfs-probe.mjs
 is the root-acquisition and roundtrip-probe boundary, extracted
@@ -279,7 +279,7 @@ there instead of surfacing as a linear-memory read error. All
 refusals are SA_BROWSER_HOST with the original error as cause.
 CORE_HOST_EXTERNS is frozen the same way: clearing a mutable
 export silently disarmed the core-extern gate.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (41
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (42
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 
@@ -300,7 +300,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (47 checks). startProbe
+node scripts/wasm-browser/main.test.mjs (48 checks). startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an

@@ -1,5 +1,10 @@
 // Probe-page query parsing, pure and node-testable.
 //
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
+//
 // Before this, index.html parsed location.search inline and silently:
 // timeoutMs went through Number(q) || 120000, so a negative value
 // armed an immediate false timeout, a huge value overflowed the
@@ -50,7 +55,7 @@ function urlField(q, k, fallback) {
   if (v === null) return fallback;
   if (v.length === 0)
     refuse(k + " must be a non-empty URL, got empty string");
-  if (/[\s\x00-\x1f\x7f]/.test(v))
+  if (/[\s\x00-\x1f\x7f\u0085]/.test(v))
     refuse(k + " must not contain whitespace or control characters, got " +
       JSON.stringify(v));
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(v);

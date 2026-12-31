@@ -64,6 +64,9 @@ throws("host data: scheme refuses",
   () => parseProbeQuery("host=" + encodeURIComponent("data:text/javascript,x")));
 throws("wasm whitespace refuses",
   () => parseProbeQuery("wasm=" + encodeURIComponent("./a b.wasm")));
+throws("wasm NEL refuses",
+  () => parseProbeQuery("wasm=" +
+    encodeURIComponent("./a\u0085BROWSER_OK.wasm")));
 // winsize via query, validated by the same protocol rule.
 check("cols/rows accepted",
   parseProbeQuery("cols=120&rows=40").winsize.cols === 120);

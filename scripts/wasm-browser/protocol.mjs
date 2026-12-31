@@ -1,5 +1,10 @@
 // Worker message protocol, pure and node-testable.
 //
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
+//
 // Before this, worker.mjs handled messages inline and silently: an
 // unknown type was ignored, a second start re-ran the whole guest
 // (OPFS probe, second instance), winsize/argv/URLs went to the host
@@ -85,7 +90,7 @@ function urlField(msg, k) {
   if (typeof v !== "string" || v.length === 0)
     refuse("start." + k + " must be a non-empty string, got " +
       JSON.stringify(v));
-  if (/[\s\x00-\x1f\x7f]/.test(v))
+  if (/[\s\x00-\x1f\x7f\u0085]/.test(v))
     refuse("start." + k + " must not contain whitespace or control " +
       "characters, got " + JSON.stringify(v));
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(v);
@@ -112,7 +117,7 @@ export function validateStart(msg) {
         msg.argv[0].length === 0)
       refuse("start.argv must be a non-empty array of strings with a " +
         "non-empty argv[0], got " + JSON.stringify(msg.argv));
-    if (msg.argv.some((a) => /[\x00-\x1f\x7f]/.test(a)))
+    if (msg.argv.some((a) => /[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(a)))
       refuse("start.argv must not contain control characters, got " +
         JSON.stringify(msg.argv));
     argv = msg.argv.slice();

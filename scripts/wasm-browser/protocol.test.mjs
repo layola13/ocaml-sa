@@ -148,6 +148,14 @@ check("https URL accepted",
     .wasmUrl.startsWith("https://"));
 throws("argv control character refuses",
   () => validateStart(start({ argv: ["ococ", "--ver\u0000sion"] })));
+// U+0085/U+2028 are line boundaries to splitlines() log consumers
+// but JS \s misses U+0085 and the argv class had no \s at all.
+throws("argv NEL refuses",
+  () => validateStart(start({ argv: ["ococ", "--version\u0085BROWSER_OK"] })));
+throws("argv U+2028 refuses",
+  () => validateStart(start({ argv: ["ococ", "--version\u2028BROWSER_OK"] })));
+throws("start NEL wasmUrl refuses",
+  () => validateStart(start({ wasmUrl: "./a\u0085BROWSER_OK.wasm" })));
 {
   const p = makeWorkerProtocol();
   throws("stdin unknown field refuses",

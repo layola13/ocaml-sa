@@ -1,5 +1,10 @@
 // Main-thread probe wiring, pure and node-testable.
 //
+// U+0085 (NEL) is named explicitly in the control classes below:
+// JS \s covers U+2028/U+2029 but not NEL, while log consumers
+// splitting with Python splitlines() break on all three, so a
+// NEL inside a URL/argv/name could forge a fresh log line.
+//
 // query.mjs validates the URL, protocol.mjs main -> worker, gate.mjs
 // worker -> main evidence, but index.html itself still trusted its
 // own wiring: getElementById("log") was dereferenced per line, so a
@@ -117,7 +122,7 @@ export function startProbe(options = {}) {
   if (typeof workerUrl !== "string" || workerUrl.length === 0)
     refuse("workerUrl must be a non-empty string, got " +
       JSON.stringify(workerUrl));
-  if (/[\s\x00-\x1f\x7f]/.test(workerUrl))
+  if (/[\s\x00-\x1f\x7f\u0085]/.test(workerUrl))
     refuse("workerUrl must not contain whitespace or control " +
       "characters, got " + JSON.stringify(workerUrl));
   const workerScheme = /^([a-z][a-z0-9+.-]*):/i.exec(workerUrl);

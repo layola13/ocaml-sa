@@ -186,6 +186,9 @@ await rejects("duplicate capabilities refuse before instantiate",
 await rejects("blank capability name refuses before instantiate",
   instantiateGuest(async () => ({ main: () => 0 }),
     {}, coreHost(), ["cap_fs", " "]));
+await rejects("NEL capability name refuses before instantiate",
+  instantiateGuest(async () => ({ main: () => 0 }),
+    {}, coreHost(), ["cap\u0085BROWSER_OK"]));
 await rejects("junk host refuses before instantiate",
   instantiateGuest(async () => ({ main: () => 0 }),
     {}, { sys_exit: () => {} }, ["cap_fs"]));
