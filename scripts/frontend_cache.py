@@ -46,6 +46,16 @@ A comment-only edit misses here, correctly: the source moved. It
 gets its cutoff one layer down, where split_units.py sees unchanged
 chunk digests and skips the backend and ld.
 
+The mode arguments come in sets and are refused loud when mixed
+or incomplete (--check without --stamp/--backend, --cache-dir
+beside --check, --stamp/--backend without --check, wrap mode
+without --cache-dir), as are a --here or --include that is not a
+directory, a missing or empty --input list, a command that does
+not exist, and a digests file whose inner shape is wrong (stamp
+not a string, src/cmi not string-to-string objects, unknown
+keys): each of those used to traceback, or worse, silently drop
+part of the key and serve a stale hit.
+
 usage: frontend_cache.py --here DIR --out OUT.sa --cache-dir DIR
                          [--digests FILE] --include DIR...
                          --input FILE... -- CMD...
@@ -92,6 +102,21 @@ ENV_KEYS = ["OCAML_SA_DCE", "OCAML_SA_NO_DCE", "OCAML_SA_NO_DCE_CACHE", "OCAML_S
             "OCAML_SA_NO_SPLICE_POSITIONAL", "OCAML_SA_NO_INDEX_STREAM"]
 
 
+def refuse(msg):
+    sys.stderr.write("ocaml-sa: frontend cache: %s\n" % msg)
+    raise SystemExit(2)
+
+
+def run_cmd(cmd):
+    try:
+        return subprocess.run(cmd).returncode
+    except FileNotFoundError:
+        sys.stderr.write(
+            "ocaml-sa: frontend cache: command not found: %s\n"
+            % cmd[0])
+        return 127
+
+
 def digest_file(h, path):
     h.update(path.encode())
     with open(path, "rb") as f:
@@ -107,8 +132,28 @@ def hash_tree(h, root, suffixes):
 
 
 def compute_key(a, cmd):
+    # Every path the key claims to cover must exist: a --here or
+    # --include that is not a directory hashed nothing and said
+    # nothing, so the vendored trees or that include's .cmi fell
+    # out of the key and a later edit there served a stale hit;
+    # a missing --input keyed happily off its digests entry; an
+    # empty input list keyed a build of nothing.  Refuse by name
+    # instead of tracebacking or silently narrowing the key.
+    if not os.path.isdir(a.here):
+        refuse("--here %s is not a directory" % a.here)
+    for d in a.include:
+        if not os.path.isdir(d):
+            refuse("--include %s is not a directory" % d)
+    if not a.input:
+        refuse("no --input files")
+    for f in a.input:
+        if not os.path.isfile(f):
+            refuse("--input %s is not a file" % f)
     h = hashlib.sha256()
-    st = os.stat(cmd[0])
+    try:
+        st = os.stat(cmd[0])
+    except OSError as e:
+        refuse("command %s: %s" % (cmd[0], e.strerror or e))
     # Dev/ino/size/mtime_ns, the backend_identity spelling in
     # split_units.py. Size plus second-granularity mtime let a
     # same-size frontend rebuild inside one second -- or a cp -p
@@ -130,15 +175,27 @@ def compute_key(a, cmd):
             with open(a.digests) as f:
                 digests = json.load(f)
         except (ValueError, OSError) as e:
-            sys.stderr.write(
-                "ocaml-sa: frontend cache: cannot read digests "
-                "%s: %s\n" % (a.digests, e))
-            raise SystemExit(2)
+            refuse("cannot read digests %s: %s" % (a.digests, e))
         if not isinstance(digests, dict):
-            sys.stderr.write(
-                "ocaml-sa: frontend cache: digests %s is not a "
-                "JSON object\n" % a.digests)
-            raise SystemExit(2)
+            refuse("digests %s is not a JSON object" % a.digests)
+        # The inner shape too: a non-string stamp, src/cmi that
+        # are not string-to-string objects, or an unknown key
+        # (a typo'd field name) used to traceback here or drop
+        # that part of the key silently.  project_cmi.py writes
+        # exactly src/cmi/stamp; anything else is a broken file.
+        unknown = sorted(set(digests) - {"src", "cmi", "stamp"})
+        if unknown:
+            refuse("digests %s: unknown keys %s"
+                   % (a.digests, ", ".join(unknown)))
+        if not isinstance(digests.get("stamp", ""), str):
+            refuse("digests %s: stamp is not a string" % a.digests)
+        for field in ("src", "cmi"):
+            v = digests.get(field, {})
+            if not isinstance(v, dict) or not all(
+                    isinstance(k, str) and isinstance(d, str)
+                    for k, d in v.items()):
+                refuse("digests %s: %s is not a string-to-string "
+                       "object" % (a.digests, field))
     if digests.get("stamp"):
         h.update(("cmi-stamp " + digests["stamp"]).encode())
     src = digests.get("src", {})
@@ -166,14 +223,13 @@ def compute_key(a, cmd):
             if name.endswith(suffix):
                 cmi_by_base[os.path.splitext(os.path.basename(name))[0]] = d
     for d in a.include:
-        if os.path.isdir(d):
-            for f in sorted(os.listdir(d)):
-                if f.endswith(".cmi"):
-                    known = cmi_by_base.get(f[:-4])
-                    if known:
-                        h.update((os.path.join(d, f) + " " + known).encode())
-                    else:
-                        digest_file(h, os.path.join(d, f))
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".cmi"):
+                known = cmi_by_base.get(f[:-4])
+                if known:
+                    h.update((os.path.join(d, f) + " " + known).encode())
+                else:
+                    digest_file(h, os.path.join(d, f))
     for sub in ("stdlib", "libraries"):
         hash_tree(h, os.path.join(a.here, sub), (".ml", ".mli"))
     # The vendored trees the frontend may actually read instead of
@@ -305,11 +361,26 @@ def main():
     if not cmd:
         sys.stderr.write("ocaml-sa: frontend cache: no command\n")
         return 2
+    # The mode arguments come in sets: --check reads the stamp
+    # tail, so it needs --stamp and --backend (without them a
+    # would-be hit died in a TypeError traceback); --cache-dir
+    # beside --check, or --stamp/--backend without it, was
+    # silently ignored, so the operator's mode was not the mode
+    # that ran.  Refuse the mix by name.
+    if a.check:
+        if a.cache_dir:
+            refuse("--cache-dir with --check: pick one mode")
+        if not a.stamp or not a.backend:
+            refuse("--check needs --stamp and --backend")
+    elif a.stamp or a.backend:
+        refuse("--stamp/--backend need --check")
     t0 = time.time()
     if a.check:
         return check(a, cmd, t0)
     if os.environ.get("OCAML_SA_NO_CACHE") not in (None, "", "0"):
-        return subprocess.run(cmd).returncode
+        return run_cmd(cmd)
+    if not a.cache_dir:
+        refuse("wrap mode needs --cache-dir")
     key = compute_key(a, cmd)
     os.makedirs(a.cache_dir, exist_ok=True)
     cached = os.path.join(a.cache_dir, key + ".sa")
@@ -346,7 +417,7 @@ def main():
     for p in (a.out, a.out + ".idx"):
         if os.path.exists(p):
             os.remove(p)
-    rc = subprocess.run(cmd).returncode
+    rc = run_cmd(cmd)
     if rc == 0 and os.path.exists(a.out):
         place(a.out, cached)
         if os.path.exists(a.out + ".idx"):

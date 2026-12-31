@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit: frontend_cache's key and hot-cutoff surface, line by line.
 
-scripts/frontend_cache.py (361 lines) is the whole-program
+scripts/frontend_cache.py (432 lines) is the whole-program
 frontend cache and the separate project's hot cutoff.
 frontend_cache_audit tests key behaviour and the env/cache knob
 audits pin ENV_KEYS membership, but red probe 2026-12-31 showed
@@ -27,6 +27,16 @@ Pinned, 2026-12-31:
   instead of a silent hit, exit 0;
 - main argument shape, no-command exit 2, cache hit/miss
   placement with .idx riding along, unlink-before-run hazard;
+- mode/path/digests-shape refusals (2026-12-31 red probe:
+  --check without --stamp/--backend and wrap without
+  --cache-dir died in TypeError tracebacks, a nonexistent
+  --include was silently skipped so its .cmi fell out of the
+  key, wrong-shape digests inners tracebacked unnamed, a
+  missing command/input tracebacked): refuse() exit 2 naming
+  the argument, mode sets unmixed, --here/--include existing
+  directories, --input present and non-empty, digests stamp
+  string, src/cmi string-to-string, no unknown digests keys,
+  command stat and run failures named (127 when uncached);
 - README's scripts index lists this audit; ci.yml runs it.
 
 Run: python3 scripts/frontend_cache_surface_audit.py
@@ -94,10 +104,53 @@ check("env keys keyed by name and value",
               '"OCAML_SA_NO_DCE_CACHE", "OCAML_SA_FN_LIMIT", '
               '"OCAML_SA_EXITS",'))
 check("digests loud refusal exact",
-      src.count("raise SystemExit(2)") == 2
-      and has('"ocaml-sa: frontend cache: cannot read digests "')
+      src.count("raise SystemExit(2)") == 1
+      and has('def refuse(msg):\n'
+              '    sys.stderr.write("ocaml-sa: frontend cache: '
+              '%s\\n" % msg)\n    raise SystemExit(2)')
+      and has('refuse("cannot read digests %s: %s" '
+              '% (a.digests, e))')
       and has("if not isinstance(digests, dict):")
-      and has('"JSON object\\n" % a.digests)'))
+      and has('refuse("digests %s is not a JSON object" '
+              '% a.digests)'))
+check("digests inner shape refusal exact",
+      has('unknown = sorted(set(digests) - {"src", "cmi", '
+          '"stamp"})')
+      and has('refuse("digests %s: unknown keys %s"')
+      and has('if not isinstance(digests.get("stamp", ""), str):')
+      and has('refuse("digests %s: stamp is not a string" '
+              '% a.digests)')
+      and has('for field in ("src", "cmi"):')
+      and has("isinstance(k, str) and isinstance(d, str)")
+      and has('refuse("digests %s: %s is not a string-to-string "'))
+check("key path existence refusal exact",
+      has("if not os.path.isdir(a.here):")
+      and has('refuse("--here %s is not a directory" % a.here)')
+      and has('refuse("--include %s is not a directory" % d)')
+      and has("if not a.input:")
+      and has('refuse("no --input files")')
+      and has("if not os.path.isfile(f):")
+      and has('refuse("--input %s is not a file" % f)')
+      and "if os.path.isdir(d):" not in src)
+check("command stat and run refusal exact",
+      has("except OSError as e:\n"
+          '        refuse("command %s: %s" '
+          '% (cmd[0], e.strerror or e))')
+      and has("except FileNotFoundError:")
+      and has('"ocaml-sa: frontend cache: command not found: '
+              '%s\\n"')
+      and has("return 127"))
+check("mode argument set refusal exact",
+      has("if a.cache_dir:\n"
+          '            refuse("--cache-dir with --check: pick '
+          'one mode")')
+      and has("if not a.stamp or not a.backend:\n"
+          '            refuse("--check needs --stamp and '
+          '--backend")')
+      and has("elif a.stamp or a.backend:\n"
+          '        refuse("--stamp/--backend need --check")')
+      and has("if not a.cache_dir:\n"
+          '        refuse("wrap mode needs --cache-dir")'))
 check("cmi stamp and src keying exact",
       has('h.update(("cmi-stamp " + digests["stamp"]).encode())')
       and has('h.update(("src " + name + " " + src[name])'
@@ -166,7 +219,8 @@ check("main argument shape exact",
 check("no-command and no-cache passthrough exact",
       has('sys.stderr.write("ocaml-sa: frontend cache: '
           'no command\\n")\n        return 2')
-      and has("return subprocess.run(cmd).returncode"))
+      and has("return run_cmd(cmd)")
+      and src.count("subprocess.run(cmd)") == 1)
 check("cache hit idx rides along exact",
       has('cached = os.path.join(a.cache_dir, key + ".sa")')
       and has('if os.path.exists(cached + ".idx"):')
@@ -174,7 +228,7 @@ check("cache hit idx rides along exact",
       and has('elif os.path.exists(a.out + ".idx"):'))
 check("unlink before run and store on success exact",
       has('for p in (a.out, a.out + ".idx"):')
-      and has("rc = subprocess.run(cmd).returncode")
+      and has("rc = run_cmd(cmd)")
       and has("if rc == 0 and os.path.exists(a.out):")
       and has("place(a.out, cached)"))
 check("entry point exact",
