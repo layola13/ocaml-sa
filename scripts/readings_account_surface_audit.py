@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Audit: readings-account's accounting surface, line by line.
 
-scripts/wasm-ci/readings-account.py (839 lines) is the probe
-workflow's readings judge.  Its 67-check --self-test is wired
+scripts/wasm-ci/readings-account.py (973 lines) is the probe
+workflow's readings judge.  Its 81-check --self-test is wired
 into ci.yml (readings_account_wiring_audit), but the self-test
 only sees its fixture: red probe 2026-12-31 showed TOL widened
 0.15 to 15.0, WASM_GZIP_BYTES/GLUE_BYTES dropped from
@@ -11,7 +11,8 @@ leave the self-test green -- crossed-row tolerances and scalar
 shape checks would silently stop refusing broken evidence.
 
 Pinned, 2026-12-31:
-- regex shapes (NUM decimal, result/stream/snap/KV lines);
+- regex shapes (NUM1/NUM2 producer decimals, result/stream/snap/KV
+  lines, snap heap/external/arrayBuffers captures);
 - MARKERS, INT_SCALARS, SHA_SCALARS, RUN_RC_KEY, RUN_ORDER
   membership exactly;
 - TOL 0.15, producer bounds, snap gap 2.0, nonzero slack 0.01;
@@ -61,7 +62,8 @@ check("shebang and imports exact",
       lines[0] == "#!/usr/bin/env python3"
       and "import math\nimport re\nimport sys\n" in src)
 check("NUM decimal shape pinned",
-      line_is('NUM = r"\\d+(?:\\.\\d+)?"'))
+      line_is('NUM1 = r"\\d+\\.\\d"')
+      and line_is('NUM2 = r"\\d+\\.\\d\\d"'))
 check("result regex fields in order",
       has('r"^\\[result\\] guest=(?P<guest>.+?) '
           'inputMode=(?P<mode>\\S+) "')
@@ -71,7 +73,11 @@ check("stream and snap regexes pinned",
       and has('STREAM_FAIL_RE = re.compile('
               'r"^\\[mem\\] stream compile FAILED\\b")')
       and has('r"^\\[mem\\] after release bytes '
-              'rss=(?P<rss>" + NUM + r")MiB "'))
+              'rss=(?P<rss>" + NUM1 + r")MiB "')
+      and has('r"heapUsed=(?P<heap>" + NUM1 + r")MiB "')
+      and has('r"external=(?P<external>" + NUM1 + r")MiB "')
+      and has('r"arrayBuffers=(?P<array_buffers>" + NUM1 '
+              '+ r")MiB$")'))
 check("KV regex pinned",
       line_is('KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)=(.*)$")'))
 check("markers exact",
@@ -117,6 +123,11 @@ check("crossed-row tolerances exact",
               'run["array_buffers"]:')
       and has('> 2.0:')
       and has('if snap_peak > runs[last_label]["peak"] + TOL:'))
+check("snap subfield refusals present",
+      has('snap = {k: float(m.group(k)) for k in')
+      and has('if snap_peak + TOL < snap_rss:')
+      and has('if snap["external"] + TOL < snap["array_buffers"]:')
+      and has('snap["heap"] <= 0:'))
 check("scalar shape bounds exact",
       has("val.isdigit() and len(val) <= 15")
       and src.count("int(val) <= 255") == 2
@@ -129,7 +140,7 @@ check("scalar provenance shape refusals present",
       and has("if key in POSITIVE_SCALARS and int(val) == 0:")
       and has('if "TEST_WASM_RC" not in scalars:')
       and has('"version result with no TEST_WASM_RC; the workflow "')
-      and has("EXPECTED_CHECKS = 67"))
+      and has("EXPECTED_CHECKS = 81"))
 check("dangling marker refusals present",
       has('"LIFTOFF_ONLY marker with no following "')
       and has('"MODULE_PROBE marker with no following "')

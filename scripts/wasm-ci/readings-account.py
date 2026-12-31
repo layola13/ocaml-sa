@@ -54,8 +54,9 @@ STREAM_FAIL_RE = re.compile(r"^\[mem\] stream compile FAILED\b")
 RELEASE_SNAP_RE = re.compile(
     r"^\[mem\] after release bytes rss=(?P<rss>" + NUM1 + r")MiB "
     r"maxrss=(?P<peak>" + NUM1 + r")MiB "
-    r"heapUsed=" + NUM1 + r"MiB external=" + NUM1 + r"MiB "
-    r"arrayBuffers=" + NUM1 + r"MiB$")
+    r"heapUsed=(?P<heap>" + NUM1 + r")MiB "
+    r"external=(?P<external>" + NUM1 + r")MiB "
+    r"arrayBuffers=(?P<array_buffers>" + NUM1 + r")MiB$")
 # Whole 64KiB pages printed at 2 decimals: a page is 0.0625MiB,
 # so the hundredths part of a page-exact reading is one of
 # these (14.125MiB prints 14.13). Anything else (54.76, 14.14)
@@ -341,20 +342,49 @@ def parse(text):
                 raise AccountError(
                     f"second after-release snap for {last_label}; "
                     "refusing to let the later row win silently")
-            snap_rss = float(m.group("rss"))
-            snap_peak = float(m.group("peak"))
-            if not (math.isfinite(snap_rss)
-                    and math.isfinite(snap_peak)) or \
-                    snap_rss > MAX_READING_MIB or \
-                    snap_peak > MAX_READING_MIB:
-                raise AccountError(
-                    f"{last_label}: after-release snap reading "
-                    "outside producer bounds; broken evidence")
-            if snap_rss <= 0 or snap_peak <= 0:
+            snap = {k: float(m.group(k)) for k in
+                    ("rss", "peak", "heap", "external",
+                     "array_buffers")}
+            snap_rss = snap["rss"]
+            snap_peak = snap["peak"]
+            # Every snap subfield is a producer reading, not
+            # decoration: heap/external/arrayBuffers used to be
+            # shape-checked only, so a 400-digit heapUsed (float
+            # inf), heapUsed=0.0, and arrayBuffers above its
+            # external superset all accounted, while the result
+            # line already refuses those shapes.
+            for field, val in snap.items():
+                if not math.isfinite(val) or \
+                        val > MAX_READING_MIB:
+                    raise AccountError(
+                        f"{last_label}: after-release snap "
+                        f"{field} reading outside producer "
+                        "bounds; broken evidence")
+            if snap_rss <= 0 or snap_peak <= 0 or \
+                    snap["heap"] <= 0:
                 raise AccountError(
                     f"{label}: after-release snap rss={snap_rss} "
-                    f"maxrss={snap_peak}MiB; a live process "
+                    f"maxrss={snap_peak}MiB "
+                    f"heapUsed={snap['heap']}MiB; a live process "
                     "reading cannot be zero")
+            # Same peak/subset order as the result line: snap
+            # rss is sampled in the process whose monotonic peak
+            # is snap maxrss, and arrayBuffers sits inside
+            # external in the same memoryUsage snapshot.
+            # Legitimate zero external/arrayBuffers stay allowed.
+            if snap_peak + TOL < snap_rss:
+                raise AccountError(
+                    f"{last_label}: after-release snap "
+                    f"maxrss={snap_peak}MiB below rss={snap_rss}MiB; "
+                    "a peak cannot sit under a current rss "
+                    "reading, rows crossed?")
+            if snap["external"] + TOL < snap["array_buffers"]:
+                raise AccountError(
+                    f"{last_label}: after-release snap "
+                    f"external={snap['external']}MiB below "
+                    f"arrayBuffers={snap['array_buffers']}MiB; "
+                    "Node external includes array buffers, rows "
+                    "crossed?")
             # Snap is taken just before rssAfterReleaseMiB is read in
             # the same process; a wide gap means rows are crossed.
             if abs(snap_rss - runs[last_label]["release"]) > 2.0:
@@ -885,9 +915,31 @@ def self_test():
     expect("nonzero=0.00MiB" in account(FIXTURE.replace(
         "nonzeroMiB=14.13", "nonzeroMiB=0.00", 1)),
         "legitimate zero nonzero still accounts")
+    # Snap subfields mirror the result line: heap/external/
+    # arrayBuffers were shape-checked only, so impossible snap
+    # accounts passed while the result line refused them.
+    expect_error(FIXTURE.replace(
+        "rss=179.1MiB maxrss=300.0MiB",
+        "rss=179.1MiB maxrss=100.0MiB"),
+        "snap rss above snap maxrss peak")
+    expect_error(FIXTURE.replace("heapUsed=18.0MiB",
+                                 "heapUsed=0.0MiB", 1),
+                 "zero snap heapUsed")
+    expect_error(FIXTURE.replace(
+        "external=58.0MiB arrayBuffers=55.0MiB",
+        "external=1.0MiB arrayBuffers=55.0MiB", 1),
+        "snap arrayBuffers above external")
+    expect_error(FIXTURE.replace(
+        "heapUsed=18.0MiB",
+        "heapUsed=" + "9" * 400 + ".0MiB", 1),
+        "snap heapUsed outside producer bounds")
+    expect("run version:" in account(FIXTURE.replace(
+        "external=58.0MiB arrayBuffers=55.0MiB",
+        "external=0.0MiB arrayBuffers=0.0MiB", 1)),
+        "legitimate zero snap external/arrayBuffers account")
     # Count pinned: the summary alone let a deleted expect
     # shrink silently (red probe 2026-12-31: 61 -> 60, exit 0).
-    EXPECTED_CHECKS = 76
+    EXPECTED_CHECKS = 81
     if checks != EXPECTED_CHECKS:
         raise AssertionError(
             f"self-test check count {checks} != {EXPECTED_CHECKS}")
