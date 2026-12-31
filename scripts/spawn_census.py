@@ -370,12 +370,21 @@ def census_text(src, name):
 def census_paths(paths):
     sites = []
     files = 0
+    seen = set()
     for p in paths:
         p = Path(p)
         targets = sorted(p.rglob("*.ml")) if p.is_dir() else [p]
         for t in targets:
             if "_build" in t.parts:
                 continue
+            # The same file reached through overlapping paths (a
+            # directory plus a file inside it, or a path given
+            # twice) is one file; counting it twice would double
+            # its sites in every distribution.
+            key = t.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
             files += 1
             sites.extend(census_text(t.read_text(errors="ignore"),
                                      str(t)))
@@ -462,14 +471,39 @@ def self_test():
 
 
 def main(argv):
-    if "--self-test" in argv:
-        return self_test()
-    as_json = "--json" in argv
+    flags = [a for a in argv if a.startswith("--")]
     paths = [a for a in argv if not a.startswith("--")]
+    # An unknown or repeated flag is an operator typo (say --jsoon),
+    # not a request for the text report; refuse it by name instead
+    # of silently swallowing it and exiting 0 with the wrong shape.
+    unknown = [f for f in flags if f not in ("--json", "--self-test")]
+    if unknown or len(flags) != len(set(flags)):
+        print("spawn_census: bad flag %s (want --json or --self-test, "
+              "each at most once)"
+              % (unknown[0] if unknown else flags[0]), file=sys.stderr)
+        return 2
+    if "--self-test" in flags:
+        if paths or "--json" in flags:
+            print("spawn_census: --self-test takes no paths and no "
+                  "--json", file=sys.stderr)
+            return 2
+        return self_test()
+    as_json = "--json" in flags
     if not paths:
         print(__doc__)
         return 2
+    for a in paths:
+        if not Path(a).exists():
+            print("spawn_census: %s does not exist" % a, file=sys.stderr)
+            return 2
     files, sites = census_paths(paths)
+    if files == 0:
+        # A census of nothing (empty or wrong tree, or only _build
+        # copies) reporting 0 sites at exit 0 reads exactly like a
+        # clean tree with no fork sites; refuse it loudly.
+        print("spawn_census: no .ml files under %s" % ", ".join(paths),
+              file=sys.stderr)
+        return 2
     hits = [s for s in sites if s["verdict"] == "hit"]
     primary = Counter(s["reasons"][0] for s in sites if s["reasons"])
     all_reasons = Counter(r for s in sites for r in s["reasons"])

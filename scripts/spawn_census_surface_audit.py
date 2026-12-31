@@ -46,13 +46,22 @@ Pinned, 2026-12-31:
   branch indent no deeper, verdict hit only with no reasons,
   reasons sorted by PRECEDENCE;
 - census_paths: *.ml rglob sorted, _build skipped, files
-  counted, read errors ignored;
+  counted, read errors ignored, the same file reached
+  through overlapping paths counted once (resolved dedup,
+  so a directory plus a file inside it never doubles its
+  sites in the distributions);
 - SELF_TESTS inventory exact (10 cases, names and expected
   verdict/primary), self_test exit 1 on any failure;
 - main: --self-test first, --json flag, non-flag paths, no
   paths prints doc and returns 2, summary keys exact, hits/
   fallbacks arithmetic, primary and all-reasons counters,
-  text report shape, returns 0;
+  text report shape, returns 0; argv is strict (an unknown
+  or repeated flag is refused by name at exit 2 instead of
+  silently swallowed -- --jsoon used to exit 0 with the text
+  report; --self-test takes no paths and no --json), every
+  path must exist (named at exit 2, no traceback), and a
+  census scanning 0 files dies loud instead of reporting
+  0 sites like a clean tree;
 - typed shebang, imports exact, load dedup key file/line/
   col with differing-duplicate warning to stderr, blank
   lines skipped, sorted by file/line/col;
@@ -222,8 +231,9 @@ check("SELF_TESTS inventory exact, self_test exit shape",
       and 'print("self-test: %d/%d passed"' in code
       and "return 1 if failures else 0" in code)
 check("main flags, no-paths exit 2, summary arithmetic exact",
-      'if "--self-test" in argv:' in code
-      and 'as_json = "--json" in argv' in code
+      'if "--self-test" in flags:' in code
+      and 'as_json = "--json" in flags' in code
+      and 'flags = [a for a in argv if a.startswith("--")]' in code
       and 'paths = [a for a in argv if not a.startswith("--")]' in code
       and "return 2" in code
       and '"fallbacks": len(sites) - len(hits),' in code
@@ -232,6 +242,27 @@ check("main flags, no-paths exit 2, summary arithmetic exact",
       and 'all_reasons = Counter(r for s in sites for r in s["reasons"])'
       in code
       and "sys.exit(main(sys.argv[1:]))" in code)
+check("argv strict, paths exist, zero files loud, dedup exact",
+      'unknown = [f for f in flags if f not in ("--json", "--self-test")]'
+      in code
+      and "if unknown or len(flags) != len(set(flags)):" in code
+      and 'print("spawn_census: bad flag %s (want --json or --self-test, "'
+      in code
+      and "if paths or \"--json\" in flags:" in code
+      and "if not Path(a).exists():" in code
+      and 'print("spawn_census: %s does not exist" % a, file=sys.stderr)'
+      in code
+      and "if files == 0:" in code
+      and 'print("spawn_census: no .ml files under %s" % ", ".join(paths),'
+      in code
+      and "key = t.resolve()" in code
+      and "if key in seen:" in code
+      and "seen.add(key)" in code
+      and code.index("if unknown or len(flags) != len(set(flags)):")
+      < code.index('if "--self-test" in flags:')
+      < code.index("if not Path(a).exists():")
+      < code.index("files, sites = census_paths(paths)")
+      < code.index("if files == 0:"))
 check("typed shebang, imports exact",
       tlines[0] == "#!/usr/bin/env python3"
       and [l for l in tcode if l.startswith("import ")]
