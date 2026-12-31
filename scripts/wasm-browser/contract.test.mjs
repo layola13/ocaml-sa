@@ -131,6 +131,17 @@ throws("float exitCode property refuses",
   () => exitCodeFromError(
     Object.assign(new Error("exit"), { exitCode: 1.5 })));
 
+// Exported default is frozen: pushing a capability must not widen
+// what capabilitiesOf({}) hands the guest.
+check("DEFAULT_CAPABILITIES frozen", Object.isFrozen(DEFAULT_CAPABILITIES));
+{
+  let threw = false;
+  try { DEFAULT_CAPABILITIES.push("cap_evil"); } catch { threw = true; }
+  check("pushing a capability throws and default trio unchanged",
+    threw && JSON.stringify(capabilitiesOf({})) ===
+      JSON.stringify(["cap_fs", "cap_net", "cap_host"]));
+}
+
 console.log(bad ? `contract.test FAIL ${bad}/${n}` :
   `contract.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

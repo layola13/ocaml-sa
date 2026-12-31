@@ -33,10 +33,12 @@
 // - instantiate is awaited under its stage name and its api return
 //   must be an object exposing instance.exports or a main function,
 //   so a junk return refuses here instead of as a memory-read error.
-export const CORE_HOST_EXTERNS = [
+// Frozen: clearing a mutable export silently disarmed the
+// core-extern gate in checkHost below.
+export const CORE_HOST_EXTERNS = Object.freeze([
   "sys_exit", "sa_io_write_all", "sa_env_get", "sys_argc", "sys_argv",
   "mmap", "sa_last_errno", "sa_fd_write", "sa_time_sleep_ns",
-];
+]);
 
 function refuse(message, cause) {
   const e = new Error("browser host/glue: " + message);

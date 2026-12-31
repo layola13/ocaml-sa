@@ -189,6 +189,18 @@ await rejects("null module refuses",
 await rejects("non-function instantiate refuses",
   instantiateGuest(null, {}, coreHost(), ["cap_fs"]));
 
+// Exported core list is frozen: clearing it must not disarm the
+// core-extern gate.
+check("CORE_HOST_EXTERNS frozen", Object.isFrozen(CORE_HOST_EXTERNS));
+{
+  let threw = false;
+  try { CORE_HOST_EXTERNS.length = 0; } catch { threw = true; }
+  check("clearing core list throws and gate still refuses junk host",
+    threw && CORE_HOST_EXTERNS.length > 0);
+}
+throws("junk host still refused after clear attempt",
+  () => checkHost({ only: () => 0 }));
+
 console.log(bad ? `host-glue.test FAIL ${bad}/${n}` :
   `host-glue.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

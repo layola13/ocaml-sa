@@ -20,7 +20,10 @@
 // value, the exitCode property, or the glue-wrapped message tail.
 // Any violation throws SA_BROWSER_CONTRACT naming the missing piece;
 // nothing defaults to success.
-export const DEFAULT_CAPABILITIES = ["cap_fs", "cap_net", "cap_host"];
+// Frozen: a mutable export let any importer push a capability the
+// guest then received from capabilitiesOf({}) with no refusal.
+export const DEFAULT_CAPABILITIES = Object.freeze(
+  ["cap_fs", "cap_net", "cap_host"]);
 
 function refuse(message) {
   throw Object.assign(new Error("browser glue contract: " + message),
