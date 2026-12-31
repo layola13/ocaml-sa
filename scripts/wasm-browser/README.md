@@ -300,7 +300,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (43 checks). startProbe
+node scripts/wasm-browser/main.test.mjs (47 checks). startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an
@@ -309,7 +309,13 @@ SA_BROWSER_MAIN. workerUrl itself is held to the query/protocol/
 fetch URL caliber (browser-main-worker-url-loud): relative, http
 or https only, no whitespace or control characters; a
 javascript:/data:/padded workerUrl used to reach the Worker
-constructor unchecked.
+constructor unchecked. The constructed worker is shape-checked
+too (wasm-browser-main-worker-shape): an array or function
+carrying postMessage/terminate used to be accepted as a Worker
+and posted the start, and a frozen worker or a throwing
+postMessage getter threw raw out of startProbe with no verdict
+and no terminate; both now get one BROWSER_FAIL, one terminate,
+no start post and no armed timer.
 
 Worker run (browser-worker-run-static, 2026-12-30): worker-run.mjs
 is the guest lifecycle boundary, extracted from worker.mjs (now

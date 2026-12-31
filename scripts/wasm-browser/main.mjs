@@ -30,7 +30,12 @@
 // the worker terminated exactly once on every terminal path
 // (verdict, timeout, worker error, messageerror, startup failure);
 // late messages after the verdict are dropped, not logged; the log
-// is capped in lines with the verdict always let through.
+// is capped in lines with the verdict always let through. The
+// constructed worker is shape-checked too: an array or function
+// carrying postMessage/terminate used to be accepted as a Worker
+// and posted the start, and a frozen worker (or a throwing
+// postMessage getter) threw raw out of startProbe with no verdict
+// and no terminate -- both now land in the one-verdict funnel.
 import { makeGate } from "./gate.mjs";
 import { parseProbeQuery } from "./query.mjs";
 
@@ -194,14 +199,28 @@ export function startProbe(options = {}) {
   } catch (e) {
     return failStart("worker construction (" + workerUrl + ")", e);
   }
-  if (!worker || typeof worker.postMessage !== "function" ||
-      typeof worker.terminate !== "function") {
-    const junk = worker;
-    if (!junk || typeof junk.terminate !== "function") worker = null;
-    return failStart("worker construction (" + workerUrl + ")",
-      new Error("constructor returned " +
-        (junk === null ? "null" : typeof junk) +
-        " without postMessage/terminate"));
+  try {
+    if (!worker || typeof worker !== "object" ||
+        Array.isArray(worker) ||
+        typeof worker.postMessage !== "function" ||
+        typeof worker.terminate !== "function") {
+      const junk = worker;
+      let terminable = false;
+      try {
+        terminable = !!junk && typeof junk.terminate === "function";
+      } catch { /* a throwing terminate getter: nothing to stop */ }
+      if (!terminable) worker = null;
+      return failStart("worker construction (" + workerUrl + ")",
+        new Error("constructor returned " +
+          (junk === null ? "null"
+            : Array.isArray(junk) ? "array" : typeof junk) +
+          " without postMessage/terminate"));
+    }
+  } catch (e) {
+    // A throwing postMessage/terminate getter is a construction
+    // failure like any other: one verdict, terminate attempted by
+    // stop(), no start posted, no timer armed.
+    return failStart("worker construction (" + workerUrl + ")", e);
   }
 
   const feed = (msg) => {
@@ -216,20 +235,27 @@ export function startProbe(options = {}) {
     if (v) finish(v);
   };
 
-  worker.onmessage = (ev) => {
-    if (verdict) return;
-    emit(formatMessage(ev && ev.data));
-    feed(ev && ev.data);
-  };
-  worker.onerror = (e) => {
-    if (verdict) return;
-    const where = e && e.filename
-      ? " at " + e.filename + ":" + (e.lineno ?? "?") : "";
-    const message = errText(e && e.message ? e :
-      "worker error event with no message") + where;
-    emit("worker error: " + message);
-    feed({ type: "error", message });
-  };
+  try {
+    worker.onmessage = (ev) => {
+      if (verdict) return;
+      emit(formatMessage(ev && ev.data));
+      feed(ev && ev.data);
+    };
+    worker.onerror = (e) => {
+      if (verdict) return;
+      const where = e && e.filename
+        ? " at " + e.filename + ":" + (e.lineno ?? "?") : "";
+      const message = errText(e && e.message ? e :
+        "worker error event with no message") + where;
+      emit("worker error: " + message);
+      feed({ type: "error", message });
+    };
+  } catch (e) {
+    // A frozen worker refuses the handler assignments; that is
+    // a startup failure with a verdict and a terminate, not a
+    // raw TypeError escaping startProbe.
+    return failStart("worker handler installation", e);
+  }
   // A message that fails to deserialize never reaches onmessage;
   // without this it was silence until the timeout verdict.
   worker.onmessageerror = (e) => {

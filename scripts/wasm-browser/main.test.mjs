@@ -176,6 +176,65 @@ const okStages = (w) => {
     env.lines.at(-1).includes("without postMessage/terminate") &&
     FakeJunk.last.terminated === 1);
 }
+// Constructed-worker shape: an array or function carrying
+// postMessage/terminate is not a Worker (start must not post to
+// it), and a frozen worker or throwing getter is a startup
+// failure with one verdict and a terminate, not a raw throw.
+{
+  let posted = 0, terminated = 0;
+  const env = fakeEnv({ WorkerCtor: function () {
+    const a = [];
+    a.postMessage = () => { posted++; };
+    a.terminate = () => { terminated++; };
+    return a;
+  } });
+  const h = startProbe(env);
+  check("array worker refused, terminated, start not posted",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.at(-1).includes("array") &&
+    posted === 0 && terminated === 1 && env.timers.length === 0);
+}
+{
+  let posted = 0, terminated = 0;
+  const env = fakeEnv({ WorkerCtor: function () {
+    const f = () => {};
+    f.postMessage = () => { posted++; };
+    f.terminate = () => { terminated++; };
+    return f;
+  } });
+  const h = startProbe(env);
+  check("function worker refused, terminated, start not posted",
+    h.verdict && h.verdict.ok === false &&
+    posted === 0 && terminated === 1 && env.timers.length === 0);
+}
+{
+  let terminated = 0;
+  const env = fakeEnv({ WorkerCtor: class {
+    constructor() {
+      this.postMessage = () => {};
+      this.terminate = () => { terminated++; };
+      Object.freeze(this);
+    }
+  } });
+  const h = startProbe(env);
+  check("frozen worker fails with verdict, terminated once",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.at(-1).includes("handler installation") &&
+    terminated === 1 && env.timers.length === 0);
+}
+{
+  let terminated = 0;
+  const env = fakeEnv({ WorkerCtor: class {
+    get postMessage() { throw new Error("getter boom"); }
+    terminate() { terminated++; }
+  } });
+  const h = startProbe(env);
+  check("throwing postMessage getter fails named, terminated once",
+    h.verdict && h.verdict.ok === false &&
+    env.lines.at(-1).includes("getter boom") &&
+    terminated === 1 && env.timers.length === 0);
+}
 {
   const env = fakeEnv();
   env.WorkerCtor = class extends env.FakeWorker {
