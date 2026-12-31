@@ -171,6 +171,12 @@ await rejects("null api refuses",
   instantiateGuest(async () => null, {}, coreHost(), ["cap_fs"]));
 await rejects("api without exports or main refuses",
   instantiateGuest(async () => ({}), {}, coreHost(), ["cap_fs"]));
+await rejects("array instance refuses, exports hung on it not read",
+  instantiateGuest(async () => {
+    const inst = [];
+    inst.exports = { main: () => 0 };
+    return { instance: inst };
+  }, {}, coreHost(), ["cap_fs"]));
 await rejects("junk capabilities refuse before instantiate",
   instantiateGuest(async () => ({ main: () => 0 }),
     {}, coreHost(), []));

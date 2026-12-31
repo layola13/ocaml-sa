@@ -114,6 +114,26 @@ throws("no instance refuses", () => linearMiB({ main: () => 0 }));
 throws("fractional byteLength refuses, no fake memory account",
   () => linearMiB({ instance: { exports: { main: () => 0,
     memory: { buffer: { byteLength: 1048576.5 } } } } }));
+// Nested shapes: array instance/memory and fake buffers refuse.
+throws("array instance refuses, exports hung on it not read", () => {
+  const inst = [];
+  inst.exports = { main: () => 7, memory: mem(1048576) };
+  mainOf({ instance: inst });
+});
+throws("array memory refuses", () => {
+  const m = [];
+  m.buffer = new ArrayBuffer(1048576);
+  linearMiB({ instance: { exports: { main: () => 0, memory: m } } });
+});
+throws("array buffer with byteLength hung on it refuses", () => {
+  const buf = [];
+  buf.byteLength = 2097152;
+  linearMiB({ instance: { exports: { main: () => 0,
+    memory: { buffer: buf } } } });
+});
+throws("plain fake buffer refuses, no account from byteLength alone",
+  () => linearMiB({ instance: { exports: { main: () => 0,
+    memory: { buffer: { byteLength: 1048576 } } } } }));
 
 // sys_exit throws: property shape, glue-wrapped message shape, junk.
 check("exitCode property parsed",

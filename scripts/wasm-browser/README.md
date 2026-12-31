@@ -140,11 +140,16 @@ The sibling boundaries hold the same shape rule
 an array module even with the entry function hung on it, mainOf
 refuses an array api or array instance.exports, and linearMiB
 refuses a fractional byteLength instead of computing a memory
-account from a fake buffer. The exported DEFAULT_CAPABILITIES is
-frozen (browser-exported-constants-frozen): a mutable export let
-any importer push a capability that capabilitiesOf({}) then handed
-the guest.
-Self-test: node scripts/wasm-browser/contract.test.mjs (54 checks).
+account from a fake buffer. The nested layers hold it too
+(browser-contract-nested-shape-loud): an array instance or array
+memory refuses even with exports/buffer hung on it, and the buffer
+must be a real ArrayBuffer, so a plain object carrying only
+byteLength no longer computes a memory account; instantiateGuest
+refuses an array instance the same way. The exported
+DEFAULT_CAPABILITIES is frozen (browser-exported-constants-frozen):
+a mutable export let any importer push a capability that
+capabilitiesOf({}) then handed the guest.
+Self-test: node scripts/wasm-browser/contract.test.mjs (58 checks).
 
 Gate messages (browser-gate-messages-static, 2026-12-30): the
 worker-to-main direction is validated like every other boundary.
@@ -274,7 +279,7 @@ there instead of surfacing as a linear-memory read error. All
 refusals are SA_BROWSER_HOST with the original error as cause.
 CORE_HOST_EXTERNS is frozen the same way: clearing a mutable
 export silently disarmed the core-extern gate.
-Self-test: node scripts/wasm-browser/host-glue.test.mjs (40
+Self-test: node scripts/wasm-browser/host-glue.test.mjs (41
 checks); the real scripts/wasm-ci/host.mjs passes createHost
 (130 externs).
 

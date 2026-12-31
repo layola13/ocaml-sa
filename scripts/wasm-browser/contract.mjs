@@ -94,10 +94,14 @@ export function capabilitiesOf(glue, where = "glue") {
 }
 
 function exportsOf(api) {
-  const ex = api && api.instance && api.instance.exports;
-  // instance.exports is a plain object in every real glue; an array
-  // with main hung on it is a wrong shape, not an exports table
-  // (instantiateGuest in host-glue.mjs refuses it the same way).
+  const inst = api && api.instance;
+  // instance and instance.exports are plain objects in every real
+  // glue; an array with exports/main hung on it is a wrong shape,
+  // not an instance or an exports table (instantiateGuest in
+  // host-glue.mjs refuses it the same way).
+  if (!inst || typeof inst !== "object" || Array.isArray(inst))
+    return null;
+  const ex = inst.exports;
   return ex && typeof ex === "object" && !Array.isArray(ex) ? ex : null;
 }
 
@@ -123,12 +127,15 @@ export function mainOf(api) {
 export function linearMiB(api) {
   const ex = exportsOf(api);
   const mem = ex && ex.memory;
-  const buf = mem && mem.buffer;
-  // A real ArrayBuffer byteLength is a positive integer; a
-  // fractional or sub-byte length is a fake buffer shape, and the
-  // memory account must not be computed from it.
-  if (!buf || typeof buf.byteLength !== "number" ||
-      !Number.isInteger(buf.byteLength) || buf.byteLength <= 0)
+  const buf = mem && typeof mem === "object" && !Array.isArray(mem)
+    ? mem.buffer : null;
+  // The buffer must be a real ArrayBuffer (or SharedArrayBuffer):
+  // an array or plain object with byteLength hung on it used to
+  // compute a memory account from a fake shape, fractional or not.
+  const isBuffer = buf instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== "undefined" &&
+     buf instanceof SharedArrayBuffer);
+  if (!isBuffer || buf.byteLength <= 0)
     refuse("api.instance.exports.memory.buffer is not a readable " +
       "non-empty buffer, got " +
       (buf ? String(buf.byteLength) : typeof buf));

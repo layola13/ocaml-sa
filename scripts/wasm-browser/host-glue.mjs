@@ -184,7 +184,11 @@ export async function instantiateGuest(instantiate, module, host,
   catch (e) {
     refuse(where + " instantiateSaWasm failed: " + errText(e), e);
   }
-  const exports = api && api.instance && api.instance.exports;
+  // An array instance with exports hung on it is the same wrong
+  // shape contract.mjs exportsOf refuses; only a plain-object
+  // instance exposes an exports table.
+  const exports = api && isObject(api.instance)
+    ? api.instance.exports : null;
   if (!isObject(api) ||
       (!isObject(exports) && typeof api.main !== "function"))
     refuse(where + " instantiateSaWasm returned no usable api: " +
