@@ -191,6 +191,25 @@ check("junk maxOutputChars throws SA_BROWSER_GATE", (() => {
   try { makeGate({ maxOutputChars: 0 }); return false; }
   catch (e) { return e.code === "SA_BROWSER_GATE"; }
 })());
+check("typo'd expect option refuses instead of dropping the banner check", (() => {
+  try { makeGate({ expct: /opencode/ }); return false; }
+  catch (e) {
+    return e.code === "SA_BROWSER_GATE" &&
+      e.message.includes("expct");
+  }
+})());
+check("typo'd maxOutputChars option refuses instead of the 1M default", (() => {
+  try { makeGate({ maxOutputChar: 5 }); return false; }
+  catch (e) { return e.code === "SA_BROWSER_GATE"; }
+})());
+check("null options throw SA_BROWSER_GATE, not a raw TypeError", (() => {
+  try { makeGate(null); return false; }
+  catch (e) { return e.code === "SA_BROWSER_GATE"; }
+})());
+check("array options throw SA_BROWSER_GATE", (() => {
+  try { makeGate([]); return false; }
+  catch (e) { return e.code === "SA_BROWSER_GATE"; }
+})());
 
 check("exit after protocol violations fails the verdict", (() => {
   const g = stages(version());

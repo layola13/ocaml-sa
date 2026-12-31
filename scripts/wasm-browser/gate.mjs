@@ -36,8 +36,19 @@ const show = (v) => {
   return s === undefined ? String(v) : s.slice(0, 80);
 };
 
-export function makeGate({ expect = null,
-  maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = {}) {
+export function makeGate(options = {}) {
+  // Exact option shapes: a typo'd field (expct for expect) used to
+  // destructure away silently, dropping the banner check so
+  // BROWSER_OK lit on any stdout; null threw a raw TypeError.
+  if (!options || typeof options !== "object" ||
+      Array.isArray(options))
+    badOptions("options must be an object, got " + show(options));
+  for (const k of Object.keys(options))
+    if (k !== "expect" && k !== "maxOutputChars")
+      badOptions("unknown option " + show(k) +
+        "; known options are expect and maxOutputChars");
+  const { expect = null,
+    maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = options;
   if (expect !== null && !(expect instanceof RegExp))
     badOptions("expect must be a RegExp or null, got " + show(expect));
   if (!Number.isInteger(maxOutputChars) || maxOutputChars < 1)
