@@ -167,7 +167,10 @@ export function makeWorkerProtocol() {
     // a refused start leaves the phase idle so a corrected start
     // can still run.
     handle(msg) {
-      if (!msg || typeof msg !== "object" || typeof msg.type !== "string")
+      // typeof [] is object: an array carrying type/data used to
+      // queue stdin like a real main-thread message.
+      if (!msg || typeof msg !== "object" || Array.isArray(msg) ||
+          typeof msg.type !== "string")
         refuse("message must be an object with a string type");
       switch (msg.type) {
         case "stdin":

@@ -205,5 +205,15 @@ check("DEFAULT_WINSIZE frozen at 80x24",
 // markDone misuse is loud, not a silent phase jump.
 throws("markDone while idle refuses", () => makeWorkerProtocol().markDone());
 
+// Array message refuses: typeof [] is object, so an array carrying
+// type/data used to queue stdin like a real message.
+{
+  const p = makeWorkerProtocol();
+  throws("array stdin message refuses",
+    () => p.handle(Object.assign([], { type: "stdin", data: "hi" })));
+  check("refused array stdin queued nothing",
+    p.readStdin().length === 0 && p.phase === "idle");
+}
+
 console.log(n - bad + "/" + n + " protocol checks passed");
 if (bad) process.exit(1);

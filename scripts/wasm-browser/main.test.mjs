@@ -255,6 +255,9 @@ check("errText never undefined",
   errText(new Error("boom")) === "boom" &&
   errText({ code: 7 }).includes("7"));
 
+throwsMain("array log element refuses",
+  () => makeLogSink(Object.assign([], { textContent: "" })));
+
 console.log(bad ? `main.test FAIL ${bad}/${n}` :
   `main.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

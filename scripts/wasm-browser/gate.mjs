@@ -74,7 +74,10 @@ export function makeGate(options = {}) {
     state,
     feed(msg) {
       if (state.verdict) return null;
-      if (!msg || typeof msg !== "object" || typeof msg.type !== "string")
+      // typeof [] is object: an array carrying type/probe/winsize
+      // used to set opfsOk like a real worker message.
+      if (!msg || typeof msg !== "object" || Array.isArray(msg) ||
+          typeof msg.type !== "string")
         return fail(["malformed worker message: " + show(msg)]);
       switch (msg.type) {
         case "opfs-ok": {

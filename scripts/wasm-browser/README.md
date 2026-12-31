@@ -63,7 +63,7 @@ messages through it (120s default timeout, timeoutMs query override).
 The worker flushes OPFS persist queue on the error path too, and the
 exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
-node scripts/wasm-browser/gate.test.mjs (47 checks).
+node scripts/wasm-browser/gate.test.mjs (48 checks).
 
 Worker protocol (browser-worker-protocol-static, 2026-12-30):
 protocol.mjs is the main-thread message boundary — every message
@@ -88,7 +88,15 @@ and array winsize refuse by name instead of silently keeping the
 read size, and the exported DEFAULT_WINSIZE is frozen so no
 importer can rewrite every new protocol's initial size.
 Self-test:
-node scripts/wasm-browser/protocol.test.mjs (65 checks).
+Array messages refuse at both message boundaries too
+(browser-message-array-shape-loud): typeof [] is object, so an
+array carrying type/data used to queue stdin in protocol.mjs and
+an array carrying the opfs-ok fields used to set the gate's
+opfsOk; main.mjs makeLogSink likewise accepted an array element.
+All three now refuse (gate: BROWSER_FAIL malformed; protocol:
+SA_BROWSER_PROTOCOL; main: SA_BROWSER_MAIN), good shapes
+unchanged.
+node scripts/wasm-browser/protocol.test.mjs (67 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer
@@ -154,7 +162,7 @@ capped (1M chars), makeGate options are exact too (a typo'd expct
 refused instead of silently dropping the banner check), an OPFS flushError on the error path surfaces in
 the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
-node scripts/wasm-browser/gate.test.mjs (47 checks).
+node scripts/wasm-browser/gate.test.mjs (48 checks).
 
 Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
 wasm acquisition boundary. The worker used to check resp.ok only,
@@ -287,7 +295,7 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (42 checks). startProbe
+node scripts/wasm-browser/main.test.mjs (43 checks). startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an

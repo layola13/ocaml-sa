@@ -59,6 +59,7 @@ export function errText(e) {
 // failure reporter and masking the original error.
 export function makeLogSink(element) {
   if (!element || typeof element !== "object" ||
+      Array.isArray(element) ||
       typeof element.textContent !== "string")
     refuse("log element must be an object with string textContent, got " +
       (element === null ? "null" : typeof element));

@@ -229,5 +229,16 @@ check("exit without protocolViolations still passes (old shape)", (() => {
   return g.feed(rest).ok;
 })());
 
+// Array message refuses: typeof [] is object, so an array carrying
+// type/probe/winsize/fsFiles/fsDirs used to set opfsOk.
+check("array opfs-ok message fails, opfsOk stays false", (() => {
+  const g = version();
+  const m = Object.assign([], opfsOk);
+  const v = g.feed(m);
+  return v !== null && !v.ok && v.marker === "BROWSER_FAIL" &&
+    g.state.opfsOk === false &&
+    v.reasons.join().includes("malformed");
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);
