@@ -1471,11 +1471,29 @@ throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: () => 0 }) })
 }
 
 
+// Stub log is bounded: first call per name only (the stub
+// comment's promise), so a polling guest cannot spew one
+// formatted stderr line per call; rc/errno unchanged per call,
+// and each stub name still gets its own first line.
+{
+  const err = [];
+  const h = makeOcamlSaHost(fakeApi(), { writeOut: () => {}, writeErr: (s) => err.push(s) });
+  eq(h.sa_pty_poll(1n), -1n, "stub poll first -1n");
+  eq(h.sa_last_errno(), 38n, "stub poll ENOSYS");
+  eq(h.sa_pty_poll(1n), -1n, "stub poll repeat -1n");
+  h.sa_pty_poll(1n);
+  eq(err.length, 1, "stub poll logs first call only");
+  ok(err[0].includes("sa_pty_poll"), "stub poll line names the stub");
+  h.sa_pty_resize(1n, 80n, 24n);
+  h.sa_pty_resize(1n, 80n, 24n);
+  eq(err.length, 2, "second stub name gets its own first line");
+}
+
 // Count pinned: a deleted check must fail loudly, not shrink
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1343;
+const EXPECTED_CHECKS = 1349;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);

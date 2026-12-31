@@ -1753,16 +1753,22 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     "sa_unix_waitpid sa_aes_gcm_decrypt sa_aes_gcm_encrypt " +
     "sa_ecdsa_p256_verify sa_ecdsa_p384_verify sa_fs_mkfifo " +
     "sa_x25519").split(" "));
-  const seen = new Set();
   for (const n of stubNames) {
     if (host[n]) continue;
     let cnt = 0;
     host[n] = (...args) => {
       cnt++;
-      { let extra=""; try { const a0=Number(args[0]), a1=Number(args[1]);
+      // First call per name only, as the stub comment above
+      // promises: a polling guest (pty poll and kin) used to
+      // spew one formatted stderr line per call, unbounded,
+      // paying args formatting and a readStr attempt each time.
+      // The x100000 milestone below keeps a hot stub visible.
+      if (cnt === 1) {
+        let extra=""; try { const a0=Number(args[0]), a1=Number(args[1]);
           if (a0>0 && a1>0 && a1<4096) extra=" path="+JSON.stringify(readStr(a0,a1));
         } catch(e) {}
-        writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n"); }
+        writeErr("[stub#"+cnt+"] " + n + " args=" + args.map(String).join(",") + extra + "\n");
+      }
       if (cnt % 100000 === 0 && cnt>0) writeErr("[stub x" + cnt + "] " + n + "\n");
       // ENOSYS: a stub answering -1 with whatever errno an
       // earlier call left behind sends the guest chasing the
