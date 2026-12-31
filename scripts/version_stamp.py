@@ -18,6 +18,9 @@ what actually ran; a backend from anywhere else stamps its own
 basename rather than a pin it may not be. heap_mb is the
 SA_HEAP_MB the backend was invoked with, or its 256 default
 spelled out, so the .bss arena size is on the artifact too.
+A SA_HEAP_MB outside the documented 4..8192 MiB dies here
+loudly instead of stamping a size no arena ever had -- or,
+with a quote in it, breaking the note's .asciz at link time.
 
 scripts/split_units.py links the note object in separate mode,
 compile.sh in single-file mode, and both spell the stamp through
@@ -51,8 +54,13 @@ def backend_pin(backend):
 
 def stamp_string(here, backend):
     heap_mb = os.environ.get("SA_HEAP_MB") or "256"
+    if not re.fullmatch(r"[0-9]+", heap_mb) \
+            or not 4 <= int(heap_mb) <= 8192:
+        sys.exit("version_stamp: SA_HEAP_MB %r is not a heap "
+                 "size in MiB (4..8192)" % heap_mb)
     return "ocaml-sa %s backend=%s heap_mb=%s" % (
-        frontend_version(here), backend_pin(backend), heap_mb)
+        frontend_version(here), backend_pin(backend),
+        str(int(heap_mb)))
 
 
 def note_asm(stamp):

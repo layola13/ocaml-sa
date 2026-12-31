@@ -22,7 +22,10 @@ Pinned, 2026-12-31:
   or unreadable falls back to unknown, never raises;
 - backend_pin: abspath split, reversed scan, ocaml-sci-(.+)$
   anchored, basename-or-unknown fallback;
-- stamp_string: SA_HEAP_MB or 256, the exact one-line format;
+- stamp_string: SA_HEAP_MB or 256, the exact one-line format,
+  and the heap guard -- digits only, 4..8192, loud exit naming
+  the value, normalized spelling (an unguarded stamp carried
+  abc/3/8193 and quote-bearing values into the .asciz rc0);
 - note_asm: desc is stamp plus NUL, section line with alloc
   flag and @note, align 4 three times, namesz 9, descsz from
   len(desc), NT_VERSION 1, asciz name and stamp in order;
@@ -95,8 +98,15 @@ check("backend_pin basename-or-unknown fallback exact",
 check("stamp_string heap default and one-line format exact",
       'heap_mb = os.environ.get("SA_HEAP_MB") or "256"' in code
       and 'return "ocaml-sa %s backend=%s heap_mb=%s" % (' in code
+      and "str(int(heap_mb)))" in code
       and src.count('"256"') == 1
-      and src.count("SA_HEAP_MB") == 2)
+      and src.count("SA_HEAP_MB") == 4)
+check("stamp_string heap guard digits, range, loud exit exact",
+      'if not re.fullmatch(r"[0-9]+", heap_mb) \\' in code
+      and "or not 4 <= int(heap_mb) <= 8192:" in code
+      and 'sys.exit("version_stamp: SA_HEAP_MB %r is not a heap "' in code
+      and code.index('if not re.fullmatch(r"[0-9]+", heap_mb) \\')
+      < code.index('return "ocaml-sa %s backend=%s heap_mb=%s" % ('))
 check("note_asm desc is stamp plus NUL",
       'desc = stamp.encode() + b"\\0"' in code)
 check("note_asm section line alloc flag and @note exact",
