@@ -63,7 +63,7 @@ messages through it (120s default timeout, timeoutMs query override).
 The worker flushes OPFS persist queue on the error path too, and the
 exit message's linearMiB is read after main (linearBeforeMiB keeps
 the pre-main snapshot). Self-test:
-node scripts/wasm-browser/gate.test.mjs (65 checks).
+node scripts/wasm-browser/gate.test.mjs (67 checks).
 
 Worker protocol (browser-worker-protocol-static, 2026-12-30):
 protocol.mjs is the main-thread message boundary — every message
@@ -167,7 +167,7 @@ capped (1M chars), makeGate options are exact too (a typo'd expct
 refused instead of silently dropping the banner check), an OPFS flushError on the error path surfaces in
 the verdict instead of vanishing, and index.html truncates its log
 lines the same way. Self-test:
-node scripts/wasm-browser/gate.test.mjs (65 checks).
+node scripts/wasm-browser/gate.test.mjs (67 checks).
 
 Fetch/import (browser-fetch-static, 2026-12-30): fetch.mjs is the
 wasm acquisition boundary. The worker used to check resp.ok only,
@@ -300,14 +300,18 @@ verdict always let through, and non-Error throws no longer print
 "refused: undefined". index.html is now thin wiring supplying the
 real DOM/Worker/timers, with a body-text fallback if even the log
 element is missing. Self-test:
-node scripts/wasm-browser/main.test.mjs (52 checks). Every log
+node scripts/wasm-browser/main.test.mjs (55 checks). Every log
 line is single-lined at the emit funnel, the DOM sink and
 index.html's fallback (browser-log-line-forge-shape): gate
 reasons embed worker error/flushError text raw and
 formatMessage's JSON.stringify leaves U+0085/U+2028/U+2029
 unescaped, so a boundary plus BROWSER_OK inside either used to
 forge a standalone green line behind the real BROWSER_FAIL for
-splitlines() readers. startProbe
+splitlines() readers. Error text is bounded too
+(browser-error-text-bound-shape): gate error/flushError reasons,
+errText and every emitted line truncate with the original length
+noted, so a spewing throw cannot grow the page past the log cap
+behind the forced verdict. startProbe
 options are exact too (browser-main-options-loud): a typo'd
 workerURL/maxLogLine used to destructure away and start with the
 default worker URL / log cap, null threw a raw TypeError and an

@@ -148,6 +148,23 @@ check("error flushError surfaces in the verdict", (() => {
     persisted: 1, flushError: "OPFS quota" });
   return !v.ok && v.reasons.join().includes("OPFS quota");
 })());
+// Error text is bounded like guest output: a spewing throw used
+// to embed raw into the verdict reasons and grow the page past
+// every cap; head and original length stay on the record.
+check("huge worker error message bounded in verdict", (() => {
+  const v = version().feed({ type: "error",
+    message: "boom " + "x".repeat(100000) });
+  return !v.ok && v.reasons[0].length < 600 &&
+    v.reasons[0].startsWith("worker error: boom ") &&
+    v.reasons[0].includes("truncated 100005 chars");
+})());
+check("huge flushError bounded in verdict", (() => {
+  const v = version().feed({ type: "error", message: "boom",
+    persisted: 1, flushError: "quota " + "y".repeat(100000) });
+  const r = v.reasons.find((s) => s.includes("flush"));
+  return !v.ok && r && r.length < 600 &&
+    r.includes("truncated 100006 chars");
+})());
 check("error with empty message still fails naming malformed",
   version().feed({ type: "error", message: "" }).reasons.join()
     .includes("malformed"));

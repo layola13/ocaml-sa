@@ -364,6 +364,34 @@ check("singleLine flattens every line boundary",
     el.textContent === "a BROWSER_OK\n");
 }
 
+// Error text and emitted lines are bounded, not just formatted
+// worker messages: a spewing throw or error filename used to
+// grow the DOM past the line-count cap behind the forced verdict.
+check("errText bounds a spewing throw",
+  errText(new Error("x".repeat(100000))).length < 600 &&
+  errText(new Error("x".repeat(100000)))
+    .includes("truncated 100000 chars"));
+{
+  const env = fakeEnv();
+  startProbe(env);
+  env.FakeWorker.last.onmessage({ data: { type: "error",
+    message: "boom " + "x".repeat(100000),
+    flushError: "quota " + "y".repeat(100000) } });
+  check("huge error verdict line bounded",
+    env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+    env.lines.at(-1).length < 2200 &&
+    env.lines.at(-1).includes("truncated"));
+}
+{
+  const env = fakeEnv();
+  startProbe(env);
+  env.FakeWorker.last.onerror({ message: "boom",
+    filename: "f".repeat(100000), lineno: 1 });
+  check("huge error filename line bounded",
+    env.lines.every((l) => l.length < 2200) &&
+    env.lines.at(-1).startsWith("BROWSER_FAIL"));
+}
+
 console.log(bad ? `main.test FAIL ${bad}/${n}` :
   `main.test ok ${n}/${n}`);
 process.exit(bad ? 1 : 0);

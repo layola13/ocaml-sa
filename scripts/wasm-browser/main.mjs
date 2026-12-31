@@ -46,6 +46,15 @@ import { parseProbeQuery } from "./query.mjs";
 
 export const MAX_LOG_LINES = 2000;
 const MAX_LINE_CHARS = 500;
+// The emit funnel bounds every line, not just formatted worker
+// messages: a verdict reason, an error filename or a startup
+// failure carrying unbounded text used to grow the DOM past the
+// line-count cap (the verdict is forced through it). 2000 leaves
+// room for the gate's two bounded error reasons plus the marker.
+const MAX_EMIT_CHARS = 2000;
+const boundChars = (s, max) => s.length > max
+  ? s.slice(0, max) + "...[truncated " + s.length + " chars]"
+  : s;
 
 function refuse(message, cause) {
   const e = new Error("browser main: " + message);
@@ -67,13 +76,19 @@ export function singleLine(s) {
 }
 
 // Error text that never reads "undefined": worker error events and
-// non-Error throws both land here.
+// non-Error throws both land here. Bounded like every other log
+// text: failStart/onerror reasons and index.html's fallback embed
+// this raw, so a spewing throw must not grow the page unbounded.
 export function errText(e) {
-  if (e && typeof e.message === "string" && e.message) return e.message;
-  if (typeof e === "string" && e) return e;
-  if (e === null || e === undefined) return String(e);
-  try { return JSON.stringify(e) ?? String(e); }
-  catch { return String(e); }
+  let s;
+  if (e && typeof e.message === "string" && e.message) s = e.message;
+  else if (typeof e === "string" && e) s = e;
+  else if (e === null || e === undefined) s = String(e);
+  else {
+    try { s = JSON.stringify(e) ?? String(e); }
+    catch { s = String(e); }
+  }
+  return boundChars(s, MAX_LINE_CHARS);
 }
 
 // Log sink over a DOM-ish element. A missing or wrong-shaped element
@@ -102,10 +117,7 @@ export function formatMessage(data) {
     line = undefined;
   }
   if (line === undefined) line = String(data);
-  return line.length > MAX_LINE_CHARS
-    ? line.slice(0, MAX_LINE_CHARS) +
-      "...[truncated " + line.length + " chars]"
-    : line;
+  return boundChars(line, MAX_LINE_CHARS);
 }
 
 const START_PROBE_OPTIONS = ["search", "log", "WorkerCtor",
@@ -164,7 +176,7 @@ export function startProbe(options = {}) {
       return;
     }
     lines++;
-    log(singleLine(line));
+    log(boundChars(singleLine(line), MAX_EMIT_CHARS));
   };
 
   let worker = null, timer = null, verdict = null, stopped = false;

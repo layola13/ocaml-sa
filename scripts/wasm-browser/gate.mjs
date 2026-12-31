@@ -65,6 +65,16 @@ const show = (v) => {
   const s = JSON.stringify(v);
   return s === undefined ? String(v) : s.slice(0, 80);
 };
+// Error text is bounded like guest output: message/flushError used
+// to embed raw into the verdict reasons, so a spewing throw (a
+// 5M-char message) grew the page unbounded behind the forced
+// verdict line, past every output/log cap. The head and the
+// original length stay on the record.
+const MAX_ERROR_CHARS = 500;
+const bounded = (s) => s.length > MAX_ERROR_CHARS
+  ? s.slice(0, MAX_ERROR_CHARS) +
+    "...[truncated " + s.length + " chars]"
+  : s;
 
 export function makeGate(options = {}) {
   // Exact option shapes: a typo'd field (expct for expect) used to
@@ -170,7 +180,7 @@ export function makeGate(options = {}) {
           if (typeof msg.message !== "string" || msg.message.length === 0)
             reasons.push("worker error with malformed message: " +
               show(msg.message));
-          else reasons.push("worker error: " + msg.message);
+          else reasons.push("worker error: " + bounded(msg.message));
           if (msg.persisted !== undefined && !isCount(msg.persisted))
             reasons.push("error.persisted must be a non-negative " +
               "integer, got " + show(msg.persisted));
@@ -188,7 +198,8 @@ export function makeGate(options = {}) {
                 msg.flushError.length === 0)
               reasons.push("error.flushError malformed: " +
                 show(msg.flushError));
-            else reasons.push("OPFS flush also failed: " + msg.flushError);
+            else reasons.push("OPFS flush also failed: " +
+              bounded(msg.flushError));
           }
           return fail(reasons);
         }
