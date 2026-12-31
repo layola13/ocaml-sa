@@ -135,11 +135,16 @@ function checkStart(start) {
 // Positive like gate.mjs: contract.mjs refuses byteLength <= 0
 // and a real memory is at least one 64KiB page, so a linearMiB
 // dep returning 0 is a broken reading, not a stage to post.
-const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
+// Whole pages: byteLength is a multiple of 65536, so linearMiB is
+// a multiple of 0.0625; a sub-page or fractional-page positive is
+// as impossible as 0 (contract.mjs enforces it at the source).
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) &&
+  v >= 0.0625 && Number.isInteger(v * 16);
 function checkMiB(v, where) {
   if (!isMiB(v))
     refuse(where + " linearMiB must be a finite positive " +
-      "number, got " + JSON.stringify(v));
+      "whole-page number (multiple of 0.0625MiB), got " +
+      JSON.stringify(v));
   return v;
 }
 

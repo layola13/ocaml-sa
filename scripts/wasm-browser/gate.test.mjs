@@ -322,5 +322,18 @@ check("one-page memory reading still passes", (() => {
     linearBeforeMiB: 0.0625 }).ok;
 })());
 
+check("instantiated with sub-page linearMiB fails naming whole-page", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  const v = g.feed({ type: "instantiated", linearMiB: 0.03 });
+  return !v.ok && v.reasons.join().includes("whole-page");
+})());
+check("instantiated with fractional-page linearMiB fails", (() => {
+  const g = version();
+  g.feed(opfsOk);
+  const v = g.feed({ type: "instantiated", linearMiB: 54.76 });
+  return !v.ok && v.reasons.join().includes("whole-page");
+})());
+
 console.log(`gate.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

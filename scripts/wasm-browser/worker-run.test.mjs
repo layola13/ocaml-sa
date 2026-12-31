@@ -402,5 +402,16 @@ for (const [name, makeFs] of [
     env.posted.at(-1).message.includes("positive"));
 }
 
+for (const badMiB of [0.03, 54.76]) {
+  // Sub-page and fractional-page readings are as impossible as 0:
+  // terminal error naming whole-page, guest never runs.
+  const env = fakeEnv({ linearMiB: () => badMiB });
+  const r = env.runner();
+  await r.onmessage({ data: start });
+  check("non-whole-page linearMiB " + badMiB + " refuses, no guest",
+    types(env) === "opfs-ok,error" && env.calls.runMain === 0 &&
+    env.posted.at(-1).message.includes("whole-page"));
+}
+
 console.log(`worker-run.test ${n - bad}/${n}`);
 if (bad) process.exit(1);

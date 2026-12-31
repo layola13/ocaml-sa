@@ -56,7 +56,11 @@ const isCount = (v) => Number.isInteger(v) && v >= 0;
 // byteLength <= 0 buffer, and a real wasm memory is at least one
 // 64KiB page, so a 0 MiB reading is impossible evidence -- it used
 // to reconcile with itself (0 before, 0 after) and read BROWSER_OK.
-const isMiB = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
+// Whole pages: byteLength is a multiple of 65536, so linearMiB is
+// a multiple of 0.0625; a sub-page or fractional-page positive is
+// as impossible as 0 (contract.mjs enforces it at the source).
+const isMiB = (v) => typeof v === "number" && Number.isFinite(v) &&
+  v >= 0.0625 && Number.isInteger(v * 16);
 const show = (v) => {
   const s = JSON.stringify(v);
   return s === undefined ? String(v) : s.slice(0, 80);
@@ -140,7 +144,8 @@ export function makeGate(options = {}) {
             return fail(["instantiated before opfs-ok; stages out of order"]);
           if (!isMiB(msg.linearMiB))
             return fail(["instantiated.linearMiB must be a finite " +
-              "positive number, got " + show(msg.linearMiB)]);
+              "positive whole-page number " +
+              "(multiple of 0.0625MiB), got " + show(msg.linearMiB)]);
           state.instantiated = true;
           state.linearBeforeMiB = msg.linearMiB;
           return null;
@@ -195,7 +200,8 @@ export function makeGate(options = {}) {
           for (const k of ["linearMiB", "linearBeforeMiB"])
             if (!isMiB(msg[k]))
               reasons.push("exit." + k + " must be a finite " +
-                "positive number, got " + show(msg[k]));
+                "positive whole-page number " +
+              "(multiple of 0.0625MiB), got " + show(msg[k]));
           if (isMiB(msg.linearMiB) && isMiB(msg.linearBeforeMiB) &&
               msg.linearMiB < msg.linearBeforeMiB)
             reasons.push("exit.linearMiB " + msg.linearMiB +

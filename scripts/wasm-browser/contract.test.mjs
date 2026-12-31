@@ -110,6 +110,14 @@ check("linearMiB reads buffer", linearMiB(apiWith(() => 0, 2097152)) === 2);
 throws("missing memory refuses",
   () => linearMiB({ instance: { exports: { main: () => 0 } } }));
 throws("empty buffer refuses", () => linearMiB(apiWith(() => 0, 0)));
+// Whole pages only: a sub-page or fractional-page buffer is a
+// fake shape; one exact page is the smallest real reading.
+throws("100-byte buffer refuses, no fractional-page account",
+  () => linearMiB(apiWith(() => 0, 100)));
+throws("65537-byte buffer refuses, not a whole page count",
+  () => linearMiB(apiWith(() => 0, 65537)));
+check("one-page buffer reads 0.0625MiB",
+  linearMiB(apiWith(() => 0, 65536)) === 0.0625);
 throws("no instance refuses", () => linearMiB({ main: () => 0 }));
 throws("fractional byteLength refuses, no fake memory account",
   () => linearMiB({ instance: { exports: { main: () => 0,

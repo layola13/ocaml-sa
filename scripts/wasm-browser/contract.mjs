@@ -139,6 +139,13 @@ export function linearMiB(api) {
     refuse("api.instance.exports.memory.buffer is not a readable " +
       "non-empty buffer, got " +
       (buf ? String(buf.byteLength) : typeof buf));
+  // Whole pages only: wasm memory grows in 64KiB pages, so a
+  // 100-byte or 65537-byte buffer is a fake shape or the wrong
+  // object, and its fraction-of-a-page account is bogus evidence.
+  if (buf.byteLength % 65536 !== 0)
+    refuse("api.instance.exports.memory.buffer byteLength " +
+      buf.byteLength + " is not a whole number of 64KiB wasm " +
+      "pages; refusing a fractional-page memory account");
   return buf.byteLength / 1048576;
 }
 
