@@ -127,6 +127,39 @@ const okStages = (w) => {
     !env.lines.at(-1).includes("undefined"));
 }
 
+// Event property getters throwing (browser-main-event-getter-
+// funnel): ev.data / e.message / e.filename reads used to escape
+// the handlers raw -- no verdict, worker alive, timer armed.
+// Each now lands in the one-verdict funnel exactly once.
+{
+  const throwing = (prop) => {
+    const ev = {};
+    Object.defineProperty(ev, prop,
+      { get() { throw new Error(prop + " getter boom"); } });
+    return ev;
+  };
+  for (const [name, fire] of [
+    ["onmessage data getter", (w) => w.onmessage(throwing("data"))],
+    ["onmessageerror data getter",
+      (w) => w.onmessageerror(throwing("data"))],
+    ["onerror message getter", (w) => w.onerror(throwing("message"))],
+    ["onerror filename getter",
+      (w) => w.onerror({ message: "boom", ...{},
+        get filename() { throw new Error("filename getter boom"); } })],
+  ]) {
+    const env = fakeEnv();
+    const h = startProbe(env);
+    const w = env.FakeWorker.last;
+    let threw = false;
+    try { fire(w); } catch { threw = true; }
+    check(name + " fails with verdict, terminated once, timer cleared",
+      !threw && h.verdict && h.verdict.ok === false &&
+      env.lines.at(-1).startsWith("BROWSER_FAIL") &&
+      env.lines.at(-1).includes("getter boom") &&
+      w.terminated === 1 && env.timers[0].cleared);
+  }
+}
+
 // Formatting never kills the handler before the gate: BigInt and
 // circular payloads log and still get judged.
 {

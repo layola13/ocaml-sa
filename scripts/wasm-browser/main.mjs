@@ -56,7 +56,12 @@
 // (browser-main-log-throw-funnel). Emit now never throws: the
 // line is lost if the sink refuses it (there is no second sink),
 // but the gate still judges, the verdict still records on the
-// handle, and cleanup still runs exactly once.
+// handle, and cleanup still runs exactly once. The event
+// handlers read ev.data / e.message / e.filename outside any
+// funnel, so an event whose data/message/filename getter throws
+// escaped raw the same way -- no verdict, worker alive, timer
+// armed (browser-main-event-getter-funnel); those reads now land
+// in the one-verdict funnel too.
 import { makeGate } from "./gate.mjs";
 import { parseProbeQuery } from "./query.mjs";
 
@@ -306,15 +311,27 @@ export function startProbe(options = {}) {
   try {
     worker.onmessage = (ev) => {
       if (verdict) return;
-      emit(formatMessage(ev && ev.data));
-      feed(ev && ev.data);
+      let data;
+      try { data = ev && ev.data; }
+      catch (e) {
+        finish({ ok: false, marker: "BROWSER_FAIL",
+          reasons: ["worker message event refused: " + errText(e)] });
+        return;
+      }
+      emit(formatMessage(data));
+      feed(data);
     };
     worker.onerror = (e) => {
       if (verdict) return;
-      const where = e && e.filename
-        ? " at " + e.filename + ":" + (e.lineno ?? "?") : "";
-      const message = errText(e && e.message ? e :
-        "worker error event with no message") + where;
+      let message;
+      try {
+        const where = e && e.filename
+          ? " at " + e.filename + ":" + (e.lineno ?? "?") : "";
+        message = errText(e && e.message ? e :
+          "worker error event with no message") + where;
+      } catch (err) {
+        message = "worker error event refused: " + errText(err);
+      }
       emit("worker error: " + message);
       feed({ type: "error", message });
     };
@@ -326,8 +343,13 @@ export function startProbe(options = {}) {
     // with no verdict and no terminate.
     worker.onmessageerror = (e) => {
       if (verdict) return;
-      const message = "worker message could not be deserialized" +
-        (e && e.data !== undefined ? ": " + formatMessage(e.data) : "");
+      let message;
+      try {
+        message = "worker message could not be deserialized" +
+          (e && e.data !== undefined ? ": " + formatMessage(e.data) : "");
+      } catch (err) {
+        message = "worker messageerror event refused: " + errText(err);
+      }
       emit("worker messageerror: " + message);
       feed({ type: "error", message });
     };
