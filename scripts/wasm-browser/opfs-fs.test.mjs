@@ -209,6 +209,36 @@ for (const [name, over] of [["readStdin alone",
     && /supplied together/.test(err.message),
     "stdin pair exact " + name);
 }
+// ctx exact: malformed ctx refuses at construction by name (it
+// used to crash unnamed, or silently fall back: string umask to
+// 0o022, string terminal to truthy isatty). Optional callbacks
+// may be undefined (host.mjs passes them so); good shape passes.
+for (const [name, badCtx, re] of [
+    ["null", null, /ctx must be an object, got null/],
+    ["array", [], /ctx must be an object, got array/],
+    ["missing mem", { ...ctx, mem: undefined }, /not functions: mem/],
+    ["mem string", { ...ctx, mem: "x" }, /not functions: mem/],
+    ["missing writeOut", { ...ctx, writeOut: undefined },
+      /not functions: writeOut/],
+    ["sleepMs string", { ...ctx, sleepMs: "x" },
+      /not functions: sleepMs/],
+    ["winsize number", { ...ctx, winsize: 42 },
+      /not functions: winsize/],
+    ["umask string", { ...ctx, umask: "022" },
+      /not functions: umask/],
+    ["terminal string", { ...ctx, terminal: "yes" },
+      /ctx\.terminal must be a boolean/],
+    ["unknown key", { ...ctx, writeout: () => {} },
+      /ctx unknown keys: writeout/]]) {
+  let err = null;
+  try { new BrowserFs().externs(badCtx); } catch (e) { err = e; }
+  ok(err instanceof TypeError && re.test(err.message),
+    "ctx exact " + name);
+}
+eq(Object.keys(new BrowserFs().externs({ ...ctx,
+  readStdin: undefined, unreadStdin: undefined,
+  sleepMs: undefined, winsize: undefined, umask: undefined,
+  terminal: undefined })).length, 39, "ctx optional undefined passes");
 const ws = slot();
 eq(h.sa_term_winsize(1000001n, ws), 0n, "winsize status");
 eq(dv.getUint16(ws, true), 41, "winsize row u16@0");

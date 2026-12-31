@@ -372,6 +372,39 @@ export class BrowserFs {
   // same way the in-memory face does, or the browser guest's
   // umask would answer but shape nothing.
   externs(ctx) {
+    // Ctx exact: this overlay replaces the FS externs wholesale,
+    // so a malformed ctx is the only gate left. Unchecked, null
+    // crashed unnamed in destructuring, an array/missing/string
+    // callback was accepted to fail unnamed at first guest call,
+    // a string umask silently fell back to 0o022 (the caller's
+    // mask shaping nothing, no error), and a string terminal
+    // answered isatty by truthiness. host.mjs passes exactly the
+    // keys below, optional ones possibly undefined.
+    if (!ctx || typeof ctx !== "object" || Array.isArray(ctx))
+      throw new TypeError("opfs-fs externs: ctx must be an object, got " +
+        (ctx === null ? "null" : Array.isArray(ctx) ? "array"
+          : typeof ctx));
+    const CTX_REQUIRED = ["mem", "readStr", "readBytes", "allocDesc",
+      "setErrno", "writeOut", "writeErr"];
+    const CTX_OPTIONAL = ["readStdin", "unreadStdin", "sleepMs",
+      "winsize", "umask"];
+    // readStdin/unreadStdin types are the pair check below.
+    const ctxBad = CTX_REQUIRED.filter((k) => typeof ctx[k] !== "function")
+      .concat(CTX_OPTIONAL.filter((k) => k !== "readStdin"
+        && k !== "unreadStdin" && ctx[k] !== undefined
+        && typeof ctx[k] !== "function"));
+    if (ctxBad.length)
+      throw new TypeError("opfs-fs externs: ctx callbacks not " +
+        "functions: " + ctxBad.join(", "));
+    if (ctx.terminal !== undefined && typeof ctx.terminal !== "boolean")
+      throw new TypeError("opfs-fs externs: ctx.terminal must be a " +
+        "boolean, got " + typeof ctx.terminal);
+    const ctxUnknown = Object.keys(ctx).filter((k) =>
+      !CTX_REQUIRED.includes(k) && !CTX_OPTIONAL.includes(k)
+      && k !== "terminal");
+    if (ctxUnknown.length)
+      throw new TypeError("opfs-fs externs: ctx unknown keys: " +
+        ctxUnknown.join(", "));
     const { readStr, readBytes, allocDesc, setErrno } = ctx;
     const fail = (e) => { setErrno(e); return 1n; };       // status
     const nfail = (e) => -e;                               // neg-errno i32
