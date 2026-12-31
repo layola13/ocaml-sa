@@ -21,6 +21,11 @@ spelled out, so the .bss arena size is on the artifact too.
 A SA_HEAP_MB outside the documented 4..8192 MiB dies here
 loudly instead of stamping a size no arena ever had -- or,
 with a quote in it, breaking the note's .asciz at link time.
+The other two fields get the same treatment: a missing or
+empty VERSION, or a version/backend name that is not one
+safe token, dies loudly instead of stamping unknown or
+letting a quote or newline in a directory name break (or
+inject into) the note's .asciz.
 
 scripts/split_units.py links the note object in separate mode,
 compile.sh in single-file mode, and both spell the stamp through
@@ -35,21 +40,40 @@ import re
 import sys
 
 
+# One safe token: no whitespace to split the stamp's fields, no
+# quote/backslash/control to break the .asciz, at least one
+# alphanumeric so "." or ".." cannot pose as provenance.
+FIELD_RE = r"(?=.*[A-Za-z0-9])[A-Za-z0-9._+-]+"
+
+
 def frontend_version(here):
+    path = os.path.join(here, "VERSION")
     try:
-        with open(os.path.join(here, "VERSION")) as f:
-            return f.read().strip() or "unknown"
-    except OSError:
-        return "unknown"
+        with open(path) as f:
+            version = f.read().strip()
+    except OSError as e:
+        sys.exit("version_stamp: cannot read VERSION at %s: %s"
+                 % (path, e))
+    if not re.fullmatch(FIELD_RE, version):
+        sys.exit("version_stamp: VERSION %r at %s is not one "
+                 "safe token" % (version, path))
+    return version
 
 
 def backend_pin(backend):
     parts = os.path.abspath(backend).split(os.sep)
+    pin = None
     for part in reversed(parts):
         m = re.match(r"ocaml-sci-(.+)$", part)
         if m:
-            return m.group(1)
-    return os.path.basename(backend) or "unknown"
+            pin = m.group(1)
+            break
+    if pin is None:
+        pin = os.path.basename(backend)
+    if not re.fullmatch(FIELD_RE, pin):
+        sys.exit("version_stamp: backend %r gives pin %r, not "
+                 "one safe token" % (backend, pin))
+    return pin
 
 
 def stamp_string(here, backend):

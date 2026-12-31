@@ -18,10 +18,16 @@ Pinned, 2026-12-31:
 - shebang and the docstring's load-bearing claims (alloc note
   section, readelf/strings discovery, VERSION as the frontend
   number, pin read off the resolved backend path, 256 default);
-- frontend_version: reads VERSION under --here, strips, empty
-  or unreadable falls back to unknown, never raises;
+- frontend_version: reads VERSION under --here, strips, and a
+  missing/empty/non-token VERSION dies loud naming the path
+  (red probe 2026-12-31: unknown stamp rc0, quote+newline in
+  VERSION injected a line into the note .asciz rc0);
 - backend_pin: abspath split, reversed scan, ocaml-sci-(.+)$
-  anchored, basename-or-unknown fallback;
+  anchored, basename fallback, and a pin/basename that is not
+  one safe token dies loud (ocaml-sci-a"b c broke .asciz and
+  split the stamp fields rc0; backend=/ stamped unknown);
+- FIELD_RE: one safe token, alphanumeric required, no
+  whitespace/quote/backslash/control;
 - stamp_string: SA_HEAP_MB or 256, the exact one-line format,
   and the heap guard -- digits only, 4..8192, loud exit naming
   the value, normalized spelling (an unguarded stamp carried
@@ -82,19 +88,33 @@ check("imports exact, no extras",
       [l for l in code if l.startswith(("import ", "from "))]
       == ["import argparse", "import os", "import re",
           "import sys"])
-check("frontend_version reads VERSION, strips, unknown fallback",
-      'with open(os.path.join(here, "VERSION")) as f:' in code
-      and 'return f.read().strip() or "unknown"' in code
-      and "except OSError:" in code
-      and code.count('return "unknown"') == 1)
+check("frontend_version reads VERSION, strips, loud on bad shape",
+      'path = os.path.join(here, "VERSION")' in code
+      and "with open(path) as f:" in code
+      and "version = f.read().strip()" in code
+      and "except OSError as e:" in code
+      and 'sys.exit("version_stamp: cannot read VERSION at %s: %s"' in code
+      and "if not re.fullmatch(FIELD_RE, version):" in code
+      and 'sys.exit("version_stamp: VERSION %r at %s is not one "' in code
+      and "return version" in code
+      and not any('"unknown"' in l for l in code))
+check("FIELD_RE one safe token, alphanumeric required",
+      'FIELD_RE = r"(?=.*[A-Za-z0-9])[A-Za-z0-9._+-]+"' in code
+      and src.count("FIELD_RE") == 3)
 check("backend_pin reversed scan and anchored regex exact",
       "parts = os.path.abspath(backend).split(os.sep)" in code
       and "for part in reversed(parts):" in code
       and 'm = re.match(r"ocaml-sci-(.+)$", part)' in code
-      and "return m.group(1)" in code
+      and "pin = m.group(1)" in code
       and src.count("ocaml-sci-(") == 1)
-check("backend_pin basename-or-unknown fallback exact",
-      'return os.path.basename(backend) or "unknown"' in code)
+check("backend_pin basename fallback, loud on non-token pin",
+      "if pin is None:" in code
+      and "pin = os.path.basename(backend)" in code
+      and "if not re.fullmatch(FIELD_RE, pin):" in code
+      and 'sys.exit("version_stamp: backend %r gives pin %r, not "' in code
+      and "return pin" in code
+      and code.index("if not re.fullmatch(FIELD_RE, pin):")
+      < code.index("return pin"))
 check("stamp_string heap default and one-line format exact",
       'heap_mb = os.environ.get("SA_HEAP_MB") or "256"' in code
       and 'return "ocaml-sa %s backend=%s heap_mb=%s" % (' in code
