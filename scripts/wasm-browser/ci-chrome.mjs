@@ -200,14 +200,29 @@ async function pageTarget(port, deadline, child, chromeErr) {
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
+// One evaluate attempt. Transport failures (timeout, websocket
+// error/close) are tagged cdpTransport so the caller can retry
+// them until the deadline; a page-side throw or a non-string
+// result is definitive and carries no tag.
 function cdpEvaluate(wsUrl, expression, timeoutMs) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(v);
+    };
+    const transport = (message) =>
+      done(reject, Object.assign(new Error(message),
+        { cdpTransport: true }));
     const timer = setTimeout(() => {
+      // Settle before closing: close() fires onerror/onclose,
+      // which must not overwrite the timeout as the reason.
+      transport("CDP evaluate timed out after " + timeoutMs + "ms");
       try { ws.close(); } catch { /* verdict stands */ }
-      reject(new Error("CDP evaluate timed out"));
     }, timeoutMs);
-    const done = (fn, v) => { clearTimeout(timer); fn(v); };
     ws.onopen = () => ws.send(JSON.stringify({ id: 1,
       method: "Runtime.evaluate",
       params: { expression, returnByValue: true } }));
@@ -216,7 +231,6 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       try { msg = JSON.parse(String(ev.data)); }
       catch { return; }
       if (msg.id !== 1) return;
-      try { ws.close(); } catch { /* verdict stands */ }
       const result = msg.result && msg.result.result;
       if (msg.result && msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
@@ -226,9 +240,13 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       else
         done(reject, new Error("page evaluate returned " +
           describeValue(result && result.type)));
+      try { ws.close(); } catch { /* verdict stands */ }
     };
-    ws.onerror = () =>
-      done(reject, new Error("CDP websocket error"));
+    ws.onerror = () => transport("CDP websocket error");
+    // A clean close with no reply fires neither onmessage nor
+    // onerror; without this the attempt rides out its timer.
+    ws.onclose = () =>
+      transport("CDP websocket closed before a reply");
   });
 }
 
@@ -260,6 +278,7 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
     const page = await pageTarget(port, deadline, child,
       () => chromeErr);
     let lastLog = "";
+    let lastTransportError = "";
     while (Date.now() < deadline) {
       if (child.exitCode !== null) {
         await drainStderr(child);
@@ -267,15 +286,40 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
           " before a verdict; page log tail: " + logTail(lastLog) +
           "; chrome stderr tail: " + logTail(chromeErr));
       }
-      lastLog = await cdpEvaluate(page.webSocketDebuggerUrl,
-        "document.getElementById('log')?.textContent ?? ''",
-        Math.max(1000, deadline - Date.now()));
+      try {
+        // Per-attempt cap, same shape as pageTarget: one
+        // evaluate used to get the whole remaining deadline
+        // (plus a 1000ms floor past it), so a websocket that
+        // accepts and never answers hid a chrome exit for the
+        // full timeout and then rejected raw, with no code and
+        // no tails (red probe 2026-12-31: exit at 0.3s unseen
+        // past 20s at timeoutMs=30000). Capping the attempt
+        // lets the loop recheck exit and deadline; a page main
+        // thread busy compiling just answers a later attempt.
+        const attemptMs = Math.max(1,
+          Math.min(2000, deadline - Date.now()));
+        lastLog = await cdpEvaluate(page.webSocketDebuggerUrl,
+          "document.getElementById('log')?.textContent ?? ''",
+          attemptMs);
+        lastTransportError = "";
+      } catch (e) {
+        if (!e || !e.cdpTransport)
+          refuse(String(e && e.message || e) +
+            "; page log tail: " + logTail(lastLog) +
+            "; chrome stderr tail: " + logTail(chromeErr));
+        lastTransportError = e.message;
+      }
       const verdict = verdictFromLog(lastLog);
       if (verdict) return { ...verdict, log: lastLog };
-      await sleep(500);
+      await sleep(Math.max(0,
+        Math.min(500, deadline - Date.now())));
     }
     refuse("no BROWSER_OK/BROWSER_FAIL within " + timeoutMs +
-      "ms; page log tail: " + logTail(lastLog));
+      "ms" + (lastTransportError
+        ? "; last CDP evaluate error: " + lastTransportError
+        : "") +
+      "; page log tail: " + logTail(lastLog) +
+      "; chrome stderr tail: " + logTail(chromeErr));
   } finally {
     try { child.kill("SIGKILL"); } catch { /* already gone */ }
     try {

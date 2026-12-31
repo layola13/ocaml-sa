@@ -6,6 +6,7 @@
 import { parseChromeGateArgs, verdictFromLog, logTail,
   runChromeGate, DEFAULT_TIMEOUT_MS } from "./ci-chrome.mjs";
 import fs from "fs";
+import http from "http";
 import net from "net";
 import os from "os";
 import path from "path";
@@ -192,6 +193,85 @@ try {
     for (const s of sockets) s.destroy();
     stall.close();
     fs.rmSync(stallDir, { recursive: true, force: true });
+  }
+}
+
+// Same shape one step later (ci-chrome-cdp-evaluate-attempt-cap):
+// /json/list answers, but the page websocket accepts and never
+// replies. One evaluate used to get the whole remaining deadline,
+// so a chrome exit during the stall stayed unseen for the full
+// timeout and the gate then rejected raw -- no code, no tails.
+// The fake chrome's CDP HTTP server names a stall websocket; the
+// gate must refuse by name near timeoutMs carrying the last
+// evaluate error, and an exit during the stall must be seen.
+{
+  const sockets = new Set();
+  const stall = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+  });
+  await new Promise((r) => stall.listen(0, "127.0.0.1", r));
+  const wsPort = stall.address().port;
+  const cdpHttp = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const evalDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-eval-"));
+  try {
+    const writePort = "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\n";
+    const sleeper = path.join(evalDir, "fake-chrome-sleep.sh");
+    fs.writeFileSync(sleeper, writePort + "sleep 30\n");
+    fs.chmodSync(sleeper, 0o755);
+    let t0 = Date.now(), stallMsg = "", stallCode = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: sleeper, timeoutMs: 2000 });
+    } catch (e) { stallMsg = e.message; stallCode = e.code; }
+    const stallMs = Date.now() - t0;
+    ok(stallCode === "SA_BROWSER_CI_CHROME" &&
+       stallMsg.includes("no BROWSER_OK/BROWSER_FAIL") &&
+       stallMsg.includes("last CDP evaluate error"),
+      "stalled evaluate refuses by name with cause, got " +
+      stallMsg);
+    ok(stallMs < 6000,
+      "stalled evaluate refuses near deadline, took " +
+      stallMs + "ms");
+    const exiter = path.join(evalDir, "fake-chrome-exit.sh");
+    fs.writeFileSync(exiter, writePort +
+      "printf '%s\\n' 'fake chrome: dying during eval' >&2\n" +
+      "sleep 0.3\nexit 3\n");
+    fs.chmodSync(exiter, 0o755);
+    t0 = Date.now();
+    let exitMsg = "", exitCode3 = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: exiter, timeoutMs: 30000 });
+    } catch (e) { exitMsg = e.message; exitCode3 = e.code; }
+    const exitMs = Date.now() - t0;
+    ok(exitCode3 === "SA_BROWSER_CI_CHROME" &&
+       exitMsg.includes("chrome exited rc=3") &&
+       exitMsg.includes("dying during eval"),
+      "exit during evaluate stall seen as exited, got " +
+      exitMsg);
+    ok(exitMs < 10000,
+      "exit during evaluate stall not waited out, took " +
+      exitMs + "ms");
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    stall.close();
+    cdpHttp.close();
+    fs.rmSync(evalDir, { recursive: true, force: true });
   }
 }
 
