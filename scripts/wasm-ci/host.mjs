@@ -1671,6 +1671,33 @@ export function makeOcamlSaHost(getApi, opts = {}) {
     if (fsBad.length)
       throw new TypeError("makeOcamlSaHost: opts.makeFs externs not functions: " +
         fsBad.join(", "));
+    // Keys are exact too: the table replaces the in-memory FS, so
+    // its keys are the FS externs (the opfs-fs overlay set). A
+    // typo'd key (sa_stattt) used to install silently while the
+    // guest kept the in-memory FS/stub for the real extern --
+    // files never persisted, no error; an unknown key rode into
+    // the host table; a non-FS key (sys_exit) overwrote a real
+    // host exit; __proto__ rewrote the host prototype through
+    // Object.assign. A future FS extern joins this list loudly,
+    // like OPT_FIELDS above.
+    const FS_KEYS = ["sa_std_fs_exists", "sa_fs_create_dir_mode",
+      "sa_fs_remove_dir", "sa_std_fs_remove", "sa_fs_rename",
+      "sa_fs_set_times_ms", "sa_std_fs_canonicalize", "sa_fs_symlink",
+      "sa_fs_hard_link", "sa_std_fs_read_link",
+      "sa_std_fs_read_dir_entries", "sa_fs_dir_entries_len",
+      "sa_fs_dir_entries_entry", "sa_stat", "sa_lstat", "sa_fstat",
+      "sa_access", "sa_chmod", "sa_fchmod", "sa_std_fs_open_options",
+      "sa_fd_read", "sa_fd_write", "sa_fd_close",
+      "sa_std_fs_file_seek", "sa_fs_file_truncate", "sa_fs_file_sync",
+      "sa_std_fd_dup_raw", "sa_dup2", "sa_fcntl", "sa_pipe",
+      "sa_env_current_dir", "sa_env_set_current_dir",
+      "sa_std_fd_is_terminal", "sa_term_winsize", "sa_ioctl",
+      "sa_term_epoll_create", "sa_term_epoll_ctl",
+      "sa_term_epoll_wait", "sa_term_epoll_close"];
+    const fsUnknown = fsKeys.filter((k) => !FS_KEYS.includes(k));
+    if (fsUnknown.length)
+      throw new TypeError("makeOcamlSaHost: opts.makeFs unknown externs: " +
+        fsUnknown.join(", ") + " (FS externs: " + FS_KEYS.join("/") + ")");
     Object.assign(host, fsTable);
   }
 

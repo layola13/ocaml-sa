@@ -56,6 +56,16 @@ throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => "sa_stat" }), "makeFs st
 throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stat: 42 }) }), "makeFs non-function extern");
 throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stat: () => 0n, junk: 1 }) }), "makeFs mixed junk value");
 throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: 0, sa_stat: () => 0n }) }), "makeFs _errno data field");
+// makeFs keys are exact FS externs: a typo'd key used to install
+// silently while the guest kept the in-memory FS for the real
+// extern, a non-FS key overwrote a host exit, __proto__ rewrote
+// the host prototype through Object.assign.
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stattt: () => 0n }) }), "makeFs typo key");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ evil: () => 0n }) }), "makeFs unknown key");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sys_exit: () => 0n }) }), "makeFs non-FS overwrite");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ sa_stat: () => 0n, sa_time_unix_ns: () => 0n }) }), "makeFs mixed non-FS key");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ ["__proto__"]: () => 0n }) }), "makeFs proto key");
+throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: () => 0 }) }), "makeFs _errno function key");
 {
   // Good shape still overrides the in-memory FS wholesale.
   const marker = () => 777n;
@@ -1465,7 +1475,7 @@ throws(() => makeOcamlSaHost(fakeApi(), { makeFs: () => ({ _errno: 0, sa_stat: (
 // the n/n summary silently (red probe 2026-12-31: entry
 // 85 -> 84 still exited 0; the browser tests pin counts
 // via README, these three had no pin anywhere).
-const EXPECTED_CHECKS = 1337;
+const EXPECTED_CHECKS = 1343;
 if (n !== EXPECTED_CHECKS)
   throw new Error("check count " + n + " != EXPECTED_CHECKS "
     + EXPECTED_CHECKS);
