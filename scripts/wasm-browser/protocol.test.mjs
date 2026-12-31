@@ -239,5 +239,72 @@ throws("markDone while idle refuses", () => makeWorkerProtocol().markDone());
     r.start.winsize.cols === 999999 && p.winsize().cols === 120);
 }
 
+// Refusal messages format the refused value through a
+// never-throwing bounded funnel
+// (browser-protocol-refuse-value-format-funnel): bare
+// JSON.stringify on a BigInt/circular winsize col, URL, argv
+// element or terminal (or a throwing toJSON) used to throw raw
+// with no SA_BROWSER_PROTOCOL code and mask the refusal, a Symbol
+// read as got undefined (null nested in argv), and a huge
+// unknown-field key, URL, scheme, argv or message type entered
+// the message unbounded.
+{
+  const circ = {}; circ.self = circ;
+  const evil = { toJSON() { throw new Error("toJSON boom"); } };
+  const huge = "x".repeat(5000);
+  const refuses = (fn) => {
+    try { fn(); return null; }
+    catch (e) {
+      return e && e.code === "SA_BROWSER_PROTOCOL" ? e.message : null;
+    }
+  };
+  const coded = (name, fn) => check(name, refuses(fn) !== null);
+  const bounded = (name, fn) => {
+    const m = refuses(fn);
+    check(name, m !== null && m.length < 1000);
+  };
+  coded("winsize cols BigInt refuses coded",
+    () => validateWinsize({ cols: 10n, rows: 24 }));
+  coded("winsize cols circular refuses coded",
+    () => validateWinsize({ cols: circ, rows: 24 }));
+  coded("winsize cols throwing toJSON refuses coded",
+    () => validateWinsize({ cols: evil, rows: 24 }));
+  coded("winsize cols Symbol refuses coded, named not undefined",
+    () => validateWinsize({ cols: Symbol("c"), rows: 24 }));
+  bounded("winsize huge unknown key refuses bounded",
+    () => validateWinsize({ cols: 80, rows: 24, [huge]: 1 }));
+  coded("url BigInt refuses coded",
+    () => validateStart(start({ wasmUrl: 10n })));
+  coded("url circular refuses coded",
+    () => validateStart(start({ wasmUrl: circ })));
+  coded("url Symbol refuses coded, named not undefined",
+    () => validateStart(start({ wasmUrl: Symbol("u") })));
+  bounded("url huge whitespace string refuses bounded",
+    () => validateStart(start({ wasmUrl: "a b" + huge })));
+  bounded("url huge scheme refuses bounded",
+    () => validateStart(start({ wasmUrl: huge + ":x" })));
+  bounded("start huge unknown key refuses bounded",
+    () => validateStart(start({ [huge]: 1 })));
+  coded("argv BigInt element refuses coded",
+    () => validateStart(start({ argv: ["ococ", 10n] })));
+  coded("argv circular element refuses coded",
+    () => validateStart(start({ argv: ["ococ", circ] })));
+  check("argv Symbol element named, not null", (() => {
+    const m = refuses(() =>
+      validateStart(start({ argv: ["ococ", Symbol("a")] })));
+    return m !== null && m.includes('"symbol"') && !m.includes("null");
+  })());
+  bounded("argv huge control string refuses bounded",
+    () => validateStart(start({ argv: ["ococ", "\x01" + huge] })));
+  coded("terminal BigInt refuses coded",
+    () => validateStart(start({ terminal: 1n })));
+  coded("terminal circular refuses coded",
+    () => validateStart(start({ terminal: circ })));
+  coded("terminal Symbol refuses coded, named not undefined",
+    () => validateStart(start({ terminal: Symbol("t") })));
+  bounded("unknown type huge refuses bounded",
+    () => makeWorkerProtocol().handle({ type: huge }));
+}
+
 console.log(n - bad + "/" + n + " protocol checks passed");
 if (bad) process.exit(1);

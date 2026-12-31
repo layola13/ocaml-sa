@@ -104,7 +104,7 @@ opfsOk; main.mjs makeLogSink likewise accepted an array element.
 All three now refuse (gate: BROWSER_FAIL malformed; protocol:
 SA_BROWSER_PROTOCOL; main: SA_BROWSER_MAIN), good shapes
 unchanged.
-node scripts/wasm-browser/protocol.test.mjs (72 checks).
+node scripts/wasm-browser/protocol.test.mjs (91 checks).
 
 Probe query (browser-query-static, 2026-12-30): query.mjs is the
 main-thread boundary mirroring protocol.mjs — index.html no longer

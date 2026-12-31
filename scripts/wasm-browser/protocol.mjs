@@ -48,6 +48,15 @@
 // the call rewrote the protocol's size to unvalidated values
 // (999999x-5) with no winsize message. Internal size and the
 // returned start now hold separate copies.
+//
+// Refusal messages format the refused value through a
+// never-throwing bounded funnel
+// (browser-protocol-refuse-value-format-funnel): bare
+// JSON.stringify on a BigInt/circular winsize col, URL, argv
+// element or terminal (or a throwing toJSON) threw raw with no
+// SA_BROWSER_PROTOCOL code and masked the refusal, a Symbol read
+// as got undefined (null nested in argv), and a huge unknown-field
+// key, URL, scheme, argv or message type entered unbounded.
 export const DEFAULT_WINSIZE = Object.freeze({ cols: 80, rows: 24 });
 const MAX_WINSIZE = 10000;
 export const MAX_STDIN_QUEUE_BYTES = 262144;
@@ -59,13 +68,42 @@ function refuse(message) {
     { code: "SA_BROWSER_PROTOCOL" });
 }
 
+const MAX_DIAG_CHARS = 500;
+const boundChars = (s) => s.length > MAX_DIAG_CHARS
+  ? s.slice(0, MAX_DIAG_CHARS) + "...[truncated " + s.length + " chars]"
+  : s;
+
+// A refused value as bounded diagnostic text. Never throws:
+// bare JSON.stringify on a BigInt/circular winsize col, URL, argv
+// element or terminal (itself or nested, or a throwing toJSON)
+// used to escape as a raw TypeError with no SA_BROWSER_PROTOCOL
+// code, masking the refusal it was formatting; a Symbol read as
+// "got undefined", a Symbol argv element as null, and a huge
+// unknown-field key, URL, scheme, argv or message type entered
+// the message unbounded. The replacer names nested
+// BigInt/Symbol/function elements instead of throwing on the
+// first and nulling the rest (same caliber as contract.mjs /
+// host-glue.mjs).
+function describeValue(v) {
+  try {
+    if (typeof v === "bigint")
+      return boundChars(v.toString() + "n");
+    const s = JSON.stringify(v, (_k, val) =>
+      typeof val === "bigint" ? val.toString() + "n" :
+      typeof val === "symbol" || typeof val === "function"
+        ? typeof val : val);
+    if (s !== undefined) return boundChars(s);
+  } catch { /* fall through to the type name */ }
+  return typeof v;
+}
+
 export function validateWinsize(w, where = "winsize") {
   if (!w || typeof w !== "object" || Array.isArray(w))
     refuse(where + " must be an object, got " +
       (w === null ? "null" : Array.isArray(w) ? "array" : typeof w));
   for (const k of Object.keys(w))
     if (k !== "cols" && k !== "rows")
-      refuse(where + " has unknown field " + JSON.stringify(k) +
+      refuse(where + " has unknown field " + describeValue(k) +
         "; known: cols, rows (a typo would otherwise vanish " +
         "silently and the size would not be what was asked)");
   const out = {};
@@ -73,7 +111,7 @@ export function validateWinsize(w, where = "winsize") {
     const v = w[k];
     if (!Number.isInteger(v) || v < 1 || v > MAX_WINSIZE)
       refuse(where + "." + k + " must be an integer in 1.." +
-        MAX_WINSIZE + ", got " + JSON.stringify(v));
+        MAX_WINSIZE + ", got " + describeValue(v));
     out[k] = v;
   }
   return out;
@@ -95,13 +133,13 @@ function urlField(msg, k) {
   const v = msg[k];
   if (typeof v !== "string" || v.length === 0)
     refuse("start." + k + " must be a non-empty string, got " +
-      JSON.stringify(v));
+      describeValue(v));
   if (/[\s\x00-\x1f\x7f\u0085]/.test(v))
     refuse("start." + k + " must not contain whitespace or control " +
-      "characters, got " + JSON.stringify(v));
+      "characters, got " + describeValue(v));
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(v);
   if (scheme && !/^https?$/i.test(scheme[1]))
-    refuse("start." + k + " scheme " + JSON.stringify(scheme[1]) +
+    refuse("start." + k + " scheme " + describeValue(scheme[1]) +
       " refused; relative, http or https only");
   return v;
 }
@@ -109,7 +147,7 @@ function urlField(msg, k) {
 function exactFields(msg, known, where) {
   for (const k of Object.keys(msg))
     if (!known.has(k))
-      refuse(where + " has unknown field " + JSON.stringify(k) +
+      refuse(where + " has unknown field " + describeValue(k) +
         "; known: " + [...known].join(", ") +
         " (a typo would otherwise vanish silently)");
 }
@@ -122,15 +160,15 @@ export function validateStart(msg) {
         msg.argv.some((a) => typeof a !== "string") ||
         msg.argv[0].length === 0)
       refuse("start.argv must be a non-empty array of strings with a " +
-        "non-empty argv[0], got " + JSON.stringify(msg.argv));
+        "non-empty argv[0], got " + describeValue(msg.argv));
     if (msg.argv.some((a) => /[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(a)))
       refuse("start.argv must not contain control characters, got " +
-        JSON.stringify(msg.argv));
+        describeValue(msg.argv));
     argv = msg.argv.slice();
   }
   if (msg.terminal !== undefined && typeof msg.terminal !== "boolean")
     refuse("start.terminal must be a boolean, got " +
-      JSON.stringify(msg.terminal));
+      describeValue(msg.terminal));
   return {
     wasmUrl: urlField(msg, "wasmUrl"),
     glueUrl: urlField(msg, "glueUrl"),
@@ -209,7 +247,7 @@ export function makeWorkerProtocol() {
           return { kind: "start", start };
         }
         default:
-          refuse("unknown message type " + JSON.stringify(msg.type));
+          refuse("unknown message type " + describeValue(msg.type));
       }
     },
     markDone() {
