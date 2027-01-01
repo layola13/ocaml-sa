@@ -1,0 +1,65 @@
+// sa_utf8.rt -- SAUTF8 chain step (full-push shard2, renamed to avoid
+// shard7's R8): rewrite every raw byte >= 0x80 in a frontend-emitted
+// .sa file to the 4-char literal \xNN, between sla-frontend --dump-sa
+// and sart build-asm, under RT2SLA_P0=1 only (rt2sa.sh chains it).
+//
+// Root cause (frontend escaper, xiaomao's仓, not edited here): @const
+// utf8:"..." escapes <0x20 and 0x7f as \xNN but emits bytes >= 0x80
+// raw; sart reads .sa as UTF-8 text, fails, and misreports
+// ImportResolutionFailed cannot open '<file>.sa'. Any materialized
+// &[u8]/&str const containing >= 0x80 hits it (bob packed DATA/TIGHT).
+// Safe: all other SA text is ASCII and raw high bytes only occur
+// inside @const utf8 strings; sart decodes \xNN correctly (shard2:
+// packed probe stdout byte-identical to rattle-direct oracle).
+// Root fix belongs in the frontend escaper or sart byte-read; this
+// helper retires then. No Python, no proof.
+
+use std::env;
+use std::fs;
+use std::process;
+
+pub fn main() {
+    let mut args: Vec<String> = Vec::new();
+    for a in env::args() { args.push(a); }
+    if args.len() != 3 {
+        eprintln!("usage: sa_utf8 IN.sa OUT.sa");
+        process::exit(2);
+    }
+    let inp = args[1].clone();
+    let outp = args[2].clone();
+    let data = match fs::read(inp.as_str()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("rt2sa-sautf8: cannot read {}: {}", inp, e);
+            process::exit(1);
+        }
+    };
+    let hex = b"0123456789abcdef";
+    let mut out: Vec<u8> = Vec::new();
+    let mut escaped = 0i64;
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i];
+        if c >= 0x80 {
+            out.push(b'\\');
+            out.push(b'x');
+            out.push(hex[(c / 16) as usize]);
+            out.push(hex[(c % 16) as usize]);
+            escaped += 1;
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    match fs::write(outp.as_str(), &out) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("rt2sa-sautf8: cannot write {}: {}", outp, e);
+            process::exit(1);
+        }
+    }
+    eprintln!(
+        "rt2sa-sautf8: {} -> {} escaped={} bytes={}->{}",
+        inp, outp, escaped, data.len(), out.len()
+    );
+}

@@ -1,0 +1,247 @@
+# rt2sla B1 frontend fix via CI (2027-01-01).
+# B1: macro transcriber typed param `$y: f64` / `$y: Real` misreported
+# as fragment specifier; sole remaining error on conv_real/math_int/num
+# original chain (rt2sa REPORT.md tail). Local sla-frontend execution
+# blocked, so CI only. Pins: xiaomao-sla 37e8404, sart cc0653a,
+# rattle 3237c1496. Patch order consteval -> clusters -> b1 (all orders
+# apply-clean locally, verified by git apply --check only).
+# Chain per probe: assemble_rt -> rt2sla_rt --p0 -> frontend(patched)
+# --dump-sa -> sa_utf8 -> sart build-asm -> as/ld -> run, stdout cmp
+# byte-identical vs rattle-direct oracle built fresh in CI and vs the
+# stored oracle.out. No proof. Trigger: tag rt2sla-b1-probe-*.
+# Does not touch xiaomao repo or main.
+name: rt2sla-b1-probe
+
+on:
+  push:
+    tags: ["rt2sla-b1-probe-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rt2sla-b1-probe
+  cancel-in-progress: false
+
+env:
+  SLA_SHA: 37e84042bb4f5937682bed66d40e12015b7ff80a
+  SART_SHA: cc0653a24a95719e83ccb58dcd70f3b674ed0352
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_TAR_SHA256: 5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc
+
+jobs:
+  b1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: readings init
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/gate/logs"
+          echo "PROBE_SHA=$(git rev-parse HEAD)" > "$RUNNER_TEMP/gate/readings.env"
+          echo "SLA_SHA=$SLA_SHA" >> "$RUNNER_TEMP/gate/readings.env"
+          sha256sum probe-b1/*.patch >> "$RUNNER_TEMP/gate/logs/patches.sha256"
+          cat "$RUNNER_TEMP/gate/logs/patches.sha256"
+
+      - name: install OCaml 4.14.1 dune
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
+            time curl xz-utils libssl-dev libssh-4 libgnutls30 libsecret-1-0
+          sudo apt-get install -y libngtcp2-16 libngtcp2-crypto-gnutls8 libnghttp3-9 libtree-sitter0.24 2>/dev/null || sudo apt-get install -y libngtcp2-dev libnghttp3-dev libtree-sitter-dev || true
+          ocamlc -version; dune --version
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: clone SLA frontend 37e8404 apply patches build
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/sla"
+          git -C "$B/sla" checkout "$SLA_SHA"
+          test "$(git -C "$B/sla" rev-parse HEAD)" = "$SLA_SHA" || exit 1
+          for p in frontend-consteval frontend-clusters frontend-b1; do
+            git -C "$B/sla" apply --check "$GITHUB_WORKSPACE/probe-b1/$p.patch"
+            echo "APPLY_CHECK_${p}=$?" >> "$B/readings.env"
+            git -C "$B/sla" apply "$GITHUB_WORKSPACE/probe-b1/$p.patch"
+            echo "APPLY_${p}=$?" >> "$B/readings.env"
+          done
+          git -C "$B/sla" diff --stat > "$B/logs/frontend-diffstat.log"
+          cat "$B/logs/frontend-diffstat.log"
+          start=$(date +%s)
+          (cd "$B/sla" && dune build -j 2) > "$B/logs/dune-build.log" 2>&1
+          rc=$?
+          echo "DUNE_BUILD_RC=$rc" >> "$B/readings.env"
+          echo "DUNE_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          tail -20 "$B/logs/dune-build.log"
+          [ $rc = 0 ] || exit $rc
+
+      - name: test_sla
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cd "$B/sla"
+          start=$(date +%s)
+          timeout 2400 ./_build/default/test/test_sla.exe > "$B/logs/test_sla.log" 2>&1
+          rc=$?
+          echo "test_sla_RC=$rc" >> "$B/readings.env"
+          echo "test_sla_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          grep -E 'passed;|FAIL' "$B/logs/test_sla.log" | tail -5
+          grep -E '^[0-9]+ passed;' "$B/logs/test_sla.log" | tail -1 > "$B/logs/test_sla.count" || true
+          echo "TEST_SLA_COUNT=$(cat "$B/logs/test_sla.count")" >> "$B/readings.env"
+          grep -i 'typed param\|specifier in transcriber' "$B/logs/test_sla.log" || true
+          tail -5 "$B/logs/test_sla.log"
+
+      - name: rattle prebuilt + std prebuilt
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          curl -fsSL -o "$B/rattle.tar.gz" \
+            https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/rattle-3237c1496-x86_64-linux.tar.gz
+          echo "$RATTLE_TAR_SHA256  $B/rattle.tar.gz" | sha256sum -c -
+          mkdir -p "$B/rattle" && tar -xzf "$B/rattle.tar.gz" -C "$B/rattle"
+          RATTLE_BIN=$(find "$B/rattle" -maxdepth 2 -name rattle -type f | head -1)
+          chmod +x "$RATTLE_BIN"
+          echo "RATTLE_BIN=$RATTLE_BIN" >> "$GITHUB_ENV"
+          git clone --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$B/rattle-src"
+          git -C "$B/rattle-src" sparse-checkout set rattle/library
+          git -C "$B/rattle-src" checkout "$RATTLE_SHA"
+          mkdir -p "$B/pre_std"
+          cp scripts/sart_stdlib.sh "$B/pre_std/build_stdlib.sh"
+          (cd "$B/pre_std" && RATTLE="$RATTLE_BIN" LIB="$B/rattle-src/rattle/library" bash build_stdlib.sh > "$B/logs/stdlib.log" 2>&1)
+          ls "$B/pre_std"/*.rti | wc -l
+
+      - name: build translator trio + sart cc0653a
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          P="$B/pre_std"
+          build_rt() {
+            "$RATTLE_BIN" build --crate-name "$1" --output "$B/$1" --unproved \
+              --library-crates core,os,global,access,alloc,heap,std \
+              core="$P/core.rti" \
+              os="$P/os.rti,core" \
+              global="$P/global.rti,core" \
+              access="$P/access.rti,core,os" \
+              alloc="$P/alloc.rti,core,global" \
+              heap="$P/heap.rti,core,access,os" \
+              std="$P/std.rti,core,access,alloc,global,heap,os" \
+              "$1=$2,core,os,global,access,alloc,heap,std"
+          }
+          build_rt rt2sla_rt "$GITHUB_WORKSPACE/probe-b1/rt2sla_rt/main.rt" > "$B/logs/build-rt2sla_rt.log" 2>&1
+          echo "BUILD_rt2sla_rt_RC=$?" >> "$B/readings.env"
+          build_rt assemble_rt "$GITHUB_WORKSPACE/probe-b1/rt2sla_rt/assemble.rt" > "$B/logs/build-assemble_rt.log" 2>&1
+          echo "BUILD_assemble_rt_RC=$?" >> "$B/readings.env"
+          build_rt sa_utf8 "$GITHUB_WORKSPACE/probe-b1/rt2sla_rt/sa_utf8.rt" > "$B/logs/build-sa_utf8.log" 2>&1
+          echo "BUILD_sa_utf8_RC=$?" >> "$B/readings.env"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          git -C "$B/ocaml-sci" checkout "$SART_SHA"
+          test "$(git -C "$B/ocaml-sci" rev-parse HEAD)" = "$SART_SHA" || exit 1
+          mkdir -p "$B/sart-build"
+          cp -r "$B/ocaml-sci/sart/canonical/src" "$B/sart-build/src"
+          SART_BUILD_DIR="$B/sart-build" SART_SRC="$B/sart-build/src" \
+          PRE_STD="$B/pre_std" RATTLE_BIN="$RATTLE_BIN" \
+            python3 scripts/sart_build.py cold > "$B/logs/sart-build.log" 2>&1
+          echo "SART_BUILD_RC=$?" >> "$B/readings.env"
+          tail -5 "$B/logs/sart-build.log"
+          test -x "$B/sart-build/bin/sa-cold" && echo "SA_COLD_BYTES=$(stat -c %s "$B/sart-build/bin/sa-cold")" >> "$B/readings.env"
+
+      - name: chain vs oracle conv_real math_int num
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          P="$B/pre_std"
+          mkdir -p "$B/work"
+          for name in conv_real math_int_probe num_probe; do
+            echo "== $name =="
+            cp "$GITHUB_WORKSPACE/probe-b1/probes/$name.rt" "$B/work/$name.rt"
+            # fresh rattle-direct oracle
+            "$RATTLE_BIN" build --crate-name "$name" --output "$B/work/${name}_oracle" --unproved \
+              --library-crates core,os,global,access,alloc,heap,std \
+              core="$P/core.rti" os="$P/os.rti,core" global="$P/global.rti,core" \
+              access="$P/access.rti,core,os" alloc="$P/alloc.rti,core,global" \
+              heap="$P/heap.rti,core,access,os" \
+              std="$P/std.rti,core,access,alloc,global,heap,os" \
+              "$name=$B/work/$name.rt,core,os,global,access,alloc,heap,std" \
+              > "$B/logs/$name-oracle-build.log" 2>&1
+            echo "${name}_ORACLE_BUILD_RC=$?" >> "$B/readings.env"
+            timeout 60 "$B/work/${name}_oracle" > "$B/logs/$name.oracle.out" 2> "$B/logs/$name.oracle.err"
+            echo "${name}_ORACLE_RUN_RC=$?" >> "$B/readings.env"
+            cmp -s "$B/logs/$name.oracle.out" "$GITHUB_WORKSPACE/probe-b1/probes/$name.oracle.out"
+            echo "${name}_ORACLE_VS_STORED_CMP=$?" >> "$B/readings.env"
+            # chain
+            start=$(date +%s)
+            "$B/assemble_rt" "$B/work/$name.rt" "$B/work/$name.assembled.rt" > "$B/logs/$name-assemble.log" 2>&1
+            echo "${name}_ASSEMBLE_RC=$?" >> "$B/readings.env"
+            "$B/rt2sla_rt" "$B/work/$name.assembled.rt" "$B/work/$name.sla" --p0 > "$B/logs/$name-translate.log" 2>&1
+            echo "${name}_TRANSLATE_RC=$?" >> "$B/readings.env"
+            cat "$B/logs/$name-translate.log"
+            "$B/sla/_build/default/bin/main.exe" build "$B/work/$name.sla" --dump-sa -o "$B/work/$name.frontend_bin" > "$B/logs/$name-frontend.log" 2>&1
+            echo "${name}_FRONTEND_RC=$?" >> "$B/readings.env"
+            tail -5 "$B/logs/$name-frontend.log"
+            "$B/sa_utf8" "$B/work/$name.sa" "$B/work/$name.sa.esc" > "$B/logs/$name-sautf8.log" 2>&1
+            echo "${name}_SAUTF8_RC=$?" >> "$B/readings.env"
+            mv "$B/work/$name.sa.esc" "$B/work/$name.sa"
+            "$B/sart-build/bin/sa-cold" build-asm "$B/work/$name.sa" -o "$B/work/$name.s" > "$B/logs/$name-sart.log" 2>&1
+            echo "${name}_SART_RC=$?" >> "$B/readings.env"
+            tail -3 "$B/logs/$name-sart.log"
+            as "$B/work/$name.s" -o "$B/work/$name.o" 2> "$B/logs/$name-as.log" && ld "$B/work/$name.o" -o "$B/work/${name}_bin" 2>> "$B/logs/$name-as.log"
+            echo "${name}_ASLD_RC=$?" >> "$B/readings.env"
+            timeout 60 "$B/work/${name}_bin" > "$B/logs/$name.chain.out" 2> "$B/logs/$name.chain.err"
+            echo "${name}_CHAIN_RUN_RC=$?" >> "$B/readings.env"
+            echo "${name}_CHAIN_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+            cmp -s "$B/logs/$name.chain.out" "$B/logs/$name.oracle.out"
+            echo "${name}_CHAIN_VS_ORACLE_CMP=$?" >> "$B/readings.env"
+            cmp -s "$B/logs/$name.chain.out" "$GITHUB_WORKSPACE/probe-b1/probes/$name.oracle.out"
+            echo "${name}_CHAIN_VS_STORED_CMP=$?" >> "$B/readings.env"
+            echo "${name}_CHAIN_BYTES=$(stat -c %s "$B/work/${name}_bin" 2>/dev/null || echo missing)" >> "$B/readings.env"
+            echo "${name}_ORACLE_BYTES=$(stat -c %s "$B/work/${name}_oracle" 2>/dev/null || echo missing)" >> "$B/readings.env"
+            echo "${name}_STDOUT_SHA256=$(sha256sum "$B/logs/$name.chain.out" | cut -d' ' -f1)" >> "$B/readings.env"
+            echo "${name}_STDOUT_BYTES=$(stat -c %s "$B/logs/$name.chain.out")" >> "$B/readings.env"
+          done
+          cat "$B/readings.env"
+
+      - name: gate summary
+        if: always()
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cat "$B/readings.env"; cp "$B/readings.env" "$B/logs/readings.env" || true
+          cp probe-b1/frontend-b1.patch "$B/logs/frontend-b1.patch" || true
+          cat "$B/readings.env" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          for k in APPLY_frontend-consteval APPLY_frontend-clusters APPLY_frontend-b1 \
+                   DUNE_BUILD_RC test_sla_RC \
+                   BUILD_rt2sla_rt_RC BUILD_assemble_rt_RC BUILD_sa_utf8_RC SART_BUILD_RC; do
+            v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
+            echo "$k=$v"; [ "$v" = "0" ] || fail=1
+          done
+          for name in conv_real math_int_probe num_probe; do
+            for suf in ORACLE_BUILD_RC ORACLE_RUN_RC ORACLE_VS_STORED_CMP \
+                       ASSEMBLE_RC TRANSLATE_RC FRONTEND_RC SAUTF8_RC SART_RC \
+                       ASLD_RC CHAIN_RUN_RC CHAIN_VS_ORACLE_CMP CHAIN_VS_STORED_CMP; do
+              k="${name}_${suf}"
+              v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
+              echo "$k=$v"; [ "$v" = "0" ] || fail=1
+            done
+          done
+          echo "GATE_FAIL=$fail"
+          exit $fail
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rt2sla-b1-logs
+          path: ${{ runner.temp }}/gate/logs
+          retention-days: 7

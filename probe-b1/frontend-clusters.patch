@@ -1,0 +1,455 @@
+--- a/lib/sla/sla_async.ml
++++ b/lib/sla/sla_async.ml
+@@ -1277,6 +1277,25 @@
+       match builtin_turbofish_ty tname with
+       | Some (_, ty) -> Some ty
+       | None -> None)
++  | Assoc_call
++      ( tname,
++        ("MAX" | "MIN" | "INFINITY" | "NEG_INFINITY" | "NAN"
++        | "EPSILON" | "MIN_POSITIVE"),
++        [] ) ->
++      (* clusters: primitive assoc consts ([usize::MAX] in
++         bob cli Mutex tuple) carry the prim type. *)
++      (match tname with
++       | "u8" -> Some (Prim Sa_types.U8)
++       | "u16" -> Some (Prim Sa_types.U16)
++       | "u32" -> Some (Prim Sa_types.U32)
++       | "u64" | "usize" -> Some (Prim Sa_types.U64)
++       | "i8" -> Some (Prim Sa_types.I8)
++       | "i16" -> Some (Prim Sa_types.I16)
++       | "i32" -> Some (Prim Sa_types.I32)
++       | "i64" | "isize" -> Some (Prim Sa_types.I64)
++       | "f32" -> Some (Prim Sa_types.F32)
++       | "f64" -> Some (Prim Sa_types.F64)
++       | _ -> None)
+   | Assoc_call _ -> None
+   | Struct_lit (name, _, _) -> Some (Struct_ty name)
+   | Enum_lit (name, _, _) -> Some (Enum_ty name)
+@@ -1321,13 +1340,16 @@
+         (fun t -> Generic_ty ("Option", [ t ]))
+         (known (infer_ty ctx env a))
+   | Ok_ctor a ->
++      (* clusters: [Ok(())] unit is Int_lit 0, so i64 payload
++         is the correct zero-word type; do not filter it. *)
+       Option.map
+         (fun t -> Generic_ty ("Result", [ t; i64_ty ]))
+-        (known (infer_ty ctx env a))
++        (infer_ty ctx env a)
+   | Err_ctor a ->
+       Option.map
+         (fun t -> Generic_ty ("Result", [ i64_ty; t ]))
+-        (known (infer_ty ctx env a))
++        (infer_ty ctx env a)
++  | Array_lit [] -> Some (Prim Sa_types.Void)
+   | Array_lit elems -> (
+       let tys = List.map (infer_ty ctx env) elems in
+       if List.exists (fun t -> t = None) tys then None
+@@ -1466,7 +1488,47 @@
+             when mname = "unwrap" -> Some ok
+           | _ -> None))
+   | If_expr (_, t, el) -> (
++      (* clusters: [vec![..]] desugar block tail is the
++         __slabob_v ident (not in env); infer Vec<elem> from
++         the first push/resize value so
++         [Mutex::new(vec![1,2,3])] classifies. *)
++      let vec_block_ty =
++        match t.tail with
++        | Some { edesc = Ident "__slabob_v"; _ } ->
++            let rec scan = function
++              | [] -> None
++              | { sdesc =
++                    Expr_stmt
++                      { edesc =
++                          Method_call
++                            ( { edesc = Ident "__slabob_v"; _ },
++                              "push", [ v ] );
++                        _ };
++                  _ }
++                :: _ ->
++                  Option.map (fun ty -> Vec_ty ty)
++                    (infer_ty ctx env v)
++              | { sdesc =
++                    Expr_stmt
++                      { edesc =
++                          Method_call
++                            ( { edesc = Ident "__slabob_v"; _ },
++                              "resize", [ _; v ] );
++                        _ };
++                  _ }
++                :: _ ->
++                  Option.map (fun ty -> Vec_ty ty)
++                    (infer_ty ctx env v)
++              | _ :: rest -> scan rest
++            in
++            scan t.stmts
++        | _ -> None
++      in
++      match vec_block_ty with
++      | Some _ as ty -> ty
++      | None ->
+       let tail_ty b =
++
+         match b.tail with
+         | Some x -> infer_ty ctx env x
+         | None -> None
+--- a/lib/sla/sla_lower.ml
++++ b/lib/sla/sla_lower.ml
+@@ -4987,7 +4987,7 @@
+             | Some f -> Some f.ret_ty
+             | None -> None)
+        | _ -> None)
+-  | Call ("__sla_simd_swizzle", arg :: _) ->
++  | Call (("__sla_simd_swizzle" | "__sla_simd_swizzle2"), arg :: _) ->
+       static_ty ctx env arg
+   | Call (name, args) ->
+       (match List.assoc_opt name env with
+@@ -29755,6 +29755,53 @@
+            emit_terminator ctx ("jmp " ^ l_end);
+            emit_label ctx l_end;
+            (Reg home, Enum_ty rname)
++       | "fill", [ v ] when Sla_error.is_rattle_compat () ->
++           (* clusters: [slice.fill(x)] (bob cli path_key
++              [stat[72..88].fill(0)]): runtime loop storing x
++              into every slot; prim elements only, x once. *)
++           (match elem with
++            | Prim t ->
++                let (ptr, len, _e) = slice_pair ctx env recv in
++                let (opnd, vty) =
++                  lower_expr ctx env ~expected:(Some elem) v
++                in
++                let opnd = coerce ctx v.espan opnd vty elem in
++                let stride = slice_elem_stride ctx e.espan elem in
++                let len_reg = len_reg_of ctx len in
++                let home = fresh_reg ctx in
++                emit ctx (home ^ " = stack_alloc 8");
++                emit ctx ("store " ^ home ^ "+0, 0 as u64");
++                let l_cond = fresh_label ctx "SFILL_COND" in
++                let l_body = fresh_label ctx "SFILL_BODY" in
++                let l_end = fresh_label ctx "SFILL_END" in
++                emit_terminator ctx ("jmp " ^ l_cond);
++                emit_label ctx l_cond;
++                let ireg = fresh_reg ctx in
++                emit ctx (ireg ^ " = load " ^ home ^ "+0 as u64");
++                let ok = fresh_reg ctx in
++                emit ctx (ok ^ " = ult " ^ ireg ^ ", " ^ len_reg);
++                emit_terminator ctx
++                  ("br " ^ ok ^ " -> " ^ l_body ^ ", " ^ l_end);
++                emit_label ctx l_body;
++                let off = fresh_reg ctx in
++                emit ctx
++                  (off ^ " = mul " ^ ireg ^ ", "
++                   ^ string_of_int stride);
++                let addr = fresh_reg ctx in
++                emit ctx (addr ^ " = ptr_add " ^ ptr ^ ", " ^ off);
++                emit ctx
++                  ("store " ^ addr ^ "+0, " ^ operand_text opnd
++                   ^ " as " ^ prim_name t);
++                let nxt = fresh_reg ctx in
++                emit ctx (nxt ^ " = add " ^ ireg ^ ", 1");
++                emit ctx ("store " ^ home ^ "+0, " ^ nxt ^ " as u64");
++                emit_terminator ctx ("jmp " ^ l_cond);
++                emit_label ctx l_end;
++                (Imm "0", Prim Sa_types.Void)
++            | _ ->
++                err e.espan
++                  "slice fill of non-primitive elements is not \
++                   in the slabob subset")
+        | _ ->
+            err e.espan
+              (Printf.sprintf
+@@ -33723,10 +33770,20 @@
+         (Imm "0", Prim Sa_types.Void)
+     | _ -> err e.espan "drop takes exactly one argument"
+   end else
+-  if name = "__sla_simd_swizzle" then begin
++  if name = "__sla_simd_swizzle" || name = "__sla_simd_swizzle2" then begin
+     (* slabob R7-C: simd_swizzle!(v, [i, ...]) scalar lanes *)
+-    match args with
+-    | value :: index_args -> (
++    let (value, value2, index_args) =
++      if name = "__sla_simd_swizzle2" then
++        match args with
++        | v1 :: v2 :: idx -> (v1, Some v2, idx)
++        | _ -> err e.espan "simd_swizzle! needs two values and lane indices"
++      else
++        match args with
++        | v1 :: idx -> (v1, None, idx)
++        | [] -> err e.espan "simd_swizzle! needs a value and lane indices"
++    in
++    match [ value ] with
++    | value :: _ -> (
+         match simd_info_of_ty (static_ty ctx env value) with
+         | Some (vname, elem, lanes) ->
+             let indices =
+@@ -33735,7 +33792,7 @@
+                    match a.edesc with
+                    | Int_lit (lexeme, _) ->
+                        let i = int_of_string lexeme in
+-                       if i < 0 || i >= lanes then
++                       if i < 0 || i >= lanes * (if value2 = None then 1 else 2) then
+                          err a.espan
+                            (Printf.sprintf
+                               "simd_swizzle! lane %d is out of \
+@@ -33773,6 +33830,18 @@
+                     standard lane shape in the slabob SIMD subset"
+                    out_name);
+             let ls = simd_load_lanes ctx env value vname elem lanes in
++            let ls =
++              match value2 with
++              | None -> ls
++              | Some v2 ->
++                  (match simd_info_of_ty (static_ty ctx env v2) with
++                   | Some (vname2, elem2, lanes2)
++                     when elem2 = elem && lanes2 = lanes ->
++                       ls @ simd_load_lanes ctx env v2 vname2 elem2 lanes2
++                   | _ ->
++                       err e.espan
++                         "simd_swizzle! two-source form needs two lane values of the same type in the slabob subset")
++            in
+             simd_make ctx e.espan out_name elem out_lanes
+               (List.map (fun i -> List.nth ls i) indices)
+         | None ->
+--- a/lib/sla/sla_parser.ml
++++ b/lib/sla/sla_parser.ml
+@@ -1536,7 +1536,12 @@
+    directly, so heterogeneous literals work) and then one
+    let per leaf over the [tmp[i]] index form, which reads
+    pair/arr struct fields and fixed-array elements alike. *)
+-type binder = BName of string * bool | BTuple of binder list
++type binder =
++  | BName of string * bool
++  | BTuple of binder list
++  | BCtor of string * binder
++    (* clusters: [Some(x)]/[Ok(x)] element binder in a tuple
++       let-else (kernel arrange) *) 
+ 
+ let rec parse_binder st =
+   (* slabob R6: ref-pattern binder ([for &(x, y) in p],
+@@ -1596,6 +1601,15 @@
+             loop (b :: acc)
+       in
+       loop []
++  | Sla_lexer.Ident (("Some" | "Ok" | "Err") as ctor)
++    when st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
++           .Sla_lexer.kind
++         = Sla_lexer.Symbol Sla_lexer.L_paren ->
++      advance st;
++      expect_sym st Sla_lexer.L_paren "'(' in ctor binder";
++      let inner = parse_binder st in
++      expect_sym st Sla_lexer.R_paren "')' in ctor binder";
++      BCtor (ctor, inner)
+   | _ ->
+       let is_mut = accept_kw st "mut" in
+       let name =
+@@ -1617,6 +1631,10 @@
+               (if imm then Let_const (name, None, value)
+                else Let (name, None, value));
+             sspan = sp } ]
++    | BCtor (_, inner) ->
++        go inner
++          { edesc = Method_call (value, "unwrap", []);
++            espan = sp }
+     | BTuple binders -> (
+         match value.edesc with
+         | Array_lit elems when List.length elems = List.length binders ->
+@@ -5808,6 +5826,80 @@
+       ignore (accept_sym st Sla_lexer.Semicolon);
+       (match (ann, else_block) with
+        | None, None -> destructure_stmts sp ~immutable binder value
++       | None, Some else_block
++         when (match (binder, value.edesc) with
++               | BTuple bs, Array_lit elems ->
++                   List.length bs = List.length elems
++                   && List.exists
++                        (function BCtor _ -> true | _ -> false)
++                        bs
++               | _ -> false) ->
++           (* clusters: tuple let-else over a tuple literal:
++              bind each element once, guard ctor elements,
++              destructure element-wise.  Indexing a bound
++              tuple tmp mis-types the Option elements when a
++              slice-of-array type is also in the program
++              (kernel in_range + arrange). *)
++           let (bs, elems) =
++             match (binder, value.edesc) with
++             | BTuple bs, Array_lit elems -> (bs, elems)
++             | _ -> ([], [])
++           in
++           let tmps =
++             List.mapi
++               (fun i _ ->
++                  Printf.sprintf "__sla_letelse%d_%d"
++                    sp.Sla_error.start i)
++               elems
++           in
++           let tmp_exprs =
++             List.map
++               (fun t -> { edesc = Ident t; espan = sp })
++               tmps
++           in
++           let conds =
++             List.concat
++               (List.map2
++                  (fun b t ->
++                     match b with
++                     | BCtor (ctor, _) ->
++                         let check =
++                           if ctor = "Ok" then "is_err"
++                           else "is_none"
++                         in
++                         [ { edesc =
++                               Method_call
++                                 ( { edesc = Ident t; espan = sp },
++                                   check, [] );
++                             espan = sp } ]
++                     | _ -> [])
++                  bs tmps)
++           in
++           let guard =
++             match conds with
++             | [] -> []
++             | c :: rest ->
++                 let cond =
++                   List.fold_left
++                     (fun acc c ->
++                        { edesc = Binary (Or, acc, c);
++                          espan = sp })
++                     c rest
++                 in
++                 [ { sdesc =
++                       Expr_stmt
++                         { edesc =
++                             If_expr (cond, else_block, None);
++                           espan = sp };
++                     sspan = sp } ]
++           in
++           List.map2
++             (fun t e ->
++                { sdesc = Let (t, None, e); sspan = sp })
++             tmps elems
++           @ guard
++           @ destructure_stmts sp ~immutable binder
++               { edesc = Array_lit tmp_exprs; espan = sp }
+        | _, Some else_block ->
+            let tmp =
+              Printf.sprintf "__sla_letelse%d" sp.Sla_error.start
+@@ -5818,7 +5910,7 @@
+                let n =
+                  match binder with
+                  | BTuple bs -> List.length bs
+-                 | BName _ -> 0
++                 | BName _ | BCtor _ -> 0
+                in
+                [ { sdesc =
+                      Expr_stmt
+@@ -5839,7 +5931,57 @@
+                                else_block, None );
+                          espan = sp };
+                    sspan = sp } ]
+-             else []
++             else
++               (* clusters: tuple let-else with ctor element
++                  binders ([let (Some(at), Some(end)) = (..)
++                  else { break }], kernel arrange): guard on
++                  any element is_none/is_err. *)
++               let conds =
++                 match binder with
++                 | BTuple bs ->
++                     List.concat
++                       (List.mapi
++                          (fun i b ->
++                             match b with
++                             | BCtor (ctor, _) ->
++                                 let check =
++                                   if ctor = "Ok" then "is_err"
++                                   else "is_none"
++                                 in
++                                 [ { edesc =
++                                       Method_call
++                                         ( { edesc =
++                                               Index
++                                                 ( tmp_expr,
++                                                   { edesc =
++                                                       Int_lit
++                                                         ( string_of_int
++                                                             i,
++                                                           None );
++                                                     espan = sp } );
++                                             espan = sp },
++                                           check, [] );
++                                     espan = sp } ]
++                             | _ -> [])
++                          bs)
++                 | _ -> []
++               in
++               (match conds with
++                | [] -> []
++                | c :: rest ->
++                    let cond =
++                      List.fold_left
++                        (fun acc c ->
++                           { edesc = Binary (Or, acc, c);
++                             espan = sp })
++                        c rest
++                    in
++                    [ { sdesc =
++                          Expr_stmt
++                            { edesc =
++                                If_expr (cond, else_block, None);
++                              espan = sp };
++                        sspan = sp } ])
+            in
+            { sdesc = Let (tmp, ann, value); sspan = sp }
+            :: guard
+@@ -6185,7 +6327,7 @@
+         match binder with
+         | BName (name, _) ->
+             ( { pdesc = PSome [ name ]; pspan = sp }, [] )
+-        | BTuple _ ->
++        | BTuple _ | BCtor _ ->
+             let tmp =
+               Printf.sprintf "__sla_whilelet%d" sp.Sla_error.start
+             in
+@@ -6239,7 +6381,7 @@
+   let plain_name () =
+     match binder with
+     | BName (name, _) -> name
+-    | BTuple _ ->
++    | BTuple _ | BCtor _ ->
+         err st
+           "tuple binder in a range/key for loop is not in the \
+            sla subset (tuple binders iterate collections)"
+@@ -11171,6 +11313,32 @@
+          are not modelled, so lowering rejects it loudly
+          naming the placeholder instead of a parse wall. *)
+       match mr_split_top Sla_lexer.Comma inner with
++      | [ value; value2; bracket ]
++        when value <> [] && value2 <> []
++             && (match bracket with
++                 | { Sla_lexer.kind =
++                       Sla_lexer.Symbol Sla_lexer.L_bracket; _ }
++                   :: _ -> true
++                 | _ -> false) ->
++          (* clusters: two-source [simd_swizzle!(a, b, [i..])]
++             (bob fall unturn): lanes >= N pick from b. *)
++          let indices =
++            match bracket with
++            | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_bracket; _ }
++              :: rest -> (
++                match List.rev rest with
++                | { Sla_lexer.kind =
++                      Sla_lexer.Symbol Sla_lexer.R_bracket; _ }
++                  :: rev_rest ->
++                    List.rev rev_rest
++                | _ -> bracket)
++            | _ -> bracket
++          in
++          [ id "__sla_simd_swizzle2"; sym Sla_lexer.L_paren "(" ]
++          @ value
++          @ [ sym Sla_lexer.Comma "," ] @ value2
++          @ [ sym Sla_lexer.Comma "," ] @ indices
++          @ [ sym Sla_lexer.R_paren ")" ]
+       | value :: index_parts when value <> [] ->
+           let indices =
+             List.concat

@@ -1,0 +1,1559 @@
+// shard4 assembled probe: bob math closure, verbatim file mods inlined
+macro_rules! free {
+    ($($list:ident),+) => {{
+        $(
+            crate::math::empty(&mut $list);
+            std::mem::forget($list);
+        )+
+    }};
+}
+mod at {
+// Indexing that is checked at run time.
+//
+// Rattle proves each `v[i]` in bounds. Where the bound comes from the data itself (a face's vertex
+// index, a node id read from a tree), Bob checks it instead: `v.at(i)` is `v[i]`, and an index past
+// the end panics, as it would in Rust. Every other index in Bob is proved.
+
+pub trait At<T> {
+    fn at(&self, i: usize) -> &T;
+}
+
+pub trait AtMut<T> {
+    fn at_mut(&mut self, i: usize) -> &mut T;
+}
+
+/// `&v[lo..hi]`, which panics where the range doesn't fit.
+pub trait Span<T> {
+    fn span(&self, lo: usize, hi: usize) -> &[T];
+}
+
+/// `&s[lo..hi]` on text, which panics where the range doesn't fit or splits a character.
+pub trait StrSpan {
+    fn span(&self, lo: usize, hi: usize) -> &str;
+}
+
+/// `&mut v[lo..hi]`, which panics where the range doesn't fit.
+pub trait SpanMut<T> {
+    fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T];
+}
+
+impl<T> Span<T> for Vec<T> {
+    #[inline(always)]
+    fn span(&self, lo: usize, hi: usize) -> &[T] {
+        match self.get(lo..hi) {
+            Some(x) => x,
+            None => out_of_range(),
+        }
+    }
+}
+
+impl<'a, T> Span<T> for &'a [T] {
+    #[inline(always)]
+    fn span(&self, lo: usize, hi: usize) -> &[T] {
+        match self.get(lo..hi) {
+            Some(x) => x,
+            None => out_of_range(),
+        }
+    }
+}
+
+impl<'a> StrSpan for &'a str {
+    #[inline(always)]
+    fn span(&self, lo: usize, hi: usize) -> &str {
+        match self.get(lo..hi) {
+            Some(x) => x,
+            None => out_of_range(),
+        }
+    }
+}
+
+impl<T> SpanMut<T> for Vec<T> {
+    #[inline(always)]
+    fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T] {
+        match self.get_mut(lo..hi) {
+            Some(x) => x,
+            None => out_of_range(),
+        }
+    }
+}
+
+macro_rules! checked {
+    ($($Ty:ty, [$($g:tt)*]);*) => {$(
+        impl<$($g)*> At<T> for $Ty {
+            #[inline(always)]
+            fn at(&self, i: usize) -> &T {
+                match self.get(i) {
+                    Some(x) => x,
+                    None => out_of_range(),
+                }
+            }
+        }
+    )*};
+}
+
+macro_rules! checked_mut {
+    ($($Ty:ty, [$($g:tt)*]);*) => {$(
+        impl<$($g)*> AtMut<T> for $Ty {
+            #[inline(always)]
+            fn at_mut(&mut self, i: usize) -> &mut T {
+                match self.get_mut(i) {
+                    Some(x) => x,
+                    None => out_of_range(),
+                }
+            }
+        }
+    )*};
+}
+
+checked! { Vec<T>, [T]; [T; N], [T, const N: usize]; &'a [T], ['a, T] }
+checked_mut! { Vec<T>, [T]; [T; N], [T, const N: usize] }
+
+#[cold]
+#[inline(never)]
+fn out_of_range() -> ! {
+    panic!("index out of range")
+}
+
+/// The same checked indexing, out of line, for code outside the hot loops (the command line, the
+/// number printer, the modeling operators): inlined, each check and its panic cost more bytes
+/// than a call.
+pub mod cold {
+    pub trait At<T> {
+        fn at(&self, i: usize) -> &T;
+    }
+
+    pub trait AtMut<T> {
+        fn at_mut(&mut self, i: usize) -> &mut T;
+    }
+
+    /// `at` and `at_mut` of this module by names of their own, for the cold places of a file whose
+    /// others are hot.
+    pub trait Far<T> {
+        fn far(&self, i: usize) -> &T;
+        fn far_mut(&mut self, i: usize) -> &mut T;
+    }
+
+    impl<T> Far<T> for Vec<T> {
+        #[inline(always)]
+        fn far(&self, i: usize) -> &T {
+            At::at(self, i)
+        }
+
+        #[inline(always)]
+        fn far_mut(&mut self, i: usize) -> &mut T {
+            AtMut::at_mut(self, i)
+        }
+    }
+
+    pub trait Span<T> {
+        fn span(&self, lo: usize, hi: usize) -> &[T];
+    }
+
+    pub trait StrSpan {
+        fn span(&self, lo: usize, hi: usize) -> &str;
+    }
+
+    impl<T> At<T> for Vec<T> {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<T, const N: usize> At<T> for [T; N] {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<'a, T> At<T> for &'a [T] {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<T> AtMut<T> for Vec<T> {
+        #[inline(never)]
+        fn at_mut(&mut self, i: usize) -> &mut T {
+            super::AtMut::at_mut(self, i)
+        }
+    }
+
+    impl<T, const N: usize> AtMut<T> for [T; N] {
+        #[inline(never)]
+        fn at_mut(&mut self, i: usize) -> &mut T {
+            super::AtMut::at_mut(self, i)
+        }
+    }
+
+    impl<T> Span<T> for Vec<T> {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &[T] {
+            super::Span::span(self, lo, hi)
+        }
+    }
+
+    impl<'a, T> Span<T> for &'a [T] {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &[T] {
+            super::Span::span(self, lo, hi)
+        }
+    }
+
+    impl<'a> StrSpan for &'a str {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &str {
+            super::StrSpan::span(self, lo, hi)
+        }
+    }
+}
+}
+mod conv {
+// Conversions between number types that hold for every input.
+//
+// In plain Rattle `n as f64` asks for a proof that `n` converts exactly, and `n as u32` that it fits.
+// These say what happens otherwise: a count too large for `f64` rounds, as hardware would, and one
+// too large for its target panics, as `u32::try_from(n).unwrap()` would in Rust.
+
+use crate::real::Real;
+
+pub trait ToF64 {
+    fn f64(self) -> f64;
+    /// `f64`, inlined, for hot loops (the path tracer, the booleans). A wide `f64` is out of
+    /// line: inlined, each costs some 80 bytes.
+    fn f64_in(self) -> f64;
+}
+
+pub trait ToU32 {
+    fn u32(self) -> u32;
+    /// `u32`, inlined, for hot loops (the path tracer, the booleans). A checked `u32` is out
+    /// of line: inlined, each costs some 80 bytes.
+    fn u32_in(self) -> u32;
+}
+
+pub trait ToI64 {
+    fn i64(self) -> i64;
+}
+
+pub trait ToUsize {
+    fn usize(self) -> usize;
+}
+
+#[cold]
+#[inline(never)]
+fn too_big() -> ! {
+    panic!("number out of range")
+}
+
+macro_rules! exact_f64 {
+    ($($T:ty),*) => {$(
+        impl ToF64 for $T {
+            #[inline(always)]
+            fn f64(self) -> f64 {
+                self as f64
+            }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
+                self as f64
+            }
+        }
+    )*};
+}
+exact_f64!(u8, u16, u32, i32);
+
+macro_rules! wide_f64 {
+    ($($T:ty),*) => {$(
+        impl ToF64 for $T {
+            #[inline(never)]
+            fn f64(self) -> f64 {
+                self.f64_in()
+            }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
+                if self <= 0xffff_ffff {
+                    (self as u32) as f64
+                } else {
+                    let hi = ((self >> 32) & 0xffff_ffff) as u32;
+                    let lo = (self & 0xffff_ffff) as u32;
+                    (Real(hi as f64) * 4294967296.0 + lo as f64).0
+                }
+            }
+        }
+    )*};
+}
+wide_f64!(usize, u64);
+
+impl ToF64 for i64 {
+    #[inline(never)]
+    fn f64(self) -> f64 {
+        self.f64_in()
+    }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        let m = self.unsigned_abs().f64_in();
+        if self < 0 { -m } else { m }
+    }
+}
+
+impl ToF64 for u128 {
+    #[inline(always)]
+    fn f64(self) -> f64 {
+        let hi = ((self >> 64) & 0xffff_ffff_ffff_ffff) as u64;
+        let lo = (self & 0xffff_ffff_ffff_ffff) as u64;
+        (Real(hi.f64()) * 18446744073709551616.0 + lo.f64()).0
+    }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        self.f64()
+    }
+}
+
+macro_rules! to_u32 {
+    ($($T:ty),*) => {$(
+        impl ToU32 for $T {
+            #[inline(never)]
+            fn u32(self) -> u32 {
+                self.u32_in()
+            }
+            #[inline(always)]
+            fn u32_in(self) -> u32 {
+                if self < 0 || self > 0xffff_ffff {
+                    too_big()
+                }
+                self as u32
+            }
+        }
+    )*};
+}
+to_u32!(usize, u64, i64);
+
+impl ToU32 for u32 {
+    #[inline(always)]
+    fn u32(self) -> u32 {
+        self
+    }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
+        self
+    }
+}
+
+impl ToU32 for i32 {
+    #[inline(always)]
+    fn u32(self) -> u32 {
+        self.u32_in()
+    }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
+        if self < 0 {
+            too_big()
+        }
+        self as u32
+    }
+}
+
+macro_rules! to_i64 {
+    ($($T:ty),*) => {$(
+        impl ToI64 for $T {
+            #[inline(always)]
+            fn i64(self) -> i64 {
+                if self > 0x7fff_ffff_ffff_ffff {
+                    too_big()
+                }
+                self as i64
+            }
+        }
+    )*};
+}
+to_i64!(usize, u64);
+
+impl ToI64 for u32 {
+    #[inline(always)]
+    fn i64(self) -> i64 {
+        self as i64
+    }
+}
+
+impl ToUsize for i64 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        if self < 0 {
+            too_big()
+        }
+        self as usize
+    }
+}
+
+impl ToUsize for u64 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl ToUsize for u32 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Integer arithmetic that panics on overflow, as Rust's does in a debug build. Bob uses it where a
+/// sum's bound depends on the input (a count of faces, a vertex index), and proves every other.
+pub trait Strict {
+    fn plus(self, other: Self) -> Self;
+    fn minus(self, other: Self) -> Self;
+    fn times(self, other: Self) -> Self;
+    /// `self % other`, which panics when `other` is 0.
+    fn modulo(self, other: Self) -> Self;
+    /// `self / other`, which panics when `other` is 0.
+    fn over(self, other: Self) -> Self;
+    /// One more, by a call. A loop with a call is not unrolled, which saves a kilobyte in many of the
+    /// loops that are not hot.
+    fn up(self) -> Self;
+}
+
+/// Shifts that panic when the count is past the width, as Rust's do in a debug build.
+pub trait Shift {
+    fn lsh(self, n: u32) -> Self;
+    fn rsh(self, n: u32) -> Self;
+}
+
+#[cold]
+#[inline(never)]
+fn overflow() -> ! {
+    panic!("arithmetic overflow")
+}
+
+macro_rules! strict {
+    ($($T:ty),*) => {$(
+        impl Strict for $T {
+            #[inline(always)]
+            fn plus(self, other: $T) -> $T {
+                match self.checked_add(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn minus(self, other: $T) -> $T {
+                match self.checked_sub(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn times(self, other: $T) -> $T {
+                match self.checked_mul(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn modulo(self, other: $T) -> $T {
+                match self.checked_rem(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn over(self, other: $T) -> $T {
+                match self.checked_div(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(never)]
+            fn up(self) -> $T {
+                self.plus(1)
+            }
+        }
+        impl Shift for $T {
+            #[inline(always)]
+            fn lsh(self, n: u32) -> $T {
+                match self.checked_shl(n) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn rsh(self, n: u32) -> $T {
+                match self.checked_shr(n) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+        }
+    )*};
+}
+strict!(usize, u64, u32, u8, i64, i32, u128);
+}
+mod real {
+// Real numbers as Bob computes them: an `f64` whose arithmetic leaves no proof goal.
+//
+// In plain Rattle each `+`, `-`, `*` and `/` on `f64` asks for a proof that its result is not a NaN.
+// Geometry and light transport can't promise that for every input (a degenerate face has no normal),
+// so Bob's arithmetic goes through `MaybeNan<f64>`, whose operators have no precondition. A NaN that
+// arises is carried along as IEEE 754 says, and the checks that matter (a closed mesh, a finite
+// pixel) look at the results.
+
+use crate::conv::{ToF64, ToI64, ToU32, ToUsize};
+use std::fmt;
+use std::num::MaybeNan;
+use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, Sub, SubAssign};
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct Real(pub f64);
+
+#[inline(always)]
+fn wide(x: f64) -> MaybeNan<f64> {
+    MaybeNan::new(x)
+}
+
+#[inline(always)]
+fn narrow(x: MaybeNan<f64>) -> f64 {
+    f64::from_bits(x.to_bits())
+}
+
+impl fmt::Display for Real {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// A real from a literal or another float.
+#[inline(always)]
+pub const fn rl(x: f64) -> Real {
+    Real(x)
+}
+
+macro_rules! operator {
+    ($Trait:ident $method:ident, $Assign:ident $assign:ident, $op:tt) => {
+        impl $Trait for Real {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: Real) -> Real {
+                Real(narrow(wide(self.0) $op wide(other.0)))
+            }
+        }
+
+        impl $Trait<f64> for Real {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: f64) -> Real {
+                Real(narrow(wide(self.0) $op wide(other)))
+            }
+        }
+
+        impl $Trait<Real> for f64 {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: Real) -> Real {
+                Real(narrow(wide(self) $op wide(other.0)))
+            }
+        }
+
+        impl $Assign for Real {
+            #[inline(always)]
+            fn $assign(&mut self, other: Real) {
+                *self = *self $op other;
+            }
+        }
+
+        impl $Assign<f64> for Real {
+            #[inline(always)]
+            fn $assign(&mut self, other: f64) {
+                *self = *self $op other;
+            }
+        }
+    };
+}
+
+operator!(Add add, AddAssign add_assign, +);
+operator!(Sub sub, SubAssign sub_assign, -);
+operator!(Mul mul, MulAssign mul_assign, *);
+operator!(Div div, DivAssign div_assign, /);
+
+impl Rem for Real {
+    type Output = Real;
+    #[inline(always)]
+    fn rem(self, other: Real) -> Real {
+        Real(narrow(wide(self.0) % wide(other.0)))
+    }
+}
+
+impl Neg for Real {
+    type Output = Real;
+    #[inline(always)]
+    fn neg(self) -> Real {
+        Real(narrow(-wide(self.0)))
+    }
+}
+
+// Functions by a call. It takes and gives an `f64`, as that stays in a register for floats; a `Real` would go through
+// one for whole numbers each time.
+macro_rules! by_call {
+    ($($f:ident($($y:ident)?)),*) => {$(
+        #[inline(always)]
+        pub fn $f(self $(, $y: Real)?) -> Real {
+            #[inline(never)]
+            fn far(x: f64 $(, $y: f64)?) -> f64 {
+                x.$f($($y)?)
+            }
+            Real(far(self.0 $(, $y.0)?))
+        }
+    )*};
+}
+
+impl Real {
+    by_call!(sin(), cos(), tan(), asin(), acos(), atan(), atan2(x), exp(), ln(), powf(e));
+
+    pub const ZERO: Real = Real(0.0);
+    pub const ONE: Real = Real(1.0);
+
+    #[inline(always)]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+    #[inline(always)]
+    pub fn of_usize(n: usize) -> Real {
+        Real(n.f64())
+    }
+    /// Rounds toward zero and saturates at +-2^62, so a lattice cell plus a small offset
+    /// can't overflow however far out the point is; a NaN gives 0.
+    /// Out of line, as `to_usize` is: inlined, each saturating cast costs some 40 bytes.
+    #[inline(never)]
+    pub fn to_i64(self) -> i64 {
+        self.to_i64_in()
+    }
+    /// `to_i64`, inlined, for hot loops (the path tracer's shaders, the booleans, grids).
+    #[inline(always)]
+    pub fn to_i64_in(self) -> i64 {
+        let x = if self.0 > 4.6e18 { 4.6e18 } else if self.0 < -4.6e18 { -4.6e18 } else { self.0 };
+        std::num::casts::FloatCast::cast(x)
+    }
+    /// Rounds toward zero and saturates at 0 and `usize::MAX`; a NaN gives 0.
+    #[inline(always)]
+    pub fn to_usize(self) -> usize {
+        #[inline(never)]
+        fn far(x: f64) -> usize {
+            rl(x).to_usize_in()
+        }
+        far(self.0)
+    }
+    /// `to_usize`, inlined, for hot loops (the path tracer, the booleans).
+    #[inline(always)]
+    pub fn to_usize_in(self) -> usize {
+        std::num::casts::FloatCast::cast(self.0)
+    }
+    #[inline(always)]
+    pub fn to_f32(self) -> f32 {
+        std::num::casts::FloatCast::cast(self.0)
+    }
+    #[inline(always)]
+    pub fn is_nan(self) -> bool {
+        self.0.is_nan()
+    }
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+    #[inline(always)]
+    pub fn abs(self) -> Real {
+        Real(self.0.abs())
+    }
+    #[inline(always)]
+    pub fn sqrt(self) -> Real {
+        Real(narrow(wide(self.0).sqrt()))
+    }
+    #[inline(always)]
+    pub fn floor(self) -> Real {
+        Real(self.0.floor())
+    }
+    #[inline(always)]
+    pub fn ceil(self) -> Real {
+        Real(self.0.ceil())
+    }
+    #[inline(always)]
+    pub fn round(self) -> Real {
+        Real(self.0.round())
+    }
+    #[inline(always)]
+    pub fn trunc(self) -> Real {
+        Real(self.0.trunc())
+    }
+    #[inline(always)]
+    pub fn signum(self) -> Real {
+        Real(self.0.signum())
+    }
+    /// x^5 as `powi(5)` works it out: x (x^2)^2.
+    #[inline(always)]
+    pub fn pow5(self) -> Real {
+        let s = self * self;
+        self * (s * s)
+    }
+    #[inline(never)]
+    pub fn powi(self, e: i32) -> Real {
+        Real(self.0.powi(e))
+    }
+    #[inline(always)]
+    pub fn min(self, o: Real) -> Real {
+        if o < self { o } else { self }
+    }
+    #[inline(always)]
+    pub fn max(self, o: Real) -> Real {
+        if o > self { o } else { self }
+    }
+    #[inline(always)]
+    pub fn rem_euclid(self, m: Real) -> Real {
+        let q = self % m;
+        if q < Real::ZERO { q + m } else { q }
+    }
+}
+}
+mod math {
+// Small linear-algebra kit: 3-vectors and 4x4 affine transforms.
+
+pub use crate::real::{rl, Real};
+use std::simd::u32x8;
+use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct V3 {
+    pub x: Real,
+    pub y: Real,
+    pub z: Real,
+}
+
+#[inline(always)]
+pub fn v3(x: Real, y: Real, z: Real) -> V3 {
+    V3 { x, y, z }
+}
+
+/// A vector from three literals or plain floats.
+#[inline(always)]
+pub const fn vf(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x: Real(x), y: Real(y), z: Real(z) }
+}
+
+/// The normal of the triangle a b c, as long as twice its area, by a call.
+#[inline(never)]
+pub fn tri_normal(a: V3, b: V3, c: V3) -> V3 {
+    b.sub(a).cross(c.sub(a))
+}
+
+/// Newell's normal of a ring of `n` points, as long as twice its area.
+#[inline(always)]
+pub fn ring_normal(n: usize, at: impl Fn(usize) -> V3 + Copy + Unconditional) -> V3 {
+    let mut sum = V3::zero();
+    for i in 0..n {
+        let a = at(i);
+        let b = at(if i.plus(1) < n { i.plus(1) } else { 0 });
+        sum.x += (a.y - b.y) * (a.z + b.z);
+        sum.y += (a.z - b.z) * (a.x + b.x);
+        sum.z += (a.x - b.x) * (a.y + b.y);
+    }
+    sum
+}
+
+impl V3 {
+    pub fn zero() -> V3 {
+        vf(0.0, 0.0, 0.0)
+    }
+    pub fn splat(a: Real) -> V3 {
+        v3(a, a, a)
+    }
+    pub fn add(self, o: V3) -> V3 {
+        v3(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+    pub fn sub(self, o: V3) -> V3 {
+        v3(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+    pub fn mul(self, s: Real) -> V3 {
+        v3(self.x * s, self.y * s, self.z * s)
+    }
+    pub fn hadamard(self, o: V3) -> V3 {
+        v3(self.x * o.x, self.y * o.y, self.z * o.z)
+    }
+    pub fn neg(self) -> V3 {
+        v3(-self.x, -self.y, -self.z)
+    }
+    pub fn dot(self, o: V3) -> Real {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    pub fn cross(self, o: V3) -> V3 {
+        v3(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+    pub fn len2(self) -> Real {
+        self.dot(self)
+    }
+    pub fn len(self) -> Real {
+        self.len2().sqrt()
+    }
+    // The same by a call that takes places, for code that seldom runs: some 40 bytes less at each.
+    #[inline(never)]
+    pub fn add_far(&self, o: &V3) -> V3 {
+        self.add(*o)
+    }
+    #[inline(never)]
+    pub fn sub_far(&self, o: &V3) -> V3 {
+        self.sub(*o)
+    }
+    #[inline(never)]
+    pub fn mul_far(&self, s: Real) -> V3 {
+        self.mul(s)
+    }
+    #[inline(never)]
+    pub fn dot_far(&self, o: &V3) -> Real {
+        self.dot(*o)
+    }
+    #[inline(never)]
+    pub fn cross_far(&self, o: &V3) -> V3 {
+        self.cross(*o)
+    }
+    /// How far `self` is from `o`, by a call.
+    #[inline(never)]
+    pub fn to(self, o: V3) -> Real {
+        self.sub(o).len()
+    }
+    /// The unit vector along `self` (z when it is too short to have a direction). Out of line:
+    /// inlined, it costs some 60 bytes at each of its many calls.
+    #[inline(always)]
+    pub fn norm(self) -> V3 {
+        #[inline(never)]
+        fn far(x: f64, y: f64, z: f64) -> V3 {
+            vf(x, y, z).norm_in()
+        }
+        far(self.x.0, self.y.0, self.z.0)
+    }
+    /// `norm`, inlined, for hot loops (the path tracer, the booleans, per-face normals).
+    #[inline(always)]
+    pub fn norm_in(self) -> V3 {
+        let l = self.len();
+        if l > rl(1e-300) {
+            self.mul(1.0 / l)
+        } else {
+            vf(0.0, 0.0, 1.0)
+        }
+    }
+    pub fn lerp(self, o: V3, t: Real) -> V3 {
+        self.add(o.sub(self).mul(t))
+    }
+    pub fn min(self, o: V3) -> V3 {
+        v3(fmin(self.x, o.x), fmin(self.y, o.y), fmin(self.z, o.z))
+    }
+    pub fn max(self, o: V3) -> V3 {
+        v3(fmax(self.x, o.x), fmax(self.y, o.y), fmax(self.z, o.z))
+    }
+    pub fn axis(self, a: usize) -> Real {
+        if a == 0 {
+            self.x
+        } else if a == 1 {
+            self.y
+        } else {
+            self.z
+        }
+    }
+    pub fn max_comp(self) -> Real {
+        fmax(self.x, fmax(self.y, self.z))
+    }
+    pub fn lum(self) -> Real {
+        0.2126 * self.x + 0.7152 * self.y + 0.0722 * self.z
+    }
+}
+
+pub fn fmin(a: Real, b: Real) -> Real {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+pub fn fmax(a: Real, b: Real) -> Real {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+pub fn clamp(a: Real, lo: Real, hi: Real) -> Real {
+    fmin(fmax(a, lo), hi)
+}
+
+pub const PI: Real = Real(3.141592653589793);
+
+#[inline(never)]
+pub fn deg(a: Real) -> Real {
+    a * PI / 180.0
+}
+
+/// Any unit vector perpendicular to n.
+#[inline(never)]
+pub fn perp(n: V3) -> V3 {
+    if n.x.abs() < rl(0.9) {
+        n.cross(vf(1.0, 0.0, 0.0)).norm()
+    } else {
+        n.cross(vf(0.0, 1.0, 0.0)).norm()
+    }
+}
+
+/// Row-major 3x4 affine matrix.
+#[derive(Clone, Copy, Debug)]
+pub struct Mat {
+    pub m: [Real; 12],
+}
+
+pub const AXES: [V3; 3] = [vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0), vf(0.0, 0.0, 1.0)];
+
+const O: Real = Real(0.0);
+const I: Real = Real(1.0);
+
+/// Sine and cosine with the rounding residue at quarter turns (cos 90 degrees comes out
+/// as 6e-17) cleared, so a turn by a multiple of 90 degrees moves points exactly.
+#[inline(never)]
+fn sin_cos(a: Real) -> (Real, Real) {
+    let z = |x: Real| if x.abs() < rl(1e-15) { rl(0.0) } else { x };
+    (z(a.sin()), z(a.cos()))
+}
+
+impl Mat {
+    pub fn ident() -> Mat {
+        Mat { m: [I, O, O, O, O, I, O, O, O, O, I, O] }
+    }
+    pub fn translate(t: V3) -> Mat {
+        Mat { m: [I, O, O, t.x, O, I, O, t.y, O, O, I, t.z] }
+    }
+    pub fn scale(s: V3) -> Mat {
+        Mat { m: [s.x, O, O, O, O, s.y, O, O, O, O, s.z, O] }
+    }
+    #[inline(never)]
+    pub fn rot_x(a: Real) -> Mat {
+        let (s, c) = sin_cos(a);
+        Mat { m: [I, O, O, O, O, c, -s, O, O, s, c, O] }
+    }
+    #[inline(never)]
+    pub fn rot_y(a: Real) -> Mat {
+        let (s, c) = sin_cos(a);
+        Mat { m: [c, O, s, O, O, I, O, O, -s, O, c, O] }
+    }
+    pub fn rot_z(a: Real) -> Mat {
+        let (s, c) = sin_cos(a);
+        Mat { m: [c, -s, O, O, s, c, O, O, O, O, I, O] }
+    }
+    /// Euler XYZ in degrees (x applied first), like Blender's default.
+    #[inline(never)]
+    pub fn euler_deg(r: V3) -> Mat {
+        Mat::rot_z(deg(r.z)).mul(&Mat::rot_y(deg(r.y)).mul(&Mat::rot_x(deg(r.x))))
+    }
+    #[inline(never)]
+    pub fn mul(&self, o: &Mat) -> Mat {
+        let a = &self.m;
+        let b = &o.m;
+        let mut out = [O; 12];
+        let mut i = 0;
+        while i < 3 {
+            let mut j = 0;
+            while j < 4 {
+                let mut s = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j];
+                if j == 3 {
+                    s += a[i * 4 + 3];
+                }
+                out[i * 4 + j] = s;
+                j = j.up();
+            }
+            i = i.up();
+        }
+        Mat { m: out }
+    }
+    /// Written out, not by way of `vector`: this is for each point of a part that moves.
+    pub fn point(&self, p: V3) -> V3 {
+        let m = &self.m;
+        v3(
+            m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+            m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+            m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+        )
+    }
+    #[inline(never)]
+    pub fn vector(&self, p: V3) -> V3 {
+        let m = &self.m;
+        v3(
+            m[0] * p.x + m[1] * p.y + m[2] * p.z,
+            m[4] * p.x + m[5] * p.y + m[6] * p.z,
+            m[8] * p.x + m[9] * p.y + m[10] * p.z,
+        )
+    }
+    #[inline(never)]
+    pub fn det(&self) -> Real {
+        let m = &self.m;
+        m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+            + m[2] * (m[4] * m[9] - m[5] * m[8])
+    }
+}
+
+/// Small deterministic RNG (PCG32).
+#[derive(Clone, Copy)]
+pub struct Rng {
+    state: u64,
+    inc: u64,
+    /// Low-discrepancy mode: pixel key, sample index and the next dimension; the first `LD`
+    /// dimensions of each sample come from Owen-scrambled Sobol pairs (Burley 2020).
+    key: u32,
+    idx: u32,
+    dim: u32,
+    /// Per pair of dimensions, the pixel's scrambles (which don't depend on the sample): the
+    /// index shuffle, then the seeds of the first and second point. In lanes, for two rounds.
+    seeds: [[u32x8; 3]; 2],
+    /// The points of this round, first and second, with their bytes swapped.
+    now: [[u32; 8]; 2],
+}
+
+const LD: u32 = 24;
+
+pub fn rev32(x: u32) -> u32 {
+    x.reverse_bits()
+}
+
+#[inline(never)]
+pub fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+/// Laine-Karras hash of v + seed, with the bits of each byte reversed after it: when all bits are reversed
+/// around it, a nested uniform (Owen) scramble in base 2.
+#[inline(always)]
+fn lk(v: u32x8, seed: u32x8) -> u32x8 {
+    let mut v = v + seed;
+    v ^= v * u32x8::splat(0x6c50_b47c);
+    v ^= v * u32x8::splat(0xb82f_1e52);
+    v ^= v * u32x8::splat(0xc7af_e638);
+    v ^= v * u32x8::splat(0x8d22_f6e6);
+    let swap = |v: u32x8, n: u32, m: u32| (v & u32x8::splat(m)) << u32x8::splat(n) | v >> u32x8::splat(n) & u32x8::splat(m);
+    swap(swap(swap(v, 1, 0x5555_5555), 2, 0x3333_3333), 4, 0x0f0f_0f0f)
+}
+
+/// `hash32` in lanes.
+#[inline(always)]
+fn hashes(mut x: u32x8) -> u32x8 {
+    let by = |n: u32| u32x8::splat(n);
+    x ^= x >> by(16);
+    x *= by(0x7feb_352d);
+    x ^= x >> by(15);
+    x *= by(0x846c_a68b);
+    x ^ x >> by(16)
+}
+
+impl Rng {
+    #[inline(never)]
+    pub fn new(seed: u64, stream: u64) -> Rng {
+        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, seeds: [[u32x8::splat(0); 3]; 2], now: [[0; 8]; 2] };
+        let mut d = u32x8::from_array([0, 2, 4, 6, 8, 10, 12, 14]);
+        for q in &mut r.seeds {
+            let ps = hashes(u32x8::splat(r.key) ^ hashes(d));
+            *q = [ps, hashes(ps), hashes(ps ^ u32x8::splat(0x5bd1_e995))];
+            d += u32x8::splat(16);
+        }
+        r.next_u32();
+        r.state = r.state.wrapping_add(seed);
+        r.next_u32();
+        r
+    }
+    pub fn next_u32(&mut self) -> u32 {
+        let old = self.state;
+        self.state = old.wrapping_mul(6364136223846793005).wrapping_add(self.inc);
+        let xorshifted = ((((old >> 18) ^ old) >> 27) & 0xffff_ffff) as u32;
+        let rot = (old >> 59) as u32;
+        if rot == 0 {
+            xorshifted
+        } else {
+            (xorshifted >> rot) | (xorshifted << (32 - rot))
+        }
+    }
+    /// Starts sample `i` of a pixel in low-discrepancy mode.
+    pub fn start(&mut self, i: u32) {
+        self.idx = rev32(i);
+        self.dim = 0;
+    }
+    /// The points of the next 16 dimensions: many paths use most of the first.
+    #[inline(never)]
+    fn round(&mut self, k: usize) {
+        let [ps, s1, s2] = self.seeds[k % 2];
+        let up = |y: u32x8, n: u32, m: u32| y ^ y >> u32x8::splat(n) & u32x8::splat(m);
+        // Shuffle the sample index per pixel and pair, then scramble both points.
+        let z = lk(u32x8::splat(self.idx), ps);
+        let z = u32x8::from_array(z.to_array().map(u32::swap_bytes));
+        // Second Sobol dimension (Pascal matrix): bit k of the reversed result is the
+        // XOR of index bits j with k a subset of j, a superset transform over 5 bits.
+        let y = up(up(up(up(up(z, 1, 0x5555_5555), 2, 0x3333_3333), 4, 0x0f0f_0f0f), 8, 0x00ff_00ff), 16, !0);
+        self.now = [lk(z, s1).to_array(), lk(y, s2).to_array()];
+    }
+    #[inline(never)]
+    pub fn f(&mut self) -> Real {
+        let d = self.dim as usize;
+        let u = if d < LD as usize {
+            if d % 16 == 0 {
+                self.round(d / 16);
+            }
+            self.dim = self.dim.wrapping_add(1);
+            self.now[d % 2][d / 2 % 8].swap_bytes()
+        } else {
+            self.next_u32()
+        };
+        Real(u as f64) * 2.3283064365386963e-10 // 2^-32
+    }
+}
+
+/// Order-preserving u64 key for an f64 (-0.0 and 0.0 map to the same key).
+#[inline(never)]
+pub fn fkey(x: Real) -> u64 {
+    let b = (x + 0.0).get().to_bits();
+    if b >> 63 == 1 {
+        !b
+    } else {
+        b | (1u64 << 63)
+    }
+}
+
+/// Pack an ordered pair of u32 into one sortable u64 key.
+pub fn pkey(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
+/// The key of the edge between a and b, whichever way it runs.
+#[inline(never)]
+pub fn ekey(a: u32, b: u32) -> u64 {
+    pkey(a.min(b), a.max(b))
+}
+
+/// 0, 1, ..., n - 1, as `(0..n).collect()` gives them, without the iterator's generic code.
+#[inline(never)]
+pub fn iota(n: usize) -> Vec<usize> {
+    let mut v = room(n);
+    let mut i = 0;
+    while i < n && v.push_within_capacity(i).is_ok() {
+        calm();
+        i = i.plus(1);
+    }
+    v
+}
+
+/// `reverse`, out of line and one by one: that one takes 350 bytes wherever it is.
+#[inline(never)]
+pub fn back<T>(v: &mut Vec<T>) {
+    let mut i = 0;
+    let mut j = v.len();
+    while i.plus(1) < j {
+        j = j.minus(1);
+        v.swap(i, j);
+        i = i.up();
+    }
+}
+
+/// Drops `x` here, out of line: a call takes some 10 bytes, and the free that a vector inlines at
+/// the end of its scope 50 (one of vectors, 200). See `free!`, too, and `let_go`.
+#[inline(always)]
+pub fn discard<T: Default + Drop>(mut x: T) {
+    free!(x);
+}
+
+/// The same for what has no empty state, or is a single word.
+#[inline(never)]
+pub fn let_go<T: Drop>(x: T) {
+    let _ = x;
+}
+
+/// See `free!`.
+#[inline(never)]
+pub fn empty<T: Default + Drop>(x: &mut T) {
+    let _ = std::mem::take(x);
+}
+
+/// `*place = x`, with the old value freed out of line.
+#[inline(always)]
+pub fn renew<T: Default + Drop>(place: &mut T, x: T) {
+    discard(std::mem::replace(place, x));
+}
+
+/// The same for what has no empty state, or is a single word.
+#[inline(always)]
+pub fn replace_by<T: Drop>(place: &mut T, x: T) {
+    let_go(std::mem::replace(place, x));
+}
+
+/// `push`, out of line: inlined, the growing of the vector costs some 100 bytes at each of its many
+/// calls.
+pub trait Put<T> {
+    ghost with_last: { Self → T → Self };
+
+    fn put(&mut self, x: T)
+        ensures { self.new ≡ with_last self.old x };
+}
+
+impl<T> Put<T> for Vec<T> {
+    ghost with_last = { λ old x. old ++ [ x ] };
+
+    #[inline(never)]
+    fn put(&mut self, x: T) {
+        self.push(x);
+    }
+}
+
+/// `v.remove(i)`, by single steps: what copies any length at once takes 500 bytes.
+pub fn cut_out<T>(v: &mut Vec<T>, i: usize) -> Option<T> {
+    for i in i.up()..v.len() {
+        calm();
+        v.swap(i.minus(1), i);
+    }
+    v.pop()
+}
+
+/// What `f` gives, by a call: for a closure that is used at several places.
+#[inline(never)]
+pub fn by<T>(f: &(impl Fn() -> T + Unconditional)) -> T {
+    f()
+}
+
+/// `clamp`, `fmin` and `fmax` by a call, for cold places.
+#[inline(never)]
+pub fn clamp_far(a: Real, lo: Real, hi: Real) -> Real {
+    clamp(a, lo, hi)
+}
+
+#[inline(never)]
+pub fn fmin_far(a: Real, b: Real) -> Real {
+    fmin(a, b)
+}
+
+#[inline(never)]
+pub fn fmax_far(a: Real, b: Real) -> Real {
+    fmax(a, b)
+}
+
+/// `vec![x]`, by a call.
+#[inline(never)]
+pub fn one<T>(x: T) -> Vec<T> {
+    let mut v = Vec::new();
+    v.put(x);
+    v
+}
+
+/// `Vec::with_capacity`, by a call: what it checks takes 50 bytes at each place.
+#[inline(never)]
+pub fn room<T>(n: usize) -> Vec<T> {
+    Vec::with_capacity(n)
+}
+
+/// A copy of a list, by a small loop: what the library makes for that takes 500 bytes for each type.
+#[inline(never)]
+pub fn copied<T: Copy>(v: &[T]) -> Vec<T> {
+    let mut out = room(v.len());
+    let (mut i, one) = (0, count(1));
+    while let Some(x) = v.get(i) {
+        let _ = out.push_within_capacity(*x);
+        i = i.wrapping_add(one);
+    }
+    out
+}
+
+/// `vec![v; n]`: one small loop instead of the standard library's zeroing paths.
+#[inline(never)]
+pub fn filled<T: Copy>(n: usize, v: T) -> Vec<T> {
+    let mut out = room(n);
+    while out.len() < n && out.push_within_capacity(v).is_ok() {
+        calm();
+    }
+    out
+}
+
+/// `vec![Vec::new(); n]` for index lists, as a plain loop.
+#[inline(never)]
+pub fn lists(n: usize) -> Vec<Vec<u32>> {
+    let mut out = room(n);
+    while out.len() < n {
+        out.put(Vec::new());
+    }
+    out
+}
+
+/// `filled` for 32-bit numbers, of which there can be many: this one is unrolled.
+#[inline(never)]
+pub fn filled32(n: usize, v: u32) -> Vec<u32> {
+    let mut out = room(n);
+    let (mut i, one) = (0, count(1));
+    while i < n && out.push_within_capacity(v).is_ok() {
+        i = i.wrapping_add(one);
+    }
+    out
+}
+
+/// Each number becomes the sum of those up to it: counts become where each group ends.
+#[inline(never)]
+pub fn add_up<T: Copy + Strict>(v: &mut Vec<T>) {
+    let mut i = 1;
+    while i < v.len() {
+        *v.at_mut(i) = v.at(i).plus(*v.at(i.minus(1)));
+        i = i.up();
+    }
+}
+
+/// 0, 1, ..., n - 1 as face indices.
+#[inline(never)]
+pub fn iota32(n: u32) -> Vec<u32> {
+    let mut v = room(n as usize);
+    for i in 0..n {
+        v.put(i);
+    }
+    v
+}
+
+/// The bits in which some of `keys` differ, as ranges (first, count): those of the low half of the
+/// keys and those of the high half.
+#[inline(never)]
+fn varying(keys: &Vec<u64>) -> [(u32, u32); 2] {
+    let first = (*keys.at(0));
+    let mut diff = 0u64;
+    for k in keys {
+        diff |= *k ^ first;
+    }
+    let range = |d: u64, from: u32| if d == 0 { (0, 0) } else { (from.plus(d.trailing_zeros()), 64u32.minus(d.leading_zeros()).minus(d.trailing_zeros())) };
+    [range(diff & 0xffff_ffff, 0), range(diff >> 32, 32)]
+}
+
+/// Sorts `v` by the `bits` bits of each key from bit `from` up, a digit at a time from the lowest
+/// (LSD radix sort). Equal ones keep their order. `t` is as long as `v`; what is in it is lost.
+#[inline(never)]
+fn radix(v: &mut Vec<u64>, t: &mut Vec<u64>, mut from: u32, bits: u32) {
+    // There are about as many digits as keys, at most 14 bits of them.
+    let most = 64u32.minus((v.len() as u64).leading_zeros()).min(14).max(1);
+    let mut left = bits.plus(most).minus(1).over(most);
+    let end = from.plus(bits);
+    while left > 0 {
+        let width = end.minus(from).plus(left).minus(1).over(left);
+        let size = 1usize.lsh(width);
+        let mask = size.minus(1);
+        let sh = from & 63;
+        let mut count = filled32(size, 0);
+        for k in v.iter() {
+            let d = (*k >> sh) as usize & mask;
+            (*count.at_mut(d)) = (*count.at(d)).plus(1);
+        }
+        let mut sum = 0;
+        for c in count.iter_mut() {
+            let n = *c;
+            *c = sum;
+            sum = sum.plus(n);
+        }
+        for k in v.iter() {
+            let p = count.at_mut((*k >> sh) as usize & mask);
+            (*t.at_mut(*p as usize)) = *k;
+            *p = (*p).plus(1);
+        }
+        free!(count);
+        std::mem::swap(v, t);
+        from = from.plus(width);
+        left = left.minus(1);
+    }
+}
+
+/// Sorts `idx` by the `bits` bits of its keys from bit s0 up; with `both`, those from bit `low` of
+/// them up are the bits of the key from bit s1 up.
+#[inline(never)]
+fn order_by(keys: &Vec<u64>, (s0, bits): (u32, u32), (s1, low): (u32, u32), both: bool, idx: &mut Vec<usize>, v: &mut Vec<u64>, t: &mut Vec<u64>) {
+    let mask = 1u64.lsh(low).minus(1);
+    let mut j = 0;
+    while j < idx.len() {
+        let i = *idx.at(j);
+        let k = *keys.at(i);
+        let high = if both { k >> (s1 & 63) << (low & 63) } else { 0 };
+        *v.at_mut(j) = (high | k >> (s0 & 63) & mask) << 32 | i as u64;
+        j = j.plus(1);
+    }
+    radix(v, t, 32, bits);
+    idx.clear();
+    for x in v.iter() {
+        idx.put((*x & 0xffff_ffff) as usize);
+    }
+}
+
+/// Stable sort permutation: the indices of `keys` in ascending key order. Insertion sort for short
+/// lists, a radix sort otherwise; no generic sort instantiations, which keeps the binary small.
+#[inline(never)]
+pub fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut idx = iota(n);
+    if n <= 32 {
+        for i in 1..n {
+            let x = (*idx.at(i));
+            let kx = (*keys.at(x));
+            let mut j = i;
+            while j > 0 && (*keys.at((*idx.at(j - 1)))) > kx {
+                (*idx.at_mut(j)) = (*idx.at(j - 1));
+                j -= 1;
+            }
+            (*idx.at_mut(j)) = x;
+        }
+        return idx;
+    }
+    // The bits that vary with the index below them. If those are more than 32, first the low half of
+    // the keys, then the high half.
+    let mut v: Vec<u64> = keys.clone();
+    let mut t: Vec<u64> = keys.clone();
+    let [(s0, b0), (s1, b1)] = varying(keys);
+    let one = b0.plus(b1) <= 32;
+    order_by(keys, (s0, if one { b0.plus(b1) } else { b0 }), (s1, b0), one, &mut idx, &mut v, &mut t);
+    if !one {
+        order_by(keys, (s1, b1), (0, 32), false, &mut idx, &mut v, &mut t);
+    }
+    free!(v, t);
+    idx
+}
+
+/// Sorts u64 keys ascending in place: insertion sort for short lists, a radix sort otherwise.
+#[inline(never)]
+pub fn sort_keys(v: &mut Vec<u64>) {
+    let n = v.len();
+    if n <= 32 {
+        for i in 1..n {
+            let x = (*v.at(i));
+            let mut j = i;
+            while j > 0 && (*v.at(j - 1)) > x {
+                (*v.at_mut(j)) = (*v.at(j - 1));
+                j -= 1;
+            }
+            (*v.at_mut(j)) = x;
+        }
+        return;
+    }
+    // Each pass writes all of t, so a copy does instead of zeros (no second vec! instance).
+    let mut t: Vec<u64> = v.clone();
+    for (from, bits) in varying(v) {
+        radix(v, &mut t, from, bits);
+    }
+    free!(t);
+}
+
+/// Sort and dedup u64 keys in place.
+#[inline(never)]
+pub fn sort_dedup(v: &mut Vec<u64>) {
+    sort_keys(v);
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < v.len() {
+        let k = (*v.at(i));
+        if n == 0 || (*v.at(n.minus(1))) != k {
+            (*v.at_mut(n)) = k;
+            n = n.plus(1);
+        }
+        i += 1;
+    }
+    v.truncate(n);
+}
+
+/// Sort and dedup small u32 lists (insertion sort; falls back for long ones).
+pub fn sort_dedup_u32(v: &mut Vec<u32>) {
+    let n = v.len();
+    if n > 32 {
+        let mut ks: Vec<u64> = room(n);
+        for x in v.iter() {
+            ks.put(*x as u64);
+        }
+        sort_dedup(&mut ks);
+        v.clear();
+        for k in &ks {
+            v.put((*k).u32_in());
+        }
+        free!(ks);
+        return;
+    }
+    for i in 1..n {
+        calm();
+        let x = (*v.at(i));
+        let mut j = i;
+        while j > 0 && (*v.at(j - 1)) > x {
+            (*v.at_mut(j)) = (*v.at(j - 1));
+            j -= 1;
+        }
+        (*v.at_mut(j)) = x;
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < v.len() {
+        calm();
+        let x = *v.at(i);
+        if n == 0 || *v.at(n.minus(1)) != x {
+            *v.at_mut(n) = x;
+            n = n.plus(1);
+        }
+        i = i.plus(1);
+    }
+    v.truncate(n);
+}
+
+/// Does nothing, by a call: a loop with it is not unrolled or widened.
+#[inline(never)]
+pub fn calm() {}
+
+/// `n`, by a call: a loop that goes so often, or in such steps, is not written out either, and takes no
+/// longer for it. For loops that go often.
+#[inline(never)]
+pub fn count(n: usize) -> usize {
+    n
+}
+
+/// `b`, by a call: a loop that asks for what stays the same in it is not made twice, once for each
+/// answer.
+#[inline(never)]
+pub fn ask(b: bool) -> bool {
+    b
+}
+}
+use crate::math::{vf, v3, Mat, Rng, hash32, rev32, clamp, fmin, fmax, sort_keys, sort_dedup_u32, iota, ring_normal, tri_normal, Put, PI, AXES, deg, perp, fkey};
+use crate::real::rl;
+fn main() {
+    let a = vf(1.0, 2.0, 3.0);
+    let b = vf(4.0, 5.0, 6.0);
+    println!("dot={}", a.dot(b).0.to_bits());
+    let c = a.cross(b);
+    println!("cross={} {} {}", c.x.0.to_bits(), c.y.0.to_bits(), c.z.0.to_bits());
+    println!("len={} len2={} normx={}", a.len().0.to_bits(), a.len2().0.to_bits(), vf(3.0, 4.0, 0.0).norm().x.0.to_bits());
+    let n = tri_normal(vf(0.0,0.0,0.0), vf(1.0,0.0,0.0), vf(0.0,1.0,0.0));
+    println!("tri={} {} {}", n.x.0.to_bits(), n.y.0.to_bits(), n.z.0.to_bits());
+    let r = ring_normal(4, |i: usize| match i { 0 => vf(0.0,0.0,0.0), 1 => vf(1.0,0.0,0.0), 2 => vf(1.0,1.0,0.0), _ => vf(0.0,1.0,0.0) });
+    println!("ring={} {} {}", r.x.0.to_bits(), r.y.0.to_bits(), r.z.0.to_bits());
+    let m = Mat::euler_deg(vf(30.0, 45.0, 90.0)).mul(&Mat::translate(vf(1.0, 2.0, 3.0)));
+    let p = m.point(vf(1.0, 0.0, 0.0));
+    println!("mat={} {} {} det={}", p.x.0.to_bits(), p.y.0.to_bits(), p.z.0.to_bits(), Mat::scale(vf(2.0,3.0,4.0)).det().0.to_bits());
+    println!("clamp={} fmin={} fmax={} pi={} deg={}", clamp(rl(5.0), rl(0.0), rl(3.0)).0.to_bits(), fmin(rl(2.0), rl(7.0)).0.to_bits(), fmax(rl(2.0), rl(7.0)).0.to_bits(), PI.0.to_bits(), deg(rl(180.0)).0.to_bits());
+    println!("axes={} {} {}", AXES[0].x.0.to_bits(), AXES[1].y.0.to_bits(), AXES[2].z.0.to_bits());
+    let pp = perp(vf(0.0, 0.0, 1.0));
+    println!("perp={} {} {} fkey={}", pp.x.0.to_bits(), pp.y.0.to_bits(), pp.z.0.to_bits(), fkey(rl(-1.5)));
+    println!("sin={} cos={} atan2={} powf={} sqrt={}", rl(0.5).sin().0.to_bits(), rl(0.5).cos().0.to_bits(), rl(1.0).atan2(rl(2.0)).0.to_bits(), rl(2.0).powf(rl(0.5)).0.to_bits(), rl(2.0).sqrt().0.to_bits());
+    let mut rng = Rng::new(42, 54);
+    println!("rng={} {} {} f={}", rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.f().0.to_bits());
+    rng.start(7);
+    println!("rng_ld={} {}", rng.f().0.to_bits(), rng.f().0.to_bits());
+    println!("hash={} rev={}", hash32(12345), rev32(1));
+    let mut v: Vec<u64> = vec![5, 1, 4, 1, 3, 100, 0, 9999999999];
+    sort_keys(&mut v);
+    println!("sorted={} {} {} {} {} {} {} {}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    let mut w: Vec<u32> = vec![9, 2, 9, 2, 7];
+    sort_dedup_u32(&mut w);
+    println!("dedup_len={} {} {} {}", w.len(), w[0], w[1], w[2]);
+    let io = iota(4);
+    println!("iota={} {} {} {}", io[0], io[1], io[2], io[3]);
+    let mut pv: Vec<i64> = Vec::new();
+    pv.put(40); pv.put(2);
+    println!("put={}", pv[0] + pv[1]);
+    let _ = v3(rl(1.0), rl(2.0), rl(3.0));
+}

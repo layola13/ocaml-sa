@@ -1,0 +1,414 @@
+diff --git a/lib/sla/sla_const_eval.ml b/lib/sla/sla_const_eval.ml
+index c3e582a..cac1ec5 100644
+--- a/lib/sla/sla_const_eval.ml
++++ b/lib/sla/sla_const_eval.ml
+@@ -34,6 +34,12 @@ type value =
+   | VFloat of float
+   | VBool of bool
+   | VStr of string
++  (* [s.as_bytes()] of a string const: string-backed so a
++     [place(MESSAGES.as_bytes(), ...)] evaluation (bob [m!],
++     270 sites over an 11,752-byte const) does not allocate a
++     [VArr] of [VInt] per call.  Indexes/length read the
++     string directly; materialisation emits the byte array. *)
++  | VBytes of string
+   | VArr of value array
+   | VTuple of value list
+   | VStruct of string * (string * value) list
+@@ -55,6 +61,13 @@ type env = {
+   fns : (string, func_decl * string list) Hashtbl.t;
+   consts : (string, const_decl * string list) Hashtbl.t;
+   const_cache : (string, value) Hashtbl.t;
++  (* struct names known to the parser (seed + own type
++     surface), so a tuple-struct constructor call in const
++     position is recognised even when the translator's
++     module flattening mangled it ([__rt2sa_4text_4Word]
++     does not start uppercase): bob [const NAMES] /
++     [const KEYS = m!(...)] (rt2sa packed const-eval). *)
++  structs : (string, unit) Hashtbl.t;
+   mutable steps : int;
+   (* the expected array length at a [const] declaration site,
+      bound as the const-generic argument of a [first<const N>]
+@@ -66,9 +79,31 @@ let create_env () =
+   { fns = Hashtbl.create 16;
+     consts = Hashtbl.create 16;
+     const_cache = Hashtbl.create 16;
++    structs = Hashtbl.create 16;
+     steps = 0;
+     generic_len = None }
+ 
++let register_structs env names =
++  List.iter (fun n -> Hashtbl.replace env.structs n ()) names
++
++(* Run one top-level const evaluation with its own step
++   budget.  The budget bounds a single evaluation (a runaway
++   const fn), not the whole file: bob has 1,152 [w!]/[t!]/
++   [p!]/[m!] sites plus 67 [k!], each legitimately scanning
++   packed consts, and a cumulative counter rejects the file
++   partway (rt2sa packed const-eval, 622-site probe hit the
++   64M cap).  Nested evaluations share the outer budget. *)
++let with_fresh_steps env f =
++  let saved = env.steps in
++  env.steps <- 0;
++  match f () with
++  | r ->
++      env.steps <- saved;
++      r
++  | exception exn ->
++      env.steps <- saved;
++      raise exn
++
+ (* Merge [src] into [dst]: qualified keys replace, bare names
+    keep the existing (own-file) registration. *)
+ let merge_env dst src =
+@@ -82,7 +117,8 @@ let merge_env dst src =
+        if String.contains k ':' then Hashtbl.replace dst.consts k v
+        else if not (Hashtbl.mem dst.consts k) then
+          Hashtbl.add dst.consts k v)
+-    src.consts
++    src.consts;
++  Hashtbl.iter (fun k () -> Hashtbl.replace dst.structs k ()) src.structs
+ 
+ (* Registration keys for an item [name] declared in module
+    [path]: the bare name, the module-qualified path, and the
+@@ -336,6 +372,18 @@ let step env span =
+ 
+ let lookup_local locals name = List.assoc_opt name locals
+ 
++let value_shape = function
++  | VInt _ -> "integer"
++  | VU128 _ -> "u128"
++  | VFloat _ -> "float"
++  | VBool _ -> "bool"
++  | VStr _ -> "string"
++  | VBytes _ -> "bytes"
++  | VArr _ -> "array"
++  | VTuple _ -> "tuple"
++  | VStruct (name, _) -> "struct " ^ name
++  | VUnit -> "unit"
++
+ let rec eval_expr env ~home locals (e : expr) : value =
+   step env e.espan;
+   match e.edesc with
+@@ -380,7 +428,7 @@ let rec eval_expr env ~home locals (e : expr) : value =
+             hard e.espan "const index %d out of bounds (length %d)" i
+               (Array.length a);
+           a.(i)
+-      | VStr s ->
++      | VStr s | VBytes s ->
+           if i < 0 || i >= String.length s then
+             hard e.espan "const string index %d out of bounds" i;
+           VInt (Int64.of_int (Char.code s.[i]))
+@@ -388,7 +436,14 @@ let rec eval_expr env ~home locals (e : expr) : value =
+           match List.nth_opt vs i with
+           | Some v -> v
+           | None -> hard e.espan "const tuple index %d out of bounds" i)
+-      | _ -> not_const "const index of a non-array value")
++      | VStruct (_, fields) -> (
++          (* tuple-struct field access ([KEYS.0] in bob
++             read::key) parses as an index, not a field *)
++          match List.assoc_opt (string_of_int i) fields with
++          | Some v -> v
++          | None ->
++              not_const "const tuple-struct field %d not present" i)
++      | _ -> not_const "const index of a %s value" (value_shape t))
+   | Field (base, fname) -> (
+       let b = eval_expr env ~home locals base in
+       match b with
+@@ -407,7 +462,7 @@ let rec eval_expr env ~home locals (e : expr) : value =
+               | Some v -> v
+               | None -> hard e.espan "const tuple field %d out of bounds" i)
+           | None -> not_const "const field '%s' on a tuple value" fname)
+-      | _ -> not_const "const field access on a non-aggregate value")
++      | _ -> not_const "const field access on a %s value" (value_shape b))
+   | Struct_lit (name, fields, update) -> (
+       match update with
+       | Some _ -> not_const "const struct update (..base) is not modelled"
+@@ -491,10 +546,13 @@ let rec eval_expr env ~home locals (e : expr) : value =
+               let argv = List.map (eval_expr env ~home locals) args in
+               call_const_fn env e.espan f fhome argv ~const_generic_len:None
+           | None
+-            when String.length name > 0
+-                 && name.[0] >= 'A' && name.[0] <= 'Z' ->
++            when Hashtbl.mem env.structs name
++                 || (String.length name > 0
++                     && name.[0] >= 'A' && name.[0] <= 'Z') ->
+               (* tuple-struct constructor ([Real(x)] in
+-                 [const fn rl]): the parser leaves it a [Call]
++                 [const fn rl], or a module-mangled
++                 [__rt2sa_4text_4Word(x)] registered in
++                 [env.structs]): the parser leaves it a [Call]
+                  for the lowering to rewrite, so const
+                  evaluation builds the positional struct value
+                  directly *)
+@@ -545,6 +603,11 @@ and eval_binary env ~home locals (e : expr) op a b : value =
+       | Eq -> VBool (x = y)
+       | Ne -> VBool (x <> y)
+       | _ -> not_const "string operator in const evaluation")
++  | (VBytes x | VStr x), (VBytes y | VStr y) -> (
++      match op with
++      | Eq -> VBool (x = y)
++      | Ne -> VBool (x <> y)
++      | _ -> not_const "byte-string operator in const evaluation")
+   | _ when is_u128_value va || is_u128_value vb -> (
+       let x = as_u128 va and y = as_u128 vb in
+       match op with
+@@ -647,15 +710,13 @@ and eval_method env ~home locals (e : expr) recv mname args : value =
+   let rv = eval_expr env ~home locals recv in
+   let argv () = List.map (eval_expr env ~home locals) args in
+   match (mname, rv) with
+-  | "as_bytes", VStr s ->
+-      VArr
+-        (Array.init (String.length s) (fun i ->
+-             VInt (Int64.of_int (Char.code s.[i]))))
+-  | "as_bytes", VArr _ -> rv
++  | "as_bytes", VStr s -> VBytes s
++  | "as_bytes", (VArr _ | VBytes _) -> rv
+   | "as_str", VStr _ -> rv
+-  | "len", VStr s -> VInt (Int64.of_int (String.length s))
++  | "as_str", VBytes s -> VStr s
++  | "len", (VStr s | VBytes s) -> VInt (Int64.of_int (String.length s))
+   | "len", VArr a -> VInt (Int64.of_int (Array.length a))
+-  | "is_empty", VStr s -> VBool (s = "")
++  | "is_empty", (VStr s | VBytes s) -> VBool (s = "")
+   | "is_empty", VArr a -> VBool (Array.length a = 0)
+   | "clone", _ | "copy", _ -> rv
+   | ( "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+@@ -952,7 +1013,30 @@ and assign_place env ~home locals span (place : expr) (v : value) : unit =
+             hard span "const index %d out of bounds (length %d)" i
+               (Array.length a);
+           a.(i) <- v
+-      | _ -> not_const "const index assignment to a non-array value")
++      | VStruct (sname, fields) -> (
++          (* tuple-struct field assignment through a local *)
++          match target.edesc with
++          | Ident name -> (
++              match lookup_local locals name with
++              | Some r ->
++                  if List.mem_assoc (string_of_int i) fields then
++                    r :=
++                      VStruct
++                        ( sname,
++                          List.map
++                            (fun (fname, fv) ->
++                               if fname = string_of_int i then (fname, v)
++                               else (fname, fv))
++                            fields )
++                  else
++                    not_const "const tuple-struct field %d not present" i
++              | None ->
++                  not_const "const assignment to unknown local '%s'" name)
++          | _ ->
++              not_const
++                "const tuple-struct field assignment needs a local place")
++      | _ ->
++          not_const "const index assignment to a %s value" (value_shape t))
+   | Field (base, fname) -> (
+       (* struct field assignment needs the place, not a copy:
+          only the tuple/array element form is modelled *)
+@@ -1035,6 +1119,18 @@ let rec expr_of_value ?ty span (v : value) : expr =
+   | VFloat f -> mk (Float_lit (f, None))
+   | VBool b -> mk (Bool_lit b)
+   | VStr s -> mk (String_lit s)
++  | VBytes s ->
++      let elem_ty =
++        match ty with
++        | Some (Array_ty (elem, _)) -> Some elem
++        | Some (Slice_ty elem) -> Some elem
++        | _ -> None
++      in
++      mk
++        (Array_lit
++           (List.init (String.length s) (fun i ->
++                expr_of_value ?ty:elem_ty span
++                  (VInt (Int64.of_int (Char.code s.[i]))))))
+   | VArr a ->
+       let elem_ty =
+         match ty with
+diff --git a/lib/sla/sla_lower.ml b/lib/sla/sla_lower.ml
+index e369bfb..fc1d8b9 100644
+--- a/lib/sla/sla_lower.ml
++++ b/lib/sla/sla_lower.ml
+@@ -3571,6 +3571,28 @@ let build_consts ctx (prog : program) =
+                  { cv_ty =
+                      Array_ty (Prim elem, List.length elems);
+                    cv_val = `Arr elems }
++             | Slice_ty elem ->
++                 (* rt2sa packed const-eval: slice const of
++                    non-integer elements ([const NAMES:
++                    &[Word] = &[Word(pack(..)), ..]] in bob
++                    lang.rt), materialised by the parser's
++                    const evaluator as an array literal of
++                    struct literals.  Same shape as the
++                    [&[u8]] arm above: register as the array
++                    const it views, fresh home per use. *)
++                 (match cd.cvalue.edesc with
++                  | Ident other -> const_lookup ctx cd.cvalue.espan other
++                  | Array_lit els
++                  | Ref { edesc = Array_lit els; _ } ->
++                      { cv_ty = Array_ty (elem, List.length els);
++                        cv_val =
++                          `ArrV
++                            (List.map (eval_const_value ctx elem) els) }
++                  | _ ->
++                      err cd.cvalue.espan
++                        "slice const values in the slabob subset \
++                         are array literals or earlier \
++                         array/slice consts")
+              | Array_ty _ ->
+                  (* slabob R7-C: const array of nested arrays /
+                     structs / tuples (bob YUV/MOVES/AXES) *)
+diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
+index 4819a0d..c433dd3 100644
+--- a/lib/sla/sla_parser.ml
++++ b/lib/sla/sla_parser.ml
+@@ -431,7 +431,8 @@ let parse_array_len st =
+    [Not_const] is [None] (the caller decides whether a
+    fallback is legal), a hard const failure (assert/div0/
+    bounds) is a loud parse error at its span. *)
+-let try_const_eval st ann (value : expr) : Sla_const_eval.value option =
++let try_const_eval st ann (value : expr)
++    : Sla_const_eval.value option * string option =
+   let env = st.const_env in
+   let saved_len = env.Sla_const_eval.generic_len in
+   env.Sla_const_eval.generic_len <-
+@@ -441,11 +442,18 @@ let try_const_eval st ann (value : expr) : Sla_const_eval.value option =
+   let locals =
+     List.map (fun (n, v) -> (n, ref v)) st.const_locals
+   in
++  (* Fresh step budget per declaration site: the cap bounds
++     one evaluation, not the file (bob's 1,152 packed-text
++     macro sites each scan a packed const).  The [Not_const]
++     reason is kept so a loud rejection names the exact
++     unsupported shape instead of a generic subset message. *)
+   let result =
+-    try Some (Sla_const_eval.eval_expr env ~home:[] locals value)
+-    with
+-    | Sla_const_eval.Not_const _ -> None
+-    | Sla_const_eval.Const_error (sp, msg) -> Sla_error.error sp msg
++    Sla_const_eval.with_fresh_steps env (fun () ->
++        try
++          (Some (Sla_const_eval.eval_expr env ~home:[] locals value), None)
++        with
++        | Sla_const_eval.Not_const msg -> (None, Some msg)
++        | Sla_const_eval.Const_error (sp, msg) -> Sla_error.error sp msg)
+   in
+   env.Sla_const_eval.generic_len <- saved_len;
+   result
+@@ -6060,17 +6068,20 @@ and parse_let st =
+                change the constant's meaning.  Other values
+                keep the ordinary runtime form. *)
+             match try_const_eval st ann value with
+-            | Some v ->
++            | Some v, _ ->
+                 st.const_locals <- (name, v) :: st.const_locals;
+                 Sla_const_eval.expr_of_value ?ty:ann sp v
+-            | None ->
++            | None, reason ->
+                 if Sla_const_eval.mentions_const_fn st.const_env value
+                 then
+                   err st
+                     (Printf.sprintf
+                        "const '%s' calls a const fn but is not \
+-                        const-evaluable in the slabob subset"
+-                       name)
++                        const-evaluable in the slabob subset: %s"
++                       name
++                       (match reason with
++                        | Some r -> r
++                        | None -> "unknown shape"))
+                 else value
+           end else value
+         in
+@@ -8171,6 +8182,49 @@ let parse_trait_decl st =
+       itype_args = [];
+       imethods = super_markers @ List.rev !methods; ispan = sp }
+ 
++(* Whether the lowering's unit-8 const fold owns this
++   written form (literals, earlier consts, arithmetic over
++   them, [T::MAX]/[T::MIN], literal arrays).  A const value
++   outside it that the const evaluator *can* evaluate --
++   [TIGHT.len()], [STARTS[1]], [POOL.as_bytes().len()],
++   a macro block over a const fn -- is materialised as the
++   evaluated literal instead of being left for the unit-8
++   fold to reject (rt2sa packed const-eval).  Foldable
++   forms keep their written form so the fold's overflow
++   checks still own them. *)
++let rec const_expr_unit8_foldable (e : expr) : bool =
++  match e.edesc with
++  | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | Ident _ -> true
++  | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a | Deref a ->
++      const_expr_unit8_foldable a
++  | Binary (_, a, b) ->
++      const_expr_unit8_foldable a && const_expr_unit8_foldable b
++  | Array_lit elems -> List.for_all const_expr_unit8_foldable elems
++  | Array_repeat (a, _) -> const_expr_unit8_foldable a
++  | Assoc_call (_, ("MAX" | "MIN"), []) -> true
++  | _ -> false
++
++(* Values whose materialised literal form the lowering
++   accepts in const position.  Plain string/byte/array
++   values keep their written form (the lowering owns slice
++   and string consts, including the >=0x80 byte shape);
++   aggregates containing structs/tuples/u128 materialise. *)
++let rec const_value_materialisable (v : Sla_const_eval.value) : bool =
++  match v with
++  | Sla_const_eval.VInt _ | Sla_const_eval.VBool _
++  | Sla_const_eval.VFloat _ | Sla_const_eval.VU128 _
++  | Sla_const_eval.VStruct _ | Sla_const_eval.VTuple _ -> true
++  | Sla_const_eval.VArr a ->
++      Array.exists const_value_materialisable a
++      && Array.exists
++           (function
++             | Sla_const_eval.VStruct _ | Sla_const_eval.VTuple _
++             | Sla_const_eval.VU128 _ -> true
++             | _ -> false)
++           a
++  | Sla_const_eval.VStr _ | Sla_const_eval.VBytes _
++  | Sla_const_eval.VUnit -> false
++
+ let parse_const_decl st =
+   let sp = span st in
+   expect_kw st "const";
+@@ -8200,18 +8254,24 @@ let parse_const_decl st =
+         | _ -> false
+       in
+       match try_const_eval st (Some cty) cvalue with
+-      | Some v ->
++      | Some v, _ ->
+           st.const_locals <- (cname, v) :: st.const_locals;
+-          if needs_materialise then
+-            Sla_const_eval.expr_of_value ~ty:cty sp v
++          if
++            needs_materialise
++            || ((not (const_expr_unit8_foldable cvalue))
++                && const_value_materialisable v)
++          then Sla_const_eval.expr_of_value ~ty:cty sp v
+           else cvalue
+-      | None ->
++      | None, reason ->
+           if needs_materialise then
+             err st
+               (Printf.sprintf
+                  "const '%s' is not const-evaluable in the \
+-                  slabob subset"
+-                 cname)
++                  slabob subset: %s"
++                 cname
++                 (match reason with
++                  | Some r -> r
++                  | None -> "unknown shape"))
+           else cvalue
+     end else cvalue
+   in
+@@ -11825,6 +11885,10 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false)
+     done
+   in
+   scan_const_lens ();
++  (* Tuple-struct constructors in const position, including
++     translator-mangled names: seed + own struct surface. *)
++  Sla_const_eval.register_structs st.const_env
++    (seed_structs @ own_structs);
+   (* Slabob R6 const-eval prescan (rattle mode only): register
+      this file's own const fns/consts first (bare names win),
+      then merge the whole-program seed from [Sla_rattle_mod]

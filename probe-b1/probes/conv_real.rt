@@ -1,0 +1,545 @@
+#![targets("x86_64-linux")]
+// ==== assembled file mod: conv (bob/src/conv.rt) ====
+mod conv {
+// Conversions between number types that hold for every input.
+//
+// In plain Rattle `n as f64` asks for a proof that `n` converts exactly, and `n as u32` that it fits.
+// These say what happens otherwise: a count too large for `f64` rounds, as hardware would, and one
+// too large for its target panics, as `u32::try_from(n).unwrap()` would in Rust.
+
+use crate::real::Real;
+
+pub trait ToF64 {
+    fn f64(self) -> f64;
+    /// `f64`, inlined, for hot loops (the path tracer, the booleans). A wide `f64` is out of
+    /// line: inlined, each costs some 80 bytes.
+    fn f64_in(self) -> f64;
+}
+
+pub trait ToU32 {
+    fn u32(self) -> u32;
+    /// `u32`, inlined, for hot loops (the path tracer, the booleans). A checked `u32` is out
+    /// of line: inlined, each costs some 80 bytes.
+    fn u32_in(self) -> u32;
+}
+
+pub trait ToI64 {
+    fn i64(self) -> i64;
+}
+
+pub trait ToUsize {
+    fn usize(self) -> usize;
+}
+
+#[cold]
+#[inline(never)]
+fn too_big() -> ! {
+    panic!("number out of range")
+}
+
+macro_rules! exact_f64 {
+    ($($T:ty),*) => {$(
+        impl ToF64 for $T {
+            #[inline(always)]
+            fn f64(self) -> f64 {
+                self as f64
+            }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
+                self as f64
+            }
+        }
+    )*};
+}
+exact_f64!(u8, u16, u32, i32);
+
+macro_rules! wide_f64 {
+    ($($T:ty),*) => {$(
+        impl ToF64 for $T {
+            #[inline(never)]
+            fn f64(self) -> f64 {
+                self.f64_in()
+            }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
+                if self <= 0xffff_ffff {
+                    (self as u32) as f64
+                } else {
+                    let hi = ((self >> 32) & 0xffff_ffff) as u32;
+                    let lo = (self & 0xffff_ffff) as u32;
+                    (Real(hi as f64) * 4294967296.0 + lo as f64).0
+                }
+            }
+        }
+    )*};
+}
+wide_f64!(usize, u64);
+
+impl ToF64 for i64 {
+    #[inline(never)]
+    fn f64(self) -> f64 {
+        self.f64_in()
+    }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        let m = self.unsigned_abs().f64_in();
+        if self < 0 { -m } else { m }
+    }
+}
+
+impl ToF64 for u128 {
+    #[inline(always)]
+    fn f64(self) -> f64 {
+        let hi = ((self >> 64) & 0xffff_ffff_ffff_ffff) as u64;
+        let lo = (self & 0xffff_ffff_ffff_ffff) as u64;
+        (Real(hi.f64()) * 18446744073709551616.0 + lo.f64()).0
+    }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        self.f64()
+    }
+}
+
+macro_rules! to_u32 {
+    ($($T:ty),*) => {$(
+        impl ToU32 for $T {
+            #[inline(never)]
+            fn u32(self) -> u32 {
+                self.u32_in()
+            }
+            #[inline(always)]
+            fn u32_in(self) -> u32 {
+                if self < 0 || self > 0xffff_ffff {
+                    too_big()
+                }
+                self as u32
+            }
+        }
+    )*};
+}
+to_u32!(usize, u64, i64);
+
+impl ToU32 for u32 {
+    #[inline(always)]
+    fn u32(self) -> u32 {
+        self
+    }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
+        self
+    }
+}
+
+impl ToU32 for i32 {
+    #[inline(always)]
+    fn u32(self) -> u32 {
+        self.u32_in()
+    }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
+        if self < 0 {
+            too_big()
+        }
+        self as u32
+    }
+}
+
+macro_rules! to_i64 {
+    ($($T:ty),*) => {$(
+        impl ToI64 for $T {
+            #[inline(always)]
+            fn i64(self) -> i64 {
+                if self > 0x7fff_ffff_ffff_ffff {
+                    too_big()
+                }
+                self as i64
+            }
+        }
+    )*};
+}
+to_i64!(usize, u64);
+
+impl ToI64 for u32 {
+    #[inline(always)]
+    fn i64(self) -> i64 {
+        self as i64
+    }
+}
+
+impl ToUsize for i64 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        if self < 0 {
+            too_big()
+        }
+        self as usize
+    }
+}
+
+impl ToUsize for u64 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl ToUsize for u32 {
+    #[inline(always)]
+    fn usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Integer arithmetic that panics on overflow, as Rust's does in a debug build. Bob uses it where a
+/// sum's bound depends on the input (a count of faces, a vertex index), and proves every other.
+pub trait Strict {
+    fn plus(self, other: Self) -> Self;
+    fn minus(self, other: Self) -> Self;
+    fn times(self, other: Self) -> Self;
+    /// `self % other`, which panics when `other` is 0.
+    fn modulo(self, other: Self) -> Self;
+    /// `self / other`, which panics when `other` is 0.
+    fn over(self, other: Self) -> Self;
+    /// One more, by a call. A loop with a call is not unrolled, which saves a kilobyte in many of the
+    /// loops that are not hot.
+    fn up(self) -> Self;
+}
+
+/// Shifts that panic when the count is past the width, as Rust's do in a debug build.
+pub trait Shift {
+    fn lsh(self, n: u32) -> Self;
+    fn rsh(self, n: u32) -> Self;
+}
+
+#[cold]
+#[inline(never)]
+fn overflow() -> ! {
+    panic!("arithmetic overflow")
+}
+
+macro_rules! strict {
+    ($($T:ty),*) => {$(
+        impl Strict for $T {
+            #[inline(always)]
+            fn plus(self, other: $T) -> $T {
+                match self.checked_add(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn minus(self, other: $T) -> $T {
+                match self.checked_sub(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn times(self, other: $T) -> $T {
+                match self.checked_mul(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn modulo(self, other: $T) -> $T {
+                match self.checked_rem(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn over(self, other: $T) -> $T {
+                match self.checked_div(other) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(never)]
+            fn up(self) -> $T {
+                self.plus(1)
+            }
+        }
+        impl Shift for $T {
+            #[inline(always)]
+            fn lsh(self, n: u32) -> $T {
+                match self.checked_shl(n) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+            #[inline(always)]
+            fn rsh(self, n: u32) -> $T {
+                match self.checked_shr(n) {
+                    Some(v) => v,
+                    None => overflow(),
+                }
+            }
+        }
+    )*};
+}
+strict!(usize, u64, u32, u8, i64, i32, u128);
+}
+// ==== assembled file mod: real (bob/src/real.rt) ====
+mod real {
+// Real numbers as Bob computes them: an `f64` whose arithmetic leaves no proof goal.
+//
+// In plain Rattle each `+`, `-`, `*` and `/` on `f64` asks for a proof that its result is not a NaN.
+// Geometry and light transport can't promise that for every input (a degenerate face has no normal),
+// so Bob's arithmetic goes through `MaybeNan<f64>`, whose operators have no precondition. A NaN that
+// arises is carried along as IEEE 754 says, and the checks that matter (a closed mesh, a finite
+// pixel) look at the results.
+
+use crate::conv::{ToF64, ToI64, ToU32, ToUsize};
+use std::fmt;
+use std::num::MaybeNan;
+use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, Sub, SubAssign};
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct Real(pub f64);
+
+#[inline(always)]
+fn wide(x: f64) -> MaybeNan<f64> {
+    MaybeNan::new(x)
+}
+
+#[inline(always)]
+fn narrow(x: MaybeNan<f64>) -> f64 {
+    f64::from_bits(x.to_bits())
+}
+
+impl fmt::Display for Real {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// A real from a literal or another float.
+#[inline(always)]
+pub const fn rl(x: f64) -> Real {
+    Real(x)
+}
+
+macro_rules! operator {
+    ($Trait:ident $method:ident, $Assign:ident $assign:ident, $op:tt) => {
+        impl $Trait for Real {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: Real) -> Real {
+                Real(narrow(wide(self.0) $op wide(other.0)))
+            }
+        }
+
+        impl $Trait<f64> for Real {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: f64) -> Real {
+                Real(narrow(wide(self.0) $op wide(other)))
+            }
+        }
+
+        impl $Trait<Real> for f64 {
+            type Output = Real;
+            #[inline(always)]
+            fn $method(self, other: Real) -> Real {
+                Real(narrow(wide(self) $op wide(other.0)))
+            }
+        }
+
+        impl $Assign for Real {
+            #[inline(always)]
+            fn $assign(&mut self, other: Real) {
+                *self = *self $op other;
+            }
+        }
+
+        impl $Assign<f64> for Real {
+            #[inline(always)]
+            fn $assign(&mut self, other: f64) {
+                *self = *self $op other;
+            }
+        }
+    };
+}
+
+operator!(Add add, AddAssign add_assign, +);
+operator!(Sub sub, SubAssign sub_assign, -);
+operator!(Mul mul, MulAssign mul_assign, *);
+operator!(Div div, DivAssign div_assign, /);
+
+impl Rem for Real {
+    type Output = Real;
+    #[inline(always)]
+    fn rem(self, other: Real) -> Real {
+        Real(narrow(wide(self.0) % wide(other.0)))
+    }
+}
+
+impl Neg for Real {
+    type Output = Real;
+    #[inline(always)]
+    fn neg(self) -> Real {
+        Real(narrow(-wide(self.0)))
+    }
+}
+
+// Functions by a call. It takes and gives an `f64`, as that stays in a register for floats; a `Real` would go through
+// one for whole numbers each time.
+macro_rules! by_call {
+    ($($f:ident($($y:ident)?)),*) => {$(
+        #[inline(always)]
+        pub fn $f(self $(, $y: Real)?) -> Real {
+            #[inline(never)]
+            fn far(x: f64 $(, $y: f64)?) -> f64 {
+                x.$f($($y)?)
+            }
+            Real(far(self.0 $(, $y.0)?))
+        }
+    )*};
+}
+
+impl Real {
+    by_call!(sin(), cos(), tan(), asin(), acos(), atan(), atan2(x), exp(), ln(), powf(e));
+
+    pub const ZERO: Real = Real(0.0);
+    pub const ONE: Real = Real(1.0);
+
+    #[inline(always)]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+    #[inline(always)]
+    pub fn of_usize(n: usize) -> Real {
+        Real(n.f64())
+    }
+    /// Rounds toward zero and saturates at +-2^62, so a lattice cell plus a small offset
+    /// can't overflow however far out the point is; a NaN gives 0.
+    /// Out of line, as `to_usize` is: inlined, each saturating cast costs some 40 bytes.
+    #[inline(never)]
+    pub fn to_i64(self) -> i64 {
+        self.to_i64_in()
+    }
+    /// `to_i64`, inlined, for hot loops (the path tracer's shaders, the booleans, grids).
+    #[inline(always)]
+    pub fn to_i64_in(self) -> i64 {
+        let x = if self.0 > 4.6e18 { 4.6e18 } else if self.0 < -4.6e18 { -4.6e18 } else { self.0 };
+        std::num::casts::FloatCast::cast(x)
+    }
+    /// Rounds toward zero and saturates at 0 and `usize::MAX`; a NaN gives 0.
+    #[inline(always)]
+    pub fn to_usize(self) -> usize {
+        #[inline(never)]
+        fn far(x: f64) -> usize {
+            rl(x).to_usize_in()
+        }
+        far(self.0)
+    }
+    /// `to_usize`, inlined, for hot loops (the path tracer, the booleans).
+    #[inline(always)]
+    pub fn to_usize_in(self) -> usize {
+        std::num::casts::FloatCast::cast(self.0)
+    }
+    #[inline(always)]
+    pub fn to_f32(self) -> f32 {
+        std::num::casts::FloatCast::cast(self.0)
+    }
+    #[inline(always)]
+    pub fn is_nan(self) -> bool {
+        self.0.is_nan()
+    }
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+    #[inline(always)]
+    pub fn abs(self) -> Real {
+        Real(self.0.abs())
+    }
+    #[inline(always)]
+    pub fn sqrt(self) -> Real {
+        Real(narrow(wide(self.0).sqrt()))
+    }
+    #[inline(always)]
+    pub fn floor(self) -> Real {
+        Real(self.0.floor())
+    }
+    #[inline(always)]
+    pub fn ceil(self) -> Real {
+        Real(self.0.ceil())
+    }
+    #[inline(always)]
+    pub fn round(self) -> Real {
+        Real(self.0.round())
+    }
+    #[inline(always)]
+    pub fn trunc(self) -> Real {
+        Real(self.0.trunc())
+    }
+    #[inline(always)]
+    pub fn signum(self) -> Real {
+        Real(self.0.signum())
+    }
+    /// x^5 as `powi(5)` works it out: x (x^2)^2.
+    #[inline(always)]
+    pub fn pow5(self) -> Real {
+        let s = self * self;
+        self * (s * s)
+    }
+    #[inline(never)]
+    pub fn powi(self, e: i32) -> Real {
+        Real(self.0.powi(e))
+    }
+    #[inline(always)]
+    pub fn min(self, o: Real) -> Real {
+        if o < self { o } else { self }
+    }
+    #[inline(always)]
+    pub fn max(self, o: Real) -> Real {
+        if o > self { o } else { self }
+    }
+    #[inline(always)]
+    pub fn rem_euclid(self, m: Real) -> Real {
+        let q = self % m;
+        if q < Real::ZERO { q + m } else { q }
+    }
+}
+}
+// Root tail: exercise conv+real minimal closure, integer-scaled output only.
+use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::real::{rl, Real};
+
+fn main() {
+    let a: Real = rl(1.5) + rl(2.25);
+    let b: Real = a * rl(4.0) - rl(0.5);
+    let c: Real = b / rl(2.0);
+    let d: Real = -c + rl(10.0);
+    println!("a={} b={} c={} d={}", (a * rl(100.0)).to_i64(), (b * rl(100.0)).to_i64(), (c * rl(100.0)).to_i64(), (d * rl(100.0)).to_i64());
+    let e: Real = rl(7.5) % rl(2.0);
+    let mut f: Real = rl(1.0);
+    f += rl(2.0);
+    f *= rl(3.0);
+    f -= rl(1.0);
+    f /= rl(2.0);
+    println!("e={} f={} sqrt={} floor={} ceil={} min={} max={} powi={} pow5={}",
+        (e * rl(100.0)).to_i64(), (f * rl(100.0)).to_i64(),
+        (rl(2.25).sqrt() * rl(100.0)).to_i64(), rl(2.75).floor().to_i64(),
+        rl(2.25).ceil().to_i64(), rl(3.0).min(rl(5.0)).to_i64(),
+        rl(3.0).max(rl(5.0)).to_i64(), rl(2.0).powi(10).to_i64(),
+        rl(2.0).pow5().to_i64());
+    println!("conv={} {} {} {} {} {}",
+        (40u32).f64() as i64, (-7i64).f64() as i64,
+        (4294967296u64).f64() as i64, ((18446744073709551616u128).f64() / 4294967296.0) as i64,
+        (123usize).u32(), (5u32).i64() + (37i32).u32() as i64);
+    println!("conv2={} {} {} {} {}",
+        (9i64).usize(), (9u64).usize(), (9u32).usize(),
+        Real::of_usize(42).to_usize(), (rl(3.99).to_f32() * 100.0) as i64);
+    println!("strict={} {} {} {} {} {} {} {}",
+        40i64.plus(2), 50i64.minus(8), 6i64.times(7), 43i64.modulo(5),
+        84i64.over(2), 41i64.up(), 1i64.lsh(6), 256i64.rsh(3));
+    println!("real2={} {} {} {} {} {}",
+        rl(0.0).is_nan() as i64, (rl(0.0) / rl(0.0)).is_nan() as i64,
+        rl(1.0).is_finite() as i64, Real::ZERO.to_i64(), Real::ONE.to_i64(),
+        rl(-2.5).abs().to_i64());
+    println!("trig={} {} {}", (rl(0.0).sin() * rl(1000.0)).to_i64(),
+        (rl(0.0).cos() * rl(1000.0)).to_i64(), (rl(1.0).ln() * rl(1000.0)).to_i64());
+}

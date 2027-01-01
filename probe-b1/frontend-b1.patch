@@ -1,0 +1,66 @@
+diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
+index 90ff23ed..d0fb848c 100644
+--- a/lib/sla/sla_parser.ml
++++ b/lib/sla/sla_parser.ml
+@@ -10651,9 +10651,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
+                            be followed by *, + or ?"
+                           mname)))
+        | { Sla_lexer.kind = Sla_lexer.Ident name; _ }
+-         :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Colon; _ }
+-         :: { Sla_lexer.kind = Sla_lexer.Ident frag; _ } :: rest2 ->
+-           if not matcher then
++         :: ({ Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Colon; _ }
++             as colon_tok)
++         :: ({ Sla_lexer.kind = Sla_lexer.Ident frag; _ } as frag_tok)
++            :: rest2 ->
++           (* B1 (rt2sa conv/real by_call): in the transcriber,
++              [$y: f64] / [$y: Real] is a typed parameter whose name
++              is the metavar, not a fragment specifier -- specifiers
++              exist only in the matcher (Rust macro_rules!; sala
++              09_rust_compare/04_macros fragment types are matcher
++              side).  A following ident that is a known specifier
++              name stays the loud error below; any other ident is
++              the head of a type, emitted as literal tokens after
++              the metavar so [$(, $y: Vec<T>)*] and friends parse
++              as ordinary transcriber tokens. *)
++           if
++             (not matcher)
++             && not
++                  (List.mem frag
++                     [ "expr"; "ty"; "ident"; "literal"; "tt"; "pat";
++                       "pat_param"; "stmt"; "block"; "item"; "meta";
++                       "lifetime"; "vis" ])
++           then
++             Mr_var (name, None) :: Mr_lit colon_tok :: Mr_lit frag_tok
++             :: mr_parse_elems ~matcher ~mname span rest2
++           else if not matcher then
+              mr_err span
+                (Printf.sprintf
+                   "macro_rules! %s: fragment specifier $%s:%s in the \
+diff --git a/test/test_sla.ml b/test/test_sla.ml
+index 340ee995..303ee229 100644
+--- a/test/test_sla.ml
++++ b/test/test_sla.ml
+@@ -9638,6 +9638,22 @@ let test_slabob_rattle () =
+      fn main() -> i32 { let mut s = 38; put!(s, 1, 1); \
+        return s + choose!(two); }"
+     42;
++  (* rt2sa B1: transcriber typed parameter [$y: f64] (bob real.rt
++     by_call shape, translator ?->* form) is a parameter name
++     metavar plus type tokens, not a fragment specifier. *)
++  expect_run "slabob macro_rules transcriber typed param exit42"
++    "@rattle_compat; \
++     macro_rules! by_call { ($($f:ident($($y:ident)?)),*) => {$( \
++       pub fn $f(self $(, $y: f64)*) -> f64 { self.0 $(+ $y)* } )*}; } \
++     struct S(pub f64); \
++     impl S { by_call!(a(), b(x)); } \
++     fn main() -> i32 { let s = S(40.0); \
++       if s.a() + s.b(2.0) == 42.0 { return 42; }; return 1; }"
++    42;
++  expect_sla_error "slabob macro specifier in transcriber rejected"
++    "macro_rules! m { ($v:expr) => { $v:expr }; } \
++     fn main() -> i32 { return m!(42); }"
++    "fragment specifier $v:expr in the transcriber";
+   (* slabob P0-F: w! is a builtin stub now; a truly unknown
+      macro still rejects loudly. *)
+   expect_sla_error "slabob unknown macro rejected"
