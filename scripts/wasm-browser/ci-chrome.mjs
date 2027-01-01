@@ -531,6 +531,25 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // A reply carrying some other id is not this request's
+      // reply, and no other request is ever in flight on this
+      // connection: it is a wrong or wedged listener answering
+      // a question nobody asked. It used to return silently,
+      // so the attempt burned its whole 2s cap, a good reply
+      // on the next connection arrived only after 2589ms, and
+      // a listener that always answers the wrong id refused
+      // as a bare "CDP evaluate timed out" with the cause
+      // never named (red probe 2027-01-01: id 2 first, id 1
+      // second). Name it as transport and retry on a fresh
+      // connection, like the other bad-frame shapes. A frame
+      // with no id at all is an event shape, not a reply:
+      // still ignored, the real reply may follow it.
+      if (msg.id !== undefined && msg.id !== 1) {
+        transport("CDP evaluate got a reply for id " +
+          describeValue(msg.id) + ", not the request id 1");
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (msg.id !== 1) return;
       // A CDP protocol error frame (id plus error, no result --
       // "Inspected target navigated or closed" while the page
