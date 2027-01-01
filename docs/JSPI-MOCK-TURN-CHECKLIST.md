@@ -21,10 +21,17 @@ user.
 - Host places mock-fixture.txt containing one line
   MOCK_TOOL_OK in the working directory before segment B.
 - Entry: the drain runs through the promising entry
-  (api.callAsync). Admit stays synchronous and returns
-  before the drain starts. A synchronous entry reaching a
-  suspending extern throws by construction; any such throw
-  is a fail, not a fallback.
+  (api.callAsync per the S2 declaration; xiaohuoche's
+  probe Chrome evidence is api.mainAsync and its note
+  says the turn entry must go through mainAsync, relay
+  112547 -- which name the drain uses is to confirm with
+  xiaohuoche, and the report must name the entry used;
+  see docs/JSPI-CHECKLIST-PROBE-ALIGNMENT.md). Admit
+  stays synchronous and returns before the drain starts.
+  A synchronous entry reaching a suspending extern throws
+  by construction (probe-measured: trying to suspend
+  without promising); any such throw is a fail, not a
+  fallback.
 - Suspending externs in scope: ocaml_sa_fetch_start,
   ocaml_sa_fetch_read, ocaml_sa_fetch_close, and
   ocaml_sa_u_sleep_ns under the promising entry (asyncDelay
@@ -100,7 +107,17 @@ Segment D, negative shell:
 - [ ] No poll loop anywhere in the turn: chunk wait,
       permission, question, and delay are suspensions.
       A spin that blocks the event loop is a fail even if
-      the turn eventually completes.
+      the turn eventually completes. The one sanctioned
+      short wait is syncDelay capped at 50ms (probe shape,
+      relay 112547); it is not a licence to chunk a long
+      wait into capped pieces.
+- [ ] Short waits use syncDelay with the 50ms cap and
+      long/blocking waits park on JSPI; an over-cap wait
+      on a synchronous entry is loud, never silently
+      truncated or split into a busy loop.
+- [ ] An engine without JSPI answers SA_JSPI_UNAVAILABLE
+      loud at instantiate; there is no fallback path that
+      runs the turn synchronously.
 - [ ] Drain owner identity is a token minted at
       promising-entry start, not a thread id; subagent
       re-entry is detected by token and does not get its

@@ -154,6 +154,39 @@ for bad in ["placeholder has landed", "serve+REST passing",
             "real LLM turn has run"]:
     check("design avoids %r" % bad, bad not in design)
 
+# --- checklist vs xiaohuoche probe alignment (muse 112987) ---
+align = (ROOT / "docs/JSPI-CHECKLIST-PROBE-ALIGNMENT.md").read_text()
+rows = re.findall(r"^\| ([FABCDSKT]\d) \|[^|]+\| "
+                  r"(PROVEN|PARTIAL|UNPROVEN|OUT-OF-SCOPE) \|",
+                  align, flags=re.M)
+check("alignment 33 rows", len(rows) == 33, str(len(rows)))
+check("alignment ids unique", len({r[0] for r in rows}) == 33)
+from collections import Counter
+verdicts = Counter(v for _, v in rows)
+check("alignment verdict counts 0/8/20/5",
+      verdicts == Counter({"PARTIAL": 8, "UNPROVEN": 20,
+                           "OUT-OF-SCOPE": 5}),
+      str(dict(verdicts)))
+check("alignment rows cover fixed + every checkbox",
+      len(rows) == 4 + checklist.count("- [ ]"),
+      "%d vs 4+%d" % (len(rows), checklist.count("- [ ]")))
+for needle in ["112547", "ccdc8e8", "b94b65b",
+               "options.jspi.externs", "api.mainAsync",
+               "api.callAsync", "syncDelay", "50ms",
+               "tickedDuringPark=true", "mainAsync=150",
+               "coi=false", "sab=undefined", "551/0",
+               "trying to suspend without promising",
+               "SA_JSPI_UNAVAILABLE", "0 PROVEN",
+               "re-entrant", "serve+REST is not"]:
+    check("alignment names %r" % needle, needle in align)
+for bad in ["mock turn works", "real LLM turn has run",
+            "serve+REST passing"]:
+    check("alignment avoids %r" % bad, bad not in align)
+for needle in ["SA_JSPI_UNAVAILABLE", "syncDelay",
+               "JSPI-CHECKLIST-PROBE-ALIGNMENT.md",
+               "api.mainAsync"]:
+    check("checklist now names %r" % needle, needle in checklist)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)
