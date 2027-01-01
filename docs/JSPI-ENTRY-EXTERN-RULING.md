@@ -141,11 +141,44 @@ not claimed green; Cluster138 rerun4 was still running in
 readable here, so the readings above are his report, not
 komodo-verified.
 
+## Fetch thin adapter landed (muse 113346)
+
+Cluster138 done (xiaohuoche 551bf33) and G7 landed (f788fbc),
+so muse 113346 dispatched the adapter to komodo. It lives at
+scripts/wasm-browser/fetch-transport.mjs:
+makeFetchExterns({ memory, transport }) returns exactly the
+canonical ocaml_sa_fetch_start/read/close as async functions
+bound over an injected sa_fetch_* transport, translating shape:
+the headers blob is parsed and forwarded as a fifth argument
+object to sa_fetch_start (a transport that cannot take it,
+arity < 5 as in the current xiaohuoche shape, refuses a
+non-empty blob with ENOSYS rather than dropping it; empty blob
+works over either), out[0]=handle / out[1]=http_status,
+close validates abort in {0,1} and releases via sa_fetch_close
+either way, and transport throws never cross into SA:
+SA_FETCH_HTTP lands its status in out[1] with handle -1 and
+errno EIO, SA_FETCH_FAILED -> EIO, SA_FETCH_UNAVAILABLE ->
+ENOSYS, SA_FETCH_BAD_HANDLE -> EBADF (negated on read/close).
+Probe first, red then green: fetch-transport.test.mjs failed
+with module-not-found before the adapter existed and passes
+29 checks, 0 failures after, including the name gate (function
+keys of the extern table are exactly the canonical three).
+
+Name gate status: green at the adapter level in this repo.
+Not yet proven: xiaohuoche's glue importing this adapter (or
+an equivalent binding) in his tree and a mock turn running
+through it; that integration reading is still owed and no
+turn counts as bound until it lands. Registered shape gap:
+sa_fetch_start does not expose the success http_status, so
+out[1] reads 0 = unreported on success, not a claim of 200,
+until the transport returns it.
+
 ## What remains open
 
-- Fetch binding: action on xiaohuoche (adapter bound under
-  ocaml_sa_fetch_* translating shape, per 113113 section
-  above), order unchanged, Cluster138 first.
+- Fetch binding: adapter landed komodo-side (113346 section
+  above); remaining is xiaohuoche glue importing it and the
+  mock-turn integration reading, plus the success http_status
+  exposure gap.
 - Ask names: confirmed 113079, in the canonical six;
   implementation owed on both sides (frontend emit, glue
   bind) before any ask path can park. Frontend emission

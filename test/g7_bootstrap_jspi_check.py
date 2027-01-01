@@ -254,7 +254,7 @@ for needle in ["113037", "113033", "api.callAsync(name, ...args)",
                "jspi:true", "exactly these six",
                "0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE",
                "serve+REST is not", "a real LLM turn has not run",
-               "still not landed", "Cluster138 first"]:
+               "still not landed", "Cluster138 done (xiaohuoche 551bf33)"]:
     check("ruling names %r" % needle, needle in ruling)
 for bad in ["real LLM turn has run", "serve+REST passing",
             "mock turn works"]:
@@ -342,10 +342,30 @@ for needle in ["113206", "f788fbc", "551bf33", "557/557",
                "19 cases / 32 checks", "wal_exempt file=0",
                "wal_exempt=1 is explicit", "ENOSYS loud",
                "busy_timeout pragma line 5000",
-               "REAL integer", "cannot be interrupted",
+               "REAL integer", "cannot be\ninterrupted by the deadline check",
                "OPFS preload/flush are host api calls",
                "A real LLM turn has not run"]:
     check("g7 delivery names %r" % needle, needle in conf)
+
+# --- fetch thin adapter (muse 113346) ---
+ruling = (ROOT / "docs/JSPI-ENTRY-EXTERN-RULING.md").read_text()
+for needle in ["113346", "fetch-transport.mjs", "makeFetchExterns",
+               "29 checks, 0 failures",
+               "green at the adapter level",
+               "out[1] reads 0 = unreported"]:
+    check("fetch adapter names %r" % needle, needle in ruling)
+for needle in ["ruled in muse 113346",
+               "the line surfaces, per real sqlite behavior",
+               "registered drift, semantics unchanged",
+               "registered known limitation"]:
+    check("g7 residual ruling names %r" % needle, needle in conf)
+adapter_run = subprocess.run(
+    ["node", str(ROOT / "scripts/wasm-browser/fetch-transport.test.mjs")],
+    capture_output=True, text=True)
+check("fetch adapter probe exit 0", adapter_run.returncode == 0,
+      adapter_run.stdout + adapter_run.stderr)
+check("fetch adapter probe prints 29 checks",
+      "29 checks, 0 failures" in adapter_run.stdout)
 
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:

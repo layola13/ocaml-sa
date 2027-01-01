@@ -153,12 +153,16 @@ close 0, repeat close -9), timeout default 30000 status 2 with the
 deadline number. Case 16 leading whitespace is status 1 line 1,
 matching the js237 bar; case 8 byte-exact, case 12 execution order.
 
-Disclosed residuals, kept open: case 5 blob contains a
-busy_timeout pragma line 5000 (bytes on record in his evidence,
-store side to rule if that line must not surface); REAL integer
-values print integer-shaped on the sql.js side (drift disclosed);
-a single aggregate step is synchronous and cannot be interrupted
-by the deadline check (no progress handler in node:sqlite/sql.js).
+Disclosed residuals, ruled in muse 113346: case 5 blob contains a
+busy_timeout pragma line 5000 (bytes on record in his evidence);
+ruling: the line surfaces, per real sqlite behavior, and where
+the sql.js side disagrees with real sqlite the real-sqlite
+behavior wins and the disagreement is registered, not papered
+over. REAL integer values print integer-shaped on the sql.js
+side: registered drift, semantics unchanged, no normalization
+layer. A single aggregate step is synchronous and cannot be
+interrupted by the deadline check (no progress handler in
+node:sqlite/sql.js): registered known limitation.
 OPFS preload/flush are host api calls, so persistence in the real
 page still depends on the host wiring calling them at the right
 points; that wiring is not proven by the engine delivery alone.
