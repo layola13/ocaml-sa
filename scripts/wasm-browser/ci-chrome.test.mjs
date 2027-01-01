@@ -1606,5 +1606,117 @@ try {
   }
 }
 
+// dialableWsUrl checked protocol, loopback host and port,
+// but not the rest of the shape: real Chrome never names
+// userinfo or a fragment in webSocketDebuggerUrl, a fragment
+// makes the WebSocket constructor throw synchronously, and
+// userinfo makes the gate present attacker-chosen
+// credentials to whatever listens on the CDP port. A
+// fragment entry ahead of a good target was picked, the
+// constructor refusal read as transport, the refresh kept
+// preferring the same undialable entry, and the gate refused
+// at the deadline with the good target never dialed
+// (ci-chrome-ws-url-fragment, red probe 2027-01-01: refusal
+// at 3107ms, good hits 0). Such entries must be skipped for
+// a later good target in the same list, and a list holding
+// only one must refuse by name without dialing it.
+{
+  const sockets = new Set();
+  let badHits = 0, goodHits = 0;
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const text = buf.toString("latin1");
+      const m = text.match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      if (text.includes("/devtools/page/good")) goodHits++;
+      else badHits++;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const mixed = JSON.stringify([
+    { type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad#frag" },
+    { type: "page",
+      webSocketDebuggerUrl:
+        "ws://user:pass@127.0.0.1:" + wsPort +
+        "/devtools/page/userinfo" },
+    { type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  const onlyBad = JSON.stringify([
+    { type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad#frag" }]);
+  let listBody = mixed;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(listBody);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const fragDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-ws-fragment-"));
+  try {
+    const fake = path.join(fragDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let verdict = null;
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 6000 });
+    } catch { /* counted below */ }
+    ok(verdict && verdict.ok === true &&
+       badHits === 0 && goodHits >= 1,
+      "fragment/userinfo ws urls skipped for the good " +
+      "target, badHits=" + badHits + " goodHits=" + goodHits);
+    listBody = onlyBad;
+    let msg = "", code = "";
+    const t0 = Date.now();
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("no page target") &&
+       msg.includes("invalid webSocketDebuggerUrl") &&
+       msg.includes("#frag") && badHits === 0 && ms < 6000,
+      "fragment-only ws url refuses naming the url, " +
+      "unhit, took " + ms + "ms got " + msg);
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(fragDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

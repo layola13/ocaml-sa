@@ -239,7 +239,18 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // 2027-01-01: list on the CDP port naming a ws service on a
 // different port reached the verdict in 109ms). The ws port
 // must equal the DevToolsActivePort port; a URL with no
-// explicit port means the scheme default. Bad entries land
+// explicit port means the scheme default. Host and port
+// were still not the whole shape: real Chrome never names
+// userinfo or a fragment, a fragment makes the WebSocket
+// constructor throw synchronously, and userinfo makes the
+// gate present attacker-chosen credentials to whatever
+// listens on the CDP port. A fragment entry passed every
+// check above, so it was picked over a later good target,
+// the constructor refusal read as transport, the refresh
+// kept preferring the same undialable entry, and the gate
+// refused at the deadline with the good target never
+// dialed (red probe 2027-01-01: fragment first, good
+// second, refusal at 3107ms, good hits 0). Bad entries land
 // in the same named lastBadWsUrl refusal, the named service
 // is never dialed, and a later well-formed list still
 // recovers the gate.
@@ -248,6 +259,9 @@ function dialableWsUrl(v, port) {
   try {
     const u = new URL(v);
     if (u.protocol !== "ws:" && u.protocol !== "wss:")
+      return false;
+    if (u.username !== "" || u.password !== "" ||
+        u.hash !== "")
       return false;
     if (u.hostname !== "127.0.0.1" &&
         u.hostname !== "localhost" &&
