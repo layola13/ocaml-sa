@@ -367,8 +367,27 @@ async function pageTarget(port, deadline, child, chromeErr,
       // refusal, and never take targets from a non-2xx reply.
       // A well-formed array clears the cause: the list is
       // settling, not wrong.
+      // The content-type was still unjudged: real Chrome's
+      // DevTools HTTP handler answers /json/list as
+      // application/json (with a charset parameter), so a 200
+      // carrying a JSON array body under text/html is a wrong
+      // listener on the port -- yet its target list was dialed
+      // as if CDP itself had named it (red probe 2027-01-01:
+      // text/html bad list first, application/json good list
+      // second, badHits=1 goodHits=0, ci-chrome.test
+      // 159/162). Name it as the last cause like the non-2xx
+      // reply, never take targets from it, and let a later
+      // application/json reply recover the gate. Parameters
+      // after the semicolon are not judged.
+      const listCtype =
+        (res.headers.get("content-type") || "")
+          .split(";")[0].trim().toLowerCase();
       if (!res.ok) {
         lastListCause = "HTTP " + res.status;
+        try { await res.body?.cancel(); } catch { /* named */ }
+      } else if (listCtype !== "application/json") {
+        lastListCause = "content-type " +
+          (listCtype || "missing");
         try { await res.body?.cancel(); } catch { /* named */ }
       } else {
         let targets = null;
