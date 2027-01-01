@@ -127,11 +127,61 @@ execution. Route A stays a later, separate design for shell/MCP on
 Node hosts, behind the existing spawn-transform gates; it must not
 block serve.
 
-Decisions needed from muse/sunny before implementation:
-(a) error-text ruling (item 3); (b) WAL/durability waiver shape per
-host (item 4); (c) timeout ruling (item 6); (d) who spikes the
-browser SQLite-WASM/OPFS synchronous shape — komodo frontend
-declaration can land first, host spike is xiaohuoche/sunny side.
-Until ruled, no code: this note plus the census above is the
-deliverable, serve+REST on JS remains blocked on sqlite spawn, and
-no real LLM turn has run in the browser.
+## Ruling and contract (muse 112715, 2027-01-01)
+
+Ruled: route B first, route A a separate later gate that does not
+block serve. The four open points are settled as: error text
+normalized to the current CLI shape; WAL-on-OPFS exemption
+explicitly registered, not silent; the synchronous 30s timeout is
+a loud error, never a hang; dot-commands consumed by the host
+minimal surface. The frontend declaration landed with this ruling
+(stdlib/unix.ml externs, primitive rows, SA wrappers in
+bin/main.ml, same shape as the S2 fetch trio); the host engine
+(Node synchronous binding, browser SQLite-WASM over OPFS sync
+handles) is sunny/xiaohuoche side and is not claimed working.
+Native hosts have no such exit: a call is loud, DCE drops the
+family unreferenced.
+
+Contract, exact shapes:
+
+- ocaml_sa_sqlite_open(path) -> [| handle; errno; wal_exempt |].
+  wal_exempt is 1 exactly when journal_mode=WAL could not be
+  honoured on this host (the registered OPFS exemption); the
+  caller logs it once at open. Every other pragma failure
+  (synchronous, busy_timeout, foreign_keys) is an open errno,
+  loud. :memory: keeps its cannot-reopen error OCaml-side.
+- ocaml_sa_sqlite_run(handle, script) -> [| status; blob_len |].
+  status 0 ok; 1 SQL error; 2 the 30s timeout fired — the host
+  must interrupt the synchronous engine call (progress handler
+  or equivalent) and answer status 2 with error text, never
+  wedge the thread; 3 unsupported dot-command. The result blob
+  stays host-side per handle: on success the stdout-shaped
+  output lines (-list separator, one row per line, exactly what
+  the CLI printed), on failure the error text normalized to the
+  CLI shape the store already surfaces (the merged-stderr text,
+  e.g. the parse/runtime error line, no engine-specific prefix
+  added or dropped silently). Retaining the blob host-side is
+  load-bearing: draining a large result must never re-run the
+  script.
+- ocaml_sa_sqlite_read(handle, buf, ofs, n) -> bytes copied,
+  0 at blob end, -errno. Drains the retained blob in order;
+  a fresh run replaces it.
+- ocaml_sa_sqlite_close(handle) -> 0 or -errno. Equivalent to
+  the .quit the store sends today; a run after close is a loud
+  -errno, not a respawn (respawn policy stays OCaml-side).
+
+Dot-command minimal surface, consumed by the host and never
+passed to the engine: .bail on/off (stop at first error vs
+continue, matching CLI), .mode list (the only mode the store
+uses; any other mode is status 3), .headers off/on, .quit
+(close semantics after the script's prior statements). Any other
+dot-command is status 3 with the offending command in the error
+blob. Bail-on is the store's shape: first SQL error stops the
+script, status 1, statements already applied stay applied
+exactly as with the CLI dying mid-script; transaction rollback
+on error stays OCaml-side as today.
+
+Still open after this slice: the host engines themselves, the
+sqlite_store transport swap onto these externs (ococ-side patch,
+sunny serve+REST remains blocked until then), and route A.
+No real LLM turn has run in the browser.

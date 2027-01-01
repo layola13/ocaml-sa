@@ -149,6 +149,37 @@ external fetch_read : int -> bytes -> int -> int -> int
   = "ocaml_sa_fetch_read"
 external fetch_close : int -> int -> int = "ocaml_sa_fetch_close"
 
+(* Spawn-free sqlite (G7 route B, muse ruling 112715): the narrow
+   extern family at ococ 194 sqlite_store's run_script seam, for
+   hosts with no subprocess (browser Worker, JS line). Synchronous,
+   unlike fetch: the host engine call runs on the calling thread
+   under the OCaml-side mutex the store already holds. Native hosts
+   have no such exit and a call is loud, never a fake success; DCE
+   drops the family when unreferenced. Full contract, including
+   the four ruled points, in docs/G7-SPAWN-VS-NOSPAWN-SQLITE.md.
+   sqlite_open answers [| handle; errno; wal_exempt |]: wal_exempt
+   is 1 exactly when the host could not honour journal_mode=WAL
+   (the registered OPFS exemption), so the caller logs it instead
+   of the pragma failing or vanishing silently; any other pragma
+   failure is an open errno. sqlite_run executes one script and
+   answers [| status; blob_len |]: status 0 ok, 1 SQL error,
+   2 the 30s timeout fired (host progress-handler interrupt, loud
+   error, never a hang), 3 unsupported dot-command; the result
+   blob (stdout-shaped output lines on success, the error text
+   normalized to the sqlite3 CLI shape on failure) stays host-side
+   per handle and is drained with sqlite_read, so a large result
+   never re-runs the script. Dot-commands are consumed by the host
+   minimal surface (.bail on/off, .mode list, .headers off/on,
+   .quit); anything else is status 3, never passed to the engine.
+   sqlite_read copies the next blob chunk like fetch_read
+   (>0 bytes, 0 at end, -errno); sqlite_close releases the handle
+   and answers 0 or -errno. *)
+external sqlite_open : string -> int array = "ocaml_sa_sqlite_open"
+external sqlite_run : int -> string -> int array = "ocaml_sa_sqlite_run"
+external sqlite_read : int -> bytes -> int -> int -> int
+  = "ocaml_sa_sqlite_read"
+external sqlite_close : int -> int = "ocaml_sa_sqlite_close"
+
 (* Channels and the close-on-exec registry live in the runtime unit,
    because Sys.command needs the registry too and this unit cannot
    see the runtime's types. The primitive table bridges the three

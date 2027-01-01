@@ -611,7 +611,8 @@ let call_kinds =
       "ocaml_raw_getcwd"; "ocaml_raw_open"; "ocaml_raw_readdir";
       "ocaml_raw_seek"; "ocaml_sigpending"; "ocaml_sigprocmask";
       "ocaml_str_cat"; "ocaml_str_of_const"; "ocaml_string_of_float_bits";
-      "ocaml_fetch_start"; "ocaml_thr_token"; "ocaml_u_accept";
+      "ocaml_fetch_start"; "ocaml_sqlite_open"; "ocaml_sqlite_run";
+      "ocaml_thr_token"; "ocaml_u_accept";
       "ocaml_u_epoll"; "ocaml_u_fstat";
       "ocaml_u_ids"; "ocaml_u_pair"; "ocaml_u_path_str"; "ocaml_u_pipe";
       "ocaml_u_raw_enter"; "ocaml_u_resolve"; "ocaml_u_sockopt_int";
@@ -10555,6 +10556,25 @@ and external_prims : (string * prim_entry) list =
              tag_int f (call f "ocaml_fetch_close"
                           [ untag f h; untag f abort ])
          | _ -> assert false));
+    (* Spawn-free sqlite (G7 route B, muse ruling 112715); see
+       unix.ml. Open/run answer real int array blocks, read/close
+       answer raw ints the row tags. *)
+    ("ocaml_sa_sqlite_open", ary 1 (fun f -> function
+         | [ path ] -> call f "ocaml_sqlite_open" [ path ]
+         | _ -> assert false));
+    ("ocaml_sa_sqlite_run", ary 2 (fun f -> function
+         | [ h; script ] ->
+             call f "ocaml_sqlite_run" [ untag f h; script ]
+         | _ -> assert false));
+    ("ocaml_sa_sqlite_read", ary 4 (fun f -> function
+         | [ h; buf; ofs; n ] ->
+             tag_int f (call f "ocaml_sqlite_read"
+                          [ untag f h; buf; untag f ofs; untag f n ])
+         | _ -> assert false));
+    ("ocaml_sa_sqlite_close", ary 1 (fun f -> function
+         | [ h ] ->
+             tag_int f (call f "ocaml_sqlite_close" [ untag f h ])
+         | _ -> assert false));
     (* The channel and close-on-exec bridges into the runtime unit,
        which owns both because Sys.command needs the registry and
        this unit cannot see the runtime's types. *)
@@ -13783,6 +13803,10 @@ let runtime = {|
 @extern ocaml_sa_fetch_start(&url: ptr, url_len: u64, &headers: ptr, headers_len: u64, &body: ptr, body_len: u64, &out: ptr) -> i64
 @extern ocaml_sa_fetch_read(handle: i64, &buf: ptr, cap: u64) -> i64
 @extern ocaml_sa_fetch_close(handle: i64, abort: i64) -> i64
+@extern ocaml_sa_sqlite_open(&path: ptr, path_len: u64, &out: ptr) -> i64
+@extern ocaml_sa_sqlite_run(handle: i64, &script: ptr, script_len: u64, &out_len: ptr) -> i64
+@extern ocaml_sa_sqlite_read(handle: i64, &buf: ptr, cap: u64) -> i64
+@extern ocaml_sa_sqlite_close(handle: i64) -> i64
 @extern sa_term_epoll_close(epoll: u64) -> i64
 @extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i64
 @extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i64
@@ -22554,6 +22578,74 @@ L_ENTRY:
 @ocaml_fetch_close(h: i64, abort: i64) -> i64:
 L_ENTRY:
     r = call @ocaml_sa_fetch_close(h, abort)
+    return r
+
+// Spawn-free sqlite wrappers (G7 route B, muse ruling 112715).
+// Synchronous host engine calls at ococ 194 sqlite_store's
+// run_script seam; native hosts have no such exit and a call is
+// loud. open answers [| handle; errno; wal_exempt |] (wal_exempt
+// 1 is the registered WAL-on-OPFS exemption, surfaced for the
+// caller to log, never silent). run answers [| status; blob_len |]
+// with status 0 ok / 1 SQL error / 2 30s timeout / 3 unsupported
+// dot-command; the blob (stdout-shaped lines, or CLI-normalized
+// error text) stays host-side per handle and read drains it, so
+// no result size ever re-runs a script. read answers bytes /
+// 0 end / -errno like fetch_read.
+@ocaml_sqlite_open(path: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(path)
+    out = stack_alloc 16
+    store out+0, -1
+    store out+8, 0
+    thr_tok = call @ocaml_thr_release()
+    st = call @ocaml_sa_sqlite_open(&path, n, &out)
+    call @ocaml_thr_acquire(thr_tok)
+    h = load out+0
+    we = load out+8
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(h)
+    store a+0, t0
+    t1 = call @ocaml_raw_tag(st)
+    store a+8, t1
+    t2 = call @ocaml_raw_tag(we)
+    store a+16, t2
+    !out
+    return a
+
+@ocaml_sqlite_run(h: i64, script: i64) -> i64:
+L_ENTRY:
+    n = call @ocaml_str_len(script)
+    out = stack_alloc 8
+    store out+0, 0
+    thr_tok = call @ocaml_thr_release()
+    st = call @ocaml_sa_sqlite_run(h, &script, n, &out)
+    call @ocaml_thr_acquire(thr_tok)
+    ln = load out+0
+    a = call @ocaml_alloc(2, 0)
+    t0 = call @ocaml_raw_tag(st)
+    store a+0, t0
+    t1 = call @ocaml_raw_tag(ln)
+    store a+8, t1
+    !out
+    return a
+
+@ocaml_sqlite_read(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
+L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, buf
+    p = call @ocaml_io_scratch(n)
+    thr_tok = call @ocaml_thr_release()
+    r = call @ocaml_sa_sqlite_read(h, &p, n)
+    call @ocaml_thr_acquire(thr_tok)
+    buf2 = load fr+0
+    d = add buf2, ofs
+    call @ocaml_io_bounce_in(d, p, r, n)
+    call @ocaml_gc_shadow_restore(fr)
+    return r
+
+@ocaml_sqlite_close(h: i64) -> i64:
+L_ENTRY:
+    r = call @ocaml_sa_sqlite_close(h)
     return r
 
 @ocaml_u_unix_listen(host: i64) -> i64:
