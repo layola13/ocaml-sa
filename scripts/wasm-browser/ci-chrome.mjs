@@ -216,7 +216,7 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
-// A page target is only dialable with a ws/wss debugger URL
+// A page target is only dialable with a ws debugger URL
 // on a loopback host. pageTarget used to accept any string,
 // so a stale or wrong listener (or a target list caught
 // mid-update) naming "" or an http: URL as
@@ -250,15 +250,23 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // kept preferring the same undialable entry, and the gate
 // refused at the deadline with the good target never
 // dialed (red probe 2027-01-01: fragment first, good
-// second, refusal at 3107ms, good hits 0). Bad entries land
-// in the same named lastBadWsUrl refusal, the named service
-// is never dialed, and a later well-formed list still
-// recovers the gate.
+// second, refusal at 3107ms, good hits 0). The scheme was
+// still one step loose: wss: passed, but the debugging port
+// is plain HTTP and real Chrome only ever names ws:, so a
+// wss entry ahead of a good target made the gate open a TLS
+// handshake against the plain port, read the failure as
+// transport, keep preferring the same entry on every
+// refresh, and refuse at the deadline with the good target
+// never dialed (red probe 2027-01-01: wss first, good
+// second, refusal at 3002ms, good hits 0). Only ws: is
+// dialable. Bad entries land in the same named
+// lastBadWsUrl refusal, the named service is never dialed,
+// and a later well-formed list still recovers the gate.
 function dialableWsUrl(v, port) {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
     const u = new URL(v);
-    if (u.protocol !== "ws:" && u.protocol !== "wss:")
+    if (u.protocol !== "ws:")
       return false;
     if (u.username !== "" || u.password !== "" ||
         u.hash !== "")
@@ -267,9 +275,7 @@ function dialableWsUrl(v, port) {
         u.hostname !== "localhost" &&
         u.hostname !== "[::1]")
       return false;
-    const wsPort = u.port === ""
-      ? (u.protocol === "wss:" ? 443 : 80)
-      : Number(u.port);
+    const wsPort = u.port === "" ? 80 : Number(u.port);
     return wsPort === port;
   } catch { return false; }
 }
