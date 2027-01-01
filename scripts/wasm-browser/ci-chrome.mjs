@@ -216,20 +216,33 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
 
-// A page target is only dialable with a ws/wss debugger URL.
-// pageTarget used to accept any string, so a stale or wrong
-// listener (or a target list caught mid-update) naming "" or an
-// http: URL as webSocketDebuggerUrl made new WebSocket throw
-// synchronously in cdpEvaluate: the gate refused at once with a
-// bare "TypeError: Invalid URL", never tried a later good
-// target in the same list, and never named the bad value (red
-// probe 2027-01-01: empty url first, good target second,
-// refusal at 181ms after one /json/list hit).
+// A page target is only dialable with a ws/wss debugger URL
+// on a loopback host. pageTarget used to accept any string,
+// so a stale or wrong listener (or a target list caught
+// mid-update) naming "" or an http: URL as
+// webSocketDebuggerUrl made new WebSocket throw synchronously
+// in cdpEvaluate: the gate refused at once with a bare
+// "TypeError: Invalid URL", never tried a later good target
+// in the same list, and never named the bad value (red probe
+// 2027-01-01: empty url first, good target second, refusal at
+// 181ms after one /json/list hit). Protocol alone was not
+// enough either: real Chrome always names a loopback host,
+// so a wrong listener listing a non-loopback host (0.0.0.0
+// dials this machine on Linux, a LAN address dials some
+// other service) had the gate dial it and take its
+// BROWSER_OK as the verdict -- the redirect hole through
+// another door (ci-chrome-ws-url-host). Non-loopback hosts
+// now land in the same named lastBadWsUrl refusal, and a
+// later loopback list still recovers the gate.
 function dialableWsUrl(v) {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
     const u = new URL(v);
-    return u.protocol === "ws:" || u.protocol === "wss:";
+    if (u.protocol !== "ws:" && u.protocol !== "wss:")
+      return false;
+    return u.hostname === "127.0.0.1" ||
+      u.hostname === "localhost" ||
+      u.hostname === "[::1]";
   } catch { return false; }
 }
 
