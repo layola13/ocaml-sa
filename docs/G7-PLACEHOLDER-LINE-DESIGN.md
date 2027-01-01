@@ -115,6 +115,23 @@ oracle. Sunny's side of the landing gate below (P1 line 8
 and P5 line 5) is satisfied; xiaohuoche's browser readings
 are still owed, so the placeholder is still not landed.
 
+Kit residual probes (113049, sunny-js-clear 7baf4fa3, same
+Node engine): K1 block alone line 4, K2/K3 block closing on
+the SQL line report the comment start line 1, K4 dot then
+comment line 3, K5 statement then dot line 3, K6/K7
+comment-only prefix then dot line 3 (dot still a dot
+command, stmtStarted reset), K8 dot then multiline block
+line 4. wal_exempt=0 throughout, death run -9 / close 0,
+P1-P7 unchanged, conformance 19/19. Pre-fix residuals
+disclosed: K2 line 2, K3 line 3, K6/K7 dot blocked by the
+comment prefix with a near "." syntax error; fixed to the
+sqlite3 CLI oracle shape. Komodo re-checked all eight
+scripts against the local sqlite3 CLI (3.45.1): N values
+4/1/1/3/3/3/3/4 match exactly, including K5 stdout 1 before
+the error. Comment/dot line accounting on sunny's engine
+is CLI-true; this does not move the landing gate, which
+still waits on xiaohuoche's browser P1=8 and P5=5.
+
 ## Landing gate
 
 Land only when all of these hold, with readings attached
