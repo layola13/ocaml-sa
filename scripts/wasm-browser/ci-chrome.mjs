@@ -231,18 +231,32 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // dials this machine on Linux, a LAN address dials some
 // other service) had the gate dial it and take its
 // BROWSER_OK as the verdict -- the redirect hole through
-// another door (ci-chrome-ws-url-host). Non-loopback hosts
-// now land in the same named lastBadWsUrl refusal, and a
-// later loopback list still recovers the gate.
-function dialableWsUrl(v) {
+// another door (ci-chrome-ws-url-host). Loopback alone was
+// still not enough: real Chrome serves the page websocket
+// on the debugging port itself, so a wrong listener listing
+// 127.0.0.1 on some other local service's port handed the
+// gate that service's BROWSER_OK the same way (red probe
+// 2027-01-01: list on the CDP port naming a ws service on a
+// different port reached the verdict in 109ms). The ws port
+// must equal the DevToolsActivePort port; a URL with no
+// explicit port means the scheme default. Bad entries land
+// in the same named lastBadWsUrl refusal, the named service
+// is never dialed, and a later well-formed list still
+// recovers the gate.
+function dialableWsUrl(v, port) {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
     const u = new URL(v);
     if (u.protocol !== "ws:" && u.protocol !== "wss:")
       return false;
-    return u.hostname === "127.0.0.1" ||
-      u.hostname === "localhost" ||
-      u.hostname === "[::1]";
+    if (u.hostname !== "127.0.0.1" &&
+        u.hostname !== "localhost" &&
+        u.hostname !== "[::1]")
+      return false;
+    const wsPort = u.port === ""
+      ? (u.protocol === "wss:" ? 443 : 80)
+      : Number(u.port);
+    return wsPort === port;
   } catch { return false; }
 }
 
@@ -351,7 +365,7 @@ async function pageTarget(port, deadline, child, chromeErr,
           let firstDialable = null;
           for (const t of targets) {
             if (!t || t.type !== "page") continue;
-            if (dialableWsUrl(t.webSocketDebuggerUrl)) {
+            if (dialableWsUrl(t.webSocketDebuggerUrl, port)) {
               // On a refresh the current target wins while it
               // is still listed: a transport failure can be a
               // busy page main thread, and switching to some

@@ -24,6 +24,49 @@ const refuseCode = (fn) => {
   return false;
 };
 
+// Real Chrome serves /json/list and the page websockets on
+// the one debugging port, and dialableWsUrl now requires the
+// ws port to equal that port (ci-chrome-ws-url-port). The
+// fake CDP below keeps each block's separate ws service but
+// presents the real shape: list bodies naming the ws
+// service's port are rewritten to this server's port, and
+// websocket upgrades arriving here are forwarded to the ws
+// service. A target path ending /dead is destroyed on
+// upgrade, the same-port shape of a target that died under
+// the gate.
+const cdpHttpServer = (wsPort, handler) => {
+  const srv = http.createServer((req, res) => {
+    const end = res.end.bind(res);
+    res.end = (chunk, ...rest) => {
+      if (typeof chunk === "string" && srv.address())
+        chunk = chunk.split(":" + wsPort + "/")
+          .join(":" + srv.address().port + "/");
+      return end(chunk, ...rest);
+    };
+    handler(req, res);
+  });
+  srv.on("upgrade", (req, sock, head) => {
+    if (req.url && req.url.endsWith("/dead")) {
+      sock.destroy();
+      return;
+    }
+    const up = net.connect(wsPort, "127.0.0.1", () => {
+      let raw = req.method + " " + req.url +
+        " HTTP/" + req.httpVersion + "\r\n";
+      for (let i = 0; i < req.rawHeaders.length; i += 2)
+        raw += req.rawHeaders[i] + ": " +
+          req.rawHeaders[i + 1] + "\r\n";
+      up.write(raw + "\r\n");
+      if (head && head.length) up.write(head);
+      sock.pipe(up);
+      up.pipe(sock);
+    });
+    up.on("error", () => sock.destroy());
+    sock.on("error", () => up.destroy());
+  });
+  return srv;
+};
+
 const base = parseChromeGateArgs(
   ["--url", "http://127.0.0.1:8901/wasm-browser/index.html"]);
 ok(base.chrome === "google-chrome", "default chrome binary");
@@ -214,7 +257,7 @@ try {
   });
   await new Promise((r) => stall.listen(0, "127.0.0.1", r));
   const wsPort = stall.address().port;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify([{ type: "page",
       webSocketDebuggerUrl:
@@ -435,7 +478,7 @@ try {
   });
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify([{ type: "page",
       webSocketDebuggerUrl:
@@ -520,7 +563,7 @@ try {
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
   let onlyBad = false;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     const good = { type: "page", webSocketDebuggerUrl:
       "ws://127.0.0.1:" + wsPort + "/devtools/page/x" };
@@ -618,7 +661,7 @@ try {
   });
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify([{ type: "page",
       webSocketDebuggerUrl:
@@ -705,7 +748,7 @@ try {
   });
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify([{ type: "page",
       webSocketDebuggerUrl:
@@ -855,7 +898,7 @@ try {
   });
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify([{ type: "page",
       webSocketDebuggerUrl:
@@ -1010,12 +1053,12 @@ try {
   });
   await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
   const wsPort = wsSrv.address().port;
-  const dead = [{ type: "page",
-    webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/page/dead" }];
+  const dead = [{ type: "page", webSocketDebuggerUrl:
+    "ws://127.0.0.1:" + wsPort + "/devtools/page/dead" }];
   const live = [{ type: "page", webSocketDebuggerUrl:
     "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }];
   let phase = () => dead;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify(phase()));
   });
@@ -1113,7 +1156,7 @@ try {
     webSocketDebuggerUrl:
       "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
   let hits = 0, recoverAfter = Infinity;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     hits++;
     res.setHeader("content-type", "application/json");
     res.end(hits > recoverAfter ? good : oversized);
@@ -1208,7 +1251,7 @@ try {
   });
   await new Promise((r) => goodSrv.listen(0, "127.0.0.1", r));
   let hits = 0, recoverAfter = Infinity;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     hits++;
     if (hits > recoverAfter) {
       res.setHeader("content-type", "application/json");
@@ -1315,7 +1358,7 @@ try {
     webSocketDebuggerUrl:
       "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
   let hits = 0, recoverAfter = Infinity;
-  const cdpHttp = http.createServer((req, res) => {
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
     hits++;
     res.setHeader("content-type", "application/json");
     res.end(hits > recoverAfter ? good : badHost);
@@ -1363,6 +1406,109 @@ try {
     wsSrv.close();
     cdpHttp.close();
     fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+}
+
+// Loopback alone was not enough: real Chrome serves the
+// page websocket on the debugging port itself, so a wrong
+// listener listing 127.0.0.1 on another local service's port
+// had the gate dial that service and take its BROWSER_OK as
+// the verdict (ci-chrome-ws-url-port, red probe 2027-01-01:
+// verdict in 109ms). A ws port other than the
+// DevToolsActivePort port must refuse by name without the
+// named service ever being hit, and a later same-port list
+// must still recover.
+{
+  const sockets = new Set();
+  const verdictWs = (onHit) => net.createServer((s) => {
+    onHit();
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  let wsHits = 0, evilHits = 0;
+  const wsSrv = verdictWs(() => wsHits++);
+  const evilSrv = verdictWs(() => evilHits++);
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  await new Promise((r) => evilSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const evilPort = evilSrv.address().port;
+  const badPort = JSON.stringify([{ type: "page",
+    webSocketDebuggerUrl:
+      "ws://127.0.0.1:" + evilPort + "/devtools/page/evil" }]);
+  const good = JSON.stringify([{ type: "page",
+    webSocketDebuggerUrl:
+      "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  let hits = 0, recoverAfter = Infinity;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    hits++;
+    res.setHeader("content-type", "application/json");
+    res.end(hits > recoverAfter ? good : badPort);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const portDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-ws-port-"));
+  try {
+    const fake = path.join(portDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("no page target") &&
+       msg.includes("invalid webSocketDebuggerUrl") &&
+       msg.includes(":" + evilPort + "/") &&
+       evilHits === 0 && wsHits === 0 && ms < 6000,
+      "wrong-port ws url refuses naming the url, named " +
+      "service unhit, took " + ms + "ms got " + msg);
+    hits = 0;
+    recoverAfter = 1;
+    t0 = Date.now();
+    const verdict = await runChromeGate(
+      { url: "http://127.0.0.1:8901/", chrome: fake,
+        timeoutMs: 10000 });
+    const recoverMs = Date.now() - t0;
+    ok(verdict.ok === true && hits >= 2 && evilHits === 0 &&
+       recoverMs < 4000,
+      "same-port list after a wrong-port url reaches the " +
+      "verdict, hits=" + hits + " took " + recoverMs + "ms");
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    evilSrv.close();
+    cdpHttp.close();
+    fs.rmSync(portDir, { recursive: true, force: true });
   }
 }
 
