@@ -4349,5 +4349,137 @@ try {
   }
 }
 
+// A page target whose title is not a string is the same
+// shape one field over from the url check above: real
+// Chrome always reports the page title as a string, so an
+// entry carrying a numeric or null title is a shape real
+// Chrome never sends, yet it was judged by its
+// webSocketDebuggerUrl alone -- picked ahead of a good
+// target while the probe page was not yet listed, it
+// handed the gate that entry's log as the verdict, good
+// target never dialed (ci-chrome-target-title-non-string).
+// Such entries are malformed target entries, skipped for a
+// later good target in the same list; a list holding only
+// one refuses naming it, and a later well-formed list
+// still recovers the gate. An absent title is not judged,
+// like an absent url.
+{
+  const sockets = new Set();
+  let badHits = 0, goodHits = 0;
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const text = buf.toString("latin1");
+      const m = text.match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      if (text.includes("/devtools/page/good")) goodHits++;
+      else badHits++;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const mixed = JSON.stringify([
+    { type: "page", id: "bad1", title: 12345,
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad1" },
+    { type: "page", id: "bad2", title: null,
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad2" },
+    { type: "page", id: "good",
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  const onlyBad = JSON.stringify([
+    { type: "page", id: "bad1", title: 12345,
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad1" }]);
+  const onlyGood = JSON.stringify([
+    { type: "page", id: "good",
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  let listBody = mixed;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(listBody);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const titleDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-target-title-"));
+  try {
+    const fake = path.join(titleDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let verdict = null;
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 6000 });
+    } catch { /* counted below */ }
+    ok(verdict && verdict.ok === true &&
+       badHits === 0 && goodHits >= 1,
+      "non-string-title targets skipped for the good " +
+      "target, badHits=" + badHits + " goodHits=" + goodHits);
+    listBody = onlyBad;
+    let msg = "", code = "";
+    const t0 = Date.now();
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("no page target") &&
+       msg.includes("malformed target entry") &&
+       msg.includes("12345") && badHits === 0 && ms < 6000,
+      "non-string-title-only target refuses naming the " +
+      "entry, unhit, took " + ms + "ms got " + msg);
+    listBody = onlyGood;
+    verdict = null;
+    let recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 6000 });
+    } catch (e) { recoverErr = e.message; }
+    ok(verdict && verdict.ok === true && badHits === 0,
+      "well-formed list after the non-string title reaches " +
+      "the verdict, badHits=" + badHits +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(titleDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
