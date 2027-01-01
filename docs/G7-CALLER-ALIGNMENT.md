@@ -174,15 +174,20 @@ engine-layer property, not caller behaviour.
 | open answer shorter than 3, errno < 0, or errno 0 with handle < 0 or wal_exempt outside {0,1} | n/a, contract violation | sqlite_open: malformed host answer |
 | OPENCODE_SQLITE_TRANSPORT set to anything but spawn/extern | n/a, caller-side | Invalid: OPENCODE_SQLITE_TRANSPORT must be spawn or extern, got: VALUE |
 
-Open for the engines, not caller-decided: how the session
-line number in status-1 text counts (bootstrap/pragma lines
-included or not) must match the CLI byte for byte and be
-reported in conformance with actual bytes; bail-off
-multi-error concatenation (conformance case 12) and
-dot-command leading-whitespace/case (case 16) likewise.
-The caller passes all of it through unchanged apart from
-empty-line stripping, so any divergence is visible, not
-papered over.
+Engine readings since this section (sunny js237, 112830,
+aligned in docs/G7-JS237-CONFORMANCE-ALIGNMENT.md):
+status-1 line numbers are session-cumulative; bail-off
+multi-error and row output concatenate in execution order
+(case 12); dot-command leading whitespace is parse error
+status 1 and matching is case-insensitive (case 16);
+constraint status 1 and timeout status 2 both end the
+handle (case 13 run -9 / close 0; case 18 subprocess
+SIGKILL deadline), which the caller already assumes.
+Still open at byte level: whether bootstrap/pragma lines
+count in the session line total, to be reported with
+actual bytes by each engine. The caller passes all of it
+through unchanged apart from empty-line stripping, so any
+divergence is visible, not papered over.
 
 ## WAL exemption log format
 

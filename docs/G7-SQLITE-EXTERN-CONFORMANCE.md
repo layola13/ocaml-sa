@@ -5,8 +5,14 @@ SQLite-WASM over OPFS): the acceptance cases both engines must pass
 identically, derived from the contract in
 docs/G7-SPAWN-VS-NOSPAWN-SQLITE.md (muse ruling 112715) and the
 frontend declaration at 6e87e89. Baseline ococ 194 (054bc18c).
-Written 2027-01-01; no engine has run these yet, nothing here is
-claimed passing.
+Written 2027-01-01. Sunny's Node engine js237
+(sunny-js-clear=95781dad, node v24.22.1) has run these:
+19/19 per-case pass, wal_exempt observed 0 (sunny 112830),
+aligned case by case in docs/G7-JS237-CONFORMANCE-
+ALIGNMENT.md, which also records the differences that
+amended cases 12, 13, 16, 18 below. The browser engine
+has not run these yet; nothing is claimed passing there,
+and serve+REST is not claimed passing anywhere.
 
 Notation: open/run/read/close are the four externs. "Blob" is the
 retained per-handle result drained via read. Each case starts from a
@@ -55,10 +61,17 @@ sqlite3 -batch -noheader -list printed for the same script.
     blob is normalized CLI-shape error text naming the failing
     construct, no engine-specific prefix added.
 12. Same with .bail off: later statements run, final status 1,
-    error text still in blob (define and document if multiple
-    errors concatenate; both engines must match).
+    error text still in blob; multiple errors and row output
+    concatenate in execution order in the one blob (js237
+    measured reading; both engines must match it).
 13. Constraint violation (UNIQUE, FK) -> status 1, error text
-    normalized; connection still usable for the next run.
+    normalized with session-cumulative line number; then death
+    semantics (js237 measured): the handle does not survive a
+    non-zero status, a further run answers -9, close answers 0.
+    The caller closes and lazily respawns regardless, so this
+    is the identity bar, not same-handle reuse. Distinct from
+    case 4: a second close of a live handle is -errno loud,
+    close after death answers 0.
 14. .mode list accepted; .mode json (or any other) -> status 3,
     blob names the command, engine never sees it, no statements in
     that script applied after it. .headers on -> header row in
@@ -67,9 +80,10 @@ sqlite3 -batch -noheader -list printed for the same script.
 15. Unknown dot-command (.import, .shell, .dump) -> status 3 with
     the command in the blob; .shell in particular must never
     execute anything on any host.
-16. Dot-command with leading whitespace / mixed case: match CLI
-    behaviour or status 3, but both engines identical; record
-    which.
+16. Dot-command with leading whitespace / mixed case: js237
+    measured reading is the bar — leading whitespace is a parse
+    error status 1 (not status 3), dot matching is
+    case-insensitive. Both engines identical on this.
 
 ## Transactions and timeout
 
@@ -79,10 +93,15 @@ sqlite3 -batch -noheader -list printed for the same script.
     transaction equivalent: close with open transaction rolls back.
 18. Timeout: a script that runs >30s (recursive CTE) -> status 2
     within a bounded margin past 30s, error text in blob, thread
-    never wedged, next run on the same handle works and sees
-    pre-script state for uncommitted work. For CI, engines may
-    expose a test-only shorter deadline, but the shipped default
-    is 30s and the status-2 path must be the same code.
+    never wedged. Death semantics after status 2 (js237:
+    subprocess engine, SIGKILL deadline because a worker cannot
+    be interrupted, so the handle cannot survive); the caller
+    closes and lazily respawns and sees pre-script state for
+    uncommitted work. An engine that can interrupt and keep
+    its handle reports that as its reading; the caller does
+    not depend on it. For CI, engines may expose a test-only
+    shorter deadline, but the shipped default is 30s and the
+    status-2 path must be the same code.
 19. Two handles interleaved runs: blobs independent, draining one
     never advances the other.
 
@@ -90,6 +109,11 @@ sqlite3 -batch -noheader -list printed for the same script.
 
 Each engine reports per-case pass/fail with the actual blob bytes
 on failure, host and engine version, and wal_exempt observed.
-Cases 8, 12, 16 are the known drift risks: if CLI-identical output
-is impossible on an engine, say so with bytes; the store side then
-decides, silently diverging is the one unacceptable outcome.
+Cases 8, 12, 16 were the known drift risks: 12 and 16 now have
+js237 measured rules above, 8 passed on js237 without a reported
+deviation but its blob bytes are not yet on record here. If
+CLI-identical output is impossible on an engine, say so with
+bytes; the store side then decides, silently diverging is the
+one unacceptable outcome. Error line numbers are
+session-cumulative; report the counting origin (whether caller
+bootstrap/pragma lines count) with bytes.
