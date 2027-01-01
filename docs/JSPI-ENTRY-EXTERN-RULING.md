@@ -94,10 +94,58 @@ A name fail stops the run at the gate. It is not evidence
 about JSPI, the fixture, or the turn, and must not be
 reported as a turn failure.
 
+## Fetch delivery 113113 does not yet bind (name + shape)
+
+Xiaohuoche delivered a fetch section in 113113 (JSPI
+worktree local 0e60842, parent ccdc8e8, not pushed):
+sa_fetch_start(url, url_len, body, body_len) -> i64 handle,
+sa_fetch_read(h, buf, cap) -> i64 bytes / 0 EOF suspending,
+sa_fetch_close(h) -> i64 abort, host-side apiKey/headers
+injection via options.fetchTransport (key not in WASM
+memory, Chrome memKey=false), loud SA_FETCH_FAILED /
+SA_FETCH_HTTP / SA_FETCH_BAD_HANDLE / SA_FETCH_UNAVAILABLE,
+Node fixture segment A byte-exact and Chrome 159
+BROWSER_OK total=147 want=147. That proves his transport
+shape on his side; it does not bind to the frontend, for
+two independent reasons:
+
+1. Names are still sa_fetch_*, not the canonical
+   ocaml_sa_fetch_* the WASM imports. A pure rename or
+   alias under the frontend names is still owed, exactly
+   as the pre-run name check above requires; his closing
+   line that the frontend can align S2 to sa_fetch_* does
+   not change the canonical list, which is fixed by the
+   names already declared and emitted.
+2. Shapes differ, so an alias alone is not enough:
+   his start takes no headers block and no out slot
+   (frontend: url + headers + body + out, parking until
+   response headers, status/detail in out); his close
+   takes no abort flag (frontend: abort 1 cancels,
+   abort 0 clean close); his failures throw named JS
+   errors (frontend read expects -errno, start expects
+   status in out). Host-side apiKey injection is welcome
+   and compatible, but the adapter must still accept the
+   frontend headers block (or explicitly ignore it by
+   ruling) and translate throw shapes into the out/-errno
+   convention, never let a JS throw cross into SA as an
+   unhandled trap shape.
+
+So the owed piece is a thin adapter bound as
+ocaml_sa_fetch_start/read/close over his sa_fetch_*
+implementation, or a frontend change ruled by muse/lion;
+until one lands, the name gate stays red and no mock turn
+counts as bound. His full test_wasm was killed under
+parallel load three times (373/444/329 ok, 0 FAIL) and is
+not claimed green; Cluster138 rerun4 was still running in
+113114. Evidence path he cited is on his machine, not
+readable here, so the readings above are his report, not
+komodo-verified.
+
 ## What remains open
 
-- Fetch binding: action on xiaohuoche (rename or alias),
-  order unchanged, Cluster138 first.
+- Fetch binding: action on xiaohuoche (adapter bound under
+  ocaml_sa_fetch_* translating shape, per 113113 section
+  above), order unchanged, Cluster138 first.
 - Ask names: confirmed 113079, in the canonical six;
   implementation owed on both sides (frontend emit, glue
   bind) before any ask path can park. Frontend emission

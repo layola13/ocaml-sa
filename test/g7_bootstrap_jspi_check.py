@@ -259,6 +259,11 @@ for needle in ["113037", "113033", "api.callAsync(name, ...args)",
 for bad in ["real LLM turn has run", "serve+REST passing",
             "mock turn works"]:
     check("ruling avoids %r" % bad, bad not in ruling)
+for needle in ["113113", "0e60842", "does not yet bind",
+               "no headers block and no out slot",
+               "no abort flag", "memKey=false",
+               "name gate stays red", "not claimed green"]:
+    check("ruling fetch-delivery %r" % needle, needle in ruling)
 check("checklist cross-refs ruling table",
       "JSPI-ENTRY-EXTERN-RULING.md" in checklist)
 check("alignment cross-refs ruling table",
