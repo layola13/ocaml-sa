@@ -1071,6 +1071,26 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // A string result carrying an objectId is the same
+      // contradiction inside the RemoteObject: objectId
+      // names a heap object, which a string primitive never
+      // is, yet a frame claiming both beside a
+      // verdict-carrying value used to be judged by type
+      // and value alone and take the verdict (red probe
+      // 2027-01-01: string result with objectId "obj-1",
+      // null and "" shapes, accepted on one connection).
+      // Real Chrome's RemoteObject for a string carries
+      // type and value only, so presence is judged here
+      // like the sessionId on the reply; an exception
+      // reply whose inner result is type object with an
+      // objectId stays definitive below.
+      if (result.type === "string" && "objectId" in result) {
+        transport("CDP evaluate reply carried a string " +
+          "result with an objectId: " +
+          describeValue(result));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (hasExc)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
