@@ -378,6 +378,7 @@ async function pageTarget(port, deadline, child, chromeErr,
           lastListCause = null;
           let firstDialable = null;
           let probeDialable = null;
+          let preferDialable = null;
           for (const t of targets) {
             if (!t || t.type !== "page") continue;
             if (dialableWsUrl(t.webSocketDebuggerUrl, port)) {
@@ -408,8 +409,21 @@ async function pageTarget(port, deadline, child, chromeErr,
               // with an empty log, no transport error) would
               // strand the gate polling the wrong page. Only
               // a current target gone from the list is dead.
+              // But the current target is only the fallback the
+              // gate settled for: when the first list named
+              // some other page alone (the probe page still
+              // navigating, not yet listed) and a refresh list
+              // finally names the probe page too, returning
+              // the current target on sight kept polling the
+              // wrong page and took its log as the verdict,
+              // probe page never dialed (red probe
+              // 2027-01-01: wrong page first alone, transport
+              // failure, refresh naming both, BROWSER_FAIL
+              // from the wrong page at 662ms, probe hits 0).
+              // So record it and keep scanning: the probe page
+              // outranks it, it outranks any other page.
               if (t.webSocketDebuggerUrl === preferWsUrl)
-                return t;
+                preferDialable = t;
               if (firstDialable === null) firstDialable = t;
               continue;
             }
@@ -419,6 +433,7 @@ async function pageTarget(port, deadline, child, chromeErr,
               lastBadWsUrl = t.webSocketDebuggerUrl;
           }
           if (probeDialable !== null) return probeDialable;
+          if (preferDialable !== null) return preferDialable;
           if (firstDialable !== null) return firstDialable;
         } else if (targets !== null) {
           lastListCause = "non-array JSON " +

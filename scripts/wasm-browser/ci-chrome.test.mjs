@@ -1718,5 +1718,119 @@ try {
   }
 }
 
+// On a refresh the current target won on sight while still
+// listed, even over the probe page: when the first list named
+// some other page alone (the probe page still navigating, not
+// yet listed) the gate settled for that page, and when a
+// transport failure triggered a refresh whose list finally
+// named the probe page too, the current target was returned
+// before the probe page was ever considered -- the gate kept
+// polling the wrong page and took its log as the verdict
+// (ci-chrome-refresh-probe, red probe 2027-01-01: wrong page
+// alone first, refresh naming both, BROWSER_FAIL from the
+// wrong page at 662ms, probe hits 0). The probe page must
+// outrank the current target on refresh, and the current
+// target must still outrank any other page when no probe
+// page is listed.
+{
+  const sockets = new Set();
+  let wrongHits = 0, goodHits = 0, otherHits = 0;
+  let wrongVerdict = "boot\nBROWSER_FAIL wrong page\n";
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const text = buf.toString("latin1");
+      const m = text.match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const wrong = text.includes("/devtools/page/wrong");
+      const other = text.includes("/devtools/page/other");
+      if (wrong) wrongHits++;
+      else if (other) otherHits++;
+      else goodHits++;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      // First hit on the settled-for page dies as transport,
+      // forcing the refresh this block is about.
+      if (wrong && wrongHits === 1) { s.destroy(); return; }
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: wrong ? wrongVerdict
+            : other ? "boot\nBROWSER_FAIL other page\n"
+            : "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const probeUrl = "http://127.0.0.1:8901/probe";
+  const wrongEntry = { type: "page",
+    url: "http://127.0.0.1:8901/other",
+    webSocketDebuggerUrl:
+      "ws://127.0.0.1:" + wsPort + "/devtools/page/wrong" };
+  const wrongOnly = JSON.stringify([wrongEntry]);
+  const withProbe = JSON.stringify([wrongEntry,
+    { type: "page", url: probeUrl,
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  const withOther = JSON.stringify([wrongEntry,
+    { type: "page", url: "http://127.0.0.1:8901/other2",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/other" }]);
+  let hits = 0, refreshBody = withProbe;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    hits++;
+    res.setHeader("content-type", "application/json");
+    res.end(hits === 1 ? wrongOnly : refreshBody);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const refreshDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-refresh-probe-"));
+  try {
+    const fake = path.join(refreshDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    const verdict = await runChromeGate({ url: probeUrl,
+      chrome: fake, timeoutMs: 10000 });
+    ok(verdict.ok === true && goodHits >= 1 &&
+       wrongHits === 1 && hits >= 2,
+      "refresh upgrades to the probe page over the " +
+      "settled-for page, wrongHits=" + wrongHits +
+      " goodHits=" + goodHits + " listHits=" + hits);
+    wrongHits = 0;
+    hits = 0;
+    refreshBody = withOther;
+    wrongVerdict = "boot\nBROWSER_OK\n";
+    const kept = await runChromeGate({ url: probeUrl,
+      chrome: fake, timeoutMs: 10000 });
+    ok(kept.ok === true && otherHits === 0 && wrongHits === 2,
+      "refresh with no probe page keeps the current " +
+      "target over another page, wrongHits=" + wrongHits +
+      " otherHits=" + otherHits);
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(refreshDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
