@@ -86,3 +86,117 @@ step boundary, same as native.
   browser it is a second concurrent drain shape and is out of
   scope for the first mock turn. It must not silently share
   the turn's promising entry.
+
+## JSPI-2: blocking-call list per segment
+
+Same baseline (ococ 194, 054bc18c). Rule: a call is listed as
+suspending only if it can wait on something outside the WASM
+instance (network, user, timer, subprocess). Pure state and
+OPFS-sync-handle FS work stays synchronous; making it suspend
+would widen the promising surface for nothing.
+
+### Must suspend (host-async in the browser)
+
+1. Provider SSE chunk wait. stream_turn_depth calls
+   Runner_routing.stream, which reaches Provider_transport.
+   Native shapes: pooled sqrequest host (pool_reader thread
+   Unix.read on the host stdout, consumer parks in
+   Platform.Process.select on entry.wake_r in
+   send_stream_pooled) or one-off spawn (Unix.read out_r,
+   Unix.waitpid). Browser shape: one suspending extern,
+   next-chunk-or-eof, over fetch ReadableStream; the
+   pool_reader thread and wake pipe do not exist. Interrupt
+   is still only observed at step boundaries (JSPI-1), so
+   this extern needs no async cancel for the first mock turn.
+2. Permission ask. Permission.wait_reply parks on
+   Condition.wait waiters_cond until resolve_pending
+   broadcasts. Tool_loop.authorize_with_metadata holds
+   ask_mutex across the ask, so asks are already serialized
+   one at a time; the browser extern is ask-and-wait for
+   exactly one pending request. A saved Always reply must be
+   visible to the next call, same as native.
+3. Question tool. execute_question calls the surface ask
+   under question_mutex; same one-at-a-time suspending shape
+   as permission, separate extern (answers, not a verdict).
+   No ask channel settles Declined synchronously, unchanged.
+4. Retry delay. Two sites: Session_runner.call_provider
+   runner.sleep_ms (default Unix.sleepf) and the cli retry
+   wait Thread.delay in stream_turn_depth, both after
+   on_retry / Retry_scheduled is emitted. Browser extern:
+   sleep-ms. The delay must stay interruptible only at the
+   same points native checks; do not add cancel semantics.
+5. Shell tool. Tool_bash.execute spawns a subprocess and
+   polls: Unix.read on output, Unix.waitpid WNOHANG with
+   Unix.sleepf 0.02 between polls, kill escalation sleeps.
+   No subprocess exists in the browser; this is not a
+   suspending extern to implement but a loud unavailable
+   until a host shell exists. It must not degrade into a
+   silent empty success.
+6. Web tools. execute_webfetch goes through
+   Http_engine.request (spawned curl/sqrequest, Unix.read,
+   Unix.waitpid); websearch is a hosted handler. Browser
+   shape: suspending fetch extern for webfetch; websearch
+   handler is host-provided and must be declared suspending
+   or absent, never assumed synchronous.
+7. Hosted / plugin / MCP tool handlers (execute_hosted,
+   subagent_handler, websearch_handler, wait_handler,
+   execute_hook). Unknown blocking surface by construction:
+   treat every hosted handler as suspending unless its
+   registration proves otherwise. Subagent is the exception
+   that proves the rule: run_child re-enters stream_turn
+   itself, so it suspends at exactly the sites above, nested
+   inside the parent drain; it must not get its own
+   promising entry.
+8. Wait tool. execute_wait calls wait_handler, which blocks
+   until background jobs settle. Suspending extern, or loud
+   unavailable when no handler (current native failure text
+   already covers the absent case).
+
+### Stays synchronous
+
+- read / glob / grep / edit / write / patch / todowrite /
+  skill: local FS and pure state. On OPFS sync handles in
+  the Worker these complete without parking. Permission
+  authorize before them still suspends per item 2.
+- Admit/promote, history load/window, Turn.fold/complete,
+  settle bookkeeping: pure state (JSPI-1 segments 1 and 6).
+- persist_session: FS write; synchronous on OPFS, failure
+  stays loud. But see the sqlite note below: if persist
+  routes through Sqlite_store, that path spawns a subprocess
+  (Unix.write/read on its pipes, writer thread, waitpid)
+  and is not browser-viable as-is. That is the G7/no-spawn
+  item, not a JSPI suspension site; do not paper over it by
+  making persist suspend.
+
+### Concurrency shapes that cannot cross as-is
+
+- Tool_loop.execute_calls_with runs a step's calls on
+  Thread.create per call and Thread.join, settling in call
+  order, with decline timing deciding which siblings settle
+  interrupted. JSPI suspension only unwinds to the promising
+  entry of the calling stack; there are no joinable threads
+  in the Worker. First mock turn: serialize calls in call
+  order inside the one drain. Decline semantics must be
+  rechecked under serialization (a decline stops later
+  siblings from starting; native already-settled siblings
+  keep outcomes, which serialization preserves trivially).
+  Parallel tool calls are a later design, not a silent
+  behavior change to claim now.
+- Provider pool_reader thread and Sqlite_store writer
+  thread: both are producer threads feeding a queue the
+  turn parks on. In the browser the producer is the host
+  (fetch reader / no-spawn store); the queue-plus-Condition
+  shape collapses into the suspending externs above.
+- Session_execution idle wait (Condition.wait) is outside
+  the drain; whoever waits for idle in the browser waits on
+  the promising entry's promise, not on a condition.
+
+### Poll loops that must not become spins
+
+Tool_bash WNOHANG-plus-sleepf and the pooled-transport
+select loop are the two native poll shapes inside a turn.
+Both are replaced by real suspension (items 1 and 5), not
+by a busy retry in WASM: a spin would block the Worker event
+loop and the host could never deliver the chunk or reply
+being waited for. Same for permission/question: Condition
+wait becomes suspension, never a check loop.
