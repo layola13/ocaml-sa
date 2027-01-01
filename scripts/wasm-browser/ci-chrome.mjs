@@ -681,34 +681,51 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // Name it as transport and retry like the other
       // bad-frame shapes. A result object whose inner result
       // is missing is the same shape one level down.
+      // exceptionDetails does not exempt the inner result:
+      // a well-formed exceptionDetails with no inner result
+      // object beside it (missing, null, an array, a bare
+      // string) still took the definitive branch below as
+      // "page evaluate threw", so the gate refused at once
+      // and a good reply on the next connection was never
+      // tried (red probe 2027-01-01: exceptionDetails with
+      // text alone first, good reply second, refusal after
+      // one connection). Real Chrome's exception reply
+      // always carries the inner result object too. The
+      // malformed-exceptionDetails check runs first so that
+      // shape keeps its own name; an array inner result
+      // without exceptionDetails keeps the non-string name
+      // below, so the array is only a no-result shape when
+      // exceptionDetails would otherwise make it definitive.
       const result = msg.result && msg.result.result;
-      if (!msg.result || typeof msg.result !== "object" ||
-          (!msg.result.exceptionDetails &&
-           (!result || typeof result !== "object"))) {
-        transport("CDP evaluate reply carried no result: " +
-          describeValue(msg.result));
-        try { ws.close(); } catch { /* verdict stands */ }
-        return;
-      }
-      // The exceptionDetails exemption above was one step
-      // loose: any truthy value took the definitive branch
-      // below as "page evaluate threw: undefined", so a
-      // wrong or wedged listener answering an empty object
-      // (or a bare string) refused the gate at once and a
-      // good reply on the next connection was never tried
-      // (red probe 2027-01-01: exceptionDetails {} first,
-      // good reply second, refusal at 108ms after one
-      // connection). Real Chrome's exceptionDetails is an
-      // object carrying a text string; anything else is a
-      // bad frame, named as transport and retried like the
-      // other shapes. A well-formed one stays definitive.
-      const exc = msg.result.exceptionDetails;
+      const exc = msg.result && typeof msg.result === "object"
+        ? msg.result.exceptionDetails : undefined;
+      // Any truthy exceptionDetails used to take the
+      // definitive branch below as "page evaluate threw:
+      // undefined", so a wrong or wedged listener answering
+      // an empty object (or a bare string) refused the gate
+      // at once and a good reply on the next connection was
+      // never tried (red probe 2027-01-01:
+      // exceptionDetails {} first, good reply second,
+      // refusal at 108ms after one connection). Real
+      // Chrome's exceptionDetails is an object carrying a
+      // text string; anything else is a bad frame, named
+      // as transport and retried like the other shapes. A
+      // well-formed one, with its inner result, stays
+      // definitive.
       if (exc && (typeof exc !== "object" ||
           Array.isArray(exc) ||
           typeof exc.text !== "string" ||
           exc.text.length === 0)) {
         transport("CDP evaluate reply carried malformed " +
           "exceptionDetails: " + describeValue(exc));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
+      if (!msg.result || typeof msg.result !== "object" ||
+          !result || typeof result !== "object" ||
+          (exc && Array.isArray(result))) {
+        transport("CDP evaluate reply carried no result: " +
+          describeValue(msg.result));
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
