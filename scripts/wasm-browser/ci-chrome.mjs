@@ -513,6 +513,28 @@ async function pageTarget(port, deadline, child, chromeErr,
               hasMalformedTarget = true;
               continue;
             }
+            // The devtoolsFrontendUrl field is the same
+            // shape one field over: real Chrome always
+            // reports the page devtoolsFrontendUrl as a
+            // string, so a present non-string
+            // devtoolsFrontendUrl (a number, null) is a
+            // shape real Chrome never sends, yet it was
+            // judged by the ws url alone -- picked ahead
+            // of a good target while the probe page was
+            // not yet listed, it handed the gate that
+            // entry's log as the verdict, good target
+            // never dialed (red probe 2027-01-01:
+            // devtoolsFrontendUrl 12345 first, good third,
+            // badHits=1 goodHits=0, ci-chrome.test
+            // 153/156). Record it as malformed and keep
+            // looking; an absent devtoolsFrontendUrl is
+            // not judged, like an absent description.
+            if (wsTargetId && "devtoolsFrontendUrl" in t &&
+                typeof t.devtoolsFrontendUrl !== "string") {
+              lastMalformedTarget = t;
+              hasMalformedTarget = true;
+              continue;
+            }
             if (wsTargetId) {
               // The launched probe page wins over an earlier
               // other page: taking the first dialable page
