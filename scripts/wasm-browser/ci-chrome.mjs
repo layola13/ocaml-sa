@@ -492,6 +492,27 @@ async function pageTarget(port, deadline, child, chromeErr,
               hasMalformedTarget = true;
               continue;
             }
+            // The description field is the same shape one
+            // field over: real Chrome always reports the
+            // page description as a string (often empty),
+            // so a present non-string description (a
+            // number, null) is a shape real Chrome never
+            // sends, yet it was judged by the ws url
+            // alone -- picked ahead of a good target while
+            // the probe page was not yet listed, it handed
+            // the gate that entry's log as the verdict,
+            // good target never dialed (red probe
+            // 2027-01-01: description 12345 first, good
+            // third, badHits=1 goodHits=0, ci-chrome.test
+            // 150/153). Record it as malformed and keep
+            // looking; an absent description is not
+            // judged, like an absent title.
+            if (wsTargetId && "description" in t &&
+                typeof t.description !== "string") {
+              lastMalformedTarget = t;
+              hasMalformedTarget = true;
+              continue;
+            }
             if (wsTargetId) {
               // The launched probe page wins over an earlier
               // other page: taking the first dialable page
