@@ -200,3 +200,121 @@ by a busy retry in WASM: a spin would block the Worker event
 loop and the host could never deliver the chunk or reply
 being waited for. Same for permission/question: Condition
 wait becomes suspension, never a check loop.
+
+## JSPI-3: persistent state across segments
+
+Same baseline (ococ 194, 054bc18c). The load-bearing fact:
+JSPI suspension preserves the WASM stack and linear memory for
+as long as the instance lives. Nothing inside one turn needs
+serializing between segments. The real surface is (a) state
+other entry points touch while the drain is suspended, (b)
+state that must outlive the turn, and (c) what a Worker death
+mid-turn may and may not resurrect.
+
+### Stack-resident: no action, do not move to the host
+
+- Turn.state (lib/turn.ml): entries, text/reasoning slots,
+  tool index, tool_input_text buffers, usage, terminal. It is
+  a local accumulator reduced per SSE event; suspension at
+  chunk wait leaves it exactly where native leaves it.
+- stream_turn_depth locals: step count, retry attempt, emit
+  callback, settled tool results so far in the step.
+- Partial SSE line splitting: keep it in WASM. The JSPI-2
+  extern returns raw chunk bytes; if the host split lines,
+  the partial-line buffer would become host state that must
+  be keyed per stream and reconciled on error. Raw bytes in,
+  parser state stack-resident, one less surface.
+
+### Process-global: re-entered while the drain is suspended
+
+While the drain parks, the host event loop runs and other
+synchronous exports get called: admit a second prompt,
+interrupt, permission reply, pending-ask list. Those exports
+must never reach a suspending extern (JSPI-1 hard constraint)
+and must see consistent globals:
+
+- Session_execution.running / interrupted (lib/session_execution.ml):
+  begin_drain false coalesces the new prompt; interrupt only
+  marks the interrupted set, observed at step boundaries.
+  The running value carries the owner Thread.id and claim_drain
+  distinguishes Owned/Adopted/Reentry/Busy by thread identity.
+  Thread ids do not exist in the Worker: owner must become a
+  drain token minted at promising-entry start, and Reentry
+  (subagent nested in the parent drain, JSPI-2 item 7) must
+  be detected by token, not by thread.
+- wake_pending_inbox (lib/cli.ml): session id to admitted
+  inbox ids waiting for the active drain. Written by admit
+  while suspended, drained by the wake path after settle.
+  Single instance, no copy in host JS.
+- Session_runner.inbox / active / next_seq: admitted items
+  not yet promoted, per-session active flags, id sequence.
+  Admission is idempotent by message id; that check reads
+  inbox plus history, so both must be the same instance the
+  suspended drain will promote from.
+- Permission.waiters + waiter_seq + event_hook, and the
+  store saved list (Allow-always approvals): the reply export
+  resolves a waiter the suspended drain is parked on; an
+  Always reply must be in saved before the next authorize
+  call in the same drain reads it. pending_requests /
+  for_session read the same table the ask registered in.
+- Hooks registries (deleted/moved/settle hooks in
+  session_execution, execute_hook in tool_loop): registered
+  once, read on paths that can run while suspended; they are
+  part of the instance, not re-registered per segment.
+
+Mutex rule: native code locks short mutexes around these
+tables (session_execution mutex, waiters_mutex). In one
+thread a mutex held across a suspension deadlocks the
+re-entrant export. Audit result for the first mock turn:
+session_execution and waiters mutexes are released before any
+park; the one lock held across a park is ask_mutex across
+the permission ask (JSPI-2 item 2), which is exactly the
+serialization that keeps one pending ask at a time. In the
+browser that becomes: a second authorize while one ask is
+parked must queue inside WASM state, never try to start a
+second host ask. Same shape for question_mutex.
+
+### Host-side pending state: keyed, minimal, disposable
+
+- Fetch reader for the provider stream, one per active
+  provider step; EOF/error settles the parked extern once.
+- Ask resolver per request id (permission and question are
+  separate externs, JSPI-2 items 2-3); a reply for an unknown
+  or settled id is a loud no-op error, not a silent drop.
+- Sleep timer for retry delay.
+None of these is a source of truth: if the host loses one,
+the parked extern must settle with an error the drain can
+surface, never hang. The WASM tables above stay authoritative
+for what is pending.
+
+### Durable: must outlive the turn
+
+- Session history via persist_session: OPFS-backed in the
+  browser; the sqlite_store subprocess shape is G7/no-spawn,
+  unchanged by JSPI. A failed persist stays loud (JSPI-1
+  segment 6).
+- Tool side effects already settled (write/edit/patch files,
+  todowrite state): durable at settle time of each call, not
+  batched to turn end, same as native.
+- Saved Allow-always approvals live in the in-memory store
+  in 194; they must survive across segments and turns in the
+  instance. Whether they persist across Worker restarts is a
+  product decision not made here; do not silently promote
+  them to durable or silently drop them per turn.
+
+### Worker death mid-turn: recovery contract
+
+The stack does not survive. Recovery is: persisted history
+up to the last successful persist, empty drain registry, no
+pending asks, no host readers. A half-reduced Turn.state is
+discarded, never reconstructed. Two admitted-but-unpromoted
+risks to close before claiming robustness (not blockers for
+the first mock turn): runner.inbox and wake_pending_inbox
+are in-memory, so a prompt admitted while a drain was
+suspended and not yet promoted is lost on Worker death
+unless admission persists it; native has the same shape
+across process death, so parity is acceptable for the mock
+turn, but it must be stated, not discovered.
+
+Next: JSPI-4 desensitized mock SSE fixture reconciled to 194,
+then G7/no-spawn.
