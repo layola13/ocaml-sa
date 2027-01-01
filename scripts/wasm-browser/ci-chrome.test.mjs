@@ -2147,5 +2147,108 @@ try {
   }
 }
 
+// A CDP reply carrying neither error nor a result object is
+// not a reply real Chrome sends -- it always carries one or
+// the other -- but it used to fall through to the definitive
+// branch as "page evaluate returned undefined", so the gate
+// refused at once and a good reply on the next connection
+// was never tried (ci-chrome-cdp-no-result-frame). It must
+// be a named transport failure: retried until the deadline
+// with the cause kept, and a later good reply must reach
+// the verdict.
+{
+  let connCount = 0;
+  let recoverAfter = Infinity;
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    const mine = connCount;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        mine > recoverAfter
+          ? { id: 1, result: { result:
+              { type: "string", value: "boot\nBROWSER_OK\n" } } }
+          : { id: 1 }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const noResultDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-no-result-"));
+  try {
+    const fake = path.join(noResultDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("last CDP evaluate error") &&
+       msg.includes("reply carried no result") &&
+       connCount >= 2,
+      "result-less CDP frame refuses by name with cause " +
+      "after retries, conns=" + connCount + " got " + msg);
+    ok(ms < 6000,
+      "result-less CDP frame refuses near deadline, took " +
+      ms + "ms");
+    connCount = 0;
+    recoverAfter = 1;
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true && connCount >= 2 &&
+       recoverMs < 2000,
+      "good reply after a result-less frame reaches the " +
+      "verdict, conns=" + connCount + " took " +
+      recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(noResultDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

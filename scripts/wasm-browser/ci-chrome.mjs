@@ -585,15 +585,35 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // A reply with neither error nor a result object is
+      // not a CDP reply at all -- real Chrome always carries
+      // one or the other -- so it is a wrong or wedged
+      // listener, not the page answering. It used to fall
+      // through to the definitive branch as "page evaluate
+      // returned undefined": the gate refused at once and a
+      // good reply on the next connection was never tried
+      // (red probe 2027-01-01: result-less frame first, good
+      // reply second, refusal at 61ms after one connection).
+      // Name it as transport and retry like the other
+      // bad-frame shapes. A result object whose inner result
+      // is missing is the same shape one level down.
       const result = msg.result && msg.result.result;
-      if (msg.result && msg.result.exceptionDetails)
+      if (!msg.result || typeof msg.result !== "object" ||
+          (!msg.result.exceptionDetails &&
+           (!result || typeof result !== "object"))) {
+        transport("CDP evaluate reply carried no result: " +
+          describeValue(msg.result));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
+      if (msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
-      else if (result && typeof result.value === "string")
+      else if (typeof result.value === "string")
         done(resolve, result.value);
       else
         done(reject, new Error("page evaluate returned " +
-          describeValue(result && result.type)));
+          describeValue(result.type)));
       try { ws.close(); } catch { /* verdict stands */ }
     };
     ws.onerror = () => transport("CDP websocket error");
@@ -654,6 +674,7 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
           " before a verdict; page log tail: " + logTail(lastLog) +
           "; chrome stderr tail: " + logTail(chromeErr));
       }
+      let attemptMs = 2000;
       try {
         // Per-attempt cap, same shape as pageTarget: one
         // evaluate used to get the whole remaining deadline
@@ -664,7 +685,7 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
         // past 20s at timeoutMs=30000). Capping the attempt
         // lets the loop recheck exit and deadline; a page main
         // thread busy compiling just answers a later attempt.
-        const attemptMs = Math.max(1,
+        attemptMs = Math.max(1,
           Math.min(2000, deadline - Date.now()));
         lastLog = await cdpEvaluate(page.webSocketDebuggerUrl,
           "document.getElementById('log')?.textContent ?? ''",
@@ -676,7 +697,20 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
           refuse(String(e && e.message || e) +
             "; page log tail: " + logTail(lastLog) +
             "; chrome stderr tail: " + logTail(chromeErr));
-        lastTransportError = e.message;
+        // A timeout on an attempt the deadline truncated
+        // below the normal cap is not evidence about the
+        // cause: the final attempt can get 1ms, time out
+        // before any frame could arrive, and overwrite the
+        // named cause every full attempt reported, so the
+        // refusal blamed a 1ms timeout instead of the bad
+        // frame (observed 2027-01-01 under load: error,
+        // wrong-id and result-less frames all refused as
+        // "timed out after 1ms"). Keep the named cause; a
+        // truncated timeout only stands when nothing fuller
+        // preceded it.
+        if (!(attemptMs < 2000 && lastTransportError &&
+              /timed out/.test(e.message)))
+          lastTransportError = e.message;
         // The page target can die under the gate (closed or
         // replaced while navigating): Chrome then lists a new
         // page target, but the gate used to retry the dead
