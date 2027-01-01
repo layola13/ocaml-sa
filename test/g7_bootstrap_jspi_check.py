@@ -239,6 +239,39 @@ for needle in ["113033", "sa_time_sleep_ns",
 check("reentrancy entry confirmed, ask pending",
       "113033" in reent and "ocaml_sa_permission_ask" in reent)
 
+# --- entry/extern ruling table (muse 113037) ---
+ruling = (ROOT / "docs/JSPI-ENTRY-EXTERN-RULING.md").read_text()
+for needle in ["113037", "113033", "api.callAsync(name, ...args)",
+               'callAsync("main")', "alias only",
+               "ocaml_sa_fetch_start", "ocaml_sa_fetch_read",
+               "ocaml_sa_fetch_close", "sa_time_sleep_ns",
+               "sa_fetch_start / sa_fetch_read / sa_fetch_close",
+               "do not bind", "ocaml_sa_u_sleep_ns",
+               "wraps nothing", "sa_task_sleep_ns",
+               "ocaml_sa_permission_ask", "ocaml_sa_question_ask",
+               "pending lion/muse confirmation",
+               "nobody codes against it", "options.jspi.externs",
+               "jspi:true", "exactly these four",
+               "0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE",
+               "serve+REST is not", "a real LLM turn has not run",
+               "still not landed", "Cluster138 first"]:
+    check("ruling names %r" % needle, needle in ruling)
+for bad in ["real LLM turn has run", "serve+REST passing",
+            "mock turn works"]:
+    check("ruling avoids %r" % bad, bad not in ruling)
+check("checklist cross-refs ruling table",
+      "JSPI-ENTRY-EXTERN-RULING.md" in checklist)
+check("alignment cross-refs ruling table",
+      "JSPI-ENTRY-EXTERN-RULING.md" in align)
+# canonical list is exactly the four imports, in order
+canon = ruling.split("exactly these four",1)[1].split("## Extern",1)[0]
+listed = [ln.strip("- ").strip() for ln in canon.splitlines()
+          if ln.startswith("- ")]
+check("ruling canonical externs exactly four in order",
+      listed == ["ocaml_sa_fetch_start", "ocaml_sa_fetch_read",
+                 "ocaml_sa_fetch_close", "sa_time_sleep_ns"],
+      str(listed))
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)

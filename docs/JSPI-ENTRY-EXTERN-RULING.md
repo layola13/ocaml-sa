@@ -1,0 +1,108 @@
+# JSPI entry and extern name ruling table (muse 113037)
+
+Memory-light section, 2027-01-01. This is the single ruling
+table for the JSPI entry names and suspending extern names,
+consolidating xiaohuoche's glue-source answers in 113033
+(jspi worktree ccdc8e8, fetch surface uncommitted WIP there)
+against the names the frontend actually declares and emits
+(stdlib/unix.ml externals, bin/main.ml primitive rows and SA
+extern table). It replaces guesswork in three places: which
+entry the drain uses, which names go in options.jspi.externs,
+and which names nobody codes against yet. Naming only: it
+closes no checklist item. Alignment verdicts stay
+0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE,
+re-entrancy while parked is unproven
+(docs/JSPI-REENTRANT-EXPORT-PROBE.md), serve+REST is not
+claimed, and a real LLM turn has not run.
+
+## Entry names
+
+| name | ruling | status |
+|---|---|---|
+| api.callAsync(name, ...args) | the drain entry: WebAssembly.promising wrapper taking an arbitrary export name; unknown export throws loud (113033). The drain is invoked as api.callAsync(turn export name, ...) | resolved |
+| api.mainAsync(...args) | alias only: exactly callAsync("main"). The probe Chrome evidence mainAsync=150 chose the main export; it is not a turn-entry requirement and the drain must not be coded against mainAsync unless the export really is main | resolved, alias |
+| synchronous exports (admit, interrupt, permission/question reply, pending list) | stay synchronous, never reach a suspending extern; a sync entry reaching one throws trying to suspend without promising. Whether they may run while the drain is parked is the re-entrancy probe question, not settled here | shape resolved, re-entrancy unproven |
+
+Every run report names the actual entry and export used;
+"callAsync" alone without the export name is not a report.
+
+## Canonical suspending extern list
+
+options.jspi.externs lists the names the WASM actually
+imports, exactly these four, no additions and no
+substitutions:
+
+- ocaml_sa_fetch_start
+- ocaml_sa_fetch_read
+- ocaml_sa_fetch_close
+- sa_time_sleep_ns
+
+The sanctioned alternative xiaohuoche named is jspi:true
+wrapping everything. What is not sanctioned: an async host
+function left unlisted and consumed as a synchronous value
+(113033: unlisted, the Promise is not a sync value). When
+the permission/question ask names are confirmed (below),
+they join this list and it becomes six; until then listing
+them wraps nothing because nothing imports them.
+
+## Extern names, one by one
+
+| name | ruling | status / who moves |
+|---|---|---|
+| ocaml_sa_fetch_start | canonical. Frontend SA extern: (&url: ptr, url_len: u64, &headers: ptr, headers_len: u64, &body: ptr, body_len: u64, &out: ptr) -> i64, parks until response headers; OCaml surface fetch_start in stdlib/unix.ml | declared and emitted by frontend; glue must bind under this name |
+| ocaml_sa_fetch_read | canonical. SA extern: (handle: i64, &buf: ptr, cap: u64) -> i64, parks for the next body chunk, 0 at EOF, -errno on error/abort | declared and emitted; glue must bind under this name |
+| ocaml_sa_fetch_close | canonical. SA extern: (handle: i64, abort: i64) -> i64; abort=1 cancels in-flight body (interrupt), abort=0 clean close | declared and emitted; glue must bind under this name |
+| sa_fetch_start / sa_fetch_read / sa_fetch_close | not canonical: xiaohuoche's current glue names for the same three async host functions (113033). They do not bind to the frontend names, and listing them in options.jspi.externs wraps nothing because the WASM imports ocaml_sa_fetch_* | xiaohuoche renames or binds aliases under the frontend names before the mock turn, and the report says which; keeping sa_fetch_* as internal implementation names behind an alias is fine |
+| sa_time_sleep_ns | canonical sleep import. SA extern: (ns: u64) -> i64 in bin/main.ml; the host wraps it suspending for long sleep and retry delay under the promising entry. Glue default is still the synchronous no-wall-clock model unless the caller supplies a suspending host (113033); short waits stay on the syncDelay 50ms boundary, never a Worker spin | resolved name; suspending supply is caller's |
+| ocaml_sa_u_sleep_ns | not an import: the OCaml primitive name (u_sleep_ns in stdlib/unix.ml), implemented in SA over sa_time_sleep_ns. Listing it in options.jspi.externs wraps nothing | resolved, do not list |
+| sa_task_sleep_ns | not the retry-delay path: a different glue declaration (113033). Do not substitute it for sa_time_sleep_ns and do not list it, unless emitted SA one day names it, which it currently does not | resolved, do not list |
+| ocaml_sa_permission_ask | proposed only, komodo's proposal following the fetch trio prefix; no such extern in the glue yet and none emitted by the frontend. Separate extern from question ask (JSPI-2 items 2-3) | pending lion/muse confirmation; nobody codes against it until confirmed |
+| ocaml_sa_question_ask | proposed only, same standing as permission ask | pending lion/muse confirmation; nobody codes against it until confirmed |
+
+Other blocking surfaces the probe parks on (stdin, pty,
+net, http-send in the alignment doc) have no names in this
+table because neither side has declared suspending extern
+names for them in the turn path; they enter the canonical
+list only when a name is declared on both sides, never by
+analogy with the fetch trio.
+
+## Pre-run name check (mock turn gate)
+
+Before segment A, the run report shows, verbatim:
+
+1. entry used and export name (api.callAsync plus the turn
+   export name, or the exact alternative actually used);
+2. the options.jspi.externs list as passed, or jspi:true;
+3. rename or alias: how sa_fetch_* became bound under
+   ocaml_sa_fetch_*, or that it did not, which is a fail
+   before the run starts, not a mid-turn surprise;
+4. the WASM import names for the fetch trio and sleep,
+   matching the canonical four above; sa_fetch_* or
+   ocaml_sa_u_sleep_ns appearing in the externs list is a
+   name fail, reported as such, not worked around;
+5. coi/sab readings, as before.
+
+A name fail stops the run at the gate. It is not evidence
+about JSPI, the fixture, or the turn, and must not be
+reported as a turn failure.
+
+## What remains open
+
+- Fetch binding: action on xiaohuoche (rename or alias),
+  order unchanged, Cluster138 first.
+- Ask names: ruling owed by lion/muse; komodo proposal
+  stands in the table above.
+- Re-entrancy while parked: unproven, probe design in
+  docs/JSPI-REENTRANT-EXPORT-PROBE.md, gates before
+  segment B.
+- Placeholder line: sunny side satisfied (P1=8, P5=5,
+  be717476), xiaohuoche browser readings still owed,
+  placeholder still not landed. Unrelated to names, listed
+  so this table is not read as closing it.
+
+Cross-refs: docs/JSPI-MOCK-TURN-CHECKLIST.md (fixture and
+entry fixed points), docs/JSPI-CHECKLIST-PROBE-ALIGNMENT.md
+(resolution addendum), docs/JSPI-TURN-BOUNDARY.md (S2
+transport declaration). Where those docs and this table
+differ on a name, this table wins and the other doc is
+fixed in the same commit that notices.

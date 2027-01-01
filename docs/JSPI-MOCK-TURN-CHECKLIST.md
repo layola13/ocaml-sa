@@ -46,6 +46,8 @@ user.
   the glue yet; komodo proposes ocaml_sa_permission_ask and
   ocaml_sa_question_ask, pending lion/muse confirmation.
   Epoll first version: fetch handle plus timeout only.
+  Name rulings consolidated in
+  docs/JSPI-ENTRY-EXTERN-RULING.md (muse 113037).
 
 ## Segment checklist
 

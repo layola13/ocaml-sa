@@ -180,6 +180,9 @@ them. Naming resolution changes no verdict above: counts stay
 0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE, and
 re-entrancy while parked remains unproven.
 
+Consolidated name rulings: docs/JSPI-ENTRY-EXTERN-RULING.md
+(muse 113037); where a name differs, that table wins.
+
 ## Mechanical check
 
 test/g7_bootstrap_jspi_check.py parses the table above,
