@@ -352,7 +352,9 @@ ruling = (ROOT / "docs/JSPI-ENTRY-EXTERN-RULING.md").read_text()
 for needle in ["113346", "fetch-transport.mjs", "makeFetchExterns",
                "29 checks, 0 failures",
                "green at the adapter level",
-               "out[1] reads 0 = unreported"]:
+               "out[1] reads 0 = unreported",
+               "113401", "sa_fetch_status",
+               "37 checks, 0 failures"]:
     check("fetch adapter names %r" % needle, needle in ruling)
 for needle in ["ruled in muse 113346",
                "the line surfaces, per real sqlite behavior",
@@ -364,8 +366,8 @@ adapter_run = subprocess.run(
     capture_output=True, text=True)
 check("fetch adapter probe exit 0", adapter_run.returncode == 0,
       adapter_run.stdout + adapter_run.stderr)
-check("fetch adapter probe prints 29 checks",
-      "29 checks, 0 failures" in adapter_run.stdout)
+check("fetch adapter probe prints 37 checks",
+      "37 checks, 0 failures" in adapter_run.stdout)
 
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:

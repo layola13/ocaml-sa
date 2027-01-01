@@ -42,6 +42,10 @@ const okTransport = () => {
       return 0n;
     },
     sa_fetch_close: async (h) => { calls.push(["close", h]); return 0n; },
+    // xiaohuoche 113401 shape: synchronous, BigInt handle in,
+    // BigInt(http_status) out, throws SA_FETCH_BAD_HANDLE for an
+    // unknown (or already-closed) handle.
+    sa_fetch_status: (h) => { calls.push(["status", h]); return 200n; },
   };
 };
 
@@ -61,8 +65,9 @@ const okTransport = () => {
 }
 
 // Start success: headers blob parsed and forwarded, out slot
-// [handle, http_status], errno 0. Success http_status is not
-// exposed by sa_fetch_* and reads 0 = unreported (registered gap).
+// [handle, http_status], errno 0. Success http_status comes from
+// the transport's synchronous sa_fetch_status(handle) taken right
+// after start, before any close can delete the handle (113401).
 {
   const t = okTransport();
   const f = fixture(t);
@@ -72,11 +77,47 @@ const okTransport = () => {
   const rc = await f.externs.ocaml_sa_fetch_start(
     1000n, BigInt(un), 2000n, BigInt(hn), 3000n, BigInt(bn), 40000n);
   eq(rc, 0n, "start errno 0");
-  eq(f.out(), [7n, 0n], "out [handle, http_status unreported=0]");
+  eq(f.out(), [7n, 200n], "out [handle, http_status from status]");
+  eq(t.calls.filter((c) => c[0] === "status"),
+     [["status", 7n]], "sa_fetch_status called once with handle");
   eq(t.calls[0][5], { "content-type": "application/json",
                       "x-test": "1" }, "headers forwarded parsed");
   eq(t.calls[0].slice(1, 5), [1000n, BigInt(un), 3000n, BigInt(bn)],
      "url/body ptr+len forwarded verbatim");
+}
+
+// Success http_status fallbacks read 0 = unreported (never a
+// fake 200) and keep the live handle: transport without
+// sa_fetch_status (older shape), status lookup throwing
+// SA_FETCH_BAD_HANDLE, or an implausible status value. The throw
+// is kept on lastError for host diagnosis, not crossed into SA.
+{
+  let t = okTransport();
+  delete t.sa_fetch_status;
+  let f = fixture(t);
+  eq(await f.externs.ocaml_sa_fetch_start(
+       1000n, 4n, 2000n, 0n, 3000n, 0n, 40000n), 0n,
+     "no sa_fetch_status: start ok");
+  eq(f.out(), [7n, 0n], "no sa_fetch_status: status unreported=0");
+
+  t = okTransport();
+  const bad = new Error("SA_FETCH_BAD_HANDLE");
+  bad.code = "SA_FETCH_BAD_HANDLE";
+  t.sa_fetch_status = () => { throw bad; };
+  f = fixture(t);
+  eq(await f.externs.ocaml_sa_fetch_start(
+       1000n, 4n, 2000n, 0n, 3000n, 0n, 40000n), 0n,
+     "status throw: start still ok, handle kept");
+  eq(f.out(), [7n, 0n], "status throw: status unreported=0");
+  eq(f.externs.lastError, bad, "status throw kept on lastError");
+
+  t = okTransport();
+  t.sa_fetch_status = () => 9999n;
+  f = fixture(t);
+  eq(await f.externs.ocaml_sa_fetch_start(
+       1000n, 4n, 2000n, 0n, 3000n, 0n, 40000n), 0n,
+     "implausible status: start ok");
+  eq(f.out(), [7n, 0n], "implausible status not forwarded");
 }
 
 // Headers present but transport cannot take them (arity 4, the

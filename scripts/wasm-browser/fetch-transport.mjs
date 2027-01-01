@@ -32,9 +32,17 @@
 // the original kept on the adapter's lastError for host-side
 // diagnosis, never rethrown into the guest.
 //
-// Registered shape gap: sa_fetch_start does not expose the
-// success http_status, so out[1] reads 0 = unreported on success
-// until the transport returns it; 0 is not a claim of HTTP 200.
+// Success http_status (xiaohuoche 113401, glue head 45f5e70):
+// api.fetchTransport() returns {sa_fetch_start, sa_fetch_read,
+// sa_fetch_close, sa_fetch_status}; sa_fetch_status(handle) is
+// synchronous, takes the BigInt handle and returns
+// BigInt(http_status), throwing SA_FETCH_BAD_HANDLE for an
+// unknown handle. The handle is deleted by sa_fetch_close, so
+// the adapter reads status immediately after a successful start
+// and writes it to out[1]. A transport without sa_fetch_status
+// (older shape), a throwing lookup, or an implausible value
+// leaves out[1] = 0 = unreported (never a fake 200) and keeps
+// the live handle; the failure is kept on lastError.
 //
 // Guest pointers are untrusted like host.mjs: out-of-range
 // ptr/len throws RangeError loud (host/guest bug), it is not
@@ -156,8 +164,26 @@ export function makeFetchExterns(opts) {
         writeOut(out, -1n, 0n);
         return EIO;
       }
-      // Success http_status unreported by sa_fetch_*: 0, not 200.
-      writeOut(out, handle, 0n);
+      // Success http_status via synchronous sa_fetch_status,
+      // read now: close deletes the handle (113401). Absent /
+      // throwing / implausible status stays 0 = unreported.
+      let httpStatus = 0n;
+      if (typeof transport.sa_fetch_status === "function") {
+        try {
+          const st = transport.sa_fetch_status(handle);
+          if (typeof st === "bigint" && st >= 100n && st <= 599n)
+            httpStatus = st;
+          else if (Number.isInteger(st) && st >= 100 && st <= 599)
+            httpStatus = BigInt(st);
+          else
+            externs.lastError = new Error(
+              "sa_fetch_status returned implausible http_status " +
+              String(st));
+        } catch (e) {
+          externs.lastError = e;
+        }
+      }
+      writeOut(out, handle, httpStatus);
       return 0n;
     },
     async ocaml_sa_fetch_read(handle, buf, cap) {

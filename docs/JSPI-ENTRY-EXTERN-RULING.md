@@ -168,17 +168,30 @@ Name gate status: green at the adapter level in this repo.
 Not yet proven: xiaohuoche's glue importing this adapter (or
 an equivalent binding) in his tree and a mock turn running
 through it; that integration reading is still owed and no
-turn counts as bound until it lands. Registered shape gap:
-sa_fetch_start does not expose the success http_status, so
-out[1] reads 0 = unreported on success, not a claim of 200,
-until the transport returns it.
+turn counts as bound until it lands.
+
+Success http_status wired (xiaohuoche 113401, glue head
+45f5e70): api.fetchTransport() returns the four-name object
+{sa_fetch_start, sa_fetch_read, sa_fetch_close,
+sa_fetch_status}, directly usable as the adapter transport;
+sa_fetch_status(handle) is synchronous, BigInt handle in,
+BigInt(http_status) out, throwing SA_FETCH_BAD_HANDLE for an
+unknown handle, and close deletes the handle, so the adapter
+reads status immediately after a successful start into
+out[1]. Probe first red (out [7, 0] against expected
+[7, 200]) then green: fetch-transport.test.mjs now
+37 checks, 0 failures. Fallbacks keep the live handle and
+out[1] reads 0 = unreported, not a claim of 200: transport
+without sa_fetch_status, a throwing lookup (kept on
+lastError), or an implausible status value.
 
 ## What remains open
 
 - Fetch binding: adapter landed komodo-side (113346 section
-  above); remaining is xiaohuoche glue importing it and the
-  mock-turn integration reading, plus the success http_status
-  exposure gap.
+  above) and success http_status wired via sa_fetch_status
+  (113401); remaining is xiaohuoche glue importing it
+  (api.fetchTransport() as transport) and the mock-turn
+  integration reading, plus his full test_wasm run.
 - Ask names: confirmed 113079, in the canonical six;
   implementation owed on both sides (frontend emit, glue
   bind) before any ask path can park. Frontend emission
