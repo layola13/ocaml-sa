@@ -311,6 +311,25 @@ check("ask not yet emitted in bin/main.ml",
       "@extern ocaml_sa_permission_ask" not in main_ml
       and "@extern ocaml_sa_question_ask" not in main_ml)
 
+# --- ask mock-host probes A2-A5 (muse 113098) ---
+for needle in ["113098", "test/jspi_ask_mock_host_probe.py",
+               "50 checks, 0 failures", "65537-byte and",
+               "200000-byte", "detail 111 verbatim",
+               "second pending ask of the same",
+               "negative control and failed A3",
+               "mock-host\nprotocol shape only"]:
+    check("ask design names probe %r" % needle, needle in ask)
+import subprocess
+probe_run = subprocess.run(
+    [sys.executable, str(ROOT / "test/jspi_ask_mock_host_probe.py")],
+    capture_output=True, text=True)
+check("ask mock-host probe exit 0", probe_run.returncode == 0,
+      probe_run.stdout + probe_run.stderr)
+for line in ["A2 PASS", "A3 PASS", "A4 PASS", "A5 PASS",
+             "50 checks, 0 failures"]:
+    check("ask mock-host probe prints %r" % line,
+          line in probe_run.stdout)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)

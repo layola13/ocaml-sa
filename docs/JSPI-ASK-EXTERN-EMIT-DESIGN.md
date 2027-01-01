@@ -283,6 +283,41 @@ glue binding; A6-A7 are the re-entrancy gates and keep
 their existing standing. None of A1-A7 is a mock-turn or
 real-LLM-turn claim.
 
+## Mock-host probe results A2-A5 (muse 113098)
+
+test/jspi_ask_mock_host_probe.py models the host contract
+and the wrapper algorithm above in plain Python (host call
+shape mirrors the extern, out slots i64, mode 0 ask /
+mode 1 collect, status 0/1/2 with 3 reserved) and runs
+A2-A5 against it: 50 checks, 0 failures, 2027-01-01.
+A2: both kinds small answer status 0 exact bytes, asked
+once, no collect; a cap-exact 65536-byte answer fits
+without collect; the host's request copy is unaffected by
+later mutation of the caller's buffer. A3: 65537-byte and
+200000-byte answers return status 1, collect returns the
+exact bytes (sha256 compared), ask count stays 1, collect
+count 1, retained answer dropped, a second collect is
+status 2. A4: host error status 2 with detail 111 verbatim,
+answer empty, no collect, nothing retained or pending, and
+the host answers the next ask normally. A5: collect with
+nothing retained, empty request (never presented, ask
+count untouched), and a second pending ask of the same
+kind (threaded park; status 2, pending state unchanged,
+the other kind proceeds meanwhile, the parked ask then
+settles with its own answer) are all loud status 2. Two
+wrapper guards ride along: needed above the 67108864
+ceiling answers status 2 detail 90 without collecting, and
+an over-reported answer_len on status 0 is status 2, not
+a silently truncated answer. A truncation mutation of the
+collect path was run as a negative control and failed A3
+as required. Mock detail codes (EINVAL 22, EBUSY 16) are
+the mock's errno-shaped choices; only detail preservation
+is pinned by this draft. This proves the mock-host
+protocol shape only: A1 emission, A6/A7 park behaviour,
+glue binding, serve+REST and a real LLM turn remain
+unproven and unclaimed, and the frontend still emits
+neither name.
+
 ## Open items, not decided by this draft
 
 - Payload fields for both requests and answers: lion's
