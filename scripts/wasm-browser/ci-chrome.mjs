@@ -666,6 +666,27 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
             try { ws.close(); } catch { /* verdict stands */ }
             return;
           }
+          // The params field itself can be malformed: an
+          // event whose params is not an object (null, a
+          // bare string, an array) used to be ignored
+          // exactly like a real event, so the attempt
+          // burned its whole 2s cap and a listener that
+          // always answers that shape refused as a bare
+          // evaluate timeout (red probe 2027-01-01:
+          // params null, conns=1 in a 2000ms gate). CDP
+          // event params is an object when present at
+          // all, so a present non-object is judged here;
+          // a real event, params object or no params,
+          // stays ignored and the reply may follow.
+          if ("params" in msg &&
+              (!msg.params ||
+               typeof msg.params !== "object" ||
+               Array.isArray(msg.params))) {
+            transport("CDP evaluate event carried " +
+              "malformed params: " + describeValue(msg));
+            try { ws.close(); } catch { /* verdict stands */ }
+            return;
+          }
           return;
         }
         transport("CDP evaluate got a frame with neither " +
