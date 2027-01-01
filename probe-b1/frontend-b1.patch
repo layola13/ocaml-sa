@@ -1,8 +1,8 @@
 diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
-index 90ff23ed..690af4e7 100644
+index 90ff23ed..1d843e8f 100644
 --- a/lib/sla/sla_parser.ml
 +++ b/lib/sla/sla_parser.ml
-@@ -5199,6 +5199,115 @@ and parse_block st =
+@@ -5199,6 +5199,208 @@ and parse_block st =
                 { sdesc = Expr_stmt match_expr; sspan = sp }
                 :: saved_stmts;
               tail := None)
@@ -39,13 +39,14 @@ index 90ff23ed..690af4e7 100644
 +              advance st; List.rev acc
 +          | _ ->
 +              ignore (accept_kw st "mut");
++              let pspan = span st in
 +              let cpname =
 +                expect_ident st "a nested fn parameter name"
 +              in
 +              expect_sym st Sla_lexer.Colon
 +                "':' after nested fn parameter name";
 +              let cpty = Some (parse_ty st) in
-+              let acc = { cpname; cpty } :: acc in
++              let acc = ({ cpname; cpty }, pspan) :: acc in
 +              if accept_sym st Sla_lexer.Comma then params acc
 +              else begin
 +                expect_sym st Sla_lexer.R_paren
@@ -53,7 +54,99 @@ index 90ff23ed..690af4e7 100644
 +                List.rev acc
 +              end
 +        in
-+        let cparams = params [] in
++        let cparams_spans = params [] in
++        (* Macro hygiene for duplicate parameter names (bob
++           by_call!(atan2(x)) expands the transcriber
++           [fn far(x: f64, $y: f64)] to [far(x: f64, x: f64)]:
++           the definition-site [x] and the invocation-site [x]
++           are different identifiers in Rattle/Rust, and the
++           body [x.atan2(x)] reads each from its own site).
++           Expansion stamps every transcriber-literal token
++           with the invocation span [sp] and captured tokens
++           keep their own spans, so a duplicate name with
++           exactly one [sp]-stamped parameter renames that
++           parameter and its [sp]-stamped body references
++           (not field/method positions) to a fresh name.
++           Any other duplicate is a loud error, matching the
++           source-language duplicate-parameter rule. *)
++        let cparams =
++          List.map
++            (fun ((p : closure_param), pspan) ->
++               let dups =
++                 List.filter
++                   (fun ((q : closure_param), _) ->
++                      q.cpname = p.cpname)
++                   cparams_spans
++               in
++               if List.length dups <= 1 then p
++               else if
++                 pspan = sp
++                 && List.length
++                      (List.filter (fun (_, s) -> s = sp) dups)
++                    = 1
++               then begin
++                 let fresh =
++                   Printf.sprintf "__slabob_nested_%d_%s"
++                     sp.Sla_error.start p.cpname
++                 in
++                 (* rename [sp]-stamped body references: scan
++                    to the body brace, then its balanced extent *)
++                 let n = Array.length st.toks in
++                 let rec find_body i =
++                   if i >= n then n
++                   else if
++                     st.toks.(i).Sla_lexer.kind
++                     = Sla_lexer.Symbol Sla_lexer.L_brace
++                   then i
++                   else find_body (i + 1)
++                 in
++                 let b0 = find_body st.pos in
++                 let rec extent i depth =
++                   if i >= n then n
++                   else
++                     match st.toks.(i).Sla_lexer.kind with
++                     | Sla_lexer.Symbol Sla_lexer.L_brace ->
++                         extent (i + 1) (depth + 1)
++                     | Sla_lexer.Symbol Sla_lexer.R_brace ->
++                         if depth = 1 then i + 1
++                         else extent (i + 1) (depth - 1)
++                     | _ -> extent (i + 1) depth
++                 in
++                 let b1 = extent b0 0 in
++                 for i = b0 to b1 - 1 do
++                   let t = st.toks.(i) in
++                   if
++                     t.Sla_lexer.kind = Sla_lexer.Ident p.cpname
++                     && t.Sla_lexer.span = sp
++                     && (i = 0
++                         || (st.toks.(i - 1).Sla_lexer.kind
++                             <> Sla_lexer.Symbol Sla_lexer.Dot
++                             && st.toks.(i - 1).Sla_lexer.kind
++                                <> Sla_lexer.Symbol
++                                     Sla_lexer.Double_colon))
++                   then
++                     st.toks.(i) <-
++                       { t with
++                         Sla_lexer.kind = Sla_lexer.Ident fresh;
++                         lexeme = fresh }
++                 done;
++                 { p with cpname = fresh }
++               end
++               else if
++                 List.exists (fun (_, s) -> s = sp) dups
++                 && pspan <> sp
++                 && List.length
++                      (List.filter (fun (_, s) -> s = sp) dups)
++                    = 1
++               then p
++               else
++                 err st
++                   (Printf.sprintf
++                      "nested fn '%s' has duplicate parameter \
++                       '%s'"
++                      name p.cpname))
++            cparams_spans
++        in
 +        let ret_ty =
 +          if accept_sym st Sla_lexer.Arrow then parse_ty st
 +          else Prim Sa_types.Void
@@ -118,7 +211,7 @@ index 90ff23ed..690af4e7 100644
      | Sla_lexer.Keyword ("let" | "const") ->
          stmts := List.rev_append (parse_let st) !stmts; loop ()
      | Sla_lexer.Keyword "return" ->
-@@ -10651,9 +10760,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
+@@ -10651,9 +10853,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
                             be followed by *, + or ?"
                            mname)))
         | { Sla_lexer.kind = Sla_lexer.Ident name; _ }
@@ -154,7 +247,7 @@ index 90ff23ed..690af4e7 100644
                 (Printf.sprintf
                    "macro_rules! %s: fragment specifier $%s:%s in the \
 diff --git a/test/test_sla.ml b/test/test_sla.ml
-index 340ee995..b9187982 100644
+index 340ee995..3bd56a24 100644
 --- a/test/test_sla.ml
 +++ b/test/test_sla.ml
 @@ -9638,6 +9638,47 @@ let test_slabob_rattle () =
@@ -171,7 +264,7 @@ index 340ee995..b9187982 100644
 +     struct S(pub f64); \
 +     impl S { by_call!(a(), b(x)); } \
 +     fn main() -> i32 { let s = S(40.0); \
-+       if s.a() + s.b(2.0) == 42.0 { return 42; }; return 1; }"
++       if s.a() == 40.0 && s.b(2.0) == 42.0 { return 42; }; return 1; }"
 +    42;
 +  (* rt2sa B1 follow-on: nested fn in a block (by_call far shape)
 +     desugars to a let-bound closure; return/recursion reject. *)
@@ -191,7 +284,7 @@ index 340ee995..b9187982 100644
 +     struct S(pub f64); \
 +     impl S { by_call!(a(), b(x)); } \
 +     fn main() -> i32 { let s = S(40.0); \
-+       if s.a() + s.b(2.0) == 42.0 { return 42; }; return 1; }"
++       if s.a() == 40.0 && s.b(2.0) == 42.0 { return 42; }; return 1; }"
 +    42;
 +  expect_sla_error "slabob nested fn return rejected"
 +    "@rattle_compat; \
