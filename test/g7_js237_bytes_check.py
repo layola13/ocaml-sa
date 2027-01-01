@@ -7,7 +7,11 @@ SA_SQLITE_DEADLINE_MS=800) and verifies independently:
 every len matches its hex, decoded blobs equal the
 expected caller-visible shapes, and case 9's large blob
 recomputes from rows 1..100000 to the exported len and
-sha256 with identical head/tail. Static: no engine run.
+sha256 with identical head/tail. Cases 1 and 3 exported
+no blob drain at all (112881 says so explicitly), so
+they carry no byte evidence here and are recorded as
+such, not silently counted as byte-verified. Static:
+no engine run.
 """
 
 import hashlib
@@ -84,6 +88,16 @@ check("36 drains transcribed", len(DRAINS) == 36)
 check("cases present", sorted(decoded) ==
       [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
 
+# Cases 1 and 3 exported "(no blob drain)" in 112881:
+# case 1 rests on errno0/wal_exempt0/mode0600 fields,
+# case 3 on errno!=0/handle-1/run-loud, neither on bytes.
+NO_DRAIN = {1: "new-file open errno0 wal_exempt0 mode0600",
+            3: "bad dir errno!=0 handle-1 run loud"}
+check("no-drain cases disjoint from drains",
+      not (set(NO_DRAIN) & set(decoded)))
+check("drained plus no-drain covers 1..19",
+      sorted(set(decoded) | set(NO_DRAIN)) == list(range(1, 20)))
+
 EXPECT = {
     2: [b"two\n", b"one\n"],
     4: [b"1\n"],
@@ -97,13 +111,23 @@ EXPECT = {
     12: [b"Parse error near line 2: no such table: nope1\nmid\n"
          b"Parse error near line 4: no such table: nope2\nend\n"],
     13: [b"", b"Runtime error near line 3: UNIQUE constraint failed: u.a (19)\n"],
+    14: [b"", b"Error: unsupported dot-command: .mode\n",
+         b"a\n7\n", b"'pre'\npre\n"],
     15: [b"Error: unsupported dot-command: .import\n",
          b"Error: unsupported dot-command: .shell\n",
          b"Error: unsupported dot-command: .dump\n"],
     16: [b'Parse error near line 1: near ".": syntax error\n', b"x\n1\n"],
+    17: [b"", b"", b"0\n", b"", b"0\n"],
     18: [b"", b"Error: sqlite script timed out after 800 ms\n", b"42\n"],
     19: [b"A1", b"\n", b"B2\n"],
 }
+# Every drained case except 9 (sha256-pinned below, its
+# fresh-run drain checked separately) must have a decoded
+# expectation; a len-only case is a failure here, which is
+# the audit gap muse 112904 caught for cases 14 and 17.
+check("decoded expectations cover all drained cases but 9",
+      sorted(EXPECT) == sorted(set(decoded) - {9}),
+      repr(sorted(EXPECT)))
 for case, want in sorted(EXPECT.items()):
     check("case %d decoded bytes" % case, decoded.get(case) == want,
           repr(decoded.get(case)))

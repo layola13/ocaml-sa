@@ -101,6 +101,20 @@ for needle in ["session-cumulative", "execution order",
     check("caller reading: " + needle.replace("\n", " "),
           needle in CALLER)
 
+# --- byte caliber (muse 112904 audit) ----------------------------------
+# Cases 1 and 3 exported no blob drain; the docs must say
+# so and must not claim all of 1..19 byte-verified.
+for needle in ["Cases 1 and 3 exported no blob drain",
+               "cases 2 and 4..19 are byte-verified",
+               "neither is byte-verified"]:
+    check("align byte caliber: " + needle, needle in ALIGN)
+check("caller byte caliber: no drain cases named",
+      "cases 1 and 3 exported no blob drain" in CALLER)
+for name, doc in [("align", ALIGN), ("caller", CALLER),
+                  ("vectors", VECTORS)]:
+    check(name + " no 1..19 byte-verified overclaim",
+          "every case 1..19 is byte-verified" not in doc)
+
 # --- no overclaim -------------------------------------------------------
 for name, doc in [("align", ALIGN), ("vectors", VECTORS)]:
     check(name + " no serve+REST pass claim",

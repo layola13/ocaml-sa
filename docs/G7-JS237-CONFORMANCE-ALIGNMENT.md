@@ -120,7 +120,11 @@ and no real LLM turn has run.
 ## What remains open
 
 - Per-case blob bytes arrived in sunny 112881 and are
-  byte-verified below; the remaining byte question is
+  byte-verified below for every case that exported a
+  drain; cases 1 and 3 exported no blob drain, so they
+  rest on their pass/errno/wal_exempt/mode fields, not
+  on bytes (audit correction, muse 112904). The
+  remaining byte question is
   only whether caller-sent bootstrap/pragma lines count
   in the session line total in a real store session
   (the conformance scripts do not send the caller
@@ -142,7 +146,11 @@ deadline) and sent every drain as len+hex (case 9 large
 blob as len+sha256+head/tail 64B, truncation disclosed).
 Verified here independently, not taken on claim:
 test/g7_js237_bytes_check.py transcribes all 36 drains,
-asserts every len matches its hex, decodes them, and
+asserts every len matches its hex, decodes every drained
+case except 9 against an explicit expectation (cases 14
+and 17 included; an earlier revision checked those two
+by len only, caught by muse 112904), records cases 1
+and 3 as exported with no blob drain, and
 recomputes case 9 from first principles (rows 1..100000,
 one per line): len 588895, sha256
 b2bc7d3f8b652d2ec96865b68ad8f80e22cca174abe1aed7889e242a747d590f,
@@ -186,14 +194,24 @@ Decoded readings that matter caller-side:
   because the conformance scripts do not send the
   caller bootstrap; it stays open for serve+REST time,
   where the first real error text will show it.
-- Case 14 drains include "'pre'\npre\n" (10 bytes) for
-  the .quit leg and "a\n7\n" for headers on; case 19
+- Case 14 drains decode to "", "Error: unsupported
+  dot-command: .mode\n", "a\n7\n" (headers on) and
+  "'pre'\npre\n" (10 bytes, .quit leg); case 17 drains
+  decode to "", "", "0\n", "", "0\n" (rollback and
+  close-uncommitted both leave count 0). Both are now
+  asserted byte for byte, not len only. Case 19
   partial read cap=2 answers "A1" then drain "\n",
   second handle "B2\n": blobs independent at byte
   level, partial-read position per handle.
 
-With this, every case 1..19 is byte-verified for the
-Node engine except the interiors of the case 9 blob
-(sha256-pinned instead) and the caller-bootstrap
-counting question above. serve+REST is still not
+Caliber, corrected per muse 112904: cases 2 and 4..19
+are byte-verified for the Node engine from the exported
+drains, except the interiors of the case 9 blob
+(sha256-pinned instead). Cases 1 and 3 exported no blob
+drain in 112881 — case 1 rests on errno0, wal_exempt0
+and mode0600, case 3 on errno nonzero, handle -1 and
+run loud — so neither is byte-verified here, and any
+earlier "every case 1..19 byte-verified" wording was
+overstated. The caller-bootstrap counting question
+above also remains open. serve+REST is still not
 claimed passing, and no real LLM turn has run.

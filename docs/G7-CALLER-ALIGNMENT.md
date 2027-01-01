@@ -183,9 +183,13 @@ status 1 and matching is case-insensitive (case 16);
 constraint status 1 and timeout status 2 both end the
 handle (case 13 run -9 / close 0; case 18 subprocess
 SIGKILL deadline), which the caller already assumes.
-Byte level closed for Node by sunny 112881 (all 36 drains
-transcribed and decoded in test/g7_js237_bytes_check.py;
-case 9 sha256 recomputed identical; case 16 error at
+Byte level closed for Node by sunny 112881 for every
+case that exported a drain (all 36 drains transcribed
+and decoded in test/g7_js237_bytes_check.py, cases 14
+and 17 included; cases 1 and 3 exported no blob drain
+and rest on their errno/wal_exempt/mode fields, not
+bytes — muse 112904; case 9 sha256 recomputed
+identical; case 16 error at
 line 1 shows no hidden internal bootstrap lines are
 counted). Still open: whether caller-sent bootstrap/pragma
 lines count in the session line total in a real store
