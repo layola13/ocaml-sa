@@ -1,0 +1,305 @@
+--- a/lib/sqlite_store.ml
++++ b/lib/sqlite_store.ml
+@@ -110,8 +110,24 @@
+ 
+ (* --- child process -------------------------------------------------------- *)
+ 
++(* G7 route B (muse ruling 112715): two transports under the one
++   run_script seam. [Spawn] is the sqlite3 CLI child below, kept as
++   the fallback; [Extern] calls the host engine through the narrow
++   Unix.sqlite_open/run/read/close family for hosts with no
++   subprocess (browser Worker, JS line). Selection: [?transport] on
++   open_store, overridden by OPENCODE_SQLITE_TRANSPORT=spawn|extern
++   (the ops fallback switch); default is [Spawn] because native
++   hosts have no extern exit and a call there is loud, never a fake
++   success. JS/browser packaging sets extern explicitly. Everything
++   above run_script (mutex, typed CRUD, schema, transactions as
++   scripts) is transport-blind. *)
++type transport = Spawn | Extern
++
+ type t = {
+   path : string;
++  transport : transport;
++  mutable extern_handle : int option;
++  mutable wal_exempt_logged : bool;
+   sqlite3 : string;
+   schema : bool;
+   mutable pid : int option;
+@@ -163,6 +179,11 @@
+ let mark_dead store =
+   close_fds store;
+   reap store;
++  (match store.extern_handle with
++   | Some handle ->
++       store.extern_handle <- None;
++       ignore (Unix.sqlite_close handle)
++   | None -> ());
+   (* A dead connection rolls any open transaction back. *)
+   store.in_transaction <- false
+ 
+@@ -212,7 +233,7 @@
+    sentinel is therefore the error signal, with the CLI's stderr text
+    (merged into stdout) as the message. A file-backed store respawns
+    lazily on the next operation; [:memory:] cannot, its data is gone. *)
+-let run_script_locked store script =
++let run_script_locked_spawn store script =
+   match (store.stdin_fd, store.stdout_fd) with
+   | Some stdin_fd, Some stdout_fd ->
+       store.counter <- store.counter + 1;
+@@ -331,6 +352,86 @@
+ (* Full current schema, database/schema.gen.ts verbatim (33 tables
+    + indexes), with IF NOT EXISTS so opening an existing database
+    only fills what is missing. *)
++(* Extern transport. Error semantics mirror the CLI exactly: under
++   [.bail on] a SQL error kills the CLI, the connection (and any open
++   transaction) rolls back, a file-backed store respawns lazily and
++   [:memory:] cannot reopen. So on any non-zero status the handle is
++   closed here too, even though the host engine could keep it: the
++   caller-visible shape stays one shape across transports, and the
++   differential probe asserts it. The result blob is drained in
++   full via sqlite_read; a short or failed drain is a loud
++   transport error, never a partial result. *)
++let extern_lines_of_blob blob =
++  if blob = "" then []
++  else
++    match List.rev (String.split_on_char '\n' blob) with
++    | "" :: rev_rest -> List.rev rev_rest
++    | parts -> parts
++
++let extern_error_text status blob =
++  let text =
++    String.split_on_char '\n' blob
++    |> List.filter (fun line -> line <> "")
++    |> String.concat "\n"
++  in
++  if text <> "" then text
++  else if status = 2 then "sqlite3 timed out"
++  else if status = 3 then "unsupported dot-command"
++  else "sqlite3 exited unexpectedly"
++
++let run_script_locked_extern store script =
++  match store.extern_handle with
++  | None -> Error (Sqlite_error "sqlite3 connection is closed")
++  | Some handle ->
++      let answer = Unix.sqlite_run handle script in
++      if Array.length answer < 2 then begin
++        mark_dead store;
++        Error (Sqlite_error "sqlite_run: malformed host answer")
++      end
++      else
++        let status = answer.(0) in
++        let blob_len = answer.(1) in
++        let chunk = Bytes.create 8192 in
++        let acc = Buffer.create 4096 in
++        let rec drain remaining =
++          if remaining <= 0 then Ok ()
++          else
++            let want = min remaining (Bytes.length chunk) in
++            let n = Unix.sqlite_read handle chunk 0 want in
++            if n < 0 then Error n
++            else if n = 0 then Ok ()
++            else begin
++              Buffer.add_subbytes acc chunk 0 n;
++              drain (remaining - n)
++            end
++        in
++        (match drain blob_len with
++         | Error errno ->
++             mark_dead store;
++             Error
++               (Sqlite_error
++                  (Printf.sprintf "sqlite_read failed: errno %d" (-errno)))
++         | Ok () ->
++             let blob = Buffer.contents acc in
++             if String.length blob <> blob_len then begin
++               mark_dead store;
++               Error
++                 (Sqlite_error
++                    (Printf.sprintf
++                       "sqlite_read: host blob truncated (%d of %d bytes)"
++                       (String.length blob) blob_len))
++             end
++             else if status = 0 then Ok (extern_lines_of_blob blob)
++             else begin
++               mark_dead store;
++               Error (Sqlite_error (extern_error_text status blob))
++             end)
++
++let run_script_locked store script =
++  match store.transport with
++  | Spawn -> run_script_locked_spawn store script
++  | Extern -> run_script_locked_extern store script
++
+ let run_script store script =
+   Mutex.lock store.mutex;
+   Fun.protect
+@@ -756,9 +857,14 @@
+   Printf.sprintf "PRAGMA cache_size = -%d;\n"
+     (Gc_policy.by_tier ~full:64000 ~t128:8000 ~t64:2000 ~t32:512 ~t16:256 ())
+ 
+-let bootstrap_sql () =
++(* On the extern transport the host open owns journal_mode=WAL and
++   reports the registered OPFS exemption as wal_exempt, so the
++   caller script must not re-issue it; the remaining pragmas
++   (including the tier-dependent cache_size the host cannot know)
++   stay caller-sent on both transports. *)
++let bootstrap_sql ~wal () =
+   ".bail on\n.mode list\n.headers off\n"
+-  ^ "PRAGMA journal_mode = WAL;\n"
++  ^ (if wal then "PRAGMA journal_mode = WAL;\n" else "")
+   ^ "PRAGMA synchronous = NORMAL;\n"
+   ^ "PRAGMA busy_timeout = 5000;\n"
+   ^ cache_size_pragma ()
+@@ -795,39 +901,99 @@
+       [ path; path ^ "-wal"; path ^ "-shm" ]
+   end
+ 
++let extern_open store =
++  let answer = Unix.sqlite_open store.path in
++  if Array.length answer < 3 then
++    Error (Sqlite_error "sqlite_open: malformed host answer")
++  else
++    let handle = answer.(0) in
++    let errno = answer.(1) in
++    let wal_exempt = answer.(2) in
++    if errno <> 0 then
++      Error
++        (Sqlite_error
++           (Printf.sprintf "sqlite_open %s failed: errno %d" store.path
++              errno))
++    else begin
++      store.extern_handle <- Some handle;
++      if wal_exempt = 1 && not store.wal_exempt_logged then begin
++        store.wal_exempt_logged <- true;
++        Printf.eprintf
++          "sqlite_store: journal_mode=WAL not honoured by host \
++           (registered exemption), continuing without WAL\n%!"
++      end;
++      Ok ()
++    end
++
+ let connect store =
+-  spawn store;
++  let opened =
++    match store.transport with
++    | Spawn ->
++        spawn store;
++        Ok ()
++    | Extern -> extern_open store
++  in
++  match opened with
++  | Error error -> Error error
++  | Ok () ->
+   (* Schema bootstrap only on the first connect: a respawn after
+      an SQL error must not resurrect dropped/corrupt tables and
+      turn the failure into an empty result (par90d). *)
+-  let script =
+-    if store.schema && not store.bootstrapped then bootstrap_sql ()
+-    else
+-      (* Pragmas only: migrations own the schema on an existing
+-         database, and pre-creating subset tables would collide
+-         with their CREATE TABLE statements. *)
+-      ".bail on\n.mode list\n.headers off\n"
+-      ^ "PRAGMA journal_mode = WAL;\n"
+-      ^ "PRAGMA synchronous = NORMAL;\n"
+-      ^ "PRAGMA busy_timeout = 5000;\n"
+-      ^ cache_size_pragma ()
+-      ^ "PRAGMA foreign_keys = ON;\n"
+-  in
+-  match run_script store script with
+-  | Ok _ ->
+-      store.bootstrapped <- true;
+-      restrict_to_owner store.path;
+-      Ok ()
+-  | Error error ->
+-      mark_dead store;
+-      Error error
++      let wal = store.transport = Spawn in
++      let script =
++        if store.schema && not store.bootstrapped then
++          bootstrap_sql ~wal ()
++        else
++          (* Pragmas only: migrations own the schema on an existing
++             database, and pre-creating subset tables would collide
++             with their CREATE TABLE statements. *)
++          ".bail on\n.mode list\n.headers off\n"
++          ^ (if wal then "PRAGMA journal_mode = WAL;\n" else "")
++          ^ "PRAGMA synchronous = NORMAL;\n"
++          ^ "PRAGMA busy_timeout = 5000;\n"
++          ^ cache_size_pragma ()
++          ^ "PRAGMA foreign_keys = ON;\n"
++      in
++      (match run_script store script with
++       | Ok _ ->
++           store.bootstrapped <- true;
++           (* Extern: the host owns the file (OPFS sandbox on the
++              browser line, engine-created file on Node) and must
++              create it owner-only; restrict_to_owner's mkdir/chmod
++              has no meaning on a virtual path. *)
++           if store.transport = Spawn then restrict_to_owner store.path;
++           Ok ()
++       | Error error ->
++           mark_dead store;
++           Error error)
++
++let transport_of_env () =
++  match Sys.getenv_opt "OPENCODE_SQLITE_TRANSPORT" with
++  | None -> Ok None
++  | Some "spawn" -> Ok (Some Spawn)
++  | Some "extern" -> Ok (Some Extern)
++  | Some other ->
++      Error
++        (Invalid
++           ("OPENCODE_SQLITE_TRANSPORT must be spawn or extern, got: "
++           ^ other))
+ 
+-let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
++let open_store ?(sqlite3 = "sqlite3") ?(schema = true) ?transport path =
+   (try Sys.set_signal Sys.sigpipe Sys.Signal_ignore with Invalid_argument _ -> ());
+-  restrict_to_owner path;
++  let* env_transport = transport_of_env () in
++  let transport =
++    match (env_transport, transport) with
++    | Some t, _ -> t
++    | None, Some t -> t
++    | None, None -> Spawn
++  in
++  if transport = Spawn then restrict_to_owner path;
+   let store =
+     {
+       path;
++      transport;
++      extern_handle = None;
++      wal_exempt_logged = false;
+       sqlite3;
+       schema;
+       pid = None;
+@@ -849,15 +1015,22 @@
+   open_store ?sqlite3 (Platform.Paths.current ()).Platform.Paths.db
+ 
+ let close store =
+-  (match store.stdin_fd with
+-   | Some _ -> ignore (run_script store ".quit")
+-   | None -> ());
++  (match store.transport with
++   | Spawn ->
++       (match store.stdin_fd with
++        | Some _ -> ignore (run_script store ".quit")
++        | None -> ())
++   | Extern -> ());
+   mark_dead store
+ 
+ let ensure_open store =
+-  match store.pid with
+-  | Some _ -> Ok ()
+-  | None ->
++  let alive =
++    match store.transport with
++    | Spawn -> Option.is_some store.pid
++    | Extern -> Option.is_some store.extern_handle
++  in
++  if alive then Ok ()
++  else
+       if store.path = ":memory:" then
+         Error
+           (Sqlite_error

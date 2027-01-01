@@ -181,7 +181,31 @@ script, status 1, statements already applied stay applied
 exactly as with the CLI dying mid-script; transaction rollback
 on error stays OCaml-side as today.
 
-Still open after this slice: the host engines themselves, the
-sqlite_store transport swap onto these externs (ococ-side patch,
-sunny serve+REST remains blocked until then), and route A.
+Transport swap (muse 112758, not waiting for engines):
+patches/ococ194-sqlite-transport-extern.patch against pristine 194
+lib/sqlite_store.ml, hunks confined to the transport region.
+Caller selects transport by ?transport on open_store, overridden by
+OPENCODE_SQLITE_TRANSPORT=spawn|extern (invalid value is a loud
+Invalid error); default stays spawn because native hosts have no
+extern exit, JS/browser packaging sets extern explicitly, spawn is
+the retained fallback. Extern connect omits the journal_mode=WAL
+script line (host open owns it and reports wal_exempt; caller logs
+the exemption once per store) and skips restrict_to_owner (host
+owns the file: OPFS sandbox, or engine-created file which the host
+must create owner-only). On any non-zero run status the caller
+closes the handle, mirroring CLI death under .bail on: transaction
+rolls back, file-backed respawns lazily, :memory: cannot reopen.
+Differential probe test/g7_sqlite_transport_probe.py: patch
+applies to 054bc18c and parses; spawn CLI vs contract simulator
+over a real engine agree byte for byte on Ok lines (insert/query
+with NULL, embedded separator, unicode; error respawn; transaction
+rollback; 20000-row drain), both error on bad SQL (CLI text carries
+a session line number, e.g. Parse error near line 15: ...; engine
+normalization to that shape is host-side), .shell rejected loud
+and not executed, wal_exempt logged once, :memory: cannot reopen
+on either. Connect pragma answer rows differ by design (spawn
+answers the wal row, extern does not; caller ignores them). The
+simulator is not sunny's Node engine or xiaohuoche's browser
+engine; serve+REST stays blocked until an engine passes
+conformance. Still open: the host engines themselves and route A.
 No real LLM turn has run in the browser.
