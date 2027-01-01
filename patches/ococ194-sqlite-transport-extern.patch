@@ -1,14 +1,19 @@
 --- a/lib/sqlite_store.ml
 +++ b/lib/sqlite_store.ml
-@@ -110,8 +110,24 @@
+@@ -110,8 +110,35 @@
  
  (* --- child process -------------------------------------------------------- *)
  
 +(* G7 route B (muse ruling 112715): two transports under the one
 +   run_script seam. [Spawn] is the sqlite3 CLI child below, kept as
 +   the fallback; [Extern] calls the host engine through the narrow
-+   Unix.sqlite_open/run/read/close family for hosts with no
-+   subprocess (browser Worker, JS line). Selection: [?transport] on
++   sqlite_open/run/read/close extern family declared just below
++   for hosts with no subprocess (browser Worker, JS line). The
++   declarations are local to this module, like ococ's other host
++   externals (pty, platform): the stock Unix interface has no such
++   values, so a qualified call through Unix would not typecheck
++   against the stock .cmi the build uses; the frontend primitive table
++   rows named ocaml_sa_sqlite_* are what these bind to. Selection: [?transport] on
 +   open_store, overridden by OPENCODE_SQLITE_TRANSPORT=spawn|extern
 +   (the ops fallback switch); default is [Spawn] because native
 +   hosts have no extern exit and a call there is loud, never a fake
@@ -16,6 +21,12 @@
 +   above run_script (mutex, typed CRUD, schema, transactions as
 +   scripts) is transport-blind. *)
 +type transport = Spawn | Extern
++
++external sqlite_open : string -> int array = "ocaml_sa_sqlite_open"
++external sqlite_run : int -> string -> int array = "ocaml_sa_sqlite_run"
++external sqlite_read : int -> bytes -> int -> int -> int
++  = "ocaml_sa_sqlite_read"
++external sqlite_close : int -> int = "ocaml_sa_sqlite_close"
 +
  type t = {
    path : string;
@@ -25,19 +36,19 @@
    sqlite3 : string;
    schema : bool;
    mutable pid : int option;
-@@ -163,6 +179,11 @@
+@@ -163,6 +190,11 @@
  let mark_dead store =
    close_fds store;
    reap store;
 +  (match store.extern_handle with
 +   | Some handle ->
 +       store.extern_handle <- None;
-+       ignore (Unix.sqlite_close handle)
++       ignore (sqlite_close handle)
 +   | None -> ());
    (* A dead connection rolls any open transaction back. *)
    store.in_transaction <- false
  
-@@ -212,7 +233,7 @@
+@@ -212,7 +244,7 @@
     sentinel is therefore the error signal, with the CLI's stderr text
     (merged into stdout) as the message. A file-backed store respawns
     lazily on the next operation; [:memory:] cannot, its data is gone. *)
@@ -46,7 +57,7 @@
    match (store.stdin_fd, store.stdout_fd) with
    | Some stdin_fd, Some stdout_fd ->
        store.counter <- store.counter + 1;
-@@ -331,6 +352,86 @@
+@@ -331,6 +363,97 @@
  (* Full current schema, database/schema.gen.ts verbatim (33 tables
     + indexes), with IF NOT EXISTS so opening an existing database
     only fills what is missing. *)
@@ -81,8 +92,13 @@
 +  match store.extern_handle with
 +  | None -> Error (Sqlite_error "sqlite3 connection is closed")
 +  | Some handle ->
-+      let answer = Unix.sqlite_run handle script in
-+      if Array.length answer < 2 then begin
++      let answer = sqlite_run handle script in
++      (* Contract-outside shapes are loud, never drained or
++         guessed at: status is 0..3, blob_len is a byte count. *)
++      if
++        Array.length answer < 2 || answer.(0) < 0 || answer.(0) > 3
++        || answer.(1) < 0
++      then begin
 +        mark_dead store;
 +        Error (Sqlite_error "sqlite_run: malformed host answer")
 +      end
@@ -95,8 +111,16 @@
 +          if remaining <= 0 then Ok ()
 +          else
 +            let want = min remaining (Bytes.length chunk) in
-+            let n = Unix.sqlite_read handle chunk 0 want in
-+            if n < 0 then Error n
++            let n = sqlite_read handle chunk 0 want in
++            if n < 0 then
++              Error
++                (Printf.sprintf "sqlite_read failed: errno %d" (-n))
++            else if n > want then
++              Error
++                (Printf.sprintf
++                   "sqlite_read: host returned %d bytes for a %d byte \
++                    request"
++                   n want)
 +            else if n = 0 then Ok ()
 +            else begin
 +              Buffer.add_subbytes acc chunk 0 n;
@@ -104,11 +128,9 @@
 +            end
 +        in
 +        (match drain blob_len with
-+         | Error errno ->
++         | Error message ->
 +             mark_dead store;
-+             Error
-+               (Sqlite_error
-+                  (Printf.sprintf "sqlite_read failed: errno %d" (-errno)))
++             Error (Sqlite_error message)
 +         | Ok () ->
 +             let blob = Buffer.contents acc in
 +             if String.length blob <> blob_len then begin
@@ -133,7 +155,7 @@
  let run_script store script =
    Mutex.lock store.mutex;
    Fun.protect
-@@ -756,9 +857,14 @@
+@@ -756,9 +879,14 @@
    Printf.sprintf "PRAGMA cache_size = -%d;\n"
      (Gc_policy.by_tier ~full:64000 ~t128:8000 ~t64:2000 ~t32:512 ~t16:256 ())
  
@@ -150,13 +172,17 @@
    ^ "PRAGMA synchronous = NORMAL;\n"
    ^ "PRAGMA busy_timeout = 5000;\n"
    ^ cache_size_pragma ()
-@@ -795,39 +901,99 @@
+@@ -795,39 +923,103 @@
        [ path; path ^ "-wal"; path ^ "-shm" ]
    end
  
 +let extern_open store =
-+  let answer = Unix.sqlite_open store.path in
-+  if Array.length answer < 3 then
++  let answer = sqlite_open store.path in
++  if
++    Array.length answer < 3 || answer.(1) < 0
++    || (answer.(1) = 0
++        && (answer.(0) < 0 || (answer.(2) <> 0 && answer.(2) <> 1)))
++  then
 +    Error (Sqlite_error "sqlite_open: malformed host answer")
 +  else
 +    let handle = answer.(0) in
@@ -274,7 +300,7 @@
        sqlite3;
        schema;
        pid = None;
-@@ -849,15 +1015,22 @@
+@@ -849,15 +1041,22 @@
    open_store ?sqlite3 (Platform.Paths.current ()).Platform.Paths.db
  
  let close store =

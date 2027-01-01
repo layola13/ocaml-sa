@@ -624,7 +624,8 @@ let call_kinds =
       "ocaml_array_len"; "ocaml_bswap"; "ocaml_bytes_fill";
       "ocaml_bytes_get_ne"; "ocaml_char_of_int"; "ocaml_check_range";
       "ocaml_classify_float"; "ocaml_compare"; "ocaml_copysign";
-      "ocaml_ephe_blit"; "ocaml_fabs"; "ocaml_float_compare";
+      "ocaml_ephe_blit"; "ocaml_fetch_close"; "ocaml_fetch_read";
+      "ocaml_fabs"; "ocaml_float_compare";
       "ocaml_float_minmax"; "ocaml_float_pred"; "ocaml_fmod"; "ocaml_fpred"; "ocaml_fsucc";
       "ocaml_fmt_exact_digits"; "ocaml_frexp_exp"; "ocaml_frexp_mant";
       "ocaml_gc_alarm_create"; "ocaml_gc_alarm_delete";
@@ -642,7 +643,8 @@ let call_kinds =
       "ocaml_raw_rmdir"; "ocaml_raw_unlink"; "ocaml_raw_write"; "ocaml_round";
       "ocaml_signal_clear"; "ocaml_signal_disp"; "ocaml_signal_dispose";
       "ocaml_signal_install"; "ocaml_signal_poll"; "ocaml_sized_of_float";
-      "ocaml_sized_ucompare"; "ocaml_str_compare"; "ocaml_str_eq_const";
+      "ocaml_sized_ucompare"; "ocaml_sqlite_close"; "ocaml_sqlite_read";
+      "ocaml_str_compare"; "ocaml_str_eq_const";
       "ocaml_str_len"; "ocaml_thr_acquire"; "ocaml_thr_current_id";
       "ocaml_thr_finish"; "ocaml_thr_print_uncaught"; "ocaml_thr_release";
       "ocaml_thr_spawn"; "ocaml_thr_yield_now"; "ocaml_trunc";

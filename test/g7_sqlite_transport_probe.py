@@ -90,11 +90,20 @@ def part_a(tmp):
     for marker in [
             "OPENCODE_SQLITE_TRANSPORT",
             "run_script_locked_extern",
-            "Unix.sqlite_open", "Unix.sqlite_run",
-            "Unix.sqlite_read", "Unix.sqlite_close",
+            'external sqlite_open : string -> int array'
+            ' = "ocaml_sa_sqlite_open"',
+            'external sqlite_run : int -> string -> int array'
+            ' = "ocaml_sa_sqlite_run"',
+            '"ocaml_sa_sqlite_read"', '"ocaml_sa_sqlite_close"',
+            "sqlite_open store.path", "sqlite_run handle script",
+            "sqlite_read handle chunk 0 want",
+            "sqlite_close handle",
             "wal_exempt_logged",
             "if wal then"]:
         check("A4 marker " + marker, marker in body)
+    # caller shape: local externals only; the stock Unix interface
+    # has no sqlite values, a qualified call would not typecheck
+    check("A4b no qualified Unix.sqlite call", "Unix.sqlite" not in body)
     # spawn path retained verbatim: sentinel pump still present
     check("A5 spawn sentinel pump retained",
           "__lion_sqlite_done_" in body and "run_script_locked_spawn" in body)

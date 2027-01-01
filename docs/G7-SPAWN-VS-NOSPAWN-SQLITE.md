@@ -195,6 +195,13 @@ owns the file: OPFS sandbox, or engine-created file which the host
 must create owner-only). On any non-zero run status the caller
 closes the handle, mirroring CLI death under .bail on: transaction
 rolls back, file-backed respawns lazily, :memory: cannot reopen.
+Caller alignment (muse 112794): the patch declares the four
+externals locally in sqlite_store.ml (the stock Unix interface
+has no such values; a qualified call would not typecheck) and
+guards contract-outside host answers loudly; every call site,
+the error-text table, and the WAL log format are enumerated in
+docs/G7-CALLER-ALIGNMENT.md and re-derived by
+test/g7_caller_alignment_check.py.
 Differential probe test/g7_sqlite_transport_probe.py: patch
 applies to 054bc18c and parses; spawn CLI vs contract simulator
 over a real engine agree byte for byte on Ok lines (insert/query
