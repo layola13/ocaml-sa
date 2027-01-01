@@ -88,6 +88,8 @@ Segment D, negative shell:
       the active drain (begin_drain false path), and does
       not start a second drain or reach a suspending
       extern.
+      Probe design: docs/JSPI-REENTRANT-EXPORT-PROBE.md
+      R2 (R1 mechanism first, timer tick is not re-entry).
 - [ ] Interrupt admitted while parked takes effect at the
       next step boundary, same as native; fetch_close
       abort=1 is the interrupt path for an in-flight body.

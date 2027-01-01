@@ -132,7 +132,10 @@ checklist row and is not counted above.
    executing while the drain stack is parked, seeing the
    same globals. Nothing in 112547 shows that. It is the
    first thing the mock-turn run should demonstrate
-   explicitly, before segment B.
+   explicitly, before segment B. Probe design:
+   docs/JSPI-REENTRANT-EXPORT-PROBE.md (muse 113003),
+   R1 synthetic mechanism, R2/R3 drain admit/interrupt,
+   R4/R5 ask reply, R6-R8 negative controls.
 
 ## Mechanical check
 

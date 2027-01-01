@@ -187,6 +187,38 @@ for needle in ["SA_JSPI_UNAVAILABLE", "syncDelay",
                "api.mainAsync"]:
     check("checklist now names %r" % needle, needle in checklist)
 
+
+# --- synchronous-export re-entrancy probe design (muse 113003) ---
+reent = (ROOT / "docs/JSPI-REENTRANT-EXPORT-PROBE.md").read_text()
+for probe in ["R0 baseline", "R1 minimal mechanism",
+              "R2 second admit", "R3 interrupt while parked",
+              "R4 permission reply", "R5 unknown and settled",
+              "R6 negative control", "R7 negative control",
+              "R8 allocation and exception"]:
+    check("reentrancy probe %r" % probe, probe in reent)
+for needle in ["113003", "112547", "tickedDuringPark=true",
+               "tick is not a re-entrant WASM export",
+               "controlled deferred", "order log",
+               "drain promise unsettled", "returns 42",
+               "pair (42, 7)", "begin_drain",
+               "wake_pending_inbox", "fetch_close abort",
+               "single pending ask", "loud no-op",
+               "trying to suspend without promising",
+               "second promising entry", "drain token",
+               "GC roots", "Gate R-mechanism", "Gate R-drain",
+               "Gate R-ask", "before segment B",
+               "serve+REST is not", "a real LLM turn has not run",
+               "draft names are not coded against"]:
+    check("reentrancy names %r" % needle, needle in reent)
+for bad in ["real LLM turn has run", "serve+REST passing"]:
+    check("reentrancy avoids %r" % bad, bad not in reent)
+check("checklist cross-refs reentrancy probe",
+      "JSPI-REENTRANT-EXPORT-PROBE.md" in checklist)
+check("alignment cross-refs reentrancy probe",
+      "JSPI-REENTRANT-EXPORT-PROBE.md" in align)
+check("reentrancy gates map checklist items",
+      all(s in reent for s in ["S1", "S2", "S3", "S4", "T2", "B2"]))
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)
