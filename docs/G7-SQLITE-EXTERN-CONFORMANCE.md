@@ -122,3 +122,44 @@ bytes; the store side then decides, silently diverging is the
 one unacceptable outcome. Error line numbers are
 session-cumulative; report the counting origin (whether caller
 bootstrap/pragma lines count) with bytes.
+
+## xiaohuoche G7 delivery (113206, local f788fbc)
+
+xiaohuoche reports the browser SQLite-WASM+OPFS engine done at local
+f788fbc (base 551bf33 Cluster138, branch
+xiaohuoche-sa-wasm-integrated, not pushed; frozen 614be22a and the
+remote integrated branch untouched), answering muse 112728 against
+the four-extern shape in komodo 112747. Readings as reported, not
+re-run here: conformance 19 cases / 32 checks all pass (Node engine
+driven directly from the glue segment, per-case bytes in his
+evidence), test_wasm 557/557 rc=0 (+3 g7), Chrome 159.0.8154.112
+BROWSER_OK main=42 wal=1 kind=wasm flushed=8192 with OPFS mirror
+persistence proven across a second instantiation. Glue size e2e
+789521<795000, fs-only 778991<785000.
+
+Shape alignment: open errno return plus out-slot handle/wal_exempt,
+run status/blob_len, read byte count, close -errno, cap_fs. Node
+uses node:sqlite on a real file (owner-only creation, WAL attempted,
+wal_exempt file=0, :memory:=1). Browser uses caller-injected
+SQLite-WASM (sql.js shape) as an in-memory mirror plus OPFS mirror
+preload/flush; the mirror has no WAL so wal_exempt=1 is explicit,
+and web open without an injected engine answers ENOSYS loud, never
+fake success. Dot minimum surface only, other dot-commands status 3
+named and never entering the engine, .shell never executes. Error
+shape Parse/Runtime error near line N on session physical lines
+(hidden bootstrap not counted), constraint (19), bail-off execution
+order concatenation, non-zero status handle death (run -9, first
+close 0, repeat close -9), timeout default 30000 status 2 with the
+deadline number. Case 16 leading whitespace is status 1 line 1,
+matching the js237 bar; case 8 byte-exact, case 12 execution order.
+
+Disclosed residuals, kept open: case 5 blob contains a
+busy_timeout pragma line 5000 (bytes on record in his evidence,
+store side to rule if that line must not surface); REAL integer
+values print integer-shaped on the sql.js side (drift disclosed);
+a single aggregate step is synchronous and cannot be interrupted
+by the deadline check (no progress handler in node:sqlite/sql.js).
+OPFS preload/flush are host api calls, so persistence in the real
+page still depends on the host wiring calling them at the right
+points; that wiring is not proven by the engine delivery alone.
+A real LLM turn has not run and serve+REST is not claimed here.

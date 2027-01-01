@@ -335,6 +335,18 @@ for line in ["A2 PASS", "A3 PASS", "A4 PASS", "A5 PASS",
     check("ask mock-host probe prints %r" % line,
           line in probe_run.stdout)
 
+
+# --- xiaohuoche G7 delivery (113206) ---
+conf = (ROOT / "docs/G7-SQLITE-EXTERN-CONFORMANCE.md").read_text()
+for needle in ["113206", "f788fbc", "551bf33", "557/557",
+               "19 cases / 32 checks", "wal_exempt file=0",
+               "wal_exempt=1 is explicit", "ENOSYS loud",
+               "busy_timeout pragma line 5000",
+               "REAL integer", "cannot be interrupted",
+               "OPFS preload/flush are host api calls",
+               "A real LLM turn has not run"]:
+    check("g7 delivery names %r" % needle, needle in conf)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)
