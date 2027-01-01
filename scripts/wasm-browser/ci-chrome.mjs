@@ -377,17 +377,47 @@ async function pageTarget(port, deadline, child, chromeErr,
       // second, badHits=1 goodHits=0, ci-chrome.test
       // 159/162). Name it as the last cause like the non-2xx
       // reply, never take targets from it, and let a later
-      // application/json reply recover the gate. Parameters
+      // application/json reply recover the gate. The charset
+      // parameter was still unjudged one step past the media
+      // type: real Chrome's charset is utf-8 and the body
+      // below is decoded as utf8 whatever the header claims,
+      // so application/json; charset=iso-8859-1 is the same
+      // wrong listener with a closer disguise -- its target
+      // list was dialed as if CDP itself had named it (red
+      // probe 2027-01-01: iso-8859-1 bad list first, utf-8
+      // good list second, badHits=1 goodHits=0,
+      // ci-chrome.test 162/165). A present charset other
+      // than utf-8 is named as the last cause like the
+      // media type, its body cancelled undialed, and a
+      // later utf-8 reply still recovers the gate. An
+      // absent charset is not judged; other parameters
       // after the semicolon are not judged.
+      const listCtypeParts =
+        (res.headers.get("content-type") || "").split(";");
       const listCtype =
-        (res.headers.get("content-type") || "")
-          .split(";")[0].trim().toLowerCase();
+        listCtypeParts[0].trim().toLowerCase();
+      let listBadCharset = null;
+      for (const param of listCtypeParts.slice(1)) {
+        const m = param.trim()
+          .match(/^charset\s*=\s*(.+)$/i);
+        if (!m) continue;
+        const charset = m[1].trim()
+          .replace(/^"(.*)"$/, "$1").toLowerCase();
+        if (charset !== "utf-8") {
+          listBadCharset = charset;
+          break;
+        }
+      }
       if (!res.ok) {
         lastListCause = "HTTP " + res.status;
         try { await res.body?.cancel(); } catch { /* named */ }
       } else if (listCtype !== "application/json") {
         lastListCause = "content-type " +
           (listCtype || "missing");
+        try { await res.body?.cancel(); } catch { /* named */ }
+      } else if (listBadCharset !== null) {
+        lastListCause = "content-type charset " +
+          listBadCharset.slice(0, 100);
         try { await res.body?.cancel(); } catch { /* named */ }
       } else {
         let targets = null;

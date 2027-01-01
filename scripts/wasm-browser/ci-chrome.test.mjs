@@ -5001,5 +5001,132 @@ try {
   }
 }
 
+
+// The charset parameter was still unjudged one step past the
+// media type: real Chrome answers application/json with a
+// utf-8 charset, and this gate decodes the body as utf8
+// whatever the header claims, so a 200 carrying a JSON array
+// under application/json; charset=iso-8859-1 is a wrong
+// listener whose target list was dialed as if CDP itself had
+// named it (ci-chrome-json-list-charset). A present charset
+// other than utf-8 is named as the last /json/list cause and
+// its targets never dialed; a later utf-8 reply still
+// recovers the gate. An absent charset is not judged.
+{
+  const sockets = new Set();
+  let badHits = 0, goodHits = 0;
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const text = buf.toString("latin1");
+      const m = text.match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      if (text.includes("/devtools/page/good")) goodHits++;
+      else badHits++;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const badList = JSON.stringify([
+    { type: "page", id: "bad1",
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/bad1" }]);
+  const goodList = JSON.stringify([
+    { type: "page", id: "good",
+      url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  let mode = "mixed", listHits = 0;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    listHits++;
+    if (mode === "onlyBad" ||
+        (mode === "mixed" && listHits === 1)) {
+      res.setHeader("content-type",
+        "application/json; charset=iso-8859-1");
+      res.end(badList);
+      return;
+    }
+    res.setHeader("content-type",
+      "application/json; charset=UTF-8");
+    res.end(goodList);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const charsetDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-list-charset-"));
+  try {
+    const fake = path.join(charsetDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let verdict = null;
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 6000 });
+    } catch { /* counted below */ }
+    ok(verdict && verdict.ok === true &&
+       badHits === 0 && goodHits >= 1,
+      "iso-8859-1 charset /json/list targets never dialed, " +
+      "later utf-8 list reaches the verdict, badHits=" +
+      badHits + " goodHits=" + goodHits);
+    mode = "onlyBad";
+    let msg = "", code = "";
+    const t0 = Date.now();
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("no page target") &&
+       msg.includes("last /json/list reply was " +
+         "content-type charset iso-8859-1") &&
+       badHits === 0 && ms < 6000,
+      "iso-8859-1-only /json/list refuses naming the " +
+      "charset, unhit, took " + ms + "ms got " + msg);
+    mode = "onlyGood";
+    verdict = null;
+    let recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 6000 });
+    } catch (e) { recoverErr = e.message; }
+    ok(verdict && verdict.ok === true && badHits === 0,
+      "utf-8 list after the iso-8859-1 one reaches " +
+      "the verdict, badHits=" + badHits +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(charsetDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
