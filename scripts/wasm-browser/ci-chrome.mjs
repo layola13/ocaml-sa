@@ -274,7 +274,22 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // non-string value was still skipped unrecorded, so a list
 // naming nothing else refused unnamed (red probe 2027-01-01:
 // webSocketDebuggerUrl 12345); bad entries are now recorded
-// whatever their type.
+// whatever their type. The URL alone was still not the whole
+// entry: real Chrome's target id is the /devtools/page/<id>
+// suffix verbatim, so an entry naming one id and dialing
+// another (or carrying a non-string id) is a shape real
+// Chrome never sends, and on a real debugging port that
+// path names no target -- picked ahead of a good target, it
+// failed as transport, the refresh kept preferring it, and
+// the gate refused at the deadline with the good target
+// never dialed (red probe 2027-01-01: id real-id dialing
+// /devtools/page/other first, good third, verdict taken
+// from the mismatched entry, ci-chrome.test 141/144).
+// dialableWsUrl therefore returns the path suffix, and a
+// present id that does not equal it lands in the
+// malformed-target refusal instead. An absent id is not
+// judged: the URL already names the target, and nothing
+// contradicts it.
 function dialableWsUrl(v, port) {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
@@ -284,14 +299,15 @@ function dialableWsUrl(v, port) {
     if (u.username !== "" || u.password !== "" ||
         u.hash !== "" || u.search !== "")
       return false;
-    if (!/^\/devtools\/page\/[^/]+$/.test(u.pathname))
+    const m = u.pathname.match(/^\/devtools\/page\/([^/]+)$/);
+    if (!m)
       return false;
     if (u.hostname !== "127.0.0.1" &&
         u.hostname !== "localhost" &&
         u.hostname !== "[::1]")
       return false;
     const wsPort = u.port === "" ? 80 : Number(u.port);
-    return wsPort === port;
+    return wsPort === port ? m[1] : false;
   } catch { return false; }
 }
 
@@ -425,7 +441,18 @@ async function pageTarget(port, deadline, child, chromeErr,
               continue;
             }
             if (t.type !== "page") continue;
-            if (dialableWsUrl(t.webSocketDebuggerUrl, port)) {
+            const wsTargetId =
+              dialableWsUrl(t.webSocketDebuggerUrl, port);
+            // A present id contradicting the ws path suffix
+            // is a malformed entry, not a dialable target
+            // (see dialableWsUrl above): record it like the
+            // other malformed shapes and keep looking.
+            if (wsTargetId && "id" in t && t.id !== wsTargetId) {
+              lastMalformedTarget = t;
+              hasMalformedTarget = true;
+              continue;
+            }
+            if (wsTargetId) {
               // The launched probe page wins over an earlier
               // other page: taking the first dialable page
               // whatever it was let a list naming some other
