@@ -2688,6 +2688,25 @@ fn b_last(a: &[u8]) -> Vec<u8> {
     }
     b_copy(a)
 }
+// bob-next: a pattern ident naming a const (kind 5) or enum
+// variant (kind 13) item is a const/variant pattern, not a
+// binder (`match tag { ON_OPP => .. }`, bob csg).  Binder
+// shadow collection must skip it or the reference scan
+// leaves it bare while the definition mangles.  Scope is
+// not checked here: the reference scan only rewrites when
+// the name actually resolves in scope, and an unresolved
+// binder stays bare consistently.
+fn is_const_pat_name(items: &[P5Item], name: &[u8]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        if (items[i].kind == 5 || items[i].kind == 13)
+            && b_eq(&b_last(&items[i].path), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 fn tok_is(src: &[u8], toks: &[P5Tok], i: usize, s: &str) -> bool {
     i < toks.len() && b_eq_str(&src[toks[i].start..toks[i].end], s)
 }
@@ -3620,23 +3639,452 @@ fn r5_transform(src: &[u8], counts: &mut P0Counts, rej: &mut P0Rej, out: &mut Ve
                 }
             }
         }
-        // let/for bindings in body
+        // let/for bindings in body. Only true pattern bindings shadow:
+        // a constructor path segment (`let Value::Str(s) = ..`,
+        // `if let Expr::Bin(op @ OP_EQ..=OP_GE, ..) = ..`,
+        // `let Real(x) = ..`, struct-pattern field names) is a
+        // reference, not a binding. Collecting it poisoned the whole
+        // fn body: every later `Value::..` / `&Value` / `OP_EQ` in
+        // that fn stayed bare while the enum/const definition was
+        // mangled (bob: Value 149 / Expr 15 / Stmt 4 / Tok 2 bare).
+        // Scan the pattern to its depth-0 terminator (`=` / `in` /
+        // `;`, or a depth-0 `:` type annotation) instead of a fixed
+        // token budget, so bindings past a long constructor pattern
+        // are still collected and a struct pattern's field colon
+        // (depth > 0) does not end the scan early.
         let mut t = 0;
         while t < toks.len() {
             if toks[t].start >= body_start && toks[t].start < body_end
                 && (tok_is(src, &toks, t, "let") || tok_is(src, &toks, t, "for")) {
-                let mut q = t + 1;
-                let mut steps = 0;
-                while q < toks.len() && steps < 12 {
-                    if toks[q].kind == 1 && !is_keyword(&tok_text(src, &toks, q)) {
-                        shadows.push((body_start, body_end, tok_text(src, &toks, q)));
+                // bob-next: a plain let's binder is not in scope
+                // in its own initializer (`let rand = |i|
+                // rand(i, seed)` calls the imported fn rand,
+                // bob mend scatter); its shadow starts after
+                // the statement's depth-0 `;`.  `if let` /
+                // `while let` / `for` keep the whole-body
+                // shadow (binder scope is the following block).
+                let mut shadow_start = body_start;
+                // bob-next: a plain let's scope ends at its
+                // enclosing block (`let mut ends` inside a
+                // nested block in bob ops bevel must not
+                // shadow the later `ends(&es)` fn call).
+                let mut shadow_end = body_end;
+                if tok_is(src, &toks, t, "let")
+                    && !(t > 0 && (tok_is(src, &toks, t - 1, "if")
+                        || tok_is(src, &toks, t - 1, "while"))) {
+                    let mut stack: Vec<usize> = Vec::new();
+                    let mut u = 0;
+                    while u < t {
+                        if toks[u].start >= body_start
+                            && toks[u].start < body_end {
+                            if tok_is(src, &toks, u, "{") {
+                                stack.push(u);
+                            } else if tok_is(src, &toks, u, "}") {
+                                if stack.len() > 0 {
+                                    stack.pop();
+                                }
+                            }
+                        }
+                        u += 1;
                     }
-                    if tok_is(src, &toks, q, "=") || tok_is(src, &toks, q, "in") || tok_is(src, &toks, q, ";")
-                        || tok_is(src, &toks, q, ":") {
+                    if stack.len() > 0 {
+                        let open = stack[stack.len() - 1];
+                        let close = p5_match_delim(
+                            src, &toks, open, toks.len());
+                        if close != usize::MAX {
+                            shadow_end = toks[close].start;
+                        }
+                    }
+                }
+                if tok_is(src, &toks, t, "let")
+                    && !(t > 0 && (tok_is(src, &toks, t - 1, "if")
+                        || tok_is(src, &toks, t - 1, "while"))) {
+                    let mut s = t + 1;
+                    let mut sdepth = 0i64;
+                    while s < toks.len() && toks[s].start < body_end {
+                        if sdepth == 0 && tok_is(src, &toks, s, ";") {
+                            shadow_start = toks[s].end;
+                            break;
+                        }
+                        if tok_is(src, &toks, s, "(")
+                            || tok_is(src, &toks, s, "[")
+                            || tok_is(src, &toks, s, "{") {
+                            sdepth += 1;
+                        } else if tok_is(src, &toks, s, ")")
+                            || tok_is(src, &toks, s, "]")
+                            || tok_is(src, &toks, s, "}") {
+                            if sdepth == 0 { break; }
+                            sdepth -= 1;
+                        }
+                        s += 1;
+                    }
+                }
+                let mut q = t + 1;
+                let mut depth = 0i64;
+                while q < toks.len() && toks[q].start < body_end {
+                    if depth == 0 && (tok_is(src, &toks, q, "=")
+                        || tok_is(src, &toks, q, "in")
+                        || tok_is(src, &toks, q, ";")
+                        || tok_is(src, &toks, q, ":")) {
                         break;
                     }
+                    if tok_is(src, &toks, q, "(") || tok_is(src, &toks, q, "[")
+                        || tok_is(src, &toks, q, "{") {
+                        depth += 1;
+                    } else if tok_is(src, &toks, q, ")")
+                        || tok_is(src, &toks, q, "]")
+                        || tok_is(src, &toks, q, "}") {
+                        if depth == 0 { break; }
+                        depth -= 1;
+                    } else if toks[q].kind == 1
+                        && !is_keyword(&tok_text(src, &toks, q)) {
+                        // constructor path segment, tuple/struct
+                        // constructor name, generic path head, macro
+                        // head, struct field name, or range-pattern
+                        // const endpoint: a reference, not a binding.
+                        let prev_ctor = q > 0
+                            && (tok_is(src, &toks, q - 1, "::")
+                                || tok_is(src, &toks, q - 1, "..")
+                                || tok_is(src, &toks, q - 1, "..="));
+                        // `:` marks a field name only inside a struct
+                        // pattern (depth > 0); at depth 0 it is the
+                        // type annotation after a binding
+                        // (`let mut one: Vec<..> = ..`), and `one`
+                        // must still shadow.
+                        let next_ctor = q + 1 < toks.len()
+                            && (tok_is(src, &toks, q + 1, "::")
+                                || tok_is(src, &toks, q + 1, "(")
+                                || tok_is(src, &toks, q + 1, "{")
+                                || tok_is(src, &toks, q + 1, "<")
+                                || tok_is(src, &toks, q + 1, "!")
+                                || (depth > 0
+                                    && tok_is(src, &toks, q + 1, ":"))
+                                || tok_is(src, &toks, q + 1, "..")
+                                || tok_is(src, &toks, q + 1, "..="));
+                        // bob-next: `if let ON_OPP = tag` is a
+                        // const pattern, not a binder; a plain
+                        // `let ON_OPP = ..` still binds/shadows.
+                        let const_pat = tok_is(src, &toks, t, "let")
+                            && t > 0
+                            && (tok_is(src, &toks, t - 1, "if")
+                                || tok_is(src, &toks, t - 1, "while"))
+                            && is_const_pat_name(
+                                &items, &tok_text(src, &toks, q));
+                        if !prev_ctor && !next_ctor && !const_pat {
+                            // The binder token itself is a
+                            // declaration, never a reference
+                            // (`let (.., mut by) = ..` beside a
+                            // generic fn `by`).
+                            if shadow_start != body_start {
+                                shadows.push((toks[q].start,
+                                              toks[q].end,
+                                              tok_text(src, &toks, q)));
+                            }
+                            shadows.push((shadow_start, shadow_end,
+                                          tok_text(src, &toks, q)));
+                        }
+                    }
                     q += 1;
-                    steps += 1;
+                }
+            }
+            t += 1;
+        }
+        // Closure params shadow like let/param bindings, scoped
+        // to the closure extent (bob read.rt: macro `k!` beside
+        // `|k: usize|` -- the typed binder was skipped as a
+        // field name while its uses mangled to the macro name
+        // __rt2sa_4read_1k, undefined; the untyped binder and
+        // its uses both mangled).  A macro invocation `k!(..)`
+        // still rewrites via the macro_inv exception in the
+        // reference scan.  Closure-start context: the previous
+        // token cannot end an operand (bitwise-or / or-pattern
+        // pipes follow an ident, `)` or `]`).  Known limit: an
+        // or-pattern closure param (`|Some(k) | None|`) ends
+        // the param scan at the pattern pipe.
+        let mut t = 0;
+        while t < toks.len() {
+            if toks[t].start >= body_start && toks[t].start < body_end
+                && tok_is(src, &toks, t, "|") {
+                let mut ctx_ok = t == 0;
+                if t > 0 {
+                    let prev = tok_text(src, &toks, t - 1);
+                    if b_eq_str(&prev, "(") || b_eq_str(&prev, ",")
+                        || b_eq_str(&prev, "=") || b_eq_str(&prev, "[")
+                        || b_eq_str(&prev, "{") || b_eq_str(&prev, ";")
+                        || b_eq_str(&prev, "=>") || b_eq_str(&prev, "&")
+                        || b_eq_str(&prev, ":") || b_eq_str(&prev, "move")
+                        || b_eq_str(&prev, "return")
+                        || b_eq_str(&prev, "else") {
+                        ctx_ok = true;
+                    }
+                }
+                if ctx_ok {
+                    // closing pipe at depth 0
+                    let mut q = t + 1;
+                    let mut depth = 0i64;
+                    let mut close = usize::MAX;
+                    while q < toks.len() && toks[q].start < body_end {
+                        if tok_is(src, &toks, q, "(")
+                            || tok_is(src, &toks, q, "[")
+                            || tok_is(src, &toks, q, "{") {
+                            depth += 1;
+                        } else if tok_is(src, &toks, q, ")")
+                            || tok_is(src, &toks, q, "]")
+                            || tok_is(src, &toks, q, "}") {
+                            if depth == 0 { break; }
+                            depth -= 1;
+                        } else if depth == 0
+                            && tok_is(src, &toks, q, "|") {
+                            close = q;
+                            break;
+                        } else if depth == 0
+                            && (tok_is(src, &toks, q, ";")
+                                || tok_is(src, &toks, q, "=>")) {
+                            break;
+                        }
+                        q += 1;
+                    }
+                    if close != usize::MAX && close > t + 1 {
+                        // closure extent: body to the first
+                        // depth-0 `,` / `;` / closing delimiter
+                        let mut e = close + 1;
+                        let mut edepth = 0i64;
+                        let mut extent_end = body_end;
+                        while e < toks.len()
+                            && toks[e].start < body_end {
+                            if tok_is(src, &toks, e, "(")
+                                || tok_is(src, &toks, e, "[")
+                                || tok_is(src, &toks, e, "{") {
+                                edepth += 1;
+                            } else if tok_is(src, &toks, e, ")")
+                                || tok_is(src, &toks, e, "]")
+                                || tok_is(src, &toks, e, "}") {
+                                if edepth == 0 {
+                                    extent_end = toks[e].start;
+                                    break;
+                                }
+                                edepth -= 1;
+                            } else if edepth == 0
+                                && (tok_is(src, &toks, e, ",")
+                                    || tok_is(src, &toks, e, ";")) {
+                                extent_end = toks[e].start;
+                                break;
+                            }
+                            e += 1;
+                        }
+                        // params: top-level comma segments, pattern
+                        // part before a top-level `:` annotation
+                        let mut seg_lo = t + 1;
+                        let mut q = t + 1;
+                        let mut depth = 0i64;
+                        while q <= close {
+                            let at_end = q == close;
+                            if !at_end {
+                                if tok_is(src, &toks, q, "(")
+                                    || tok_is(src, &toks, q, "[")
+                                    || tok_is(src, &toks, q, "{") {
+                                    depth += 1;
+                                } else if tok_is(src, &toks, q, ")")
+                                    || tok_is(src, &toks, q, "]")
+                                    || tok_is(src, &toks, q, "}") {
+                                    depth -= 1;
+                                }
+                            }
+                            if at_end || (depth == 0
+                                && tok_is(src, &toks, q, ",")) {
+                                let mut pat_hi = q;
+                                let mut d2 = 0i64;
+                                let mut r = seg_lo;
+                                while r < q {
+                                    if tok_is(src, &toks, r, "(")
+                                        || tok_is(src, &toks, r, "[")
+                                        || tok_is(src, &toks, r, "{") {
+                                        d2 += 1;
+                                    } else if tok_is(src, &toks, r, ")")
+                                        || tok_is(src, &toks, r, "]")
+                                        || tok_is(src, &toks, r, "}") {
+                                        d2 -= 1;
+                                    } else if d2 == 0
+                                        && tok_is(src, &toks, r, ":") {
+                                        pat_hi = r;
+                                        break;
+                                    }
+                                    r += 1;
+                                }
+                                let mut d3 = 0i64;
+                                let mut r = seg_lo;
+                                while r < pat_hi {
+                                    if tok_is(src, &toks, r, "(")
+                                        || tok_is(src, &toks, r, "[")
+                                        || tok_is(src, &toks, r, "{") {
+                                        d3 += 1;
+                                    } else if tok_is(src, &toks, r, ")")
+                                        || tok_is(src, &toks, r, "]")
+                                        || tok_is(src, &toks, r, "}") {
+                                        d3 -= 1;
+                                    } else if toks[r].kind == 1
+                                        && !is_keyword(
+                                            &tok_text(src, &toks, r)) {
+                                        let prev_ctor = r > 0
+                                            && (tok_is(src, &toks, r - 1, "::")
+                                                || tok_is(src, &toks, r - 1, "..")
+                                                || tok_is(src, &toks, r - 1, "..="));
+                                        let next_ctor = r + 1 < toks.len()
+                                            && (tok_is(src, &toks, r + 1, "::")
+                                                || tok_is(src, &toks, r + 1, "(")
+                                                || tok_is(src, &toks, r + 1, "{")
+                                                || tok_is(src, &toks, r + 1, "<")
+                                                || tok_is(src, &toks, r + 1, "!")
+                                                || (d3 > 0
+                                                    && tok_is(src, &toks, r + 1, ":"))
+                                                || tok_is(src, &toks, r + 1, "..")
+                                                || tok_is(src, &toks, r + 1, "..="));
+                                        if !prev_ctor && !next_ctor {
+                                            shadows.push((
+                                                toks[t].start,
+                                                extent_end,
+                                                tok_text(src, &toks, r)));
+                                        }
+                                    }
+                                    r += 1;
+                                }
+                                seg_lo = q + 1;
+                            }
+                            q += 1;
+                        }
+                    }
+                }
+            }
+            t += 1;
+        }
+        // Match-arm pattern binders shadow like let bindings,
+        // scoped to the arm (pattern + guard + body extent).
+        // Without this a binder named as a glob-imported item
+        // mangles to the item name (bob render
+        // `Work::Trace(.., by) => .. by)` beside math::by via
+        // glob: binder and use both became __rt2sa_4math_2by).
+        // Binders are collected by walking backwards from
+        // `=>` to the arm boundary; constructor segments and
+        // struct-pattern field names are references, not
+        // bindings (same exclusions as the let scan).
+        let mut t = 0;
+        while t < toks.len() {
+            if toks[t].start >= body_start && toks[t].start < body_end
+                && tok_is(src, &toks, t, "=>") {
+                // arm extent: body to depth-0 `,` / `;` / close.
+                // bob-next: a block-bodied arm (`10..=12 => {
+                // .. } 19 => ..`, bob cli parse_opts) has no
+                // comma, so the depth scan ran past the block
+                // into following arms and the binder shadows
+                // covered the rest of the match (PICTURES /
+                // WRITES stayed bare).  A body starting with
+                // `{` ends at its matching `}`.
+                let mut e = t + 1;
+                let mut edepth = 0i64;
+                let mut extent_end = body_end;
+                if e < toks.len() && tok_is(src, &toks, e, "{") {
+                    let close = p5_match_delim(src, &toks, e, toks.len());
+                    if close != usize::MAX {
+                        extent_end = toks[close].end;
+                        e = toks.len();
+                    }
+                }
+                while e < toks.len() && toks[e].start < body_end {
+                    if tok_is(src, &toks, e, "(")
+                        || tok_is(src, &toks, e, "[")
+                        || tok_is(src, &toks, e, "{") {
+                        edepth += 1;
+                    } else if tok_is(src, &toks, e, ")")
+                        || tok_is(src, &toks, e, "]")
+                        || tok_is(src, &toks, e, "}") {
+                        if edepth == 0 {
+                            extent_end = toks[e].start;
+                            break;
+                        }
+                        edepth -= 1;
+                    } else if edepth == 0
+                        && (tok_is(src, &toks, e, ",")
+                            || tok_is(src, &toks, e, ";")) {
+                        extent_end = toks[e].start;
+                        break;
+                    }
+                    e += 1;
+                }
+                let mut q = t;
+                let mut depth = 0i64;
+                while q > 0 {
+                    q -= 1;
+                    if toks[q].start < body_start { break; }
+                    // bob-next: a `}` at depth 0 whose matching
+                    // `{` follows `=>` / `else` / `loop` /
+                    // `unsafe` / `)` is the previous arm's
+                    // block body, not this arm's pattern:
+                    // stop, or its body idents collect as
+                    // false binders shadowing item refs
+                    // (PICTURES/WRITES in bob cli parse_opts).
+                    // A struct pattern's `{` follows a path
+                    // ident and keeps scanning.
+                    if depth == 0 && tok_is(src, &toks, q, "}") {
+                        let mut bd = 0i64;
+                        let mut m = q + 1;
+                        let mut open = usize::MAX;
+                        while m > 0 {
+                            m -= 1;
+                            if tok_is(src, &toks, m, "}") {
+                                bd += 1;
+                            } else if tok_is(src, &toks, m, "{") {
+                                bd -= 1;
+                                if bd == 0 { open = m; break; }
+                            }
+                            if toks[m].start < body_start { break; }
+                        }
+                        if open != usize::MAX && open > 0
+                            && (tok_is(src, &toks, open - 1, "=>")
+                                || tok_is(src, &toks, open - 1, "else")
+                                || tok_is(src, &toks, open - 1, "loop")
+                                || tok_is(src, &toks, open - 1, "unsafe")
+                                || tok_is(src, &toks, open - 1, ")")) {
+                            break;
+                        }
+                    }
+                    if tok_is(src, &toks, q, ")")
+                        || tok_is(src, &toks, q, "]")
+                        || tok_is(src, &toks, q, "}") {
+                        depth += 1;
+                    } else if tok_is(src, &toks, q, "(")
+                        || tok_is(src, &toks, q, "[")
+                        || tok_is(src, &toks, q, "{") {
+                        depth -= 1;
+                        if depth < 0 { break; }
+                    } else if depth == 0
+                        && (tok_is(src, &toks, q, ",")
+                            || tok_is(src, &toks, q, ";")
+                            || tok_is(src, &toks, q, "=>")) {
+                        break;
+                    } else if toks[q].kind == 1
+                        && !is_keyword(&tok_text(src, &toks, q)) {
+                        let prev_ctor = q > 0
+                            && (tok_is(src, &toks, q - 1, "::")
+                                || tok_is(src, &toks, q - 1, "..")
+                                || tok_is(src, &toks, q - 1, "..=")
+                                || tok_is(src, &toks, q - 1, "."));
+                        let next_ctor = q + 1 < toks.len()
+                            && (tok_is(src, &toks, q + 1, "::")
+                                || tok_is(src, &toks, q + 1, "(")
+                                || tok_is(src, &toks, q + 1, "{")
+                                || tok_is(src, &toks, q + 1, "<")
+                                || tok_is(src, &toks, q + 1, "!")
+                                || (depth > 0
+                                    && tok_is(src, &toks, q + 1, ":"))
+                                || tok_is(src, &toks, q + 1, "..")
+                                || tok_is(src, &toks, q + 1, "..="));
+                        if !prev_ctor && !next_ctor
+                            && !is_const_pat_name(
+                                &items, &tok_text(src, &toks, q)) {
+                            shadows.push((toks[q].start, extent_end,
+                                          tok_text(src, &toks, q)));
+                        }
+                    }
                 }
             }
             t += 1;
@@ -3714,10 +4162,36 @@ fn r5_transform(src: &[u8], counts: &mut P0Counts, rej: &mut P0Rej, out: &mut Ve
                 continue;
             }
             // let/for binding name, but not a constructor pattern
-            // (`let Real(x) = ..` / `for Real(x) in ..` must rewrite).
-            if (b_eq_str(&prev, "let") || b_eq_str(&prev, "for"))
+            // (`let Real(x) = ..` / `for Real(x) in ..` must rewrite),
+            // and not an impl target: `impl<'a> Piece for Xml<'a>` /
+            // `impl<T> Piece for Wrap<T>` / `impl Piece for Bar where
+            // ..` -- that `for` is the impl header, not a loop binder
+            // (bob cluster 9: 5 Piece targets stayed bare). A binder
+            // pattern also cannot be followed by `<`, so generic /
+            // lifetime targets rewrite even if the header scan below
+            // stops early (const-generic `{ .. }` in the trait path).
+            // Header scan: `impl` before any `{`/`}`/`;` backwards;
+            // a loop `for` always has a body brace or statement `;`
+            // between it and any enclosing impl header.
+            let mut impl_for = false;
+            if b_eq_str(&prev, "for") {
+                let mut q = t - 1;
+                while q > 0 {
+                    q -= 1;
+                    if tok_is(src, &toks, q, "{") || tok_is(src, &toks, q, "}")
+                        || tok_is(src, &toks, q, ";") {
+                        break;
+                    }
+                    if tok_is(src, &toks, q, "impl") {
+                        impl_for = true;
+                        break;
+                    }
+                }
+            }
+            if (b_eq_str(&prev, "let") || (b_eq_str(&prev, "for") && !impl_for))
                 && !(t + 1 < toks.len() && (tok_is(src, &toks, t + 1, "(")
                     || tok_is(src, &toks, t + 1, "{")
+                    || tok_is(src, &toks, t + 1, "<")
                     || tok_is(src, &toks, t + 1, "::"))) {
                 t = first + 1;
                 continue;
@@ -3726,6 +4200,7 @@ fn r5_transform(src: &[u8], counts: &mut P0Counts, rej: &mut P0Rej, out: &mut Ve
             if b_eq_str(&prev, "mut") && t >= 2 && tok_is(src, &toks, t - 2, "let")
                 && !(t + 1 < toks.len() && (tok_is(src, &toks, t + 1, "(")
                     || tok_is(src, &toks, t + 1, "{")
+                    || tok_is(src, &toks, t + 1, "<")
                     || tok_is(src, &toks, t + 1, "::"))) {
                 t = first + 1;
                 continue;
@@ -3745,10 +4220,31 @@ fn r5_transform(src: &[u8], counts: &mut P0Counts, rej: &mut P0Rej, out: &mut Ve
             t = first + 1;
             continue;
         }
-        // struct field / param name: single ident followed by single ':'
+        // struct field / param name: single ident followed by single
+        // ':' -- but not a where-clause bound lhs (`impl Piece for
+        // Bar where Bar: Clone`, `.., Bar: Clone`): that is a type
+        // reference. Backward scan for `where` before any brace/`;`;
+        // field decls/inits and params always have a brace, paren
+        // header or `;` between them and an enclosing `where`, and a
+        // signature's own `where` comes after its params.
         if segs.len() == 1 && seg_end_tok + 1 < toks.len() && tok_is(src, &toks, seg_end_tok + 1, ":") {
-            t = first + 1;
-            continue;
+            let mut in_where = false;
+            let mut q = t;
+            while q > 0 {
+                q -= 1;
+                if tok_is(src, &toks, q, "{") || tok_is(src, &toks, q, "}")
+                    || tok_is(src, &toks, q, ";") {
+                    break;
+                }
+                if tok_is(src, &toks, q, "where") {
+                    in_where = true;
+                    break;
+                }
+            }
+            if !in_where {
+                t = first + 1;
+                continue;
+            }
         }
         // scope at pos
         let mut scope: Vec<u8> = Vec::new();
@@ -3774,13 +4270,22 @@ fn r5_transform(src: &[u8], counts: &mut P0Counts, rej: &mut P0Rej, out: &mut Ve
         }
         // Macro invocation lives in the macro namespace: a local
         // value binding of the same name (`let k = ..` beside
-        // `k!("..")` in bob read.rt) does not shadow it.
+        // `k!("..")` in bob read.rt) does not shadow it. Neither
+        // does it shadow a path qualifier: a value binding cannot
+        // head a `::` path, so `rig::ROOT` / `rig::Quat::one()`
+        // beside `let rig = ..` / `fn track(rig: &Rig)` still
+        // resolve to the module (bob cluster 31), and likewise a
+        // turbofish head `name::<..>`. Only a bare single-segment
+        // value reference is shadowed.
         let macro_inv = seg_end_tok + 2 < toks.len()
             && tok_is(src, &toks, seg_end_tok + 1, "!")
             && (tok_is(src, &toks, seg_end_tok + 2, "(")
                 || tok_is(src, &toks, seg_end_tok + 2, "{")
                 || tok_is(src, &toks, seg_end_tok + 2, "["));
-        if shadowed && !macro_inv && !b_eq_str(&w0, "crate") {
+        let path_head = segs.len() > 1
+            || (seg_end_tok + 1 < toks.len()
+                && tok_is(src, &toks, seg_end_tok + 1, "::"));
+        if shadowed && !macro_inv && !path_head && !b_eq_str(&w0, "crate") {
             t = seg_end_tok + 1;
             continue;
         }
@@ -11028,7 +11533,15 @@ fn p0k_transform(src: &[u8], counts: &mut P0kCounts, rej: &mut P0TfRej,
         let c = src[i];
 
         // ---- array length expr [T; EXPR] / [v; EXPR] with operators ----
-        if c == b';' {
+        // bob-next: DISABLED.  The frontend parser now
+        // evaluates arithmetic array lengths natively
+        // (parse_array_len, rattle_compat).  Hoisting a
+        // top-level alias const broke local consts
+        // ([7; B * 3], vec![..; B * 3] in bob render split)
+        // and consts declared after the alias.  The dead
+        // branch stays for the count field / history;
+        // len_alias now always reports 0.
+        if false && c == b';' {
             let ea = p0t_skip_ws(src, &mask, i + 1);
             // scan to matching ] at depth of this bracket: find ] with
             // no ; { } inside and an operator present
@@ -11713,6 +12226,761 @@ fn p0k_calls_ok(src: &[u8], mask: &[u8], callee: &[u8]) -> bool {
     }
     true
 }
+// ---- generic impl-Fn identity pass (p0by, cluster13) ----
+// Runs after R5 (names already mangled), before p0x.  A generic
+// fn whose only parameter is a closure and whose body is just
+// calling it -- bob math `pub fn by<T>(f: &(impl Fn() -> T +
+// Unconditional)) -> T { f() }`, 10 call sites all `by(&|| ..)`
+// -- is outside the frontend subset (generic fn closure
+// parameter).  Each call `NAME(&|| BODY)` rewrites to
+// `({ let __p0by_N = || BODY; __p0by_N() })`, keeping BODY a
+// closure so `return` / `?` inside it keep closure semantics
+// (bob ops corner returns from the closure; lang at uses `?`),
+// and the definition is dropped.  Nested calls rewrite over
+// successive rounds.  Any other reference to the name (fn
+// value, turbofish, non-closure argument, shadowed binding)
+// rejects loud instead of guessing.
+#[derive(Drop)]
+struct P0byCounts {
+    defs: i64,
+    calls: i64,
+}
+fn p0by_counts_new() -> P0byCounts {
+    P0byCounts { defs: 0, calls: 0 }
+}
+// Collect defs: (name, span_start_byte, span_end_byte).
+fn p0by_collect(src: &[u8], toks: &[P5Tok],
+                defs: &mut Vec<(Vec<u8>, usize, usize)>) {
+    let mut t = 0;
+    while t + 5 < toks.len() {
+        if tok_is(src, toks, t, "fn") && toks[t + 1].kind == 1
+            && tok_is(src, toks, t + 2, "<") && toks[t + 3].kind == 1
+            && tok_is(src, toks, t + 4, ">")
+            && tok_is(src, toks, t + 5, "(") {
+            let name = tok_text(src, toks, t + 1);
+            let tvar = tok_text(src, toks, t + 3);
+            let pclose = p5_match_delim(src, toks, t + 5, toks.len());
+            if pclose != usize::MAX && pclose + 8 < toks.len()
+                && t + 7 < pclose && toks[t + 6].kind == 1
+                && tok_is(src, toks, t + 7, ":") {
+                let param = tok_text(src, toks, t + 6);
+                // type tokens t+8..pclose: single param (no
+                // top-level comma), contains `impl Fn () -> T`,
+                // only borrow/impl/bound tokens otherwise
+                let mut ok = true;
+                let mut has_impl_fn = false;
+                let mut depth = 0i64;
+                let mut q = t + 8;
+                while q < pclose {
+                    if tok_is(src, toks, q, "(")
+                        || tok_is(src, toks, q, "[") {
+                        depth += 1;
+                    } else if tok_is(src, toks, q, ")")
+                        || tok_is(src, toks, q, "]") {
+                        depth -= 1;
+                    } else if depth == 0 && tok_is(src, toks, q, ",") {
+                        ok = false;
+                    }
+                    if q + 5 < pclose
+                        && tok_is(src, toks, q, "impl")
+                        && tok_is(src, toks, q + 1, "Fn")
+                        && tok_is(src, toks, q + 2, "(")
+                        && tok_is(src, toks, q + 3, ")")
+                        && tok_is(src, toks, q + 4, "->")
+                        && b_eq(&tok_text(src, toks, q + 5), &tvar) {
+                        has_impl_fn = true;
+                    }
+                    q += 1;
+                }
+                // `-> T { PARAM () }` exactly after the params
+                if ok && has_impl_fn
+                    && tok_is(src, toks, pclose + 1, "->")
+                    && b_eq(&tok_text(src, toks, pclose + 2), &tvar)
+                    && tok_is(src, toks, pclose + 3, "{")
+                    && b_eq(&tok_text(src, toks, pclose + 4), &param)
+                    && tok_is(src, toks, pclose + 5, "(")
+                    && tok_is(src, toks, pclose + 6, ")")
+                    && tok_is(src, toks, pclose + 7, "}") {
+                    // span start: pub / pub(..) and #[..] attrs
+                    let mut start_tok = t;
+                    if t >= 1 && tok_is(src, toks, t - 1, "pub") {
+                        start_tok = t - 1;
+                    } else if t >= 4 && tok_is(src, toks, t - 1, ")")
+                        && toks[t - 2].kind == 1
+                        && tok_is(src, toks, t - 3, "(")
+                        && tok_is(src, toks, t - 4, "pub") {
+                        start_tok = t - 4;
+                    }
+                    let mut scanning = true;
+                    while scanning && start_tok >= 2
+                        && tok_is(src, toks, start_tok - 1, "]") {
+                        let mut d = 0i64;
+                        let mut r = start_tok - 1;
+                        let mut open = usize::MAX;
+                        while true {
+                            if tok_is(src, toks, r, "]") {
+                                d += 1;
+                            } else if tok_is(src, toks, r, "[") {
+                                d -= 1;
+                                if d == 0 { open = r; break; }
+                            }
+                            if r == 0 { break; }
+                            r -= 1;
+                        }
+                        if open != usize::MAX && open >= 1
+                            && tok_is(src, toks, open - 1, "#") {
+                            start_tok = open - 1;
+                        } else {
+                            scanning = false;
+                        }
+                    }
+                    defs.push((name, toks[start_tok].start,
+                               toks[pclose + 7].end));
+                }
+            }
+        }
+        t += 1;
+    }
+}
+fn p0by_transform(src: &[u8], counts: &mut P0byCounts,
+                  rej: &mut P0Rej, out: &mut Vec<u8>) -> i64 {
+    let mut toks: Vec<P5Tok> = Vec::new();
+    let mut err = P5Err { code: 0, pos: 0 };
+    if p5_tokenize(src, &mut toks, &mut err) != 0 {
+        return p0_reject(rej, src, err.pos, "tokenize failed (p0by)");
+    }
+    let mut defs: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    p0by_collect(src, &toks, &mut defs);
+    if defs.len() == 0 {
+        b_push(out, src);
+        return 0;
+    }
+    if b_contains(src, "__p0by_") {
+        return p0_reject(rej, src, 0,
+            "__p0by_ name collision (p0by)");
+    }
+    // a local binding of the same name would capture the calls
+    let mut t = 0;
+    while t < toks.len() {
+        if tok_is(src, &toks, t, "let") {
+            let mut q = t + 1;
+            if q < toks.len() && tok_is(src, &toks, q, "mut") {
+                q += 1;
+            }
+            if q < toks.len() && toks[q].kind == 1 {
+                let w = tok_text(src, &toks, q);
+                let mut d = 0;
+                while d < defs.len() {
+                    if b_eq(&w, &defs[d].0) {
+                        return p0_reject(rej, src, toks[q].start,
+                            "generic impl-Fn fn name shadowed by a binding (p0by)");
+                    }
+                    d += 1;
+                }
+            }
+        }
+        t += 1;
+    }
+    let mut cur = b_copy(src);
+    let mut round = 0;
+    while round < 16 {
+        round += 1;
+        let mut toks: Vec<P5Tok> = Vec::new();
+        let mut err = P5Err { code: 0, pos: 0 };
+        if p5_tokenize(&cur, &mut toks, &mut err) != 0 {
+            return p0_reject(rej, &cur, err.pos,
+                "tokenize failed (p0by)");
+        }
+        let mut defs: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+        p0by_collect(&cur, &toks, &mut defs);
+        let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        let mut t = 0;
+        while t < toks.len() {
+            if toks[t].kind == 1 {
+                let w = tok_text(&cur, &toks, t);
+                let mut is_def_name = false;
+                let mut d = 0;
+                while d < defs.len() {
+                    if b_eq(&w, &defs[d].0) { is_def_name = true; }
+                    d += 1;
+                }
+                if is_def_name
+                    && !(t > 0 && tok_is(&cur, &toks, t - 1, ".")) {
+                    // inside some def span?
+                    let mut in_def = false;
+                    let mut d = 0;
+                    while d < defs.len() {
+                        if toks[t].start >= defs[d].1
+                            && toks[t].start < defs[d].2 {
+                            in_def = true;
+                        }
+                        d += 1;
+                    }
+                    // qualified other-module path segment: not ours
+                    let mut other_path = false;
+                    let mut span_start = toks[t].start;
+                    if t >= 2 && tok_is(&cur, &toks, t - 1, "::") {
+                        let head = tok_text(&cur, &toks, t - 2);
+                        if b_eq_str(&head, "crate")
+                            || b_eq_str(&head, "self")
+                            || b_eq_str(&head, "super") {
+                            span_start = toks[t - 2].start;
+                        } else {
+                            other_path = true;
+                        }
+                    }
+                    if !in_def && !other_path
+                        && t + 4 < toks.len()
+                        && tok_is(&cur, &toks, t + 1, "(")
+                        && tok_is(&cur, &toks, t + 2, "&")
+                        && tok_is(&cur, &toks, t + 3, "|")
+                        && tok_is(&cur, &toks, t + 4, "|") {
+                        let cclose = p5_match_delim(
+                            &cur, &toks, t + 1, toks.len());
+                        if cclose != usize::MAX && cclose > t + 5 {
+                            // skip if inside an edit already taken
+                            // this round (nested call: next round)
+                            let mut covered = false;
+                            let mut e = 0;
+                            while e < edits.len() {
+                                if span_start >= edits[e].0
+                                    && span_start < edits[e].1 {
+                                    covered = true;
+                                }
+                                e += 1;
+                            }
+                            if !covered {
+                                let mut repl: Vec<u8> = Vec::new();
+                                b_push(&mut repl,
+                                    "({ let __p0by_".as_bytes());
+                                p5_push_usize(&mut repl,
+                                    counts.calls as usize);
+                                b_push(&mut repl, " = || ".as_bytes());
+                                b_push(&mut repl,
+                                    &cur[toks[t + 5].start
+                                         ..toks[cclose - 1].end]);
+                                b_push(&mut repl, "; __p0by_".as_bytes());
+                                p5_push_usize(&mut repl,
+                                    counts.calls as usize);
+                                b_push(&mut repl, "() })".as_bytes());
+                                edits.push((span_start,
+                                            toks[cclose].end, repl));
+                                counts.calls += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            t += 1;
+        }
+        if edits.len() == 0 { break; }
+        let mut next: Vec<u8> = Vec::new();
+        if apply_edits(&cur, &edits, &mut next) != 0 {
+            return p0_reject(rej, &cur, 0,
+                "internal edit overlap (p0by)");
+        }
+        cur = next;
+    }
+    // remaining references reject; then drop the definitions
+    let mut toks: Vec<P5Tok> = Vec::new();
+    let mut err = P5Err { code: 0, pos: 0 };
+    if p5_tokenize(&cur, &mut toks, &mut err) != 0 {
+        return p0_reject(rej, &cur, err.pos, "tokenize failed (p0by)");
+    }
+    let mut defs: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    p0by_collect(&cur, &toks, &mut defs);
+    let mut t = 0;
+    while t < toks.len() {
+        if toks[t].kind == 1 {
+            let w = tok_text(&cur, &toks, t);
+            let mut is_def_name = false;
+            let mut in_def = false;
+            let mut d = 0;
+            while d < defs.len() {
+                if b_eq(&w, &defs[d].0) {
+                    is_def_name = true;
+                    if toks[t].start >= defs[d].1
+                        && toks[t].start < defs[d].2 {
+                        in_def = true;
+                    }
+                }
+                d += 1;
+            }
+            let mut other_path = false;
+            if t >= 2 && tok_is(&cur, &toks, t - 1, "::") {
+                let head = tok_text(&cur, &toks, t - 2);
+                if !b_eq_str(&head, "crate")
+                    && !b_eq_str(&head, "self")
+                    && !b_eq_str(&head, "super") {
+                    other_path = true;
+                }
+            }
+            if is_def_name && !in_def && !other_path
+                && !(t > 0 && tok_is(&cur, &toks, t - 1, ".")) {
+                return p0_reject(rej, &cur, toks[t].start,
+                    "generic impl-Fn fn referenced in unsupported shape (p0by: only NAME(&|| ..) calls)");
+            }
+        }
+        t += 1;
+    }
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut d = 0;
+    while d < defs.len() {
+        edits.push((defs[d].1, defs[d].2, Vec::new()));
+        d += 1;
+    }
+    counts.defs = defs.len() as i64;
+    if apply_edits(&cur, &edits, out) != 0 {
+        return p0_reject(rej, &cur, 0, "internal edit overlap (p0by)");
+    }
+    0
+}
+// ---- p0z clusters 23/25/28/29 pass (2027-01-01, shard6) ----
+// Runs last under --p0 (after R7), so mangled names and helper
+// rewrites are already in place; inserted text uses only the
+// frontend subset (panic!/eprintln! with {}).
+//   * 23/29 core::panicking::abort_at(msg, loc) -> panic!(msg)
+//     for a string-literal msg, else
+//     { eprintln!("{}", msg); panic!("abort") } (one leading &
+//     stripped).  The frontend types abort_at as &ptr, which
+//     poisons never positions (match/if arms, let joins) and
+//     unwrap_or_else(|| abort_at(..)) closures; panic! is
+//     never-typed.  A msg mentioning $ (macro transcriber) is
+//     left verbatim + counted skipped.
+//   * 25 Struct { .., ..Default::default() } ->
+//     ..Struct::default() (struct name = last path segment of
+//     the literal head owning the enclosing brace; frontend
+//     models derive(Default) + struct update, not the bare
+//     Default::default() path).  Unknown head: verbatim+skip.
+//   * 28 for B in A.chain(B2) { BODY } -> two loops, and
+//     for B in R.map(|p| &mut ..) [.into_iter()] { BODY } ->
+//     for p in R { let B = &mut ..; BODY }, only when a chain
+//     side / the map closure produces a borrow (the eager
+//     Vec<&mut T> the frontend cannot push into); plain
+//     iter().chain() and value map() stay verbatim.  A body
+//     with break/continue is left verbatim + counted skipped
+//     (splitting would change its target loop).
+#[derive(Drop)]
+struct P0zCounts {
+    abort_never: i64,
+    default_spread: i64,
+    chain_split: i64,
+    map_inline: i64,
+    skipped: i64,
+}
+fn p0z_counts_new() -> P0zCounts {
+    P0zCounts { abort_never: 0, default_spread: 0, chain_split: 0, map_inline: 0, skipped: 0 }
+}
+fn p0z_push(out: &mut Vec<u8>, a: &[u8]) { p0t_push(out, a); }
+fn p0z_push_str(out: &mut Vec<u8>, s: &str) { p0t_push_str(out, s); }
+
+// Ident at pos (code only); returns end or usize::MAX.
+fn p0z_ident(src: &[u8], mask: &[u8], pos: usize) -> usize {
+    if pos >= src.len() || mask[pos] != 1 || !p0t_is_ident_start(src[pos]) {
+        return usize::MAX;
+    }
+    let mut i = pos + 1;
+    while i < src.len() && mask[i] == 1 && p0t_is_ident(src[i]) { i += 1; }
+    i
+}
+fn p0z_word(src: &[u8], mask: &[u8], pos: usize, w: &str) -> usize {
+    let e = p0z_ident(src, mask, pos);
+    if e != usize::MAX && p0t_eq(&src[pos..e], w) { e } else { usize::MAX }
+}
+// Previous code byte index < pos, or usize::MAX.
+fn p0z_prev(src: &[u8], mask: &[u8], mut pos: usize) -> usize {
+    while pos > 0 {
+        pos -= 1;
+        if mask[pos] == 1 && !p0t_is_ws(src[pos]) { return pos; }
+    }
+    usize::MAX
+}
+fn p0z_has_dollar(src: &[u8], mask: &[u8], a: usize, b: usize) -> bool {
+    let mut i = a;
+    while i < b {
+        if mask[i] == 1 && src[i] == b'$' { return true; }
+        i += 1;
+    }
+    false
+}
+fn p0z_has_word(src: &[u8], mask: &[u8], a: usize, b: usize, w: &str) -> bool {
+    let mut i = a;
+    while i < b {
+        if mask[i] == 1 && p0t_is_ident_start(src[i])
+            && (i == 0 || !p0t_is_ident(src[i - 1])) {
+            let e = p0z_ident(src, mask, i);
+            if e != usize::MAX && e <= b && p0t_eq(&src[i..e], w) { return true; }
+            i = if e == usize::MAX { i + 1 } else { e };
+        } else { i += 1; }
+    }
+    false
+}
+
+// Struct-literal head name owning the brace that encloses pos:
+// scan back over balanced closers to the unmatched '{', then
+// take the last path segment before it (skipping <...>).
+// Returns (name_a, name_b) or (MAX, MAX).
+fn p0z_enclosing_head(src: &[u8], mask: &[u8], pos: usize) -> (usize, usize) {
+    let mut depth = 0i64;
+    let mut i = pos;
+    let mut open = usize::MAX;
+    while i > 0 {
+        i -= 1;
+        if mask[i] != 1 { continue; }
+        let c = src[i];
+        if c == b'}' || c == b']' || c == b')' { depth += 1; }
+        else if c == b'{' || c == b'[' || c == b'(' {
+            if depth == 0 {
+                if c == b'{' { open = i; }
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    if open == usize::MAX { return (usize::MAX, usize::MAX); }
+    let mut j = p0z_prev(src, mask, open);
+    if j == usize::MAX { return (usize::MAX, usize::MAX); }
+    if src[j] == b'>' {
+        // generic args Name<T> { .. }: scan back over angles
+        let mut d = 0i64;
+        let mut ok = false;
+        while j != usize::MAX {
+            if src[j] == b'>' { d += 1; }
+            else if src[j] == b'<' {
+                d -= 1;
+                if d == 0 { ok = true; break; }
+            }
+            if j == 0 { break; }
+            j = p0z_prev(src, mask, j);
+        }
+        if !ok || j == 0 { return (usize::MAX, usize::MAX); }
+        j = p0z_prev(src, mask, j);
+        if j == usize::MAX { return (usize::MAX, usize::MAX); }
+    }
+    if !p0t_is_ident(src[j]) { return (usize::MAX, usize::MAX); }
+    let b = j + 1;
+    let mut a = j;
+    while a > 0 && mask[a - 1] == 1 && p0t_is_ident(src[a - 1]) { a -= 1; }
+    let name = &src[a..b];
+    let kws = ["if", "else", "match", "while", "for", "loop", "fn", "impl",
+        "trait", "struct", "enum", "mod", "unsafe", "move", "return"];
+    let mut k = 0;
+    while k < kws.len() {
+        if p0t_eq(name, kws[k]) { return (usize::MAX, usize::MAX); }
+        k += 1;
+    }
+    (a, b)
+}
+
+// Top-level (depth 0) `.name(` in src[a..b]; returns dot pos.
+fn p0z_top_method(src: &[u8], mask: &[u8], a: usize, b: usize, name: &str) -> usize {
+    let mut depth = 0i64;
+    let mut i = a;
+    while i < b {
+        if mask[i] == 1 {
+            let c = src[i];
+            if c == b'(' || c == b'[' || c == b'{' { depth += 1; }
+            else if c == b')' || c == b']' || c == b'}' { depth -= 1; }
+            else if depth == 0 && c == b'.' && i + 1 < b
+                && !(i + 1 < b && src[i + 1] == b'.') {
+                let e = p0z_word(src, mask, i + 1, name);
+                if e != usize::MAX {
+                    let p = p0t_skip_ws(src, mask, e);
+                    if p < b && src[p] == b'(' { return i; }
+                }
+            }
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+// Does head src[a..b] contain a borrow-producing .map closure?
+fn p0z_map_borrow(src: &[u8], mask: &[u8], a: usize, b: usize) -> bool {
+    let dot = p0z_top_method(src, mask, a, b, "map");
+    if dot == usize::MAX { return false; }
+    let mut i = dot;
+    while i < b {
+        if mask[i] == 1 && src[i] == b'&' { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Emit one desugared loop for head src[ha..hb] (already known
+// chain/map-borrow shape or a plain side of a split chain).
+fn p0z_emit_loop(src: &[u8], mask: &[u8], binder: &[u8],
+                 ha: usize, hb: usize, body: &[u8],
+                 counts: &mut P0zCounts, rej: &mut P0Rej,
+                 out: &mut Vec<u8>, depth: i64) -> i64 {
+    let (ha, hb) = p0t_trim(src, ha, hb);
+    // chain split (first top-level .chain()
+    let dot = p0z_top_method(src, mask, ha, hb, "chain");
+    if dot != usize::MAX {
+        let open = p0t_skip_ws(src, mask, dot + 6);
+        // open is at '(' (dot+1..dot+6 = "chain")
+        let close = p0t_match_delim(src, mask, open);
+        if close != usize::MAX {
+            let (ta, tb) = p0t_trim(src, close + 1, hb);
+            if ta >= tb {
+                counts.chain_split += 1;
+                let rc = p0z_emit_loop(src, mask, binder, ha, dot, body, counts, rej, out, depth + 1);
+                if rc != 0 { return rc; }
+                return p0z_emit_loop(src, mask, binder, open + 1, close, body, counts, rej, out, depth + 1);
+            }
+        }
+    }
+    // map-borrow inline: R.map(|p| EXPR) [.into_iter()]
+    let mdot = p0z_top_method(src, mask, ha, hb, "map");
+    if mdot != usize::MAX && p0z_map_borrow(src, mask, ha, hb) {
+        let open = p0t_skip_ws(src, mask, mdot + 4);
+        let close = p0t_match_delim(src, mask, open);
+        if close != usize::MAX {
+            let (ta, tb) = p0t_trim(src, close + 1, hb);
+            let tail_ok = ta >= tb
+                || p0t_eq(&src[ta..tb], ".into_iter()");
+            if tail_ok {
+                // closure |param| body inside (open, close)
+                let (ca, cb) = p0t_trim(src, open + 1, close);
+                if ca < cb && src[ca] == b'|' {
+                    // find closing '|' of the parameter list
+                    let mut i = ca + 1;
+                    let mut pend = usize::MAX;
+                    let mut d = 0i64;
+                    while i < cb {
+                        if mask[i] == 1 {
+                            let c = src[i];
+                            if c == b'(' || c == b'[' || c == b'<' { d += 1; }
+                            else if c == b')' || c == b']' || c == b'>' { d -= 1; }
+                            else if c == b'|' && d == 0 { pend = i; break; }
+                        }
+                        i += 1;
+                    }
+                    if pend != usize::MAX {
+                        let (pa, pb) = p0t_trim(src, ca + 1, pend);
+                        let (ea, eb) = p0t_trim(src, pend + 1, cb);
+                        // closure body must be a plain expression
+                        // (a block body keeps eager semantics:
+                        // leave the whole loop verbatim upstream)
+                        if ea < eb && src[ea] != b'{' && pa < pb {
+                            counts.map_inline += 1;
+                            p0z_push_str(out, "for __rt2sa_p0z_e in ");
+                            // receiver head may itself need the
+                            // transform (nested abort/default)
+                            let mut recv: Vec<u8> = Vec::new();
+                            let rc = p0z_range(src, mask, ha, mdot, counts, rej, &mut recv, depth + 1);
+                            if rc != 0 { return rc; }
+                            p0z_push(out, &recv);
+                            p0z_push_str(out, " { let ");
+                            p0z_push(out, &src[pa..pb]);
+                            p0z_push_str(out, " = __rt2sa_p0z_e; let ");
+                            p0z_push(out, binder);
+                            p0z_push_str(out, " = ");
+                            let mut expr: Vec<u8> = Vec::new();
+                            let rc2 = p0z_range(src, mask, ea, eb, counts, rej, &mut expr, depth + 1);
+                            if rc2 != 0 { return rc2; }
+                            p0z_push(out, &expr);
+                            p0z_push_str(out, "; ");
+                            p0z_push(out, body);
+                            p0z_push_str(out, " }\n");
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // plain side: verbatim head (transformed), duplicated body
+    p0z_push_str(out, "for ");
+    p0z_push(out, binder);
+    p0z_push_str(out, " in ");
+    let mut head: Vec<u8> = Vec::new();
+    let rc = p0z_range(src, mask, ha, hb, counts, rej, &mut head, depth + 1);
+    if rc != 0 { return rc; }
+    p0z_push(out, &head);
+    p0z_push_str(out, " { ");
+    p0z_push(out, body);
+    p0z_push_str(out, " }\n");
+    0
+}
+
+// Transform src[a..b] into out.  Returns 0 or reject code.
+fn p0z_range(src: &[u8], mask: &[u8], a: usize, b: usize,
+             counts: &mut P0zCounts, rej: &mut P0Rej,
+             out: &mut Vec<u8>, depth: i64) -> i64 {
+    if depth > 32 {
+        return p0_reject(rej, src, a, "p0z nesting too deep (clusters 23/25/28/29)");
+    }
+    let mut i = a;
+    while i < b {
+        if mask[i] != 1 || !p0t_is_ident_start(src[i])
+            || (i > 0 && p0t_is_ident(src[i - 1]) && mask[i - 1] == 1) {
+            // `..Default::default()` starts with '.', not ident
+            if mask[i] == 1 && src[i] == b'.' && i + 1 < b && src[i + 1] == b'.' {
+                let p = p0t_skip_ws(src, mask, i + 2);
+                let e1 = p0z_word(src, mask, p, "Default");
+                if e1 != usize::MAX {
+                    let q = p0t_skip_ws(src, mask, e1);
+                    if q + 1 < b && src[q] == b':' && src[q + 1] == b':' {
+                        let r = p0t_skip_ws(src, mask, q + 2);
+                        let e2 = p0z_word(src, mask, r, "default");
+                        if e2 != usize::MAX {
+                            let s = p0t_skip_ws(src, mask, e2);
+                            if s + 1 < b && src[s] == b'(' && src[s + 1] == b')' {
+                                let (na, nb) = p0z_enclosing_head(src, mask, i);
+                                if na != usize::MAX {
+                                    counts.default_spread += 1;
+                                    p0z_push_str(out, "..");
+                                    p0z_push(out, &src[na..nb]);
+                                    p0z_push_str(out, "::default()");
+                                    i = s + 2;
+                                    continue;
+                                }
+                                counts.skipped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(src[i]);
+            i += 1;
+            continue;
+        }
+        let e = p0z_ident(src, mask, i);
+        // 23/29: core::panicking::abort_at(msg, loc)
+        if p0t_eq(&src[i..e], "core") {
+            let mut p = p0t_skip_ws(src, mask, e);
+            let mut ok = false;
+            let mut open = usize::MAX;
+            if p + 1 < b && src[p] == b':' && src[p + 1] == b':' {
+                p = p0t_skip_ws(src, mask, p + 2);
+                let e2 = p0z_word(src, mask, p, "panicking");
+                if e2 != usize::MAX {
+                    p = p0t_skip_ws(src, mask, e2);
+                    if p + 1 < b && src[p] == b':' && src[p + 1] == b':' {
+                        p = p0t_skip_ws(src, mask, p + 2);
+                        let e3 = p0z_word(src, mask, p, "abort_at");
+                        if e3 != usize::MAX {
+                            p = p0t_skip_ws(src, mask, e3);
+                            if p < b && src[p] == b'(' { ok = true; open = p; }
+                        }
+                    }
+                }
+            }
+            if ok {
+                let close = p0t_match_delim(src, mask, open);
+                if close == usize::MAX || close >= b && b < src.len() {
+                    // unbalanced within range: leave verbatim
+                    counts.skipped += 1;
+                } else {
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    p0t_split_args(src, mask, open + 1, close, &mut ranges);
+                    if ranges.len() >= 1 {
+                        let (ma, mb) = p0t_trim(src, ranges[0].0, ranges[0].1);
+                        if p0z_has_dollar(src, mask, ma, mb) {
+                            counts.skipped += 1;
+                        } else {
+                            counts.abort_never += 1;
+                            let is_lit = ma < mb
+                                && (src[ma] == b'"'
+                                    || (src[ma] == b'r' && ma + 1 < mb
+                                        && (src[ma + 1] == b'"' || src[ma + 1] == b'#')));
+                            if is_lit {
+                                // block-wrapped: a bare panic! as
+                                // an unwrap_or_else closure body
+                                // fails frontend closure typing
+                                // (cluster29), the block form is
+                                // never-typed everywhere.
+                                p0z_push_str(out, "{ panic!(");
+                                p0z_push(out, &src[ma..mb]);
+                                p0z_push_str(out, ") }");
+                            } else {
+                                let (mut ma2, mb2) = (ma, mb);
+                                if ma2 < mb2 && src[ma2] == b'&' {
+                                    ma2 = p0t_skip_ws(src, mask, ma2 + 1);
+                                }
+                                p0z_push_str(out, "{ eprintln!(\"{}\", ");
+                                let mut msg: Vec<u8> = Vec::new();
+                                let rc = p0z_range(src, mask, ma2, mb2, counts, rej, &mut msg, depth + 1);
+                                if rc != 0 { return rc; }
+                                p0z_push(out, &msg);
+                                p0z_push_str(out, "); panic!(\"abort\") }");
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                    } else {
+                        counts.skipped += 1;
+                    }
+                }
+            }
+        }
+        // 28: for BINDER in HEAD { BODY }
+        if p0t_eq(&src[i..e], "for") {
+            // find top-level `in` then body '{' with a simple head
+            let mut j = e;
+            let mut in_pos = usize::MAX;
+            let mut d = 0i64;
+            while j < b {
+                if mask[j] == 1 {
+                    let c = src[j];
+                    if c == b'(' || c == b'[' { d += 1; }
+                    else if c == b')' || c == b']' { d -= 1; }
+                    else if d == 0 && c == b'{' { break; }
+                    else if d == 0 && c == b';' { break; }
+                    else if d == 0 && p0t_is_ident_start(c)
+                        && (j == 0 || !p0t_is_ident(src[j - 1])) {
+                        let we = p0z_ident(src, mask, j);
+                        if we != usize::MAX && p0t_eq(&src[j..we], "in")
+                            && in_pos == usize::MAX {
+                            in_pos = j;
+                            j = we;
+                            continue;
+                        }
+                        if we != usize::MAX { j = we; continue; }
+                    }
+                }
+                j += 1;
+            }
+            if in_pos != usize::MAX && j < b && src[j] == b'{' {
+                let ha = in_pos + 2;
+                let hb = j;
+                let body_close = p0t_match_delim(src, mask, j);
+                if body_close != usize::MAX && body_close < b {
+                    let chain_dot = p0z_top_method(src, mask, ha, hb, "chain");
+                    let need = p0z_map_borrow(src, mask, ha, hb)
+                        && (chain_dot != usize::MAX
+                            || p0z_top_method(src, mask, ha, hb, "map") != usize::MAX);
+                    if need {
+                        if p0z_has_word(src, mask, j + 1, body_close, "break")
+                            || p0z_has_word(src, mask, j + 1, body_close, "continue") {
+                            counts.skipped += 1;
+                        } else {
+                            let (ba, bb) = p0t_trim(src, e, in_pos);
+                            let binder = p0t_dup(&src[ba..bb]);
+                            let mut body: Vec<u8> = Vec::new();
+                            let rc = p0z_range(src, mask, j + 1, body_close, counts, rej, &mut body, depth + 1);
+                            if rc != 0 { return rc; }
+                            let rc2 = p0z_emit_loop(src, mask, &binder, ha, hb, &body, counts, rej, out, depth + 1);
+                            if rc2 != 0 { return rc2; }
+                            i = body_close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        p0z_push(out, &src[i..e]);
+        i = e;
+    }
+    0
+}
+
+fn p0z_transform(src: &[u8], counts: &mut P0zCounts, rej: &mut P0Rej,
+                 out: &mut Vec<u8>) -> i64 {
+    let mask = p0t_mask(src);
+    p0z_range(src, &mask, 0, src.len(), counts, rej, out, 0)
+}
+
 pub fn main() {
     let mut args: Vec<String> = Vec::new();
     for a in env::args() {
@@ -11843,6 +13111,8 @@ pub fn main() {
     let mut xcounts = p0x_counts_new();
     let mut ccounts = p0c_counts_new();
     let mut kcounts = p0k_counts_new();
+    let mut zcounts = p0z_counts_new();
+    let mut bycounts = p0by_counts_new();
     let mut helpers: Vec<u8> = Vec::new();
     let mut tf_helpers: Vec<u8> = Vec::new();
     let mut k_helpers: Vec<u8> = Vec::new();
@@ -11869,8 +13139,14 @@ pub fn main() {
             process::exit(1);
         }
         rej = P0Rej { line: 0, msg: Vec::new() };
+        let mut stage_by: Vec<u8> = Vec::new();
+        if p0by_transform(&stage1, &mut bycounts, &mut rej, &mut stage_by) != 0 {
+            eprintln!("rt2sla: P0-REJECT {}:{}: {}", inp, rej.line, String::from_utf8_lossy(&rej.msg));
+            process::exit(1);
+        }
+        rej = P0Rej { line: 0, msg: Vec::new() };
         let mut stage_x: Vec<u8> = Vec::new();
-        if p0x_transform(&stage1, &mut xcounts, &mut rej, &mut stage_x) != 0 {
+        if p0x_transform(&stage_by, &mut xcounts, &mut rej, &mut stage_x) != 0 {
             eprintln!("rt2sla: P0-REJECT {}:{}: {}", inp, rej.line, String::from_utf8_lossy(&rej.msg));
             process::exit(1);
         }
@@ -11922,7 +13198,13 @@ pub fn main() {
             eprintln!("rt2sla: P0-REJECT {}:{}: {}", inp, rej.line, String::from_utf8_lossy(&rej.msg));
             process::exit(1);
         }
-        body = stage3;
+        rej = P0Rej { line: 0, msg: Vec::new() };
+        let mut stage_z: Vec<u8> = Vec::new();
+        if p0z_transform(&stage3, &mut zcounts, &mut rej, &mut stage_z) != 0 {
+            eprintln!("rt2sla: P0-REJECT {}:{}: {}", inp, rej.line, String::from_utf8_lossy(&rej.msg));
+            process::exit(1);
+        }
+        body = stage_z;
     }
     let mut out: Vec<u8> = Vec::new();
     if p0 || !has_compat {
@@ -11963,7 +13245,7 @@ pub fn main() {
     );
     if p0 {
         eprintln!(
-            "rt2sla: p0 hashmap_deannot={} unhandled_candidates={} flattened_mods={} hoisted_items={} deleted_uses={} rewritten_refs={} filter_into_iter={} filter_ambiguous={} filter_option_skipped={} filter_unsupported_next={} r7_rewrites={} r7_native={} b6_skipped={} ensures_semi={} display_dropped={} display_use_dropped={} macro_qrep={} nested_hoisted={} hm_deannot_ext={} hm_index_read={} hm_index_assign={} hm_index_compound={} hm_match_get={} hm_key_encoded={} hm_val_encoded={} hm_bt_switched={} hm_set_contains_native={} hm_ambiguous={} turbo_stripped={} turbo_single={} collect_stripped={} parse_rewrites={} default_rewrites={} fmt_macros={} fmt_placeholders={} write_rewrites={} panic_rewrites={} r8_coercion={} r8_flat_map={} r8_for_each={} r8_enumerate={} r8_letbound={} r8_ambiguous={} r8_option_skipped={} pool_dropped={} ghost_dropped={} abort_rewrites={} simd_alias_rewrites={} first_char_rewrites={} next_bytes_rewrites={} closure_block_rewrites={} utf8_unchecked_rewrites={} glob_binds={} glob_shadowed={} glob_private_skipped={} glob_ambiguous={} reexport_binds={} as_chunks={} as_chunks_mut={} as_chunks_rem={} as_chunks_for={} first_chunk={} first_chunk_mut={} last_chunk_pass={} len_alias={} sig_rewrites={} range_contains={}",
+            "rt2sla: p0 hashmap_deannot={} unhandled_candidates={} flattened_mods={} hoisted_items={} deleted_uses={} rewritten_refs={} filter_into_iter={} filter_ambiguous={} filter_option_skipped={} filter_unsupported_next={} r7_rewrites={} r7_native={} b6_skipped={} ensures_semi={} display_dropped={} display_use_dropped={} macro_qrep={} nested_hoisted={} hm_deannot_ext={} hm_index_read={} hm_index_assign={} hm_index_compound={} hm_match_get={} hm_key_encoded={} hm_val_encoded={} hm_bt_switched={} hm_set_contains_native={} hm_ambiguous={} turbo_stripped={} turbo_single={} collect_stripped={} parse_rewrites={} default_rewrites={} fmt_macros={} fmt_placeholders={} write_rewrites={} panic_rewrites={} r8_coercion={} r8_flat_map={} r8_for_each={} r8_enumerate={} r8_letbound={} r8_ambiguous={} r8_option_skipped={} pool_dropped={} ghost_dropped={} abort_rewrites={} simd_alias_rewrites={} first_char_rewrites={} next_bytes_rewrites={} closure_block_rewrites={} utf8_unchecked_rewrites={} glob_binds={} glob_shadowed={} glob_private_skipped={} glob_ambiguous={} reexport_binds={} as_chunks={} as_chunks_mut={} as_chunks_rem={} as_chunks_for={} first_chunk={} first_chunk_mut={} last_chunk_pass={} len_alias={} sig_rewrites={} range_contains={} by_defs={} by_calls={} abort_never={} default_spread={} chain_split={} map_inline={} p0z_skipped={}",
             p0_rewrites, p0_unhandled, counts.flattened_mods, counts.hoisted_items,
             counts.deleted_uses, counts.rewritten_refs, fcounts.inserted,
             fcounts.ambiguous, fcounts.option_skipped, fcounts.unsupported_next,
@@ -11988,8 +13270,14 @@ pub fn main() {
             counts.reexport_binds,
             kcounts.as_chunks, kcounts.as_chunks_mut, kcounts.as_chunks_rem,
             kcounts.as_chunks_for, kcounts.first_chunk, kcounts.first_chunk_mut,
-            kcounts.last_chunk_pass, kcounts.len_alias, kcounts.sig_rewrites, kcounts.range_contains
+            kcounts.last_chunk_pass, kcounts.len_alias, kcounts.sig_rewrites, kcounts.range_contains,
+            bycounts.defs, bycounts.calls,
+            zcounts.abort_never, zcounts.default_spread, zcounts.chain_split,
+            zcounts.map_inline, zcounts.skipped
         );
+        if zcounts.skipped > 0 {
+            eprintln!("rt2sla: p0-WARN p0z_skipped={} abort_at/Default-spread/for-chain shapes left verbatim", zcounts.skipped);
+        }
         if fcounts.ambiguous > 0 {
             eprintln!("rt2sla: p0-WARN filter_ambiguous={} left verbatim (unknown receiver)", fcounts.ambiguous);
         }

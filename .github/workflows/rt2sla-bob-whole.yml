@@ -1,24 +1,36 @@
-# rt2sla whole-bob CI (DRAFT, chunks shard8 2027-01-01; NOT pushed).
-# Supersedes work/full/shard8/rt2sla-bob-probe.yml: assemble.sh prereq is
-# gone (assemble_rt now exists), translator is 11,078 lines, frontend
-# needs the three local patches, regression fixtures are pinned.
-# Host: layola13/ocaml-sa probe branch (probe/sart-whole-20270101 shape,
-# sla-gate workflow pattern, ci-gate-2/ci-b1-3 readings), tag trigger only.
-# Pins: sla-frontend 37e8404 + patches, sart cc0653a (layola13/ocaml-sci),
-# rattle prebuilt 3237c1496 + stdlib from anthropics/rattle library,
-# bob Bndrwe/bob 7f6ec91 (31 files/38,332 lines excl. main.rt).
+# rt2sla whole-bob CI tag b (DRAFT, bob-oom shard7 2027-01-01; NOT pushed).
+# Tag a = rt2sla-bob-whole-20270101a at bb63d09 (run 53140666138 success,
+# but BOB_FRONTEND_RC=1 Mutex field3 wall; frontend/sart/fixture cmp were
+# readings only). Tag b delta vs tag a:
+#   translator main.rt 12,009 -> 13,297 lines (sha256 027ecbe1...c7a9);
+#     assemble.rt / sa_utf8.rt / hello2.rt / accept.rt byte-identical.
+#   frontend: ONE cumulative patch 37e8404 -> production tree
+#     (7 files, +3131/-295; sha256 b9509f5f...30e1) replacing the tag-a
+#     sequence consteval,clusters,b1,chunks. The named sequence extended
+#     with maybenan,mutex-fill,cl2-shard6,shard6b applies clean but does
+#     NOT reproduce the production tree (residual ~1537 diff lines:
+#     cluster6 mono/lower, swizzle static_ty, integrator rounds), so it
+#     is provenance only; see work/bob-oom/shard7/REPORT.md. Expected
+#     test_sla 1869 passed / 0 failed (tag a: 1858/0).
+#   bob chain now links locally (8,190,760B, version ok) but --help and
+#     noargs OOM at the default 256MiB SA heap arena; the bob-oom fix
+#     must land in translator/frontend (or SA_HEAP_MB set explicitly in
+#     the frontend step below and recorded) before tag b can green.
+#   Hard gates flipped: BOB_FRONTEND/SART/LINK/ORACLE_BUILD rc and
+#     help/version/spec/noargs stdout+stderr cmp vs rattle oracle.
+# Pins: sla-frontend 37e8404 + cumulative patch, sart cc0653a
+# (layola13/ocaml-sci), rattle prebuilt 3237c1496 + stdlib from
+# anthropics/rattle library, bob Bndrwe/bob 7f6ec91.
 # No proof anywhere (--unproved). No Python of ours; the only .py is
 # sart's own scripts/sart_build.py, inherited from the sla-gate pattern.
 #
 # INTEGRATOR PREREQUISITES on the probe branch (fail loud, never skip):
 #   probe-rt2sa/main.rt assemble.rt sa_utf8.rt   rt2sla_rt/ sources
-#   probe-rt2sa/frontend-consteval.patch         apply order = ci-b1-3:
-#   probe-rt2sa/frontend-clusters.patch          consteval, clusters, b1
-#   probe-rt2sa/frontend-b1.patch
-#   probe-rt2sa/compare94/compare.sh + corpus    work/rt_shard2/compare.sh
-#     + hello*.rt shard1..8/*.rt (94) + rt2sla    OCaml baseline binary
+#   probe-rt2sa/frontend-cumulative-37e8404-to-prod.patch
 #   probe-rt2sa/hello2.rt accept.rt              regression fixtures
-# Until those land this workflow is a draft only. Do not push from shard8.
+# Regenerate the cumulative patch + main.rt copy at push time if the
+# production tree / translator moved after 2027-01-01 15:01 UTC, and
+# re-run the apply-check; do not push stale shas.
 name: rt2sla-bob-whole
 
 on:
@@ -55,8 +67,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gate/logs"
           echo "PROBE_SHA=$(git rev-parse HEAD)" > "$RUNNER_TEMP/gate/readings.env"
           for f in probe-rt2sa/main.rt probe-rt2sa/assemble.rt \
-                   probe-rt2sa/sa_utf8.rt probe-rt2sa/frontend-consteval.patch \
-                   probe-rt2sa/frontend-clusters.patch probe-rt2sa/frontend-b1.patch probe-rt2sa/frontend-chunks.patch \
+                   probe-rt2sa/sa_utf8.rt \
+                   probe-rt2sa/frontend-cumulative-37e8404-to-prod.patch \
                    probe-rt2sa/hello2.rt probe-rt2sa/accept.rt; do
             if [ ! -f "$f" ]; then
               echo "MISSING_PREREQ=$f" >> "$RUNNER_TEMP/gate/readings.env"
@@ -85,18 +97,26 @@ jobs:
           echo "BOB_FILES=$(ls "$B/bob/src"/*.rt "$B/bob/src/render/draw.rt" | wc -l)" >> "$B/readings.env"
           echo "BOB_LINES=$(cat "$B/bob/src"/*.rt "$B/bob/src/render/draw.rt" | wc -l)" >> "$B/readings.env"
 
-      - name: sla-frontend 37e8404 + 3 patches, dune build, test_sla
+      - name: sla-frontend 37e8404 + cumulative patch, dune build, test_sla
         run: |
           set +e; set -uo pipefail
           B="$RUNNER_TEMP/gate"
           git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/sla"
           git -C "$B/sla" checkout "$SLA_SHA"
-          for p in frontend-consteval frontend-clusters frontend-b1 frontend-chunks; do
+          # Tag b: single cumulative patch (see header). APPLY_* keys are
+          # readings; a failed apply surfaces via DUNE_BUILD/test_sla rc.
+          for p in frontend-cumulative-37e8404-to-prod; do
             git -C "$B/sla" apply --check "$GITHUB_WORKSPACE/probe-rt2sa/$p.patch"
             echo "APPLY_CHECK_$p=$?" >> "$B/readings.env"
             git -C "$B/sla" apply "$GITHUB_WORKSPACE/probe-rt2sa/$p.patch"
             echo "APPLY_$p=$?" >> "$B/readings.env"
           done
+          git -C "$B/sla" diff --stat | tail -1 \
+            | sed 's/^/FRONTEND_DIFFSTAT=/' >> "$B/readings.env" || true
+          # SA heap arena is a frontend build-time size (emit_asm
+          # SA_HEAP_MB, default 256). Record it; raising it to pass the
+          # help gate must be an explicit edit here, never silent.
+          echo "SA_HEAP_MB=${SA_HEAP_MB:-unset-default-256}" >> "$B/readings.env"
           start=$(date +%s)
           (cd "$B/sla" && dune build -j 2) > "$B/logs/dune-build.log" 2>&1
           echo "DUNE_BUILD_RC=$?" >> "$B/readings.env"
@@ -226,13 +246,15 @@ jobs:
           set +e; set -uo pipefail
           B="$RUNNER_TEMP/gate"; L="$B/logs"
           # Per-stage, not chain(): whole-crate stage rc/wall/RSS are the
-          # readings. Input is the real crate root; assemble_rt inlines
+          # readings. time -o keeps stage stderr in the .log (tag a sent
+          # it to .time, so the error census read an empty log = 0).
+          # Input is the real crate root; assemble_rt inlines
           # file mods + external kernel (../kernel/src/lib.rt), pool is
           # dropped+counted by the translator (pool_dropped in counts).
           start=$(date +%s)
-          timeout 900 /usr/bin/time -v "$B/assemble_rt" \
+          timeout 900 /usr/bin/time -v -o "$L/bob-assemble.time" "$B/assemble_rt" \
             "$B/bob/src/main.rt" "$B/bob_all.assembled.rt" \
-            > "$L/bob-assemble.log" 2> "$L/bob-assemble.time"
+            > "$L/bob-assemble.log" 2>&1
           echo "BOB_ASSEMBLE_RC=$?" >> "$B/readings.env"
           echo "BOB_ASSEMBLE_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
           cat "$L/bob-assemble.log"
@@ -241,9 +263,9 @@ jobs:
             echo "BOB_ASSEMBLED_LINES=$(wc -l < "$B/bob_all.assembled.rt")" >> "$B/readings.env"
             echo "BOB_ASSEMBLED_BYTES=$(wc -c < "$B/bob_all.assembled.rt")" >> "$B/readings.env"; }
           start=$(date +%s)
-          timeout 900 /usr/bin/time -v "$B/rt2sla_rt" \
+          timeout 900 /usr/bin/time -v -o "$L/bob-translate.time" "$B/rt2sla_rt" \
             "$B/bob_all.assembled.rt" "$B/bob_all.sla" --p0 \
-            > "$L/bob-translate.log" 2> "$L/bob-translate.time"
+            > "$L/bob-translate.log" 2>&1
           echo "BOB_TRANSLATE_RC=$?" >> "$B/readings.env"
           echo "BOB_TRANSLATE_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
           cat "$L/bob-translate.log"
@@ -251,10 +273,10 @@ jobs:
           [ -f "$B/bob_all.sla" ] && \
             echo "BOB_SLA_BYTES=$(wc -c < "$B/bob_all.sla")" >> "$B/readings.env"
           start=$(date +%s)
-          timeout 1800 /usr/bin/time -v \
+          timeout 1800 /usr/bin/time -v -o "$L/bob-frontend.time" \
             "$B/sla/_build/default/bin/main.exe" build "$B/bob_all.sla" \
             --dump-sa -o "$B/bob_all.frontend_bin" \
-            > "$L/bob-frontend.log" 2> "$L/bob-frontend.time"
+            > "$L/bob-frontend.log" 2>&1
           echo "BOB_FRONTEND_RC=$?" >> "$B/readings.env"
           echo "BOB_FRONTEND_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
           grep -E 'Maximum resident|Elapsed' "$L/bob-frontend.time" || true
@@ -272,9 +294,9 @@ jobs:
             echo "BOB_SAUTF8_RC=$?" >> "$B/readings.env"
             cat "$L/bob-sautf8.log"; mv "$B/bob_all.sa.esc" "$B/bob_all.sa"
             start=$(date +%s)
-            timeout 1800 /usr/bin/time -v "$B/sart-build/bin/sa-cold" build-asm \
+            timeout 1800 /usr/bin/time -v -o "$L/bob-sart.time" "$B/sart-build/bin/sa-cold" build-asm \
               "$B/bob_all.sa" -o "$B/bob_all.s" \
-              > "$L/bob-sart.log" 2> "$L/bob-sart.time"
+              > "$L/bob-sart.log" 2>&1
             echo "BOB_SART_RC=$?" >> "$B/readings.env"
             echo "BOB_SART_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
             grep -E 'Maximum resident|Elapsed' "$L/bob-sart.time" || true
@@ -291,14 +313,11 @@ jobs:
           set +e; set -uo pipefail
           B="$RUNNER_TEMP/gate"; P="$B/pre_std"; L="$B/logs"
           # Oracle = same bob sources compiled by rattle itself.
-          # bazel shape: deps //heap:pool (const_eval, sliced,
-          # needs_type_depth=4) + //kernel + std. The CLI flags for
-          # pool's bazel attrs are UNVERIFIED: this step is a loud
-          # attempt, rc recorded; if it fails, oracle compare is
-          # skipped-with-reading, never faked. Integrator: pin the
-          # exact oracle recipe (or a bob_rt artifact) once green.
+          # bazel shape: deps //heap:pool + //kernel + std. Recipe
+          # verified in tag a (oracle build rc0, 1,823,296B,
+          # help/version/spec rc0); tag b hard-gates it.
           start=$(date +%s)
-          timeout 1800 /usr/bin/time -v "$RATTLE_BIN" build \
+          timeout 1800 /usr/bin/time -v -o "$L/bob-oracle-build.time" "$RATTLE_BIN" build \
             --crate-name bob --output "$B/bob_oracle" --unproved \
             --library-crates core,os,global,access,alloc,heap,std \
             core="$P/core.rti" os="$P/os.rti,core" global="$P/global.rti,core" \
@@ -308,17 +327,21 @@ jobs:
             pool="$B/bob/heap/src/lib.rt,core,os,global,access,alloc,heap,std" \
             kernel="$B/bob/kernel/src/lib.rt,core,os,global,access,alloc,heap,std" \
             bob="$B/bob/src/main.rt,core,os,global,access,alloc,heap,std,pool,kernel" \
-            > "$L/bob-oracle-build.log" 2> "$L/bob-oracle-build.time"
+            > "$L/bob-oracle-build.log" 2>&1
           echo "BOB_ORACLE_BUILD_RC=$?" >> "$B/readings.env"
           echo "BOB_ORACLE_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
           tail -20 "$L/bob-oracle-build.log"
           [ -x "$B/bob_oracle" ] && \
             echo "BOB_ORACLE_BYTES=$(wc -c < "$B/bob_oracle")" >> "$B/readings.env"
           # Deterministic text fixtures only (no render/eval yet):
-          # stdout+stderr+rc byte-compare chain vs oracle.
-          for fx in help version spec; do
+          # stdout+stderr+rc byte-compare chain vs oracle. Tag b adds
+          # noargs (= help text on oracle; OOMs with --help locally).
+          # This step already existed in tag a as readings; tag b makes
+          # it a hard gate in the summary step below, no new step.
+          for fx in help noargs version spec; do
             case $fx in
-              help) args="--help";; version) args="version";; spec) args="spec";;
+              help) args="--help";; noargs) args="";;
+              version) args="version";; spec) args="spec";;
             esac
             if [ -x "$B/bob_chain" ]; then
               timeout 120 "$B/bob_chain" $args > "$L/bob-chain-$fx.out" 2> "$L/bob-chain-$fx.err"
@@ -337,6 +360,7 @@ jobs:
                 >> "$L/bob-fixture-sha256.txt"
             else
               echo "BOB_${fx}_STDOUT_CMP=skipped" >> "$B/readings.env"
+              echo "BOB_${fx}_STDERR_CMP=skipped" >> "$B/readings.env"
             fi
           done
 
@@ -348,18 +372,29 @@ jobs:
           cat "$B/readings.env"; cp "$B/readings.env" "$B/logs/readings.env" || true
           cat "$B/readings.env" >> "$GITHUB_STEP_SUMMARY"
           fail=0
-          # Hard gates: toolchain, patches, trio build, regression
-          # (hello2/accept+oracle), bob assemble+translate.
-          # BOB_FRONTEND/SART/ORACLE rc + fixture cmp are readings
-          # until the crate first passes end to end; flip them to
-          # hard gates in the same commit that first greens.
+          # Hard gates: toolchain, patch, trio build, regression
+          # (hello2/accept+oracle), bob assemble+translate, and (tag b
+          # flip) bob frontend/sart/link/oracle-build rc plus the
+          # help/noargs/version/spec fixture rc+stdout+stderr cmp.
+          # A missing key reads empty != 0 and fails loud, so a chain
+          # that never linked cannot pass via skipped fixtures.
           for k in DUNE_BUILD_RC test_sla_RC BUILD_rt2sla_rt_RC \
                    BUILD_assemble_rt_RC BUILD_sa_utf8_RC \
                    HELLO2_DEFAULT_CHAIN_RC HELLO2_DEFAULT_RUN_RC \
                    HELLO2_P0_CHAIN_RC HELLO2_P0_RUN_RC \
                    ACCEPT_CHAIN_RC ACCEPT_RUN_RC ACCEPT_ORACLE_BUILD_RC \
                    ACCEPT_ORACLE_RUN_RC ACCEPT_CHAIN_VS_ORACLE_CMP \
-                   BOB_ASSEMBLE_RC BOB_TRANSLATE_RC; do
+                   BOB_ASSEMBLE_RC BOB_TRANSLATE_RC \
+                   BOB_FRONTEND_RC BOB_SART_RC BOB_LINK_RC \
+                   BOB_ORACLE_BUILD_RC \
+                   BOB_CHAIN_help_RC BOB_ORACLE_help_RC \
+                   BOB_help_STDOUT_CMP BOB_help_STDERR_CMP \
+                   BOB_CHAIN_noargs_RC BOB_ORACLE_noargs_RC \
+                   BOB_noargs_STDOUT_CMP BOB_noargs_STDERR_CMP \
+                   BOB_CHAIN_version_RC BOB_ORACLE_version_RC \
+                   BOB_version_STDOUT_CMP BOB_version_STDERR_CMP \
+                   BOB_CHAIN_spec_RC BOB_ORACLE_spec_RC \
+                   BOB_spec_STDOUT_CMP BOB_spec_STDERR_CMP; do
             v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
             echo "$k=$v"; [ "$v" = "0" ] || fail=1
           done
