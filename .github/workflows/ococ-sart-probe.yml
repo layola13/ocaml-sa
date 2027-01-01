@@ -1,6 +1,6 @@
 # 整栈 ococ 194 经 BEAR sart（rattle 版 SA）真跑（2027-01-01 用户令）。
 # 本机 MemAvailable 约 0.5-1.4GB，整栈前端开不了门，走 CI。
-# 钉死：前端本分支（a9f0f60 + 本 workflow）、sart b5613c66、
+# 钉死：前端本分支（a9f0f60 + 本 workflow）、sart 48cf7aa、
 # ococ 194 054bc18c、rattle 预编译 3237c1496（sha256 验）。
 # 形状：separate 单元（OCAML_SA_KEEP_SA=1 留整 .sa 作真样本），
 # 配方同 v0.1.88（density/regalloc env + ld.lld --icf=all
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SART_SHA: b5613c66edd623159caa30aca009484de1398e27
+  SART_SHA: 48cf7aa02db7d82eddfad34700d5c6565fcfbdfe
   OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9
   RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
   RATTLE_TAR_SHA256: 5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc
@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sw-no-inline, sw-slot-share, sw-imm32, sw-regalloc, sw-xmm15, sw-fn-sections, sw-clear-outline]
+        variant: [sep-plain, sw-regalloc]
     steps:
       - uses: actions/checkout@v4
 
@@ -86,7 +86,7 @@ jobs:
           ls "$B/pre_std"/*.rti | wc -l
           tail -3 "$B/stdlib.log"
 
-      - name: 编 sart（b5613c66 canonical 冷编）
+      - name: 编 sart（48cf7aa canonical 冷编）
         run: |
           set -euo pipefail
           B="$RUNNER_TEMP/sart"
@@ -136,13 +136,8 @@ jobs:
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_KEEP_SA=1
           export SA_MAX_SOURCE_BYTES=536870912
           case "${{ matrix.variant }}" in
-            sw-no-inline) export SA_NO_INLINE=1 ;;
-            sw-slot-share) export SA_SLOT_SHARE=1 ;;
-            sw-imm32) export SA_IMM32_MOV=1 ;;
+            sep-plain) export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1 ;;
             sw-regalloc) export SA_REGALLOC=1 ;;
-            sw-xmm15) export SA_XMM15_ZERO=1 ;;
-            sw-fn-sections) export SA_FUNCTION_SECTIONS=1 ;;
-            sw-clear-outline) export SA_CLEAR_OUTLINE=1 ;;
           esac
           SEP="--separate"
           ( while :; do
@@ -259,7 +254,7 @@ jobs:
           # 整栈真样本四字段（sart 对照）
           1. 整 SA/生成方式: ococ.sart.sa.xz（xz 后整 SA）；生成: patches/flatten-ococ194.sh + komodo194-v75.patch + catalog-raw-194.py 平铺 ococ 194，再 OCAML_SCI=<sa-cold> OCAML_SA_KEEP_SA=1 ./compile.sh --separate --project src194 -o ococ.sart
           2. 前端头号: a9f0f60（+probe workflow 提交，见 readings.env FRONTEND_SHA）
-          3. 构建口径: separate 单元、OCAML_SA_JOBS=4、NO_CACHE=1、SA_MAX_SOURCE_BYTES=536870912、SA_NO_INLINE/SLOT_SHARE/IMM32_MOV/REGALLOC/XMM15_ZERO/FUNCTION_SECTIONS/CLEAR_OUTLINE=1、ld.lld --icf=all --gc-sections、DCE full；后端 sart b5613c66 sa-cold
+          3. 构建口径: separate 单元、OCAML_SA_JOBS=4、NO_CACHE=1、SA_MAX_SOURCE_BYTES=536870912、SA_NO_INLINE/SLOT_SHARE/IMM32_MOV/REGALLOC/XMM15_ZERO/FUNCTION_SECTIONS/CLEAR_OUTLINE=1、ld.lld --icf=all --gc-sections、DCE full；后端 sart 48cf7aa sa-cold
           4. 冒烟口径: --version/--help rc、serve 127.0.0.1:18099 + GET /api/info（sqrequest 同级、隔离 HOME、permission allow）
           对照 v0.1.88: strip 34,142,272B、后端 2f15a92 单文件整 SA。
           EOF
