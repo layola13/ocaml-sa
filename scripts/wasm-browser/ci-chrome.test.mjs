@@ -2810,5 +2810,111 @@ try {
   }
 }
 
+// A /json/list entry that is not a target object at all (null,
+// a bare number or string, an object whose type is not a
+// string -- the wrong-listener shape) was skipped without
+// being recorded: the loop only looked at t.type, so a list
+// naming nothing else refused at the deadline as a bare
+// "no page target", indistinguishable from a page still
+// coming up (ci-chrome-malformed-target-entry). Real Chrome
+// entries are objects carrying a type string; other types
+// (browser, worker) are legitimate and stay unnamed. A
+// malformed entry must be named with its value, and a later
+// well-formed list must still recover the gate.
+{
+  let connCount = 0;
+  let listHits = 0;
+  let recoverAfterList = Infinity;
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+            { type: "string", value: "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    listHits++;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(listHits > recoverAfterList
+      ? [{ type: "page", webSocketDebuggerUrl:
+            "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]
+      : [{ type: "browser" }, null, 12345, "page",
+         { type: 777 }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const mteDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-mte-"));
+  try {
+    const fake = path.join(mteDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    const ms = Date.now() - t0;
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("malformed target entry") &&
+       msg.includes("777") && connCount === 0,
+      "malformed target entry refuses by name carrying " +
+      "the value, conns=" + connCount + " got " + msg);
+    ok(ms < 6000,
+      "malformed target entry refuses near deadline, " +
+      "took " + ms + "ms");
+    connCount = 0;
+    listHits = 0;
+    recoverAfterList = 2;
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true && connCount >= 1 &&
+       recoverMs < 2000,
+      "good list after malformed target entries reaches " +
+      "the verdict, conns=" + connCount + " took " +
+      recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(mteDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

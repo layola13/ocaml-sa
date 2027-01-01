@@ -298,6 +298,8 @@ async function pageTarget(port, deadline, child, chromeErr,
     preferWsUrl = null, pageUrl = null) {
   let lastBadWsUrl = null;
   let hasBadWsUrl = false;
+  let lastMalformedTarget = null;
+  let hasMalformedTarget = false;
   let lastListCause = null;
   while (Date.now() < deadline) {
     const death = childDeath(child);
@@ -401,7 +403,27 @@ async function pageTarget(port, deadline, child, chromeErr,
           let probeDialable = null;
           let preferDialable = null;
           for (const t of targets) {
-            if (!t || t.type !== "page") continue;
+            // An entry that is not a target object at all
+            // (null, a bare number or string, an object
+            // whose type is not a string) used to be skipped
+            // unrecorded, so a list naming nothing else
+            // refused as a bare "no page target" and CI could
+            // not tell a wrong listener from a page still
+            // coming up (red probe 2027-01-01: entries null,
+            // 12345, "page", {type: 777}, refusal unnamed).
+            // Real Chrome entries are objects carrying a type
+            // string; other types (browser, worker) are
+            // legitimate and stay unnamed. Record the
+            // malformed shape with its value, like the bad
+            // webSocketDebuggerUrl entries below.
+            if (!t || typeof t !== "object" ||
+                Array.isArray(t) ||
+                typeof t.type !== "string") {
+              lastMalformedTarget = t;
+              hasMalformedTarget = true;
+              continue;
+            }
+            if (t.type !== "page") continue;
             if (dialableWsUrl(t.webSocketDebuggerUrl, port)) {
               // The launched probe page wins over an earlier
               // other page: taking the first dialable page
@@ -480,6 +502,10 @@ async function pageTarget(port, deadline, child, chromeErr,
     (hasBadWsUrl
       ? "; last page target had invalid " +
         "webSocketDebuggerUrl " + describeValue(lastBadWsUrl)
+      : "") +
+    (hasMalformedTarget
+      ? "; last /json/list reply carried a malformed " +
+        "target entry " + describeValue(lastMalformedTarget)
       : "") +
     "; chrome stderr tail: " + logTail(chromeErr()));
 }
