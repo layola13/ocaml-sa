@@ -644,7 +644,16 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // refusal at 648ms after one connection). It is a
       // transport failure like a stall: name it, retry until
       // the deadline, keep the cause for the refusal.
-      if (msg.error) {
+      // Presence, not truthiness: a frame carrying error
+      // with a falsy value (null, false) beside a good
+      // result used to sail past this check and take the
+      // verdict from a self-contradictory frame (red probe
+      // 2027-01-01: error null beside a string result
+      // carrying the verdict, accepted on one connection).
+      // Real Chrome omits error on success -- it replaces
+      // result -- so a present error is judged whatever
+      // its value.
+      if ("error" in msg) {
         // The error value itself can be malformed: a wrong
         // listener answering a bare string (or an array, or
         // an object with no message) used to report
@@ -656,7 +665,8 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         // a numeric code and a message string; anything else
         // is named malformed with the value carried.
         const err = msg.error;
-        if (typeof err !== "object" || Array.isArray(err) ||
+        if (!err || typeof err !== "object" ||
+            Array.isArray(err) ||
             typeof err.code !== "number" ||
             typeof err.message !== "string" ||
             err.message.length === 0)
@@ -697,7 +707,17 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // below, so the array is only a no-result shape when
       // exceptionDetails would otherwise make it definitive.
       const result = msg.result && msg.result.result;
-      const exc = msg.result && typeof msg.result === "object"
+      // Presence, not truthiness, same as error above: a
+      // falsy exceptionDetails (null, the empty string)
+      // beside a good string result used to sail past
+      // every check below and take the verdict (red probe
+      // 2027-01-01). Real Chrome omits exceptionDetails
+      // unless the evaluate threw, so a present one is
+      // judged whatever its value.
+      const hasExc = !!(msg.result &&
+        typeof msg.result === "object" &&
+        "exceptionDetails" in msg.result);
+      const exc = hasExc
         ? msg.result.exceptionDetails : undefined;
       // Any truthy exceptionDetails used to take the
       // definitive branch below as "page evaluate threw:
@@ -712,7 +732,7 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // as transport and retried like the other shapes. A
       // well-formed one, with its inner result, stays
       // definitive.
-      if (exc && (typeof exc !== "object" ||
+      if (hasExc && (!exc || typeof exc !== "object" ||
           Array.isArray(exc) ||
           typeof exc.text !== "string" ||
           exc.text.length === 0)) {
@@ -723,7 +743,7 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       }
       if (!msg.result || typeof msg.result !== "object" ||
           !result || typeof result !== "object" ||
-          (exc && Array.isArray(result))) {
+          (hasExc && Array.isArray(result))) {
         transport("CDP evaluate reply carried no result: " +
           describeValue(msg.result));
         try { ws.close(); } catch { /* verdict stands */ }
@@ -742,14 +762,14 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // always carries an inner result of type object; only
       // that pair stays definitive, anything else is named
       // as transport and retried like the other shapes.
-      if (exc && result.type !== "object") {
+      if (hasExc && result.type !== "object") {
         transport("CDP evaluate reply carried " +
           "exceptionDetails with a non-object result: " +
           describeValue(result));
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
-      if (msg.result.exceptionDetails)
+      if (hasExc)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
       // The expression always returns a string

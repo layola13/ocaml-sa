@@ -3297,5 +3297,137 @@ try {
   }
 }
 
+// The error and exceptionDetails checks were truthiness
+// checks, so a frame carrying either field with a falsy
+// value (error null or false, exceptionDetails null or
+// the empty string) beside a good string result sailed
+// past both and took the verdict from a self-contradictory
+// frame (ci-chrome-cdp-falsy-error-fields). Real Chrome
+// omits both fields on a success reply -- error replaces
+// result, exceptionDetails only rides an exception -- so
+// presence is the shape to judge: a present-but-falsy
+// field is malformed, named as transport and retried like
+// the other bad-frame shapes, while a well-formed
+// exceptionDetails pair stays a definitive page throw.
+{
+  let connCount = 0;
+  let recoverAfter = Infinity;
+  let wellFormed = false;
+  const goodResult = { result:
+    { type: "string", value: "boot\nBROWSER_OK\n" } };
+  const badFrames = [
+    { id: 1, error: null, result: goodResult },
+    { id: 1, error: false, result: goodResult },
+    { id: 1, result: { ...goodResult,
+      exceptionDetails: null } },
+    { id: 1, result: { ...goodResult,
+      exceptionDetails: "" } },
+  ];
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    const mine = connCount;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        mine > recoverAfter
+          ? { id: 1, result: goodResult }
+          : wellFormed
+            ? { id: 1, result: { result:
+                  { type: "object", subtype: "error" },
+                exceptionDetails: { text: "Uncaught" } } }
+            : badFrames[(mine - 1) % badFrames.length]));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const falsyDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-falsy-error-"));
+  try {
+    const fake = path.join(falsyDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("last CDP evaluate error") &&
+       (msg.includes("malformed protocol error") ||
+        msg.includes("malformed exceptionDetails")) &&
+       connCount >= 2 && Date.now() - t0 < 6000,
+      "falsy error/exceptionDetails beside a good result " +
+      "refuses by name after retries, conns=" + connCount +
+      " got " + msg);
+    connCount = 0;
+    recoverAfter = badFrames.length;
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true &&
+       connCount > badFrames.length && recoverMs < 6000,
+      "good reply after every falsy error-field shape " +
+      "reaches the verdict, conns=" + connCount +
+      " took " + recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+    connCount = 0;
+    recoverAfter = Infinity;
+    wellFormed = true;
+    t0 = Date.now(); msg = ""; code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 10000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("page evaluate threw") &&
+       msg.includes("Uncaught") && connCount === 1 &&
+       Date.now() - t0 < 2000,
+      "well-formed exceptionDetails stays a definitive " +
+      "page throw, conns=" + connCount + " got " + msg);
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(falsyDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
