@@ -110,8 +110,13 @@ sqlite3 -batch -noheader -list printed for the same script.
 Each engine reports per-case pass/fail with the actual blob bytes
 on failure, host and engine version, and wal_exempt observed.
 Cases 8, 12, 16 were the known drift risks: 12 and 16 now have
-js237 measured rules above, 8 passed on js237 without a reported
-deviation but its blob bytes are not yet on record here. If
+js237 measured rules above, and 8 is byte-verified from sunny
+112881 (embedded separator/newline/unicode/empty byte-exact,
+see docs/G7-JS237-CONFORMANCE-ALIGNMENT.md byte section and
+test/g7_js237_bytes_check.py). Error shapes on record there:
+Parse error / Runtime error near line N with (19) code suffix
+on constraint errors, Error: unsupported dot-command: .name,
+Error: sqlite script timed out after N ms. If
 CLI-identical output is impossible on an engine, say so with
 bytes; the store side then decides, silently diverging is the
 one unacceptable outcome. Error line numbers are

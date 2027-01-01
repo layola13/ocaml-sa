@@ -183,9 +183,14 @@ status 1 and matching is case-insensitive (case 16);
 constraint status 1 and timeout status 2 both end the
 handle (case 13 run -9 / close 0; case 18 subprocess
 SIGKILL deadline), which the caller already assumes.
-Still open at byte level: whether bootstrap/pragma lines
-count in the session line total, to be reported with
-actual bytes by each engine. The caller passes all of it
+Byte level closed for Node by sunny 112881 (all 36 drains
+transcribed and decoded in test/g7_js237_bytes_check.py;
+case 9 sha256 recomputed identical; case 16 error at
+line 1 shows no hidden internal bootstrap lines are
+counted). Still open: whether caller-sent bootstrap/pragma
+lines count in the session line total in a real store
+session, which the conformance scripts do not exercise;
+the first real error text at serve+REST time answers it. The caller passes all of it
 through unchanged apart from empty-line stripping, so any
 divergence is visible, not papered over.
 

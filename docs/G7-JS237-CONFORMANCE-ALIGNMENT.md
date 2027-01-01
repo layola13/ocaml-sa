@@ -119,11 +119,12 @@ and no real LLM turn has run.
 
 ## What remains open
 
-- Per-case blob bytes from js237 (promised earlier as
-  the byte-carrying report) are not in 112830; cases
-  8, 12, 16 were the named drift risks and 12/16 now
-  have rules, but byte-level confirmation of 8 and of
-  error-text counting origin still needs those bytes.
+- Per-case blob bytes arrived in sunny 112881 and are
+  byte-verified below; the remaining byte question is
+  only whether caller-sent bootstrap/pragma lines count
+  in the session line total in a real store session
+  (the conformance scripts do not send the caller
+  bootstrap, so 112881 cannot answer it).
 - xiaohuoche browser engine: same 19 cases, with
   wal_exempt observed, and the amended cases 12, 13,
   16, 18 as the identity bar.
@@ -132,3 +133,67 @@ and no real LLM turn has run.
   (f98bcce, caller fixes at 8c8c005, unpushed), engine
   is landed sunny-side (95781dad). Neither side claims
   it passing, and no real LLM turn has run.
+
+## Byte-level verification (sunny 112881)
+
+Sunny re-ran the export (conformance-export.mjs, 19/19
+PASS, node v24.22.1, SA_SQLITE_DEADLINE_MS=800 test
+deadline) and sent every drain as len+hex (case 9 large
+blob as len+sha256+head/tail 64B, truncation disclosed).
+Verified here independently, not taken on claim:
+test/g7_js237_bytes_check.py transcribes all 36 drains,
+asserts every len matches its hex, decodes them, and
+recomputes case 9 from first principles (rows 1..100000,
+one per line): len 588895, sha256
+b2bc7d3f8b652d2ec96865b68ad8f80e22cca174abe1aed7889e242a747d590f,
+head/tail 64B identical to the export, both drain caps
+(65536 and 1) reporting the same blob, fresh run after
+it answering only "fresh\n" (no old tail).
+
+Decoded readings that matter caller-side:
+
+- Case 6 blob "1|x\n|\n": NULL is the empty field,
+  exactly the -list shape the caller splits on.
+- Case 8 blob bytes 61 7c 62 7c 6c 31 0a 6c 32 7c 68
+  c3 a9 6c 6c 6f 7c 0a ("a|b|l1\nl2|héllo|\n" in UTF-8):
+  embedded separator, embedded newline, unicode and
+  trailing empty field all byte-exact, no escaping
+  added by the engine. The named drift risk is closed
+  for Node; browser must produce these same bytes.
+- Case 12 blob is the execution-order concatenation
+  byte for byte: "Parse error near line 2: no such
+  table: nope1\nmid\nParse error near line 4: no such
+  table: nope2\nend\n" (100 bytes).
+- Error text shapes, now on record: parse errors read
+  "Parse error near line N: ...", runtime/constraint
+  errors read "Runtime error near line N: ... (19)"
+  with the sqlite result code in parentheses (case 5
+  FK line 7, case 13 UNIQUE line 3). Status 3 reads
+  "Error: unsupported dot-command: .mode" (likewise
+  .import/.shell/.dump). Status 2 reads "Error: sqlite
+  script timed out after 800 ms" under the test
+  deadline; the shipped 30s deadline will name its own
+  value in the same shape. The caller strips empty
+  lines and passes all of this through unchanged, so
+  no caller change follows; these exact shapes are the
+  identity bar for the browser engine.
+- Line-number origin evidence: case 16's leading-space
+  dot error is "near line 1", so the engine counts no
+  hidden internal bootstrap lines before the first
+  user line. Whether caller-sent bootstrap/pragma
+  lines (sent as a real run on connect) increment the
+  session total is still not answered by these bytes,
+  because the conformance scripts do not send the
+  caller bootstrap; it stays open for serve+REST time,
+  where the first real error text will show it.
+- Case 14 drains include "'pre'\npre\n" (10 bytes) for
+  the .quit leg and "a\n7\n" for headers on; case 19
+  partial read cap=2 answers "A1" then drain "\n",
+  second handle "B2\n": blobs independent at byte
+  level, partial-read position per handle.
+
+With this, every case 1..19 is byte-verified for the
+Node engine except the interiors of the case 9 blob
+(sha256-pinned instead) and the caller-bootstrap
+counting question above. serve+REST is still not
+claimed passing, and no real LLM turn has run.
