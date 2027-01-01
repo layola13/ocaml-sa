@@ -1,0 +1,431 @@
+// rt2sla_rt: .rt -> .sla thin translator, Rattle port of rt2sla.ml (no proof).
+// Default mode is byte-identical to the OCaml version, stderr included:
+//   R1 prepend `@rattle_compat;` if absent (no line whose trim starts with it).
+//   R2 strip inner-attribute lines whose trim starts with `#![`.
+//   R3 strip contract lines whose trim is requires/ensures/decreases/invariant
+//      followed by end-of-line, space, `(`, `* ` or `*{` (starred forms too).
+//   R4 everything else verbatim, one `\n` per kept line (a final line without
+//      a newline gains one; `\r` is kept, exactly like OCaml input_line).
+// Trim means space/tab/`\r` only, matching the OCaml trim.
+// Bytes, not text: the file is processed as Vec<u8>, so non-UTF-8 input also
+// passes through byte-for-byte like the OCaml version.
+// stderr: rt2sla: IN -> OUT compat=true|false stripped_attr=N stripped_contract=N
+//   (compat=true means the header was added by this run).
+//
+// --p0 (opt-in, never in default mode): P0 rewrite hook. Currently one
+// confirmed shape (shard3: annotated HashMap let fails in the SLA frontend,
+// the unannotated `let mut hm = HashMap::new();` shape passes):
+//   let [mut] NAME: HashMap<...> = HashMap::new();
+//   -> let [mut] NAME = HashMap::new();
+// An optional `std::collections::` prefix is allowed on either side.
+// Anything else is left verbatim; annotated collections (shard6 verified HM/BT/HS deannot)
+// `::new()` lets are only counted as unhandled candidates, never rewritten.
+// --p0 adds one loud stderr line with the counts; default mode is untouched.
+
+use std::env;
+use std::fs;
+use std::process;
+
+// True when s[pos..] starts with p.
+fn starts_at(s: &[u8], pos: usize, p: &str) -> bool {
+    let pb = p.as_bytes();
+    if pos + pb.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < pb.len() {
+        if s[pos + i] != pb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts_with(s: &[u8], p: &str) -> bool {
+    starts_at(s, 0, p)
+}
+
+// OCaml trim range: strip leading/trailing space, tab, `\r`. Returns [i, j).
+fn trim_range(s: &[u8]) -> (usize, usize) {
+    let n = s.len();
+    let mut i = 0;
+    let mut j = n;
+    while i < n && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\r') {
+        i += 1;
+    }
+    while j > i && (s[j - 1] == b' ' || s[j - 1] == b'\t' || s[j - 1] == b'\r') {
+        j -= 1;
+    }
+    (i, j)
+}
+
+// R3 predicate on the trimmed line, mirroring OCaml contract_kw exactly.
+fn is_contract(t: &[u8]) -> bool {
+    let kws = ["requires", "ensures", "decreases", "invariant"];
+    let mut k = 0;
+    while k < kws.len() {
+        let kw = kws[k];
+        if starts_with(t, kw) {
+            let rest = &t[kw.len()..];
+            if rest.len() == 0
+                || starts_with(rest, " ")
+                || starts_with(rest, "(")
+                || starts_with(rest, "* ")
+                || starts_with(rest, "*{")
+            {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+fn is_ws(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn is_ident(c: u8) -> bool {
+    is_ident_start(c) || (c >= b'0' && c <= b'9')
+}
+
+fn skip_ws(s: &[u8], mut pos: usize) -> usize {
+    while pos < s.len() && is_ws(s[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+// Match `name` at pos as a whole word (next byte is not an identifier byte).
+// Returns the position just past it, or usize::MAX on no match.
+fn match_word(s: &[u8], pos: usize, name: &str) -> usize {
+    if starts_at(s, pos, name) {
+        let end = pos + name.len();
+        if end >= s.len() || !is_ident(s[end]) {
+            return end;
+        }
+    }
+    usize::MAX
+}
+
+// Match an optional `std::collections::` prefix then `name` at pos.
+// Returns the position just past `name`, or usize::MAX on no match.
+fn match_type_name(s: &[u8], pos: usize, name: &str) -> usize {
+    let direct = match_word(s, pos, name);
+    if direct != usize::MAX {
+        return direct;
+    }
+    if starts_at(s, pos, "std::collections::") {
+        return match_word(s, pos + "std::collections::".len(), name);
+    }
+    usize::MAX
+}
+
+// Scan a balanced `<...>` starting at s[pos] == '<'. `->` inside (fn types)
+// does not close. Returns the position just past the matching '>', or
+// usize::MAX when unbalanced.
+fn scan_angles(s: &[u8], pos: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = pos;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'-' && i + 1 < s.len() && s[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if c == b'<' {
+            depth += 1;
+        } else if c == b'>' {
+            depth -= 1;
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+// P0 hook, one line. On the confirmed HashMap shape, appends the
+// de-annotated line to out and returns 1. On an annotated
+// other collection `::new()` let,
+// appends the line verbatim and returns 2. Otherwise appends verbatim
+// and returns 0.
+fn p0_line(line: &[u8], out: &mut Vec<u8>) -> i64 {
+    let (ti, tj) = trim_range(line);
+    let t = &line[ti..tj];
+    let verdict = p0_shape(t);
+    if verdict == 1 {
+        // Cut from the annotation colon up to (not including) the `=`.
+        let colon = find_byte(t, b':');
+        let eq = find_assign(t);
+        let mut i = 0;
+        while i < ti + colon {
+            out.push(line[i]);
+            i += 1;
+        }
+        if colon > 0 && !is_ws(t[colon - 1]) {
+            out.push(b' ');
+        }
+        let mut j = ti + eq;
+        while j < line.len() {
+            out.push(line[j]);
+            j += 1;
+        }
+        return 1;
+    }
+    let mut i = 0;
+    while i < line.len() {
+        out.push(line[i]);
+        i += 1;
+    }
+    verdict
+}
+
+fn find_byte(s: &[u8], c: u8) -> usize {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == c {
+            return i;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+// Index of the assignment `=` in a confirmed p0_shape line: the first `=`
+// at angle depth 0 that is not part of `==`, `=>`, `>=`, `<=`, `!=`.
+fn find_assign(s: &[u8]) -> usize {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'-' && i + 1 < s.len() && s[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if c == b'<' {
+            depth += 1;
+        } else if c == b'>' {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if c == b'=' && depth == 0 {
+            let prev_ok = i == 0 || (s[i - 1] != b'=' && s[i - 1] != b'!' && s[i - 1] != b'<' && s[i - 1] != b'>');
+            let next_ok = i + 1 >= s.len() || (s[i + 1] != b'=' && s[i + 1] != b'>');
+            if prev_ok && next_ok {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+// Classify a trimmed line for the P0 hook: 1 = confirmed HashMap shape,
+// 2 = unhandled candidate (other collection), 0 = anything else.
+// Shape: let [mut] NAME : TYPE<...> = TYPE::new() ;
+fn p0_shape(t: &[u8]) -> i64 {
+    let mut pos = match_word(t, 0, "let");
+    if pos == usize::MAX {
+        return 0;
+    }
+    if pos >= t.len() || !is_ws(t[pos]) {
+        return 0;
+    }
+    pos = skip_ws(t, pos);
+    let after_mut = match_word(t, pos, "mut");
+    if after_mut != usize::MAX && after_mut < t.len() && is_ws(t[after_mut]) {
+        pos = skip_ws(t, after_mut);
+    }
+    // Binding name.
+    if pos >= t.len() || !is_ident_start(t[pos]) {
+        return 0;
+    }
+    while pos < t.len() && is_ident(t[pos]) {
+        pos += 1;
+    }
+    pos = skip_ws(t, pos);
+    if pos >= t.len() || t[pos] != b':' {
+        return 0;
+    }
+    // `::` here would be a path, not an annotation.
+    if pos + 1 < t.len() && t[pos + 1] == b':' {
+        return 0;
+    }
+    pos = skip_ws(t, pos + 1);
+    // Annotation type name.
+    let names = ["HashMap", "BTreeMap", "BTreeSet", "HashSet"];
+    let mut which = usize::MAX;
+    let mut after_name = usize::MAX;
+    let mut k = 0;
+    while k < names.len() {
+        let e = match_type_name(t, pos, names[k]);
+        if e != usize::MAX {
+            which = k;
+            after_name = e;
+            break;
+        }
+        k += 1;
+    }
+    if which == usize::MAX {
+        return 0;
+    }
+    pos = skip_ws(t, after_name);
+    if pos >= t.len() || t[pos] != b'<' {
+        return 0;
+    }
+    pos = scan_angles(t, pos);
+    if pos == usize::MAX {
+        return 0;
+    }
+    pos = skip_ws(t, pos);
+    if pos >= t.len() || t[pos] != b'=' {
+        return 0;
+    }
+    if pos + 1 < t.len() && (t[pos + 1] == b'=' || t[pos + 1] == b'>') {
+        return 0;
+    }
+    pos = skip_ws(t, pos + 1);
+    // RHS must be the same type's `::new()`.
+    pos = match_type_name(t, pos, names[which]);
+    if pos == usize::MAX {
+        return 0;
+    }
+    if !starts_at(t, pos, "::new()") {
+        return 0;
+    }
+    pos = skip_ws(t, pos + "::new()".len());
+    if pos >= t.len() || t[pos] != b';' {
+        return 0;
+    }
+    pos = skip_ws(t, pos + 1);
+    if pos != t.len() {
+        return 0;
+    }
+    if which != usize::MAX {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn main() {
+    let mut args: Vec<String> = Vec::new();
+    for a in env::args() {
+        args.push(a);
+    }
+    let mut p0 = false;
+    if args.len() == 4 && args[3].as_str() == "--p0" {
+        p0 = true;
+    } else if args.len() != 3 {
+        eprintln!("usage: rt2sla_rt IN OUT [--p0]");
+        process::exit(2);
+    }
+    let inp = args[1].clone();
+    let outp = args[2].clone();
+
+    let data = match fs::read(inp.as_str()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("rt2sla_rt: cannot read {}: {}", inp, e);
+            process::exit(1);
+        }
+    };
+
+    // Split into lines on '\n' like OCaml input_line: the terminator is
+    // dropped, '\r' is kept, a final unterminated line still counts, and
+    // a trailing '\n' does not add an empty line. Ranges into data.
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i] == b'\n' {
+            lines.push((start, i));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < data.len() {
+        lines.push((start, data.len()));
+    }
+
+    let mut has_compat = false;
+    let mut li = 0;
+    while li < lines.len() {
+        let (a, b) = lines[li];
+        let line = &data[a..b];
+        let (ti, tj) = trim_range(line);
+        if starts_with(&line[ti..tj], "@rattle_compat") {
+            has_compat = true;
+        }
+        li += 1;
+    }
+
+    let mut stripped_attr = 0i64;
+    let mut stripped_contract = 0i64;
+    let mut p0_rewrites = 0i64;
+    let mut p0_unhandled = 0i64;
+    let mut out: Vec<u8> = Vec::new();
+    if !has_compat {
+        let header = "@rattle_compat;\n".as_bytes();
+        let mut h = 0;
+        while h < header.len() {
+            out.push(header[h]);
+            h += 1;
+        }
+    }
+    li = 0;
+    while li < lines.len() {
+        let (a, b) = lines[li];
+        let line = &data[a..b];
+        let (ti, tj) = trim_range(line);
+        let t = &line[ti..tj];
+        if starts_with(t, "#![") {
+            stripped_attr += 1;
+        } else if is_contract(t) {
+            stripped_contract += 1;
+        } else if p0 {
+            let verdict = p0_line(line, &mut out);
+            if verdict == 1 {
+                p0_rewrites += 1;
+            } else if verdict == 2 {
+                p0_unhandled += 1;
+            }
+            out.push(b'\n');
+        } else {
+            let mut j = 0;
+            while j < line.len() {
+                out.push(line[j]);
+                j += 1;
+            }
+            out.push(b'\n');
+        }
+        li += 1;
+    }
+
+    match fs::write(outp.as_str(), &out) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("rt2sla_rt: cannot write {}: {}", outp, e);
+            process::exit(1);
+        }
+    }
+
+    let compat = if has_compat { "false" } else { "true" };
+    eprintln!(
+        "rt2sla: {} -> {} compat={} stripped_attr={} stripped_contract={}",
+        inp, outp, compat, stripped_attr, stripped_contract
+    );
+    if p0 {
+        eprintln!(
+            "rt2sla: p0 hashmap_deannot={} unhandled_candidates={}",
+            p0_rewrites, p0_unhandled
+        );
+    }
+}

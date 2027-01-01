@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(40);
+    v.push(2);
+    println!("{}", v[0] + v[1]);
+}

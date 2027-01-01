@@ -1,0 +1,204 @@
+# SLA demos/单元测试全量门禁（2027-01-01 用户令：必须通过所有 sla demos、单元测试）。
+# 本机仓内容执行被拦，改走 CI（用户 2026-12-30 定重编走 CI）。
+# 钉死：小猫 SLA 前端 xiaomao-sla 37e8404、sart cc0653a、rattle 3237c1496。
+# 内容：dune build、test_sla/test_sci/test_wasm/obj_encode/sla_def_cache、
+# examples/*.sa build-asm+run、rt2sa 链抽测（hello2 .rt->.sla->SA->sart->42）。
+# sci/demos 语料不在 ocaml-sci 仓内（README 口径），demos 覆盖经 test_sla 内嵌语料。
+# 触发：SSH 推专用标签 sla-gate-probe-*。不改小猫仓/main。
+name: sla-gate-probe
+
+on:
+  push:
+    tags: ["sla-gate-probe-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sla-gate-probe
+  cancel-in-progress: false
+
+env:
+  SLA_SHA: 37e84042bb4f5937682bed66d40e12015b7ff80a
+  SART_SHA: cc0653a24a95719e83ccb58dcd70f3b674ed0352
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_TAR_SHA256: 5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc
+
+jobs:
+  sla-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器读数
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/gate/logs"
+          echo "PROBE_SHA=$(git rev-parse HEAD)" > "$RUNNER_TEMP/gate/readings.env"
+          echo "SLA_SHA=$SLA_SHA" >> "$RUNNER_TEMP/gate/readings.env"
+
+      - name: 装 OCaml 4.14.1、dune
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
+            time curl xz-utils libssl-dev
+          ocamlc -version; dune --version
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: 克隆小猫 SLA 前端 37e8404 并 dune build
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/sla"
+          git -C "$B/sla" checkout "$SLA_SHA"
+          test "$(git -C "$B/sla" rev-parse HEAD)" = "$SLA_SHA"
+          start=$(date +%s)
+          (cd "$B/sla" && dune build -j 2) > "$B/logs/dune-build.log" 2>&1
+          rc=$?
+          echo "DUNE_BUILD_RC=$rc" >> "$B/readings.env"
+          echo "DUNE_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          tail -20 "$B/logs/dune-build.log"
+          ls "$B/sla/_build/default/test/" "$B/sla/_build/default/bin/" || true
+          [ $rc = 0 ] || exit $rc
+
+      - name: 单元测试全量（test_sla/test_sci/test_wasm/obj_encode/sla_def_cache）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cd "$B/sla"
+          for t in test_sla test_sci test_wasm obj_encode_test sla_def_cache_test; do
+            exe="_build/default/test/$t.exe"
+            if [ ! -x "$exe" ]; then echo "${t}_RC=missing" >> "$B/readings.env"; continue; fi
+            start=$(date +%s)
+            timeout 2400 "./$exe" > "$B/logs/$t.log" 2>&1
+            rc=$?
+            echo "${t}_RC=$rc" >> "$B/readings.env"
+            echo "${t}_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+            echo "== $t rc=$rc =="
+            grep -iE 'pass|fail|passed|failed|ok|error|assert' "$B/logs/$t.log" | tail -15 || true
+            tail -5 "$B/logs/$t.log"
+          done
+          cat "$B/readings.env"
+
+      - name: examples demos（build-asm + run）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cd "$B/sla"
+          pass=0; fail=0
+          for f in examples/*.sa; do
+            name=$(basename "$f" .sa)
+            if ./_build/default/bin/main.exe build-asm "$f" -o "$B/logs/$name.s" > "$B/logs/ex-$name.log" 2>&1 \
+               && as "$B/logs/$name.s" -o "$B/logs/$name.o" >> "$B/logs/ex-$name.log" 2>&1 \
+               && ld "$B/logs/$name.o" -o "$B/logs/$name.bin" >> "$B/logs/ex-$name.log" 2>&1; then
+              timeout 30 "$B/logs/$name.bin" > "$B/logs/ex-$name.out" 2>&1
+              rc=$?
+              echo "example $name run_rc=$rc out=$(head -c 200 "$B/logs/ex-$name.out")"
+              if [ $rc = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
+            else
+              echo "example $name BUILD_FAIL"; tail -10 "$B/logs/ex-$name.log"; fail=$((fail+1))
+            fi
+          done
+          echo "EXAMPLES_PASS=$pass" >> "$B/readings.env"
+          echo "EXAMPLES_FAIL=$fail" >> "$B/readings.env"
+          ls examples/ test/slafix/*.sla | wc -l
+          echo "SLAFIX_COUNT=$(ls test/slafix/*.sla | wc -l)" >> "$B/readings.env"
+
+      - name: 拉 rattle 预编译 + std 预编译
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          curl -fsSL -o "$B/rattle.tar.gz" \
+            https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/rattle-3237c1496-x86_64-linux.tar.gz
+          echo "$RATTLE_TAR_SHA256  $B/rattle.tar.gz" | sha256sum -c -
+          mkdir -p "$B/rattle" && tar -xzf "$B/rattle.tar.gz" -C "$B/rattle"
+          RATTLE_BIN=$(find "$B/rattle" -maxdepth 2 -name rattle -type f | head -1)
+          chmod +x "$RATTLE_BIN"
+          echo "RATTLE_BIN=$RATTLE_BIN" >> "$GITHUB_ENV"
+          git clone --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$B/rattle-src"
+          git -C "$B/rattle-src" sparse-checkout set rattle/library
+          git -C "$B/rattle-src" checkout "$RATTLE_SHA"
+          mkdir -p "$B/pre_std"
+          cp scripts/sart_stdlib.sh "$B/pre_std/build_stdlib.sh"
+          (cd "$B/pre_std" && RATTLE="$RATTLE_BIN" LIB="$B/rattle-src/rattle/library" bash build_stdlib.sh > "$B/logs/stdlib.log" 2>&1)
+          ls "$B/pre_std"/*.rti | wc -l
+
+      - name: 编 sart cc0653a
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          git -C "$B/ocaml-sci" checkout "$SART_SHA"
+          test "$(git -C "$B/ocaml-sci" rev-parse HEAD)" = "$SART_SHA"
+          mkdir -p "$B/sart-build"
+          cp -r "$B/ocaml-sci/sart/canonical/src" "$B/sart-build/src"
+          SART_BUILD_DIR="$B/sart-build" SART_SRC="$B/sart-build/src" \
+          PRE_STD="$B/pre_std" RATTLE_BIN="$RATTLE_BIN" \
+            python3 scripts/sart_build.py cold > "$B/logs/sart-build.log" 2>&1 || {
+              tail -40 "$B/logs/sart-build.log"; exit 1; }
+          test -x "$B/sart-build/bin/sa-cold"
+          echo "SA_COLD_BYTES=$(stat -c %s "$B/sart-build/bin/sa-cold")" >> "$B/readings.env"
+
+      - name: rt2sa 链抽测（hello2 .rt -> 42）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          P="$B/pre_std"
+          "$RATTLE_BIN" build --crate-name rt2sla_rt --output "$B/rt2sla_rt" --unproved \
+            --library-crates core,os,global,access,alloc,heap,std \
+            core="$P/core.rti" \
+            os="$P/os.rti,core" \
+            global="$P/global.rti,core" \
+            access="$P/access.rti,core,os" \
+            alloc="$P/alloc.rti,core,global" \
+            heap="$P/heap.rti,core,access,os" \
+            std="$P/std.rti,core,access,alloc,global,heap,os" \
+            rt2sla_rt="$GITHUB_WORKSPACE/probe-rt2sa/main.rt,core,os,global,access,alloc,heap,std" \
+            > "$B/logs/rt2sla-build.log" 2>&1
+          rc=$?; echo "RT2SLA_BUILD_RC=$rc" >> "$B/readings.env"; tail -5 "$B/logs/rt2sla-build.log"
+          cp probe-rt2sa/hello2.rt "$B/hello2.rt"
+          "$B/rt2sla_rt" "$B/hello2.rt" "$B/hello2.sla" > "$B/logs/rt2sla.log" 2>&1
+          echo "RT2SLA_RC=$?" >> "$B/readings.env"; cat "$B/logs/rt2sla.log"
+          "$B/sla/_build/default/bin/main.exe" build "$B/hello2.sla" --dump-sa -o "$B/hello2.frontend_bin" \
+            > "$B/logs/sla-frontend.log" 2>&1
+          echo "SLA_FRONTEND_RC=$?" >> "$B/readings.env"; cat "$B/logs/sla-frontend.log"
+          "$B/sart-build/bin/sa-cold" build-asm "$B/hello2.sa" -o "$B/hello2.s" > "$B/logs/sart-asm.log" 2>&1
+          echo "SART_ASM_RC=$?" >> "$B/readings.env"
+          as "$B/hello2.s" -o "$B/hello2.o" && ld "$B/hello2.o" -o "$B/hello2_bin"
+          out=$("$B/hello2_bin"); rc=$?
+          echo "RT2SA_OUT=$out" >> "$B/readings.env"
+          echo "RT2SA_RUN_RC=$rc" >> "$B/readings.env"
+          echo "RT2SA_BYTES=$(stat -c %s "$B/hello2_bin")" >> "$B/readings.env"
+          echo "hello2 out=$out rc=$rc bytes=$(stat -c %s "$B/hello2_bin")"
+
+      - name: 汇总门禁
+        if: always()
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cat "$B/readings.env"
+          cat "$B/readings.env" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          for k in DUNE_BUILD_RC test_sla_RC test_sci_RC test_wasm_RC \
+                   obj_encode_test_RC sla_def_cache_test_RC EXAMPLES_FAIL \
+                   RT2SLA_BUILD_RC RT2SLA_RC SLA_FRONTEND_RC SART_ASM_RC RT2SA_RUN_RC; do
+            v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
+            echo "$k=$v"
+            if [ "$v" != "0" ]; then fail=1; fi
+          done
+          grep -q '^RT2SA_OUT=42$' "$B/readings.env" || fail=1
+          echo "GATE_FAIL=$fail"
+          exit $fail
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sla-gate-logs
+          path: ${{ runner.temp }}/gate/logs
+          retention-days: 7
