@@ -729,6 +729,26 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // exceptionDetails beside an inner result that is not
+      // the error object is the same contradiction one field
+      // over: a string result (even one carrying the
+      // verdict), a type undefined or number result, still
+      // took the definitive branch below as "page evaluate
+      // threw", so the gate refused at once and a good reply
+      // on the next connection was never tried (red probe
+      // 2027-01-01: exceptionDetails with text beside a
+      // string result first, good reply second, refusal
+      // after one connection). Real Chrome's exception reply
+      // always carries an inner result of type object; only
+      // that pair stays definitive, anything else is named
+      // as transport and retried like the other shapes.
+      if (exc && result.type !== "object") {
+        transport("CDP evaluate reply carried " +
+          "exceptionDetails with a non-object result: " +
+          describeValue(result));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
