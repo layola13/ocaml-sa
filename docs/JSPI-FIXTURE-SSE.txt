@@ -1,0 +1,44 @@
+# 脱敏 mock SSE fixture（合成内容，形状与 ococrt mock_llm.py 同形）
+# 传输：POST /v1/chat/completions, stream=true, content-type: text/event-stream
+# 每帧：data: <json>\n\n ；尾帧 data: [DONE]\n\n
+
+## 段 A 纯文本轮（prompt="hi"，finish_reason=stop）
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"content": "MOCK_REPLY hello"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"content": " from mock llm. "}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"content": "You said: hi"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+data: [DONE]
+
+## 段 B tool_calls 轮（finish_reason=tool_calls，arguments 分两帧拼）
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_mock_1", "type": "function", "function": {"name": "shell", "arguments": ""}}]}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"command\": \"echo MOCK_TOOL_OK\", \"description\": \"echo marker\"}"}}]}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+data: [DONE]
+
+## 段 C tool result 后收尾轮（请求带 role=tool 消息，finish_reason=stop）
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"content": "MOCK_FINAL tool "}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"content": "result received:"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+data: [DONE]

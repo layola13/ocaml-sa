@@ -611,7 +611,8 @@ let call_kinds =
       "ocaml_raw_getcwd"; "ocaml_raw_open"; "ocaml_raw_readdir";
       "ocaml_raw_seek"; "ocaml_sigpending"; "ocaml_sigprocmask";
       "ocaml_str_cat"; "ocaml_str_of_const"; "ocaml_string_of_float_bits";
-      "ocaml_thr_token"; "ocaml_u_accept"; "ocaml_u_epoll"; "ocaml_u_fstat";
+      "ocaml_fetch_start"; "ocaml_thr_token"; "ocaml_u_accept";
+      "ocaml_u_epoll"; "ocaml_u_fstat";
       "ocaml_u_ids"; "ocaml_u_pair"; "ocaml_u_path_str"; "ocaml_u_pipe";
       "ocaml_u_raw_enter"; "ocaml_u_resolve"; "ocaml_u_sockopt_int";
       "ocaml_u_spawn"; "ocaml_u_stat"; "ocaml_u_tcp_connect";
@@ -10537,6 +10538,23 @@ and external_prims : (string * prim_entry) list =
     ("ocaml_sa_u_resolve", ary 2 (fun f -> function
          | [ a; b ] -> call f "ocaml_u_resolve" [ a; untag f b ]
          | _ -> assert false));
+    (* WASM fetch transport, suspending under JSPI; see unix.ml.
+       Strings/bytes cross as blocks, ints untagged, the start
+       answer is a real int array block. *)
+    ("ocaml_sa_fetch_start", ary 3 (fun f -> function
+         | [ url; headers; body ] ->
+             call f "ocaml_fetch_start" [ url; headers; body ]
+         | _ -> assert false));
+    ("ocaml_sa_fetch_read", ary 4 (fun f -> function
+         | [ h; buf; ofs; n ] ->
+             tag_int f (call f "ocaml_fetch_read"
+                          [ untag f h; buf; untag f ofs; untag f n ])
+         | _ -> assert false));
+    ("ocaml_sa_fetch_close", ary 2 (fun f -> function
+         | [ h; abort ] ->
+             tag_int f (call f "ocaml_fetch_close"
+                          [ untag f h; untag f abort ])
+         | _ -> assert false));
     (* The channel and close-on-exec bridges into the runtime unit,
        which owns both because Sys.command needs the registry and
        this unit cannot see the runtime's types. *)
@@ -13762,6 +13780,9 @@ let runtime = {|
 @extern sa_pty_kill(handle: u64, sig: u32) -> i64
 @extern sa_pty_try_wait(handle: u64, &out_done: ptr, &out_status: ptr) -> i64
 @extern sa_pty_close(handle: u64) -> i64
+@extern ocaml_sa_fetch_start(&url: ptr, url_len: u64, &headers: ptr, headers_len: u64, &body: ptr, body_len: u64, &out: ptr) -> i64
+@extern ocaml_sa_fetch_read(handle: i64, &buf: ptr, cap: u64) -> i64
+@extern ocaml_sa_fetch_close(handle: i64, abort: i64) -> i64
 @extern sa_term_epoll_close(epoll: u64) -> i64
 @extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i64
 @extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i64
@@ -22483,6 +22504,57 @@ L_MK:
     store a+8, t1
     !out
     return a
+
+// WASM fetch transport wrappers. The three host externs are
+// suspending under JSPI (xiaohuoche final shape): start parks
+// until response headers, read parks for the next body chunk,
+// close/abort releases. Only reachable under the promising entry
+// (api.callAsync); native hosts have no such exit and a call is
+// loud, never a fake success. Strings cross as block pointer
+// plus length, the unix_listen shape; start answers the int
+// array [| handle; http_status; errno |], read answers bytes /
+// 0 EOF / -errno like raw_read.
+@ocaml_fetch_start(url: i64, headers: i64, body: i64) -> i64:
+L_ENTRY:
+    un = call @ocaml_str_len(url)
+    hn = call @ocaml_str_len(headers)
+    bn = call @ocaml_str_len(body)
+    out = stack_alloc 16
+    store out+0, -1
+    store out+8, 0
+    thr_tok = call @ocaml_thr_release()
+    st = call @ocaml_sa_fetch_start(&url, un, &headers, hn, &body, bn, &out)
+    call @ocaml_thr_acquire(thr_tok)
+    h = load out+0
+    hs = load out+8
+    a = call @ocaml_alloc(3, 0)
+    t0 = call @ocaml_raw_tag(h)
+    store a+0, t0
+    t1 = call @ocaml_raw_tag(hs)
+    store a+8, t1
+    t2 = call @ocaml_raw_tag(st)
+    store a+16, t2
+    !out
+    return a
+
+@ocaml_fetch_read(h: i64, buf: i64, ofs: i64, n: i64) -> i64:
+L_ENTRY:
+    fr = call @ocaml_gc_shadow_push(1)
+    store fr+0, buf
+    p = call @ocaml_io_scratch(n)
+    thr_tok = call @ocaml_thr_release()
+    r = call @ocaml_sa_fetch_read(h, &p, n)
+    call @ocaml_thr_acquire(thr_tok)
+    buf2 = load fr+0
+    d = add buf2, ofs
+    call @ocaml_io_bounce_in(d, p, r, n)
+    call @ocaml_gc_shadow_restore(fr)
+    return r
+
+@ocaml_fetch_close(h: i64, abort: i64) -> i64:
+L_ENTRY:
+    r = call @ocaml_sa_fetch_close(h, abort)
+    return r
 
 @ocaml_u_unix_listen(host: i64) -> i64:
 L_ENTRY:

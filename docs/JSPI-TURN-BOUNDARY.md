@@ -318,3 +318,48 @@ turn, but it must be stated, not discovered.
 
 Next: JSPI-4 desensitized mock SSE fixture reconciled to 194,
 then G7/no-spawn.
+
+## S2 transport declaration (xiaohuoche final shape)
+
+Declared 2027-01-01 in the frontend declaration table
+(stdlib/unix.ml externals, bin/main.ml primitive rows and SA
+runtime wrappers). The host implements three suspending imports;
+the ocaml_sa_ prefix is our declaration, the host binds them as
+WebAssembly.Suspending functions.
+
+| extern | shape | parks until |
+|---|---|---|
+| ocaml_sa_fetch_start | (url, headers_blob, body) -> [\| handle; http_status; errno \|] | response headers |
+| ocaml_sa_fetch_read | (handle, buf, ofs, n) -> bytes / 0 EOF / -errno | next body chunk |
+| ocaml_sa_fetch_close | (handle, abort) -> errno | release; abort=1 cancels in-flight body |
+
+Headers cross as one blob of "name: value\n" lines; the body is
+the request JSON. The handle is fd-shaped. Native hosts have no
+such exit: a call there is loud, never a fake success, and DCE
+drops the wrappers from programs that never mention them.
+
+Entry: the drain is invoked through api.callAsync, the
+WebAssembly.promising entry. Nothing on a synchronous entry may
+reach a suspending extern; JSPI throws by construction.
+
+Sleep: ocaml_sa_u_sleep_ns stays the single sleep declaration.
+Under the promising entry the host implements it over asyncDelay
+(suspending); on a synchronous entry it must not spin the Worker
+event loop. Retry delay (JSPI-2 item 4) rides this same extern.
+
+Epoll first version: ocaml_sa_u_epoll accepts a fetch handle in
+its fd set alongside the timeout. Readiness for a fetch handle
+means a chunk, EOF, or an error is available to fetch_read
+without parking; the timeout is the asyncDelay race. Other fd
+kinds keep their existing answers (regular files ready at once,
+unknown fds loud). A select over only a fetch handle plus
+timeout is the S2 shape the provider step needs; general
+multi-fd readiness is later work, not claimed here.
+
+Fixture: docs/JSPI-FIXTURE-SSE.txt (three synthetic SSE segments)
+and docs/JSPI-FIXTURE-REQUEST.json (desensitized request shape)
+are the S2 test payload. Mapping: one fetch_start per segment
+with the request shape as body, then fetch_read until 0,
+splitting frames on blank lines; segment B tool_calls and
+segment C tool-result close the loop. fetch_close(abort=0)
+after [DONE]; abort=1 is the interrupt path.

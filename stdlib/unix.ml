@@ -127,6 +127,28 @@ external u_sockopt_time : int -> int -> int -> int -> int
   = "ocaml_sa_u_sockopt_time"
 external u_resolve : string -> int -> string array * int = "ocaml_sa_u_resolve"
 
+(* WASM transport (JSPI, xiaohuoche final shape 2027-01-01): the
+   browser has no sqrequest subprocess, so provider/webfetch HTTP
+   goes through three host fetch externs. All three are suspending
+   on WASM (WebAssembly.Suspending) and may only be reached under
+   the promising entry (api.callAsync); a synchronous entry calling
+   one throws, by JSPI construction. On native hosts they are
+   absent exits: calling one is loud, never a fake success.
+   fetch_start suspends until response headers: arguments are the
+   URL, a header blob of "name: value\n" lines, and the request
+   body; the answer is [| handle; http_status; errno |] with
+   handle fd-shaped (see the epoll note in
+   docs/JSPI-TURN-BOUNDARY.md) and errno 0 on success.
+   fetch_read suspends for the next body chunk and answers like
+   raw_read: >0 bytes copied, 0 at EOF, -errno on error/abort.
+   fetch_close releases the handle; abort=1 cancels an in-flight
+   body (interrupt path), abort=0 is the clean EOF close. *)
+external fetch_start : string -> string -> string -> int array
+  = "ocaml_sa_fetch_start"
+external fetch_read : int -> bytes -> int -> int -> int
+  = "ocaml_sa_fetch_read"
+external fetch_close : int -> int -> int = "ocaml_sa_fetch_close"
+
 (* Channels and the close-on-exec registry live in the runtime unit,
    because Sys.command needs the registry too and this unit cannot
    see the runtime's types. The primitive table bridges the three
