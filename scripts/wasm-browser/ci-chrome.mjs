@@ -1112,6 +1112,27 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // A string result carrying a className is the same
+      // contradiction one field over: className names the
+      // object class (constructor) and is specified for
+      // object type values only, which a string primitive
+      // never is, yet a frame claiming both beside a
+      // verdict-carrying value used to be judged by type
+      // and value alone and take the verdict (red probe
+      // 2027-01-01: string result with className "String",
+      // null and "" shapes, accepted on one connection,
+      // ci-chrome.test 175/177). Real Chrome's RemoteObject
+      // for a string carries type and value only, so
+      // presence is judged here like the subtype above; an
+      // exception reply whose inner result is type object
+      // with className "Error" stays definitive below.
+      if (result.type === "string" && "className" in result) {
+        transport("CDP evaluate reply carried a string " +
+          "result with a className: " +
+          describeValue(result));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (hasExc)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));

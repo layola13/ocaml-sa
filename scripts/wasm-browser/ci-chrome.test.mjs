@@ -5534,5 +5534,141 @@ try {
   }
 }
 
+// A string result carrying a className was judged only by
+// its type and value, so a frame whose inner result claims
+// both a string primitive and a className beside a
+// verdict-carrying value took the verdict from a
+// self-contradictory frame (ci-chrome-cdp-string-result-
+// classname). Real Chrome's RemoteObject for a string
+// carries type and value only; className names the
+// object class (constructor) and is specified for object
+// type values only, which a string result never carries. Presence beside
+// a string result is judged like the sessionId on a reply:
+// named as transport and retried, while an exception reply
+// whose inner result is type object with a className stays
+// a definitive page throw.
+{
+  let connCount = 0;
+  let recoverAfter = Infinity;
+  let exceptionFirst = false;
+  const goodResult = { result:
+    { type: "string", value: "boot\nBROWSER_OK\n" } };
+  const badFrames = [
+    { id: 1, result: { result: { type: "string",
+      value: "boot\nBROWSER_OK\n", className: "String" } } },
+    { id: 1, result: { result: { type: "string",
+      value: "boot\nBROWSER_OK\n", className: null } } },
+    { id: 1, result: { result: { type: "string",
+      value: "boot\nBROWSER_OK\n", className: "" } } },
+  ];
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    const mine = connCount;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const frame = (obj) => {
+        const payload = Buffer.from(JSON.stringify(obj));
+        return Buffer.concat(
+          [Buffer.from([0x81, payload.length]), payload]);
+      };
+      if (exceptionFirst) {
+        s.write(frame({ id: 1, result: {
+          result: { type: "object", className: "Error" },
+          exceptionDetails: { text: "Uncaught" } } }));
+        return;
+      }
+      s.write(frame(mine > recoverAfter
+        ? { id: 1, result: goodResult }
+        : badFrames[(mine - 1) % badFrames.length]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const classNameDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-string-classname-"));
+  try {
+    const fake = path.join(classNameDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("last CDP evaluate error") &&
+       msg.includes("string result with a className") &&
+       connCount >= 2 && Date.now() - t0 < 6000,
+      "string result carrying a className refuses by " +
+      "name after retries, conns=" + connCount +
+      " got " + msg);
+    connCount = 0;
+    recoverAfter = badFrames.length;
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true &&
+       connCount > badFrames.length && recoverMs < 6000,
+      "good reply after every string-className shape " +
+      "reaches the verdict, conns=" + connCount +
+      " took " + recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+    connCount = 0;
+    exceptionFirst = true;
+    t0 = Date.now();
+    msg = ""; code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 10000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("page evaluate threw") &&
+       connCount === 1 && Date.now() - t0 < 6000,
+      "exception reply with an object result carrying " +
+      "a className stays a definitive page throw, " +
+      "conns=" + connCount + " got " + msg);
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(classNameDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
