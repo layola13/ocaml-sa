@@ -100,7 +100,9 @@ reported as a turn failure.
   order unchanged, Cluster138 first.
 - Ask names: confirmed 113079, in the canonical six;
   implementation owed on both sides (frontend emit, glue
-  bind) before any ask path can park.
+  bind) before any ask path can park. Frontend emission
+  design draft (muse 113086): docs/JSPI-ASK-EXTERN-EMIT-DESIGN.md,
+  design only, nothing emitted yet.
 - Re-entrancy while parked: unproven, probe design in
   docs/JSPI-REENTRANT-EXPORT-PROBE.md, gates before
   segment B.

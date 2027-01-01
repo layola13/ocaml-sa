@@ -278,6 +278,39 @@ for doc_name, doc in [("checklist", checklist), ("alignment", align),
           "113079" in doc and "ocaml_sa_permission_ask" in doc
           and "pending lion/muse" not in doc)
 
+# --- ask extern frontend emission design (muse 113086) ---
+ask = (ROOT / "docs/JSPI-ASK-EXTERN-EMIT-DESIGN.md").read_text()
+for needle in ["113086", "113079", "Design only",
+               "Nothing in\nthis draft is emitted yet",
+               "ocaml_sa_permission_ask", "ocaml_sa_question_ask",
+               "external permission_ask : string -> int array * string",
+               "external question_ask : string -> int array * string",
+               "ary 1", "call-kind list as ocaml_fetch_start",
+               "@extern ocaml_sa_permission_ask(&req: ptr, req_len: u64, &ans: ptr, ans_cap: u64, mode: i64, &out: ptr) -> i64",
+               "@extern ocaml_sa_question_ask(&req: ptr, req_len: u64, &ans: ptr, ans_cap: u64, mode: i64, &out: ptr) -> i64",
+               "copy them before its first await",
+               "collect (below; must not ask again",
+               "never a silent approval",
+               "status 1", "status 2", "status 3",
+               "65536", "67108864",
+               "ocaml_io_scratch", "ocaml_thr_release",
+               "loud-absent", "DCE drops the family",
+               "Cluster138\n   first",
+               "0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE",
+               "serve+REST is not", "a real LLM turn has not run",
+               "still not landed", "lion"]:
+    check("ask design names %r" % needle, needle in ask)
+for bad in ["real LLM turn has run", "serve+REST passing",
+            "ask externs are emitted", "six bound externs are"]:
+    check("ask design avoids %r" % bad, bad not in ask)
+check("ruling cross-refs ask design",
+      "JSPI-ASK-EXTERN-EMIT-DESIGN.md" in ruling)
+# design must not claim emission in code yet: frontend still lacks ask externs
+main_ml = (ROOT / "bin/main.ml").read_text()
+check("ask not yet emitted in bin/main.ml",
+      "@extern ocaml_sa_permission_ask" not in main_ml
+      and "@extern ocaml_sa_question_ask" not in main_ml)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)
