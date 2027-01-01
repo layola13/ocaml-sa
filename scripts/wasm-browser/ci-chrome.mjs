@@ -259,7 +259,15 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // refresh, and refuse at the deadline with the good target
 // never dialed (red probe 2027-01-01: wss first, good
 // second, refusal at 3002ms, good hits 0). Only ws: is
-// dialable. Bad entries land in the same named
+// dialable. The path was still unchecked: real Chrome names
+// a page target /devtools/page/<id> with no query, so a
+// wrong listener listing a browser-target path or a
+// query-carrying page path as a page target was picked over
+// a later good target, failed as transport, kept being
+// preferred on refresh, and refused at the deadline with
+// the good target never dialed (red probe 2027-01-01:
+// browser-path and query entries first, good third, refusal
+// at 3000ms, good hits 0). Bad entries land in the same named
 // lastBadWsUrl refusal, the named service is never dialed,
 // and a later well-formed list still recovers the gate.
 function dialableWsUrl(v, port) {
@@ -269,7 +277,9 @@ function dialableWsUrl(v, port) {
     if (u.protocol !== "ws:")
       return false;
     if (u.username !== "" || u.password !== "" ||
-        u.hash !== "")
+        u.hash !== "" || u.search !== "")
+      return false;
+    if (!/^\/devtools\/page\/[^/]+$/.test(u.pathname))
       return false;
     if (u.hostname !== "127.0.0.1" &&
         u.hostname !== "localhost" &&
