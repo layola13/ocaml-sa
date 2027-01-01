@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sep-plain]
+        variant: [regalloc, regalloc-xmm15, regalloc-clear, regalloc-funcsec, full, regalloc-icfgc, full-icfgc, regalloc-funcsec-icfgc, regalloc-noinline0, regalloc-slot0, regalloc-imm320]
     steps:
       - uses: actions/checkout@v4
 
@@ -135,10 +135,21 @@ jobs:
           export OCAML_SCI="$B/sart-build/bin/sa-cold"
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_KEEP_SA=1
           export SA_MAX_SOURCE_BYTES=536870912
+          export SA_REGALLOC=1
           case "${{ matrix.variant }}" in
-            sep-plain) export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1 ;;
-            sw-regalloc-dup0) export SA_REGALLOC=1 SA_DUP_COND=0 ;;
+            regalloc) ;;
+            regalloc-xmm15) export SA_XMM15_ZERO=1 ;;
+            regalloc-clear) export SA_CLEAR_OUTLINE=1 ;;
+            regalloc-funcsec) export SA_FUNCTION_SECTIONS=1 ;;
+            full) export SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1 ;;
+            regalloc-icfgc) export OCAML_SA_LD="$B/ld-wrap.sh" ;;
+            full-icfgc) export SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1 OCAML_SA_LD="$B/ld-wrap.sh" ;;
+            regalloc-funcsec-icfgc) export SA_FUNCTION_SECTIONS=1 OCAML_SA_LD="$B/ld-wrap.sh" ;;
+            regalloc-noinline0) export SA_NO_INLINE=0 ;;
+            regalloc-slot0) export SA_SLOT_SHARE=0 ;;
+            regalloc-imm320) export SA_IMM32_MOV=0 ;;
           esac
+          env | grep -E '^(SA_|OCAML_SA_LD=)' | sort >> "$B/readings.env"
           SEP="--separate"
           ( while :; do
               awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n",(t-a)/1024}' /proc/meminfo
@@ -176,7 +187,8 @@ jobs:
           echo "STRIP_BYTES=$(stat -c %s "$B/ococ.strip")" >> "$B/readings.env"
           cat "$B/readings.env"
 
-      - name: 编 sqrequest（同后端 sart，sq-src 取 v0.1.87 包）
+      - name: 编 sqrequest（本轮跳过，本地已有）
+        if: false
         run: |
           set -uo pipefail
           B="$RUNNER_TEMP/sart"
@@ -249,7 +261,6 @@ jobs:
           done
           [ -f "$B/ococ.sart" ] && cp "$B/ococ.sart" "$B/artifact/ococ" || true
           [ -f "$B/sqrequest" ] && cp "$B/sqrequest" "$B/artifact/" || true
-          [ -f "$B/ococ.sart.sa" ] && xz -9 -c "$B/ococ.sart.sa" > "$B/artifact/ococ.sart.sa.xz" || true
           cat > "$B/artifact/SAMPLE.md" <<EOF
           # 整栈真样本四字段（sart 对照）
           1. 整 SA/生成方式: ococ.sart.sa.xz（xz 后整 SA）；生成: patches/flatten-ococ194.sh + komodo194-v75.patch + catalog-raw-194.py 平铺 ococ 194，再 OCAML_SCI=<sa-cold> OCAML_SA_KEEP_SA=1 ./compile.sh --separate --project src194 -o ococ.sart
