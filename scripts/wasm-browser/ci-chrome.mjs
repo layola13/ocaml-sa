@@ -261,7 +261,7 @@ function dialableWsUrl(v, port) {
 }
 
 async function pageTarget(port, deadline, child, chromeErr,
-    preferWsUrl = null) {
+    preferWsUrl = null, pageUrl = null) {
   let lastBadWsUrl = null;
   let lastListCause = null;
   while (Date.now() < deadline) {
@@ -363,9 +363,30 @@ async function pageTarget(port, deadline, child, chromeErr,
         if (Array.isArray(targets)) {
           lastListCause = null;
           let firstDialable = null;
+          let probeDialable = null;
           for (const t of targets) {
             if (!t || t.type !== "page") continue;
             if (dialableWsUrl(t.webSocketDebuggerUrl, port)) {
+              // The launched probe page wins over an earlier
+              // other page: taking the first dialable page
+              // whatever it was let a list naming some other
+              // page first (a restored tab, a wrong
+              // listener's list) hand the gate that page's
+              // log as the verdict (red probe 2027-01-01:
+              // wrong page first, probe page second, verdict
+              // BROWSER_FAIL from the wrong page). Compared
+              // normalized, since Chrome reports the URL it
+              // navigated to. No exact match is not a
+              // refusal -- a redirect or a page still
+              // navigating reports another url -- so the
+              // first dialable page stays the fallback.
+              if (probeDialable === null && pageUrl !== null &&
+                  typeof t.url === "string") {
+                try {
+                  if (new URL(t.url).href === pageUrl)
+                    probeDialable = t;
+                } catch { /* unparseable url: not the probe */ }
+              }
               // On a refresh the current target wins while it
               // is still listed: a transport failure can be a
               // busy page main thread, and switching to some
@@ -383,6 +404,7 @@ async function pageTarget(port, deadline, child, chromeErr,
             if (typeof t.webSocketDebuggerUrl === "string")
               lastBadWsUrl = t.webSocketDebuggerUrl;
           }
+          if (probeDialable !== null) return probeDialable;
           if (firstDialable !== null) return firstDialable;
         } else if (targets !== null) {
           lastListCause = "non-array JSON " +
@@ -553,8 +575,10 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
     const port = await Promise.race([
       waitForPort(userDataDir, child, deadline, () => chromeErr),
       spawnError]);
+    let probeHref = null;
+    try { probeHref = new URL(url).href; } catch { /* no match */ }
     let page = await pageTarget(port, deadline, child,
-      () => chromeErr);
+      () => chromeErr, null, probeHref);
     let lastLog = "";
     let lastTransportError = "";
     let lastRefreshError = "";
@@ -607,7 +631,8 @@ export async function runChromeGate({ url, chrome, timeoutMs }) {
           try {
             page = await pageTarget(port,
               Math.min(deadline, Date.now() + 600), child,
-              () => chromeErr, page.webSocketDebuggerUrl);
+              () => chromeErr, page.webSocketDebuggerUrl,
+              probeHref);
             lastRefreshError = "";
           } catch (re) {
             lastRefreshError = String(re && re.message || re)

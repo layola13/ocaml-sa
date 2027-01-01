@@ -1512,5 +1512,99 @@ try {
   }
 }
 
+// The gate launches Chrome on one probe URL, but pageTarget
+// took the first dialable page in the list whatever page it
+// was: a list naming some other page first (a restored tab, a
+// wrong listener's list) had the gate poll that page and take
+// its log as the verdict (ci-chrome-page-url). A target whose
+// url is the launched probe URL must win over an earlier
+// other page, the other page must never be dialed, and a list
+// with no exact-url target (redirect, still navigating) must
+// still fall back to the first dialable page, not refuse.
+{
+  const sockets = new Set();
+  let wrongHits = 0, goodHits = 0;
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const text = buf.toString("latin1");
+      const m = text.match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const wrong = text.includes("/devtools/page/wrong");
+      if (wrong) wrongHits++; else goodHits++;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const payload = Buffer.from(JSON.stringify(
+        { id: 1, result: { result:
+          { type: "string", value: wrong
+            ? "boot\nBROWSER_FAIL wrong page\n"
+            : "boot\nBROWSER_OK\n" } } }));
+      s.write(Buffer.concat(
+        [Buffer.from([0x81, payload.length]), payload]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const probeUrl = "http://127.0.0.1:8901/probe";
+  const both = JSON.stringify([
+    { type: "page", url: "http://127.0.0.1:8901/other",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/wrong" },
+    { type: "page", url: probeUrl,
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  const noExact = JSON.stringify([
+    { type: "page", url: "http://127.0.0.1:8901/redirected",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/good" }]);
+  let listBody = both;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(listBody);
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const pageDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-page-url-"));
+  try {
+    const fake = path.join(pageDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    const verdict = await runChromeGate({ url: probeUrl,
+      chrome: fake, timeoutMs: 10000 });
+    ok(verdict.ok === true && wrongHits === 0 && goodHits >= 1,
+      "probe-url target wins over an earlier other page, " +
+      "wrongHits=" + wrongHits + " goodHits=" + goodHits);
+    listBody = noExact;
+    const wrongBefore = wrongHits;
+    const fallback = await runChromeGate({ url: probeUrl,
+      chrome: fake, timeoutMs: 10000 });
+    ok(fallback.ok === true && wrongHits === wrongBefore,
+      "no exact-url target still falls back to the first " +
+      "dialable page, wrongHits=" + wrongHits);
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(pageDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
