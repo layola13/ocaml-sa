@@ -614,6 +614,28 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // The exceptionDetails exemption above was one step
+      // loose: any truthy value took the definitive branch
+      // below as "page evaluate threw: undefined", so a
+      // wrong or wedged listener answering an empty object
+      // (or a bare string) refused the gate at once and a
+      // good reply on the next connection was never tried
+      // (red probe 2027-01-01: exceptionDetails {} first,
+      // good reply second, refusal at 108ms after one
+      // connection). Real Chrome's exceptionDetails is an
+      // object carrying a text string; anything else is a
+      // bad frame, named as transport and retried like the
+      // other shapes. A well-formed one stays definitive.
+      const exc = msg.result.exceptionDetails;
+      if (exc && (typeof exc !== "object" ||
+          Array.isArray(exc) ||
+          typeof exc.text !== "string" ||
+          exc.text.length === 0)) {
+        transport("CDP evaluate reply carried malformed " +
+          "exceptionDetails: " + describeValue(exc));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       if (msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
