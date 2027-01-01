@@ -606,15 +606,33 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // never named (red probe 2027-01-01: id 2 first, id 1
       // second). Name it as transport and retry on a fresh
       // connection, like the other bad-frame shapes. A frame
-      // with no id at all is an event shape, not a reply:
-      // still ignored, the real reply may follow it.
+      // with no id at all is an event shape, not a reply --
+      // but only when it carries a method string, the one
+      // id-less shape real Chrome sends. A frame with
+      // neither (an empty object, a non-string method, a
+      // bare params object) used to be ignored exactly like
+      // an event: the attempt burned its whole 2s cap, a
+      // good reply on the next connection arrived only
+      // after 2613ms, and a listener that always answers
+      // id-less refused as a bare evaluate timeout with the
+      // cause never named (red probe 2027-01-01). Name it
+      // as transport and retry on a fresh connection; a
+      // real event is still ignored, the reply may follow.
       if (msg.id !== undefined && msg.id !== 1) {
         transport("CDP evaluate got a reply for id " +
           describeValue(msg.id) + ", not the request id 1");
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
-      if (msg.id !== 1) return;
+      if (msg.id !== 1) {
+        if (typeof msg.method === "string" &&
+            msg.method.length > 0) return;
+        transport("CDP evaluate got a frame with neither " +
+          "a reply id nor an event method: " +
+          describeValue(msg));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       // A CDP protocol error frame (id plus error, no result --
       // "Inspected target navigated or closed" while the page
       // is still navigating is the live shape) used to fall
