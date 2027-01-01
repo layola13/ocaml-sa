@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sep-plain, sw-regalloc]
+        variant: [sw-regalloc-dup0]
     steps:
       - uses: actions/checkout@v4
 
@@ -137,7 +137,7 @@ jobs:
           export SA_MAX_SOURCE_BYTES=536870912
           case "${{ matrix.variant }}" in
             sep-plain) export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1 ;;
-            sw-regalloc) export SA_REGALLOC=1 ;;
+            sw-regalloc-dup0) export SA_REGALLOC=1 SA_DUP_COND=0 ;;
           esac
           SEP="--separate"
           ( while :; do
