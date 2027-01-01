@@ -1,0 +1,263 @@
+# 整栈 ococ 194 经 BEAR sart（rattle 版 SA）真跑（2027-01-01 用户令）。
+# 本机 MemAvailable 约 0.5-1.4GB，整栈前端开不了门，走 CI。
+# 钉死：前端本分支（a9f0f60 + 本 workflow）、sart b5613c66、
+# ococ 194 054bc18c、rattle 预编译 3237c1496（sha256 验）。
+# 形状：separate 单元（OCAML_SA_KEEP_SA=1 留整 .sa 作真样本），
+# 配方同 v0.1.88（density/regalloc env + ld.lld --icf=all
+# --gc-sections），后端只换 sa-cold。同口径对照 v0.1.88
+# strip 34,142,272B（后端 2f15a92 单文件）。
+# 触发：SSH 推专用标签 ococ-sart-probe-*。
+name: ococ-sart-probe
+
+on:
+  push:
+    tags: ["ococ-sart-probe-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ococ-sart-probe
+  cancel-in-progress: false
+
+env:
+  SART_SHA: b5613c66edd623159caa30aca009484de1398e27
+  OCOC_SHA: 054bc18c9debd03d5da9062392bb08bc07ab75b9
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_TAR_SHA256: 5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器读数
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"; uname -a
+          mkdir -p "$RUNNER_TEMP/sart"
+          {
+            echo "RUNNER_NPROC=$(nproc)"
+            echo "RUNNER_MEM_MIB=$(awk '/MemTotal/{printf \"%d\", $2/1024}' /proc/meminfo)"
+            echo "FRONTEND_SHA=$(git rev-parse HEAD)"
+            echo "SART_SHA=$SART_SHA"
+            echo "OCOC_SHA=$OCOC_SHA"
+          } > "$RUNNER_TEMP/sart/readings.env"
+          cat "$RUNNER_TEMP/sart/readings.env"
+
+      - name: 装 OCaml 4.14.1、dune、lld、ssl、sqlite
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
+            time lld xz-utils libssl-dev curl
+          ocamlc -version; dune --version
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: 拉 rattle 预编译 + std 源码，预编译 std
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/sart"
+          curl -fsSL -o "$B/rattle.tar.gz" \
+            https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/rattle-3237c1496-x86_64-linux.tar.gz
+          echo "$RATTLE_TAR_SHA256  $B/rattle.tar.gz" | sha256sum -c -
+          mkdir -p "$B/rattle" && tar -xzf "$B/rattle.tar.gz" -C "$B/rattle"
+          find "$B/rattle" -maxdepth 2 -name rattle -type f
+          RATTLE_BIN=$(find "$B/rattle" -maxdepth 2 -name rattle -type f | head -1)
+          chmod +x "$RATTLE_BIN"
+          echo "RATTLE_BIN=$RATTLE_BIN" >> "$GITHUB_ENV"
+          git clone --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$B/rattle-src"
+          git -C "$B/rattle-src" sparse-checkout set rattle/library
+          git -C "$B/rattle-src" checkout "$RATTLE_SHA"
+          mkdir -p "$B/pre_std"
+          cp scripts/sart_stdlib.sh "$B/pre_std/build_stdlib.sh"
+          start=$(date +%s)
+          (cd "$B/pre_std" && RATTLE="$RATTLE_BIN" LIB="$B/rattle-src/rattle/library" bash build_stdlib.sh > "$B/stdlib.log" 2>&1)
+          echo "STDLIB_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          ls "$B/pre_std"/*.rti | wc -l
+          tail -3 "$B/stdlib.log"
+
+      - name: 编 sart（b5613c66 canonical 冷编）
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/sart"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          git -C "$B/ocaml-sci" checkout "$SART_SHA"
+          test "$(git -C "$B/ocaml-sci" rev-parse HEAD)" = "$SART_SHA"
+          mkdir -p "$B/sart-build"
+          cp -r "$B/ocaml-sci/sart/canonical/src" "$B/sart-build/src"
+          start=$(date +%s)
+          SART_BUILD_DIR="$B/sart-build" SART_SRC="$B/sart-build/src" \
+          PRE_STD="$B/pre_std" RATTLE_BIN="$RATTLE_BIN" \
+            python3 scripts/sart_build.py cold > "$B/sart-build.log" 2>&1 || {
+              tail -40 "$B/sart-build.log"; exit 1; }
+          echo "SART_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          tail -5 "$B/sart-build.log"
+          test -x "$B/sart-build/bin/sa-cold"
+          echo "SA_COLD_BYTES=$(stat -c %s "$B/sart-build/bin/sa-cold")" >> "$B/readings.env"
+          sha256sum "$B/sart-build/bin/sa-cold" >> "$B/readings.env"
+          "$B/sart-build/bin/sa-cold" --help | head -5
+
+      - name: 编前端 a9f0f60
+        run: |
+          set -euo pipefail
+          dune build -j 2
+          test -x _build/default/bin/main.exe
+          ./_build/default/bin/main.exe --version
+
+      - name: 拉 ococ 194 平铺+补丁+catalog
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/sart"
+          git clone --filter=blob:none https://github.com/layola13/ococ.git "$B/ococ"
+          git -C "$B/ococ" checkout "$OCOC_SHA"
+          test "$(git -C "$B/ococ" rev-parse HEAD)" = "$OCOC_SHA"
+          ./patches/flatten-ococ194.sh "$B/ococ" "$B/src194"
+          (cd "$B/src194" && patch -p1 < "$GITHUB_WORKSPACE/patches/komodo194-v75.patch")
+          python3 patches/catalog-raw-194.py "$B/src194" | tee "$B/catalog.log"
+          echo "SRC_ML_COUNT=$(ls "$B/src194"/*.ml | wc -l)" >> "$B/readings.env"
+
+      - name: 整栈编 ococ（separate，后端 sa-cold，v0.1.88 配方）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/sart"
+          printf '#!/bin/bash\nexec ld.lld --icf=all --gc-sections "$@"\n' > "$B/ld-wrap.sh"
+          chmod +x "$B/ld-wrap.sh"
+          export OCAML_SCI="$B/sart-build/bin/sa-cold"
+          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_KEEP_SA=1
+          export OCAML_SA_LD="$B/ld-wrap.sh"
+          export SA_MAX_SOURCE_BYTES=536870912
+          export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
+                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          ( while :; do
+              awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n",(t-a)/1024}' /proc/meminfo
+              sleep 2
+            done > "$B/mem-samples.txt" ) &
+          SAMPLER=$!
+          start=$(date +%s)
+          set +e
+          /usr/bin/time -v -o "$B/ococ.time" \
+            ./compile.sh --separate --project "$B/src194" -o "$B/ococ.sart" \
+            > "$B/build-ococ.log" 2>&1
+          rc=$?
+          set -e
+          kill $SAMPLER 2>/dev/null || true
+          echo "ococ sart separate rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -30 "$B/build-ococ.log"
+          grep -E "Maximum resident|Elapsed" "$B/ococ.time" || true
+          {
+            echo "WHOLE_RC=$rc"
+            echo "WHOLE_WALL_S=$(( $(date +%s) - start ))"
+            echo "MEM_PEAK_USED_MIB=$(sort -n "$B/mem-samples.txt" | tail -1)"
+            echo "TIME_MAX_RSS_KB=$(awk '/Maximum resident/{print $6}' "$B/ococ.time")"
+          } >> "$B/readings.env"
+          [ $rc = 0 ] || exit $rc
+          ls -l "$B/ococ.sart" "$B/ococ.sart.sa"
+          {
+            echo "SA_BYTES=$(stat -c %s "$B/ococ.sart.sa")"
+            echo "SA_LINES=$(wc -l < "$B/ococ.sart.sa")"
+            echo "BINARY_BYTES=$(stat -c %s "$B/ococ.sart")"
+          } >> "$B/readings.env"
+          sha256sum "$B/ococ.sart.sa" "$B/ococ.sart" >> "$B/readings.env"
+          grep -E "ocaml-sa: separate:" "$B/build-ococ.log" >> "$B/readings.env" || true
+          cp "$B/ococ.sart" "$B/ococ.strip"
+          set +e; strip "$B/ococ.strip"; echo "STRIP_RC=$?" >> "$B/readings.env"; set -e
+          echo "STRIP_BYTES=$(stat -c %s "$B/ococ.strip")" >> "$B/readings.env"
+          cat "$B/readings.env"
+
+      - name: 编 sqrequest（同后端 sart，sq-src 取 v0.1.87 包）
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/sart"
+          curl -fsSL -o "$B/v87.tar.xz" \
+            https://github.com/layola13/ocaml-sa/releases/download/v0.1.87/ococ-0.1.194-sa-x86_64.tar.xz
+          mkdir -p "$B/v87" && tar -xJf "$B/v87.tar.xz" -C "$B/v87"
+          SQ=$(find "$B/v87" -maxdepth 3 -name sq-src -type d | head -1)
+          test -n "$SQ"
+          export OCAML_SCI="$B/sart-build/bin/sa-cold"
+          export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1
+          export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
+                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          export OCAML_SA_LD="$B/ld-wrap.sh"
+          start=$(date +%s)
+          set +e
+          ./compile.sh --project "$SQ" -o "$B/sqrequest" > "$B/build-sq.log" 2>&1
+          rc=$?
+          set -e
+          echo "sq rc=$rc wall=$(( $(date +%s) - start ))s"
+          tail -20 "$B/build-sq.log"
+          echo "SQ_RC=$rc" >> "$B/readings.env"
+          if [ $rc = 0 ]; then
+            strip "$B/sqrequest" || true
+            echo "SQ_STRIP_BYTES=$(stat -c %s "$B/sqrequest")" >> "$B/readings.env"
+          fi
+
+      - name: 冒烟 --version/--help/serve
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/sart"
+          mkdir -p "$B/home" "$B/pkg" "$B/proj"
+          cp "$B/ococ.sart" "$B/pkg/ococ"
+          [ -f "$B/sqrequest" ] && cp "$B/sqrequest" "$B/pkg/" || true
+          HOME="$B/home" timeout 60 "$B/pkg/ococ" --version > "$B/version.out" 2>&1
+          echo "VERSION_RC=$?" >> "$B/readings.env"; cat "$B/version.out"
+          start=$(date +%s%N)
+          HOME="$B/home" timeout 60 "$B/pkg/ococ" --help > "$B/help.out" 2>&1
+          echo "HELP_RC=$?" >> "$B/readings.env"
+          echo "HELP_WALL_MS=$(( ($(date +%s%N)-start)/1000000 ))" >> "$B/readings.env"
+          head -5 "$B/help.out"
+          # serve: 127.0.0.1 + permission allow，非界面姿势
+          mkdir -p "$B/home/.config/opencode"
+          printf '{"permission":"allow"}\n' > "$B/home/.config/opencode/opencode.json"
+          cd "$B/proj"
+          HOME="$B/home" timeout 90 "$B/pkg/ococ" serve --hostname 127.0.0.1 --port 18099 \
+            > "$B/serve.log" 2>&1 &
+          SERVE_PID=$!
+          ok=0
+          for i in $(seq 1 40); do
+            if curl -fsS -m 3 http://127.0.0.1:18099/api/info > "$B/info.out" 2>/dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          echo "SERVE_INFO_OK=$ok" >> "$B/readings.env"
+          head -c 500 "$B/info.out" 2>/dev/null; echo
+          tail -20 "$B/serve.log"
+          kill $SERVE_PID 2>/dev/null || true
+          cat "$B/readings.env"
+
+      - name: 打包 artifact（样本包四字段 + 读数 + 二进制）
+        if: always()
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/sart"
+          mkdir -p "$B/artifact"
+          cp "$B/readings.env" "$B/artifact/" 2>/dev/null || true
+          for f in build-ococ.log build-sq.log sart-build.log catalog.log \
+                   version.out help.out serve.log info.out; do
+            cp "$B/$f" "$B/artifact/" 2>/dev/null || true
+          done
+          [ -f "$B/ococ.sart" ] && cp "$B/ococ.sart" "$B/artifact/ococ" || true
+          [ -f "$B/sqrequest" ] && cp "$B/sqrequest" "$B/artifact/" || true
+          [ -f "$B/ococ.sart.sa" ] && xz -9 -c "$B/ococ.sart.sa" > "$B/artifact/ococ.sart.sa.xz" || true
+          cat > "$B/artifact/SAMPLE.md" <<EOF
+          # 整栈真样本四字段（sart 对照）
+          1. 整 SA/生成方式: ococ.sart.sa.xz（xz 后整 SA）；生成: patches/flatten-ococ194.sh + komodo194-v75.patch + catalog-raw-194.py 平铺 ococ 194，再 OCAML_SCI=<sa-cold> OCAML_SA_KEEP_SA=1 ./compile.sh --separate --project src194 -o ococ.sart
+          2. 前端头号: a9f0f60（+probe workflow 提交，见 readings.env FRONTEND_SHA）
+          3. 构建口径: separate 单元、OCAML_SA_JOBS=4、NO_CACHE=1、SA_MAX_SOURCE_BYTES=536870912、SA_NO_INLINE/SLOT_SHARE/IMM32_MOV/REGALLOC/XMM15_ZERO/FUNCTION_SECTIONS/CLEAR_OUTLINE=1、ld.lld --icf=all --gc-sections、DCE full；后端 sart b5613c66 sa-cold
+          4. 冒烟口径: --version/--help rc、serve 127.0.0.1:18099 + GET /api/info（sqrequest 同级、隔离 HOME、permission allow）
+          对照 v0.1.88: strip 34,142,272B、后端 2f15a92 单文件整 SA。
+          EOF
+          tar -cJf "$B/ococ-sart-probe.tar.xz" -C "$B/artifact" .
+          ls -l "$B/ococ-sart-probe.tar.xz"
+          cat "$B/readings.env" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ococ-sart-probe
+          path: ${{ runner.temp }}/sart/ococ-sart-probe.tar.xz
+          retention-days: 7
+          if-no-files-found: ignore
