@@ -33,14 +33,20 @@ shapes (R2-R5), then negative controls (R6-R8).
 
 ## Roles, not draft names
 
-Entry and extern names are still unconfirmed (api.callAsync
-in the S2 declaration versus api.mainAsync in probe Chrome
-evidence; fetch trio and ask extern names not in 112547).
-This design names roles only: promising entry, park extern
-(one declared suspending extern the host can hold unsettled
-and release on command), sync export (any synchronous export
-called while parked). The run report must name the actual
-entry and externs used; draft names are not coded against.
+Entry is confirmed (xiaohuoche 113033): api.callAsync takes
+an arbitrary export name, api.mainAsync is only the
+callAsync("main") alias. Extern binding is not yet aligned:
+the frontend emits ocaml_sa_fetch_start/read/close and
+sa_time_sleep_ns, the glue currently provides
+sa_fetch_start/read/close, and the permission/question ask
+externs are unnamed in the glue (komodo proposes
+ocaml_sa_permission_ask / ocaml_sa_question_ask, pending
+lion/muse confirmation). This design therefore still names
+roles: promising entry, park extern (one declared suspending
+extern the host can hold unsettled and release on command),
+sync export (any synchronous export called while parked).
+The run report must name the actual entry and externs used;
+draft names are not coded against.
 A controlled deferred release is required: a timer race that
 might settle the park before the sync export runs proves
 nothing about re-entrancy.

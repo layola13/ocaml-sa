@@ -219,6 +219,26 @@ check("alignment cross-refs reentrancy probe",
 check("reentrancy gates map checklist items",
       all(s in reent for s in ["S1", "S2", "S3", "S4", "T2", "B2"]))
 
+# --- sunny exact-byte readings + xiaohuoche naming (113032/113033) ---
+for needle in ["113032", "be717476", "P1 line 8", "P5 line 5",
+               "P6 line 2", "per-handle", "wal_exempt=0",
+               "still owed", "still not landed"]:
+    check("design names sunny %r" % needle, needle in design)
+for needle in ["113033", "callAsync(\"main\")", "sa_fetch_start",
+               "sa_time_sleep_ns", "ocaml_sa_permission_ask",
+               "ocaml_sa_question_ask", "do not bind",
+               "counts stay"]:
+    check("alignment names %r" % needle, needle in align)
+boundary = (ROOT / "docs/JSPI-TURN-BOUNDARY.md").read_text()
+for needle in ["113033", "sa_fetch_start/read/close",
+               "ocaml_sa_permission_ask", "sa_time_sleep_ns"]:
+    check("boundary names %r" % needle, needle in boundary)
+for needle in ["113033", "sa_time_sleep_ns",
+               "ocaml_sa_permission_ask"]:
+    check("checklist names %r" % needle, needle in checklist)
+check("reentrancy entry confirmed, ask pending",
+      "113033" in reent and "ocaml_sa_permission_ask" in reent)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)

@@ -95,6 +95,26 @@ handling, the exemption log line, host open, and the
 four externs are untouched. Spawn scripts are untouched.
 Script growth is 54 bytes per connect on extern only.
 
+## Sunny engine readings (113032, exact-byte rerun)
+
+Sunny Node engine (node:sqlite, sunny-js-clear be717476,
+node v24.22.1) re-ran P1-P7 with the exact scripts from
+113012; her earlier P4/P6/P7 constructions were withdrawn.
+Raw N, every probe H1: P1 line 8 (run1 143B, stdout 5000),
+P2 line 4, P3 line 5, P4 line 3 (cumulative across runs, no
+bootstrap), P5 line 5 (blank and comment lines count),
+P6 line 2 (no trailing newline counts as an implicit
+newline), P7 line 8 twice on same-path reopen (per-handle
+reset, no per-path accumulation). wal_exempt=0 throughout;
+after the error run, handle run answers -9 and close 0, the
+death semantics as designed. Blob hexes in 113032 match the
+Parse error near line N shape per probe. Disclosure from
+113015 stands: before her stmtLine fix P5 answered 1; the
+fix takes the first true token, matching the sqlite3 CLI
+oracle. Sunny's side of the landing gate below (P1 line 8
+and P5 line 5) is satisfied; xiaohuoche's browser readings
+are still owed, so the placeholder is still not landed.
+
 ## Landing gate
 
 Land only when all of these hold, with readings attached

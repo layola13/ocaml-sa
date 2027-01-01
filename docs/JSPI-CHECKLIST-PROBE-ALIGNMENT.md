@@ -137,6 +137,49 @@ checklist row and is not counted above.
    R1 synthetic mechanism, R2/R3 drain admit/interrupt,
    R4/R5 ask reply, R6-R8 negative controls.
 
+## Resolution addendum (xiaohuoche 113033, glue source checked)
+
+Divergence 1 is resolved: both entry names exist.
+api.callAsync(name, ...args) takes an arbitrary export name
+and throws loud on an unknown export; api.mainAsync(...args)
+is only the callAsync("main") alias. The drain uses
+api.callAsync with the turn export name, as S2 already says;
+the Chrome mainAsync=150 evidence was the probe choosing
+main, not a different entry requirement.
+
+Divergence 2 is narrowed to an exact name mismatch, not a
+shape mismatch. The frontend declares and emits SA externs
+ocaml_sa_fetch_start, ocaml_sa_fetch_read and
+ocaml_sa_fetch_close (stdlib/unix.ml, bin/main.ml extern
+table); xiaohuoche's glue currently provides the async host
+functions as sa_fetch_start, sa_fetch_read and
+sa_fetch_close. Those do not bind to each other by name:
+before the mock turn, one side renames or the glue binds
+aliases under the frontend names, and the report names which.
+The canonical suspending-import list for
+options.jspi.externs is the names the WASM actually imports:
+ocaml_sa_fetch_start, ocaml_sa_fetch_read,
+ocaml_sa_fetch_close, and sa_time_sleep_ns. Sleep needs the
+same care: ocaml_sa_u_sleep_ns is the OCaml primitive name,
+implemented in SA over the sa_time_sleep_ns extern, so
+sa_time_sleep_ns is the import to wrap (glue also has
+sa_task_sleep_ns; that is a different declaration and is not
+the retry-delay path unless the emitted SA says so). Listing
+ocaml_sa_u_sleep_ns in options.jspi.externs would wrap
+nothing. Unlisted async host functions must not be consumed
+as synchronous values; jspi:true wrapping everything is the
+other sanctioned shape xiaohuoche named.
+
+Permission and question ask externs do not exist in the glue
+yet and are unnamed there. Komodo proposes, following the
+frontend-declared prefix of the fetch trio,
+ocaml_sa_permission_ask and ocaml_sa_question_ask as the SA
+extern names, separate externs per JSPI-2 items 2-3, pending
+lion/muse confirmation before either side codes against
+them. Naming resolution changes no verdict above: counts stay
+0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE, and
+re-entrancy while parked remains unproven.
+
 ## Mechanical check
 
 test/g7_bootstrap_jspi_check.py parses the table above,

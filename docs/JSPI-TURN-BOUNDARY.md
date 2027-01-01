@@ -339,13 +339,28 @@ such exit: a call there is loud, never a fake success, and DCE
 drops the wrappers from programs that never mention them.
 
 Entry: the drain is invoked through api.callAsync, the
-WebAssembly.promising entry. Nothing on a synchronous entry may
+WebAssembly.promising entry (xiaohuoche 113033: callAsync takes
+an arbitrary export name, api.mainAsync is only the
+callAsync("main") alias). Nothing on a synchronous entry may
 reach a suspending extern; JSPI throws by construction.
 
-Sleep: ocaml_sa_u_sleep_ns stays the single sleep declaration.
-Under the promising entry the host implements it over asyncDelay
-(suspending); on a synchronous entry it must not spin the Worker
-event loop. Retry delay (JSPI-2 item 4) rides this same extern.
+Name binding (113033): the glue currently provides
+sa_fetch_start/read/close while the frontend emits the
+ocaml_sa_fetch_* externs above; the two name sets do not bind
+to each other, so one side renames or the glue aliases under
+the frontend names before the mock turn. The
+options.jspi.externs list is the imported names:
+ocaml_sa_fetch_start/read/close plus sa_time_sleep_ns.
+Permission/question ask externs do not exist in the glue yet;
+komodo proposes ocaml_sa_permission_ask and
+ocaml_sa_question_ask, pending lion/muse confirmation.
+
+Sleep: ocaml_sa_u_sleep_ns stays the single sleep declaration
+at the OCaml primitive level, implemented in SA over the
+sa_time_sleep_ns extern, which is the import the host wraps
+suspending (asyncDelay) under the promising entry; on a
+synchronous entry it must not spin the Worker event loop.
+Retry delay (JSPI-2 item 4) rides this same extern.
 
 Epoll first version: ocaml_sa_u_epoll accepts a fetch handle in
 its fd set alongside the timeout. Readiness for a fetch handle

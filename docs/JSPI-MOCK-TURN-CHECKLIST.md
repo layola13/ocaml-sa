@@ -21,22 +21,31 @@ user.
 - Host places mock-fixture.txt containing one line
   MOCK_TOOL_OK in the working directory before segment B.
 - Entry: the drain runs through the promising entry
-  (api.callAsync per the S2 declaration; xiaohuoche's
-  probe Chrome evidence is api.mainAsync and its note
-  says the turn entry must go through mainAsync, relay
-  112547 -- which name the drain uses is to confirm with
-  xiaohuoche, and the report must name the entry used;
-  see docs/JSPI-CHECKLIST-PROBE-ALIGNMENT.md). Admit
+  api.callAsync(turn export name, ...), confirmed by
+  xiaohuoche 113033: callAsync takes an arbitrary export
+  name and throws loud on an unknown one, api.mainAsync is
+  only its callAsync("main") alias (the probe Chrome
+  mainAsync=150 evidence chose main). The report still
+  names the actual entry and export used; see
+  docs/JSPI-CHECKLIST-PROBE-ALIGNMENT.md. Admit
   stays synchronous and returns before the drain starts.
   A synchronous entry reaching a suspending extern throws
   by construction (probe-measured: trying to suspend
   without promising); any such throw is a fail, not a
   fallback.
-- Suspending externs in scope: ocaml_sa_fetch_start,
+- Suspending externs in scope, by the names the WASM
+  actually imports (113033): ocaml_sa_fetch_start,
   ocaml_sa_fetch_read, ocaml_sa_fetch_close, and
-  ocaml_sa_u_sleep_ns under the promising entry (asyncDelay
-  host side). Epoll first version: fetch handle plus
-  timeout only.
+  sa_time_sleep_ns, listed in options.jspi.externs (or
+  jspi:true). ocaml_sa_u_sleep_ns is the OCaml primitive
+  name implemented over sa_time_sleep_ns; listing it wraps
+  nothing. Xiaohuoche's glue currently names the fetch host
+  functions sa_fetch_start/read/close, which do not bind to
+  the frontend names: rename or alias before the run and
+  report which. Permission/question ask externs are not in
+  the glue yet; komodo proposes ocaml_sa_permission_ask and
+  ocaml_sa_question_ask, pending lion/muse confirmation.
+  Epoll first version: fetch handle plus timeout only.
 
 ## Segment checklist
 
