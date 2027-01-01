@@ -3693,5 +3693,141 @@ try {
   }
 }
 
+// An oversized CDP frame was parsed and judged whole, so a
+// wrong or wedged listener could pour an unbounded frame into
+// memory on every retry -- and even take the verdict from it
+// (ci-chrome-cdp-oversized-frame). The /json/list body is
+// already capped for the same reason; the evaluate reply is a
+// page log, a few KB in practice, so a frame past a generous
+// cap is a wrong listener: named as transport and retried on
+// a fresh connection, while a large-but-plausible log under
+// the cap still reaches the verdict on one connection.
+{
+  let connCount = 0;
+  let mode = "oversized";
+  const oversizedResult = { result: { type: "string",
+    value: "x".repeat(17 * 1024 * 1024) + "\nBROWSER_OK\n" } };
+  const largeResult = { result: { type: "string",
+    value: "y".repeat(1024 * 1024) + "\nBROWSER_OK\n" } };
+  const goodResult = { result:
+    { type: "string", value: "boot\nBROWSER_OK\n" } };
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    const mine = connCount;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const frame = (obj) => {
+        const payload = Buffer.from(JSON.stringify(obj));
+        let header;
+        if (payload.length < 126) {
+          header = Buffer.from([0x81, payload.length]);
+        } else if (payload.length < 65536) {
+          header = Buffer.alloc(4);
+          header[0] = 0x81; header[1] = 126;
+          header.writeUInt16BE(payload.length, 2);
+        } else {
+          header = Buffer.alloc(10);
+          header[0] = 0x81; header[1] = 127;
+          header.writeBigUInt64BE(BigInt(payload.length), 2);
+        }
+        return Buffer.concat([header, payload]);
+      };
+      if (mode === "large") {
+        s.write(frame({ id: 1, result: largeResult }));
+        return;
+      }
+      s.write(frame(mode === "recover" && mine > 1
+        ? { id: 1, result: goodResult }
+        : { id: 1, result: oversizedResult }));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const bigDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-oversized-frame-"));
+  try {
+    const fake = path.join(bigDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("last CDP evaluate error") &&
+       msg.includes("oversized frame") &&
+       connCount >= 2 && Date.now() - t0 < 6000,
+      "oversized frame carrying the verdict refuses by " +
+      "name after retries, conns=" + connCount +
+      " got " + msg.slice(0, 300));
+    connCount = 0;
+    mode = "recover";
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true && connCount === 2 &&
+       recoverMs < 6000,
+      "good reply after an oversized frame reaches the " +
+      "verdict, conns=" + connCount +
+      " took " + recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+    connCount = 0;
+    mode = "large";
+    t0 = Date.now();
+    verdict = null; recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    ok(verdict && verdict.ok === true && connCount === 1 &&
+       Date.now() - t0 < 6000,
+      "large log under the cap reaches the verdict on " +
+      "one connection, conns=" + connCount +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(bigDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);

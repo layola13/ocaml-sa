@@ -18,6 +18,7 @@ import { fileURLToPath } from "url";
 
 const MAX_DESCRIBE_CHARS = 500;
 const MAX_LIST_BODY_BYTES = 1048576;
+const MAX_FRAME_CHARS = 16777216;
 const LINE_BREAKS_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
 
 function refuse(message) {
@@ -561,6 +562,25 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // connection in a 2000ms gate, recovery after a bad
       // frame took 2613ms). Name it as transport, retry on a
       // fresh connection like the other bad-frame shapes.
+      // An oversized frame is a wrong or wedged listener,
+      // not a page log: main.mjs caps the log at 2000 lines
+      // of 2000 chars, so a real evaluate reply is a few MB
+      // at the very most, yet a frame of any size used to be
+      // parsed and judged whole -- a second full copy in
+      // memory on every retry, and the verdict itself taken
+      // from the oversized frame (red probe 2027-01-01: a
+      // 17MiB frame carrying BROWSER_OK accepted on one
+      // connection). The /json/list body is capped for the
+      // same reason; past the cap here the frame is named
+      // as transport before the parse and retried on a
+      // fresh connection like the other bad-frame shapes.
+      if (typeof ev.data === "string" &&
+          ev.data.length > MAX_FRAME_CHARS) {
+        transport("CDP evaluate got an oversized frame: " +
+          ev.data.length + " chars, cap " + MAX_FRAME_CHARS);
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       let msg;
       try {
         if (typeof ev.data !== "string") throw new Error("binary");
