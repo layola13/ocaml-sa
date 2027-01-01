@@ -633,6 +633,24 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // The mirror shape: a reply carrying event fields.
+      // method and params name an event, which carries no
+      // id; a frame with id 1 plus either (even a falsy
+      // method) beside a good result used to be judged by
+      // id and result alone and take the verdict from a
+      // self-contradictory frame (red probe 2027-01-01:
+      // method beside a string result carrying the
+      // verdict, accepted on one connection). Real Chrome
+      // replies carry id plus result or error, never
+      // method or params, so presence is judged here like
+      // the falsy error fields below; a real id-less event
+      // above stays ignored and the reply may follow it.
+      if ("method" in msg || "params" in msg) {
+        transport("CDP evaluate reply carried event fields: " +
+          describeValue(msg));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       // A CDP protocol error frame (id plus error, no result --
       // "Inspected target navigated or closed" while the page
       // is still navigating is the live shape) used to fall
