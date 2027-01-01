@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sep-plain, sep-default, single-recipe]
+        variant: [sw-no-inline, sw-slot-share, sw-imm32, sw-regalloc, sw-xmm15, sw-fn-sections, sw-clear-outline]
     steps:
       - uses: actions/checkout@v4
 
@@ -135,12 +135,16 @@ jobs:
           export OCAML_SCI="$B/sart-build/bin/sa-cold"
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_KEEP_SA=1
           export SA_MAX_SOURCE_BYTES=536870912
-          if [ "${{ matrix.variant }}" != "sep-default" ]; then
-            export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
-                   SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
-          fi
+          case "${{ matrix.variant }}" in
+            sw-no-inline) export SA_NO_INLINE=1 ;;
+            sw-slot-share) export SA_SLOT_SHARE=1 ;;
+            sw-imm32) export SA_IMM32_MOV=1 ;;
+            sw-regalloc) export SA_REGALLOC=1 ;;
+            sw-xmm15) export SA_XMM15_ZERO=1 ;;
+            sw-fn-sections) export SA_FUNCTION_SECTIONS=1 ;;
+            sw-clear-outline) export SA_CLEAR_OUTLINE=1 ;;
+          esac
           SEP="--separate"
-          [ "${{ matrix.variant }}" = "single-recipe" ] && SEP="--single"
           ( while :; do
               awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n",(t-a)/1024}' /proc/meminfo
               sleep 2
