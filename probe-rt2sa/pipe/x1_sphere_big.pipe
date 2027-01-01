@@ -1,0 +1,2 @@
+plate = sphere(1.0, segs=128)
+small = box(1.0,1.0,1.0)

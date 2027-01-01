@@ -1,0 +1,2 @@
+plate = box(4.0,2.0,0.4) | cut(cyl(0.5,0.6,segs=92))
+light("area", at=(-3,-4,5), look=(0,0,0), power=900, size=3)

@@ -1,3 +1,25 @@
+# rt2sla whole-bob CI tag c (pipe20 integrate 2027-01-02).
+# Base = tag b rt2sla-bob-whole-20270101b at 2f4873d (run 53160208620
+# green: help/noargs/version/spec cmp) + shard7 tag-c draft pipe
+# fixture step.  Pipe set = shard8 accept PIPE_CASES (67) + plate +
+# flange = 69 manifest lines, all must pass (the draft's 67 assumed
+# plate/flange inside the 67; the accept set excludes them, so the
+# manifest is 69 rather than silently shrinking the set).
+# pipe20 root fix: extended-pattern (or-pattern) match desugar over a
+# borrowed scrutinee freed the owner's Box/String interiors (bob
+# reads() freed the next statement's AST; CSG churn reused it).
+# Also: shard3 B1/B2 ownership (field-assign RHS materialisation,
+# Vec remove/pop/retain + whole-array assignment interior release),
+# shard5 x87-80 Cody-Waite reduction, shard6 asin NaN + f32 literal
+# to_bits.  Frontend cumulative patch refreshed (37e8404 -> prod,
+# 9 files, test_sla expected 1876/0); translator main.rt unchanged
+# (sha256 027ecbe1...c7a9).  Sart pin cc0653a predates integA/BC +
+# trig80 template changes, so probe-rt2sa carries ONE cumulative
+# sart patch (cc0653a canonical/src -> prod) applied in the sart
+# build step, mirroring the frontend cumulative patch.
+# NEW integrator prerequisites: probe-rt2sa/pipe/manifest.txt (69
+# lines, incl. plate and flange) + probe-rt2sa/pipe/<name>.pipe for
+# every manifest line + probe-rt2sa/sart-cumulative-cc0653a-to-prod.patch.
 # rt2sla whole-bob CI tag b (DRAFT, bob-oom shard7 2027-01-01; NOT pushed).
 # Tag a = rt2sla-bob-whole-20270101a at bb63d09 (run 53140666138 success,
 # but BOB_FRONTEND_RC=1 Mutex field3 wall; frontend/sart/fixture cmp were
@@ -69,7 +91,10 @@ jobs:
           for f in probe-rt2sa/main.rt probe-rt2sa/assemble.rt \
                    probe-rt2sa/sa_utf8.rt \
                    probe-rt2sa/frontend-cumulative-37e8404-to-prod.patch \
-                   probe-rt2sa/hello2.rt probe-rt2sa/accept.rt; do
+                   probe-rt2sa/hello2.rt probe-rt2sa/accept.rt \
+                   probe-rt2sa/sart-cumulative-cc0653a-to-prod.patch \
+                   probe-rt2sa/pipe/manifest.txt probe-rt2sa/pipe/plate.pipe \
+                   probe-rt2sa/pipe/flange.pipe; do
             if [ ! -f "$f" ]; then
               echo "MISSING_PREREQ=$f" >> "$RUNNER_TEMP/gate/readings.env"
               echo "missing integrator prerequisite: $f" >&2; exit 2
@@ -77,6 +102,7 @@ jobs:
           done
           sha256sum probe-rt2sa/main.rt probe-rt2sa/assemble.rt \
             probe-rt2sa/sa_utf8.rt probe-rt2sa/frontend-*.patch \
+            probe-rt2sa/sart-*.patch \
             >> "$RUNNER_TEMP/gate/logs/prereq-sha256.txt"
 
       - name: install OCaml 4.14.1, dune
@@ -155,6 +181,15 @@ jobs:
           B="$RUNNER_TEMP/gate"
           git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
           git -C "$B/ocaml-sci" checkout "$SART_SHA"
+          # Tag c: cumulative sart patch (integA fd/accounting +
+          # integBC trig + pipe20 trig80 templates; pin predates
+          # them).  A failed apply surfaces via sart build rc.
+          git -C "$B/ocaml-sci" apply --check \
+            "$GITHUB_WORKSPACE/probe-rt2sa/sart-cumulative-cc0653a-to-prod.patch"
+          echo "APPLY_CHECK_sart-cumulative=$?" >> "$B/readings.env"
+          git -C "$B/ocaml-sci" apply \
+            "$GITHUB_WORKSPACE/probe-rt2sa/sart-cumulative-cc0653a-to-prod.patch"
+          echo "APPLY_sart-cumulative=$?" >> "$B/readings.env"
           mkdir -p "$B/sart-build"
           cp -r "$B/ocaml-sci/sart/canonical/src" "$B/sart-build/src"
           SART_BUILD_DIR="$B/sart-build" SART_SRC="$B/sart-build/src" \
@@ -364,6 +399,63 @@ jobs:
             fi
           done
 
+      - name: pipe fixtures (plate/flange GLB + shard1 pipe set 69) vs oracle
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"; L="$B/logs"
+          # Tag c delta. Fixtures ship on the probe branch under
+          # probe-rt2sa/pipe/ (integrator copies shard1 set + manifest;
+          # prereq step hard-fails if absent). Oracle = bob_oracle built
+          # above (rattle-direct, same BOB_SHA); chain = bob_chain.
+          # Per case: eval --json --out out.glb case.pipe in twin dirs
+          # (same --out basename so JSON "written" matches), compare
+          # rc, GLB bytes, stderr bytes, stdout with elapsed_ms
+          # normalized (only nondeterministic field). Any mismatch is
+          # recorded per case and hard-gated in summary; the loop never
+          # early-exits, so one red case does not hide the rest.
+          mkdir -p "$B/pipe/chain" "$B/pipe/oracle"
+          total=0; pass=0; : > "$L/pipe-failures.txt"
+          while IFS= read -r case_name; do
+            [ -n "$case_name" ] || continue
+            total=$((total+1))
+            src="$GITHUB_WORKSPACE/probe-rt2sa/pipe/$case_name.pipe"
+            (cd "$B/pipe/chain" && timeout 300 "$B/bob_chain" eval --json \
+               --out out.glb "$src" > "$case_name.json" 2> "$case_name.err")
+            crc=$?
+            (cd "$B/pipe/oracle" && timeout 300 "$B/bob_oracle" eval --json \
+               --out out.glb "$src" > "$case_name.json" 2> "$case_name.err")
+            orc=$?
+            ok=1
+            [ "$crc" = "$orc" ] || ok=0
+            cmp -s "$B/pipe/chain/out.glb" "$B/pipe/oracle/out.glb" || ok=0
+            cmp -s "$B/pipe/chain/$case_name.err" \
+                   "$B/pipe/oracle/$case_name.err" || ok=0
+            sed -E 's/"elapsed_ms":[0-9]+/"elapsed_ms":N/' \
+              "$B/pipe/chain/$case_name.json" > "$B/pipe/chain/$case_name.norm"
+            sed -E 's/"elapsed_ms":[0-9]+/"elapsed_ms":N/' \
+              "$B/pipe/oracle/$case_name.json" > "$B/pipe/oracle/$case_name.norm"
+            cmp -s "$B/pipe/chain/$case_name.norm" \
+                   "$B/pipe/oracle/$case_name.norm" || ok=0
+            if [ "$ok" = 1 ]; then pass=$((pass+1));
+            else echo "$case_name rc=$crc/$orc" >> "$L/pipe-failures.txt"; fi
+            # keep plate/flange GLBs as named evidence, drop the rest
+            case "$case_name" in plate|flange)
+              cp "$B/pipe/chain/out.glb" "$L/$case_name-chain.glb" 2>/dev/null
+              cp "$B/pipe/oracle/out.glb" "$L/$case_name-oracle.glb" 2>/dev/null;;
+            esac
+            rm -f "$B/pipe/chain/out.glb" "$B/pipe/oracle/out.glb"
+          done < "$GITHUB_WORKSPACE/probe-rt2sa/pipe/manifest.txt"
+          echo "PIPE_TOTAL=$total" >> "$B/readings.env"
+          echo "PIPE_PASS=$pass" >> "$B/readings.env"
+          cat "$L/pipe-failures.txt"
+          # plate/flange are also keyed individually so the headline
+          # GLB cmp is visible without reading the failure list.
+          for fx in plate flange; do
+            if grep -qx "$fx rc=.*" "$L/pipe-failures.txt"; then
+              echo "BOB_${fx}_GLB_CMP=1" >> "$B/readings.env"
+            else echo "BOB_${fx}_GLB_CMP=0" >> "$B/readings.env"; fi
+          done
+
       - name: summary gate
         if: always()
         run: |
@@ -394,7 +486,8 @@ jobs:
                    BOB_CHAIN_version_RC BOB_ORACLE_version_RC \
                    BOB_version_STDOUT_CMP BOB_version_STDERR_CMP \
                    BOB_CHAIN_spec_RC BOB_ORACLE_spec_RC \
-                   BOB_spec_STDOUT_CMP BOB_spec_STDERR_CMP; do
+                   BOB_spec_STDOUT_CMP BOB_spec_STDERR_CMP \
+                   BOB_plate_GLB_CMP BOB_flange_GLB_CMP; do
             v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
             echo "$k=$v"; [ "$v" = "0" ] || fail=1
           done
@@ -402,6 +495,11 @@ jobs:
           grep -qx '42' "$B/logs/hello2-p0.out" || fail=1
           grep -q "^ACCEPT_STDOUT_SHA256=$ACCEPT_STDOUT_SHA256\$" \
             "$B/readings.env" || fail=1
+          # Tag c: pipe set complete (69 = accept 67 + plate +
+          # flange) and fully green. Missing keys / short manifest
+          # fail loud, same as rc keys above.
+          grep -qx 'PIPE_TOTAL=69' "$B/readings.env" || fail=1
+          grep -qx 'PIPE_PASS=69' "$B/readings.env" || fail=1
           echo "GATE_FAIL=$fail"; exit $fail
 
       - name: upload logs

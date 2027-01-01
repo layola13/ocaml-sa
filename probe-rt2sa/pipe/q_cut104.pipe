@@ -1,0 +1,1 @@
+plate = box(4.0,2.0,0.4) | bevel(vertical,0.3,segs=6) | cut(cyl(0.5,0.6,segs=104)) | mat("steel", metallic=1, roughness=0.3)

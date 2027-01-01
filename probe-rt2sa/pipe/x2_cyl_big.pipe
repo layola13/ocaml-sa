@@ -1,0 +1,2 @@
+plate = cyl(0.5, 0.6, segs=512)
+small = box(1.0,1.0,1.0)

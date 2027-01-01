@@ -1,0 +1,2 @@
+a = box(1.0,1.0,1.0) | mat("steel")
+b = box(1.0,1.0,1.0) | mat("copper")

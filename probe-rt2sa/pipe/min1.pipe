@@ -1,0 +1,1 @@
+plate = box(1) | cut(cyl(0.25,2,segs=112)) | mat("steel")

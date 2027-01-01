@@ -1,3 +1,402 @@
+diff --git a/lib/emit_asm.ml b/lib/emit_asm.ml
+index 134187a..e911467 100644
+--- a/lib/emit_asm.ml
++++ b/lib/emit_asm.ml
+@@ -4358,12 +4358,14 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
+                 emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                 emit ctx "    cmp r8d, r11d";
+                 emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+-                emit ctx "    mov rcx, qword ptr [rax]";
++                emit ctx "    mov rcx, qword ptr [rax-8]";
+                 emit ctx "    mov rdx, rax";
+                 emit ctx "    shr rdx, 12";
+                 emit ctx "    xor rcx, rdx";
+                 emit ctx "    lea r9, [rip + sa_heap_freelist]";
+                 emit ctx "    mov qword ptr [r9+rsi*8], rcx";
++                emit ctx "    sub qword ptr [rip + sa_heap_free_bytes], r11";
++                emit ctx "    add qword ptr [rip + sa_stat_core_live], r11";
+                 emit ctx "    lea rcx, [rip + sa_heap]";
+                 emit ctx "    mov r8, rax";
+                 emit ctx "    sub r8, rcx";
+@@ -4402,6 +4404,7 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
+               emit ctx "    or rcx, r11";
+               emit ctx "    mov qword ptr [rax-16], rcx";
+               emit ctx "    mov qword ptr [rax-8], r10";
++              emit ctx "    add qword ptr [rip + sa_stat_core_live], r11";
+               zero_dyn ();
+               emit_fresh ctx "    jmp " "alloc_done" l_done "";
+               emit_fresh ctx "" "alloc_slow" l_slow ":"
+@@ -4444,13 +4447,15 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
+                 emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                 emit_imm_sfx ctx "    cmp r8d, " cls "";
+                 emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+-                emit ctx "    mov rcx, qword ptr [rax]";
++                emit ctx "    mov rcx, qword ptr [rax-8]";
+                 emit ctx "    mov rdx, rax";
+                 emit ctx "    shr rdx, 12";
+                 emit ctx "    xor rcx, rdx";
+                 emit_imm_sfx ctx
+                   "    mov qword ptr [rip + sa_heap_freelist+" (idx * 8)
+                   "], rcx";
++                emit_imm_sfx ctx "    sub qword ptr [rip + sa_heap_free_bytes], " cls "";
++                emit_imm_sfx ctx "    add qword ptr [rip + sa_stat_core_live], " cls "";
+                 emit ctx "    lea rcx, [rip + sa_heap]";
+                 emit ctx "    mov r8, rax";
+                 emit ctx "    sub r8, rcx";
+@@ -4486,6 +4491,7 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
+                 (Printf.sprintf "    mov rcx, 0xA110C001%08x" cls);
+               emit ctx "    mov qword ptr [rax-16], rcx";
+               emit_imm_sfx ctx "    mov qword ptr [rax-8], " n "";
++              emit_imm_sfx ctx "    add qword ptr [rip + sa_stat_core_live], " cls "";
+               zero_fixed cls;
+               emit_fresh ctx "    jmp " "alloc_done" l_done "";
+               emit_fresh ctx "" "alloc_slow" l_slow ":"
+@@ -9120,14 +9126,16 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
+     mov rdx, 0xFEEE000100000000
+     or rax, rdx
+     mov [rdi-16], rax
++    sub [rip + sa_stat_core_live], rcx
+     cmp rcx, 134217728
+     ja .Lsa_hfr_done
++    add [rip + sa_heap_free_bytes], rcx
+     lea rdx, [rip + sa_heap_freelist]
+     mov rcx, [rdx+r10*8]
+     mov r8, rdi
+     shr r8, 12
+     xor rcx, r8
+-    mov [rdi], rcx
++    mov [rdi-8], rcx
+     mov [rdx+r10*8], rdi
+ .Lsa_hfr_done:
+     cmp qword ptr [rip + sa_heap_mt], 0
+@@ -9850,6 +9858,9 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
+     or rcx, r10
+     mov [rbx-16], rcx
+     mov [rbx-8], r9
++    mov rcx, r13
++    sub rcx, r12
++    add [rip + sa_stat_core_live], rcx
+     lea rax, [rip + sa_heap]
+     mov rcx, rbx
+     sub rcx, rax
+@@ -10283,9 +10294,97 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
+     e "    syscall";
+     e "    ret"
+   end;
++  (* integBC f32: Cody-Waite quadrant reduction for sin/cos/tan.
++     x87 fsin/fcos/fptan reduce with a coarse internal pi, so near
++     multiples of pi/2 the f64 result itself is wrong (sin(pi)
++     rel err -3.3e-5, visible as zeroed low f32 mantissa bits in
++     plate/flange GLB).  For |x| <= 256: k = nearbyint(x*2/pi)
++     via the 1.5*2^52 magic, r = ((x - k*pio2_hi) - k*pio2_lo
++     - k*pio2_lo2) - k*pio2_lo3 (fdlibm split: pio2_hi =
++     0x3ff921fb54400000 low 21 mantissa bits zero so k*hi exact,
++     pio2_lo = 0x3dd0b4611a600000, pio2_lo2 = 0x3ba3198a2e000000,
++     pio2_lo3 = 0x397b839a252049c1; invpio2 = 0x3fe45f306dc9c883),
++     then fsin/fcos/fptan on
++     |r| <= pi/4 by quadrant (tan odd quadrant: -1/fptan(r)).
++     pipe20 shard5: the four multiply-subtracts run on the x87
++     80-bit stack and r feeds fsin/fcos/fptan from st(0) without
++     landing in f64 -- single-f64 r quantisation (0.30-0.45
++     ulp(r)) put tan(1)/sin(10)/tan(10)/cos(100)/tan(100) 1ulp
++     off oracle; k*c is exact in 80-bit (k <= 163, c mantissa
++     <= 53 bits) and k=0 keeps r=x exact.
++     |x| > 256, inf and nan keep the old x87 path.  The sart
++     blob templates id19/id20 and its tan block carry the
++     identical text; keep them in sync. *)
+   if declared "sa_math_sin" && not (defined "sa_math_sin") then begin
+     e {|sa_math_sin:
+     movq xmm0, rdi
++    mov rax, rdi
++    mov rcx, 0x7fffffffffffffff
++    and rax, rcx
++    mov rcx, 0x4070000000000000
++    cmp rax, rcx
++    ja .Lsa_sin_old
++    mov rax, 0x3fe45f306dc9c883
++    movq xmm1, rax
++    mulsd xmm1, xmm0
++    mov rax, 0x4338000000000000
++    movq xmm2, rax
++    addsd xmm1, xmm2
++    subsd xmm1, xmm2
++    cvttsd2si r8d, xmm1
++    sub rsp, 16
++    movq [rsp], xmm0
++    movq [rsp+8], xmm1
++    fld qword ptr [rsp]
++    mov rax, 0x3ff921fb54400000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3dd0b4611a600000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3ba3198a2e000000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x397b839a252049c1
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    and r8d, 3
++    cmp r8d, 1
++    je .Lsa_sin_q1
++    cmp r8d, 2
++    je .Lsa_sin_q2
++    cmp r8d, 3
++    je .Lsa_sin_q3
++    fsin
++    jmp .Lsa_sin_done
++.Lsa_sin_q1:
++    fcos
++    jmp .Lsa_sin_done
++.Lsa_sin_q2:
++    fsin
++    fchs
++    jmp .Lsa_sin_done
++.Lsa_sin_q3:
++    fcos
++    fchs
++.Lsa_sin_done:
++    fstp qword ptr [rsp]
++    movq xmm0, [rsp]
++    add rsp, 16
++    ret
++.Lsa_sin_old:
+     sub rsp, 8
+     movq [rsp], xmm0
+     fld qword ptr [rsp]
+@@ -10298,6 +10397,73 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
+   if declared "sa_math_cos" && not (defined "sa_math_cos") then begin
+     e {|sa_math_cos:
+     movq xmm0, rdi
++    mov rax, rdi
++    mov rcx, 0x7fffffffffffffff
++    and rax, rcx
++    mov rcx, 0x4070000000000000
++    cmp rax, rcx
++    ja .Lsa_cos_old
++    mov rax, 0x3fe45f306dc9c883
++    movq xmm1, rax
++    mulsd xmm1, xmm0
++    mov rax, 0x4338000000000000
++    movq xmm2, rax
++    addsd xmm1, xmm2
++    subsd xmm1, xmm2
++    cvttsd2si r8d, xmm1
++    sub rsp, 16
++    movq [rsp], xmm0
++    movq [rsp+8], xmm1
++    fld qword ptr [rsp]
++    mov rax, 0x3ff921fb54400000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3dd0b4611a600000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3ba3198a2e000000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x397b839a252049c1
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    and r8d, 3
++    cmp r8d, 1
++    je .Lsa_cos_q1
++    cmp r8d, 2
++    je .Lsa_cos_q2
++    cmp r8d, 3
++    je .Lsa_cos_q3
++    fcos
++    jmp .Lsa_cos_done
++.Lsa_cos_q1:
++    fsin
++    fchs
++    jmp .Lsa_cos_done
++.Lsa_cos_q2:
++    fcos
++    fchs
++    jmp .Lsa_cos_done
++.Lsa_cos_q3:
++    fsin
++.Lsa_cos_done:
++    fstp qword ptr [rsp]
++    movq xmm0, [rsp]
++    add rsp, 16
++    ret
++.Lsa_cos_old:
+     sub rsp, 8
+     movq [rsp], xmm0
+     fld qword ptr [rsp]
+@@ -10454,8 +10620,79 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
+       e "    ret"
+     end
+   in
+-  math1 "sa_math_tan"
+-    [ "    fld qword ptr [rsp]"; "    fptan"; "    fstp st(0)" ];
++  if declared "sa_math_tan" && not (defined "sa_math_tan") then begin
++    e {|sa_math_tan:
++    movq xmm0, rdi
++    mov rax, rdi
++    mov rcx, 0x7fffffffffffffff
++    and rax, rcx
++    mov rcx, 0x4070000000000000
++    cmp rax, rcx
++    ja .Lsa_tan_old
++    mov rax, 0x3fe45f306dc9c883
++    movq xmm1, rax
++    mulsd xmm1, xmm0
++    mov rax, 0x4338000000000000
++    movq xmm2, rax
++    addsd xmm1, xmm2
++    subsd xmm1, xmm2
++    cvttsd2si r8d, xmm1
++    sub rsp, 16
++    movq [rsp], xmm0
++    movq [rsp+8], xmm1
++    fld qword ptr [rsp]
++    mov rax, 0x3ff921fb54400000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3dd0b4611a600000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x3ba3198a2e000000
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    mov rax, 0x397b839a252049c1
++    movq [rsp], rax
++    fld qword ptr [rsp]
++    fld qword ptr [rsp+8]
++    fmulp st(1), st(0)
++    fsubp st(1), st(0)
++    test r8d, 1
++    jnz .Lsa_tan_odd
++    fptan
++    fstp st(0)
++    jmp .Lsa_tan_done
++.Lsa_tan_odd:
++    fptan
++    fstp st(0)
++    fld1
++    fdiv st(0), st(1)
++    fchs
++    fstp st(1)
++.Lsa_tan_done:
++    fstp qword ptr [rsp]
++    movq xmm0, [rsp]
++    add rsp, 16
++    ret
++.Lsa_tan_old:
++    sub rsp, 8
++    movq [rsp], xmm0
++    fld qword ptr [rsp]
++    fptan
++    fstp st(0)
++    fstp qword ptr [rsp]
++    movq xmm0, [rsp]
++    add rsp, 8
++    ret|}
++  end;
+   math1 "sa_math_atan"
+     [ "    fld qword ptr [rsp]"; "    fld1"; "    fpatan" ];
+   math1 "sa_math_asin"
+@@ -144671,11 +144908,11 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace ?dce m =
+     cmp r10, 32
+     jbe .Lsa_ao_cls
+     mov r11d, 64
+-    mov ecx, 1
++    mov ecx, 2
+     cmp r10, 64
+     jbe .Lsa_ao_cls
+     mov r11d, 128
+-    mov ecx, 2
++    mov ecx, 4
+     jmp .Lsa_ao_cls
+ .Lsa_ao_fixed:
+     cmp qword ptr [rip + sa_heap_mt], 0
+@@ -144713,12 +144950,13 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace ?dce m =
+     jne .Lsa_ao_slow
+     cmp r8d, r11d
+     jne .Lsa_ao_slow
+-    mov rdx, qword ptr [rax]
++    mov rdx, qword ptr [rax-8]
+     mov r9, rax
+     shr r9, 12
+     xor rdx, r9
+     lea r9, [rip + sa_heap_freelist]
+     mov qword ptr [r9+rcx*8], rdx
++    sub [rip + sa_heap_free_bytes], r11
+     lea rdx, [rip + sa_heap]
+     mov r8, rax
+     sub r8, rdx
+@@ -144752,6 +144990,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace ?dce m =
+     mov qword ptr [rax-16], rdx
+     mov qword ptr [rax-8], r10
+ .Lsa_ao_zero:
++    add [rip + sa_stat_core_live], r11
+     test esi, 2
+     jnz .Lsa_ao_done
+     xorps xmm0, xmm0
+diff --git a/lib/interp.ml b/lib/interp.ml
+index 78ce59c..4c8cefa 100644
+--- a/lib/interp.ml
++++ b/lib/interp.ml
+@@ -20094,8 +20094,20 @@ and call_builtin it name args =
+   | "sa_math_sin" -> VFloat (sin (to_float (need 0)))
+   | "sa_math_cos" -> VFloat (cos (to_float (need 0)))
+   | "sa_math_tan" -> VFloat (tan (to_float (need 0)))
+-  | "sa_math_asin" -> VFloat (asin (to_float (need 0)))
+-  | "sa_math_acos" -> VFloat (acos (to_float (need 0)))
++  | "sa_math_asin" | "sa_math_acos" as math_name ->
++      (* Mirror the emit_asm/sart x87 template
++         (fpatan over fsqrt(1-x^2)): a domain error yields the
++         x87 indefinite QNaN 0xfff8..., a NaN input propagates.
++         OCaml asin/acos return a positive NaN for both, which
++         broke the f32 asin domain-error sign (pipe20 shard6:
++         frontend canonicalises f64 to positive, f32 keeps the
++         template's negative). *)
++      let x = to_float (need 0) in
++      if Float.is_nan x then VFloat x
++      else if x > 1.0 || x < -1.0 then
++        VFloat (Int64.float_of_bits 0xfff8000000000000L)
++      else if math_name = "sa_math_asin" then VFloat (asin x)
++      else VFloat (acos x)
+   | "sa_math_atan" -> VFloat (atan (to_float (need 0)))
+   | "sa_math_atan2" -> VFloat (atan2 (to_float (need 0)) (to_float (need 1)))
+   | "sa_math_hypot" ->
 diff --git a/lib/sla/sla_ast.ml b/lib/sla/sla_ast.ml
 index 442d399..247063a 100644
 --- a/lib/sla/sla_ast.ml
@@ -948,7 +1347,7 @@ index c3e582a..cac1ec5 100644
        let elem_ty =
          match ty with
 diff --git a/lib/sla/sla_lower.ml b/lib/sla/sla_lower.ml
-index e369bfb..1768a68 100644
+index e369bfb..8bb5f7b 100644
 --- a/lib/sla/sla_lower.ml
 +++ b/lib/sla/sla_lower.ml
 @@ -243,7 +243,11 @@ type ctx = {
@@ -976,16 +1375,63 @@ index e369bfb..1768a68 100644
    mutable mutable_slice_depth : int;
    mutable borrow_group_counter : int;
    (* unit 21 S4b-2 (borrow-origin diagnostics, referee
-@@ -707,6 +716,8 @@ let vgrow_on =
+@@ -688,11 +697,11 @@ let move_helpers : (int, unit) Hashtbl.t = Hashtbl.create 16
+ let move_helper_order : int list ref = ref []
+ 
+ (* hark sla-size phase 3 (density): Vec buffer copies whose
+-   element copy is a plain word copy (scalars, string / slice
+-   ptr+len pairs, and the phase-2 grow move of aggregates) are
++   element copy is a plain word copy (scalars, slice ptr+len
++   pairs, and the phase-2 grow move of aggregates) are
+    one SA [memcpy] instead of an inline per-element loop:
+    - vec_push grow (both ping-pong roots);
+-   - vec_copy_into of a Vec of scalars / strings / slices.
++   - vec_copy_into of a Vec of scalars / slices.
+    Provenance (lib/release_prov.ml) is unchanged: the loops
+    already derived [ptr_add] slots from both buffers, which
+    escapes them exactly as [memcpy] does, and the old buffer is
+@@ -707,7 +716,15 @@ let vgrow_on =
    | Some "0" -> false
    | _ -> true
  let vgrow_used = ref false
 +let vhome_used = ref false
 +let vzero_used = ref false
  let memcpy_elem_ok = function
++  (* integBC strref: a String (Prim Ptr) element copy heap-duplicates
++     the bytes (vec_copy_elem); a memcpy pair copy would alias the
++     buffer and either home's drop would free it under the other.
++     Vec grow is a move, not a copy, and keeps the word path via
++     [grow_move] below. *)
++  | Prim Sa_types.Ptr -> false
    | Prim _ | Slice_ty _ | Ref_ty _ -> true
    | _ -> false
-@@ -1503,7 +1514,14 @@ let check_borrow_escape (f : func_decl) =
+ 
+@@ -791,6 +808,24 @@ let fresh_reg ctx =
+   ctx.reg_counter <- ctx.reg_counter + 1;
+   "sla_t" ^ string_of_int ctx.reg_counter
+ 
++(* rt2sa pipe20 shard6: materialise an [f32] immediate through
++   [fptrunc], never as a bare float immediate typed [f32].
++   In-register [f32] is the widened [f64] value (emit_asm
++   [fptrunc] = cvtsd2ss+cvtss2sd, [fpext] is a no-op, load
++   [as f32] widens), and the backends decide whether a
++   [bitcast .. as u32] must narrow first from the defining
++   instruction's type: a bare [0.10000000149011612 as f32]
++   assignment is typed [f64] (float immediate), so [to_bits]
++   truncated the widened [f64] bit pattern to its low 32
++   bits ([0.1f32] gave [0xa0000000], not [0x3dcccccd]).
++   [fptrunc] both rounds (idempotent on an already
++   [f32]-rounded value) and types the definition [f32]. *)
++let f32_imm_operand ctx f =
++  let f = Int32.float_of_bits (Int32.bits_of_float f) in
++  let r = fresh_reg ctx in
++  emit ctx (r ^ " = fptrunc " ^ float_text f ^ " as f32");
++  Reg r
++
+ let fresh_label ctx tag =
+   ctx.label_counter <- ctx.label_counter + 1;
+   "L_SLA_" ^ tag ^ "_" ^ string_of_int ctx.label_counter
+@@ -1503,7 +1538,14 @@ let check_borrow_escape (f : func_decl) =
    let rec walk_expr env depth (e : expr) =
      match e.edesc with
      | Method_call (recv, m, args) ->
@@ -1001,7 +1447,7 @@ index e369bfb..1768a68 100644
            let target_depth =
              match root_ident recv with
              | Some n -> (
-@@ -1780,16 +1798,42 @@ let mut_return_compat_ok_full (f : func_decl) =
+@@ -1780,16 +1822,42 @@ let mut_return_compat_ok_full (f : func_decl) =
      && String.sub f.fname 0 (String.length p) = p
    in
    Sla_error.is_rattle_compat ()
@@ -1054,7 +1500,7 @@ index e369bfb..1768a68 100644
  
  let is_aggregate_ty = function
    | Struct_ty _ | Enum_ty _ -> true
-@@ -3571,6 +3615,28 @@ let build_consts ctx (prog : program) =
+@@ -3571,6 +3639,28 @@ let build_consts ctx (prog : program) =
                   { cv_ty =
                       Array_ty (Prim elem, List.length elems);
                     cv_val = `Arr elems }
@@ -1083,7 +1529,7 @@ index e369bfb..1768a68 100644
               | Array_ty _ ->
                   (* slabob R7-C: const array of nested arrays /
                      structs / tuples (bob YUV/MOVES/AXES) *)
-@@ -3813,7 +3879,16 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
+@@ -3813,7 +3903,16 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
        (Imm rendered, cv.cv_ty)
    | `Bool b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
    | `Str s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
@@ -1094,14 +1540,14 @@ index e369bfb..1768a68 100644
 +         MaybeNan<f32>] is an f32, so [all(O)] against a
 +         [Small] parameter type-checks); only an untyped
 +         float const defaults to f64. *)
-+      ( Imm (float_text f),
-+        match cv.cv_ty with
-+        | Prim t when is_float_prim_ty t -> cv.cv_ty
-+        | _ -> Prim Sa_types.F64 )
++      (match cv.cv_ty with
++       | Prim Sa_types.F32 -> (f32_imm_operand ctx f, Prim Sa_types.F32)
++       | Prim t when is_float_prim_ty t -> (Imm (float_text f), cv.cv_ty)
++       | _ -> (Imm (float_text f), Prim Sa_types.F64))
    | `Struct _ | `ArrV _ ->
        (* Slabob R6 struct/tuple/u128 const: fresh home at
           each use, like an array const. *)
-@@ -4646,6 +4721,16 @@ and opt_payload_ty ctx tname : ty option =
+@@ -4646,6 +4745,16 @@ and opt_payload_ty ctx tname : ty option =
           | _ -> None)
      | None -> None
  
@@ -1118,7 +1564,7 @@ index e369bfb..1768a68 100644
  (* [Result] instantiation payloads (unit 14): the synthetic
     enum's [Ok] and [Err] variants each carry one tuple
     field. *)
-@@ -4707,6 +4792,15 @@ and unanchored_int_default_ty (e : expr) : ty option =
+@@ -4707,6 +4816,15 @@ and unanchored_int_default_ty (e : expr) : ty option =
  and opt_closure_result_ty ctx env payload (c : expr) : ty option =
    let body_ty env body =
      match static_ty ctx env body with
@@ -1134,7 +1580,38 @@ index e369bfb..1768a68 100644
      | Some _ as t -> t
      | None -> unanchored_int_default_ty body
    in
-@@ -4858,6 +4952,21 @@ and match_tail_borrow_ty ctx env scrut (arm : match_arm) (tail : expr) ty =
+@@ -4833,21 +4951,20 @@ and static_binding name ty pinned =
+ and match_tail_borrow_ty ctx env scrut (arm : match_arm) (tail : expr) ty =
+   (* A directly returned payload binder of a borrowed match retains
+      its original place. Nested-pattern desugaring uses these matches
+-     for both conditions and final binder extraction. *)
+-  let rec extraction_scrut (e : expr) =
+-    match e.edesc with
+-    | Ident name -> String.starts_with ~prefix:"__sla_pat_" name
+-        || String.starts_with ~prefix:"__sla_match_scrut" name
+-    | Deref inner -> extraction_scrut inner
+-    | _ -> false
+-  in
++     for final binder extraction: [let it = match e { Call(it, ..) =>
++     it, _ => panic }] over a borrowed [e] must bind a borrow, or
++     the let's scope-exit release frees the owner's [Box] block
++     (pipe20: bob [reads] freed the next statement's AST, CSG
++     churn then reused it as geometry).  This used to require a
++     synthetic scrutinee name ([__sla_pat_]/[__sla_match_scrut]),
++     which only computed scrutinees get; a plain borrowed place
++     ([e: &Expr]) slipped through as an owned transfer. *)
+   match tail.edesc, arm.pat.pdesc, ty with
+   | Ident name, PEnum (_, _, bindings),
+     Some ((Rc_ty _ | Box_ty _ | Refcell_ty _ | Vec_ty _
+           | Struct_ty _ | Enum_ty _ | Map_ty _ | Set_ty _
+           | Array_ty _) as t)
+-    when extraction_scrut scrut
+-         && match_scrut_is_borrowed ctx env scrut
++    when match_scrut_is_borrowed ctx env scrut
+          && List.exists
+               (fun b ->
+                  let b = match String.index_opt b '\x00' with
+@@ -4858,6 +4975,21 @@ and match_tail_borrow_ty ctx env scrut (arm : match_arm) (tail : expr) ty =
        Some (Ref_ty t)
    | _ -> ty
  
@@ -1156,7 +1633,7 @@ index e369bfb..1768a68 100644
  and static_ty ctx env (e : expr) : ty option =
    match e.edesc with
    | Int_lit (lexeme, suf) ->
-@@ -4911,9 +5020,14 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -4911,9 +5043,14 @@ and static_ty ctx env (e : expr) : ty option =
        (* slabob r9b: a range value is an iterator over its
           bounds' integer type ([usize] by default). *)
        let int_ty x =
@@ -1174,7 +1651,7 @@ index e369bfb..1768a68 100644
        in
        Some
          (Iter_ty
-@@ -4987,8 +5101,44 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -4987,8 +5124,44 @@ and static_ty ctx env (e : expr) : ty option =
              | Some f -> Some f.ret_ty
              | None -> None)
         | _ -> None)
@@ -1221,7 +1698,7 @@ index e369bfb..1768a68 100644
    | Call (name, args) ->
        (match List.assoc_opt name env with
         | Some (reg, Closure_ty (_, env_ret), _) ->
-@@ -5336,13 +5486,16 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5336,13 +5509,16 @@ and static_ty ctx env (e : expr) : ty option =
         | Method_call (grecv, "copied", []),
           ("unwrap_or_default" | "unwrap_or") ->
             (match grecv.edesc with
@@ -1243,7 +1720,7 @@ index e369bfb..1768a68 100644
                     for a reference payload) *)
                  (match static_ty ctx env grecv with
                   | Some (Enum_ty tname)
-@@ -5367,10 +5520,16 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5367,10 +5543,16 @@ and static_ty ctx env (e : expr) : ty option =
                bounds' integer type, [usize] by default. *)
             let elem =
               let int_ty x =
@@ -1264,7 +1741,7 @@ index e369bfb..1768a68 100644
               in
               match int_ty hi with
               | Some t -> t
-@@ -5392,14 +5551,30 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5392,14 +5574,30 @@ and static_ty ctx env (e : expr) : ty option =
              | "zip" -> (
                  match e.edesc with
                  | Method_call (_, _, [ other ]) -> (
@@ -1298,7 +1775,7 @@ index e369bfb..1768a68 100644
                  | _ -> Some (Iter_ty elem))
              | "count" | "len" -> Some (Prim Sa_types.I32)
              | "any" | "all" -> Some (Prim Sa_types.I1)
-@@ -5408,9 +5583,9 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5408,9 +5606,9 @@ and static_ty ctx env (e : expr) : ty option =
              | "position" | "rposition" ->
                  Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
              | "sum" -> Some elem
@@ -1310,7 +1787,7 @@ index e369bfb..1768a68 100644
                  Some (Enum_ty (opt_enum_name elem))
              | "fold" -> (
                  match e.edesc with
-@@ -5661,8 +5836,16 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5661,8 +5859,16 @@ and static_ty ctx env (e : expr) : ty option =
              | "as_mut" when Sla_error.is_rattle_compat () ->
                  Some
                    (Enum_ty (opt_enum_name (Mut_ref_ty payload)))
@@ -1327,7 +1804,7 @@ index e369bfb..1768a68 100644
              | "map_or" when Sla_error.is_rattle_compat () -> (
                  (* slabob bob-feed: [chosen.get(i).map_or(
                     String::new(), |j| st(..))] as a String
-@@ -5854,6 +6037,9 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5854,6 +6060,9 @@ and static_ty ctx env (e : expr) : ty option =
                  Some (Enum_ty (opt_enum_name (Mut_ref_ty elem)))
              | "is_empty" -> Some (Prim Sa_types.I1)
              | "as_slice" | "as_mut_slice" -> Some (Slice_ty elem)
@@ -1337,7 +1814,7 @@ index e369bfb..1768a68 100644
              | "pop" | "pop_front" ->
                  Some (Enum_ty (opt_enum_name elem))
              | "push" | "push_back" | "rotate_left"
-@@ -5972,7 +6158,7 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -5972,7 +6181,7 @@ and static_ty ctx env (e : expr) : ty option =
                when Sla_error.is_rattle_compat () ->
                  Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
              | "find" when Sla_error.is_rattle_compat () ->
@@ -1346,7 +1823,7 @@ index e369bfb..1768a68 100644
              | "count" when Sla_error.is_rattle_compat () ->
                  Some (Prim Sa_types.I32)
              | "sum" when Sla_error.is_rattle_compat () -> Some elem
-@@ -6074,14 +6260,30 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -6074,14 +6283,30 @@ and static_ty ctx env (e : expr) : ty option =
              | "zip" -> (
                  match e.edesc with
                  | Method_call (_, _, [ other ]) -> (
@@ -1380,7 +1857,7 @@ index e369bfb..1768a68 100644
                  | _ -> Some (Iter_ty elem))
              | "count" | "len" -> Some (Prim Sa_types.I32)
              | "any" | "all" -> Some (Prim Sa_types.I1)
-@@ -6089,7 +6291,7 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -6089,7 +6314,7 @@ and static_ty ctx env (e : expr) : ty option =
                  Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
              | "sum" -> Some elem
              | "find" when Sla_error.is_rattle_compat () ->
@@ -1389,7 +1866,7 @@ index e369bfb..1768a68 100644
              | "find" | "max" -> Some (Enum_ty (opt_enum_name elem))
              | "fold" ->
                  (match e.edesc with
-@@ -6237,6 +6439,10 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -6237,6 +6462,10 @@ and static_ty ctx env (e : expr) : ty option =
                       [ "MAX"; "MIN"; "INFINITY"; "NEG_INFINITY";
                         "NAN"; "EPSILON"; "MIN_POSITIVE"; "from" ] ->
                  Some (Prim t)
@@ -1400,7 +1877,7 @@ index e369bfb..1768a68 100644
              | _ -> None)
             |> (function
                 | Some _ as hit -> hit
-@@ -6345,6 +6551,19 @@ and static_ty ctx env (e : expr) : ty option =
+@@ -6345,6 +6574,19 @@ and static_ty ctx env (e : expr) : ty option =
                    | Some (Rc_ty (_, elem) as handle) ->
                        Some (Enum_ty (res_enum_name elem handle))
                    | _ -> None)
@@ -1420,7 +1897,100 @@ index e369bfb..1768a68 100644
                | ("strong_count" | "weak_count"), [ _ ] ->
                    Some (Prim Sa_types.I32)
                | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
-@@ -11273,6 +11492,23 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
+@@ -9128,6 +9370,10 @@ and has_dup_releasable_interior ctx ty =
+     | Struct_ty "__SlaDynFn" -> true
+     | Rc_ty _ | Box_ty _ | Refcell_ty _ -> true
+     | Struct_ty "Str" -> true
++    (* integBC strref: a deep copy heap-duplicates String bytes
++       (deep_fixup/vec_copy_elem/array_copy), so the copied-from
++       slot's dup release frees its own copy. *)
++    | Prim Sa_types.Ptr -> true
+     | Enum_ty name ->
+         if List.mem name seen then true
+         else
+@@ -9522,6 +9768,14 @@ and release_dup_at_raw ctx addr ty =
+       (* Refcount batch: the entry/element copy retained the
+          descriptor, so the duplicated slot decrements. *)
+       release_at ctx addr ty
++  | Prim Sa_types.Ptr ->
++      (* integBC strref: the duplicated home owns a heap copy of
++         the String bytes, so the copied-from/entry slot's dup
++         release frees its own copy.  Previously the copy aliased
++         the buffer, this was a no-op, and release_at freed the
++         shared buffer under the surviving home (plate-glb
++         material-name use-after-free). *)
++      release_at ctx addr ty
+   | Rc_ty (kind, elem) ->
+       (* BC: a deep copy bumped the count for the duplicate
+          slot, so the copied-from slot's drop decrements. *)
+@@ -9544,9 +9798,9 @@ and release_dup_at_raw ctx addr ty =
+   | Enum_ty name when has_dup_releasable_interior ctx ty ->
+       (* Heap leak batch 2: duplicated enum payload interiors
+          (Vec/Map/struct buffers from an entry/element copy)
+-         release like struct interiors; alias payloads
+-         (String/Str) stay, cloned Box/RefCell blocks
+-         release (round 2). *)
++         release like struct interiors; String payloads are
++         heap-duplicated copies and release too (integBC
++         strref), cloned Box/RefCell blocks release (round 2). *)
+       let el = enum_layout ctx Sla_error.dummy_span name in
+       let active =
+         List.filter
+@@ -9722,8 +9976,8 @@ and release_owned_locals ctx env ~except =
+               entry owns its duplicated interiors (Vec/Map
+               buffers, Rc counts, cloned Box/RefCell blocks);
+               release exactly those via [release_dup_at] --
+-              alias interiors (String/Str) belong to the
+-              caller and stay.
++              String interiors are heap-duplicated by the entry
++              copy and release with it (integBC strref).
+               Borrow/ref parameters bind the caller home and
+               are not in [owned_homes].  Heap leak batch 2:
+               previously only Rc-containing aggregates released,
+@@ -10185,12 +10439,9 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
+                  explicit cast)"
+                 (prim_name t))
+        | _ -> ());
+-      let f =
+-        if ty = Sa_types.F32 then
+-          Int32.float_of_bits (Int32.bits_of_float f)
+-        else f
+-      in
+-      (Imm (float_text f), Prim ty)
++      if ty = Sa_types.F32 then
++        (f32_imm_operand ctx f, Prim ty)
++      else (Imm (float_text f), Prim ty)
+   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
+   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
+   | Ident name ->
+@@ -10361,7 +10612,9 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
+                  | Some (Prim Sa_types.F32) -> Sa_types.F32
+                  | _ -> Sa_types.F64)
+            in
+-           (Imm (float_text (-.f)), Prim ty)
++           if ty = Sa_types.F32 then
++             (f32_imm_operand ctx (-.f), Prim ty)
++           else (Imm (float_text (-.f)), Prim ty)
+        | _ ->
+            let (opnd, ty) = lower_expr ctx env ~expected inner in
+            (match ty with
+@@ -11201,6 +11454,15 @@ and _load_elem ctx home elem i =
+ (* Copy [n] elements from [src] home to [dst] home. *)
+ and array_copy ctx span dst src elem n =
+   match elem with
++  | Prim Sa_types.Ptr ->
++      (* integBC strref: each String element heap-duplicates its
++         bytes; a pair byte copy would alias the source buffer. *)
++      copy_bytes ctx dst src (n * 16);
++      for i = 0 to n - 1 do
++        let da = addr_of ctx dst (i * 16) in
++        str_pair_heap_copy_at ctx da;
++        if i <> 0 then emit ctx ("!" ^ (da))
++      done
+   | Prim _ ->
+       (* fn-size outlining: plain-data elements copy as bytes
+          (large arrays delegate to [__sla_copy_bytes]). *)
+@@ -11273,6 +11535,23 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
         | first :: _ ->
             (match static_ty ctx env first with
              | Some (Prim t) ->
@@ -1444,7 +2014,7 @@ index e369bfb..1768a68 100644
                  check_array_elem e.espan t;
                  Prim t
              | Some Raw_ptr ->
-@@ -11372,6 +11608,11 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
+@@ -11372,6 +11651,11 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
               match ty with
               | Prim pf when is_integer_ty pf && is_integer_ty p ->
                   convert ctx el.espan opnd pf p
@@ -1456,7 +2026,7 @@ index e369bfb..1768a68 100644
               | Prim pf when pf = p -> opnd
               | Raw_ptr when p = Sa_types.Ptr ->
                   (* unit 20: a raw ptr stored into a string ([ptr])
-@@ -12278,12 +12519,14 @@ and flush_packed_mut_views ctx =
+@@ -12278,12 +12562,14 @@ and flush_packed_mut_views ctx =
         emit_label ctx l_flush;
         let zero = fresh_reg ctx in
         emit ctx ((zero) ^ " = 0 as i64");
@@ -1474,7 +2044,7 @@ index e369bfb..1768a68 100644
         emit ctx ("!" ^ (hdr));
         let i = fresh_reg ctx in
         emit ctx ((i) ^ " = 0 as u64");
-@@ -12304,8 +12547,10 @@ and flush_packed_mut_views ctx =
+@@ -12304,8 +12590,10 @@ and flush_packed_mut_views ctx =
         emit ctx
           ((v) ^ " = load " ^ (saddr) ^ "+0 as " ^ ((prim_name t)));
         emit ctx ("!" ^ (saddr));
@@ -1486,7 +2056,7 @@ index e369bfb..1768a68 100644
         let daddr = fresh_reg ctx in
         emit ctx ((daddr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (doff));
         emit ctx
-@@ -12355,6 +12600,16 @@ and slice_pair_load ctx home =
+@@ -12355,6 +12643,16 @@ and slice_pair_load ctx home =
     view their storage; anything else must lower to a slice
     value whose pair is registered. *)
  and vec_slice_pair ctx home elem : string * string * ty =
@@ -1503,7 +2073,7 @@ index e369bfb..1768a68 100644
    let buf = vec_load_buf ctx home in
    let len = vec_load_len ctx home in
    match elem with
-@@ -12366,15 +12621,26 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12366,15 +12664,26 @@ and vec_slice_pair ctx home elem : string * string * ty =
           borrows in this subset; a write through the view
           lands in the copy. *)
        let stride = elem_stride t in
@@ -1535,7 +2105,7 @@ index e369bfb..1768a68 100644
        let dst =
          if stable then begin
            let cap = vec_load_cap ctx home in
-@@ -12385,11 +12651,12 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12385,11 +12694,12 @@ and vec_slice_pair ctx home elem : string * string * ty =
            ptr_slot_copy ctx p
          end else if mut_view then begin
            let size = fresh_reg ctx in
@@ -1551,7 +2121,7 @@ index e369bfb..1768a68 100644
            ptr_slot_copy ctx off
          end else str_buf_alloc ctx "alloc" bytes
        in
-@@ -12409,12 +12676,14 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12409,12 +12719,14 @@ and vec_slice_pair ctx home elem : string * string * ty =
          let i8 = fresh_reg ctx in
          emit ctx ((i8) ^ " = add " ^ (i) ^ ", 8");
          let wmore = fresh_reg ctx in
@@ -1568,7 +2138,7 @@ index e369bfb..1768a68 100644
          let wsaddr = fresh_reg ctx in
          emit ctx ((wsaddr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (wsoff));
          let pack = ref "" in
-@@ -12450,12 +12719,14 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12450,12 +12762,14 @@ and vec_slice_pair ctx home elem : string * string * ty =
        let l_end = fresh_label ctx "VSLICE_END" in
        emit_label ctx l_cond;
        let more = fresh_reg ctx in
@@ -1585,7 +2155,7 @@ index e369bfb..1768a68 100644
        let saddr = fresh_reg ctx in
        emit ctx ((saddr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (soff));
        let v = fresh_reg ctx in
-@@ -12473,7 +12744,7 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12473,7 +12787,7 @@ and vec_slice_pair ctx home elem : string * string * ty =
        emit_terminator ctx ("jmp " ^ (l_cond));
        emit_label ctx l_end;
        emit_str_nul ctx dst bytes;
@@ -1594,7 +2164,7 @@ index e369bfb..1768a68 100644
        Hashtbl.replace ctx.str_durable dst true;
        (* A mutable view (span_mut inline / chunks*_mut)
           writes into this packed copy; register the
-@@ -12481,8 +12752,25 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12481,8 +12795,25 @@ and vec_slice_pair ctx home elem : string * string * ty =
           [packed_mut_views]).  Readonly views keep the
           plain copy: flushing one would revert a direct
           receiver write made while it is in scope. *)
@@ -1622,7 +2192,7 @@ index e369bfb..1768a68 100644
        if mut_view then
          (match ctx.packed_slots with
           | slot :: _ ->
-@@ -12495,7 +12783,7 @@ and vec_slice_pair ctx home elem : string * string * ty =
+@@ -12495,7 +12826,7 @@ and vec_slice_pair ctx home elem : string * string * ty =
               emit ctx ("store " ^ (slot) ^ "+0, " ^ (dst) ^ " as ptr");
               ctx.packed_mut_views <-
                 (slot, home, t) :: ctx.packed_mut_views);
@@ -1631,7 +2201,7 @@ index e369bfb..1768a68 100644
    | _ ->
        Hashtbl.replace ctx.str_lens buf len;
        Hashtbl.replace ctx.str_durable buf true;
-@@ -12506,7 +12794,9 @@ and slice_pair ctx env (e : expr) : string * string * ty =
+@@ -12506,7 +12837,9 @@ and slice_pair ctx env (e : expr) : string * string * ty =
    | Ident name
      when List.assoc_opt name env = None
           && (match Hashtbl.find_opt ctx.const_values name with
@@ -1642,7 +2212,7 @@ index e369bfb..1768a68 100644
                   true
               | _ -> false) ->
        (* slabob R5-D: a slice/array const ([const DATA:
-@@ -12842,7 +13132,23 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
+@@ -12842,7 +13175,23 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
    (match place_root_of_expr base with
     | Some root -> check_view_read ctx base.espan root
     | None -> ());
@@ -1666,7 +2236,7 @@ index e369bfb..1768a68 100644
      match base.edesc with
      | String_lit _ ->
          let (p, l) = string_operand ctx env base in
-@@ -12886,7 +13192,7 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
+@@ -12886,7 +13235,7 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
          | None ->
              err e.espan
                "slice expressions (a[lo..hi]) need a String, Str, \
@@ -1675,7 +2245,7 @@ index e369bfb..1768a68 100644
    in
    check_slice_elem ctx e.espan elem;
    let stride = slice_elem_stride ctx e.espan elem in
-@@ -12964,6 +13270,12 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
+@@ -12964,6 +13313,12 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
    emit_label ctx l_end;
    let n = fresh_reg ctx in
    emit ctx ((n) ^ " = load " ^ (n_slot) ^ "+0 as u64");
@@ -1688,7 +2258,7 @@ index e369bfb..1768a68 100644
    let base_ptr = ptr_slot_copy ctx ptr_text in
    let off = fresh_reg ctx in
    emit ctx ((off) ^ " = mul " ^ (lo_c) ^ ", " ^ string_of_int (stride));
-@@ -13731,7 +14043,11 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
+@@ -13731,7 +14086,11 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
            let (opnd, ty) =
              lower_expr ctx env ~expected:(Some p.pty) inner
            in
@@ -1701,7 +2271,7 @@ index e369bfb..1768a68 100644
              err inner.espan
                ("argument for '" ^ p.pname ^ "' has type &"
                 ^ ty_name ty ^ ", expected &" ^ ty_name p.pty);
-@@ -13991,15 +14307,19 @@ and vec_home_alloc ctx =
+@@ -13991,15 +14350,19 @@ and vec_home_alloc ctx =
    let home = fresh_reg ctx in
    emit ctx ((home) ^ " = stack_alloc 32");
    note_fresh_home home;
@@ -1730,7 +2300,7 @@ index e369bfb..1768a68 100644
    home
  
  (* Face6 (Zig stdlib copy): [Vec::with_capacity(n)] home --
-@@ -14185,10 +14505,10 @@ and vec_out_home_alloc ctx =
+@@ -14185,10 +14548,10 @@ and vec_out_home_alloc ctx =
    let home = fresh_reg ctx in
    emit ctx ((home) ^ " = stack_alloc 32");
    note_fresh_home home;
@@ -1745,7 +2315,31 @@ index e369bfb..1768a68 100644
    home
  
  and vec_load_field ctx home off tyname =
-@@ -14606,6 +14926,19 @@ and iter_desc_copy ctx src =
+@@ -14209,16 +14572,13 @@ and vec_load_cap ctx home = vec_load_field ctx home 16 "u64"
+ and vec_copy_elem ctx span dst src elem =
+   match elem with
+   | Prim Sa_types.Ptr ->
+-      (* String element: copy the ptr+len pair.  Stored
+-         elements are durable by construction (consts, or
+-         heap-copied at push/store time), like array string
+-         elements, so the pair copy shares immutable bytes. *)
+-      let pv = fresh_reg ctx in
+-      emit ctx ((pv) ^ " = load " ^ (src) ^ "+0 as ptr");
+-      emit ctx ("store " ^ (dst) ^ "+0, " ^ (pv) ^ " as ptr");
+-      let lv = fresh_reg ctx in
+-      emit ctx ((lv) ^ " = load " ^ (src) ^ "+8 as u64");
+-      emit ctx ("store " ^ (dst) ^ "+8, " ^ (lv) ^ " as u64")
++      (* integBC strref: String element: land the ptr+len pair,
++         then heap-duplicate the bytes so the destination owns
++         its buffer; release_at on either Vec frees only its
++         own copy.  The old pair copy shared bytes while
++         release_at freed them (use-after-free on clone drop). *)
++      copy_bytes ctx dst src 16;
++      str_pair_heap_copy_at ctx dst
+   | Prim t ->
+       (* Copy the full 8-byte slot word so the extension
+          bytes travel with the element. *)
+@@ -14606,6 +14966,19 @@ and iter_desc_copy ctx src =
  (* Lower an iterator-valued expression to its descriptor home
     and element type. *)
  and lower_iter_value ctx env (e : expr) : string * ty =
@@ -1765,7 +2359,7 @@ index e369bfb..1768a68 100644
    let (opnd, ty) = lower_expr ctx env ~expected:None e in
    match ty with
    | Iter_ty elem -> (operand_text opnd, elem)
-@@ -14913,11 +15246,26 @@ and iter_walk ctx (e : expr) src elem body_fn =
+@@ -14913,11 +15286,26 @@ and iter_walk ctx (e : expr) src elem body_fn =
  (* [find]: scan in iteration order, expanding the predicate
     closure per element; the first match is stored into a
     fresh [Option] home (tag 0 = [None] until a match). *)
@@ -1795,7 +2389,7 @@ index e369bfb..1768a68 100644
      else opt_enum_name elem
    in
    let rel = enum_layout ctx e.espan rname in
-@@ -14983,7 +15331,23 @@ and iter_find ctx env (e : expr) src elem c : operand * ty =
+@@ -14983,7 +15371,23 @@ and iter_find ctx env (e : expr) src elem c : operand * ty =
    emit_terminator ctx
      ("br " ^ ((operand_text popnd)) ^ " -> " ^ (l_found) ^ ", " ^ (l_next));
    emit_label ctx l_found;
@@ -1820,7 +2414,7 @@ index e369bfb..1768a68 100644
      let word =
        match elem with
        | Ref_ty _ | Mut_ref_ty _ ->
-@@ -15744,9 +16108,16 @@ and iter_zip ctx env (e : expr) recv src elem other
+@@ -15744,9 +16148,16 @@ and iter_zip ctx env (e : expr) recv src elem other
     do not name one, matching bob's index ranges). *)
  and range_elem_ty ctx env lo hi =
    let int_ty e =
@@ -1840,7 +2434,118 @@ index e369bfb..1768a68 100644
    in
    match int_ty hi with
    | Some t -> t
-@@ -20133,24 +20504,34 @@ and move_aggregate ctx span kind dst src ty =
+@@ -15885,10 +16296,13 @@ and lower_vec_retain ctx env (e : expr) home elem c
+   emit_label ctx l_drop;
+   (* slabob r9q: a retained-out Box/RefCell element
+      releases pointee + block; kept slots word-move down,
+-     so the final length cut drops nothing twice. *)
+-  (match elem with
+-   | Box_ty _ | Refcell_ty _ -> release_at ctx addr elem
+-   | _ -> ());
++     so the final length cut drops nothing twice.
++     pipe20 shard3 B2: every releasable element type, not
++     just Box/RefCell -- struct/Vec/String/enum/Rc interiors
++     of retained-out elements leaked (Vec<Mesh>.retain
++     20000 rounds exhausted the arena). *)
++  if has_releasable_interior ctx elem then
++    release_at ctx addr elem;
+   emit_terminator ctx ("jmp " ^ l_next);
+   emit_label ctx l_keep;
+   let same = fresh_reg ctx in
+@@ -17256,6 +17670,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
+                    the grow word-moves it (old buffer dies,
+                    no clone, no pointee release). *)
+                 | Box_ty _ | Refcell_ty _ -> true
++                (* integBC strref: a String pair likewise
++                   word-moves on grow (ownership transfers with
++                   the pair); only a Vec copy heap-duplicates. *)
++                | Prim Sa_types.Ptr -> true
+                 | _ -> false)))
+   in
+   if vgrow_on && word_grow then begin
+@@ -17312,6 +17730,7 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
+     && (match elem with
+         | Struct_ty _ | Enum_ty _ | Vec_ty _ -> stride mod 8 = 0
+         | Box_ty _ | Refcell_ty _ -> true (* r9q: word move *)
++        | Prim Sa_types.Ptr -> true (* integBC strref: pair move *)
+         | _ -> false)
+   in
+   let grow_into root idx =
+@@ -17552,8 +17971,17 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
+             emit ctx ((lslot) ^ " = " ^ (lv))
+         | None -> ())
+    | (Struct_ty _ | Enum_ty _), _, Some dst ->
+-       copy_aggregate ctx e.espan dst addr elem
+-   | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
++       (* pipe20 shard3 B2: byte-move transfer, not deep copy.
++          The slot leaves the Vec (length cut / tail shift), so
++          its interiors transfer to the result; deep-copying
++          leaked the slot's original interiors every pop/remove. *)
++       copy_bytes ctx dst addr (aggregate_size ctx e.espan elem)
++   | Vec_ty _inner, _, Some dst ->
++       let oldbuf = vec_load_buf ctx dst in
++       ctx.need_mem_free_extern <- true;
++       emit ctx ("call @sa_mem_free(" ^ oldbuf ^ ")");
++       emit ctx ("!" ^ oldbuf);
++       copy_bytes ctx dst addr 32
+    | (Rc_ty _ | Box_ty _ | Refcell_ty _), Some slot, _ ->
+        (* BC/r9q: pop transfers the handle/alloc base;
+           length already decremented, so the Vec no longer
+@@ -17663,8 +18091,10 @@ and vec_pop_option ctx (e : expr) home elem : operand * ty =
+          ((v) ^ " = load " ^ (addr) ^ "+0 as " ^ ((prim_name t)));
+        emit ctx
+          ("store " ^ (dst) ^ "+0, " ^ (v) ^ " as " ^ ((prim_name t)))
+-   | Struct_ty _ | Enum_ty _ -> copy_aggregate ctx e.espan dst addr elem
+-   | Vec_ty inner -> vec_copy_into ctx e.espan dst addr inner
++   | Struct_ty _ | Enum_ty _ ->
++       (* pipe20 shard3 B2: byte-move transfer (see pop). *)
++       copy_bytes ctx dst addr (aggregate_size ctx e.espan elem)
++   | Vec_ty _inner -> copy_bytes ctx dst addr 32
+    | Rc_ty _ | Ref_ty _ | Box_ty _ | Refcell_ty _ ->
+        (* r9q: the Option payload takes the alloc base;
+           the decremented Vec no longer owns the pointee. *)
+@@ -17799,8 +18229,17 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
+             emit ctx ((lslot) ^ " = " ^ (lv))
+         | None -> ())
+    | (Struct_ty _ | Enum_ty _), _, Some dst ->
+-       copy_aggregate ctx e.espan dst addr elem
+-   | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
++       (* pipe20 shard3 B2: byte-move transfer, not deep copy.
++          The slot leaves the Vec (length cut / tail shift), so
++          its interiors transfer to the result; deep-copying
++          leaked the slot's original interiors every pop/remove. *)
++       copy_bytes ctx dst addr (aggregate_size ctx e.espan elem)
++   | Vec_ty _inner, _, Some dst ->
++       let oldbuf = vec_load_buf ctx dst in
++       ctx.need_mem_free_extern <- true;
++       emit ctx ("call @sa_mem_free(" ^ oldbuf ^ ")");
++       emit ctx ("!" ^ oldbuf);
++       copy_bytes ctx dst addr 32
+    | (Rc_ty _ | Ref_ty _ | Box_ty _ | Refcell_ty _), Some slot, _ ->
+        (* r9q: remove transfers the alloc base out; the
+           tail shift below word-moves the rest, so no slot
+@@ -17832,13 +18271,13 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
+   emit ctx ((soff) ^ " = mul " ^ (next) ^ ", " ^ string_of_int (stride));
+   let sp = fresh_reg ctx in
+   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" sp buf soff);
+-  (match elem with
+-   | Rc_ty _ | Box_ty _ | Refcell_ty _ ->
+-       (* word move: ownership shifts with the slot *)
+-       let w = fresh_reg ctx in
+-       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" w sp);
+-       emit ctx (Printf.sprintf "store %s+0, %s as ptr" dp w)
+-   | _ -> vec_copy_elem ctx e.espan dp sp elem);
++  (* pipe20 shard3 B2: byte-move shift for every element type.
++     Deep-copying each shifted element (vec_copy_elem) leaked
++     both the overwritten slot's and the source slot's
++     interiors, O(len) per remove.  Ownership shifts with the
++     slot bytes; the stale tail slot is excluded by the
++     length cut. *)
++  copy_bytes ctx dp sp stride;
+   emit ctx (Printf.sprintf "!%s" sp);
+   emit ctx (Printf.sprintf "!%s" dp);
+   emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+@@ -20133,24 +20572,34 @@ and move_aggregate ctx span kind dst src ty =
     offsets, so the byte copy is exact for the values the
     narrower slot held. *)
  and prim_coercible_aggregate ctx span a b =
@@ -1878,7 +2583,7 @@ index e369bfb..1768a68 100644
            (Option.get (opt_payload_ty ctx y))
      | Enum_ty x, Enum_ty y ->
          let lx = enum_layout ctx span x in
-@@ -20168,23 +20549,26 @@ and prim_coercible_aggregate ctx span a b =
+@@ -20168,23 +20617,26 @@ and prim_coercible_aggregate ctx span a b =
                      dx = dy && List.length fx = List.length fy
                      && List.for_all2
                           (fun (_, tx, ox) (_, ty, oy) ->
@@ -1914,7 +2619,175 @@ index e369bfb..1768a68 100644
  
  and prim_convert_array_loop ctx span dst src se de n =
    match (se, de) with
-@@ -22781,7 +23165,11 @@ and lower_arg ?(packed = ref false) ?(stable_return = false) ctx env (p : param)
+@@ -20230,6 +20682,13 @@ and prim_convert_array_loop ctx span dst src se de n =
+ 
+ and prim_convert_copy ctx span dst src sty dty =
+   match (sty, dty) with
++  | Prim Sa_types.Ptr, Prim Sa_types.Ptr ->
++      (* integBC strref: same-family audit -- a String field/element
++         travelling the prim-convert path owns a heap copy, like
++         deep_fixup; the generic Prim arm copied only the ptr word
++         and aliased (and dropped the len word). *)
++      copy_bytes ctx dst src 16;
++      str_pair_heap_copy_at ctx dst
+   | Prim st, Prim dt ->
+       let v = fresh_reg ctx in
+       emit ctx
+@@ -20242,7 +20701,9 @@ and prim_convert_copy ctx span dst src sty dty =
+   | Array_ty (se, sn), Array_ty (de, dn) when sn = dn ->
+       let ss = array_elem_stride ctx span se in
+       let ds = array_elem_stride ctx span de in
+-      if se = de then copy_bytes ctx dst src (sn * ss)
++      if se = Prim Sa_types.Ptr && de = Prim Sa_types.Ptr then
++        array_copy ctx span dst src se sn
++      else if se = de then copy_bytes ctx dst src (sn * ss)
+       else if sn >= 16 then
+         (* fn-size outlining: loop instead of unrolling the
+            per-element convert into the caller. *)
+@@ -20396,6 +20857,7 @@ and dc_fixup_cost ctx span visiting ty =
+     | Vec_ty _ | Struct_ty _ | Enum_ty _ | Array_ty _ | Map_ty _
+     | Set_ty _ ->
+         dc_fixup_cost ctx span visiting fty
++    | Prim Sa_types.Ptr -> 12 (* integBC strref: heap copy *)
+     | _ -> 0
+   in
+   match ty with
+@@ -20420,11 +20882,13 @@ and dc_fixup_cost ctx span visiting ty =
+                  0 fields)
+           0 el.el_variants
+   | Array_ty (elem, n) -> n * dc_fixup_cost ctx span visiting elem
++  | Prim Sa_types.Ptr -> 12 (* integBC strref: heap copy *)
+   | _ -> 0
+ 
+ and dc_elem_copy_cost ctx span visiting = function
+   | Struct_ty _ | Enum_ty _ as ty -> dc_copy_cost ctx span visiting ty
+   | Vec_ty elem -> 55 + dc_elem_copy_cost ctx span visiting elem
++  | Prim Sa_types.Ptr -> 14 (* integBC strref: heap copy *)
+   | _ -> 2
+ 
+ and dc_copy_cost ctx span visiting ty =
+@@ -20555,10 +21019,11 @@ and copy_aggregate_raw ctx span dst src ty =
+ (* Unit 19: after the byte copy, deep-copy every Vec field
+    (fresh buffer via [vec_copy_into]) and recurse into nested
+    aggregates, so no Vec buffer is ever aliased between two
+-   aggregate homes.  Scalar, string (immutable pair) and
+-   fixed-array (scalar/string elements only) fields are
+-   already correct as byte copies.  Enum payloads dispatch on
+-   the tag: only the active variant's fields are fixed up. *)
++   aggregate homes.  Scalar fields are already correct as byte
++   copies; String (Prim Ptr) fields/elements heap-duplicate
++   their bytes (integBC strref: release_at frees the buffer, so
++   an aliased pair is a use-after-free).  Enum payloads dispatch
++   on the tag: only the active variant's fields are fixed up. *)
+ and str_retain_at ctx addr =
+   (* Refcount batch: an aggregate copy of a Str creates one more
+      owning home for the descriptor; retain balances the
+@@ -20633,13 +21098,31 @@ and clone_heap_slot ctx span what dst_addr elem =
+   emit ctx (Printf.sprintf "^%s" old);
+   emit ctx (Printf.sprintf "^%s" nb)
+ 
++(* integBC strref: replace the String (ptr,len) pair at [addr]
++   (landed by a byte copy) with a fresh heap copy of the bytes,
++   mirroring clone_heap_payload's Prim Ptr branch.  The len word
++   at +8 is unchanged; copy_string_into writes the NUL terminator
++   (str_buf_alloc sizes len+1) and sets need_str_build, so outline
++   helpers that reuse this body register the extern even when an
++   inline expansion was rolled back. *)
++and str_pair_heap_copy_at ctx addr =
++  let pv = fresh_reg ctx in
++  emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv addr);
++  let lv = fresh_reg ctx in
++  emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
++  let hb = str_buf_alloc ctx "alloc" lv in
++  copy_string_into ctx hb (pv, lv);
++  emit ctx (Printf.sprintf "store %s+0, %s as ptr" addr hb);
++  emit ctx (Printf.sprintf "^%s" hb);
++  emit ctx (Printf.sprintf "^%s" pv)
++
+ and deep_fixup ctx span dst src ty =
+   (match ty with
+    | Struct_ty "Str" when dst <> src -> str_retain_at ctx dst
+    | _ -> ());
+   let rec ty_needs_fixup = function
+     | Vec_ty _ | Struct_ty _ | Enum_ty _ | Map_ty _ | Set_ty _
+-    | Rc_ty _ | Box_ty _ | Refcell_ty _ ->
++    | Rc_ty _ | Box_ty _ | Refcell_ty _ | Prim Sa_types.Ptr ->
+         true
+     | Array_ty (elem, _) -> ty_needs_fixup elem
+     | _ -> false
+@@ -20655,6 +21138,12 @@ and deep_fixup ctx span dst src ty =
+             yields the base home itself, which must stay live. *)
+          let release r = if off <> 0 then emit ctx ("!" ^ (r)) in
+          match fty with
++         | Prim Sa_types.Ptr ->
++             (* integBC strref: the byte copy aliased the String
++                buffer; heap-duplicate so this home owns it. *)
++             let da = addr_of ctx dst off in
++             str_pair_heap_copy_at ctx da;
++             release da
+          | Rc_ty (kind, _) ->
+              (* BC: the byte copy duplicated the handle slot;
+                 the copy owns one more count. *)
+@@ -20712,6 +21201,8 @@ and deep_fixup ctx span dst src ty =
+                let da = addr_of ctx dst eoff in
+                let sa = addr_of ctx src eoff in
+                (match elem with
++                | Prim Sa_types.Ptr ->
++                    str_pair_heap_copy_at ctx da
+                 | Rc_ty (kind, _) ->
+                     let r = fresh_reg ctx in
+                     emit ctx
+@@ -20787,6 +21278,8 @@ and deep_fixup ctx span dst src ty =
+           let da = addr_of ctx dst off in
+           let sa = addr_of ctx src off in
+           (match elem with
++           | Prim Sa_types.Ptr ->
++               str_pair_heap_copy_at ctx da
+            | Rc_ty (kind, _) ->
+                let r = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r da);
+@@ -21546,22 +22039,29 @@ and store_value_at ctx env span home off fty (value : expr) =
+   (match fty with
+   | Prim Sa_types.Ptr ->
+       let (text, len_text) = string_operand ctx env value in
+-      (* A frame-local buffer stored into an aggregate would
+-         dangle if the aggregate escapes (returned, or stored
+-         into a longer-lived home): copy non-durable bytes to a
+-         heap [alloc] first.  A mutable view under
+-         construction (get_mut(range) on a String receiver,
++      (* integBC strref completion: [&str] and [String] share
++         the [Prim Ptr] pair type, and an aggregate slot of
++         that type is released by freeing its buffer
++         ([release_at]/[release_dup_at]).  Construction must
++         therefore always store a heap copy the aggregate
++         owns: storing a durable borrowed pair verbatim
++         (bob [Quoted(&part_name, false)] / [(&str, &Mesh)]
++         tuples) let the temporary's drop free the owner's
++         buffer.  A mutable view under construction
++         (get_mut(range) on a String receiver,
+          [mutable_slice_depth] > 0) keeps aliasing the
+          receiver buffer, like [slice_heap_copy]: copying
+          here would lose writes through the payload. *)
+       let text =
+-        if
+-          ctx.mutable_slice_depth > 0
+-          || str_durable_opt ctx text = Some true
+-        then text
++        if ctx.mutable_slice_depth > 0 then text
+         else begin
+-          let hb = str_buf_alloc ctx "alloc" len_text in
+-          copy_string_into ctx hb (text, len_text);
++          (* Outlined dup: the inline alloc+copy pushed bob
++             [export::glb] over the 5000-insn fn-size guard. *)
++          ctx.need_str_build <- true;
++          let hb = fresh_reg ctx in
++          emit ctx
++            (Printf.sprintf "%s = call @__sla_str_dup(%s, %s)" hb
++               (borrow_text text) len_text);
+           Hashtbl.replace ctx.str_durable hb true;
+           hb
+         end
+@@ -22781,7 +23281,11 @@ and lower_arg ?(packed = ref false) ?(stable_return = false) ctx env (p : param)
               ^ string_of_int (elem_stride b));
            let dst = fresh_reg ctx in
            emit ctx (dst ^ " = alloc " ^ bytes);
@@ -1927,7 +2800,7 @@ index e369bfb..1768a68 100644
            let i = fresh_reg ctx in
            emit ctx (i ^ " = 0 as u64");
            let l_cond = fresh_label ctx "SLICE_REPACK_COND" in
-@@ -22861,7 +23249,9 @@ and lower_arg ?(packed = ref false) ?(stable_return = false) ctx env (p : param)
+@@ -22861,7 +23365,9 @@ and lower_arg ?(packed = ref false) ?(stable_return = false) ctx env (p : param)
          let (copies, rest) = take added [] ctx.packed_slice_copies in
          ctx.packed_slice_copies <- rest;
          List.iter
@@ -1938,7 +2811,7 @@ index e369bfb..1768a68 100644
               let home = fresh_reg ctx in
               emit ctx (home ^ " = stack_alloc 32");
               emit ctx ("store " ^ home ^ "+0, " ^ dst ^ " as ptr");
-@@ -25114,6 +25504,57 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
+@@ -25114,6 +25620,57 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
        emit_terminator ctx ("jmp " ^ l_end);
        emit_label ctx l_end;
        (Reg result_home, Enum_ty rname)
@@ -1996,7 +2869,7 @@ index e369bfb..1768a68 100644
    | "filter", [ c ] when Sla_error.is_rattle_compat () ->
        let (params, body, denv) = opt_closure c in
        let pname =
-@@ -26871,15 +27312,36 @@ and lower_float_trunc ctx span x =
+@@ -26871,15 +27428,36 @@ and lower_float_trunc ctx span x =
     externs; the rest is exact bit/branch arithmetic. *)
  and lower_float_method ctx env (e : expr) recv ft mname args
      : operand * ty =
@@ -2039,7 +2912,7 @@ index e369bfb..1768a68 100644
    in
    let math1 sym =
      if not (List.mem sym ctx.need_math) then
-@@ -26933,8 +27395,9 @@ and lower_float_method ctx env (e : expr) recv ft mname args
+@@ -26933,8 +27511,9 @@ and lower_float_method ctx env (e : expr) recv ft mname args
      r
    in
    let is_nan_r () = fcmp "fcmp_ne" x in
@@ -2051,27 +2924,40 @@ index e369bfb..1768a68 100644
    | "is_finite", [] ->
        let m = masked_bits () in
        let r = fresh_reg ctx in
-@@ -26966,8 +27429,9 @@ and lower_float_method ctx env (e : expr) recv ft mname args
+@@ -26966,8 +27545,14 @@ and lower_float_method ctx env (e : expr) recv ft mname args
        (Reg r, Prim ft)
    | "to_bits", [] ->
        if ft = Sa_types.F32 then begin
-+        (* the f32 bit pattern itself, not the widened f64 *)
++        (* the f32 bit pattern itself, not the widened f64;
++           [fptrunc] first so the definition is typed [f32]
++           even if the receiver arrived as a widened [f64]
++           immediate (pipe20 shard6) *)
++        let n = fresh_reg ctx in
++        emit ctx (n ^ " = fptrunc " ^ x_raw ^ " as f32");
          let r = fresh_reg ctx in
 -        emit ctx (r ^ " = bitcast " ^ x ^ " as u32");
-+        emit ctx (r ^ " = bitcast " ^ x_raw ^ " as u32");
++        emit ctx (r ^ " = bitcast " ^ n ^ " as u32");
          (Reg r, Prim Sa_types.U32)
        end else (Reg (bits ()), Prim Sa_types.U64)
    | "sqrt", [] -> math1 "sa_math_sqrt"
-@@ -27138,7 +27602,7 @@ and lower_float_method ctx env (e : expr) recv ft mname args
+@@ -27137,8 +27722,15 @@ and lower_float_method ctx env (e : expr) recv ft mname args
+           ("2147483648", "2139095040", "u32")
          else ("9223372036854775808", "9218868437227405312", "u64")
        in
++      let x_src =
++        if ft = Sa_types.F32 then begin
++          let n = fresh_reg ctx in
++          emit ctx (n ^ " = fptrunc " ^ x_raw ^ " as f32");
++          n
++        end else x_raw
++      in
        let b = fresh_reg ctx in
 -      emit ctx (b ^ " = bitcast " ^ x ^ " as " ^ bit_ty);
-+      emit ctx (b ^ " = bitcast " ^ x_raw ^ " as " ^ bit_ty);
++      emit ctx (b ^ " = bitcast " ^ x_src ^ " as " ^ bit_ty);
        let sign = fresh_reg ctx in
        emit ctx (sign ^ " = and " ^ b ^ ", " ^ sign_bit);
        let masked = fresh_reg ctx in
-@@ -27243,6 +27707,21 @@ and lower_float_method ctx env (e : expr) recv ft mname args
+@@ -27243,6 +27835,79 @@ and lower_float_method ctx env (e : expr) recv ft mname args
              asin/acos/atan/exp/ln/log2/log10/powf/powi/atan2/\
              min/max/rem_euclid/hypot/to_bits)"
             mname)
@@ -2081,19 +2967,77 @@ index e369bfb..1768a68 100644
 +     [next_up]/[next_down] already produce the f32 bit
 +     pattern directly.  NaN narrows to NaN, so [is_nan] and
 +     the partial order survive the round trip. *)
-+  if
-+    ft = Sa_types.F32 && ty = Prim Sa_types.F32
-+    && mname <> "next_up" && mname <> "next_down"
-+  then begin
-+    let r = fresh_reg ctx in
-+    emit ctx
-+      (r ^ " = fptrunc " ^ operand_text opnd ^ " as f32");
-+    (Reg r, ty)
-+  end else (opnd, ty)
++  let (opnd, ty) =
++    if
++      ft = Sa_types.F32 && ty = Prim Sa_types.F32
++      && mname <> "next_up" && mname <> "next_down"
++    then begin
++      let r = fresh_reg ctx in
++      emit ctx
++        (r ^ " = fptrunc " ^ operand_text opnd ^ " as f32");
++      (Reg r, ty)
++    end else (opnd, ty)
++  in
++  (* rt2sa pipe20 shard6: [asin]/[acos] NaN sign.  The canned
++     [sa_math_asin]/[sa_math_acos] x87 form
++     [fpatan(x, fsqrt(1-x^2))] yields the x87 indefinite QNaN
++     [0xfff8000000000000] for [|x| > 1] / infinities and
++     propagates a negative NaN input.  The Rattle oracle's
++     [f64] [asin]/[acos] return the canonical
++     [0x7ff8000000000000] in every NaN case (explicit branch),
++     while its [f32] forms return [0xffc00000] for a domain
++     error but [0x7fc00000] for a NaN input of either sign.
++     Canonicalise here, where the width is known, rather than
++     in the shared [sa_math_*] template (which cannot satisfy
++     both widths and would need the sart blob kept in sync).
++     Other transcendentals keep propagating NaN signs: the
++     oracle matches the chain there (atan/sqrt/ln/sin). *)
++  if (mname = "asin" || mname = "acos") && ty = Prim ft then
++    if ft = Sa_types.F64 then begin
++      let res = operand_text (ensure_reg ctx opnd ft) in
++      let nan = fresh_reg ctx in
++      emit ctx (nan ^ " = fcmp_ne " ^ res ^ ", " ^ res);
++      let b = fresh_reg ctx in
++      emit ctx (b ^ " = bitcast " ^ res ^ " as u64");
++      (* branchless blend: the branch select shape is
++         miscompiled by emit_asm for this pattern (and for
++         the pre-existing signum select), sart is fine *)
++      let mask = fresh_reg ctx in
++      emit ctx (mask ^ " = neg " ^ nan);
++      let inv = fresh_reg ctx in
++      emit ctx (inv ^ " = xor " ^ mask ^ ", -1");
++      let kept = fresh_reg ctx in
++      emit ctx (kept ^ " = and " ^ b ^ ", " ^ inv);
++      let canon = fresh_reg ctx in
++      emit ctx (canon ^ " = and " ^ mask ^ ", 9221120237041090560");
++      let sel = fresh_reg ctx in
++      emit ctx (sel ^ " = or " ^ kept ^ ", " ^ canon);
++      let v = fresh_reg ctx in
++      emit ctx (v ^ " = bitcast " ^ sel ^ " as f64");
++      (Reg v, ty)
++    end else if ft = Sa_types.F32 then begin
++      let res = operand_text (ensure_reg ctx opnd ft) in
++      let b = fresh_reg ctx in
++      emit ctx (b ^ " = bitcast " ^ res ^ " as u32");
++      let mask = fresh_reg ctx in
++      emit ctx (mask ^ " = neg " ^ is_nan_r ());
++      let inv = fresh_reg ctx in
++      emit ctx (inv ^ " = xor " ^ mask ^ ", -1");
++      let kept = fresh_reg ctx in
++      emit ctx (kept ^ " = and " ^ b ^ ", " ^ inv);
++      let canon = fresh_reg ctx in
++      emit ctx (canon ^ " = and " ^ mask ^ ", 2143289344");
++      let sel = fresh_reg ctx in
++      emit ctx (sel ^ " = or " ^ kept ^ ", " ^ canon);
++      let v = fresh_reg ctx in
++      emit ctx (v ^ " = bitcast " ^ sel ^ " as f32");
++      (Reg v, ty)
++    end else (opnd, ty)
++  else (opnd, ty)
  
  (* slabob P0-E [Vec::get]/[get_mut]/[first]/[last] and the
     slice/array/str forms as Option values: synthesise the
-@@ -27413,6 +27892,27 @@ and lower_get_value ctx env (e : expr) recv mname args
+@@ -27413,6 +28078,27 @@ and lower_get_value ctx env (e : expr) recv mname args
             | _ :: rest -> rest
             | [] -> []);
          Some result
@@ -2121,7 +3065,7 @@ index e369bfb..1768a68 100644
        end else
          Some
            (lower_expr ctx env
-@@ -29234,6 +29734,97 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
+@@ -29234,6 +29920,97 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
             (Imm "0", Prim Sa_types.Void)
         | "insert", _ ->
             err e.espan "Vec.insert takes exactly two arguments"
@@ -2219,7 +3163,7 @@ index e369bfb..1768a68 100644
         | "retain", [ c ] when Sla_error.is_rattle_compat () ->
             lower_vec_retain ctx env e home elem c
         | "binary_search", [ k ]
-@@ -29512,6 +30103,67 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
+@@ -29512,6 +30289,67 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
             in
             lower_binary_search ctx env e ptr len elem
               (slice_elem_stride ctx e.espan elem) load_ty k
@@ -2287,7 +3231,7 @@ index e369bfb..1768a68 100644
         | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
             let (ptr, len, _e) = slice_pair ctx env recv in
             let (pptr, plen, _pe) = slice_pair ctx env a in
-@@ -29755,6 +30407,54 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
+@@ -29755,6 +30593,54 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
             emit_terminator ctx ("jmp " ^ l_end);
             emit_label ctx l_end;
             (Reg home, Enum_ty rname)
@@ -2342,7 +3286,7 @@ index e369bfb..1768a68 100644
         | _ ->
             err e.espan
               (Printf.sprintf
-@@ -29800,7 +30500,14 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
+@@ -29800,7 +30686,14 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
         | "count", _ -> err e.espan "count takes no arguments"
         | "sum", [] -> iter_sum ctx e desc elem
         | "sum", _ -> err e.espan "sum takes no arguments"
@@ -2358,7 +3302,7 @@ index e369bfb..1768a68 100644
         | "find", _ ->
             err e.espan "find takes exactly one argument (a closure)"
         | "max", [] -> iter_max ctx e desc elem
-@@ -30760,9 +31467,27 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
+@@ -30760,9 +31653,27 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
                              ^ operand_text opnd ^ " as "
                              ^ prim_name rt);
                           emit ctx ("!" ^ addr)
@@ -2388,7 +3332,7 @@ index e369bfb..1768a68 100644
                    (List.rev !results);
                  (Reg out, Array_ty (!rty, n))
              | _ ->
-@@ -31349,6 +32074,16 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+@@ -31349,6 +32260,16 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                   "%s turbofish constructor used where %s was \
                    expected"
                   name (ty_name et))
@@ -2405,7 +3349,37 @@ index e369bfb..1768a68 100644
          | Some _ -> (name, expected)
          | None -> (name, Some ty))
      | _ -> (tname, expected)
-@@ -31796,17 +32531,40 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+@@ -31506,9 +32427,11 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+       let (opnd, _ty) =
+         lower_expr ctx env ~expected:(Some (Prim Sa_types.F32)) a
+       in
+-      let r = fresh_reg ctx in
++      let n = fresh_reg ctx in
+       emit ctx
+-        (r ^ " = bitcast " ^ operand_text opnd ^ " as u32");
++        (n ^ " = fptrunc " ^ operand_text opnd ^ " as f32");
++      let r = fresh_reg ctx in
++      emit ctx (r ^ " = bitcast " ^ n ^ " as u32");
+       (Reg r, Prim Sa_types.U32)
+   | "FloatCast", "cast", [ a ] -> (
+       (* slabob P0-E: [std::num::casts::FloatCast::cast(x)]
+@@ -31761,7 +32684,14 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+       let width = Sa_types.prim_type_bits t in
+       let materialise text =
+         let r = fresh_reg ctx in
+-        emit ctx (r ^ " = " ^ text ^ " as " ^ prim_name t);
++        (* pipe20 shard6: an [f32] associated constant
++           (MAX/MIN/MIN_POSITIVE/EPSILON) must narrow through
++           [fptrunc] like an [f32] literal, not materialise
++           as a widened [f64] immediate typed [f32] *)
++        if t = Sa_types.F32 then
++          emit ctx (r ^ " = fptrunc " ^ text ^ " as f32")
++        else
++          emit ctx (r ^ " = " ^ text ^ " as " ^ prim_name t);
+         (Reg r, Prim t)
+       in
+       (match (mname, args) with
+@@ -31796,17 +32726,40 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                  payload_off (operand_text opnd) (prim_name t));
             (Reg home, Enum_ty rname)
         | ( "swap_bytes" | "reverse_bits" | "leading_zeros"
@@ -2450,7 +3424,7 @@ index e369bfb..1768a68 100644
                else if is_signed_ty t then
                  if width >= 64 then "9223372036854775807"
                  else string_of_int ((1 lsl (width - 1)) - 1)
-@@ -31815,26 +32573,35 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+@@ -31815,26 +32768,35 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
         | "MIN", [] ->
             materialise
               (if t = Sa_types.F64 then "-1.7976931348623157e308"
@@ -2470,10 +3444,6 @@ index e369bfb..1768a68 100644
 -           emit ctx (r ^ " = fdiv 1.0, 0.0");
 -           (Reg r, Prim t)
 -       | "NEG_INFINITY", [] when t = Sa_types.F64 ->
--           let r = fresh_reg ctx in
--           emit ctx (r ^ " = fdiv -1.0, 0.0");
--           (Reg r, Prim t)
--       | "NAN", [] when t = Sa_types.F64 ->
 +       | "EPSILON", [] when t = Sa_types.F32 ->
 +           materialise "1.1920929e-7"
 +       | ("INFINITY" | "NEG_INFINITY" | "NAN"), []
@@ -2482,6 +3452,10 @@ index e369bfb..1768a68 100644
 +              bob fall point) joins the f64 forms; the fdiv
 +              runs in f64 and converts down. *)
             let r = fresh_reg ctx in
+-           emit ctx (r ^ " = fdiv -1.0, 0.0");
+-           (Reg r, Prim t)
+-       | "NAN", [] when t = Sa_types.F64 ->
+-           let r = fresh_reg ctx in
 -           emit ctx (r ^ " = fdiv 0.0, 0.0");
 -           (Reg r, Prim t)
 +           emit ctx
@@ -2497,7 +3471,7 @@ index e369bfb..1768a68 100644
         | "from", [ arg ] ->
             let (opnd, aty) =
               lower_expr ctx env ~expected:None arg
-@@ -32652,6 +33419,123 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
+@@ -32652,6 +33614,123 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                 (Printf.sprintf
                    "%s::try_unwrap() takes exactly one argument"
                    tname))
@@ -2621,7 +3595,7 @@ index e369bfb..1768a68 100644
      | _ ->
          err e.espan
            (Printf.sprintf
-@@ -33723,25 +34607,40 @@ and lower_call ctx env ~expected (e : expr) name args =
+@@ -33723,25 +34802,40 @@ and lower_call ctx env ~expected (e : expr) name args =
          (Imm "0", Prim Sa_types.Void)
      | _ -> err e.espan "drop takes exactly one argument"
    end else
@@ -2668,7 +3642,7 @@ index e369bfb..1768a68 100644
                         i
                     | _ ->
                         err a.espan
-@@ -33773,6 +34672,20 @@ and lower_call ctx env ~expected (e : expr) name args =
+@@ -33773,6 +34867,20 @@ and lower_call ctx env ~expected (e : expr) name args =
                      standard lane shape in the slabob SIMD subset"
                     out_name);
              let ls = simd_load_lanes ctx env value vname elem lanes in
@@ -2689,7 +3663,7 @@ index e369bfb..1768a68 100644
              simd_make ctx e.espan out_name elem out_lanes
                (List.map (fun i -> List.nth ls i) indices)
          | None ->
-@@ -37955,7 +38868,16 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
+@@ -37955,7 +39063,16 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
             i32 arithmetic above keeps its i32 wrap. *)
          | _, None, None -> Sa_types.I64
        in
@@ -2707,7 +3681,7 @@ index e369bfb..1768a68 100644
          err e.espan "arithmetic operands must be integers";
        if (match static_ty ctx env a with Some (Array_ty _) -> true | _ -> false)
           || (match static_ty ctx env b with Some (Array_ty _) -> true | _ -> false)
-@@ -37968,6 +38890,8 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
+@@ -37968,6 +39085,8 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
        let (ob, tb) = lower_expr ctx env ~expected:rhs_expected b in
        let (oa, ob, ty) =
          match (ta, tb) with
@@ -2716,7 +3690,40 @@ index e369bfb..1768a68 100644
          | Prim pa, Prim pb when is_integer_ty pa && is_integer_ty pb ->
              (match op with
               | Shl | Shr ->
-@@ -41264,6 +42188,43 @@ and drain_temp_roots ctx since =
+@@ -39317,6 +40436,15 @@ and bind_payload_field ?(transfer = false) ctx env span home fty off bname =
+       let l = fresh_reg ctx in
+       emit ctx ((l) ^ " = load " ^ (a) ^ "+8 as u64");
+       Hashtbl.replace ctx.str_lens p l;
++      (* pipe20: a [String] payload binder of a borrowed match
++         aliases the owner's buffer (the aggregate payload types
++         above bind as ref-slots; a string pair cannot).  Mark
++         it durable so the arm-end binder release in
++         [lower_match] skips it -- releasing it freed the
++         borrowed scrutinee's buffer (bob [reads] [Str]/[Name]
++         arms over [&Expr]). *)
++      if ctx.match_borrow_depth > 0 && Sla_error.is_rattle_compat ()
++      then Hashtbl.replace ctx.str_durable p true;
+       (bname, (p, Prim Sa_types.Ptr, false)) :: env
+   | Prim t ->
+       let r = fresh_reg ctx in
+@@ -39732,6 +40860,16 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
+                  [Box] alias above. *)
+               && not (Hashtbl.mem ctx.ref_slots reg)
+               && not (Hashtbl.mem ctx.ref_params name)
++              (* pipe20: a [String] payload binder of a borrowed
++                 match aliases the owner's buffer; [bind_payload_field]
++                 marks it durable.  Releasing it here freed the
++                 borrowed scrutinee's buffer. *)
++              && not
++                   (scrut_borrowed
++                    && (match ty with
++                        | Prim Sa_types.Ptr -> true
++                        | _ -> false)
++                    && str_durable_opt ctx reg = Some true)
+               && (ty_contains_rc ctx [] ty
+                   || has_releasable_interior ctx ty
+                   || (match ty with
+@@ -41264,6 +42402,43 @@ and drain_temp_roots ctx since =
      List.iter (fun (home, ty) -> release_at ctx home ty) roots
    end
  
@@ -2760,7 +3767,7 @@ index e369bfb..1768a68 100644
  and drain_computed_str_bufs ctx since =
    drain_computed_str_bufs_except ctx since []
  
-@@ -41326,6 +42287,7 @@ and lower_stmts_body ctx env stmts =
+@@ -41326,6 +42501,7 @@ and lower_stmts_body ctx env stmts =
          in
          let roots_since = List.length ctx.pending_temp_roots in
          let bufs_since = List.length ctx.computed_str_bufs in
@@ -2768,7 +3775,7 @@ index e369bfb..1768a68 100644
          let (env', diverged) = lower_stmt ctx env s in
          (* Land packed mutable-view writes in their Vec
             before the next statement reads the receiver
-@@ -41351,6 +42313,12 @@ and lower_stmts_body ctx env stmts =
+@@ -41351,6 +42527,12 @@ and lower_stmts_body ctx env stmts =
                      | _ -> [])
                 in
                 drain_computed_str_bufs_except ctx bufs_since keep;
@@ -2781,7 +3788,7 @@ index e369bfb..1768a68 100644
                 if Sla_error.is_rattle_compat () then
                   (match keep with
                    | _reg :: buf :: _ ->
-@@ -41362,7 +42330,8 @@ and lower_stmts_body ctx env stmts =
+@@ -41362,7 +42544,8 @@ and lower_stmts_body ctx env stmts =
                    | _ -> ())
             | Expr_stmt v ->
                 if temp_drain_safe v then drain_temp_roots ctx roots_since;
@@ -2791,7 +3798,7 @@ index e369bfb..1768a68 100644
             | Place_assign (_, _, v) ->
                 if temp_drain_safe v then drain_temp_roots ctx roots_since;
                 (* The assigned place adopts the newest computed
-@@ -41376,7 +42345,11 @@ and lower_stmts_body ctx env stmts =
+@@ -41376,7 +42559,11 @@ and lower_stmts_body ctx env stmts =
                       [ buf ]
                   | _ -> []
                 in
@@ -2804,7 +3811,7 @@ index e369bfb..1768a68 100644
             | _ -> ());
          if diverged then (env', true) else go env' declared' rest
    in
-@@ -41513,6 +42486,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -41513,6 +42700,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                  (match place.edesc with
                   | Index _ ->
                       List.mem n ctx.mutable_slice_locals
@@ -2825,7 +3832,7 @@ index e369bfb..1768a68 100644
                   | _ -> false) ->
          err s.sspan
            (Printf.sprintf
-@@ -41544,6 +42531,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -41544,6 +42745,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                    | _ -> false)
                 b.stmts
           | Ident src -> List.mem src ctx.mutable_slice_locals
@@ -2835,7 +3842,7 @@ index e369bfb..1768a68 100644
           | _ -> false
         in
         ctx.mutable_slice_locals <-
-@@ -41914,6 +42904,34 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -41914,6 +43118,34 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                (Printf.sprintf "%s = load %s+0 as ptr" home
                   (operand_text opnd));
              (Reg home, ann_ty)
@@ -2870,7 +3877,7 @@ index e369bfb..1768a68 100644
          | Some ((Ref_ty t | Mut_ref_ty t) as ann_ty)
            when Sla_error.is_rattle_compat ()
                 && (match ty with
-@@ -42004,12 +43022,22 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -42004,12 +43236,22 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                bound directly from a closure literal or a \
                plain let alias"
         | Prim Sa_types.Void
@@ -2896,7 +3903,7 @@ index e369bfb..1768a68 100644
         | Prim Sa_types.Ptr ->
             (* String binding: the env reg is the string ptr operand
                text itself (a [&SLA_STR_n] const, an if-expression
-@@ -42572,7 +43600,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -42572,7 +43814,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                  (match compound with
                   | Some op ->
                       (match ty with
@@ -2909,7 +3916,7 @@ index e369bfb..1768a68 100644
                            let bin =
                              { edesc =
                                  Binary
-@@ -42695,7 +43727,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -42695,7 +43941,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             (match compound with
              | Some op ->
                  (match ty with
@@ -2922,7 +3929,43 @@ index e369bfb..1768a68 100644
                       let bin =
                         { edesc =
                             Binary
-@@ -43364,6 +44400,56 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -42795,7 +44045,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+                 (match ty with
+                  | Array_ty (elem, n) ->
+                      (* Whole-array assignment copies into the
+-                        existing home. *)
++                        existing home.  pipe20 shard3 B2: with
++                        releasable element interiors, build into a
++                        temp home first, then release the old
++                        elements and byte-copy in -- writing over
++                        the home leaked every old element interior
++                        (and read freed interiors when the RHS
++                        referenced the array itself). *)
++                     let saved_home = old_reg in
++                     let old_reg =
++                       if has_releasable_interior ctx ty then
++                         array_home ctx s.sspan elem n
++                       else old_reg
++                     in
++                     let result =
+                      (match value.edesc with
+                       | Array_lit elems ->
+                           let elem' =
+@@ -42904,6 +44167,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+                                  (ty_name ty));
+                           array_copy ctx s.sspan old_reg src elem n;
+                           (env, false))
++                     in
++                     if old_reg <> saved_home then begin
++                       release_overwritten ctx name saved_home ty;
++                       copy_bytes ctx saved_home old_reg
++                         (aggregate_size ctx s.sspan ty)
++                     end;
++                     result
+                  | Struct_ty _ | Enum_ty _ ->
+                      (* Whole-aggregate assignment copies into
+                         the existing home.  Assignment-site
+@@ -43364,6 +44634,56 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            emit ctx ("store " ^ home ^ "+8, " ^ len ^ " as u64");
                            (env, false)
                        | None -> ((name, (ptr, ty, false)) :: env, false))
@@ -2979,7 +4022,72 @@ index e369bfb..1768a68 100644
                   | Ref_ty _ | Mut_ref_ty _ ->
                       err s.sspan
                         (Printf.sprintf
-@@ -43494,7 +44580,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -43453,15 +44773,17 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+            let (addr, fty, miss) = resolve_place ctx env place in
+            (match compound with
+             | None ->
+-                (match (place_of_expr place, expr_root_name place) with
+-                 | Some target, [ root ]
+-                   when fty <> Prim Sa_types.Ptr
+-                        && place_of_expr value <> Some target
+-                        && not (Hashtbl.mem ctx.place_moved target)
+-                        && not (Hashtbl.mem ctx.fn_params root)
+-                        && not (Hashtbl.mem ctx.ref_params root) ->
+-                     release_at ctx addr fty
+-                 | _ -> ());
++                let will_release =
++                  match (place_of_expr place, expr_root_name place) with
++                  | Some target, [ root ]
++                    when fty <> Prim Sa_types.Ptr
++                         && place_of_expr value <> Some target
++                         && not (Hashtbl.mem ctx.place_moved target)
++                         && not (Hashtbl.mem ctx.fn_params root)
++                         && not (Hashtbl.mem ctx.ref_params root) ->
++                      true
++                  | _ -> false
++                in
+                 (match (place.edesc, fty) with
+                  | _, Prim Sa_types.Ptr ->
+                      let release_old =
+@@ -43476,7 +44798,36 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+                        (Printf.sprintf "%s = load %s+0 as ptr" old addr);
+                      store_value_at ctx env s.sspan addr 0 fty value;
+                      rc_drop_base ctx kind old elem
+-                 | _ -> store_value_at ctx env s.sspan addr 0 fty value);
++                 | _
++                   when will_release
++                        && has_releasable_interior ctx fty ->
++                     (* pipe20 shard3 B1: materialise the RHS
++                        into a temp home BEFORE releasing the old
++                        value.  Releasing first was a use-after-free
++                        when the RHS reads the place being
++                        overwritten ([m.verts = xform(&m.verts)],
++                        [v[i] = v[j].clone()] with i=j): the old
++                        buffer/block was freed, then the RHS read
++                        it.  The temp's interiors transfer to the
++                        place by byte copy; the temp home itself
++                        is frame storage and is never released. *)
++                     let (tmp, size) =
++                       match fty with
++                       | Vec_ty _ | Map_ty _ | Set_ty _ ->
++                           (vec_home_alloc ctx, 32)
++                       | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
++                           (aggregate_alloc ctx 8, 8)
++                       | Struct_ty _ | Enum_ty _ | Array_ty _ ->
++                           let size = aggregate_size ctx s.sspan fty in
++                           (aggregate_alloc ctx size, size)
++                       | _ -> (aggregate_alloc ctx 16, 16)
++                     in
++                     store_value_at ctx env s.sspan tmp 0 fty value;
++                     release_at ctx addr fty;
++                     copy_bytes ctx addr tmp size
++                 | _ ->
++                     if will_release then release_at ctx addr fty;
++                     store_value_at ctx env s.sspan addr 0 fty value);
+                 (* [h.s = m] / [h.inner = Holder{...}]: register
+                    the stored view origins under the place.  An
+                    index place ([v[0] = m], [v[0].s = m],
+@@ -43494,7 +44845,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   | None, None -> ())
              | Some op ->
                  (match fty with
@@ -2992,7 +4100,7 @@ index e369bfb..1768a68 100644
                       let old_v = fresh_reg ctx in
                       emit ctx
                         ((old_v) ^ " = load " ^ (addr) ^ "+0 as " ^ ((prim_name t)));
-@@ -43791,6 +44881,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
+@@ -43791,6 +45146,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             in
             (match ty with
              | Mut_ref_ty t when t = elem -> ()
@@ -3004,7 +4112,7 @@ index e369bfb..1768a68 100644
              | _ ->
                  err s.sspan
                    (Printf.sprintf
-@@ -44939,7 +46034,18 @@ let lower_func_body ctx (f : func_decl) =
+@@ -44939,7 +46299,18 @@ let lower_func_body ctx (f : func_decl) =
    (match f.ret_ty with
     | Mut_ref_ty _ -> () (* Direct return uses the narrow compat gate below. *)
     | t when carries_mut [] t ->
@@ -3024,7 +4132,7 @@ index e369bfb..1768a68 100644
     | _ -> ());
    (match f.ret_ty with
     | Prim t -> check_lowerable_ty f.fspan t
-@@ -45090,6 +46196,7 @@ let lower_func_body ctx (f : func_decl) =
+@@ -45090,6 +46461,7 @@ let lower_func_body ctx (f : func_decl) =
      | _ -> ()) f.params;
    ctx.packed_mut_views <- [];
    ctx.packed_slots <- [];
@@ -3032,7 +4140,7 @@ index e369bfb..1768a68 100644
    ctx.mutable_slice_depth <- 0;
    Hashtbl.clear ctx.ref_params;
    (* slabob P0-C: an [&self] receiver (Ref_ty self parameter)
-@@ -45689,6 +46796,8 @@ let lower_func_body ctx (f : func_decl) =
+@@ -45689,6 +47061,8 @@ let lower_func_body ctx (f : func_decl) =
            in
            (match ty with
             | Mut_ref_ty ty' when ty' = elem -> ()
@@ -3041,7 +4149,7 @@ index e369bfb..1768a68 100644
             | _ ->
                 err t.espan
                   (Printf.sprintf
-@@ -45809,6 +46918,7 @@ let lower_test ctx (t : test_decl) =
+@@ -45809,6 +47183,7 @@ let lower_test ctx (t : test_decl) =
    ctx.mutable_slice_locals <- [];
    ctx.packed_mut_views <- [];
    ctx.packed_slots <- [];
@@ -3049,7 +4157,7 @@ index e369bfb..1768a68 100644
    ctx.mutable_slice_depth <- 0;
    Hashtbl.clear ctx.fn_params;
    Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
-@@ -47711,7 +48821,8 @@ let lower_program (prog : program) : string =
+@@ -47711,7 +49086,8 @@ let lower_program (prog : program) : string =
    Hashtbl.clear move_helpers; move_helper_order := [];
    Hashtbl.clear vcopy_helpers; vcopy_helper_order := [];
    Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes; Hashtbl.clear fresh_home_seq;
@@ -3059,7 +4167,7 @@ index e369bfb..1768a68 100644
    let prog = Sla_mono.monomorphize (Sla_async.transform_program prog) in
    let (structs, enums) = build_layouts prog in
    (* AW lower: presize the program-scale tables and the SA
-@@ -47886,6 +48997,7 @@ let lower_program (prog : program) : string =
+@@ -47886,6 +49262,7 @@ let lower_program (prog : program) : string =
        immutable_locals = [];
        mutable_slice_locals = [];
        packed_mut_views = []; packed_slots = [];
@@ -3067,7 +4175,7 @@ index e369bfb..1768a68 100644
        mutable_slice_depth = 0;
        view_origins = []; view_invalidated = Hashtbl.create 8;
        cur_ret_origin = None;
-@@ -48243,6 +49355,26 @@ let lower_program (prog : program) : string =
+@@ -48243,6 +49620,26 @@ let lower_program (prog : program) : string =
         emit_terminator ctx "return";
         Buffer.add_char ctx.out '\n')
      !move_helper_order;
@@ -3094,6 +4202,22 @@ index e369bfb..1768a68 100644
    if !vgrow_used then begin ctx.need_mem_free_extern <- true; Buffer.add_string ctx.out "@__sla_vgrow(sla_vg_h: ptr, sla_vg_stride: u64) -> void:\nL_ENTRY:\n sla_vg_len = load sla_vg_h+8 as u64\n sla_vg_cap = load sla_vg_h+16 as u64\n sla_vg_nc = 4 as u64\n sla_vg_z = eq sla_vg_cap, 0\n br sla_vg_z -> L_VG_DONE, L_VG_DBL\nL_VG_DBL:\n sla_vg_nc = mul sla_vg_cap, 2\nL_VG_DONE:\n sla_vg_bytes = mul sla_vg_nc, sla_vg_stride\n sla_vg_space = udiv sla_vg_bytes, 8\n sla_vg_space = add sla_vg_space, sla_vg_bytes\n sla_vg_space = add sla_vg_space, 8\n sla_vg_nb = alloc sla_vg_space\n sla_vg_old = load sla_vg_h+0 as ptr\n sla_vg_n = mul sla_vg_len, sla_vg_stride\n memcpy sla_vg_nb, sla_vg_old, sla_vg_n\n sla_vg_fr = load sla_vg_h+0 as ptr\n call @sa_mem_free(sla_vg_fr)\n !sla_vg_fr\n store sla_vg_h+0, sla_vg_nb as ptr\n store sla_vg_h+16, sla_vg_nc as u64\n store sla_vg_h+24, 0 as u64\n return\n\n" end;
    (* Unit 21 S4b-3: emit the generated deep-release helpers
       for recursive aggregate types, mirroring the copy
+@@ -49920,6 +51317,15 @@ let lower_program (prog : program) : string =
+           L_ENTRY:\n\
+          \ memmove dst, src, len\n\
+          \ return\n\n\
++          @__sla_str_dup(&src: ptr, len: u64) -> ptr:\n\
++          L_ENTRY:\n\
++         \ cap = add len, 1\n\
++         \ buf = alloc cap\n\
++         \ memmove buf, src, len\n\
++         \ term = ptr_add buf, len\n\
++         \ store term+0, 0 as u8\n\
++         \ !term\n\
++         \ return buf\n\n\
+           @__sla_u64_len(v: u64) -> u64:\n\
+           L_ENTRY:\n\
+          \ q = udiv v, 10\n\
 diff --git a/lib/sla/sla_mono.ml b/lib/sla/sla_mono.ml
 index 41f7f0a..8719274 100644
 --- a/lib/sla/sla_mono.ml
@@ -4045,7 +5169,7 @@ index 41f7f0a..8719274 100644
              match ann' with
              | Some t when dyn_ty_mentions_closure t -> Some t
 diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
-index 4819a0d..3c5475f 100644
+index 4819a0d..8296edc 100644
 --- a/lib/sla/sla_parser.ml
 +++ b/lib/sla/sla_parser.ml
 @@ -303,7 +303,15 @@ let parse_trait_path_fwd st =
@@ -4280,7 +5404,26 @@ index 4819a0d..3c5475f 100644
             then
               (* uppercase: const pattern (JOIN, OP_EQ..=OP_GE);
                  a bare unit variant name also lands here and
-@@ -4534,14 +4668,41 @@ and tuple_assign_stmts sp targets value =
+@@ -3910,6 +4044,18 @@ and desugar_ext_match sp scrut arms fallback =
+     { pat with pdesc }
+   in
+   let match_bool value pat =
++    (* pipe20 root fix: a pattern test binds nothing.  Keeping
++       the payload binders here made the arm-end binder release
++       free borrowed interiors (a [String] payload buffer, a
++       [Box] block) of a scrutinee the match only borrows --
++       bob [reads] over [&Expr] freed the next statement's AST
++       before CSG churn reused it.  Extraction is
++       [extract_expr]/[bind_stmts_of]'s job, once, on the
++       taken edge. *)
++    let pat =
++      pat_with_binders pat
++        (List.map (fun _ -> "_") (pat_binders pat))
++    in
+     { edesc =
+         Match_expr
+           ( value,
+@@ -4534,14 +4680,41 @@ and tuple_assign_stmts sp targets value =
      match e.edesc with
      | Ident n -> n :: acc
      | Field (b, _) | Deref b | Ref b | Ref_mut b | Borrow b
@@ -4327,7 +5470,7 @@ index 4819a0d..3c5475f 100644
      | _ -> "\x00unknown" :: acc
    in
    let rec go targets value =
-@@ -5173,6 +5334,208 @@ and parse_block st =
+@@ -5173,6 +5346,208 @@ and parse_block st =
                 { sdesc = Expr_stmt match_expr; sspan = sp }
                 :: saved_stmts;
               tail := None)
@@ -4536,7 +5679,7 @@ index 4819a0d..3c5475f 100644
      | Sla_lexer.Keyword ("let" | "const") ->
          stmts := List.rev_append (parse_let st) !stmts; loop ()
      | Sla_lexer.Keyword "return" ->
-@@ -5504,8 +5867,14 @@ and parse_block st =
+@@ -5504,8 +5879,14 @@ and parse_block st =
             = Sla_lexer.Symbol Sla_lexer.L_brace ->
          unsupported st "do-while loops"
      | Sla_lexer.Symbol Sla_lexer.L_brace ->
@@ -4551,7 +5694,7 @@ index 4819a0d..3c5475f 100644
          stmts := { sdesc = Block_stmt b; sspan = sp } :: !stmts;
          loop ()
      | Sla_lexer.Keyword ("if" | "match" | "switch") ->
-@@ -5808,6 +6177,80 @@ and parse_let st =
+@@ -5808,6 +6189,80 @@ and parse_let st =
        ignore (accept_sym st Sla_lexer.Semicolon);
        (match (ann, else_block) with
         | None, None -> destructure_stmts sp ~immutable binder value
@@ -4632,7 +5775,7 @@ index 4819a0d..3c5475f 100644
         | _, Some else_block ->
             let tmp =
               Printf.sprintf "__sla_letelse%d" sp.Sla_error.start
-@@ -5818,7 +6261,7 @@ and parse_let st =
+@@ -5818,7 +6273,7 @@ and parse_let st =
                 let n =
                   match binder with
                   | BTuple bs -> List.length bs
@@ -4641,7 +5784,7 @@ index 4819a0d..3c5475f 100644
                 in
                 [ { sdesc =
                       Expr_stmt
-@@ -6060,17 +6503,20 @@ and parse_let st =
+@@ -6060,17 +6515,20 @@ and parse_let st =
                 change the constant's meaning.  Other values
                 keep the ordinary runtime form. *)
              match try_const_eval st ann value with
@@ -4666,7 +5809,7 @@ index 4819a0d..3c5475f 100644
                  else value
            end else value
          in
-@@ -6185,7 +6631,7 @@ and parse_while st =
+@@ -6185,7 +6643,7 @@ and parse_while st =
          match binder with
          | BName (name, _) ->
              ( { pdesc = PSome [ name ]; pspan = sp }, [] )
@@ -4675,7 +5818,7 @@ index 4819a0d..3c5475f 100644
              let tmp =
                Printf.sprintf "__sla_whilelet%d" sp.Sla_error.start
              in
-@@ -6239,7 +6685,7 @@ and parse_for st =
+@@ -6239,7 +6697,7 @@ and parse_for st =
    let plain_name () =
      match binder with
      | BName (name, _) -> name
@@ -4684,7 +5827,7 @@ index 4819a0d..3c5475f 100644
          err st
            "tuple binder in a range/key for loop is not in the \
             sla subset (tuple binders iterate collections)"
-@@ -7213,7 +7659,7 @@ let parse_aggregate_decl st is_union =
+@@ -7213,7 +7671,7 @@ let parse_aggregate_decl st is_union =
          loop ()
      | _ ->
          ignore (accept_kw st "pub");
@@ -4693,7 +5836,7 @@ index 4819a0d..3c5475f 100644
          expect_sym st Sla_lexer.Colon "':' after field name";
          (match written_char_depth st with
           | Some depth -> Hashtbl.replace char_field_names (sname, fname) depth
-@@ -8171,6 +8617,49 @@ let parse_trait_decl st =
+@@ -8171,6 +8629,49 @@ let parse_trait_decl st =
        itype_args = [];
        imethods = super_markers @ List.rev !methods; ispan = sp }
  
@@ -4743,7 +5886,7 @@ index 4819a0d..3c5475f 100644
  let parse_const_decl st =
    let sp = span st in
    expect_kw st "const";
-@@ -8200,18 +8689,24 @@ let parse_const_decl st =
+@@ -8200,18 +8701,24 @@ let parse_const_decl st =
          | _ -> false
        in
        match try_const_eval st (Some cty) cvalue with
@@ -4774,7 +5917,7 @@ index 4819a0d..3c5475f 100644
            else cvalue
      end else cvalue
    in
-@@ -8689,6 +9184,30 @@ let parse_derive_decl st =
+@@ -8689,6 +9196,30 @@ let parse_derive_decl st =
    ignore (accept_sym st Sla_lexer.R_bracket);
    if !raw_names = [] then
      err st "@derive() with no derive name is not in the sla unit 21 S4d subset";
@@ -4805,7 +5948,7 @@ index 4819a0d..3c5475f 100644
    ignore (accept_kw st "pub");
    let names =
      (* S4c app bodies spell it @derive(copy): a sole lowercase
-@@ -10449,9 +10968,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
+@@ -10449,9 +10980,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
                             be followed by *, + or ?"
                            mname)))
         | { Sla_lexer.kind = Sla_lexer.Ident name; _ }
@@ -4840,7 +5983,7 @@ index 4819a0d..3c5475f 100644
               mr_err span
                 (Printf.sprintf
                    "macro_rules! %s: fragment specifier $%s:%s in the \
-@@ -11171,6 +11712,33 @@ let mr_builtin_expand ~mname span inner =
+@@ -11171,6 +11724,33 @@ let mr_builtin_expand ~mname span inner =
           are not modelled, so lowering rejects it loudly
           naming the placeholder instead of a parse wall. *)
        match mr_split_top Sla_lexer.Comma inner with
@@ -4874,7 +6017,7 @@ index 4819a0d..3c5475f 100644
        | value :: index_parts when value <> [] ->
            let indices =
              List.concat
-@@ -11825,6 +12393,10 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false)
+@@ -11825,6 +12405,10 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false)
      done
    in
    scan_const_lens ();
@@ -4886,7 +6029,7 @@ index 4819a0d..3c5475f 100644
       this file's own const fns/consts first (bare names win),
       then merge the whole-program seed from [Sla_rattle_mod]
 diff --git a/test/test_sla.ml b/test/test_sla.ml
-index 340ee99..c2b5952 100644
+index 340ee99..65099e7 100644
 --- a/test/test_sla.ml
 +++ b/test/test_sla.ml
 @@ -9638,6 +9638,47 @@ let test_slabob_rattle () =
@@ -5055,7 +6198,7 @@ index 340ee99..c2b5952 100644
    expect_run "slabob r9n first_chunk annotation short exit42"
      "@rattle_compat; fn main() -> i32 { \
         let b: [u8; 3] = [1, 2, 3]; \
-@@ -12755,6 +12893,74 @@ let test_slabob_rattle () =
+@@ -12755,11 +12893,158 @@ let test_slabob_rattle () =
      "@rattle_compat; fn main() -> i32 { \
         let x: u64 = 5; if x < 0 { 1 } else { 42 } }"
      42;
@@ -5130,3 +6273,88 @@ index 340ee99..c2b5952 100644
    expect_sla_error "slabob r9n vec mut ref store frozen"
      "@rattle_compat; fn main() -> i32 { \
         let x = 1; let v: Vec<&mut i32> = Vec::new(); \
+        v.push(&mut x); return *v[0]; }"
+-    "Vec of references"
++    "Vec of references";
++  (* pipe20: an or-pattern anywhere sends the whole match
++     through the extended-pattern desugar; over a borrowed
++     scrutinee its cond/extraction matches freed the owner's
++     Box/String interiors (bob reads() over &Expr freed the
++     next statement's AST).  Churn past the quarantine window
++     and re-read the AST. *)
++  expect_run "pipe20 or-pattern borrowed match keeps AST exit42"
++    "@rattle_compat; \
++     #[derive(Drop)] enum Expr { Num(f64), Name(String), \
++       Neg(Box<Expr>), Not(Box<Expr>), \
++       Call(Box<(String, Vec<Expr>)>, usize) } \
++     fn reads(e: &Expr, n: &str) -> bool { \
++       match e { \
++         Expr::Num(_) => false, \
++         Expr::Name(s) => s == n, \
++         Expr::Neg(a) | Expr::Not(a) => reads(a, n), \
++         Expr::Call(it, _) => it.1.iter().any(|x| reads(x, n)) } } \
++     fn main() -> i32 { \
++       let e = Expr::Call(Box::new((String::from(\"box\"), \
++         vec![Expr::Num(1.0), Expr::Num(2.0), Expr::Num(3.0)])), 2); \
++       if reads(&e, \"plate\") { return 1; } \
++       let mut round = 0; \
++       while round < 3000 { \
++         let mut v: Vec<f64> = Vec::new(); \
++         let mut i = 0; \
++         while i < 512 { v.push(-0.46193976625564337); i += 1; } \
++         round += 1; } \
++       match &e { \
++         Expr::Call(it, _) => \
++           if it.0 == \"box\" && it.1.len() == 3 { 42 } else { 2 }, \
++         _ => 3 } }"
++    42;
++  (* pipe20 shard6: f32 literal to_bits + asin NaN sign. *)
++  expect_run "pipe20 f32 literal to_bits exit42"
++    "@rattle_compat; fn main() -> i32 { \
++       if (0.1f32).to_bits() == 1036831949 \
++          && (-0.1f32).to_bits() == 3184315597 \
++          && f32::MIN_POSITIVE.to_bits() == 8388608 { 42 } \
++       else { 1 } }"
++    42;
++  (* pipe20 shard3 B1/B2: field assignment whose RHS reads the
++     overwritten place; Vec remove/retain and whole-array
++     assignment transfer/release element interiors. *)
++  expect_run "pipe20 field assign self-read exit42"
++    "@rattle_compat; \
++     struct Mesh { verts: Vec<i64>, name: String } \
++     fn xform(v: &Vec<i64>) -> Vec<i64> { \
++       let mut out: Vec<i64> = Vec::new(); \
++       for x in v.iter() { out.push(*x + 1); } out } \
++     fn main() -> i32 { \
++       let mut m = Mesh { verts: vec![40, 1], \
++         name: String::from(\"mesh\") }; \
++       m.verts = xform(&m.verts); \
++       if m.verts[0] + m.verts[1] == 43 && m.name == \"mesh\" { 42 } \
++       else { 1 } }"
++    42;
++  expect_run "pipe20 vec remove retain array assign exit42"
++    "@rattle_compat; \
++     struct Mesh { verts: Vec<i64>, name: String } \
++     fn make(t: i64) -> Mesh { \
++       Mesh { verts: vec![t], name: String::from(\"m\") } } \
++     fn main() -> i32 { \
++       let mut v: Vec<Mesh> = Vec::new(); \
++       v.push(make(1)); v.push(make(2)); v.push(make(3)); \
++       let r = v.remove(0); \
++       v.retain(|m| m.verts[0] >= 3); \
++       let mut a: [Mesh; 2] = [make(4), make(5)]; \
++       a = [make(6), make(7)]; \
++       if r.verts[0] == 1 && v.len() == 1 && v[0].verts[0] == 3 \
++          && a[0].verts[0] + a[1].verts[0] == 13 { 42 } else { 1 } }"
++    42;
++  expect_run "pipe20 asin acos nan sign exit42"
++    "@rattle_compat; fn main() -> i32 { \
++       let v = vec![2.5f64]; let x = v[0]; let y = x as f32; \
++       if x.asin().to_bits() == 9221120237041090560 \
++          && x.acos().to_bits() == 9221120237041090560 \
++          && y.asin().to_bits() == 4290772992 { 42 } \
++       else { 1 } }"
++    42
+ 
+ 
+ 
