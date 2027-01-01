@@ -646,7 +646,28 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       }
       if (msg.id !== 1) {
         if (typeof msg.method === "string" &&
-            msg.method.length > 0) return;
+            msg.method.length > 0) {
+          // An event carrying reply fields is the mirror
+          // contradiction: result and error name a reply,
+          // which carries an id, but a frame with method
+          // plus either (even a falsy result) used to be
+          // ignored exactly like a real event, so the
+          // attempt burned its whole 2s cap and a listener
+          // that always answers that shape refused as a
+          // bare evaluate timeout (red probe 2027-01-01:
+          // method plus result, conns=1 in a 2000ms gate).
+          // Real Chrome events carry method and params
+          // only, never result or error, so presence is
+          // judged here like event fields on a reply; a
+          // real event stays ignored, the reply may follow.
+          if ("result" in msg || "error" in msg) {
+            transport("CDP evaluate event carried reply " +
+              "fields: " + describeValue(msg));
+            try { ws.close(); } catch { /* verdict stands */ }
+            return;
+          }
+          return;
+        }
         transport("CDP evaluate got a frame with neither " +
           "a reply id nor an event method: " +
           describeValue(msg));

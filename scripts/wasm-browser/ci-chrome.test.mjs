@@ -3829,5 +3829,139 @@ try {
   }
 }
 
+// An id-less frame carrying a method string was ignored as
+// an event whatever else it carried, so a frame with method
+// plus reply fields (result, even falsy, or error) -- a
+// self-contradictory shape real Chrome never sends, events
+// carry method and params only -- burned the whole attempt
+// cap on every retry and refused as a bare evaluate timeout
+// (ci-chrome-cdp-event-with-reply-fields). Presence of reply
+// fields on an event is judged like event fields on a
+// reply: named as transport and retried, while a real event
+// ahead of the reply stays ignored.
+{
+  let connCount = 0;
+  let recoverAfter = Infinity;
+  let eventFirst = false;
+  const goodResult = { result:
+    { type: "string", value: "boot\nBROWSER_OK\n" } };
+  const badFrames = [
+    { method: "Runtime.consoleAPICalled", params: {},
+      result: goodResult },
+    { method: "Runtime.consoleAPICalled", params: {},
+      result: null },
+    { method: "Runtime.consoleAPICalled", params: {},
+      error: { code: -32000, message: "target went away" } },
+  ];
+  const sockets = new Set();
+  const wsSrv = net.createServer((s) => {
+    sockets.add(s);
+    s.on("error", () => {});
+    s.on("close", () => sockets.delete(s));
+    connCount++;
+    const mine = connCount;
+    let buf = Buffer.alloc(0), done = false;
+    s.on("data", (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      const m = buf.toString("latin1")
+        .match(/Sec-WebSocket-Key: (.+)\r\n/i);
+      if (!m) return;
+      done = true;
+      const accept = crypto.createHash("sha1")
+        .update(m[1].trim() +
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      s.write("HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const frame = (obj) => {
+        const payload = Buffer.from(JSON.stringify(obj));
+        return Buffer.concat(
+          [Buffer.from([0x81, payload.length]), payload]);
+      };
+      if (eventFirst) {
+        s.write(Buffer.concat([
+          frame({ method: "Runtime.consoleAPICalled",
+            params: {} }),
+          frame({ id: 1, result: goodResult })]));
+        return;
+      }
+      s.write(frame(mine > recoverAfter
+        ? { id: 1, result: goodResult }
+        : badFrames[(mine - 1) % badFrames.length]));
+    });
+  });
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+  const cdpHttp = cdpHttpServer(wsPort, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify([{ type: "page",
+      webSocketDebuggerUrl:
+        "ws://127.0.0.1:" + wsPort + "/devtools/page/x" }]));
+  });
+  await new Promise((r) => cdpHttp.listen(0, "127.0.0.1", r));
+  process.env.CDP_PORT = String(cdpHttp.address().port);
+  const eventReplyDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "ci-chrome-event-reply-"));
+  try {
+    const fake = path.join(eventReplyDir, "fake-chrome.sh");
+    fs.writeFileSync(fake, "#!/bin/sh\n" +
+      "for a in \"$@\"; do case \"$a\" in " +
+      "--user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n" +
+      "printf '%s\\n/devtools/browser/x\\n' \"$CDP_PORT\" " +
+      "> \"$d/DevToolsActivePort\"\nsleep 30\n");
+    fs.chmodSync(fake, 0o755);
+    let t0 = Date.now(), msg = "", code = "";
+    try {
+      await runChromeGate({ url: "http://127.0.0.1:8901/",
+        chrome: fake, timeoutMs: 2000 });
+    } catch (e) { msg = e.message; code = e.code; }
+    ok(code === "SA_BROWSER_CI_CHROME" &&
+       msg.includes("last CDP evaluate error") &&
+       msg.includes("event carried reply fields") &&
+       connCount >= 2 && Date.now() - t0 < 6000,
+      "event carrying reply fields refuses by name " +
+      "after retries, conns=" + connCount +
+      " got " + msg);
+    connCount = 0;
+    recoverAfter = badFrames.length;
+    t0 = Date.now();
+    let verdict = null, recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    const recoverMs = Date.now() - t0;
+    ok(verdict && verdict.ok === true &&
+       connCount > badFrames.length && recoverMs < 6000,
+      "good reply after every event-reply shape reaches " +
+      "the verdict, conns=" + connCount +
+      " took " + recoverMs + "ms" +
+      (recoverErr ? " err=" + recoverErr : ""));
+    connCount = 0;
+    eventFirst = true;
+    t0 = Date.now();
+    verdict = null; recoverErr = "";
+    try {
+      verdict = await runChromeGate(
+        { url: "http://127.0.0.1:8901/", chrome: fake,
+          timeoutMs: 10000 });
+    } catch (e) { recoverErr = e.message; }
+    ok(verdict && verdict.ok === true && connCount === 1 &&
+       Date.now() - t0 < 6000,
+      "real id-less event before the reply stays " +
+      "ignored, conns=" + connCount +
+      (recoverErr ? " err=" + recoverErr : ""));
+  } finally {
+    delete process.env.CDP_PORT;
+    for (const s of sockets) s.destroy();
+    wsSrv.close();
+    cdpHttp.close();
+    fs.rmSync(eventReplyDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ci-chrome.test " + (n - bad) + "/" + n);
 if (bad) process.exit(1);
