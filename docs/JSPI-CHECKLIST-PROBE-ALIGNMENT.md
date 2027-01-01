@@ -171,12 +171,13 @@ as synchronous values; jspi:true wrapping everything is the
 other sanctioned shape xiaohuoche named.
 
 Permission and question ask externs do not exist in the glue
-yet and are unnamed there. Komodo proposes, following the
-frontend-declared prefix of the fetch trio,
-ocaml_sa_permission_ask and ocaml_sa_question_ask as the SA
-extern names, separate externs per JSPI-2 items 2-3, pending
-lion/muse confirmation before either side codes against
-them. Naming resolution changes no verdict above: counts stay
+yet. Their names are now confirmed (main session via muse
+113079): ocaml_sa_permission_ask and ocaml_sa_question_ask,
+separate externs per JSPI-2 items 2-3, joining the canonical
+options.jspi.externs list as six names in the ruling table;
+both sides may code against the names, implementation still
+owed (frontend emit, glue bind). Naming resolution changes
+no verdict above: counts stay
 0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE, and
 re-entrancy while parked remains unproven.
 

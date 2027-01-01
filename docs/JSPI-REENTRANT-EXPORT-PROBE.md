@@ -39,9 +39,10 @@ callAsync("main") alias. Extern binding is not yet aligned:
 the frontend emits ocaml_sa_fetch_start/read/close and
 sa_time_sleep_ns, the glue currently provides
 sa_fetch_start/read/close, and the permission/question ask
-externs are unnamed in the glue (komodo proposes
-ocaml_sa_permission_ask / ocaml_sa_question_ask, pending
-lion/muse confirmation). This design therefore still names
+extern names are confirmed (main session via muse 113079:
+ocaml_sa_permission_ask / ocaml_sa_question_ask, canonical
+list now six) but not yet implemented in glue or frontend.
+This design therefore still names
 roles: promising entry, park extern (one declared suspending
 extern the host can hold unsettled and release on command),
 sync export (any synchronous export called while parked).

@@ -1,4 +1,4 @@
-# JSPI entry and extern name ruling table (muse 113037)
+# JSPI entry and extern name ruling table (muse 113037, ask names confirmed 113079)
 
 Memory-light section, 2027-01-01. This is the single ruling
 table for the JSPI entry names and suspending extern names,
@@ -8,7 +8,8 @@ against the names the frontend actually declares and emits
 (stdlib/unix.ml externals, bin/main.ml primitive rows and SA
 extern table). It replaces guesswork in three places: which
 entry the drain uses, which names go in options.jspi.externs,
-and which names nobody codes against yet. Naming only: it
+and the ask names confirmed by the main session in 113079.
+Naming only: it
 closes no checklist item. Alignment verdicts stay
 0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE,
 re-entrancy while parked is unproven
@@ -29,21 +30,26 @@ Every run report names the actual entry and export used;
 ## Canonical suspending extern list
 
 options.jspi.externs lists the names the WASM actually
-imports, exactly these four, no additions and no
-substitutions:
+imports, exactly these six, no additions and no
+substitutions (the two ask names confirmed by the main
+session in 113079 joined the original four):
 
 - ocaml_sa_fetch_start
 - ocaml_sa_fetch_read
 - ocaml_sa_fetch_close
 - sa_time_sleep_ns
+- ocaml_sa_permission_ask
+- ocaml_sa_question_ask
 
 The sanctioned alternative xiaohuoche named is jspi:true
 wrapping everything. What is not sanctioned: an async host
 function left unlisted and consumed as a synchronous value
-(113033: unlisted, the Promise is not a sync value). When
-the permission/question ask names are confirmed (below),
-they join this list and it becomes six; until then listing
-them wraps nothing because nothing imports them.
+(113033: unlisted, the Promise is not a sync value). The
+ask names are confirmed (113079) and are in the six above;
+implementation is still owed on both sides (frontend does
+not emit them yet, glue does not bind them yet), so a build
+that does not import them yet must report that gap rather
+than claim six bound externs.
 
 ## Extern names, one by one
 
@@ -56,8 +62,8 @@ them wraps nothing because nothing imports them.
 | sa_time_sleep_ns | canonical sleep import. SA extern: (ns: u64) -> i64 in bin/main.ml; the host wraps it suspending for long sleep and retry delay under the promising entry. Glue default is still the synchronous no-wall-clock model unless the caller supplies a suspending host (113033); short waits stay on the syncDelay 50ms boundary, never a Worker spin | resolved name; suspending supply is caller's |
 | ocaml_sa_u_sleep_ns | not an import: the OCaml primitive name (u_sleep_ns in stdlib/unix.ml), implemented in SA over sa_time_sleep_ns. Listing it in options.jspi.externs wraps nothing | resolved, do not list |
 | sa_task_sleep_ns | not the retry-delay path: a different glue declaration (113033). Do not substitute it for sa_time_sleep_ns and do not list it, unless emitted SA one day names it, which it currently does not | resolved, do not list |
-| ocaml_sa_permission_ask | proposed only, komodo's proposal following the fetch trio prefix; no such extern in the glue yet and none emitted by the frontend. Separate extern from question ask (JSPI-2 items 2-3) | pending lion/muse confirmation; nobody codes against it until confirmed |
-| ocaml_sa_question_ask | proposed only, same standing as permission ask | pending lion/muse confirmation; nobody codes against it until confirmed |
+| ocaml_sa_permission_ask | confirmed name (main session via muse 113079), komodo's proposal following the fetch trio prefix; separate extern from question ask (JSPI-2 items 2-3). No such extern in the glue yet and none emitted by the frontend yet | name resolved, both sides may code against it; implementation owed: frontend emit + glue bind |
+| ocaml_sa_question_ask | confirmed name (113079), same standing as permission ask | name resolved, both sides may code against it; implementation owed: frontend emit + glue bind |
 
 Other blocking surfaces the probe parks on (stdin, pty,
 net, http-send in the alignment doc) have no names in this
@@ -76,8 +82,10 @@ Before segment A, the run report shows, verbatim:
 3. rename or alias: how sa_fetch_* became bound under
    ocaml_sa_fetch_*, or that it did not, which is a fail
    before the run starts, not a mid-turn surprise;
-4. the WASM import names for the fetch trio and sleep,
-   matching the canonical four above; sa_fetch_* or
+4. the WASM import names for the fetch trio, sleep and
+   the two ask externs, matching the canonical six above
+   (a build not yet importing the ask names reports that
+   implementation gap explicitly); sa_fetch_* or
    ocaml_sa_u_sleep_ns appearing in the externs list is a
    name fail, reported as such, not worked around;
 5. coi/sab readings, as before.
@@ -90,8 +98,9 @@ reported as a turn failure.
 
 - Fetch binding: action on xiaohuoche (rename or alias),
   order unchanged, Cluster138 first.
-- Ask names: ruling owed by lion/muse; komodo proposal
-  stands in the table above.
+- Ask names: confirmed 113079, in the canonical six;
+  implementation owed on both sides (frontend emit, glue
+  bind) before any ask path can park.
 - Re-entrancy while parked: unproven, probe design in
   docs/JSPI-REENTRANT-EXPORT-PROBE.md, gates before
   segment B.

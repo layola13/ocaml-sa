@@ -236,7 +236,7 @@ for needle in ["113033", "sa_fetch_start/read/close",
 for needle in ["113033", "sa_time_sleep_ns",
                "ocaml_sa_permission_ask"]:
     check("checklist names %r" % needle, needle in checklist)
-check("reentrancy entry confirmed, ask pending",
+check("reentrancy entry confirmed, ask names confirmed",
       "113033" in reent and "ocaml_sa_permission_ask" in reent)
 
 # --- entry/extern ruling table (muse 113037) ---
@@ -249,9 +249,9 @@ for needle in ["113037", "113033", "api.callAsync(name, ...args)",
                "do not bind", "ocaml_sa_u_sleep_ns",
                "wraps nothing", "sa_task_sleep_ns",
                "ocaml_sa_permission_ask", "ocaml_sa_question_ask",
-               "pending lion/muse confirmation",
-               "nobody codes against it", "options.jspi.externs",
-               "jspi:true", "exactly these four",
+               "113079", "confirmed name",
+               "implementation owed", "options.jspi.externs",
+               "jspi:true", "exactly these six",
                "0 PROVEN / 8 PARTIAL / 20 UNPROVEN / 5 OUT-OF-SCOPE",
                "serve+REST is not", "a real LLM turn has not run",
                "still not landed", "Cluster138 first"]:
@@ -263,14 +263,20 @@ check("checklist cross-refs ruling table",
       "JSPI-ENTRY-EXTERN-RULING.md" in checklist)
 check("alignment cross-refs ruling table",
       "JSPI-ENTRY-EXTERN-RULING.md" in align)
-# canonical list is exactly the four imports, in order
-canon = ruling.split("exactly these four",1)[1].split("## Extern",1)[0]
+# canonical list is exactly the six imports, in order (113079)
+canon = ruling.split("exactly these six",1)[1].split("## Extern",1)[0]
 listed = [ln.strip("- ").strip() for ln in canon.splitlines()
           if ln.startswith("- ")]
-check("ruling canonical externs exactly four in order",
+check("ruling canonical externs exactly six in order",
       listed == ["ocaml_sa_fetch_start", "ocaml_sa_fetch_read",
-                 "ocaml_sa_fetch_close", "sa_time_sleep_ns"],
+                 "ocaml_sa_fetch_close", "sa_time_sleep_ns",
+                 "ocaml_sa_permission_ask", "ocaml_sa_question_ask"],
       str(listed))
+for doc_name, doc in [("checklist", checklist), ("alignment", align),
+                      ("boundary", boundary), ("reentrancy", reent)]:
+    check(doc_name + " ask names confirmed 113079",
+          "113079" in doc and "ocaml_sa_permission_ask" in doc
+          and "pending lion/muse" not in doc)
 
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:

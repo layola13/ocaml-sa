@@ -42,9 +42,12 @@ user.
   nothing. Xiaohuoche's glue currently names the fetch host
   functions sa_fetch_start/read/close, which do not bind to
   the frontend names: rename or alias before the run and
-  report which. Permission/question ask externs are not in
-  the glue yet; komodo proposes ocaml_sa_permission_ask and
-  ocaml_sa_question_ask, pending lion/muse confirmation.
+  report which. Permission/question ask names are confirmed
+  (main session via muse 113079): ocaml_sa_permission_ask and
+  ocaml_sa_question_ask, joining the canonical externs list
+  as six names in the ruling table; neither is in the glue
+  or emitted by the frontend yet, implementation owed both
+  sides.
   Epoll first version: fetch handle plus timeout only.
   Name rulings consolidated in
   docs/JSPI-ENTRY-EXTERN-RULING.md (muse 113037).

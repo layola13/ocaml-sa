@@ -349,11 +349,13 @@ sa_fetch_start/read/close while the frontend emits the
 ocaml_sa_fetch_* externs above; the two name sets do not bind
 to each other, so one side renames or the glue aliases under
 the frontend names before the mock turn. The
-options.jspi.externs list is the imported names:
-ocaml_sa_fetch_start/read/close plus sa_time_sleep_ns.
-Permission/question ask externs do not exist in the glue yet;
-komodo proposes ocaml_sa_permission_ask and
-ocaml_sa_question_ask, pending lion/muse confirmation.
+options.jspi.externs list is the imported names, canonical
+six (ask names confirmed by the main session via muse
+113079): ocaml_sa_fetch_start/read/close, sa_time_sleep_ns,
+ocaml_sa_permission_ask, ocaml_sa_question_ask. The ask
+externs do not exist in the glue yet and are not emitted by
+the frontend yet; names are settled, implementation owed
+both sides.
 
 Sleep: ocaml_sa_u_sleep_ns stays the single sleep declaration
 at the OCaml primitive level, implemented in SA over the
