@@ -46,12 +46,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
             libstdlib-ocaml-dev ocaml-dune binutils python3 git sqlite3 \
-            time curl xz-utils libssl-dev
+            time curl xz-utils libssl-dev libssh-4 libgnutls30 libsecret-1-0
+          apt-cache search ngtcp2; apt-cache search nghttp3; apt-cache search tree-sitter
+          sudo apt-get install -y libngtcp2-16 libngtcp2-crypto-gnutls8 libnghttp3-9 libtree-sitter0.24 2>/dev/null || sudo apt-get install -y libngtcp2-dev libnghttp3-dev libtree-sitter-dev || true
+          ldconfig -p | grep -E 'ngtcp2|nghttp3|libssh|tree-sitter' || true
           ocamlc -version; dune --version
           test "$(ocamlc -version)" = "4.14.1"
 
       - name: 克隆小猫 SLA 前端 37e8404 并 dune build
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/gate"
           git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/sla"
@@ -68,6 +72,7 @@ jobs:
 
       - name: 单元测试全量（test_sla/test_sci/test_wasm/obj_encode/sla_def_cache）
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/gate"
           cd "$B/sla"
@@ -87,6 +92,7 @@ jobs:
 
       - name: examples demos（build-asm + run）
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/gate"
           cd "$B/sla"
@@ -146,6 +152,7 @@ jobs:
 
       - name: rt2sa 链抽测（hello2 .rt -> 42）
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/gate"
           P="$B/pre_std"
@@ -179,9 +186,10 @@ jobs:
       - name: 汇总门禁
         if: always()
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/gate"
-          cat "$B/readings.env"
+          cat "$B/readings.env"; cp "$B/readings.env" "$B/logs/readings.env" || true
           cat "$B/readings.env" >> "$GITHUB_STEP_SUMMARY"
           fail=0
           for k in DUNE_BUILD_RC test_sla_RC test_sci_RC test_wasm_RC \
