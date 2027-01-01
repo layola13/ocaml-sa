@@ -651,6 +651,24 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
+      // The same contradiction in the session field: this
+      // gate dials the page target directly and never
+      // attaches a flattened session, so a reply carrying
+      // a sessionId (even a falsy one) names another
+      // session's traffic, yet it used to be judged by id
+      // and result alone and take the verdict (red probe
+      // 2027-01-01: sessionId beside a string result
+      // carrying the verdict, accepted on one connection).
+      // Real Chrome replies on this connection carry id
+      // plus result or error, never a sessionId, so
+      // presence is judged here like the event fields
+      // above; an id-less event carrying one stays ignored.
+      if ("sessionId" in msg) {
+        transport("CDP evaluate reply carried a sessionId: " +
+          describeValue(msg));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       // A CDP protocol error frame (id plus error, no result --
       // "Inspected target navigated or closed" while the page
       // is still navigating is the live shape) used to fall
