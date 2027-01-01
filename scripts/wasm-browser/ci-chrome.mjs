@@ -472,8 +472,8 @@ async function pageTarget(port, deadline, child, chromeErr,
 
 // One evaluate attempt. Transport failures (timeout, websocket
 // error/close) are tagged cdpTransport so the caller can retry
-// them until the deadline; a page-side throw or a non-string
-// result is definitive and carries no tag.
+// them until the deadline; a well-formed page-side throw is
+// definitive and carries no tag.
 function cdpEvaluate(wsUrl, expression, timeoutMs) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -639,11 +639,27 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       if (msg.result.exceptionDetails)
         done(reject, new Error("page evaluate threw: " +
           describeValue(msg.result.exceptionDetails.text)));
-      else if (typeof result.value === "string")
-        done(resolve, result.value);
+      // The expression always returns a string
+      // (textContent ?? ''), so a reply whose inner result
+      // is not a string result -- type "undefined", an
+      // array, a string value under another type -- is not
+      // the page answering. It used to take the definitive
+      // branch as "page evaluate returned undefined": the
+      // gate refused at once and a good reply on the next
+      // connection was never tried (red probe 2027-01-01:
+      // type undefined first, good reply second, refusal
+      // after one connection). Name it as transport and
+      // retry like the other bad-frame shapes.
+      else if (Array.isArray(result) ||
+               result.type !== "string" ||
+               typeof result.value !== "string") {
+        transport("CDP evaluate reply carried a non-string " +
+          "result: " + describeValue(result));
+        try { ws.close(); } catch { /* verdict stands */ }
+        return;
+      }
       else
-        done(reject, new Error("page evaluate returned " +
-          describeValue(result.type)));
+        done(resolve, result.value);
       try { ws.close(); } catch { /* verdict stands */ }
     };
     ws.onerror = () => transport("CDP websocket error");
