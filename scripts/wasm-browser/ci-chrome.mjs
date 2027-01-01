@@ -541,7 +541,15 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // bare TypeError, no refusal line). It is a transport
       // failure like a stall: name it, let the caller retry
       // until the deadline, and keep the cause for the refusal.
-      if (!msg || typeof msg !== "object") {
+      // An array slipped past that check -- typeof [] is
+      // "object" and its id is undefined, so it read as an
+      // event shape and was ignored: the attempt burned its
+      // whole 2s cap, recovery took 2612ms, and a listener
+      // that always answers an array refused as a bare
+      // evaluate timeout (red probe 2027-01-01). An array is
+      // not a reply object either.
+      if (!msg || typeof msg !== "object" ||
+          Array.isArray(msg)) {
         transport("CDP evaluate got a non-object frame: " +
           describeValue(msg));
         try { ws.close(); } catch { /* verdict stands */ }
