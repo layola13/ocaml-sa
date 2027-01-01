@@ -31,6 +31,10 @@ jobs:
   build-and-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [sep-plain, sep-default, single-recipe]
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +49,7 @@ jobs:
             echo "FRONTEND_SHA=$(git rev-parse HEAD)"
             echo "SART_SHA=$SART_SHA"
             echo "OCOC_SHA=$OCOC_SHA"
+            echo "VARIANT=${{ matrix.variant }}"
           } > "$RUNNER_TEMP/sart/readings.env"
           cat "$RUNNER_TEMP/sart/readings.env"
 
@@ -129,10 +134,13 @@ jobs:
           chmod +x "$B/ld-wrap.sh"
           export OCAML_SCI="$B/sart-build/bin/sa-cold"
           export OCAML_SA_JOBS=4 OCAML_SA_NO_CACHE=1 OCAML_SA_KEEP_SA=1
-          export OCAML_SA_LD="$B/ld-wrap.sh"
           export SA_MAX_SOURCE_BYTES=536870912
-          export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
-                 SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          if [ "${{ matrix.variant }}" != "sep-default" ]; then
+            export SA_NO_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_REGALLOC=1 \
+                   SA_XMM15_ZERO=1 SA_FUNCTION_SECTIONS=1 SA_CLEAR_OUTLINE=1
+          fi
+          SEP="--separate"
+          [ "${{ matrix.variant }}" = "single-recipe" ] && SEP="--single"
           ( while :; do
               awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d\n",(t-a)/1024}' /proc/meminfo
               sleep 2
@@ -141,7 +149,7 @@ jobs:
           start=$(date +%s)
           set +e
           /usr/bin/time -v -o "$B/ococ.time" \
-            ./compile.sh --separate --project "$B/src194" -o "$B/ococ.sart" \
+            ./compile.sh $SEP --project "$B/src194" -o "$B/ococ.sart" \
             > "$B/build-ococ.log" 2>&1
           rc=$?
           set -e
@@ -198,6 +206,7 @@ jobs:
 
       - name: 冒烟 --version/--help/serve
         run: |
+          set +e
           set -uo pipefail
           B="$RUNNER_TEMP/sart"
           mkdir -p "$B/home" "$B/pkg" "$B/proj"
@@ -257,7 +266,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ococ-sart-probe
+          name: ococ-sart-probe-${{ matrix.variant }}
           path: ${{ runner.temp }}/sart/ococ-sart-probe.tar.xz
           retention-days: 7
           if-no-files-found: ignore
