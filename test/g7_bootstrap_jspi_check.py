@@ -106,6 +106,54 @@ for needle in ["Segment A", "Segment B", "Segment C", "Segment D",
 check("checklist boxes present", checklist.count("- [ ]") >= 20,
       str(checklist.count("- [ ]")))
 
+# --- placeholder design draft (muse 112970), not landed ---
+design = (ROOT / "docs/G7-PLACEHOLDER-LINE-DESIGN.md").read_text()
+placeholder = "-- journal_mode=WAL owned by host on extern transport\n"
+check("placeholder 54 bytes one line",
+      len(placeholder.encode()) == 54 and placeholder.count("\n") == 1)
+check("placeholder semicolon/quote/backslash free",
+      not any(c in placeholder for c in ";\"'\\"))
+check("placeholder not landed in patch", placeholder.strip() not in patch)
+check("patch still sends empty else branch",
+      patch.count('(if wal then "PRAGMA journal_mode = WAL;\\n" else "")') == 2,
+      str(patch.count('else "")')))
+extern_script = (".bail on\n.mode list\n.headers off\n"
+                 "PRAGMA synchronous = NORMAL;\n"
+                 "PRAGMA busy_timeout = 5000;\n"
+                 "PRAGMA cache_size = -2000;\n"
+                 "PRAGMA foreign_keys = ON;\n")
+spawn_script = extern_script.replace(
+    "PRAGMA synchronous",
+    "PRAGMA journal_mode = WAL;\nPRAGMA synchronous")
+ph_script = extern_script.replace(
+    "PRAGMA synchronous", placeholder + "PRAGMA synchronous")
+err_line = "SELECT * FROM nope_probe;\n"
+check("error line 26 bytes", len(err_line.encode()) == 26)
+for name, script, nbytes, nlines in [
+        ("P1 extern+error", extern_script + err_line, 169, 8),
+        ("spawn+error", spawn_script + err_line, 196, 9),
+        ("extern+placeholder+error", ph_script + err_line, 223, 9),
+        ("extern no error", extern_script, 143, 7),
+        ("extern+placeholder no error", ph_script, 197, 8),
+        ("spawn no error", spawn_script, 170, 8)]:
+    check("%s %d bytes %d lines" % (name, nbytes, nlines),
+          len(script.encode()) == nbytes
+          and script.count("\n") == nlines,
+          "%d/%d" % (len(script.encode()), script.count("\n")))
+check("placeholder is line 4 where spawn pragma sits",
+      ph_script.splitlines()[3] == placeholder.strip()
+      and spawn_script.splitlines()[3] == "PRAGMA journal_mode = WAL;")
+check("following lines keep spawn numbers",
+      ph_script.splitlines()[4:] == spawn_script.splitlines()[4:])
+for needle in ["112970", "609254494cfd", "211e6272ee1f",
+               "01401fc89a94", "line 8", "line 9", "Landing gate",
+               "P5 line 5", "not landed", "bootstrap_sql ~wal",
+               "serve+REST", "not claimed"]:
+    check("design names %r" % needle, needle in design)
+for bad in ["placeholder has landed", "serve+REST passing",
+            "real LLM turn has run"]:
+    check("design avoids %r" % bad, bad not in design)
+
 print("%d checks, %d failures" % (count, len(fails)))
 for f in fails:
     print("FAIL", f)
