@@ -587,9 +587,27 @@ function cdpEvaluate(wsUrl, expression, timeoutMs) {
       // transport failure like a stall: name it, retry until
       // the deadline, keep the cause for the refusal.
       if (msg.error) {
-        transport("CDP evaluate protocol error " +
-          describeValue(msg.error.code) + ": " +
-          describeValue(msg.error.message));
+        // The error value itself can be malformed: a wrong
+        // listener answering a bare string (or an array, or
+        // an object with no message) used to report
+        // "protocol error undefined: undefined" -- the retry
+        // happened but the cause it sent was dropped, so CI
+        // could not tell what refused the evaluate (red
+        // probe 2027-01-01: error "target went away" refused
+        // unnamed). Real Chrome's error is an object carrying
+        // a numeric code and a message string; anything else
+        // is named malformed with the value carried.
+        const err = msg.error;
+        if (typeof err !== "object" || Array.isArray(err) ||
+            typeof err.code !== "number" ||
+            typeof err.message !== "string" ||
+            err.message.length === 0)
+          transport("CDP evaluate malformed protocol error: " +
+            describeValue(err));
+        else
+          transport("CDP evaluate protocol error " +
+            describeValue(err.code) + ": " +
+            describeValue(err.message));
         try { ws.close(); } catch { /* verdict stands */ }
         return;
       }
