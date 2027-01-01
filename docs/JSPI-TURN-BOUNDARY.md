@@ -363,3 +363,65 @@ with the request shape as body, then fetch_read until 0,
 splitting frames on blank lines; segment B tool_calls and
 segment C tool-result close the loop. fetch_close(abort=0)
 after [DONE]; abort=1 is the interrupt path.
+
+## JSPI-4: desensitized mock SSE fixture (reconciled to 194)
+
+Files: docs/JSPI-FIXTURE-SSE.txt (segments A-D) and
+docs/JSPI-FIXTURE-REQUEST.json (request shape). All content is
+synthetic; no system prompt, credential, or real conversation
+text is included. Reconciled read-only against ococ 194
+(054bc18c) lib/provider_openai.ml and lib/tool_wire.ml.
+
+Request side (what the drain sends, what the mock must accept):
+POST to base + /chat/completions (provider_openai path),
+stream true, and stream_options.include_usage true when
+stream_usage is on, so a usage frame may arrive after the
+finish frame with choices empty. Messages: system then user;
+the tool round replays assistant with content null when text
+is empty beside tool_calls (id, type function, function name
+and arguments as a JSON string), then a role tool message
+carrying tool_call_id and the tool output text. The tools
+list in the fixture names the 194 model-facing set (edit,
+glob, grep, question, read, shell, skill, subagent, webfetch,
+websearch, write, execute, patch, todowrite); descriptions
+and schemas are placeholders, not wire copies.
+
+Response side (what the 194 parser requires):
+- Frames are data: lines separated by blank lines; the host
+  may chunk bytes arbitrarily, line splitting stays in WASM
+  (JSPI-3). [DONE] ends the step.
+- A finish_reason must arrive before [DONE]; the parser
+  defaults require_finish_reason true and errors
+  incomplete-stream otherwise. Segment D therefore carries
+  finish_reason tool_calls even though it is a negative case.
+- Empty delta.content is ignored; text opens on first
+  non-empty content. Tool call deltas key by index: first
+  frame carries id, type, function.name and an arguments
+  prefix, later frames append arguments text; the fixture
+  splits the read arguments across two frames mid-string.
+  A tool call still missing id or name at finish is an
+  invalid-output error, and non-empty tool content after
+  the finish reason is likewise an error, so the mock must
+  not emit either shape except as a deliberate error case.
+- An error object frame (error.message, error.code) is the
+  provider-error shape; not in the fixture, reserved for the
+  retry-delay case (JSPI-2 item 4).
+
+Segments: A text turn (stop), B read tool_calls turn (host
+places mock-fixture.txt with one line MOCK_TOOL_OK in the
+working directory; read settles synchronously on OPFS and
+returns the line-number-prefixed text), C final text turn
+after the tool result (stop), D negative shell tool_calls
+turn: shell is loud-unavailable in the browser (JSPI-2), so
+D must settle as an unavailable tool result or a loud error,
+never hang and never fake success. B deliberately uses read,
+not shell, so the first mock turn can close the loop.
+
+Mechanical check 2027-01-01: 4 segments, 19 JSON frames all
+parse, every segment has finish_reason before [DONE], tool
+arguments concatenate to valid JSON, and reassembly under
+random 1-17 byte host chunking reproduces the exact frames.
+This validates the fixture shape only; a real LLM turn has
+still not run in the browser build.
+
+All four JSPI items are now delivered. Next: G7/no-spawn.

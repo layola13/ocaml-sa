@@ -17,12 +17,13 @@ data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798
 
 data: [DONE]
 
-## 段 B tool_calls 轮（finish_reason=tool_calls，arguments 分两帧拼）
+## 段 B tool_calls 轮（finish_reason=tool_calls，arguments 分两帧拼；工具用 read，
+# OPFS 上同步可跑，host 须先在工作目录放 mock-fixture.txt，内容一行 MOCK_TOOL_OK）
 data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
 
-data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_mock_1", "type": "function", "function": {"name": "shell", "arguments": ""}}]}, "finish_reason": null}]}
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_mock_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"mock-"}}]}, "finish_reason": null}]}
 
-data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"command\": \"echo MOCK_TOOL_OK\", \"description\": \"echo marker\"}"}}]}, "finish_reason": null}]}
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "fixture.txt\"}"}}]}, "finish_reason": null}]}
 
 data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
 
@@ -40,5 +41,15 @@ data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798
 data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
 
 data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+data: [DONE]
+
+## 段 D 负例 shell 轮（finish_reason=tool_calls；浏览器无子进程，预期响亮
+# unavailable settle 并回喂模型或报错，绝不挂死，见 JSPI-2）
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_mock_2", "type": "function", "function": {"name": "shell", "arguments": "{\"command\": \"echo MOCK_TOOL_OK\"}"}}]}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1798770000, "model": "mock-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
 
 data: [DONE]
