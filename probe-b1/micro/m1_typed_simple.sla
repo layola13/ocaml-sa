@@ -1,0 +1,4 @@
+@rattle_compat;
+macro_rules! m { ($y:ident) => { fn g($y: f64) -> f64 { $y + 1.0 } }; }
+m!(x);
+fn main() -> i32 { if g(41.0) == 42.0 { return 42; }; return 1; }

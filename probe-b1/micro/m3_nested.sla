@@ -1,0 +1,4 @@
+@rattle_compat;
+fn main() -> i32 {
+  #[inline(never)] fn far(x: f64, y: f64) -> f64 { x + y }
+  if far(40.0, 2.0) == 42.0 { return 42; }; return 1; }

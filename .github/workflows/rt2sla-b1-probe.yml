@@ -99,6 +99,22 @@ jobs:
           grep -i 'typed param\|specifier in transcriber' "$B/logs/test_sla.log" || true
           tail -5 "$B/logs/test_sla.log"
 
+      - name: micro probes frontend build run 42
+        run: |
+          set +e
+          set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          mkdir -p "$B/micro"
+          for f in probe-b1/micro/*.sla; do
+            name=$(basename "$f" .sla)
+            cp "$f" "$B/micro/$name.sla"
+            "$B/sla/_build/default/bin/main.exe" build "$B/micro/$name.sla" --dump-sa -o "$B/micro/$name.bin" > "$B/logs/micro-$name.log" 2>&1
+            echo "MICRO_${name}_BUILD_RC=$?" >> "$B/readings.env"
+            cat "$B/logs/micro-$name.log"
+            timeout 30 "$B/micro/$name.bin" > "$B/logs/micro-$name.out" 2>&1
+            echo "MICRO_${name}_RUN_RC=$?" >> "$B/readings.env"
+          done
+
       - name: rattle prebuilt + std prebuilt
         run: |
           set -euo pipefail
@@ -225,6 +241,12 @@ jobs:
                    BUILD_rt2sla_rt_RC BUILD_assemble_rt_RC BUILD_sa_utf8_RC SART_BUILD_RC; do
             v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
             echo "$k=$v"; [ "$v" = "0" ] || fail=1
+          done
+          for name in m1_typed_simple m2_by_call m3_nested m4_by_call_far; do
+            v=$(grep "^MICRO_${name}_BUILD_RC=" "$B/readings.env" | tail -1 | cut -d= -f2)
+            echo "MICRO_${name}_BUILD_RC=$v"; [ "$v" = "0" ] || fail=1
+            v=$(grep "^MICRO_${name}_RUN_RC=" "$B/readings.env" | tail -1 | cut -d= -f2)
+            echo "MICRO_${name}_RUN_RC=$v"; [ "$v" = "42" ] || fail=1
           done
           for name in conv_real math_int_probe num_probe; do
             for suf in ORACLE_BUILD_RC ORACLE_RUN_RC ORACLE_VS_STORED_CMP \

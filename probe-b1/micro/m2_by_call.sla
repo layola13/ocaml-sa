@@ -1,0 +1,7 @@
+@rattle_compat;
+macro_rules! by_call { ($($f:ident($($y:ident)?)),*) => {$(
+  pub fn $f(self $(, $y: f64)*) -> f64 { self.0 $(+ $y)* } )*}; }
+struct S(pub f64);
+impl S { by_call!(a(), b(x)); }
+fn main() -> i32 { let s = S(40.0);
+  if s.a() + s.b(2.0) == 42.0 { return 42; }; return 1; }
