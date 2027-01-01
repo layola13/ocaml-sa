@@ -269,7 +269,11 @@ async function waitForPort(userDataDir, child, deadline, chromeErr) {
 // browser-path and query entries first, good third, refusal
 // at 3000ms, good hits 0). Bad entries land in the same named
 // lastBadWsUrl refusal, the named service is never dialed,
-// and a later well-formed list still recovers the gate.
+// and a later well-formed list still recovers the gate. A
+// non-string value was still skipped unrecorded, so a list
+// naming nothing else refused unnamed (red probe 2027-01-01:
+// webSocketDebuggerUrl 12345); bad entries are now recorded
+// whatever their type.
 function dialableWsUrl(v, port) {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
@@ -293,6 +297,7 @@ function dialableWsUrl(v, port) {
 async function pageTarget(port, deadline, child, chromeErr,
     preferWsUrl = null, pageUrl = null) {
   let lastBadWsUrl = null;
+  let hasBadWsUrl = false;
   let lastListCause = null;
   while (Date.now() < deadline) {
     const death = childDeath(child);
@@ -445,8 +450,17 @@ async function pageTarget(port, deadline, child, chromeErr,
             }
             // Skip the bad entry, keep looking in this list
             // and in later polls: the list may still settle.
-            if (typeof t.webSocketDebuggerUrl === "string")
-              lastBadWsUrl = t.webSocketDebuggerUrl;
+            // Record it whatever its type: a non-string value
+            // (a number, null, missing) used to be skipped
+            // unrecorded, so a list naming nothing else
+            // refused as a bare "no page target" with the
+            // wrong listener never named (red probe
+            // 2027-01-01: webSocketDebuggerUrl 12345, refusal
+            // unnamed). hasBadWsUrl carries the null/missing
+            // shapes the value alone cannot distinguish from
+            // no bad entry seen.
+            lastBadWsUrl = t.webSocketDebuggerUrl;
+            hasBadWsUrl = true;
           }
           if (probeDialable !== null) return probeDialable;
           if (preferDialable !== null) return preferDialable;
@@ -463,7 +477,7 @@ async function pageTarget(port, deadline, child, chromeErr,
     (lastListCause !== null
       ? "; last /json/list reply was " + lastListCause
       : "") +
-    (lastBadWsUrl !== null
+    (hasBadWsUrl
       ? "; last page target had invalid " +
         "webSocketDebuggerUrl " + describeValue(lastBadWsUrl)
       : "") +
