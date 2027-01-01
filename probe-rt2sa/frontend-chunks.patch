@@ -1,0 +1,78 @@
+diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
+index 4819a0d..a74232f 100644
+--- a/lib/sla/sla_parser.ml
++++ b/lib/sla/sla_parser.ml
+@@ -2553,7 +2561,7 @@ and parse_field_inits st ~allow_update =
+         expect_sym st Sla_lexer.R_brace "'}' after struct update"
+     | _ ->
+         let fspan = span st in
+-        let name = expect_ident st "a field name" in
++        let name = expect_name st "a field name" in
+         (* slabob P0-H: field shorthand [P { x, y }] is
+            [P { x: x, y: y }] (Rattle/Rust). *)
+         let value =
+@@ -3813,7 +3821,7 @@ and parse_ext_pat_atom st =
+                           every field)"
+                    | _ ->
+                        let _field =
+-                         expect_ident st "a variant field name"
++                         expect_name st "a variant field name"
+                        in
+                        let p =
+                          if accept_sym st Sla_lexer.Colon then
+@@ -3840,7 +3848,14 @@ and parse_ext_pat_atom st =
+              maybe_range (lit_expr ())
+            else if
+              String.length name > 0
+-             && name.[0] >= 'A' && name.[0] <= 'Z'
++             && ((name.[0] >= 'A' && name.[0] <= 'Z')
++                 || (st.rattle_compat
++                     && (try
++                           ignore
++                             (Sla_const_eval.eval_const_name
++                                st.const_env ~home:[] (span st) name);
++                           true
++                         with Sla_const_eval.Not_const _ -> false)))
+            then
+              (* uppercase: const pattern (JOIN, OP_EQ..=OP_GE);
+                 a bare unit variant name also lands here and
+@@ -7213,7 +7433,7 @@ let parse_aggregate_decl st is_union =
+         loop ()
+     | _ ->
+         ignore (accept_kw st "pub");
+-        let fname = expect_ident st "a field name" in
++        let fname = expect_name st "a field name" in
+         expect_sym st Sla_lexer.Colon "':' after field name";
+         (match written_char_depth st with
+          | Some depth -> Hashtbl.replace char_field_names (sname, fname) depth
+@@ -8689,6 +8958,30 @@ let parse_derive_decl st =
+   ignore (accept_sym st Sla_lexer.R_bracket);
+   if !raw_names = [] then
+     err st "@derive() with no derive name is not in the sla unit 21 S4d subset";
++  (* Stacked attributes after #[derive(...)] (bob fall.rt:
++     #[derive(Clone, Copy)] #[repr(C)] struct Body).  Layout
++     attrs are not modelled; skip balanced #[...] groups. *)
++  let rec skip_attrs () =
++    match kind st with
++    | Sla_lexer.Symbol Sla_lexer.Hash ->
++        advance st;
++        if accept_sym st Sla_lexer.L_bracket then begin
++          let depth = ref 1 in
++          while !depth > 0 do
++            match kind st with
++            | Sla_lexer.Symbol Sla_lexer.L_bracket ->
++                incr depth; advance st
++            | Sla_lexer.Symbol Sla_lexer.R_bracket ->
++                decr depth; advance st
++            | Sla_lexer.Eof ->
++                err st "unterminated attribute after @derive(...)"
++            | _ -> advance st
++          done;
++          skip_attrs ()
++        end
++    | _ -> ()
++  in
++  skip_attrs ();
+   ignore (accept_kw st "pub");
+   let names =
+     (* S4c app bodies spell it @derive(copy): a sole lowercase

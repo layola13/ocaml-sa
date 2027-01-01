@@ -1,0 +1,300 @@
+diff --git a/lib/sla/sla_parser.ml b/lib/sla/sla_parser.ml
+index 90ff23ed..1d843e8f 100644
+--- a/lib/sla/sla_parser.ml
++++ b/lib/sla/sla_parser.ml
+@@ -5199,6 +5199,208 @@ and parse_block st =
+                { sdesc = Expr_stmt match_expr; sspan = sp }
+                :: saved_stmts;
+              tail := None)
++    | Sla_lexer.Keyword "fn" when st.rattle_compat ->
++        (* rt2sa B1 follow-on: a nested [fn] item in a block
++           (bob real.rt by_call transcriber expands to a method
++           whose body holds [#[inline(never)] fn far(...)];
++           the translator hoists source-level nested fns but
++           cannot reach inside a macro transcriber).  A nested
++           fn captures nothing in Rattle/Rust, so it desugars
++           to an immutable let-bound closure with the same
++           typed parameters and block body.  Shapes the
++           desugar cannot preserve reject loudly: generics,
++           pattern/self parameters, contract clauses, and a
++           body containing [return]/[break]/[continue] or a
++           recursive call (token scan of the body; a nested
++           item inside the body with those tokens also
++           rejects, which is loud rather than wrong).  Use
++           before the definition point is not modelled (the
++           binding scopes from here, like [let]). *)
++        let sp = span st in
++        advance st;
++        let name = expect_name st "a nested function name" in
++        if kind st = Sla_lexer.Symbol Sla_lexer.Less_than then
++          err st
++            (Printf.sprintf
++               "generic nested fn '%s' is not in the slabob subset"
++               name);
++        expect_sym st Sla_lexer.L_paren
++          "'(' after nested fn name";
++        let rec params acc =
++          match kind st with
++          | Sla_lexer.Symbol Sla_lexer.R_paren ->
++              advance st; List.rev acc
++          | _ ->
++              ignore (accept_kw st "mut");
++              let pspan = span st in
++              let cpname =
++                expect_ident st "a nested fn parameter name"
++              in
++              expect_sym st Sla_lexer.Colon
++                "':' after nested fn parameter name";
++              let cpty = Some (parse_ty st) in
++              let acc = ({ cpname; cpty }, pspan) :: acc in
++              if accept_sym st Sla_lexer.Comma then params acc
++              else begin
++                expect_sym st Sla_lexer.R_paren
++                  "')' after nested fn parameters";
++                List.rev acc
++              end
++        in
++        let cparams_spans = params [] in
++        (* Macro hygiene for duplicate parameter names (bob
++           by_call!(atan2(x)) expands the transcriber
++           [fn far(x: f64, $y: f64)] to [far(x: f64, x: f64)]:
++           the definition-site [x] and the invocation-site [x]
++           are different identifiers in Rattle/Rust, and the
++           body [x.atan2(x)] reads each from its own site).
++           Expansion stamps every transcriber-literal token
++           with the invocation span [sp] and captured tokens
++           keep their own spans, so a duplicate name with
++           exactly one [sp]-stamped parameter renames that
++           parameter and its [sp]-stamped body references
++           (not field/method positions) to a fresh name.
++           Any other duplicate is a loud error, matching the
++           source-language duplicate-parameter rule. *)
++        let cparams =
++          List.map
++            (fun ((p : closure_param), pspan) ->
++               let dups =
++                 List.filter
++                   (fun ((q : closure_param), _) ->
++                      q.cpname = p.cpname)
++                   cparams_spans
++               in
++               if List.length dups <= 1 then p
++               else if
++                 pspan = sp
++                 && List.length
++                      (List.filter (fun (_, s) -> s = sp) dups)
++                    = 1
++               then begin
++                 let fresh =
++                   Printf.sprintf "__slabob_nested_%d_%s"
++                     sp.Sla_error.start p.cpname
++                 in
++                 (* rename [sp]-stamped body references: scan
++                    to the body brace, then its balanced extent *)
++                 let n = Array.length st.toks in
++                 let rec find_body i =
++                   if i >= n then n
++                   else if
++                     st.toks.(i).Sla_lexer.kind
++                     = Sla_lexer.Symbol Sla_lexer.L_brace
++                   then i
++                   else find_body (i + 1)
++                 in
++                 let b0 = find_body st.pos in
++                 let rec extent i depth =
++                   if i >= n then n
++                   else
++                     match st.toks.(i).Sla_lexer.kind with
++                     | Sla_lexer.Symbol Sla_lexer.L_brace ->
++                         extent (i + 1) (depth + 1)
++                     | Sla_lexer.Symbol Sla_lexer.R_brace ->
++                         if depth = 1 then i + 1
++                         else extent (i + 1) (depth - 1)
++                     | _ -> extent (i + 1) depth
++                 in
++                 let b1 = extent b0 0 in
++                 for i = b0 to b1 - 1 do
++                   let t = st.toks.(i) in
++                   if
++                     t.Sla_lexer.kind = Sla_lexer.Ident p.cpname
++                     && t.Sla_lexer.span = sp
++                     && (i = 0
++                         || (st.toks.(i - 1).Sla_lexer.kind
++                             <> Sla_lexer.Symbol Sla_lexer.Dot
++                             && st.toks.(i - 1).Sla_lexer.kind
++                                <> Sla_lexer.Symbol
++                                     Sla_lexer.Double_colon))
++                   then
++                     st.toks.(i) <-
++                       { t with
++                         Sla_lexer.kind = Sla_lexer.Ident fresh;
++                         lexeme = fresh }
++                 done;
++                 { p with cpname = fresh }
++               end
++               else if
++                 List.exists (fun (_, s) -> s = sp) dups
++                 && pspan <> sp
++                 && List.length
++                      (List.filter (fun (_, s) -> s = sp) dups)
++                    = 1
++               then p
++               else
++                 err st
++                   (Printf.sprintf
++                      "nested fn '%s' has duplicate parameter \
++                       '%s'"
++                      name p.cpname))
++            cparams_spans
++        in
++        let ret_ty =
++          if accept_sym st Sla_lexer.Arrow then parse_ty st
++          else Prim Sa_types.Void
++        in
++        (match kind st with
++         | Sla_lexer.Ident ("ensures" | "requires") ->
++             err st
++               (Printf.sprintf
++                  "nested fn '%s' with a contract clause is not \
++                   in the slabob subset"
++                  name)
++         | _ -> ());
++        let body_start = st.pos in
++        let body = parse_block st in
++        for i = body_start to st.pos - 1 do
++          match st.toks.(i).Sla_lexer.kind with
++          | Sla_lexer.Keyword ("return" | "break" | "continue") ->
++              err st
++                (Printf.sprintf
++                   "nested fn '%s' body contains \
++                    return/break/continue, which the closure \
++                    desugar cannot preserve"
++                   name)
++          | Sla_lexer.Ident n
++            when n = name && i + 1 < st.pos
++                 && st.toks.(i + 1).Sla_lexer.kind
++                    = Sla_lexer.Symbol Sla_lexer.L_paren
++                 && (i = body_start
++                     || (st.toks.(i - 1).Sla_lexer.kind
++                         <> Sla_lexer.Symbol Sla_lexer.Dot
++                         && st.toks.(i - 1).Sla_lexer.kind
++                            <> Sla_lexer.Symbol
++                                 Sla_lexer.Double_colon)) ->
++              err st
++                (Printf.sprintf
++                   "recursive nested fn '%s' is not in the \
++                    slabob subset"
++                   name)
++          | _ -> ()
++        done;
++        if ret_ty <> Prim Sa_types.Void && body.tail = None then
++          err st
++            (Printf.sprintf
++               "nested fn '%s' declares a return type but its \
++                body has no tail expression"
++               name);
++        let closure =
++          { edesc =
++              Closure
++                ( cparams,
++                  { edesc =
++                      If_expr
++                        ( { edesc = Bool_lit true; espan = sp },
++                          body, None );
++                    espan = sp } );
++            espan = sp }
++        in
++        stmts :=
++          { sdesc = Let_const (name, None, closure); sspan = sp }
++          :: !stmts;
++        loop ()
+     | Sla_lexer.Keyword ("let" | "const") ->
+         stmts := List.rev_append (parse_let st) !stmts; loop ()
+     | Sla_lexer.Keyword "return" ->
+@@ -10651,9 +10853,31 @@ let rec mr_parse_elems ~matcher ~mname span toks =
+                            be followed by *, + or ?"
+                           mname)))
+        | { Sla_lexer.kind = Sla_lexer.Ident name; _ }
+-         :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Colon; _ }
+-         :: { Sla_lexer.kind = Sla_lexer.Ident frag; _ } :: rest2 ->
+-           if not matcher then
++         :: ({ Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Colon; _ }
++             as colon_tok)
++         :: ({ Sla_lexer.kind = Sla_lexer.Ident frag; _ } as frag_tok)
++            :: rest2 ->
++           (* B1 (rt2sa conv/real by_call): in the transcriber,
++              [$y: f64] / [$y: Real] is a typed parameter whose name
++              is the metavar, not a fragment specifier -- specifiers
++              exist only in the matcher (Rust macro_rules!; sala
++              09_rust_compare/04_macros fragment types are matcher
++              side).  A following ident that is a known specifier
++              name stays the loud error below; any other ident is
++              the head of a type, emitted as literal tokens after
++              the metavar so [$(, $y: Vec<T>)*] and friends parse
++              as ordinary transcriber tokens. *)
++           if
++             (not matcher)
++             && not
++                  (List.mem frag
++                     [ "expr"; "ty"; "ident"; "literal"; "tt"; "pat";
++                       "pat_param"; "stmt"; "block"; "item"; "meta";
++                       "lifetime"; "vis" ])
++           then
++             Mr_var (name, None) :: Mr_lit colon_tok :: Mr_lit frag_tok
++             :: mr_parse_elems ~matcher ~mname span rest2
++           else if not matcher then
+              mr_err span
+                (Printf.sprintf
+                   "macro_rules! %s: fragment specifier $%s:%s in the \
+diff --git a/test/test_sla.ml b/test/test_sla.ml
+index 340ee995..3bd56a24 100644
+--- a/test/test_sla.ml
++++ b/test/test_sla.ml
+@@ -9638,6 +9638,47 @@ let test_slabob_rattle () =
+      fn main() -> i32 { let mut s = 38; put!(s, 1, 1); \
+        return s + choose!(two); }"
+     42;
++  (* rt2sa B1: transcriber typed parameter [$y: f64] (bob real.rt
++     by_call shape, translator ?->* form) is a parameter name
++     metavar plus type tokens, not a fragment specifier. *)
++  expect_run "slabob macro_rules transcriber typed param exit42"
++    "@rattle_compat; \
++     macro_rules! by_call { ($($f:ident($($y:ident)?)),*) => {$( \
++       pub fn $f(self $(, $y: f64)*) -> f64 { self.0 $(+ $y)* } )*}; } \
++     struct S(pub f64); \
++     impl S { by_call!(a(), b(x)); } \
++     fn main() -> i32 { let s = S(40.0); \
++       if s.a() == 40.0 && s.b(2.0) == 42.0 { return 42; }; return 1; }"
++    42;
++  (* rt2sa B1 follow-on: nested fn in a block (by_call far shape)
++     desugars to a let-bound closure; return/recursion reject. *)
++  expect_run "slabob nested fn typed params exit42"
++    "@rattle_compat; \
++     fn main() -> i32 { \
++       #[inline(never)] fn far(x: f64, y: f64) -> f64 { x + y } \
++       if far(40.0, 2.0) == 42.0 { return 42; }; return 1; }"
++    42;
++  expect_run "slabob macro by_call nested far exit42"
++    "@rattle_compat; \
++     macro_rules! by_call { ($($f:ident($($y:ident)?)),*) => {$( \
++       pub fn $f(self $(, $y: f64)*) -> f64 { \
++         #[inline(never)] fn far(x: f64 $(, $y: f64)*) -> f64 { \
++           x $(+ $y)* } \
++         far(self.0 $(, $y)*) } )*}; } \
++     struct S(pub f64); \
++     impl S { by_call!(a(), b(x)); } \
++     fn main() -> i32 { let s = S(40.0); \
++       if s.a() == 40.0 && s.b(2.0) == 42.0 { return 42; }; return 1; }"
++    42;
++  expect_sla_error "slabob nested fn return rejected"
++    "@rattle_compat; \
++     fn main() -> i32 { fn far(x: i32) -> i32 { return x; } \
++       return far(42); }"
++    "closure desugar cannot preserve";
++  expect_sla_error "slabob macro specifier in transcriber rejected"
++    "macro_rules! m { ($v:expr) => { $v:expr }; } \
++     fn main() -> i32 { return m!(42); }"
++    "fragment specifier $v:expr in the transcriber";
+   (* slabob P0-F: w! is a builtin stub now; a truly unknown
+      macro still rejects loudly. *)
+   expect_sla_error "slabob unknown macro rejected"

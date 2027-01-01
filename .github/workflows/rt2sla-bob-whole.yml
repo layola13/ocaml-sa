@@ -1,0 +1,378 @@
+# rt2sla whole-bob CI (DRAFT, chunks shard8 2027-01-01; NOT pushed).
+# Supersedes work/full/shard8/rt2sla-bob-probe.yml: assemble.sh prereq is
+# gone (assemble_rt now exists), translator is 11,078 lines, frontend
+# needs the three local patches, regression fixtures are pinned.
+# Host: layola13/ocaml-sa probe branch (probe/sart-whole-20270101 shape,
+# sla-gate workflow pattern, ci-gate-2/ci-b1-3 readings), tag trigger only.
+# Pins: sla-frontend 37e8404 + patches, sart cc0653a (layola13/ocaml-sci),
+# rattle prebuilt 3237c1496 + stdlib from anthropics/rattle library,
+# bob Bndrwe/bob 7f6ec91 (31 files/38,332 lines excl. main.rt).
+# No proof anywhere (--unproved). No Python of ours; the only .py is
+# sart's own scripts/sart_build.py, inherited from the sla-gate pattern.
+#
+# INTEGRATOR PREREQUISITES on the probe branch (fail loud, never skip):
+#   probe-rt2sa/main.rt assemble.rt sa_utf8.rt   rt2sla_rt/ sources
+#   probe-rt2sa/frontend-consteval.patch         apply order = ci-b1-3:
+#   probe-rt2sa/frontend-clusters.patch          consteval, clusters, b1
+#   probe-rt2sa/frontend-b1.patch
+#   probe-rt2sa/compare94/compare.sh + corpus    work/rt_shard2/compare.sh
+#     + hello*.rt shard1..8/*.rt (94) + rt2sla    OCaml baseline binary
+#   probe-rt2sa/hello2.rt accept.rt              regression fixtures
+# Until those land this workflow is a draft only. Do not push from shard8.
+name: rt2sla-bob-whole
+
+on:
+  push:
+    tags: ["rt2sla-bob-whole-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rt2sla-bob-whole
+  cancel-in-progress: false
+
+env:
+  SLA_SHA: 37e84042bb4f5937682bed66d40e12015b7ff80a
+  SART_SHA: cc0653a24a95719e83ccb58dcd70f3b674ed0352
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_TAR_SHA256: 5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc
+  BOB_SHA: 7f6ec91789a6b6bdeeca2f5eba9dc5691e41cf2f
+  ACCEPT_STDOUT_SHA256: 07c6d8f2d220de613254debc8ce3efaef85e34561a00e12340f858101aa7b881
+
+jobs:
+  bob-whole:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: machine readings + prerequisite check (loud)
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"; free -m; df -h . "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/gate/logs"
+          echo "PROBE_SHA=$(git rev-parse HEAD)" > "$RUNNER_TEMP/gate/readings.env"
+          for f in probe-rt2sa/main.rt probe-rt2sa/assemble.rt \
+                   probe-rt2sa/sa_utf8.rt probe-rt2sa/frontend-consteval.patch \
+                   probe-rt2sa/frontend-clusters.patch probe-rt2sa/frontend-b1.patch probe-rt2sa/frontend-chunks.patch \
+                   probe-rt2sa/hello2.rt probe-rt2sa/accept.rt; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING_PREREQ=$f" >> "$RUNNER_TEMP/gate/readings.env"
+              echo "missing integrator prerequisite: $f" >&2; exit 2
+            fi
+          done
+          sha256sum probe-rt2sa/main.rt probe-rt2sa/assemble.rt \
+            probe-rt2sa/sa_utf8.rt probe-rt2sa/frontend-*.patch \
+            >> "$RUNNER_TEMP/gate/logs/prereq-sha256.txt"
+
+      - name: install OCaml 4.14.1, dune
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ocaml libcompiler-libs-ocaml-dev \
+            libstdlib-ocaml-dev ocaml-dune binutils git curl xz-utils time
+          test "$(ocamlc -version)" = "4.14.1"
+
+      - name: clone bob (pinned) + census
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/Bndrwe/bob.git "$B/bob"
+          git -C "$B/bob" checkout "$BOB_SHA"
+          test "$(git -C "$B/bob" rev-parse HEAD)" = "$BOB_SHA"
+          echo "BOB_FILES=$(ls "$B/bob/src"/*.rt "$B/bob/src/render/draw.rt" | wc -l)" >> "$B/readings.env"
+          echo "BOB_LINES=$(cat "$B/bob/src"/*.rt "$B/bob/src/render/draw.rt" | wc -l)" >> "$B/readings.env"
+
+      - name: sla-frontend 37e8404 + 3 patches, dune build, test_sla
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/sla"
+          git -C "$B/sla" checkout "$SLA_SHA"
+          for p in frontend-consteval frontend-clusters frontend-b1 frontend-chunks; do
+            git -C "$B/sla" apply --check "$GITHUB_WORKSPACE/probe-rt2sa/$p.patch"
+            echo "APPLY_CHECK_$p=$?" >> "$B/readings.env"
+            git -C "$B/sla" apply "$GITHUB_WORKSPACE/probe-rt2sa/$p.patch"
+            echo "APPLY_$p=$?" >> "$B/readings.env"
+          done
+          start=$(date +%s)
+          (cd "$B/sla" && dune build -j 2) > "$B/logs/dune-build.log" 2>&1
+          echo "DUNE_BUILD_RC=$?" >> "$B/readings.env"
+          echo "DUNE_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          test -x "$B/sla/_build/default/bin/main.exe"
+          start=$(date +%s)
+          timeout 900 "$B/sla/_build/default/test/test_sla.exe" \
+            > "$B/logs/test_sla.log" 2>&1
+          echo "test_sla_RC=$?" >> "$B/readings.env"
+          echo "test_sla_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          grep -E 'passed|failed' "$B/logs/test_sla.log" | tail -1 \
+            | sed 's/^/TEST_SLA_COUNT=/' >> "$B/readings.env" || true
+
+      - name: rattle prebuilt + stdlib prebuilt
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          curl -fsSL -o "$B/rattle.tar.gz" \
+            https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/rattle-3237c1496-x86_64-linux.tar.gz
+          echo "$RATTLE_TAR_SHA256  $B/rattle.tar.gz" | sha256sum -c -
+          mkdir -p "$B/rattle" && tar -xzf "$B/rattle.tar.gz" -C "$B/rattle"
+          RATTLE_BIN=$(find "$B/rattle" -maxdepth 2 -name rattle -type f | head -1)
+          chmod +x "$RATTLE_BIN"
+          echo "RATTLE_BIN=$RATTLE_BIN" >> "$GITHUB_ENV"
+          git clone --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$B/rattle-src"
+          git -C "$B/rattle-src" sparse-checkout set rattle/library
+          git -C "$B/rattle-src" checkout "$RATTLE_SHA"
+          mkdir -p "$B/pre_std"
+          cp scripts/sart_stdlib.sh "$B/pre_std/build_stdlib.sh"
+          (cd "$B/pre_std" && RATTLE="$RATTLE_BIN" LIB="$B/rattle-src/rattle/library" \
+            bash build_stdlib.sh > "$B/logs/stdlib.log" 2>&1)
+
+      - name: build sart cc0653a
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/gate"
+          git clone --filter=blob:none https://github.com/layola13/ocaml-sci.git "$B/ocaml-sci"
+          git -C "$B/ocaml-sci" checkout "$SART_SHA"
+          mkdir -p "$B/sart-build"
+          cp -r "$B/ocaml-sci/sart/canonical/src" "$B/sart-build/src"
+          SART_BUILD_DIR="$B/sart-build" SART_SRC="$B/sart-build/src" \
+          PRE_STD="$B/pre_std" RATTLE_BIN="$RATTLE_BIN" \
+            python3 scripts/sart_build.py cold > "$B/logs/sart-build.log" 2>&1
+          test -x "$B/sart-build/bin/sa-cold"
+          echo "SA_COLD_BYTES=$(wc -c < "$B/sart-build/bin/sa-cold")" >> "$B/readings.env"
+
+      - name: build translator trio (rt2sla_rt + assemble_rt + sa_utf8)
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"; P="$B/pre_std"
+          build_one() { # name source -- shape of rt2sla_rt/build.sh
+            "$RATTLE_BIN" build --crate-name "$1" --output "$B/$1" --unproved \
+              --library-crates core,os,global,access,alloc,heap,std \
+              core="$P/core.rti" os="$P/os.rti,core" global="$P/global.rti,core" \
+              access="$P/access.rti,core,os" alloc="$P/alloc.rti,core,global" \
+              heap="$P/heap.rti,core,access,os" \
+              std="$P/std.rti,core,access,alloc,global,heap,os" \
+              "$1=$GITHUB_WORKSPACE/probe-rt2sa/$2,core,os,global,access,alloc,heap,std"
+          }
+          build_one rt2sla_rt main.rt     > "$B/logs/build-rt2sla_rt.log" 2>&1
+          echo "BUILD_rt2sla_rt_RC=$?" >> "$B/readings.env"
+          build_one assemble_rt assemble.rt > "$B/logs/build-assemble_rt.log" 2>&1
+          echo "BUILD_assemble_rt_RC=$?" >> "$B/readings.env"
+          build_one sa_utf8 sa_utf8.rt    > "$B/logs/build-sa_utf8.log" 2>&1
+          echo "BUILD_sa_utf8_RC=$?" >> "$B/readings.env"
+
+      - name: regression gate (hello2 both modes + accept oracle)
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"; P="$B/pre_std"; L="$B/logs"
+          # chain helper: assemble(--p0 only) -> translate -> frontend
+          # --dump-sa -> sa_utf8(--p0 only) -> sart build-asm -> as/ld.
+          # Mirrors rt2sa.sh; keep in sync when rt2sa.sh changes.
+          chain() { # p0(0|1) in.rt out_bin tag
+            local p0=$1 in=$2 out=$3 tag=$4 base=${2%.rt}
+            if [ "$p0" = 1 ]; then
+              "$B/assemble_rt" "$in" "$base.assembled.rt" >>"$L/$tag.log" 2>&1 || return 11
+              "$B/rt2sla_rt" "$base.assembled.rt" "$base.sla" --p0 >>"$L/$tag.log" 2>&1 || return 12
+            else
+              "$B/rt2sla_rt" "$in" "$base.sla" >>"$L/$tag.log" 2>&1 || return 12
+            fi
+            "$B/sla/_build/default/bin/main.exe" build "$base.sla" --dump-sa \
+              -o "$base.frontend_bin" >>"$L/$tag.log" 2>&1 || return 13
+            if [ "$p0" = 1 ]; then
+              "$B/sa_utf8" "$base.sa" "$base.sa.esc" >>"$L/$tag.log" 2>&1 || return 14
+              mv "$base.sa.esc" "$base.sa"
+            fi
+            "$B/sart-build/bin/sa-cold" build-asm "$base.sa" -o "$base.s" \
+              >>"$L/$tag.log" 2>&1 || return 15
+            as "$base.s" -o "$base.o" >>"$L/$tag.log" 2>&1 || return 16
+            ld "$base.o" -o "$out" >>"$L/$tag.log" 2>&1 || return 17
+          }
+          mkdir -p "$B/reg" && cp probe-rt2sa/hello2.rt probe-rt2sa/accept.rt "$B/reg/"
+          chain 0 "$B/reg/hello2.rt" "$B/reg/hello2_bin" hello2-default
+          echo "HELLO2_DEFAULT_CHAIN_RC=$?" >> "$B/readings.env"
+          "$B/reg/hello2_bin" > "$L/hello2-default.out" 2>&1
+          echo "HELLO2_DEFAULT_RUN_RC=$?" >> "$B/readings.env"
+          echo "HELLO2_DEFAULT_BYTES=$(wc -c < "$B/reg/hello2_bin")" >> "$B/readings.env"
+          chain 1 "$B/reg/hello2.rt" "$B/reg/hello2_p0_bin" hello2-p0
+          echo "HELLO2_P0_CHAIN_RC=$?" >> "$B/readings.env"
+          "$B/reg/hello2_p0_bin" > "$L/hello2-p0.out" 2>&1
+          echo "HELLO2_P0_RUN_RC=$?" >> "$B/readings.env"
+          echo "HELLO2_P0_BYTES=$(wc -c < "$B/reg/hello2_p0_bin")" >> "$B/readings.env"
+          chain 1 "$B/reg/accept.rt" "$B/reg/accept_bin" accept-chain
+          echo "ACCEPT_CHAIN_RC=$?" >> "$B/readings.env"
+          "$B/reg/accept_bin" > "$L/accept.chain.out" 2> "$L/accept.chain.err"
+          echo "ACCEPT_RUN_RC=$?" >> "$B/readings.env"
+          echo "ACCEPT_BYTES=$(wc -c < "$B/reg/accept_bin")" >> "$B/readings.env"
+          echo "ACCEPT_STDOUT_SHA256=$(sha256sum "$L/accept.chain.out" | cut -d' ' -f1)" >> "$B/readings.env"
+          # accept oracle: rattle-direct, byte-compare stdout+stderr+rc
+          "$RATTLE_BIN" build --crate-name accept --output "$B/reg/accept_oracle" \
+            --unproved --library-crates core,os,global,access,alloc,heap,std \
+            core="$P/core.rti" os="$P/os.rti,core" global="$P/global.rti,core" \
+            access="$P/access.rti,core,os" alloc="$P/alloc.rti,core,global" \
+            heap="$P/heap.rti,core,access,os" \
+            std="$P/std.rti,core,access,alloc,global,heap,os" \
+            accept="$B/reg/accept.rt,core,os,global,access,alloc,heap,std" \
+            > "$L/accept-oracle-build.log" 2>&1
+          echo "ACCEPT_ORACLE_BUILD_RC=$?" >> "$B/readings.env"
+          "$B/reg/accept_oracle" > "$L/accept.oracle.out" 2> "$L/accept.oracle.err"
+          echo "ACCEPT_ORACLE_RUN_RC=$?" >> "$B/readings.env"
+          cmp -s "$L/accept.chain.out" "$L/accept.oracle.out"
+          echo "ACCEPT_CHAIN_VS_ORACLE_CMP=$?" >> "$B/readings.env"
+
+      - name: whole bob chain (assemble -> translate --p0 -> frontend -> sa_utf8 -> sart)
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"; L="$B/logs"
+          # Per-stage, not chain(): whole-crate stage rc/wall/RSS are the
+          # readings. Input is the real crate root; assemble_rt inlines
+          # file mods + external kernel (../kernel/src/lib.rt), pool is
+          # dropped+counted by the translator (pool_dropped in counts).
+          start=$(date +%s)
+          timeout 900 /usr/bin/time -v "$B/assemble_rt" \
+            "$B/bob/src/main.rt" "$B/bob_all.assembled.rt" \
+            > "$L/bob-assemble.log" 2> "$L/bob-assemble.time"
+          echo "BOB_ASSEMBLE_RC=$?" >> "$B/readings.env"
+          echo "BOB_ASSEMBLE_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          cat "$L/bob-assemble.log"
+          grep -E 'Maximum resident|Elapsed' "$L/bob-assemble.time" || true
+          [ -f "$B/bob_all.assembled.rt" ] && {
+            echo "BOB_ASSEMBLED_LINES=$(wc -l < "$B/bob_all.assembled.rt")" >> "$B/readings.env"
+            echo "BOB_ASSEMBLED_BYTES=$(wc -c < "$B/bob_all.assembled.rt")" >> "$B/readings.env"; }
+          start=$(date +%s)
+          timeout 900 /usr/bin/time -v "$B/rt2sla_rt" \
+            "$B/bob_all.assembled.rt" "$B/bob_all.sla" --p0 \
+            > "$L/bob-translate.log" 2> "$L/bob-translate.time"
+          echo "BOB_TRANSLATE_RC=$?" >> "$B/readings.env"
+          echo "BOB_TRANSLATE_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          cat "$L/bob-translate.log"
+          grep -E 'Maximum resident|Elapsed' "$L/bob-translate.time" || true
+          [ -f "$B/bob_all.sla" ] && \
+            echo "BOB_SLA_BYTES=$(wc -c < "$B/bob_all.sla")" >> "$B/readings.env"
+          start=$(date +%s)
+          timeout 1800 /usr/bin/time -v \
+            "$B/sla/_build/default/bin/main.exe" build "$B/bob_all.sla" \
+            --dump-sa -o "$B/bob_all.frontend_bin" \
+            > "$L/bob-frontend.log" 2> "$L/bob-frontend.time"
+          echo "BOB_FRONTEND_RC=$?" >> "$B/readings.env"
+          echo "BOB_FRONTEND_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          grep -E 'Maximum resident|Elapsed' "$L/bob-frontend.time" || true
+          # Error census: count + top messages, line numbers stripped,
+          # so rounds are comparable. Full log stays in artifact.
+          grep -cE 'error|Error' "$L/bob-frontend.log" > "$L/bob-frontend-error-count.txt" || true
+          echo "BOB_FRONTEND_ERROR_LINES=$(cat "$L/bob-frontend-error-count.txt")" >> "$B/readings.env"
+          sed -E 's/^[^:]*:[0-9]+:[0-9]+: //' "$L/bob-frontend.log" \
+            | grep -iE 'error' | sort | uniq -c | sort -rn | head -50 \
+            > "$L/bob-frontend-errors-top.txt" || true
+          head -50 "$L/bob-frontend-errors-top.txt"
+          if [ -f "$B/bob_all.sa" ]; then
+            echo "BOB_SA_BYTES_RAW=$(wc -c < "$B/bob_all.sa")" >> "$B/readings.env"
+            "$B/sa_utf8" "$B/bob_all.sa" "$B/bob_all.sa.esc" > "$L/bob-sautf8.log" 2>&1
+            echo "BOB_SAUTF8_RC=$?" >> "$B/readings.env"
+            cat "$L/bob-sautf8.log"; mv "$B/bob_all.sa.esc" "$B/bob_all.sa"
+            start=$(date +%s)
+            timeout 1800 /usr/bin/time -v "$B/sart-build/bin/sa-cold" build-asm \
+              "$B/bob_all.sa" -o "$B/bob_all.s" \
+              > "$L/bob-sart.log" 2> "$L/bob-sart.time"
+            echo "BOB_SART_RC=$?" >> "$B/readings.env"
+            echo "BOB_SART_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+            grep -E 'Maximum resident|Elapsed' "$L/bob-sart.time" || true
+            as "$B/bob_all.s" -o "$B/bob_all.o" && ld "$B/bob_all.o" -o "$B/bob_chain"
+            echo "BOB_LINK_RC=$?" >> "$B/readings.env"
+            [ -x "$B/bob_chain" ] && \
+              echo "BOB_CHAIN_BYTES=$(wc -c < "$B/bob_chain")" >> "$B/readings.env"
+          else
+            echo "BOB_SART_RC=skipped-no-sa" >> "$B/readings.env"
+          fi
+
+      - name: bob oracle (rattle-direct) + fixture byte-compare
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"; P="$B/pre_std"; L="$B/logs"
+          # Oracle = same bob sources compiled by rattle itself.
+          # bazel shape: deps //heap:pool (const_eval, sliced,
+          # needs_type_depth=4) + //kernel + std. The CLI flags for
+          # pool's bazel attrs are UNVERIFIED: this step is a loud
+          # attempt, rc recorded; if it fails, oracle compare is
+          # skipped-with-reading, never faked. Integrator: pin the
+          # exact oracle recipe (or a bob_rt artifact) once green.
+          start=$(date +%s)
+          timeout 1800 /usr/bin/time -v "$RATTLE_BIN" build \
+            --crate-name bob --output "$B/bob_oracle" --unproved \
+            --library-crates core,os,global,access,alloc,heap,std \
+            core="$P/core.rti" os="$P/os.rti,core" global="$P/global.rti,core" \
+            access="$P/access.rti,core,os" alloc="$P/alloc.rti,core,global" \
+            heap="$P/heap.rti,core,access,os" \
+            std="$P/std.rti,core,access,alloc,global,heap,os" \
+            pool="$B/bob/heap/src/lib.rt,core,os,global,access,alloc,heap,std" \
+            kernel="$B/bob/kernel/src/lib.rt,core,os,global,access,alloc,heap,std" \
+            bob="$B/bob/src/main.rt,core,os,global,access,alloc,heap,std,pool,kernel" \
+            > "$L/bob-oracle-build.log" 2> "$L/bob-oracle-build.time"
+          echo "BOB_ORACLE_BUILD_RC=$?" >> "$B/readings.env"
+          echo "BOB_ORACLE_BUILD_WALL_S=$(( $(date +%s) - start ))" >> "$B/readings.env"
+          tail -20 "$L/bob-oracle-build.log"
+          [ -x "$B/bob_oracle" ] && \
+            echo "BOB_ORACLE_BYTES=$(wc -c < "$B/bob_oracle")" >> "$B/readings.env"
+          # Deterministic text fixtures only (no render/eval yet):
+          # stdout+stderr+rc byte-compare chain vs oracle.
+          for fx in help version spec; do
+            case $fx in
+              help) args="--help";; version) args="version";; spec) args="spec";;
+            esac
+            if [ -x "$B/bob_chain" ]; then
+              timeout 120 "$B/bob_chain" $args > "$L/bob-chain-$fx.out" 2> "$L/bob-chain-$fx.err"
+              echo "BOB_CHAIN_${fx}_RC=$?" >> "$B/readings.env"
+            fi
+            if [ -x "$B/bob_oracle" ]; then
+              timeout 120 "$B/bob_oracle" $args > "$L/bob-oracle-$fx.out" 2> "$L/bob-oracle-$fx.err"
+              echo "BOB_ORACLE_${fx}_RC=$?" >> "$B/readings.env"
+            fi
+            if [ -x "$B/bob_chain" ] && [ -x "$B/bob_oracle" ]; then
+              cmp -s "$L/bob-chain-$fx.out" "$L/bob-oracle-$fx.out"
+              echo "BOB_${fx}_STDOUT_CMP=$?" >> "$B/readings.env"
+              cmp -s "$L/bob-chain-$fx.err" "$L/bob-oracle-$fx.err"
+              echo "BOB_${fx}_STDERR_CMP=$?" >> "$B/readings.env"
+              sha256sum "$L/bob-chain-$fx.out" "$L/bob-oracle-$fx.out" \
+                >> "$L/bob-fixture-sha256.txt"
+            else
+              echo "BOB_${fx}_STDOUT_CMP=skipped" >> "$B/readings.env"
+            fi
+          done
+
+      - name: summary gate
+        if: always()
+        run: |
+          set +e; set -uo pipefail
+          B="$RUNNER_TEMP/gate"
+          cat "$B/readings.env"; cp "$B/readings.env" "$B/logs/readings.env" || true
+          cat "$B/readings.env" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          # Hard gates: toolchain, patches, trio build, regression
+          # (hello2/accept+oracle), bob assemble+translate.
+          # BOB_FRONTEND/SART/ORACLE rc + fixture cmp are readings
+          # until the crate first passes end to end; flip them to
+          # hard gates in the same commit that first greens.
+          for k in DUNE_BUILD_RC test_sla_RC BUILD_rt2sla_rt_RC \
+                   BUILD_assemble_rt_RC BUILD_sa_utf8_RC \
+                   HELLO2_DEFAULT_CHAIN_RC HELLO2_DEFAULT_RUN_RC \
+                   HELLO2_P0_CHAIN_RC HELLO2_P0_RUN_RC \
+                   ACCEPT_CHAIN_RC ACCEPT_RUN_RC ACCEPT_ORACLE_BUILD_RC \
+                   ACCEPT_ORACLE_RUN_RC ACCEPT_CHAIN_VS_ORACLE_CMP \
+                   BOB_ASSEMBLE_RC BOB_TRANSLATE_RC; do
+            v=$(grep "^$k=" "$B/readings.env" | tail -1 | cut -d= -f2)
+            echo "$k=$v"; [ "$v" = "0" ] || fail=1
+          done
+          grep -qx '42' "$B/logs/hello2-default.out" || fail=1
+          grep -qx '42' "$B/logs/hello2-p0.out" || fail=1
+          grep -q "^ACCEPT_STDOUT_SHA256=$ACCEPT_STDOUT_SHA256\$" \
+            "$B/readings.env" || fail=1
+          echo "GATE_FAIL=$fail"; exit $fail
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rt2sla-bob-whole-logs
+          path: ${{ runner.temp }}/gate/logs
+          retention-days: 7

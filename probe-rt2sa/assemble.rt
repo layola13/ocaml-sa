@@ -1,0 +1,1039 @@
+// assemble.rt -- file-mod assembly for rt2sa (shard1 draft, 2027-01-01).
+//
+// Purpose: turn a multi-file .rt crate into ONE .rt source that the
+// existing --p0 translator (rt2sla_rt/main.rt, R5 inline-mod flatten +
+// mangle) can consume unchanged:
+//
+//     mod foo;            -->   mod foo {
+//                                 // rt2sa-file: <path>
+//                                 <contents of foo.rt | foo/mod.rt,
+//                                  recursively assembled>
+//                                 // rt2sa-endfile: <path>
+//                               }
+//
+// Everything else is copied byte-for-byte. In particular a source with
+// no file mod (and no cfg'd mod) passes through IDENTICAL, so wiring
+// this in front of the translator under --p0 cannot regress the
+// single-file compare gate. No Python, no proof; shell only chains.
+//
+// Resolution (Rust-2018 / Rattle shape):
+//   * crate root file D/main.rt:      mod foo; -> D/foo.rt | D/foo/mod.rt
+//   * foo.rt loaded as mod foo:       mod bar; -> D/foo/bar.rt | D/foo/bar/mod.rt
+//   * foo/mod.rt loaded as mod foo:   mod bar; -> D/foo/bar.rt | D/foo/bar/mod.rt
+//   * inline `mod a { mod b; }` in root:      -> D/a/b.rt | D/a/b/mod.rt
+//   * #[path = "x/y.rt"] mod foo;     -> x/y.rt relative to the directory
+//     of the file containing the declaration; foo's own children then
+//     resolve under dirname(x/y.rt)/foo/. NOTE: mod.rt, #[path] and
+//     #[cfg] on mod are a SUPERSET of Rattle: the rattle oracle ignores
+//     those attributes and only ever reads <name>.rt (probed 2027-01-01,
+//     see REPORT.md). bob uses none of them; they exist so Rust-shaped
+//     crates assemble with Rust semantics instead of silently loading
+//     the wrong file.
+//   * both foo.rt and foo/mod.rt present -> P0-REJECT ambiguous.
+//   * neither present                     -> P0-REJECT missing (tried paths).
+//   * #[cfg(...)] on a mod is evaluated FIRST (same three-valued
+//     evaluator as main.rt cfg_eval: linux/x86_64/unix true,
+//     windows/macos false, anything else unknown):
+//       false   -> declaration dropped, file NOT loaded (missing is fine)
+//       unknown -> P0-REJECT (never guess)
+//       true    -> cfg attr stripped from the emitted shell
+//     cfg_attr on a mod -> unknown -> P0-REJECT in v1.
+//   * #[path] on an INLINE mod -> P0-REJECT in v1 (base-dir semantics
+//     differ per compiler; do not guess).
+//   * a file that (transitively) includes itself via the ancestor
+//     stack -> P0-REJECT cycle. The same file under two DIFFERENT mod
+//     paths (diamond via #[path]) is allowed: R5 mangles by mod path.
+//     Cycle keys are lexically normalized paths; symlink aliases of an
+//     ancestor are not detected (caps below still stop runaway), swap
+//     in fs::canonicalize if/when the integrator confirms its shape.
+//   * caps: depth 64, files 1024, total input 32 MiB -> P0-REJECT.
+//   * duplicate mod name in one scope (after cfg filtering) -> reject.
+//   * child files: leading inner attributes #![...] and //! lines and
+//     a stray @rattle_compat; line are stripped+counted (they are
+//     meaningless/harmful inside an inline mod shell); #![cfg(...)]
+//     in a child -> P0-REJECT (could disable the whole module).
+//   * `mod` inside a fn/impl/trait/macro body is NOT expanded and NOT
+//     rejected here: it is left verbatim for R5's existing loud
+//     mod-in-body / file-mod reject. include!(...) likewise verbatim.
+//   * other attributes (allow/doc/macro_use/...) and visibility are
+//     kept on the emitted shell; #[path] and true #[cfg] are dropped.
+//
+// CLI: assemble_rt IN.rt OUT.rt
+// stderr: rt2sa-assemble: IN -> OUT files=N expanded=N cfg_dropped=N
+//         inner_stripped=N bytes=N
+// Reject: rt2sa-assemble: P0-REJECT FILE:LINE: MSG, exit 1, no output
+// file written (output is written only after full success).
+
+use std::env;
+use std::fs;
+use std::process;
+
+// ---- small helpers ----------------------------------------------------
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || c >= 128
+}
+fn is_ident(c: u8) -> bool {
+    is_ident_start(c) || (c >= b'0' && c <= b'9')
+}
+fn starts_at(s: &[u8], pos: usize, p: &str) -> bool {
+    let pb = p.as_bytes();
+    if pos + pb.len() > s.len() { return false; }
+    let mut i = 0;
+    while i < pb.len() {
+        if s[pos + i] != pb[i] { return false; }
+        i += 1;
+    }
+    true
+}
+fn bytes_eq_str(s: &[u8], p: &str) -> bool {
+    s.len() == p.len() && starts_at(s, 0, p)
+}
+fn contains_bytes(s: &[u8], p: &str) -> bool {
+    if p.len() == 0 { return true; }
+    let mut i = 0;
+    while i + p.len() <= s.len() {
+        if starts_at(s, i, p) { return true; }
+        i += 1;
+    }
+    false
+}
+fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    let mut i = 0;
+    while i < s.len() { out.push(s[i]); i += 1; }
+}
+fn push_str(out: &mut Vec<u8>, s: &str) { push_bytes(out, s.as_bytes()); }
+fn line_of(src: &[u8], pos: usize) -> i64 {
+    let mut n: i64 = 1;
+    let mut i = 0;
+    while i < pos && i < src.len() {
+        if src[i] == b'\n' { n += 1; }
+        i += 1;
+    }
+    n
+}
+fn reject(file: &str, src: &[u8], pos: usize, msg: &str) {
+    eprintln!("rt2sa-assemble: P0-REJECT {}:{}: {}", file, line_of(src, pos), msg);
+    process::exit(1);
+}
+fn reject_msg(msg: String) {
+    eprintln!("rt2sa-assemble: P0-REJECT {}", msg);
+    process::exit(1);
+}
+
+// ---- path helpers (lexical, '/'-separated) ----------------------------
+
+fn dirname_of(p: &str) -> String {
+    let b = p.as_bytes();
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] == b'/' {
+            if i == 0 { return "/".to_string(); }
+            return String::from_utf8_lossy(&b[0..i]).to_string();
+        }
+    }
+    ".".to_string()
+}
+fn join_path(dir: &str, rest: &str) -> String {
+    if rest.starts_with("/") { return rest.to_string(); }
+    if dir == "." || dir.len() == 0 { return rest.to_string(); }
+    let mut o = dir.to_string();
+    if !o.ends_with("/") { o.push_str("/"); }
+    o.push_str(rest);
+    o
+}
+// Lexical normalization: collapse "//", "/./", "a/../" (leading "../"
+// kept for relative paths). Used for cycle keys and tried-path display.
+fn normalize_path(p: &str) -> String {
+    let abs = p.starts_with("/");
+    let b = p.as_bytes();
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i <= b.len() {
+        let mut j = i;
+        while j < b.len() && b[j] != b'/' { j += 1; }
+        let seg = String::from_utf8_lossy(&b[i..j]).to_string();
+        if seg.len() == 0 || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                parts.pop();
+            } else if !abs {
+                parts.push(seg);
+            }
+        } else {
+            parts.push(seg);
+        }
+        i = j + 1;
+    }
+    let mut o = String::new();
+    if abs { o.push_str("/"); }
+    let mut k = 0;
+    while k < parts.len() {
+        if k > 0 { o.push_str("/"); }
+        o.push_str(parts[k].as_str());
+        k += 1;
+    }
+    if o.len() == 0 { o.push_str("."); }
+    o
+}
+
+// ---- cfg evaluation (ported from main.rt cfg_eval, same semantics) ----
+// -1 unknown, 0 false, 1 true.
+
+fn cfg_skip(s: &[u8], mut p: usize) -> usize {
+    while p < s.len() && (s[p] == b' ' || s[p] == b'\t' || s[p] == b'\n' || s[p] == b'\r') { p += 1; }
+    p
+}
+fn cfg_expr(s: &[u8], p: &mut usize) -> i64 {
+    *p = cfg_skip(s, *p);
+    let start = *p;
+    while *p < s.len() && is_ident(s[*p]) { *p += 1; }
+    let name = &s[start..*p];
+    *p = cfg_skip(s, *p);
+    if *p < s.len() && s[*p] == b'(' {
+        *p += 1;
+        let is_all = bytes_eq_str(name, "all");
+        let is_any = bytes_eq_str(name, "any");
+        let is_not = bytes_eq_str(name, "not");
+        if !is_all && !is_any && !is_not {
+            let mut d = 1usize;
+            while *p < s.len() && d > 0 {
+                if s[*p] == b'(' { d += 1; }
+                if s[*p] == b')' { d -= 1; }
+                *p += 1;
+            }
+            return -1;
+        }
+        let mut result: i64 = if is_all { 1 } else { 0 };
+        loop {
+            *p = cfg_skip(s, *p);
+            if *p < s.len() && s[*p] == b')' { *p += 1; break; }
+            if *p >= s.len() { return -1; }
+            let v = cfg_expr(s, p);
+            if is_not {
+                result = if v == -1 { -1 } else if v == 1 { 0 } else { 1 };
+            } else if is_all {
+                if v == 0 { result = 0; } else if v == -1 && result == 1 { result = -1; }
+            } else {
+                if v == 1 { result = 1; } else if v == -1 && result == 0 { result = -1; }
+            }
+            *p = cfg_skip(s, *p);
+            if *p < s.len() && s[*p] == b',' { *p += 1; continue; }
+            if *p < s.len() && s[*p] == b')' { *p += 1; break; }
+            if *p >= s.len() { return -1; }
+        }
+        return result;
+    }
+    if *p < s.len() && s[*p] == b'=' {
+        *p += 1;
+        *p = cfg_skip(s, *p);
+        let mut val: Vec<u8> = Vec::new();
+        if *p < s.len() && s[*p] == b'"' {
+            *p += 1;
+            while *p < s.len() && s[*p] != b'"' { val.push(s[*p]); *p += 1; }
+            if *p < s.len() { *p += 1; }
+        }
+        if bytes_eq_str(name, "target_os") { return if bytes_eq_str(&val, "linux") { 1 } else { 0 }; }
+        if bytes_eq_str(name, "target_arch") { return if bytes_eq_str(&val, "x86_64") { 1 } else { 0 }; }
+        if bytes_eq_str(name, "target_family") { return if bytes_eq_str(&val, "unix") { 1 } else { 0 }; }
+        return -1;
+    }
+    if bytes_eq_str(name, "unix") { return 1; }
+    if bytes_eq_str(name, "linux") { return 1; }
+    if bytes_eq_str(name, "windows") { return 0; }
+    if bytes_eq_str(name, "macos") { return 0; }
+    -1
+}
+fn cfg_eval(attr: &[u8]) -> i64 {
+    if contains_bytes(attr, "cfg_attr") { return -1; }
+    let mut result: i64 = 1;
+    let mut i = 0;
+    let mut found = false;
+    while i + 4 <= attr.len() {
+        if starts_at(attr, i, "cfg(") {
+            found = true;
+            let mut p = i + 4;
+            let v = cfg_expr(attr, &mut p);
+            if v == 0 { result = 0; } else if v == -1 && result == 1 { result = -1; }
+            i = p;
+        } else {
+            i += 1;
+        }
+    }
+    if !found { return -1; }
+    result
+}
+
+// ---- scanner primitives ------------------------------------------------
+// All return the index just past the skipped construct, or src.len()
+// (with the caller's brace/EOF checks turning truncation into a reject
+// where it matters; unterminated literals are R5's tokenizer reject).
+
+fn skip_ws_comments(src: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < src.len() && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\n' || src[i] == b'\r') { i += 1; }
+        if starts_at(src, i, "//") {
+            while i < src.len() && src[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if starts_at(src, i, "/*") {
+            let mut depth = 1i64;
+            i += 2;
+            while i < src.len() && depth > 0 {
+                if starts_at(src, i, "/*") { depth += 1; i += 2; }
+                else if starts_at(src, i, "*/") { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+// src[i] == '"'
+fn skip_string(src: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < src.len() {
+        if src[i] == b'\\' { i += 2; continue; }
+        if src[i] == b'"' { return i + 1; }
+        i += 1;
+    }
+    src.len()
+}
+// Raw string starting at i: r".." r#".."#, also br#.. / cr#..
+// Returns MAX when not a raw string.
+fn skip_raw_string(src: &[u8], i: usize) -> usize {
+    let mut j = i;
+    if starts_at(src, j, "br") || starts_at(src, j, "cr") { j += 2; }
+    else if j < src.len() && src[j] == b'r' { j += 1; }
+    else { return usize::MAX; }
+    let mut hashes = 0usize;
+    while j < src.len() && src[j] == b'#' { hashes += 1; j += 1; }
+    if j >= src.len() || src[j] != b'"' { return usize::MAX; }
+    j += 1;
+    while j < src.len() {
+        if src[j] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && j + 1 + k < src.len() && src[j + 1 + k] == b'#' { k += 1; }
+            if k == hashes { return j + 1 + hashes; }
+        }
+        j += 1;
+    }
+    src.len()
+}
+// Char / byte-char literal at i (src[i]=='\'' or b'\''), MAX if it is
+// really a lifetime.
+fn skip_char(src: &[u8], i: usize) -> usize {
+    let mut j = i;
+    if starts_at(src, j, "b'") { j += 1; }
+    if j >= src.len() || src[j] != b'\'' { return usize::MAX; }
+    j += 1;
+    if j < src.len() && src[j] == b'\\' {
+        j += 2;
+        // \u{...} \xNN etc: scan to closing quote
+        while j < src.len() && src[j] != b'\'' && src[j] != b'\n' { j += 1; }
+        if j < src.len() && src[j] == b'\'' { return j + 1; }
+        return usize::MAX;
+    }
+    // single (possibly multi-byte) char then closing quote
+    if j < src.len() && src[j] != b'\'' && src[j] != b'\n' {
+        let mut k = j + 1;
+        while k < src.len() && src[k] >= 128 { k += 1; }
+        if k < src.len() && src[k] == b'\'' { return k + 1; }
+    }
+    usize::MAX
+}
+// Attribute at i: src[i]=='#', src[i+1]=='[' (inner #![..] too).
+// Returns index past matching ']'.
+fn skip_attr(src: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    if j < src.len() && src[j] == b'!' { j += 1; }
+    // now at '['
+    let mut depth = 0i64;
+    while j < src.len() {
+        let c = src[j];
+        if c == b'"' { j = skip_string(src, j); continue; }
+        if starts_at(src, j, "//") || starts_at(src, j, "/*") { j = skip_ws_comments(src, j); continue; }
+        let raw = skip_raw_string(src, j);
+        if raw != usize::MAX { j = raw; continue; }
+        if c == b'[' { depth += 1; }
+        if c == b']' {
+            depth -= 1;
+            if depth == 0 { return j + 1; }
+        }
+        j += 1;
+    }
+    src.len()
+}
+// Ident at i (r#raw kept). Returns (start, end) or (MAX, MAX).
+fn ident_at(src: &[u8], i: usize) -> (usize, usize) {
+    let mut j = i;
+    if starts_at(src, j, "r#") && j + 2 < src.len() && is_ident_start(src[j + 2]) { j += 2; }
+    if j >= src.len() || !is_ident_start(src[j]) { return (usize::MAX, usize::MAX); }
+    while j < src.len() && is_ident(src[j]) { j += 1; }
+    (i, j)
+}
+fn ident_name(src: &[u8], a: usize, b: usize) -> String {
+    let mut s = a;
+    if starts_at(src, s, "r#") { s += 2; }
+    String::from_utf8_lossy(&src[s..b]).to_string()
+}
+// Matching '}' for '{' at i (strings/comments/chars skipped).
+fn match_brace(src: &[u8], i: usize) -> usize {
+    let mut depth = 0i64;
+    let mut j = i;
+    while j < src.len() {
+        let c = src[j];
+        if c == b'"' { j = skip_string(src, j); continue; }
+        if starts_at(src, j, "//") || starts_at(src, j, "/*") { j = skip_ws_comments(src, j); continue; }
+        let raw = skip_raw_string(src, j);
+        if raw != usize::MAX { j = raw; continue; }
+        let ch = skip_char(src, j);
+        if ch != usize::MAX { j = ch; continue; }
+        if c == b'{' { depth += 1; }
+        if c == b'}' {
+            depth -= 1;
+            if depth == 0 { return j; }
+        }
+        j += 1;
+    }
+    usize::MAX
+}
+
+// ---- state --------------------------------------------------------------
+
+#[derive(Drop)]
+pub struct State {
+    pub files: i64,
+    pub total_bytes: i64,
+    pub expanded: i64,
+    pub cfg_dropped: i64,
+    pub inner_stripped: i64,
+}
+
+#[derive(Drop)]
+pub struct Ctx {
+    pub kind: i64,          // 0 module, 1 body
+    pub dir: String,        // module: child file mods resolve here
+    pub names: Vec<String>, // module: mod names already declared here
+}
+
+// Strip leading inner attrs / //! lines / @rattle_compat; from a CHILD
+// file. Returns cleaned bytes. Root file is never cleaned here.
+fn clean_child(file: &str, src: &[u8], st: &mut State) -> Vec<u8> {
+    let mut i = 0usize;
+    // BOM
+    if starts_at(src, 0, "\u{feff}") { i = 3; }
+    // shebang (not #![)
+    if starts_at(src, i, "#!") && !starts_at(src, i, "#![") {
+        while i < src.len() && src[i] != b'\n' { i += 1; }
+        st.inner_stripped += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let j = skip_ws_comments(src, i);
+        // //! inner doc line (skip_ws_comments ate it as a comment;
+        // detect by looking at what was skipped is overkill -- docs
+        // inside a mod shell are harmless, leave them copied).
+        if starts_at(src, j, "#![") {
+            let end = skip_attr(src, j);
+            let attr = &src[j..end];
+            if contains_bytes(attr, "cfg(") || contains_bytes(attr, "cfg_attr") {
+                reject(file, src, j, "inner #![cfg] in file mod unsupported");
+            }
+            push_bytes(&mut out, &src[i..j]);
+            out.push(b'\n');
+            st.inner_stripped += 1;
+            i = end;
+            continue;
+        }
+        // @rattle_compat; line
+        if starts_at(src, j, "@rattle_compat") {
+            let mut e = j;
+            while e < src.len() && src[e] != b'\n' { e += 1; }
+            push_bytes(&mut out, &src[i..j]);
+            out.push(b'\n');
+            st.inner_stripped += 1;
+            i = e;
+            continue;
+        }
+        break;
+    }
+    push_bytes(&mut out, &src[i..src.len()]);
+    out
+}
+
+// Parse #[path = "..."] value out of one attribute's bytes.
+// Returns "" when the attribute is not a path attr; rejects malformed.
+fn path_attr_value(file: &str, src: &[u8], a: usize, b: usize) -> String {
+    // attr bytes: #[ ... ] ; find inner ident
+    let mut i = skip_ws_comments(src, a + 2);
+    let (s, e) = ident_at(src, i);
+    if s == usize::MAX || !bytes_eq_str(&src[s..e], "path") { return String::new(); }
+    i = skip_ws_comments(src, e);
+    if i >= b || src[i] != b'=' {
+        reject(file, src, a, "malformed #[path] attribute");
+    }
+    i = skip_ws_comments(src, i + 1);
+    if i >= b || src[i] != b'"' {
+        reject(file, src, a, "#[path] value must be a string literal");
+    }
+    i += 1;
+    let mut val = String::new();
+    while i < b && src[i] != b'"' {
+        if src[i] == b'\\' {
+            i += 1;
+            if i >= b { break; }
+            let c = src[i];
+            if c == b'n' { val.push('\n'); }
+            else if c == b't' { val.push('\t'); }
+            else if c == b'r' { val.push('\r'); }
+            else if c == b'\\' { val.push('\\'); }
+            else if c == b'"' { val.push('"'); }
+            else {
+                reject(file, src, a, "unsupported escape in #[path] value");
+            }
+            i += 1;
+        } else {
+            // copy one UTF-8 char worth of bytes via lossy slice
+            let mut k = i + 1;
+            while k < b && src[k] >= 128 { k += 1; }
+            let piece = String::from_utf8_lossy(&src[i..k]).to_string();
+            val.push_str(piece.as_str());
+            i = k;
+        }
+    }
+    if val.len() == 0 {
+        reject(file, src, a, "empty #[path] value");
+    }
+    val
+}
+fn attr_is_cfg(src: &[u8], a: usize, b: usize) -> bool {
+    let i = skip_ws_comments(src, a + 2);
+    let (s, e) = ident_at(src, i);
+    if s == usize::MAX { return false; }
+    bytes_eq_str(&src[s..e], "cfg") || bytes_eq_str(&src[s..e], "cfg_attr")
+}
+
+// Expand one file. `mod_dir` = where THIS file's top-level child file
+// mods resolve. `stack` = normalized ancestor paths incl. this file.
+fn expand_file(path: &str, mod_dir: &str, is_root: bool,
+               stack: &mut Vec<String>, st: &mut State, depth: i64) -> Vec<u8> {
+    if depth > 64 {
+        reject_msg(format!("mod nesting deeper than 64 at {}", path));
+    }
+    st.files += 1;
+    if st.files > 1024 {
+        reject_msg("more than 1024 files in crate".to_string());
+    }
+    let raw = match fs::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("rt2sa-assemble: P0-REJECT cannot read {}: {}", path, e);
+            process::exit(1);
+        }
+    };
+    st.total_bytes += raw.len() as i64;
+    if st.total_bytes > 32 * 1024 * 1024 {
+        reject_msg("crate input larger than 32 MiB".to_string());
+    }
+    let src_owned: Vec<u8> = if is_root { raw } else { clean_child(path, &raw, st) };
+    let src: &[u8] = &src_owned;
+    let file_dir = dirname_of(path);
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut copy_from = 0usize;
+    let mut ctxs: Vec<Ctx> = Vec::new();
+    ctxs.push(Ctx { kind: 0, dir: mod_dir.to_string(), names: Vec::new() });
+
+    // pending declaration prefix (module context only)
+    let mut pend_attrs: Vec<(usize, usize)> = Vec::new();
+    let mut pend_vis: (usize, usize) = (usize::MAX, usize::MAX);
+
+    let mut i = 0usize;
+    while i < src.len() {
+        let top_kind = ctxs[ctxs.len() - 1].kind;
+        let c = src[i];
+
+        // comments / strings / chars / raw strings: skip whole
+        if starts_at(src, i, "//") || starts_at(src, i, "/*") {
+            i = skip_ws_comments(src, i);
+            continue;
+        }
+        if c == b'"' { i = skip_string(src, i); continue; }
+        let raw_end = skip_raw_string(src, i);
+        if raw_end != usize::MAX && (c == b'r' || c == b'b' || c == b'c') {
+            // only when not an ident continuation (scanner is at a
+            // token boundary by construction: idents are consumed whole)
+            i = raw_end;
+            continue;
+        }
+        if c == b'\'' {
+            let ch = skip_char(src, i);
+            if ch != usize::MAX { i = ch; continue; }
+            // lifetime: skip 'ident
+            let mut j = i + 1;
+            while j < src.len() && is_ident(src[j]) { j += 1; }
+            i = j;
+            continue;
+        }
+        // attribute
+        if c == b'#' && i + 1 < src.len() && src[i + 1] == b'[' {
+            let end = skip_attr(src, i);
+            if top_kind == 0 {
+                pend_attrs.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        if c == b'#' && starts_at(src, i, "#![") {
+            // inner attribute: not a declaration prefix
+            i = skip_attr(src, i);
+            continue;
+        }
+        if c == b'{' {
+            ctxs.push(Ctx { kind: 1, dir: String::new(), names: Vec::new() });
+            pend_attrs.clear();
+            pend_vis = (usize::MAX, usize::MAX);
+            i += 1;
+            continue;
+        }
+        if c == b'}' {
+            if ctxs.len() <= 1 {
+                reject(path, src, i, "unbalanced '}'");
+            }
+            ctxs.pop();
+            pend_attrs.clear();
+            pend_vis = (usize::MAX, usize::MAX);
+            i += 1;
+            continue;
+        }
+        if c == b';' {
+            if top_kind == 0 {
+                pend_attrs.clear();
+                pend_vis = (usize::MAX, usize::MAX);
+            }
+            i += 1;
+            continue;
+        }
+        let (is, ie) = ident_at(src, i);
+        if is == usize::MAX { i += 1; continue; }
+        let word = ident_name(src, is, ie);
+
+        if top_kind != 0 {
+            i = ie;
+            continue;
+        }
+        // ---- module context ----
+        if word == "pub" && pend_vis.0 == usize::MAX {
+            // pub | pub(crate) | pub(super) | pub(in path)
+            let mut j = skip_ws_comments(src, ie);
+            if j < src.len() && src[j] == b'(' {
+                let mut d = 0i64;
+                while j < src.len() {
+                    if src[j] == b'(' { d += 1; }
+                    if src[j] == b')' {
+                        d -= 1;
+                        if d == 0 { j += 1; break; }
+                    }
+                    j += 1;
+                }
+            } else {
+                j = ie;
+            }
+            pend_vis = (is, j);
+            i = j;
+            continue;
+        }
+        if word != "mod" {
+            // any other item start: pending prefix was for that item
+            pend_attrs.clear();
+            pend_vis = (usize::MAX, usize::MAX);
+            i = ie;
+            continue;
+        }
+        // ---- mod declaration ----
+        let decl_start = if pend_attrs.len() > 0 { pend_attrs[0].0 }
+            else if pend_vis.0 != usize::MAX { pend_vis.0 }
+            else { is };
+        let name_at = skip_ws_comments(src, ie);
+        let (ns, ne) = ident_at(src, name_at);
+        if ns == usize::MAX {
+            reject(path, src, is, "mod without a name");
+        }
+        let name = ident_name(src, ns, ne);
+        if name == "self" || name == "super" || name == "crate" || name == "_" {
+            reject(path, src, ns, "reserved mod name");
+        }
+        let after = skip_ws_comments(src, ne);
+        if after >= src.len() || (src[after] != b';' && src[after] != b'{') {
+            reject(path, src, after, "mod declaration must end with ';' or '{'");
+        }
+        let is_file_mod = src[after] == b';';
+
+        // classify attributes
+        let mut cfg_bytes: Vec<u8> = Vec::new();
+        let mut has_cfg = false;
+        let mut path_val = String::new();
+        let mut kept_attrs: Vec<(usize, usize)> = Vec::new();
+        let mut ai = 0;
+        while ai < pend_attrs.len() {
+            let (a, b) = pend_attrs[ai];
+            let pv = path_attr_value(path, src, a, b);
+            if pv.len() > 0 {
+                if path_val.len() > 0 {
+                    reject(path, src, a, "duplicate #[path] on mod");
+                }
+                path_val = pv;
+            } else if attr_is_cfg(src, a, b) {
+                has_cfg = true;
+                push_bytes(&mut cfg_bytes, &src[a..b]);
+            } else {
+                kept_attrs.push((a, b));
+            }
+            ai += 1;
+        }
+        let cfgv = if has_cfg { cfg_eval(&cfg_bytes) } else { 1 };
+        if has_cfg && cfgv == -1 {
+            reject(path, src, decl_start, "unknown cfg on mod (refusing to guess)");
+        }
+
+        if !is_file_mod {
+            // inline mod
+            if path_val.len() > 0 {
+                reject(path, src, decl_start, "#[path] on inline mod unsupported in v1");
+            }
+            if cfgv == 0 {
+                let close = match_brace(src, after);
+                if close == usize::MAX {
+                    reject(path, src, after, "unbalanced inline mod body");
+                }
+                push_bytes(&mut out, &src[copy_from..decl_start]);
+                push_str(&mut out, "// rt2sa-assemble: cfg-false inline mod ");
+                push_str(&mut out, name.as_str());
+                push_str(&mut out, " dropped\n");
+                st.cfg_dropped += 1;
+                i = close + 1;
+                copy_from = i;
+                pend_attrs.clear();
+                pend_vis = (usize::MAX, usize::MAX);
+                continue;
+            }
+            // register + descend; shell copied verbatim unless a true
+            // cfg attr must be stripped from it
+            let dup = {
+                let top = &ctxs[ctxs.len() - 1];
+                let mut d = false;
+                let mut k = 0;
+                while k < top.names.len() {
+                    if top.names[k] == name { d = true; }
+                    k += 1;
+                }
+                d
+            };
+            if dup {
+                reject(path, src, ns, "duplicate mod name in one scope");
+            }
+            let child_dir = join_path(ctxs[ctxs.len() - 1].dir.as_str(), name.as_str());
+            let topi = ctxs.len() - 1;
+            ctxs[topi].names.push(name.clone());
+            if has_cfg {
+                // rewrite shell without cfg/path attrs
+                push_bytes(&mut out, &src[copy_from..decl_start]);
+                let mut k = 0;
+                while k < kept_attrs.len() {
+                    push_bytes(&mut out, &src[kept_attrs[k].0..kept_attrs[k].1]);
+                    out.push(b'\n');
+                    k += 1;
+                }
+                if pend_vis.0 != usize::MAX {
+                    push_bytes(&mut out, &src[pend_vis.0..pend_vis.1]);
+                    out.push(b' ');
+                }
+                push_str(&mut out, "mod ");
+                push_bytes(&mut out, &src[ns..ne]);
+                push_str(&mut out, " {");
+                i = after + 1;
+                copy_from = i;
+            } else {
+                i = after + 1; // verbatim; copy_from unchanged
+            }
+            ctxs.push(Ctx { kind: 0, dir: child_dir, names: Vec::new() });
+            pend_attrs.clear();
+            pend_vis = (usize::MAX, usize::MAX);
+            continue;
+        }
+
+        // ---- file mod ----
+        let decl_end = after + 1; // past ';'
+        if cfgv == 0 {
+            push_bytes(&mut out, &src[copy_from..decl_start]);
+            push_str(&mut out, "// rt2sa-assemble: cfg-false file mod ");
+            push_str(&mut out, name.as_str());
+            push_str(&mut out, " dropped (file not loaded)\n");
+            st.cfg_dropped += 1;
+            i = decl_end;
+            copy_from = i;
+            pend_attrs.clear();
+            pend_vis = (usize::MAX, usize::MAX);
+            continue;
+        }
+        let dup = {
+            let top = &ctxs[ctxs.len() - 1];
+            let mut d = false;
+            let mut k = 0;
+            while k < top.names.len() {
+                if top.names[k] == name { d = true; }
+                k += 1;
+            }
+            d
+        };
+        if dup {
+            reject(path, src, ns, "duplicate mod name in one scope");
+        }
+        let topi = ctxs.len() - 1;
+            ctxs[topi].names.push(name.clone());
+
+        // resolve candidate file(s)
+        let scope_dir = ctxs[ctxs.len() - 1].dir.clone();
+        let mut child_path = String::new();
+        let mut child_dir = String::new();
+        if path_val.len() > 0 {
+            if contains_bytes(path_val.as_bytes(), "\n") {
+                reject(path, src, decl_start, "#[path] value contains newline");
+            }
+            child_path = normalize_path(join_path(file_dir.as_str(), path_val.as_str()).as_str());
+            child_dir = join_path(dirname_of(child_path.as_str()).as_str(), name.as_str());
+            match fs::read(child_path.as_str()) {
+                Ok(_) => {}
+                Err(_) => {
+                    reject(path, src, decl_start,
+                        format!("#[path] file mod {} not found: tried {}", name, child_path).as_str());
+                }
+            }
+        } else {
+            let cand1 = normalize_path(join_path(scope_dir.as_str(), format!("{}.rt", name).as_str()).as_str());
+            let cand2 = normalize_path(join_path(scope_dir.as_str(), format!("{}/mod.rt", name).as_str()).as_str());
+            let has1 = match fs::read(cand1.as_str()) { Ok(_) => true, Err(_) => false };
+            let has2 = match fs::read(cand2.as_str()) { Ok(_) => true, Err(_) => false };
+            if has1 && has2 {
+                reject(path, src, decl_start,
+                    format!("ambiguous file mod {}: both {} and {} exist", name, cand1, cand2).as_str());
+            }
+            if !has1 && !has2 {
+                reject(path, src, decl_start,
+                    format!("file mod {} not found: tried {} and {}", name, cand1, cand2).as_str());
+            }
+            child_path = if has1 { cand1 } else { cand2 };
+            child_dir = join_path(scope_dir.as_str(), name.as_str());
+        }
+        // cycle check on normalized path
+        let mut si = 0;
+        while si < stack.len() {
+            if stack[si] == child_path {
+                reject(path, src, decl_start,
+                    format!("file mod cycle: {} already an ancestor", child_path).as_str());
+            }
+            si += 1;
+        }
+        stack.push(child_path.clone());
+        let child = expand_file(child_path.as_str(), child_dir.as_str(), false, stack, st, depth + 1);
+        stack.pop();
+        st.expanded += 1;
+
+        // emit inline shell
+        push_bytes(&mut out, &src[copy_from..decl_start]);
+        let mut k = 0;
+        while k < kept_attrs.len() {
+            push_bytes(&mut out, &src[kept_attrs[k].0..kept_attrs[k].1]);
+            out.push(b'\n');
+            k += 1;
+        }
+        if pend_vis.0 != usize::MAX {
+            push_bytes(&mut out, &src[pend_vis.0..pend_vis.1]);
+            out.push(b' ');
+        }
+        push_str(&mut out, "mod ");
+        push_bytes(&mut out, &src[ns..ne]);
+        push_str(&mut out, " {\n// rt2sa-file: ");
+        push_str(&mut out, child_path.as_str());
+        out.push(b'\n');
+        push_bytes(&mut out, &child);
+        if child.len() == 0 || child[child.len() - 1] != b'\n' {
+            out.push(b'\n');
+        }
+        push_str(&mut out, "// rt2sa-endfile: ");
+        push_str(&mut out, child_path.as_str());
+        push_str(&mut out, "\n}\n");
+        i = decl_end;
+        copy_from = i;
+        pend_attrs.clear();
+        pend_vis = (usize::MAX, usize::MAX);
+    }
+    if ctxs.len() != 1 {
+        reject(path, src, src.len(), "unbalanced '{' at end of file");
+    }
+    push_bytes(&mut out, &src[copy_from..src.len()]);
+    out
+}
+
+// ---- external crate closure (clusters, 2027-01-01) ----
+// A qualified path head `name::` (lowercase, not std/core/alloc/
+// crate/self/super, no `mod name` declared in the assembled crate)
+// is an external crate reference (bob: kernel::text/glb/is_closed).
+// Resolve <root>/../name/src/lib.rt | <root>/name/src/lib.rt |
+// <root>/../name/lib.rt and inline it as `mod name { ... }`
+// (recursively assembled), counted loud. pool:: is NOT inlined:
+// it is the global_allocator heap, dropped+counted by the
+// translator p0c pass (SA/sart own allocation). Unresolved heads
+// stay verbatim for the translator/frontend loud error, counted.
+fn ext_is_declared_mod(src: &[u8], name: &str) -> bool {
+    let mut pat = String::new();
+    pat.push_str("mod ");
+    pat.push_str(name);
+    let pb = pat.as_bytes();
+    let mut i = 0;
+    while i + pb.len() < src.len() {
+        if starts_at(src, i, pat.as_str())
+            && (i == 0 || !is_ident(src[i - 1]))
+            && !is_ident(src[i + pb.len()])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+fn ext_crate_heads(src: &[u8]) -> Vec<String> {
+    let mut heads: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < src.len() {
+        let c = src[i];
+        if ((c >= b'a' && c <= b'z') || c == b'_')
+            && (i == 0 || (!is_ident(src[i - 1]) && src[i - 1] != b':'))
+        {
+            let s = i;
+            while i < src.len() && is_ident(src[i]) { i += 1; }
+            if i + 1 < src.len() && src[i] == b':' && src[i + 1] == b':'
+                && !(i + 2 < src.len() && src[i + 2] == b':')
+            {
+                let name = String::from_utf8_lossy(&src[s..i]).to_string();
+                let known = name == "std" || name == "core" || name == "alloc"
+                    || name == "crate" || name == "self" || name == "super"
+                    || name == "pool"
+                    || name == "u8" || name == "u16" || name == "u32"
+                    || name == "u64" || name == "u128" || name == "usize"
+                    || name == "i8" || name == "i16" || name == "i32"
+                    || name == "i64" || name == "i128" || name == "isize"
+                    || name == "f32" || name == "f64" || name == "bool"
+                    || name == "char" || name == "str"
+                    || name == "f32x4" || name == "f32x8" || name == "f64x2"
+                    || name == "f64x4" || name == "u8x32" || name == "u32x8"
+                    || name == "fd" || name == "linux" || name == "unix"
+                    || name == "fmt" || name == "mem" || name == "io"
+                    || name == "fs" || name == "env" || name == "process"
+                    || name == "thread" || name == "time" || name == "sync"
+                    || name == "simd" || name == "num" || name == "ops"
+                    || name == "os" || name == "panicking"
+                    || name == "as_chunks" || name == "as_chunks_mut"
+                    || name == "first_chunk" || name == "first_chunk_mut"
+                    || name == "parse";
+                if !known && !ext_is_declared_mod(src, name.as_str()) {
+                    let mut seen = false;
+                    let mut k = 0;
+                    while k < heads.len() {
+                        if heads[k] == name { seen = true; }
+                        k += 1;
+                    }
+                    if !seen { heads.push(name); }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    heads
+}
+pub fn main() {
+    let mut args: Vec<String> = Vec::new();
+    for a in env::args() { args.push(a); }
+    if args.len() != 3 {
+        eprintln!("usage: assemble_rt IN.rt OUT.rt");
+        process::exit(2);
+    }
+    let inp = args[1].clone();
+    let outp = args[2].clone();
+    let mut st = State { files: 0, total_bytes: 0, expanded: 0, cfg_dropped: 0, inner_stripped: 0 };
+    let mut stack: Vec<String> = Vec::new();
+    stack.push(normalize_path(inp.as_str()));
+    let root_dir = dirname_of(inp.as_str());
+    let mut out = expand_file(inp.as_str(), root_dir.as_str(), true, &mut stack, &mut st, 0);
+    let mut external_inlined: i64 = 0;
+    let mut external_unresolved: i64 = 0;
+    let mut done_heads: Vec<String> = Vec::new();
+    let mut guard = 0;
+    while guard < 16 {
+        guard += 1;
+        let heads = ext_crate_heads(&out);
+        let mut progressed = false;
+        let mut hi = 0;
+        while hi < heads.len() {
+            let name = heads[hi].clone();
+            hi += 1;
+            let mut done = false;
+            let mut k = 0;
+            while k < done_heads.len() { if done_heads[k] == name { done = true; } k += 1; }
+            if done { continue; }
+            done_heads.push(name.clone());
+            let cands = [
+                normalize_path(join_path(root_dir.as_str(), format!("../{}/src/lib.rt", name).as_str()).as_str()),
+                normalize_path(join_path(root_dir.as_str(), format!("{}/src/lib.rt", name).as_str()).as_str()),
+                normalize_path(join_path(root_dir.as_str(), format!("../{}/lib.rt", name).as_str()).as_str()),
+            ];
+            let mut found = String::new();
+            let mut ci = 0;
+            while ci < cands.len() {
+                match fs::read(cands[ci].as_str()) {
+                    Ok(_) => { if found.len() == 0 { found = cands[ci].clone(); } }
+                    Err(_) => {}
+                }
+                ci += 1;
+            }
+            if found.len() == 0 {
+                external_unresolved += 1;
+                eprintln!("rt2sa-assemble: p0-WARN external crate {} unresolved (tried ../{}/src/lib.rt, {}/src/lib.rt, ../{}/lib.rt) left verbatim", name, name, name, name);
+                continue;
+            }
+            stack.push(found.clone());
+            let child_dir = dirname_of(found.as_str());
+            let child = expand_file(found.as_str(), child_dir.as_str(), false, &mut stack, &mut st, 1);
+            stack.pop();
+            push_str(&mut out, "\nmod ");
+            push_str(&mut out, name.as_str());
+            push_str(&mut out, " {\n// rt2sa-file: ");
+            push_str(&mut out, found.as_str());
+            out.push(b'\n');
+            push_bytes(&mut out, &child);
+            if child.len() == 0 || child[child.len() - 1] != b'\n' { out.push(b'\n'); }
+            push_str(&mut out, "// rt2sa-endfile: ");
+            push_str(&mut out, found.as_str());
+            push_str(&mut out, "\n}\n");
+            external_inlined += 1;
+            progressed = true;
+        }
+        if !progressed { break; }
+    }
+    match fs::write(outp.as_str(), &out) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("rt2sa-assemble: cannot write {}: {}", outp, e);
+            process::exit(1);
+        }
+    }
+    eprintln!(
+        "rt2sa-assemble: {} -> {} files={} expanded={} cfg_dropped={} inner_stripped={} external_inlined={} external_unresolved={} bytes={}",
+        inp, outp, st.files, st.expanded, st.cfg_dropped, st.inner_stripped, external_inlined, external_unresolved, out.len()
+    );
+}

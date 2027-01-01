@@ -1,0 +1,174 @@
+// P0 acceptance oracle (shard8): true-module program.
+// Exercises, in one deterministic program:
+//   R5 inline mod + use (fn/struct/enum/const/impl, nested mod,
+//      same-name fn in two mods, aliased use, qualified path)
+//   R6 filter/map chains (filter->map and map->filter)
+//   R7 String contains (&str + char + empty + absent), split (char + &str),
+//      split_whitespace, slice/array contains
+// Oracle = this file compiled directly with rattle (see REPORT.md).
+// The --p0 translated build must print byte-identical stdout, exit 0.
+
+mod geom {
+    pub const SCALE: i64 = 3;
+
+    #[derive(Drop)]
+    pub struct Point {
+        pub x: i64,
+        pub y: i64,
+    }
+
+    #[derive(Drop)]
+    pub enum Shape {
+        Dot,
+        Seg(i64),
+        Rect(i64, i64),
+    }
+
+    pub fn base() -> i64 {
+        100
+    }
+
+    pub fn score(p: &Point) -> i64 {
+        (p.x + p.y) * SCALE
+    }
+
+    pub fn area(s: &Shape) -> i64 {
+        match s {
+            Shape::Dot => 1,
+            Shape::Seg(n) => *n * 2,
+            Shape::Rect(w, h) => *w * *h,
+        }
+    }
+
+    impl Point {
+        pub fn norm(&self) -> i64 {
+            self.x * self.x + self.y * self.y
+        }
+    }
+
+    pub mod inner {
+        pub fn bonus() -> i64 {
+            7
+        }
+    }
+}
+
+mod text {
+    pub fn base() -> i64 {
+        200
+    }
+
+    pub fn tag_len(n: i64) -> i64 {
+        n + 5
+    }
+}
+
+use crate::geom::inner::bonus;
+use crate::geom::{area, score, Point, Shape, SCALE};
+use crate::text::base as text_base;
+
+pub fn main() {
+    // --- R5: modules ---
+    let p: Point = Point { x: 3, y: 4 };
+    println!("point x={} y={}", p.x, p.y);
+    println!("score={}", score(&p));
+    println!("norm={}", p.norm());
+    println!("scale={}", SCALE);
+    println!("geom_base={}", geom::base());
+    println!("text_base={}", text_base());
+    println!("bonus={}", bonus());
+    println!("tag_len={}", text::tag_len(10));
+
+    let shapes: Vec<Shape> = vec![Shape::Dot, Shape::Seg(7), Shape::Rect(3, 5)];
+    let mut area_sum: i64 = 0;
+    for s in shapes.iter() {
+        area_sum = area_sum + area(s);
+    }
+    println!("area_sum={}", area_sum);
+    let one: Shape = Shape::Seg(9);
+    let kind: i64 = match one {
+        Shape::Dot => 0,
+        Shape::Seg(n) => n,
+        Shape::Rect(w, h) => w + h,
+    };
+    println!("kind={}", kind);
+
+    // --- R6: filter/map chains ---
+    let v: Vec<i64> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let ys: Vec<i64> = v
+        .into_iter()
+        .filter(|x| x % 2 == 0)
+        .map(|x| x * 10 + 1)
+        .collect();
+    let mut ys_sum: i64 = 0;
+    for y in ys.iter() {
+        ys_sum = ys_sum + *y;
+        println!("y={}", *y);
+    }
+    println!("ys_len={} ys_sum={}", ys.len(), ys_sum);
+
+    let w: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+    let zs: Vec<i64> = w
+        .into_iter()
+        .map(|x| x + 3)
+        .filter(|x| x % 3 == 0)
+        .collect();
+    let mut zs_sum: i64 = 0;
+    for z in zs.iter() {
+        zs_sum = zs_sum + *z;
+        println!("z={}", *z);
+    }
+    println!("zs_len={} zs_sum={}", zs.len(), zs_sum);
+
+    // --- R7: String contains / split ---
+    let mut s: String = String::new();
+    s.push_str("alpha,beta,,gamma,");
+    println!("s_len={}", s.len());
+    println!("contains_beta={}", if s.contains("beta") { 1 } else { 0 });
+    println!("contains_zeta={}", if s.contains("zeta") { 1 } else { 0 });
+    println!("contains_char_g={}", if s.contains('g') { 1 } else { 0 });
+    println!("contains_char_z={}", if s.contains('z') { 1 } else { 0 });
+    println!("contains_empty={}", if s.contains("") { 1 } else { 0 });
+
+    let mut part_count: i64 = 0;
+    let mut part_weight: i64 = 0;
+    for part in s.split(',') {
+        part_count = part_count + 1;
+        part_weight = part_weight + part_count * (part.len() as i64 + 1);
+        println!("part=[{}] len={}", part, part.len());
+    }
+    println!("parts={} weight={}", part_count, part_weight);
+
+    let mut t: String = String::new();
+    t.push_str("a::bb::::ccc::");
+    let mut t_count: i64 = 0;
+    let mut t_weight: i64 = 0;
+    for part in t.split("::") {
+        t_count = t_count + 1;
+        t_weight = t_weight + t_count * (part.len() as i64 + 1);
+        println!("tpart=[{}] len={}", part, part.len());
+    }
+    println!("tparts={} tweight={}", t_count, t_weight);
+
+    let mut u: String = String::new();
+    u.push_str("  one two\tthree  four ");
+    let mut u_count: i64 = 0;
+    let mut u_lens: i64 = 0;
+    for part in u.split_whitespace() {
+        u_count = u_count + 1;
+        u_lens = u_lens + part.len() as i64;
+        println!("word=[{}] len={}", part, part.len());
+    }
+    println!("words={} word_lens={}", u_count, u_lens);
+
+    // --- R7: slice / array contains ---
+    let xs: [i64; 5] = [10, 20, 30, 40, 50];
+    println!("arr_contains_30={}", if xs.contains(&30) { 1 } else { 0 });
+    println!("arr_contains_35={}", if xs.contains(&35) { 1 } else { 0 });
+    let sl: &[i64] = &xs[1..4];
+    println!("slice_len={}", sl.len());
+    println!("slice_contains_20={}", if sl.contains(&20) { 1 } else { 0 });
+    println!("slice_contains_50={}", if sl.contains(&50) { 1 } else { 0 });
+
+    println!("done");
+}
