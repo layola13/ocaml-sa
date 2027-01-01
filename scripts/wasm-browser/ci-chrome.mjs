@@ -391,7 +391,25 @@ async function pageTarget(port, deadline, child, chromeErr,
       // media type, its body cancelled undialed, and a
       // later utf-8 reply still recovers the gate. An
       // absent charset is not judged; other parameters
-      // after the semicolon are not judged.
+      // after the semicolon are not judged. The
+      // content-encoding was still unjudged past the
+      // content-type: real Chrome's DevTools HTTP handler
+      // answers /json/list unencoded, and fetch
+      // transparently decompresses a gzip body while
+      // keeping the header, so application/json under
+      // content-encoding gzip is the same wrong listener
+      // one header over -- its target list was dialed as
+      // if CDP itself had named it (red probe 2027-01-01:
+      // gzip bad list first, unencoded good list second,
+      // badHits=1 goodHits=0, ci-chrome.test 165/168). A
+      // present content-encoding other than identity is
+      // named as the last cause like the charset, its
+      // body cancelled undialed, and a later unencoded
+      // reply still recovers the gate. An absent
+      // content-encoding is not judged.
+      const listEncoding =
+        (res.headers.get("content-encoding") || "")
+          .trim().toLowerCase();
       const listCtypeParts =
         (res.headers.get("content-type") || "").split(";");
       const listCtype =
@@ -418,6 +436,11 @@ async function pageTarget(port, deadline, child, chromeErr,
       } else if (listBadCharset !== null) {
         lastListCause = "content-type charset " +
           listBadCharset.slice(0, 100);
+        try { await res.body?.cancel(); } catch { /* named */ }
+      } else if (listEncoding !== "" &&
+          listEncoding !== "identity") {
+        lastListCause = "content-encoding " +
+          listEncoding.slice(0, 100);
         try { await res.body?.cancel(); } catch { /* named */ }
       } else {
         let targets = null;
